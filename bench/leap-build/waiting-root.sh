@@ -21,7 +21,7 @@ for arm in waits fresh; do
   cp "$here/root/lean-toolchain" "$work/$arm/proj/lean-toolchain"
 done
 python3 -B - "$leap" "$work" <<'PY'
-import json, os, shutil, subprocess, sys
+import json, os, shutil, subprocess, sys, threading
 from pathlib import Path
 
 leap, work = sys.argv[1], Path(sys.argv[2])
@@ -213,7 +213,10 @@ print("a root that changes during the build is built as it was read")
 # root's imports. After the first such build the root does not wait. With an effect before the question, that effect is
 # there once, in the first build too.
 source["M5"] += "def flag : Bool := true\n"
+os.mkfifo(proj / "line")
 for effect in ("", """
+    let line ← IO.FS.withFile "line" .read fun h => h.getLine
+    unless line == "one\\n" do throwError "not the line: {line}" """, """
     IO.println "asked"
     if ← System.FilePath.pathExists "asked" then throwError "asked twice"
     IO.FS.writeFile "asked" "" """):
@@ -229,8 +232,12 @@ initialize addLinter { run := fun stx => do
     root += "-- Asks.\n"
     (proj / "Proj.lean").write_text(root)
     for name in ("first", "second"):
+        # What is read from a pipe is gone.
+        writer = threading.Thread(target=lambda: (proj / "line").write_text("one\n"), daemon=True)
+        if "getLine" in effect: writer.start()
         rows, out = build()
-        assert "artifact" in rows["Proj"] and "says otherwise" not in out and (proj / "asked").exists() == bool(effect), (rows["Proj"], out)
+        assert "artifact" in rows["Proj"] and "says otherwise" not in out and (proj / "asked").exists() == ("writeFile" in effect), (rows["Proj"], out)
+        if "getLine" in effect: writer.join(10); assert not writer.is_alive()
         (proj / "asked").unlink(missing_ok=True)
         edit("M6", f"{name}{len(effect)}")
 write("M5", source["M5"].replace("flag : Bool := true", "flag : Bool := false"))
@@ -238,6 +245,7 @@ rows, out = build(1)
 assert "says otherwise" in out, out
 (proj / "asked").unlink()
 write("M5", source["M5"].replace("flag : Bool := false", "flag : Bool := true"))
+(proj / "line").unlink()
 write("M11", plain)
 rows, _ = build()
 print("what asks the kernel about the root's imports has its answer")

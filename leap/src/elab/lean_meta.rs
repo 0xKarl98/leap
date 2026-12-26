@@ -5662,7 +5662,8 @@ pub fn begin_stand_in_module<C: Core>(
 
 /// While the module being built waits for the kernel, `root` is it and the digest of its source. Its elaboration can end at
 /// a question to the kernel, and the module is then built again ([`crate::build::commit_root`]). So that nothing it does
-/// is done twice, it ends as well before Lean code writes, prints, opens a file, or starts or ends a process.
+/// is done twice, it ends as well before Lean code writes, prints, opens a file, reads from a handle, or starts or ends a
+/// process.
 pub fn set_waiting_root<C: Core>(e: &mut Elab<C>, root: Option<(String, crate::artifact::Hash)>) {
     if let Some(mut meta) = Meta::enter(e) { meta.rt.host.waiting_root = root; }
 }

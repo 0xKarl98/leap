@@ -8668,8 +8668,8 @@ impl WaitingRoots {
 
     /// The record of `root` over the workspace's artifacts, if there is one.
     fn kept(&self, root: &WaitingRoot, artifacts: &rustc_hash::FxHashMap<&str, crate::artifact::Hash>) -> Option<crate::build::Waits> {
-        let (over, root): (String, crate::build::Waits) = serde_json::from_slice(&std::fs::read(self.file(root)).ok()?).ok()?;
-        (Self::over(self.roots.iter().find(|r| r.module == root.module)?, artifacts)? == over).then_some(root)
+        let (over, kept): (String, crate::build::Waits) = serde_json::from_slice(&std::fs::read(self.file(root)).ok()?).ok()?;
+        (kept.module == root.module && Self::over(root, artifacts)? == over).then_some(kept)
     }
 
     /// Add the rows of `roots`, which still wait, to those of a build in `out` that had nothing else to do.

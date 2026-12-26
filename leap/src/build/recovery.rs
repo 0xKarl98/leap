@@ -2258,8 +2258,6 @@ mod tests {
         assert_eq!(plan_oom_retry(false, 2), OomAction::FailPermanent);
     }
 
-    /// A build process that ended on a cache failure ends the build: no replay, no stand-in, the failure's message as
-    /// its cause.
     /// Lean code can end the process with the status that a lane ends with for the kernel.
     #[test]
     fn only_a_lane_that_says_so_ended_for_the_kernel() {
@@ -2280,6 +2278,8 @@ mod tests {
         let _ = fs::remove_dir_all(&work);
     }
 
+    /// A build process that ended on a cache failure ends the build: no replay, no stand-in, the failure's message as
+    /// its cause.
     #[test]
     fn replay_after_ends_the_build_on_a_cache_failure() {
         let dir = std::env::temp_dir().join(format!("leap-replay-cache-{}", std::process::id()));

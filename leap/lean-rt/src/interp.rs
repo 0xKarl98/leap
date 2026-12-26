@@ -1307,8 +1307,8 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
 pub trait Host: Sized {
     /// Resolve effects deferred to the owner before changing any shared cell.
     fn readers_interrupted(_: &mut Rt<Self>) -> R<()> { Ok(()) }
-    /// Lean code is about to do something that can be seen outside the process, or open a file. A host that may discard
-    /// what the process does ends it here.
+    /// Lean code is about to do something that can be seen outside the process, open a file, or read from a handle, which
+    /// moves on. A host that may discard what the process does ends it here.
     fn before_effect(&self) {}
     /// Whether values returned by host primitives can contain handles local to the current elaboration.
     fn can_hold_local_handles(&self) -> bool;
