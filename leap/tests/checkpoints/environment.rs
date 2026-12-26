@@ -1742,17 +1742,34 @@ fn lean_runs_over_the_builds_that_are_there() {
             assert_eq!(run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]), (Some(0), has.to_owned(), String::new()), "{bin:?} {name}");
         }
     }
-    fs::create_dir_all(dir.join(".lake/build/lib/lean/Lake")).unwrap();
-    let refused = [&stock, &leap].map(|bin| {
-        for name in ["OfLake", "Above"] {
-            let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]);
-            assert!(code == Some(1) && !out.contains("true"), "{bin:?} {name}: {code:?}\n{out}\n{err}");
-        }
-        run(bin, &["env", "lean", "--run", "Static.lean"])
-    });
-    assert!(refused[0].0 == Some(1) && refused[0].1.contains("Lake/Util/Name.olean' of module Lake.Util.Name does not exist"), "{refused:?}");
-    assert_eq!(refused[1], refused[0]);
-    fs::remove_dir(dir.join(".lake/build/lib/lean/Lake")).unwrap();
+    // The directory may have another root of Lean's own, which is found there.
+    let lib = dir.join(".lake/build/lib/lean");
+    fs::create_dir_all(lib.join("Lake")).unwrap();
+    let own = elan.join("toolchains").join(env!("LEAN_ELAN")).join("lib/lean");
+    let init: Vec<_> = fs::read_dir(&own).unwrap().map(|entry| entry.unwrap().file_name()).filter(|name| {
+        let name = name.to_str().unwrap();
+        name == "Init" || name.starts_with("Init.")
+    }).collect();
+    for has_init in [false, true] {
+        if has_init { for name in &init { std::os::unix::fs::symlink(own.join(name), lib.join(name)).unwrap(); } }
+        let refused = [&stock, &leap].map(|bin| {
+            for name in ["OfLake", "Above"] {
+                let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]);
+                assert!(code == Some(1) && !out.contains("true"), "{bin:?} {name} {has_init}: {code:?}\n{out}\n{err}");
+            }
+            run(bin, &["env", "lean", "--run", "Static.lean"])
+        });
+        assert!(refused[0].0 == Some(1) && refused[0].1.contains("Lake/Util/Name.olean' of module Lake.Util.Name does not exist"), "{refused:?}");
+        assert_eq!(refused[1], refused[0], "{has_init}");
+    }
+    // Links to all of a root's files are the root.
+    fs::remove_dir(lib.join("Lake")).unwrap();
+    std::os::unix::fs::symlink(own.join("Lake"), lib.join("Lake")).unwrap();
+    std::os::unix::fs::symlink(own.join("Lake.olean"), lib.join("Lake.olean")).unwrap();
+    for bin in [&stock, &leap] {
+        assert_eq!(run(bin, &["env", "lean", "--run", "Static.lean"]), (Some(0), "5\n".to_owned(), String::new()), "{bin:?}");
+    }
+    for name in init.iter().map(|name| name.to_str().unwrap()).chain(["Lake", "Lake.olean"]) { fs::remove_file(lib.join(name)).unwrap(); }
     write("p/lakefile.toml", &format!("{package}[[require]]\nname = \"dep\"\npath = \"../dep\"\n"));
     // What a build imports is what it was built over, though its source has another import by now and the package is gone.
     builds(&leap, "C");

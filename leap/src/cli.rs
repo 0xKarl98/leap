@@ -8448,7 +8448,7 @@ impl Workspace {
             (found, set)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
-        let hidden = found.hidden_of_toolchain(&toolchain);
+        let hidden = found.hidden_of_toolchain(&toolchain, &try_toolchain_prefix().unwrap_or_else(|e| fail(&e)).join("lib/lean"));
         let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.contains(m.as_str())).collect();
         let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
         // The part of the workspace's set, over which the others are.
@@ -10053,7 +10053,7 @@ fn stock_built_olean(m: &crate::build::plan::Module, search_path: &[String]) -> 
 }
 
 /// Whether `olean` is there and of this Lean.
-fn is_stock_build(olean: &Path) -> bool {
+pub(crate) fn is_stock_build(olean: &Path) -> bool {
     let mut header = [0u8; 80];
     std::fs::File::open(olean).is_ok_and(|mut file| std::io::Read::read_exact(&mut file, &mut header).is_ok())
         && header.starts_with(b"olean") && &header[40..80] == lean_rt::patches::active().githash.as_bytes()
