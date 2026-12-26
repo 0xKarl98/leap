@@ -303,6 +303,9 @@ impl<C: Core> Elab<C> {
             aux_before = Some(elab.aux_before);
             custom_hints = elab.hints;
             groups = elab.groups;
+        } else {
+            // `MutualClosure.main` instantiates main values (`MutualDef.lean:1125`) even with no `let rec`s.
+            x = self.m.instantiate_mvars(x);
         }
         let mut out = Vec::new();
         let [before, after] = self.drain_aux_decls_around(aux_before.unwrap_or(usize::MAX));
