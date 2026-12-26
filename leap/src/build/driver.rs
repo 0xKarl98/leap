@@ -6936,9 +6936,10 @@ enum App {
 }
 
 /// Run module `m`'s `main` with the shell arguments `args` (`--run-main`) in a child process forked from the build,
-/// as its own program: its standard output and error, both, in OUT/M.run, its exit status in OUT/M.run-exit (128
-/// plus the signal that ended it, as a shell reports it; a trap of the runtime's instead: `trap: MESSAGE`), and what
-/// it observed outside the process in OUT/M.observed when its `main` returned (`lean_meta::run_main`). The process
+/// as its own program: its standard output and error, both, in OUT/M.run, or where the build's caller has them go
+/// (`super::program_streams`); its exit status in OUT/M.run-exit (128 plus the signal that ended it, as a shell reports
+/// it; a trap of the runtime's instead: `trap: MESSAGE`), and what it observed outside the process in OUT/M.observed
+/// when its `main` returned (`lean_meta::run_main`). The process
 /// exit, panic or crash of a program ends the child alone. The program's executable (`IO.appPath`) is `app`'s.
 fn run_module_main(cx: &mut Cx, m: &str, args: &[String], app: &App) {
     use std::io::Write;
@@ -6976,8 +6977,10 @@ fn run_module_main(cx: &mut Cx, m: &str, args: &[String], app: &App) {
             // spawned by the running program writes diagnostics to the build log, never into `M.run`.
             use std::os::fd::AsFd;
             let build_stderr = std::io::stderr().as_fd().try_clone_to_owned().ok();
-            let _ = leap_sys::process::dup2(output.as_raw_fd(), 1);
-            let _ = leap_sys::process::dup2(output.as_raw_fd(), 2);
+            if !super::program_streams::attach() {
+                let _ = leap_sys::process::dup2(output.as_raw_fd(), 1);
+                let _ = leap_sys::process::dup2(output.as_raw_fd(), 2);
+            }
             if let Some(fd) = build_stderr {
                 crate::kernel::worker::set_worker_stderr(fd);
             }
