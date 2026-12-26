@@ -197,6 +197,10 @@ pub struct MetaHost<C: Core> {
     file_name_log: FileNameLog,
     /// The module could learn a path from something else than its `fileName` ([`take_file_reads`]).
     paths_not_named: bool,
+    /// Whether this module's elaboration called `Lean.importModules` on a non-empty import list:
+    /// dynamic imports can read private/server/IR or privately-imported data outside `import_trace`,
+    /// so the module cannot be reused through an interface cache key.
+    dynamic_imports: bool,
     proofs: proof_worker::Owners,
     /// While the reference cells Lean code sets are recorded to be set back ([`begin_prefix_refs`]), the cell invocation
     /// before.
@@ -1913,6 +1917,7 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
         }
         return Ok(f);
     }
+    let unboxed_body = !head.is_extern() && (scalar(&head.ret) || head.params.iter().any(|p| scalar(&p.ty)));
     let boxed = lean_rt::name::mk_str(rt.fns[f as usize].name().to_owned(), "_boxed");
     let g = match rt.find_name(boxed.borrow()) {
         Some(g) if rt.fns[g as usize].head.is_some() => Some(g),
@@ -1921,6 +1926,10 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
             <MetaHost<C> as Host>::resolve(rt, g)?.then_some(g)
         }
     };
+    // Arguments and results of a closure are boxed: a body for unboxed ones would take them for something else.
+    if g.is_none() && unboxed_body {
+        return Err(Trap(format!("closure of {} without its boxed version", rt.name_of(f))));
+    }
     let out = g.unwrap_or(f);
     if !rt.host.exts.resolved_ir.contains_key(&f) && !rt.host.exts.resolved_ir.contains_key(&out) {
         rt.host.boxed_fn_cache.insert(f, out);
@@ -2939,6 +2948,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         pkg_root: None,
         file_name_log: FileNameLog::default(),
         paths_not_named: false,
+        dynamic_imports: false,
         proofs: proof_worker::Owners::default(),
         prefix_refs: None,
         diagnostic_file: None,
@@ -4057,7 +4067,7 @@ impl<C: Core> Meta<C> {
             }
         }
         let epoch0 = rt.host.exts.newest_epoch();
-        let spec = frame::spec(rt, frame::FrameIn { lctx: c, roots: &roots, ref_stx: stx.clone(), command: false }).map_err(tr)?;
+        let spec = frame::current_scope_spec(rt, frame::FrameIn { lctx: c, roots: &roots, ref_stx: stx.clone(), command: false }).map_err(tr)?;
         let expected = match expected {
             None => Obj::none(),
             Some(t) => Obj::some(boundary::lean_expr(&mut rt.host, t)),
@@ -5662,6 +5672,7 @@ pub fn begin_stand_in_module<C: Core>(
 pub fn record_file_reads<C: Core>(e: &mut Elab<C>) {
     if let Some(mut meta) = Meta::enter(e) {
         meta.rt.io.start_observing(None);
+        meta.rt.host.dynamic_imports = false;
     }
 }
 
@@ -5686,6 +5697,7 @@ pub fn take_file_reads<C: Core>(e: &mut Elab<C>) -> Option<FileReads> {
     meta.rt.host.paths_not_named = observed.cwd || !observed.real.is_empty() || !observed.env.is_empty() || !observed.spawned.is_empty();
     Some(FileReads {
         untracked: !observed.env.is_empty() || !observed.spawned.is_empty() || observed.clock || observed.wrote_non_temp,
+        dynamic_imports: std::mem::take(&mut meta.rt.host.dynamic_imports),
         files: observed
             .read_details
             .iter()
@@ -5701,6 +5713,9 @@ pub struct FileReads {
     /// Whether it read the environment or a clock, started a process or wrote a file, which the cache does not check: a build
     /// keeps its result all the same, as Lake does, whose traces do not name them; `lean FILE` elaborates its file each time.
     pub untracked: bool,
+    /// Whether elaboration called `Lean.importModules` with at least one module, which can read beyond the module's
+    /// header interface level and disables interface-key reuse in [`crate::build::user_cache::UserCache`].
+    pub dynamic_imports: bool,
 }
 
 /// Record the reference cells Lean code sets from here on, to set them back ([`undo_prefix_refs`]): the first commands
@@ -11365,8 +11380,13 @@ impl<C: Core> Elab<C> {
     /// unsupported, `None` when no macro applies, the error a macro throws otherwise.
     pub(crate) fn lean_meta_expand_macro(&mut self, stx: &Stx) -> Option<crate::meta::R<Stx>> {
         // The module's own macros are the latest of their kinds.
+        let next = super::hygiene::next_scope();
         if let Some(x) = self.module_macro_expand(stx) {
             return Some(Ok(x));
+        }
+        if self.has_dependency_macro_of(stx) {
+            // They are tried again among all of the kind.
+            super::hygiene::set_next_scope(next);
         }
         self.lean_meta_expand_imported_macro(stx)
     }
@@ -11375,12 +11395,15 @@ impl<C: Core> Elab<C> {
     /// `None` leaves dispatch to the native elaborator. An interpreted attempt can decline after
     /// consuming scopes for each tried macro.
     pub(crate) fn lean_meta_expand_dependency_macro(&mut self, stx: &Stx) -> Option<crate::meta::R<Option<Stx>>> {
+        let next = super::hygiene::next_scope();
         if let Some(expanded) = self.module_macro_expand(stx) {
             return Some(Ok(Some(expanded)));
         }
         if !self.has_dependency_macro_of(stx) {
             return None;
         }
+        // The module's macros are tried again among all of the kind.
+        super::hygiene::set_next_scope(next);
         Some(self.lean_meta_expand_interpreted_macro(stx).transpose())
     }
 
