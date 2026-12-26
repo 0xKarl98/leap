@@ -416,7 +416,116 @@ fn same_signature(a: Ref<'_>, b: Ref<'_>) -> bool {
             .all(|(x, y)| x.borrow() == y.borrow() && same(x.type_().erase(), y.type_().erase()))
 }
 
-pub fn compare(stock: &std::path::Path) {
+const RUNTIME_LOADER_ROOTS: &[&str] = &[
+    "Lean.Dynlib.load",
+    "Lean.Dynlib.get?",
+    "Lean.Dynlib.Symbol.runAsInit",
+    "Lean.loadDynlib",
+    "Lean.loadPlugin",
+    "Lean.importModules",
+    "Lean.importModulesCore",
+    "Lean.findOLean",
+];
+
+/// Reverse call graph over all stock core IR declarations used to identify every core
+/// symbol that can transitively invoke runtime module or dynamic library loading.
+/// Bridges `@[extern "sym"]` declarations to matching `@[export sym]` definitions.
+#[derive(Default)]
+struct LoaderGraph<'a> {
+    callers: FxHashMap<Sym<'a>, Vec<Sym<'a>>>,
+    origins: FxHashMap<Sym<'a>, (usize, Option<&'a str>)>,
+    exports_by_c_name: FxHashMap<&'a str, Vec<Sym<'a>>>,
+    extern_targets: Vec<(Sym<'a>, &'a str)>,
+    roots: Vec<Sym<'a>>,
+    found_roots: FxHashSet<&'static str>,
+}
+
+impl<'a> LoaderGraph<'a> {
+    fn module(
+        &mut self,
+        owner: usize,
+        decls: impl Iterator<Item = Ref<'a>>,
+        export_alias: impl Fn(Sym<'a>) -> Option<&'a str>,
+    ) {
+        for d in decls {
+            let caller = decl_name(d);
+            let alias = export_alias(caller);
+            self.origins.insert(caller, (owner, alias));
+            if let Some(c_name) = alias {
+                self.exports_by_c_name.entry(c_name).or_default().push(caller);
+            }
+            let full = lean_rt::name::to_string(caller.0);
+            if let Some(&root_name) = RUNTIME_LOADER_ROOTS.iter().find(|&&r| r == full) {
+                self.roots.push(caller);
+                self.found_roots.insert(root_name);
+            }
+            // Decl.extern (tag 1): field 3 is ExternAttrData (unboxed List ExternEntry).
+            if matches!(d.object_kind(), lean_rt::obj::ObjKind::Ctor(1)) {
+                let mut cur = d.field(3);
+                while !cur.is_scalar() && matches!(cur.object_kind(), lean_rt::obj::ObjKind::Ctor(1)) {
+                    let entry = cur.field(0);
+                    // ExternEntry.standard (tag 2): (backend : Name) (fn : String).
+                    if !entry.is_scalar() && matches!(entry.object_kind(), lean_rt::obj::ObjKind::Ctor(2)) {
+                        self.extern_targets.push((caller, entry.field(1).str()));
+                    }
+                    cur = cur.field(1);
+                }
+            }
+            objects(
+                d,
+                d,
+                Role::Decl,
+                false,
+                &mut FxHashSet::default(),
+                &mut |role, name, _| {
+                    if matches!(role, Role::DirectCall | Role::Symbol) {
+                        self.callers.entry(name).or_default().push(caller);
+                    }
+                    true
+                },
+            );
+        }
+    }
+
+    fn missing_roots(&self) -> Vec<&'static str> {
+        RUNTIME_LOADER_ROOTS
+            .iter()
+            .copied()
+            .filter(|r| !self.found_roots.contains(r))
+            .collect()
+    }
+
+    fn reached(&mut self, mut record: impl FnMut(Sym<'a>, usize, Option<&'a str>)) {
+        for &(caller, c_name) in &self.extern_targets {
+            if let Some(callees) = self.exports_by_c_name.get(c_name) {
+                for &callee in callees {
+                    self.callers.entry(callee).or_default().push(caller);
+                }
+            }
+        }
+        let mut seen = FxHashSet::default();
+        let mut todo = Vec::new();
+        for &root in &self.roots {
+            if seen.insert(root) {
+                todo.push(root);
+            }
+        }
+        while let Some(name) = todo.pop() {
+            for &caller in self.callers.get(&name).into_iter().flatten() {
+                if seen.insert(caller) {
+                    todo.push(caller);
+                }
+            }
+        }
+        for name in seen {
+            if let Some(&(owner, alias)) = self.origins.get(&name) {
+                record(name, owner, alias);
+            }
+        }
+    }
+}
+
+pub fn compare(stock: &std::path::Path, loaders_out: &std::path::Path) {
     let path = runtime_search_path().expect("LEAP_TOOLCHAIN");
     let names: Vec<_> = toolchain_images(&path).into_iter().map(|(name, _)| name).collect();
     set_imports(&names);
@@ -435,6 +544,8 @@ pub fn compare(stock: &std::path::Path) {
     let mut mismatches = BTreeSet::new();
     let mut checked = 0;
     let mut graph = Forwarders::default();
+    let mut loader_graph = LoaderGraph::default();
+    let mut stock_inits: FxHashSet<Sym<'static>> = FxHashSet::default();
     let mut changed = FxHashSet::default();
     for (i, module) in images.modules().iter().enumerate() {
         let owner = lean_rt::name::to_string(module.name);
@@ -451,6 +562,16 @@ pub fn compare(stock: &std::path::Path) {
         let exports = [&ours, &stock].map(|es| by_name(es, "Lean.exportAttr", 0));
         let mut init_checker = None;
         for ext in ["Lean.regularInitAttr", "Lean.builtinInitAttr"] {
+            for &xs in stock.get(ext).into_iter().flatten() {
+                for j in 0..xs.array_size() {
+                    let item = xs.array_get(j);
+                    stock_inits.insert(Sym::of(item.field(0)));
+                    let init_fn = Sym::of(item.field(1));
+                    if !matches!(init_fn.view(), lean_rt::views::NameView::Anonymous) {
+                        stock_inits.insert(init_fn);
+                    }
+                }
+            }
             if !same_initializers(
                 ours.get(ext).map_or(&[], Vec::as_slice),
                 stock.get(ext).map_or(&[], Vec::as_slice),
@@ -548,6 +669,12 @@ pub fn compare(stock: &std::path::Path) {
                     left.values().copied(),
                     aliases,
                 );
+                let stock_alias = |name: Sym<'static>| {
+                    exports[1]
+                        .get(&name)
+                        .map(|p| Sym::of(p.field(1)).last_str().expect("exported C identifier"))
+                };
+                loader_graph.module(i, right.values().copied(), stock_alias);
             }
         }
     }
@@ -561,7 +688,49 @@ pub fn compare(stock: &std::path::Path) {
         }
     });
     assert!(checked > 0, "no core signatures");
-    eprintln!("checked {checked} signatures");
+    let missing_roots = loader_graph.missing_roots();
+    assert!(
+        missing_roots.is_empty(),
+        "missing runtime-loader roots in stock IR: {missing_roots:?}"
+    );
+    let mut loaders = BTreeSet::new();
+    let mut reached_inits = Vec::new();
+    let mut reached_exports = BTreeSet::new();
+    loader_graph.reached(|name, i, alias| {
+        let owner = lean_rt::name::to_string(images.modules()[i].name);
+        if stock_inits.contains(&name) {
+            reached_inits.push(format!("{owner}: {}", lean_rt::name::to_string(name.0)));
+        }
+        if let Some(exp) = alias {
+            reached_exports.insert(format!("{owner}\t{exp}\t{}", lean_rt::name::to_string(name.0)));
+        }
+        let stem = rt
+            .call_objs(mangle, vec![name.0.erase().to_owned(), Obj::string("l_")])
+            .expect("symbol");
+        for symbol in symbols(stem.borrow().str(), [alias, None]) {
+            loaders.insert(format!("{owner}\t{symbol}\truntime-loader"));
+        }
+    });
+    assert!(
+        reached_inits.is_empty(),
+        "runtime-loader call graph reaches core initializers (refuse these modules by import): {reached_inits:?}"
+    );
+    assert!(!loaders.is_empty(), "no runtime loader symbols found in stock IR");
+    let mut loaders_text = String::new();
+    for row in &loaders {
+        loaders_text.push_str(row);
+        loaders_text.push('\n');
+    }
+    std::fs::write(loaders_out, loaders_text)
+        .unwrap_or_else(|e| panic!("writing {}: {e}", loaders_out.display()));
+    eprintln!(
+        "checked {checked} signatures, {} runtime-loader symbols ({} exported)",
+        loaders.len(),
+        reached_exports.len()
+    );
+    for exp in &reached_exports {
+        eprintln!("  runtime-loader export: {exp}");
+    }
     for row in mismatches {
         println!("{row}");
     }
