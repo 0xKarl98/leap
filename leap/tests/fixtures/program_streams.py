@@ -33,16 +33,18 @@ for line in (b"one", b"two"):
     program.stdin.flush()
     out += expect(program.stdout.fileno(), b"echo: " + line + b"\n")
 program.stdin.close()
-rest = time.monotonic()
+ended = time.monotonic()
 out, err = out + program.stdout.read(), err + program.stderr.read()
 code = program.wait(LIMIT)
 # The program leaves a `sleep 100` behind, which has none of its streams.
-if (out, err, code) != (b"echo: one\necho: two\nbye\n", b"ready\n", 3) or time.monotonic() - rest > LIMIT:
+if (out, err, code) != (b"echo: one\necho: two\nbye\n", b"ready\n", 3) or time.monotonic() - ended > LIMIT:
     sys.exit(f"{command}: {out!r}, {err!r}, exit {code}")
 
 # In a terminal, where a program outside the foreground's process group would be stopped as it reads.
 pid, terminal = pty.fork()
 if pid == 0:
+    # A job in the background has the interrupt ignored, and the programs it starts too.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.execvp(command[0], command)
 expect(terminal, b"ready\r\n")
 os.write(terminal, b"three\n")
