@@ -374,3 +374,12 @@ run_cmd do
       modifyScope fun sc => { sc with isNoncomputable := true }
       elabCommand (← `(#synth Mark))
     elabCommand (← `(#synth Mark))
+/-- info: in A: true -/
+#guard_msgs in
+run_cmd do
+  let found : CommandElabM Bool := liftTermElabM do return (← Meta.trySynthInstance (mkConst `Mark)) matches .some _
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    logInfo m!"in A: {← found}"
+  if ← found then throwError "after A"
+  withNamespace `A do if ← found then throwError "in the second A"
