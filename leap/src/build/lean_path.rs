@@ -3,44 +3,59 @@
 //! directory lacks the module. The language server has the modules of one project at a time, so the search tells the project
 //! in which Lake has every module in the directory where Lean finds it.
 #![forbid(unsafe_code)]
-use super::plan::{self, Plan};
+use super::plan::{self, WorkspaceLayout};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 
 /// A Lake workspace that the search has opened.
 pub(crate) struct Project {
     pub dir: PathBuf,
-    pub plan: Plan,
+    layout: WorkspaceLayout,
     /// The `leanLibDir` of each of its packages.
     lib_dirs: Vec<PathBuf>,
-    modules: FxHashMap<String, usize>,
 }
 
 impl Project {
-    pub(crate) fn new(dir: PathBuf, plan: Plan) -> Self {
-        let lib_dirs = plan.workspace.packages.iter().map(|p| real_path(Path::new(&p.lean_lib_dir))).collect();
-        let modules = plan.modules.iter().enumerate().map(|(i, m)| (m.name.clone(), i)).collect();
-        Self { dir, plan, lib_dirs, modules }
+    pub(crate) fn new(dir: PathBuf, layout: WorkspaceLayout) -> Self {
+        let lib_dirs = layout.packages.iter().map(|p| real_path(Path::new(&p.lean_lib_dir))).collect();
+        Self { dir, layout, lib_dirs }
     }
 
     fn covers(&self, dir: &Path) -> bool { self.lib_dirs.iter().any(|d| d == dir) }
 
     /// The directory from which Lake takes `module` in this workspace.
     fn dir_of(&self, module: &str) -> Option<&Path> {
-        self.plan.workspace.module_places(module).next().map(|(package, _)| self.lib_dirs[package].as_path())
+        self.layout.module_places(module).next().map(|(package, _)| self.lib_dirs[package].as_path())
     }
 
     /// The source of `module` for the directory `dir`, when a package of the workspace builds it there.
     fn source_in(&self, dir: &Path, module: &str) -> Option<PathBuf> {
-        self.plan.workspace.module_places(module).find(|(package, _)| self.lib_dirs[*package] == dir).map(|(_, source)| source).filter(|s| s.is_file())
+        self.layout.module_places(module).find(|(package, _)| self.lib_dirs[*package] == dir).map(|(_, source)| source).filter(|s| s.is_file())
     }
+}
 
-    fn imports_of(&self, module: &str, source: &Path) -> Vec<String> {
-        if let Some(&i) = self.modules.get(module) {
-            return self.plan.modules[i].imports.iter().map(|i| i.module.clone()).collect();
-        }
-        plan::import_names(&std::fs::read_to_string(source).unwrap_or_default())
-    }
+/// What leap says of a project that it finds by `LEAN_PATH` and that is no longer what was built. Lean reads the build.
+pub(crate) fn changed_since_built(project: &Path) -> String {
+    format!("{}, a Lake project on `LEAN_PATH`, has changed since it was built, or its build isn't complete. leap's language \
+        server can't use such a build: run `lake build` there", project.display())
+}
+
+/// The names that Lean's own modules are below, each with those that come with it.
+const TOOLCHAIN_ROOTS: [(&str, usize); 4] = [("Init", 1), ("Std", 2), ("Lean", 3), ("Lake", 4)];
+
+/// Whether one of the directories `dirs` has files below a name of the toolchain's, which Lean's search then takes there.
+fn first_with<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>, root: &str) -> Option<usize> {
+    dirs.into_iter().position(|dir| dir.join(root).is_dir() || dir.join(format!("{root}.olean")).exists())
+}
+
+/// The directories of the entries `entries` of `LEAN_PATH`.
+pub(crate) fn directories(entries: &[String]) -> Vec<PathBuf> {
+    entries.iter().map(|e| real_path(Path::new(if e.is_empty() { "." } else { e }))).collect()
+}
+
+/// Whether the search can find one of Lean's own modules in `dirs`.
+pub(crate) fn shadows_toolchain(dirs: &[PathBuf]) -> bool {
+    TOOLCHAIN_ROOTS.iter().any(|(root, _)| first_with(dirs, root).is_some())
 }
 
 pub(crate) struct Search<'a> {
@@ -50,7 +65,7 @@ pub(crate) struct Search<'a> {
     shown: &'a [String],
     /// The directories of the entries of `LEAN_PATH`.
     dirs: Vec<PathBuf>,
-    open: &'a mut dyn FnMut(&Path) -> Result<Plan, String>,
+    open: &'a mut dyn FnMut(&Path) -> Result<WorkspaceLayout, String>,
     pub projects: Vec<Project>,
     /// The project of each directory that the search has reached.
     covering: FxHashMap<usize, Option<usize>>,
@@ -61,34 +76,47 @@ pub(crate) struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    /// A search of the first `entries` of `shown`, after the modules of the project `own`.
+    /// A search of `dirs`, the first entries of `shown`, after the modules of the project `own`.
     pub(crate) fn new(
-        toolchain: &'a FxHashSet<String>, shown: &'a [String], entries: usize, own: Option<Project>,
-        open: &'a mut dyn FnMut(&Path) -> Result<Plan, String>,
+        toolchain: &'a FxHashSet<String>, shown: &'a [String], dirs: Vec<PathBuf>, own: Option<Project>,
+        open: &'a mut dyn FnMut(&Path) -> Result<WorkspaceLayout, String>,
     ) -> Self {
-        let dirs = shown[..entries].iter().map(|e| real_path(Path::new(if e.is_empty() { "." } else { e }))).collect();
         Self { toolchain, shown, dirs, open, projects: own.into_iter().collect(), covering: Default::default(), roots: Default::default(), built: Default::default() }
     }
 
-    /// The index in `projects` of the one that has `imports`, and all that they import, where Lean finds them. `own` tells
-    /// whether the first one is the server's own, whose modules come before `LEAN_PATH`.
-    pub(crate) fn project_of(&mut self, imports: &[String], own: bool) -> Result<usize, String> {
+    /// The index in `projects` of the one that has `imports`, and all that they import, where Lean finds them; none when
+    /// they are all Lean's own. `own` tells whether the first one is the server's own, whose modules come before
+    /// `LEAN_PATH`.
+    pub(crate) fn project_of(&mut self, imports: &[String], own: bool) -> Result<Option<usize>, String> {
         let mut found: Vec<(String, PathBuf)> = Vec::new();
         let mut seen: FxHashSet<String> = Default::default();
-        let mut todo: std::collections::VecDeque<String> = imports.iter().cloned().collect();
-        while let Some(module) = todo.pop_front() {
-            if self.toolchain.contains(&module) || !seen.insert(module.clone()) { continue; }
+        // Lean reads each import with all that it imports before the next one.
+        let mut todo: Vec<String> = imports.iter().rev().cloned().collect();
+        let mut changed = None;
+        while let Some(module) = todo.pop() {
+            if !seen.insert(module.clone()) { continue; }
+            if self.toolchain.contains(&module) { self.check_toolchain_module(&module)?; continue; }
             // Lake gives the modules of its workspace with all that they import.
             if own && let Some(dir) = self.projects[0].dir_of(&module) {
                 found.push((module, dir.to_owned()));
                 continue;
             }
-            let (dir, project, source) = self.place(&module)?;
-            if let Some(source) = source { todo.extend(self.projects[project].imports_of(&module, &source)); }
+            let (dir, project, source) = match self.place(&module) {
+                Ok(place) => place,
+                // A source that is newer than its build can import what the build doesn't.
+                Err(missing) => return Err(changed.filter(|_| !imports.contains(&module)).unwrap_or(missing)),
+            };
+            if let Some(source) = source {
+                if changed.is_none() && self.newer_than_build(dir, project, &module, &source) {
+                    changed = Some(changed_since_built(&self.projects[project].dir));
+                }
+                todo.extend(plan::import_names(&std::fs::read_to_string(source).unwrap_or_default()).into_iter().rev());
+            }
             found.push((module, self.dirs[dir].clone()));
         }
+        if found.is_empty() { return Ok(None); }
         if let Some(i) = self.projects.iter().position(|p| found.iter().all(|(module, dir)| p.dir_of(module) == Some(dir))) {
-            return Ok(i);
+            return Ok(Some(i));
         }
         let mut places: Vec<(String, PathBuf)> = Vec::new();
         for (module, dir) in found {
@@ -96,6 +124,32 @@ impl<'a> Search<'a> {
         }
         let places: Vec<String> = places.iter().map(|(module, dir)| format!("`{module}` from {}", dir.display())).collect();
         Err(format!("the imports of this file come from several Lake projects, and leap's language server takes them from one:\n  {}", places.join("\n  ")))
+    }
+
+    /// Lean's own `module` comes from the toolchain, unless a directory of `LEAN_PATH` has its top-level name, or that of
+    /// a module that it can import.
+    fn check_toolchain_module(&self, module: &str) -> Result<(), String> {
+        let root = crate::name::module_parts(module).next().unwrap_or(module);
+        if let Some(at) = first_with(&self.dirs, root) {
+            if !plan::mod_to_file_path(&self.dirs[at], module, "olean").is_file() {
+                return Err(super::lsp_env::format_import_not_found(module, self.shown, &[]));
+            }
+            return Err(format!("{} has a `{module}` before Lean's own, and leap's language server has only Lean's own", self.dirs[at].display()));
+        }
+        let with = TOOLCHAIN_ROOTS.iter().find(|(name, _)| *name == root).map_or(TOOLCHAIN_ROOTS.len(), |(_, with)| *with);
+        match TOOLCHAIN_ROOTS[..with].iter().find_map(|(name, _)| Some((name, first_with(&self.dirs, name)?))) {
+            Some((name, at)) => Err(format!("{} has modules of `{name}` before Lean's own, which `{module}` needs; leap's language server has only Lean's own",
+                self.dirs[at].display())),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the source of `module` was written after its build.
+    fn newer_than_build(&self, dir: usize, project: usize, module: &str, source: &Path) -> bool {
+        let time = |file: &Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        let built = time(&plan::mod_to_file_path(&self.dirs[dir], module, "olean"))
+            .max(time(&self.projects[project].dir.join(".lake/leap/set/modules.txt")));
+        time(source) > built
     }
 
     /// The index of the directory of `module`, its project, and its source; Lean's error when it isn't there.

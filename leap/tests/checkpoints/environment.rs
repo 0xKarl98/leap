@@ -8460,17 +8460,25 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
                 let build = if built_by_leap { leap.clone() } else { stock.join("lake") };
                 run(built_by_leap, Command::new(build).current_dir(projects.join(project)).arg("build"));
             }
+            run(false, &mut python(&["change".as_ref(), projects.as_ref()]));
         }
         serde_json::from_str(&run(own, &mut python(&[lean.as_ref(), projects.as_ref()]))).unwrap()
     };
     let expected = messages(false, false, &stock.join("lean"));
     for built_by_leap in [true, false] {
         let mut told = messages(built_by_leap, true, &shims.join("lean"));
-        // leap has the modules of one project at a time, and says so.
-        for (case, sum, module) in [("modules of two projects", "49", "`OnlyB` from ROOT/b/"), ("another project for the package", "51", "`Dep` from ROOT/other/")] {
-            assert_eq!(expected[case], [sum]);
+        // leap has the modules of one project at a time, no build that its sources have left behind, and Lean's own modules
+        // as the toolchain has them. It says so.
+        for (case, value, refusal) in [
+            ("modules of two projects", Some("49"), ["several Lake projects", "`OnlyB` from ROOT/b/"]),
+            ("another project for the package", Some("51"), ["several Lake projects", "`Dep` from ROOT/other/"]),
+            ("imports that changed since the build", Some("7"), ["ROOT/new-import, ", "has changed since it was built"]),
+            ("a value that changed since the build", Some("7"), ["ROOT/new-value, ", "has changed since it was built"]),
+            ("a directory before what Lean's own modules import", None, ["ROOT/with-std/", "has modules of `Std` before Lean's own"]),
+        ] {
+            if let Some(value) = value { assert_eq!(expected[case], [value]); }
             let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
-            assert!(refused.len() == 1 && refused[0].contains("several Lake projects") && refused[0].contains(module), "{case}: {refused:?}");
+            assert!(refused.len() == 1 && refusal.iter().all(|text| refused[0].contains(text)), "{case}: {refused:?}");
         }
         assert_eq!(told.len(), expected.len());
         let differ: Vec<_> = expected.iter().filter(|(case, messages)| told.get(*case) != Some(messages))

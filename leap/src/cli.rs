@@ -13048,7 +13048,7 @@ fn find_lake_workspace(start: &Path) -> Option<PathBuf> {
 
 /// The Lake workspaces of a language server's document.
 struct LspProject {
-    /// The one whose modules it imports, and its plan when the search has it.
+    /// The one whose modules it imports, and the plan of those when the search has it.
     imports: PathBuf,
     plan: Option<Plan>,
     /// Whether that one configures it: `lake setup-file` gives options, native libraries and errors about imports for its
@@ -13064,35 +13064,46 @@ struct LspProject {
 fn lsp_project(
     file: &Path, client_dir: &Path, lake_mode: bool, imports: &[String], base: &Path, on_progress: &mut dyn FnMut(&str),
 ) -> Result<Option<LspProject>, String> {
-    use crate::build::lean_path::{Project, Search, real_path};
+    use crate::build::lean_path;
     let own = find_lake_workspace(file)
         .or_else(|| if lake_mode { find_lake_workspace(client_dir) } else { None })
         .or_else(|| std::env::current_dir().ok().filter(|dir| has_lakefile(dir)));
     let alone = |own: Option<PathBuf>| Ok(own.map(|imports| LspProject { imports, plan: None, configured: true, settings: None }));
     let shown = plan_olean_search_path(None, None);
     let entries = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
+    let dirs = lean_path::directories(&shown[..entries]);
     let toolchain = valid_set_modules(base).unwrap_or_default();
-    if entries == 0 || imports.iter().all(|m| toolchain.contains(m)) { return alone(own); }
+    let of_projects = !imports.iter().all(|m| toolchain.contains(m));
+    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs) { return alone(own); }
+    // Where a project has its modules needs no plan of them: one that doesn't concern the file can be broken.
     let mut open = |dir: &Path| {
         let ws = lsp_open_workspace(dir, base)?;
-        try_workspace_plan_with_progress(&ws, &[], on_progress).map_err(|(e, _)| e)
+        try_workspace_plan_with_progress(&ws, &[NO_TARGETS_SPEC.to_owned()], on_progress).map_err(|(e, _)| e)
     };
-    let own_project = match &own {
+    let own_plan = match own.as_ref().filter(|_| of_projects) {
         // One that doesn't resolve reports its error when its file is set up.
-        Some(dir) => match open(&real_path(dir)) {
-            Ok(plan) => Some(Project::new(real_path(dir), plan)),
+        Some(dir) => match open(&lean_path::real_path(dir)) {
+            Ok(plan) => Some(plan),
             Err(_) => return alone(own),
         },
         None => None,
     };
+    let own_project = own.as_ref().zip(own_plan.as_ref())
+        .map(|(dir, plan)| lean_path::Project::new(lean_path::real_path(dir), plan.workspace.clone()));
     let configures = own_project.is_some();
-    let mut search = Search::new(&toolchain, &shown, entries, own_project, &mut open);
-    let chosen = search.project_of(imports, configures)?;
-    let mut projects = std::mem::take(&mut search.projects);
-    let settings = if configures && chosen != 0 { projects[0].plan.external_server_settings().map(|raw| raw.get().to_owned()) } else { None };
-    let Project { dir, plan, .. } = projects.swap_remove(chosen);
-    let configured = configures && chosen == 0;
-    Ok(Some(LspProject { imports: if configured { own.expect("the server's project") } else { dir }, plan: Some(plan), configured, settings }))
+    let mut layout = |dir: &Path| open(dir).map(|plan| plan.workspace);
+    let mut search = lean_path::Search::new(&toolchain, &shown, dirs, own_project, &mut layout);
+    let chosen = match search.project_of(imports, configures)? {
+        None => return alone(own),
+        Some(0) if configures => return alone(own),
+        Some(chosen) => search.projects.swap_remove(chosen).dir,
+    };
+    let targets: Vec<String> = imports.iter().filter(|m| !toolchain.contains(*m)).cloned().collect();
+    let plan = lsp_open_workspace(&chosen, base)
+        .and_then(|ws| try_workspace_plan_with_progress(&ws, &targets, on_progress).map_err(|(e, _)| e))
+        .map_err(|e| format!("{}\n{e}", lean_path::changed_since_built(&chosen)))?;
+    let settings = own_plan.and_then(|plan| plan.external_server_settings()).map(|raw| raw.get().to_owned());
+    Ok(Some(LspProject { imports: chosen, plan: Some(plan), configured: false, settings }))
 }
 
 /// The workspace `dir` for the language server, which goes on without it when it can't be opened.
@@ -13787,7 +13798,8 @@ pub(crate) fn resolve_lsp_document_with_progress(
         cached_default.map(Ok).unwrap_or_else(|| try_workspace_plan_with_progress(&ws, &[], on_progress))
     };
     let base_modules = valid_set_modules(&base_toolchain).unwrap_or_default();
-    let never = matches!(build_mode, crate::lsp::protocol::DependencyBuildMode::Never);
+    // Lean reads what is built of a project that it finds by `LEAN_PATH`, so it is not built again.
+    let never = matches!(build_mode, crate::lsp::protocol::DependencyBuildMode::Never) || !project.configured;
     let err_setup = |module_name: String, err: String| LspWorkspaceSetup {
         toolchain_dir: base_toolchain.clone(),
         set_dir: base_toolchain.clone(),
@@ -14044,6 +14056,9 @@ pub(crate) fn resolve_lsp_document_with_progress(
                     "Dependencies are out of date or not built (`dependencyBuildMode = never`); run `leap build` or enable dependency building.".into(),
                 );
             }
+        }
+        if !project.configured && dep_build_error.is_some() {
+            dep_build_error = Some(crate::build::lean_path::changed_since_built(&ws.dir));
         }
         if ran_dep_build && !never {
             (native_rows, verified_natives) = ws.available_natives(&plan);

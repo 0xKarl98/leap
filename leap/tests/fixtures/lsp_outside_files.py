@@ -1,7 +1,8 @@
 """LSP test: `lean --server` on a file outside any Lake project (#1053). Lean's server runs `lake setup-file` for it in its
 own directory, whose project configures the file. The other modules, with all that they import, come from `LEAN_PATH`: each
 from the first directory that has its top-level name. `lsp_outside_files.py make DIRECTORY` makes the projects in PROJECTS
-there, to be built in this order; `lsp_outside_files.py LEAN DIRECTORY` prints the messages of each case as JSON."""
+there, to be built in this order; `lsp_outside_files.py change DIRECTORY` then makes the changes in CHANGES;
+`lsp_outside_files.py LEAN DIRECTORY` prints the messages of each case as JSON."""
 import json
 import os
 import sys
@@ -44,6 +45,15 @@ PROJECTS = {
     "app/nested": {"lakefile.toml": config("nested", ["Nested"], Nested="Nested"), "Nested.lean": "def nested := 42\n"},
     "other": {"lakefile.toml": config("other", ["Dep"], Dep="Dep"), "Dep.lean": "def dep := 40\n"},
 }
+# Projects like the first, and what changes in them once they are built: None is a directory.
+CHANGES = {
+    "new-import": {"Lib/Basic.lean": "import Absent\ndef value := 89\n"},
+    "new-value": {"Lib/Basic.lean": "def value := 88\n"},
+    "broken-elsewhere": {"OnlyA.lean": "import OnlyA\n"},
+    "with-lean": {f"{OUT}/Lean": None},
+    "with-std": {f"{OUT}/Std": None},
+}
+PROJECTS |= {name: PROJECTS["a"] for name in CHANGES}
 VALUE, ONLY_B, EXTRA = "import Lib.Basic\n#eval value\n", "import OnlyB\n#eval valB\n", "import Lib.Extra\n#eval extra\n"
 SECOND, ONLY_APP = "import Shared.Second\n#eval second\n", "import OnlyApp\n#eval valApp + dep\n"
 # Only `b` turns `autoImplicit` off.
@@ -81,6 +91,14 @@ CASES = {
     "another project for the package": ("outside", ["other", DEP, "app"], ONLY_APP),
     "a name that the package has too": ("outside", [DEP, "app"], SECOND),
     "a name that the package has too, the other way": ("outside", ["app", DEP], SECOND),
+    "imports that changed since the build": ("outside", ["new-import"], VALUE),
+    "a value that changed since the build": ("outside", ["new-value"], VALUE),
+    "another module that is broken now": ("outside", ["broken-elsewhere"], VALUE),
+    "a directory before Lean's own modules": ("outside", ["with-lean"], "import Lean.Data.Json\n#eval 1\n"),
+    "a directory before Lean's own modules, with an import of the project": ("outside", ["with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
+    "the project's import before Lean's own": ("outside", ["with-lean"], VALUE),
+    "Lean's own modules in the project's server": ("a", ["with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
+    "a directory before what Lean's own modules import": ("outside", ["with-std"], "import Lean.Data.Json\n#eval 1\n"),
     "a project inside the server's": ("app", ["app/nested"], "import Nested\n#eval nested\n"),
 }
 
@@ -93,6 +111,15 @@ def make(root: Path) -> None:
     for project in ["outside", DEP, *PROJECTS]:
         (root / project).mkdir(parents=True, exist_ok=True)
         (root / project / "lean-toolchain").write_text(os.environ["TOOLCHAIN"] + "\n")
+
+
+def change(root: Path) -> None:
+    for project, files in CHANGES.items():
+        for file, text in files.items():
+            if text is None:
+                (root / project / file).mkdir(parents=True)
+            else:
+                (root / project / file).write_text(text)
 
 
 def entry(root: Path, name: str) -> str:
@@ -140,6 +167,8 @@ def open_file(lean: str, root: Path, case: str) -> list[str]:
 
 if sys.argv[1] == "make":
     make(Path(sys.argv[2]).resolve())
+elif sys.argv[1] == "change":
+    change(Path(sys.argv[2]).resolve())
 elif sys.argv[1] == "projects":
     print("\n".join(PROJECTS))
 else:
