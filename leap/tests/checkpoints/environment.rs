@@ -162,11 +162,13 @@ fn a_task_that_ends_in_a_later_definition_leaves_its_helpers() {
 #[test]
 fn tasks_share_the_helpers_of_one_that_ended() {
     let project = check_project(&[("AeneasMeta", include_str!("../fixtures/tasks_share_helpers.lean"))]);
-    let messages = std::fs::read_to_string(project.0.join("out/AeneasMeta.messages")).unwrap();
     let out = project.0.join("readers");
     let log = run_build(&project, &out, "AeneasMeta", &[("LEAP_TEST_PROOF_WORKERS", "2".into())]);
+    assert_eq!(statuses(&out, &log), ["AeneasMeta"], "{log}");
     assert!(log.contains("proof reader: completed=1 resumed=0 "), "{log}");
-    assert_eq!(messages, std::fs::read_to_string(out.join("AeneasMeta.messages")).unwrap(), "{log}");
+    // There is no such file when the module has no messages.
+    let messages = |out: &str| std::fs::read_to_string(project.0.join(out).join("AeneasMeta.messages")).ok();
+    assert_eq!(messages("out"), messages("readers"), "{log}");
 }
 
 /// A section variable's instance of a universe-polymorphic class is closed in the local context Lean code checks a
