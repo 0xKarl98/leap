@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
 import shutil
 import subprocess
@@ -152,11 +153,13 @@ def wrong(archive: tarfile.TarFile, name: str, inventory: dict[str, str], commit
     """What the license files of the release directory NAME of ARCHIVE lack, or have twice or with other bytes, against the build's INVENTORY,
     which itself is to have the texts of its COMMIT (their SHA-256 by place: `pinned`), stock's, Rust's, and one of every crate that the archive's
     binaries name. The archive is read once, in its own order: a compressed one cannot be read otherwise in reasonable time."""
+    files = {*inventory, *commit, *BINARIES}
     found: dict[str, str] = {}  # by place, "" for one that is empty, no file, or there twice: extracting keeps the last
     named: set[str] = set()
     for member in archive:
-        place = member.name.removeprefix(f"{name}/")
-        if place == member.name or member.isdir() or not (place in ("LICENSE", "NOTICE", "LICENSES", *BINARIES) or place.startswith("third-party/")):
+        path = posixpath.normpath(member.name)  # where extracting puts it
+        place = path.removeprefix(f"{name}/")
+        if place == path or (member.isdir() and place not in files) or not (place in ("LICENSE", "NOTICE", "LICENSES", *BINARIES) or place.startswith("third-party/")):
             continue
         packed = archive.extractfile(member) if member.isfile() else None
         data = packed.read() if packed is not None else b""

@@ -139,6 +139,16 @@ class Licenses(unittest.TestCase):
         self.assertEqual(wrong(lambda tar: tar.addfile(tarfile.TarInfo("leap/LICENSE"))), ["LICENSE"])  # a second, empty one
         self.assertEqual(wrong(lambda tar: tar.add(root / musl, f"leap/{musl}")), [musl])
         self.assertEqual(wrong(link), ["LICENSE"])
+
+        def empty(path: str, kind: bytes) -> Callable[[tarfile.TarFile], None]:
+            member = tarfile.TarInfo(path)
+            member.type = kind
+            return lambda tar: tar.addfile(member)
+        self.assertEqual(wrong(empty("leap/LICENSE/", tarfile.DIRTYPE)), ["LICENSE"])  # a directory in the file's place
+        self.assertEqual(wrong(empty("leap/bin/leantar", tarfile.DIRTYPE)), ["bin/leantar"])
+        self.assertEqual(wrong(empty("leap/third-party/", tarfile.DIRTYPE)), [])
+        for path in ("./leap/LICENSE", "leap//LICENSE", "leap/bin/../LICENSE", "leap/./LICENSE"):
+            self.assertEqual(wrong(empty(path, tarfile.REGTYPE)), ["LICENSE"], path)
         self.assertEqual(wrong(link, "LICENSE"), ["LICENSE"])
 
     def test_an_archive_is_read_once_and_forwards(self) -> None:
