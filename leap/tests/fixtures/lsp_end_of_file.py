@@ -47,11 +47,13 @@ import Lean
 open Lean Elab Command
 @[command_elab Lean.Parser.Command.eoi] def atEnd : CommandElab := fun _ => throwUnsupportedSyntax
 """
-# Files that only import, and their messages.
+# Files that only import, the texts of their versions, and their messages: what comes after `#exit` is no part of a file.
+EXIT = "import Logs\n#exit\n"
 IMPORTING = [
-    ("OfLogs", "import Logs\n", ["end of OfLogs"]),
-    ("OfDeclines", "import Declines\n", []),
-    ("Exits", "import Logs\n#exit\n", ["using 'exit' to interrupt Lean"]),
+    ("OfLogs", ["import Logs\n"], ["end of OfLogs"]),
+    ("OfDeclines", ["import Declines\n"], []),
+    ("Exits", [EXIT, EXIT + "example := nothing\n", EXIT + "example := nothing\nexample := 1\n", EXIT + "-- x\n"],
+     ["using 'exit' to interrupt Lean"]),
 ]
 
 (project / "lakefile.toml").write_text('name = "Ends"\n[[lean_lib]]\nname = "Ends"\n'
@@ -78,14 +80,18 @@ for version, (text, (first, second), error) in enumerate(VERSIONS, 1):
     errors = [d["message"] for d in found if d.get("severity") == 1]
     if ends != [f"end: early false, first {first}, second {second}"] or bool(errors) != error:
         wrong.append((version, ends, errors))
-for name, text, messages in IMPORTING:
+for name, texts, messages in IMPORTING:
     file = project / f"{name}.lean"
-    file.write_text(text)
     opened = file.resolve().as_uri()
-    client.did_open(opened, text, 1)
-    client.wait_for_diagnostics(opened, 1)
-    found = [d["message"] for d in client.diagnostics.get(opened)]
-    if found != messages:
-        wrong.append((name, found))
+    for version, text in enumerate(texts, 1):
+        file.write_text(text)
+        if version == 1:
+            client.did_open(opened, text, version)
+        else:
+            client.did_change(opened, version, [{"text": text}])
+        client.wait_for_diagnostics(opened, version)
+        found = [d["message"] for d in client.diagnostics.get(opened)]
+        if found != messages:
+            wrong.append((name, version, found))
 client.close()
 sys.exit("\n".join(map(str, wrong)) or None)

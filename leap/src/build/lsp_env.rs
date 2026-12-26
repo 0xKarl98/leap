@@ -145,6 +145,8 @@ pub(crate) fn lsp_phase(name: &str) {
 
 /// Snapshot captured at a command boundary (index 0 = post-header, index i+1 = after command i).
 struct CommandSnapshot {
+    /// Whether the command ends the file (`Frontend::is_terminal`): what comes after it is no command's.
+    terminal: bool,
     /// Byte offset where the command ended (including trailing whitespace: `fe.file.pos`).
     raw_end: usize,
     /// Byte offset where the command's last token ended (`stx.tail_pos()`), or `raw_end` for post-header.
@@ -1438,6 +1440,7 @@ impl LspSession {
         lsp_phase("open: header snapshot");
         let aliases = cx.ps.alias_info.clone();
         let snap0 = CommandSnapshot {
+            terminal: false,
             raw_end: header_end,
             token_end: header_end,
             elab: cx.e.save_command_snapshot(),
@@ -1666,7 +1669,8 @@ impl LspSession {
                 let mut keep = 0usize;
                 for i in 1..self.snapshots.len() {
                     let s = &self.snapshots[i];
-                    if s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
+                    // Nothing goes on after a command that ends the file.
+                    if !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
                         keep = i;
                     } else {
                         break;
@@ -2588,6 +2592,7 @@ impl LspSession {
                 captured_lint.is_some() || !extra_names.is_empty()
             };
             let snap = CommandSnapshot {
+                terminal,
                 raw_end: cmd_raw_end,
                 token_end: cmd_token_end,
                 elab: self.cx.e.save_command_snapshot(),
