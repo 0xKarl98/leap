@@ -7798,6 +7798,9 @@ fn postpone_compile_imported_defs_match_stock() {
         "theorem localCsimp_eq : @localCsimpSlow = @localCsimpFast := funext fun n => Nat.add_comm n 2\n",
         "attribute [local csimp] localCsimp_eq\n",
         "public def useLocalCsimp (n : Nat) : Nat := localCsimpSlow n\n",
+        "@[inline] public def inlineLocalCsimp (n : Nat) : Nat := localCsimpSlow n\n",
+        "#eval inlineLocalCsimp 1\n",
+        "public def callInlineLocalCsimp (n : Nat) : Nat := inlineLocalCsimp n\n",
         "public def scopedCsimpSlow (n : Nat) : Nat := n + 3\n",
         "public def scopedCsimpFast (n : Nat) : Nat := 3 + n\n",
         "namespace ScopedCsimp\n",
@@ -7818,6 +7821,11 @@ fn postpone_compile_imported_defs_match_stock() {
         "public def runtimeEvalSecond (x : Nat) : Nat := applyTwice (· + 3) x\n",
         "public def evaledSecond (x : Nat) : Nat := applyTwice (· + 3) x\n",
         "#eval evaledSecond 1\n",
+        "public def callEvaledSecond (x : Nat) : Nat := evaledSecond x\n",
+        "public def runtimeInlineOwner (x : Nat) : Nat := applyTwice (· + 5) x\n",
+        "@[inline] public def inlineForced (x : Nat) : Nat := applyTwice (· + 5) x\n",
+        "#eval inlineForced 1\n",
+        "public def callInlineForced (x : Nat) : Nat := inlineForced x\n",
         "@[extern \"lean_nat_add\"] public opaque extAdd (a b : Nat) : Nat\n",
         "public def callExtAdd (a b : Nat) : Nat := extAdd a b\n",
     );
@@ -7844,8 +7852,11 @@ fn postpone_compile_imported_defs_match_stock() {
         "  IO.println (runtimeSpecUser 5)\n",
         "  IO.println (runtimeSpecFirst 5)\n",
         "  IO.println (runtimeEvalSecond 5)\n",
+        "  IO.println (callEvaledSecond 5)\n",
+        "  IO.println (callInlineForced 5)\n",
+        "  IO.println (callInlineLocalCsimp 5)\n",
         "  IO.println (callExtAdd 2 3)\n",
-        "#eval s!\"POSTPONED_OK:{deferred}:{inlinePriv 4}:{implSpec 2}:{isEvenP 6}:{useCsimp 4}:{evaledEarly 3}:{metaVal}:{metaCallsPostponed 4}:{metaSpecUser 5}:{runtimeSpecUser 5}:{runtimeSpecFirst 5}:{metaSpecSecond 5}:{runtimeEvalSecond 5}:{evaledSecond 5}\"\n",
+        "#eval s!\"POSTPONED_OK:{deferred}:{inlinePriv 4}:{implSpec 2}:{isEvenP 6}:{useCsimp 4}:{evaledEarly 3}:{metaVal}:{metaCallsPostponed 4}:{metaSpecUser 5}:{runtimeSpecUser 5}:{runtimeSpecFirst 5}:{metaSpecSecond 5}:{runtimeEvalSecond 5}:{evaledSecond 5}:{callEvaledSecond 5}:{callInlineForced 5}:{callInlineLocalCsimp 5}\"\n",
     );
 
     let ws = root.join("ws");
@@ -7862,32 +7873,12 @@ fn postpone_compile_imported_defs_match_stock() {
         fs::write(ws.join(rel), src).unwrap();
     }
 
-    let expected = "POSTPONED_OK:37:7:102:true:5:23:5:9:7:7:9:9:11:11";
-    // Tracked in #813: stock `leanir` imports the module's own `.olean.private`, so a `meta` def
-    // compiled during elaboration leaves its old `_lam_0` in `monoExt`'s imported entries and
-    // `leanir` bumps its lifted lambda index to `_lam_1`, while Leap's in-process reset produces
-    // `_lam_0`. Normalize only `_lam_<n>` auxiliary lambda indices while keeping all user
-    // declaration names, specialization owners (`.spec_0`), and IR bodies exact.
-    let norm_lam_idx = |s: &str| -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(pos) = rest.find("._lam_") {
-            out.push_str(&rest[..pos + "._lam_".len()]);
-            rest = &rest[pos + "._lam_".len()..];
-            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 {
-                out.push('N');
-                rest = &rest[digits..];
-            }
-        }
-        out.push_str(rest);
-        out
-    };
+    let expected = "POSTPONED_OK:37:7:102:true:5:23:5:9:7:7:9:9:11:11:11:15:7";
     let ir_lines = |out: &str| -> Vec<String> {
         let mut lines: Vec<String> = out
             .lines()
             .filter(|l| l.starts_with("DEFERRED_IR_NAME:") || l.starts_with("DEFERRED_IR_BODY:"))
-            .map(&norm_lam_idx)
+            .map(str::to_owned)
             .collect();
         lines.sort();
         lines
@@ -7919,6 +7910,7 @@ fn postpone_compile_imported_defs_match_stock() {
             && stock_ir.iter().any(|l| l == "DEFERRED_IR_NAME:applyTwice._at_.runtimeSpecFirst.spec_0")
             && stock_ir.iter().any(|l| l == "DEFERRED_IR_NAME:applyTwice._at_.runtimeEvalSecond.spec_0")
             && stock_ir.iter().any(|l| l == "DEFERRED_IR_NAME:applyTwice._at_.metaSpecUser.spec_0")
+            && stock_ir.iter().any(|l| l == "DEFERRED_IR_NAME:applyTwice._at_.metaSpecUser.spec_0._lam_1")
             && stock_ir.iter().any(|l| l == "DEFERRED_IR_NAME:applyTwice._at_.deferredOwnSpec.spec_0")
             && stock_ir.iter().any(|l| l.starts_with("DEFERRED_IR_BODY:useLocalCsimp=") && l.contains("localCsimpSlow"))
             && stock_ir.iter().any(|l| l.starts_with("DEFERRED_IR_BODY:useScopedCsimp=") && l.contains("scopedCsimpSlow"))
@@ -8185,5 +8177,183 @@ run_cmd do
     assert_eq!(
         leap_out, stock_out,
         "quotation/syntax-match macro scopes differ from stock Lean 4.37\nstock:\n{stock_out}\nleap:\n{leap_out}"
+    );
+}
+
+#[test]
+fn import_modules_private_change_rebuilds_and_ignores_baselines() {
+    use std::fs;
+
+    let fixture = Project::temporary("import_modules_private_change");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let shared_cache = root.join("shared-cache");
+
+    let write_proj = |dir: &std::path::Path, hidden_val: &str, proof_val: &str, flag_val: &str| {
+        fs::create_dir_all(dir.join("Proj")).unwrap();
+        fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"proj\"\ndefaultTargets = [\"Proj\"]\n[[lean_lib]]\nname = \"Proj\"\nglobs = [\"Proj.+\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/Base.lean"),
+            format!("module\nprivate def hidden : Bool := {hidden_val}\nprivate theorem hiddenProof : True := {proof_val}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/Read.lean"),
+            "\
+module
+import Lean
+import Proj.Base
+open Lean
+run_cmd do
+  let env ← importModules #[{ module := `Proj.Base }] {}
+  let some (.defnInfo d) := env.find? (mkPrivateNameCore `Proj.Base `hidden) | throwError \"missing\"
+  unless d.value.isConstOf ``Bool.true do throwError \"hidden is false\"
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/Mid.lean"),
+            "module\nimport Proj.Base\npublic def midVal : Nat := 1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/ReadMid.lean"),
+            "\
+module
+import Lean
+import Proj.Mid
+open Lean
+run_cmd do
+  let env ← importModules #[{ module := `Proj.Base }] {}
+  let some (.thmInfo t) := env.find? (mkPrivateNameCore `Proj.Base `hiddenProof) | throwError \"missing proof\"
+  unless t.value.isConstOf ``True.intro do throwError \"proof changed\"
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/PubLeaf.lean"),
+            format!("module\n@[expose] public def flag : Bool := {flag_val}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/PrivWrap.lean"),
+            "module\nimport Proj.PubLeaf\npublic def wrapVal : Nat := 2\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Proj/ReadExported.lean"),
+            "\
+module
+import Lean
+import Proj.PrivWrap
+open Lean
+run_cmd do
+  let env ← importModules #[{ module := `Proj.PubLeaf }] {} (level := .exported)
+  let some (.defnInfo d) := env.find? `flag | throwError \"missing flag\"
+  unless d.value.isConstOf ``Bool.true do throwError \"flag is false\"
+",
+        )
+        .unwrap();
+    };
+
+    let run_leap = |dir: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(&leap);
+        cmd.current_dir(dir)
+            .args(args)
+            .env("HOME", &leap_home)
+            .env("ELAN_HOME", &elan)
+            .env("LAKE_NO_CACHE", "1")
+            .env("LEAP_BUILD_CACHE", &shared_cache)
+            .env("LEAP_NATIVE", "off")
+            .env("LEAP_BUILD_LANES", "2")
+            .env("LEAP_NO_INSTR", "1")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH");
+        run_fixture_command(&mut cmd)
+    };
+    let output_text = |out: &std::process::Output| {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        )
+    };
+
+    // 1. Initial build succeeds with `hidden = true`, `hiddenProof = True.intro`, `flag = true`.
+    let ws1 = root.join("ws1");
+    write_proj(&ws1, "true", "True.intro", "true");
+    let out1 = run_leap(&ws1, &["--no-olean", "build", "Proj.Read", "Proj.ReadMid", "Proj.ReadExported"]);
+    assert!(out1.status.success(), "initial build failed:\n{}", output_text(&out1));
+
+    // 2. Direct private edit (#787): incremental build in the same workspace must fail.
+    fs::write(
+        ws1.join("Proj/Base.lean"),
+        "module\nprivate def hidden : Bool := false\nprivate theorem hiddenProof : True := True.intro\n",
+    )
+    .unwrap();
+    let out2 = run_leap(&ws1, &["--no-olean", "build", "Proj.Read"]);
+    assert!(!out2.status.success(), "direct incremental build should fail after private edit:\n{}", output_text(&out2));
+    assert!(
+        output_text(&out2).contains("hidden is false"),
+        "expected 'hidden is false' in direct incremental build:\n{}",
+        output_text(&out2),
+    );
+
+    // 3. Clean checkout sharing the same UserCache with `hidden = false` must fail too (no iface_key reuse).
+    let ws_false = root.join("ws_false");
+    write_proj(&ws_false, "false", "True.intro", "true");
+    let out3 = run_leap(&ws_false, &["--no-olean", "build", "Proj.Read"]);
+    assert!(!out3.status.success(), "clean checkout with false should fail:\n{}", output_text(&out3));
+    assert!(
+        output_text(&out3).contains("hidden is false"),
+        "expected 'hidden is false' in clean checkout:\n{}",
+        output_text(&out3),
+    );
+
+    // 4. Clean checkout sharing the same UserCache with `hidden = true` still succeeds via exact key.
+    let ws_true = root.join("ws_true");
+    write_proj(&ws_true, "true", "True.intro", "true");
+    let out4 = run_leap(&ws_true, &["--no-olean", "-v", "build", "Proj.Read"]);
+    assert!(out4.status.success(), "clean checkout with true should succeed:\n{}", output_text(&out4));
+    assert!(
+        output_text(&out4).contains("2 modules cached") && !output_text(&out4).contains("Built Proj.Read"),
+        "expected Proj.Read exact cache hit in clean checkout:\n{}",
+        output_text(&out4),
+    );
+
+    // 5. Transitive private proof-only edit (`pub_hash`, `meta_hash`, and `kernel_pub_hash` unchanged!) with prebuilt
+    //    `Proj.Base` (`B2` exact hit, `Proj.Mid` iface hit over `B1`): `resolve_kernel_baseline` initially substitutes
+    //    `B1` for `Proj.Base`, and `importModules` must restart without baselines so `Proj.ReadMid` observes `B2` and fails.
+    let ws_base = root.join("ws_transitive");
+    write_proj(&ws_base, "true", "id trivial", "true");
+    let out5a = run_leap(&ws_base, &["--no-olean", "build", "Proj.Base"]);
+    assert!(out5a.status.success(), "building Proj.Base failed:\n{}", output_text(&out5a));
+    let out5b = run_leap(&ws_base, &["--no-olean", "build", "Proj.ReadMid"]);
+    assert!(!out5b.status.success(), "transitive build over baseline candidate should fail:\n{}", output_text(&out5b));
+    assert!(
+        output_text(&out5b).contains("building again over the present artifacts"),
+        "expected baseline restart in transitive build:\n{}",
+        output_text(&out5b),
+    );
+    assert!(
+        output_text(&out5b).contains("proof changed"),
+        "expected 'proof changed' in transitive baseline restart build:\n{}",
+        output_text(&out5b),
+    );
+
+    // 6. Privately-imported public def read at `level := .exported`: editing `Proj.PubLeaf` leaves `Proj.PrivWrap`'s
+    //    public interface unchanged, yet `Proj.ReadExported` must rebuild and fail.
+    fs::write(ws1.join("Proj/PubLeaf.lean"), "module\n@[expose] public def flag : Bool := false\n").unwrap();
+    let out6 = run_leap(&ws1, &["--no-olean", "build", "Proj.ReadExported"]);
+    assert!(!out6.status.success(), "exported-level dynamic import of private dep should fail:\n{}", output_text(&out6));
+    assert!(
+        output_text(&out6).contains("flag is false"),
+        "expected 'flag is false' in exported-level build:\n{}",
+        output_text(&out6),
     );
 }
