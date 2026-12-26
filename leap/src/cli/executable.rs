@@ -360,7 +360,10 @@ fn same_executable_inode(a: &Path, b: &Path) -> bool {
 
 /// Atomically publish a freshly-linked direct-path program by hard-linking (with copy fallback
 /// across filesystems). Keeping `TempPath` armed guarantees cleanup even if POSIX `rename`
-/// observes identical inodes.
+/// observes identical inodes. Because `.lake/build/bin/<exe>` shares its inode with leap's
+/// internal `program` copy, editing the published binary in place also modifies `program`; the
+/// stamp detects size/mtime changes and relinks on the next build, though an in-place edit that
+/// preserves both length and mtime would not be detected.
 fn publish_direct_program(program: &Path, file: &Path) -> std::io::Result<()> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let staging = super::TempPath::new(file.with_file_name(format!("{name}.tmp-{}", super::unique_suffix())));

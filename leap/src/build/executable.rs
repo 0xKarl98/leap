@@ -49,8 +49,8 @@ pub(crate) struct Record {
     pub references: Option<Vec<String>>,
     /// Content hash of `module.c` (blake3 of empty slice when `references.is_none()`).
     pub source_hash: Hash,
-    /// Metadata stamp of `module.c` at `save` time so no-op builds verify unchanged
-    /// C outputs via `lstat` instead of re-reading and hashing every `module.c`.
+    /// Local metadata stamp of `module.c` at `save` time (outside `digest`), so no-op builds
+    /// verify unchanged C outputs via `lstat` and trust `source_hash` without re-reading `module.c`.
     pub c_stamp: Option<FileStamp>,
     digest: Hash,
 }
