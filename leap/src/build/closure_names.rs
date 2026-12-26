@@ -154,14 +154,35 @@ struct Statement {
     mentions: Vec<u128>,
 }
 
-/// The statements of the declarations `wanted` of a section, by row, whose references `name` tells the name of.
+/// A term of a section: its bytes but for the terms in it, the name in it, and those terms.
+struct Term { bytes: Vec<u8>, name: Option<u128>, inner: [u32; 3] }
+
+/// Past the next term of a section.
+fn skip_term(r: &mut Reader<'_>) -> Read<()> {
+    match r.byte()? {
+        0 => { r.u32()?; }
+        1 => { r.row()?; }
+        2 => { r.row()?; let n = r.count(8)?; r.bytes(8 * n)?; }
+        3..=5 => { r.bytes(16)?; }
+        6 => { r.bytes(24)?; }
+        7 => { r.bytes(20)?; }
+        8 => { let n = r.count(4)?; r.bytes(4 * n)?; }
+        9 => { r.blob()?; }
+        _ => return Err("a kernel section's term of an unknown kind".into()),
+    }
+    Ok(())
+}
+
+/// The statements of the declarations `wanted` of a section, by row, whose references `name` tells the name of. Only the
+/// terms of these statements are read.
 fn statements(head: Head<'_>, name: impl Fn(u32, u32) -> Read<u128>, wanted: &FxHashSet<u32>) -> Read<Vec<(u32, Statement)>> {
     let Head { names, levels, declared, terms: mut r, .. } = head;
     let level = |index: usize| at(&levels, index).map(|l| l.to_le_bytes());
-    /// A term: its digest, the name in it, and the terms in it.
-    struct Term { digest: u128, name: Option<u128>, inner: [u32; 3] }
-    let mut terms: Vec<Term> = Vec::new();
-    for _ in 0..r.count(1)? {
+    let mut starts: Vec<&[u8]> = Vec::new();
+    for _ in 0..r.count(1)? { starts.push(r.0); skip_term(&mut r)?; }
+    // A term's parts come before it.
+    let term = |index: u32| -> Read<Term> {
+        let mut r = Reader(at(&starts, index as usize)?);
         let tag = r.byte()?;
         let (mut bytes, mut mention, mut inner) = (vec![tag], None, [u32::MAX; 3]);
         match tag {
@@ -187,9 +208,9 @@ fn statements(head: Head<'_>, name: impl Fn(u32, u32) -> Read<u128>, wanted: &Fx
             9 => bytes.extend(r.blob()?),
             _ => return Err("a kernel section's term of an unknown kind".into()),
         }
-        for &child in inner.iter().filter(|&&child| child != u32::MAX) { bytes.extend(at(&terms, child as usize)?.digest.to_le_bytes()); }
-        terms.push(Term { digest: digest(&[&bytes]), name: mention, inner });
-    }
+        if inner.iter().any(|&child| child != u32::MAX && child >= index) { return Err("a kernel section's term has a later one in it".into()); }
+        Ok(Term { bytes, name: mention, inner })
+    };
     let mut out = Vec::new();
     for row in 0..declared.len() as u32 {
         r.bytes(2)?;
@@ -216,17 +237,22 @@ fn statements(head: Head<'_>, name: impl Fn(u32, u32) -> Read<u128>, wanted: &Fx
         }
         if !wanted.contains(&row) { continue; }
         let params = params.into_iter().map(|(_, index)| at(&names, index as usize).copied()).collect::<Read<Vec<_>>>()?;
-        let digest = at(&terms, ty)?.digest;
-        let (mut left, mut seen, mut mentions) = (vec![ty as u32], FxHashSet::default(), Vec::new());
-        while let Some(term) = left.pop() {
-            if !seen.insert(term) { continue; }
-            let term = &terms[term as usize];
+        let (mut left, mut parts, mut mentions) = (vec![ty as u32], std::collections::BTreeMap::new(), Vec::new());
+        while let Some(index) = left.pop() {
+            if parts.contains_key(&index) { continue; }
+            let term = term(index)?;
             mentions.extend(term.name);
             left.extend(term.inner.iter().filter(|&&child| child != u32::MAX));
+            parts.insert(index, term);
+        }
+        let mut digests: FxHashMap<u32, u128> = Default::default();
+        for (index, Term { mut bytes, inner, .. }) in parts {
+            for child in inner.iter().filter(|&&child| child != u32::MAX) { bytes.extend(digests[child].to_le_bytes()); }
+            digests.insert(index, digest(&[&bytes]));
         }
         mentions.sort_unstable();
         mentions.dedup();
-        out.push((row, Statement { theorem: kind == 2 && identity == 2, params, ty: digest, mentions }));
+        out.push((row, Statement { theorem: kind == 2 && identity == 2, params, ty: digests[&(ty as u32)], mentions }));
     }
     if !r.0.is_empty() { return Err("a kernel section goes on after its declarations".into()); }
     Ok(out)
@@ -463,11 +489,7 @@ pub(super) fn may_wait(path: &Path, closure: &[(&str, Hash)], open: impl Fn(&Has
         Ok(statements(head, name, rows)?.into_iter().map(|(row, statement)| ((*m, row), statement)).collect())
     }).into_iter().collect::<Read<Vec<_>>>()?;
     let statement: FxHashMap<(u32, u32), Statement> = compared.into_iter().flatten().collect();
-    // Of the index only names that are still repeated, and whose copies are those it compared.
     let mut mentioned: Vec<(u128, u128)> = Vec::new();
-    for (name, mention) in index.iter().flat_map(Index::mentions) {
-        if !copies.contains_key(&name) && is_repeated(&declarations(name)?) { mentioned.push((name, mention)); }
-    }
     for (&name, copies) in &copies {
         let first = &statement[&copies[0]];
         for copy in copies {
@@ -480,7 +502,15 @@ pub(super) fn may_wait(path: &Path, closure: &[(&str, Hash)], open: impl Fn(&Has
     for &(_, mention) in &mentioned {
         if looked_up.insert(mention) && is_repeated(&declarations(mention)?) { return Ok(false); }
     }
+    // Nothing in a statement of the index was repeated when it was made: only a module read now can have repeated it since.
+    // That matters if the statement's own name is still repeated, by the copies that were compared then.
+    for (name, mention) in index.iter().flat_map(Index::mentions).filter(|(name, mention)| fresh_names.contains_key(mention) && !copies.contains_key(name)) {
+        if is_repeated(&declarations(mention)?) && is_repeated(&declarations(name)?) { return Ok(false); }
+    }
     if index.is_some() && fresh.len() <= READ_AGAIN { return Ok(true); }
+    for (name, mention) in index.iter().flat_map(Index::mentions).filter(|(name, _)| !copies.contains_key(name)) {
+        if is_repeated(&declarations(name)?) { mentioned.push((name, mention)); }
+    }
     mentioned.sort_unstable();
     let modules = closure.iter().enumerate().map(|(m, &(name, artifact))| Ok(match (kept[m], &index) {
         (Some(kept), Some(index)) => Module {
