@@ -2141,8 +2141,10 @@ pub(super) fn set_decl_ngen<C: Core>(h: &mut MetaHost<C>, g: Ref<'_, lean::DeclN
 pub(super) fn counters_from_core<C: Core>(h: &mut MetaHost<C>, state: Ref<'_, StRef<lean::CoreState>>) -> R<()> {
     let state = state.get_owned();
     let state = state.borrow();
-    super::set_macro_scope(state.next_macro_scope())?;
-    set_decl_ngen(h, state.aux_decl_n_gen())
+    let next = super::macro_scope(state.next_macro_scope())?;
+    set_decl_ngen(h, state.aux_decl_n_gen())?;
+    crate::elab::hygiene::set_next_scope(next);
+    Ok(())
 }
 /// The native elaborator's generator and next macro scope become those of the Core state `state` (an `ST.Ref`, borrowed).
 pub(super) fn counters_to_core<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean::CoreState>>) -> R<()> {
@@ -2158,9 +2160,9 @@ pub(super) fn counters_to_core<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<
 /// Go on for Lean code in `CoreM` that calls the native elaborator: in its reader's quotation context and macro scope
 /// (`cctx`), from the counters of its state `csref`. For `leave_core`.
 pub(super) fn enter_core<C: Core>(rt: &mut Rt<H<C>>, cctx: Ref<'_, lean::CoreContext>, csref: Ref<'_, StRef<lean::CoreState>>) -> R<crate::elab::hygiene::NativeReader> {
+    let scope = super::macro_scope(cctx.to_cold().curr_macro_scope())?;
     counters_from_core(&mut rt.host, csref)?;
     let context = super::syntax::native_name_ref(&mut rt.host, cctx.to_cold().quot_context());
-    let scope = super::macro_scope(cctx.to_cold().curr_macro_scope())?;
     Ok(rt.elab().enter_lean_reader(Some(context), scope))
 }
 /// `f` between `enter_core` and `leave_core`, whatever it returns.
@@ -3163,8 +3165,11 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     let enabled = rt.elab().info.enabled;
     let outer_info = std::mem::take(&mut rt.elab().info);
     rt.elab().info.enabled = enabled;
-    let outer_scope_options = rt.elab().command.scope.options.clone();
-    let r = forwarded_command(rt, syntax, cctx, csref, &stx, entry);
+    let caller_scopes = super::scopes::enter_state(rt, csref);
+    // The universe names of the declaration whose tactic or term runs the command.
+    let e = rt.elab();
+    let outer_levels = (std::mem::take(&mut e.level_names), std::mem::take(&mut e.scope_level_names), std::mem::take(&mut e.extra_level_names));
+    let r = forwarded_command(rt, syntax, cctx, csref, &stx, entry, &outer_info.assignment);
     rt.elab().info = outer_info;
     rt.elab().m.engine().restore_command_settings(outer_meta_settings);
     rt.elab().m.engine().leave_tactic_scope(outer_scope);
@@ -3180,9 +3185,9 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     state::resume_command(rt, outer);
     // The scopes the elaborator leaves are the caller's.
     let scopes = super::scopes::all(rt);
-    // `forwarded_command`'s `with_native_from` restored `m.opts()` to the outer command's; restore
-    // `scope.options` so `options::caller(rt)` stays in sync with `m.opts()`.
-    rt.elab().command.scope.options = outer_scope_options;
+    super::scopes::leave_state(rt, csref, caller_scopes, scopes.as_ref().ok());
+    let e = rt.elab();
+    (e.level_names, e.scope_level_names, e.extra_level_names) = outer_levels;
     let (scopes, set) = match scopes {
         Ok(l) => (Ok(()), Some(l)),
         Err(e) => (Err(e), None),
@@ -3217,7 +3222,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
 /// The command `stx` elaborated for the Lean caller of `elab_command` (its arguments `a`), in the namespace and
 /// visibility of the caller's innermost scope: its kernel diagnostic, if the kernel refused a declaration.
 /// Its info trees and parser entries are the caller's.
-fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>, cctx: Ref<'_, lean::CommandContext>, csref: Ref<'_, StRef<lean::CommandState>>, stx: &crate::parse::stx::Stx, entry: CommandEntry) -> R<crate::meta::R<Option<crate::core::KernelReport>>> {
+fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>, cctx: Ref<'_, lean::CommandContext>, csref: Ref<'_, StRef<lean::CommandState>>, stx: &crate::parse::stx::Stx, entry: CommandEntry, caller_holes: &crate::elab::info_tree::InfoAssignment) -> R<crate::meta::R<Option<crate::core::KernelReport>>> {
     super::take_up_before_native(rt, csref)?;
     let state = csref.get_owned();
     let env = state.borrow().env().to_owned();
@@ -3243,7 +3248,7 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
     let parser0 = rt.elab().effects.parser.len();
     // A refusal of the kernel's before this command is not its.
     drop(rt.elab().m.take_kernel_report());
-    super::info::freeze_command_trees(rt, csref)?;
+    super::info::freeze_command_trees(rt, csref, caller_holes)?;
     let trees0 = rt.elab().info.trees.len();
     rt.elab().info_readers += 1;
     // The command's records are in a layer of its own, in the caller's environment once it returns.
@@ -4554,6 +4559,9 @@ lean_rt::prim! {
 lean_rt::prim! {
     /// `Command.elabCommand (stx)` in `CommandElabM`.
     fn elab_command[C: Core](rt: H<C>) for lean_rt::overrides::CommandElabCommand => (stx, cctx, csref, w) -> Obj<IoResult<Any>> {
+        if let Some(elaborator) = super::scopes::start_elaborator(rt, csref) {
+            return rt.apply_obj(elaborator, [stx.erase(), cctx.to_owned().erase(), csref.to_owned().erase(), Obj::scalar(0)]);
+        }
         if !elaborates_command_in(rt, csref) { return rt.fallback_fn((stx, cctx, csref, w)); }
         elab_command_of(rt, stx.borrow(), cctx, csref, CommandEntry::Command)
     }
