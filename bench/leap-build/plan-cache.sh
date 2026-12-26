@@ -304,8 +304,10 @@ require util from "util"
 target stamp pkg : System.FilePath := Job.async do
   let out := pkg.buildDir / "stamp.txt"
   IO.FS.createDirAll pkg.buildDir
+  let leanVer ← IO.Process.output { cmd := "lean", args := #["--version"] }
+  let noCache := (← IO.getEnv "LAKE_NO_CACHE").getD "<unset>"
   let prev ← if ← out.pathExists then IO.FS.readFile out else pure ""
-  IO.FS.writeFile out (prev ++ s!"run {Lean.versionString}\n")
+  IO.FS.writeFile out (prev ++ s!"run {Lean.versionString} | {leanVer.stdout.trimAscii.toString} | noCache={noCache}\n")
   return out
 
 @[default_target]
@@ -319,6 +321,14 @@ test -f lake-manifest.json || { echo "plan-cache: cold custom build wrote no lak
 test "$(wc -l < .lake/build/stamp.txt)" = 1 || { cat .lake/build/stamp.txt >&2; echo "plan-cache: cold build must run inline custom target once" >&2; exit 1; }
 expect hit "noop lakefile.lean custom target after manifest creation" --
 test "$(wc -l < .lake/build/stamp.txt)" = 2 || { cat .lake/build/stamp.txt >&2; echo "plan-cache: noop build must run custom target" >&2; exit 1; }
+line1=$(sed -n '1p' .lake/build/stamp.txt)
+line2=$(sed -n '2p' .lake/build/stamp.txt)
+[ "$line1" = "$line2" ] || { printf 'plan-cache: inline vs standalone custom target env differed:\n  1: %s\n  2: %s\n' "$line1" "$line2" >&2; exit 1; }
+want_ver=$( (exec -a lean "$leap" --version) )
+case "$line1" in
+  *" | $want_ver | noCache=<unset>") ;;
+  *) echo "plan-cache: unexpected custom target stamp: $line1 (want lean --version '$want_ver')" >&2; exit 1 ;;
+esac
 printf '\n' >> lake-manifest.json
 expect miss "edited lake-manifest.json invalidates cached plan" --
 test "$(wc -l < .lake/build/stamp.txt)" = 3 || { cat .lake/build/stamp.txt >&2; echo "plan-cache: rebuild after manifest edit must run inline custom target once" >&2; exit 1; }

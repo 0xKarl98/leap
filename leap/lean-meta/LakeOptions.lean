@@ -120,11 +120,14 @@ unsafe def fetchSource (installPath name : String) : IO Unit := do
   let some _ ← (entry.materialize config.lakeEnv config.wsDir dir).run?' (@MonadLog.logEntry _ logger)
     | IO.Process.exit 1
 
-/-- `lake update PACKAGE…` in the current directory, with the toolchain installed at `installPath`: Lake's
-`updateManifest`, which resolves the root's dependencies (all, or `packages` and what they require), materializes them,
-writes the manifest and runs the packages' post-update hooks, its log printed as Lake prints it. Exits 1 when it fails. -/
-unsafe def update (installPath : String) (packages : List String) : IO Unit := do
+/-- `lake update PACKAGE…` in the current directory, with the toolchain installed at `installPath` and Lake build
+hooks using `nativesSysroot`: Lake's `updateManifest`, which resolves the root's dependencies (all, or `packages`
+and what they require), materializes them, writes the manifest and runs the packages' post-update hooks, its log
+printed as Lake prints it. Exits 1 when it fails. -/
+unsafe def update (installPath nativesSysroot : String) (packages : List String) : IO Unit := do
   let config ← loadConfigHere installPath
+  let install ← LeanInstall.get (System.FilePath.mk nativesSysroot) (collocated := true)
+  let config := { config with lakeEnv := { config.lakeEnv with lean := install, lake := .ofLean install, noCache := true } }
   let toUpdate := packages.foldl (·.insert <| stringToLegalOrSimpleName ·) {}
   runConfigCLI config (updateManifest config toUpdate)
 
@@ -1282,6 +1285,10 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
 /-- Build custom Lake `target` declarations listed in `targetsFile` (one `PACKAGE TARGET` line each). -/
 unsafe def customTargets (ws : Workspace) (nativesSysroot targetsFile : System.FilePath) : IO Unit := do
   let lines := (← IO.FS.lines targetsFile).map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
+  let envStartTmp := System.FilePath.mk (targetsFile.toString ++ ".env-start.tmp")
+  let envStart := System.FilePath.mk (targetsFile.toString ++ ".env-start")
+  IO.FS.writeFile envStartTmp ""
+  IO.FS.rename envStartTmp envStart
   let wsCustom ← withNativesSysroot ws nativesSysroot
   customTargetsLines wsCustom lines
 
@@ -1358,8 +1365,8 @@ date for stock Lean of GITHASH, with their paths, in the file OUT (`stock`);
 their `lean` and their native work, for stock Lean of GITHASH, in the file OUT (`stockNative`);
 `leap-lake-options driver KIND OUT PREFIX`: the root package's test or lint driver, in the file OUT (`driver`);
 `leap-lake-options script PACKAGE NAME PREFIX NATIVES-SYSROOT ARG…`: package PACKAGE's script NAME run with the ARGs (`script`);
-`leap-lake-options update PREFIX PACKAGE…`: `lake update` of the PACKAGEs, or of all (`update`). PREFIX is the
-toolchain's installation. -/
+`leap-lake-options update PREFIX NATIVES-SYSROOT PACKAGE…`: `lake update` of the PACKAGEs, or of all (`update`).
+PREFIX is the toolchain's installation. -/
 unsafe def runMain : List String → IO Unit
   | ["frontend-options"] => frontendOptions
   | ["pkg-config", out, installPath, lakefile, optsJson] => pkgConfig installPath out lakefile optsJson
@@ -1389,12 +1396,12 @@ unsafe def runMain : List String → IO Unit
       let ws ← withNativesSysroot (← loadWorkspaceForCLI installPath) nativesSysroot
       script ws pkg name args
   | ["fetch-source", installPath, name] => fetchSource installPath name
-  | "update" :: installPath :: packages => do update installPath packages
+  | "update" :: installPath :: nativesSysroot :: packages => do update installPath nativesSysroot packages
   | _ => throw <| IO.userError <|
       "expected `options TARGETS PREFIX`, `plan OUT PREFIX KEEP TARGET…`, `natives LIBRARIES OUT PREFIX NATIVES-SYSROOT`, " ++
       "`custom-targets TARGETS PREFIX NATIVES-SYSROOT`, `stock MODULES OUT PREFIX GITHASH`, " ++
       "`stock-native MODULES OUT PREFIX GITHASH`, `driver KIND OUT PREFIX`, " ++
-      "`script PACKAGE NAME PREFIX NATIVES-SYSROOT ARG…`, `fetch-source PREFIX NAME` or `update PREFIX PACKAGE…`"
+      "`script PACKAGE NAME PREFIX NATIVES-SYSROOT ARG…`, `fetch-source PREFIX NAME` or `update PREFIX NATIVES-SYSROOT PACKAGE…`"
 
 end Leap.LakeOptions
 

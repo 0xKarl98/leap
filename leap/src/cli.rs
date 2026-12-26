@@ -4620,7 +4620,7 @@ impl Workspace {
             if code == 0 { self.store_lake_configs(&githash); }
             if code != 0 {
                 let text = String::from_utf8_lossy(&output);
-                if text.contains("unknown target `") {
+                if !inline_custom_targets_sent && text.contains("unknown target `") {
                     return Err(PlanError::UnknownTarget);
                 }
                 return Err(PlanError::Failed(output));
@@ -6575,11 +6575,16 @@ impl Workspace {
             return;
         }
         let list = self.state.join(format!("custom-targets-{}.txt", unique_suffix()));
+        let env_start = PathBuf::from(format!("{}.env-start", list.display()));
+        let env_start_tmp = PathBuf::from(format!("{}.env-start.tmp", list.display()));
         let _list_guard = TempPath::new(list.clone());
+        let _env_start_guard = TempPath::new(env_start.clone());
+        let _env_start_tmp_guard = TempPath::new(env_start_tmp);
         let lines: String = plan.custom_targets.iter().map(|t| format!("{} {}\n", t.package, t.target)).collect();
         std::fs::write(&list, &lines).unwrap_or_else(|e| fail(&format!("{}: {e}", list.display())));
         let leap = std::env::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
+        let env_start_abs = std::path::absolute(&env_start).unwrap_or_else(|_| env_start.clone());
         let args = [
             String::from("custom-targets"),
             list.display().to_string(),
@@ -6588,8 +6593,11 @@ impl Workspace {
         ];
         let res = resolver(&self.base);
         let mut env = resolver_given(&res, &self.base).to_vec();
-        env.push(("LAKE_NO_CACHE", "1".into()));
-        env.push(("PATH", search));
+        env.push(("LEAP_OBSERVED_UNTIL", env_start_abs.display().to_string()));
+        env.push(("LEAP_NATIVES_CHILD_ENV_START", env_start_abs.display().to_string()));
+        env.push(("LEAP_NATIVES_CHILD_PATH", search));
+        env.push(("LEAP_NATIVES_CHILD_NO_CACHE", "1".into()));
+        env.push(("LEAP_NATIVES_CHILD_TOOLCHAIN", self.base.display().to_string()));
         let (code, _, output) = self.run_jobs(&res, &args, &leap, &env);
         if !output.is_empty() && (code != 0 || cfg.show_info()) {
             let formatted = format_resolver_output(&output);
@@ -7776,8 +7784,15 @@ impl Workspace {
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
         let leap = std::env::current_exe().expect("this executable");
-        let (_sysroot, search) = self.prepare_lake_sysroot(&leap);
-        let args: Vec<String> = ["update".to_string(), self.prefix.display().to_string()].into_iter().chain(packages.iter().cloned()).collect();
+        let (sysroot, search) = self.prepare_lake_sysroot(&leap);
+        let args: Vec<String> = [
+            "update".to_string(),
+            self.prefix.display().to_string(),
+            sysroot.display().to_string(),
+        ]
+        .into_iter()
+        .chain(packages.iter().cloned())
+        .collect();
         let resolver = self.prepared_resolver(cfg);
         let mut env = resolver_given(&resolver, &self.base).to_vec();
         env.push(("LAKE_NO_CACHE", "1".into()));
