@@ -5542,7 +5542,16 @@ mod tests {
             for line in ["[segv] fault at ", "[segv] ip 0x", "[segv] Lean frames: ", "[segv] backtrace:"] {
                 assert_eq!(stderr.contains(line), reported, "{scenario}: {line}: {stderr}");
             }
-            if scenario == "null" { assert!(stderr.contains("[segv] fault at 0x0 (si_code 1)"), "{stderr}"); }
+            if scenario == "null" {
+                // On macOS arm64, `__PAGEZERO` maps address 0 with `PROT_NONE`, so a null deref
+                // reports `SEGV_ACCERR` (2) rather than Linux's `SEGV_MAPERR` (1).
+                let expected = if cfg!(target_os = "macos") {
+                    "[segv] fault at 0x0 (si_code 2)"
+                } else {
+                    "[segv] fault at 0x0 (si_code 1)"
+                };
+                assert!(stderr.contains(expected), "{stderr}");
+            }
         }
     }
 
