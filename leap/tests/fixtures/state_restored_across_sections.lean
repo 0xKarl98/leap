@@ -395,3 +395,167 @@ end
 run_cmd do
   withNamespace `A do elabCommand (← `(attribute [local instance] $(mkIdent `one)))
   if ← liftTermElabM do return (← Meta.trySynthInstance (mkConst `Mark)) matches .some _ then throwError "after A"
+
+/-! The environment tells which scope of Lean code's is open, whatever its header, its list and its state are: going back
+to a state inside the scope, to its environment alone, and on a copy of the state. -/
+
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    let s ← get
+    elabCommand (← `(#synth Mark))
+    set s
+    elabCommand (← `(#synth Mark))
+
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    let s ← get
+    elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+    set s
+    elabCommand (← `(#synth Mark))
+
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    modifyScope fun sc => { sc with header := "Another" }
+    elabCommand (← `(#synth Mark))
+
+section
+attribute [local instance] one
+/--
+info: two
+---
+info: one
+-/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+    let s ← get
+    elabCommand (← `(open Nat))
+    set s
+    elabCommand (← `(#synth Mark))
+  elabCommand (← `(#synth Mark))
+end
+
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  let z ← get
+  let s ← withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    get
+  withNamespace `B do
+    elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+    setEnv s.env
+    elabCommand (← `(#synth Mark))
+  set { z with messages := (← get).messages }
+
+/--
+info: one
+---
+info: one
+-/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    let (_, s) ← liftCoreM <| liftExcept <| ← ((do
+      elabCommand (← `(#synth Mark))) : CommandElabM Unit) |>.run (← read) |>.run (← get) |>.toBaseIO
+    set s
+    elabCommand (← `(#synth Mark))
+
+section
+attribute [local instance] one
+/--
+info: one
+---
+info: two
+---
+info: one
+-/
+#guard_msgs in
+run_cmd do
+  let z ← get
+  let copy := { z with scopes := z.scopes.map fun (sc : Scope) => { sc with isNoncomputable := true } }
+  let (_, s) ← liftCoreM <| liftExcept <| ← ((do
+    elabCommand (← `(#synth Mark))
+    elabCommand (← `(end))
+    elabCommand (← `(section))
+    elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+    elabCommand (← `(#synth Mark))) : CommandElabM Unit) |>.run (← read) |>.run copy |>.toBaseIO
+  set { z with messages := s.messages }
+  elabCommand (← `(#synth Mark))
+end
+
+/--
+info: one
+---
+info: two
+-/
+#guard_msgs in
+run_cmd do
+  let base ← get
+  let a ← withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    get
+  elabCommand (← `(section A))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  let b ← get
+  set a
+  elabCommand (← `(#synth Mark))
+  set { b with messages := (← get).messages }
+  elabCommand (← `(#synth Mark))
+  set { base with messages := (← get).messages }
+
+/--
+info: one
+---
+info: two
+---
+info: one
+-/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    elabCommand (← `(section))
+    elabCommand (← `(#synth Mark))
+    elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+    elabCommand (← `(#synth Mark))
+    elabCommand (← `(end))
+    elabCommand (← `(#synth Mark))
+
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(section))
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    let s ← get
+    elabCommand (← `(end))
+    set s
+    elabCommand (← `(#synth Mark))
+    elabCommand (← `(end))
+
+section
+attribute [local instance] one
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  let s ← get
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  elabCommand (← `(section))
+  set { s with scopes := (← get).scopes }
+  elabCommand (← `(#synth Mark))
+  set { s with messages := (← get).messages }
+end

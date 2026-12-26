@@ -3142,7 +3142,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     state::resume_command(rt, outer);
     // The scopes the elaborator leaves are the caller's.
     let scopes = super::scopes::all(rt);
-    super::scopes::leave_state(rt, csref, caller_scopes, scopes.as_ref().ok());
+    super::scopes::leave_state(rt, csref, caller_scopes);
     rt.elab().resume_declaration(outer_declaration);
     let (scopes, set) = match scopes {
         Ok(l) => (Ok(()), Some(l)),
@@ -3191,7 +3191,7 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
     if let Err(e) = super::scopes::set_native(rt, state.borrow().scopes())? {
         return Ok(Err(e));
     }
-    super::scopes::follow_command(rt, csref);
+    super::scopes::follow(rt, env.borrow());
     drop(state);
     let opts = command_options(rt, csref)?;
     let consts0 = rt.elab().effects.consts.len();

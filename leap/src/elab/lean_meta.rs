@@ -4013,7 +4013,7 @@ impl<C: Core> Meta<C> {
                 if let Err(error) = applied {
                     return failed(rt, scope_frame, error);
                 }
-                scopes::follow_final(rt, &scope_frame, env1, scopes);
+                scopes::follow(rt, env1);
                 // A command of the file's: the scopes it leaves are the parser's. Commands Lean code runs leave
                 // theirs to their caller.
                 if rt.host.forward_depth == 0 {

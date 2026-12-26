@@ -134,63 +134,15 @@ fn install<C: Core>(elab: &mut Elab<C>, stack: Stack) {
 pub(super) struct Opened {
     /// Each with the local entries of all environments that have it, those of the selected one visible.
     scopes: rustc_hash::FxHashMap<u64, Shared<Scope>>,
-    /// The command states that Lean code runs commands on.
-    states: Vec<StateDepth>,
-    /// The scopes that Lean code opened itself (`addScope`), which `EnvironmentScopes` has no record of.
-    lean: Vec<LeanOpened>,
 }
 
-struct StateDepth {
-    state: Obj<StRef<lean::CommandState>>,
-    /// The outermost scope of its list: a copy of a state has it too.
-    outermost: Option<Obj<lean::CommandScope>>,
-    /// How many scopes its environments have that its lists don't: a state that `liftCommandElabM` makes has a list of
-    /// one scope, in the environment of the code that calls it.
-    around: usize,
-}
-
-/// A command state with its list of scopes.
-struct StateList<'a> {
-    /// The state's address, which `StateDepth` holds on to.
-    state: usize,
-    around: usize,
-    list: Ref<'a, List<lean::CommandScope>>,
-}
-
-struct LeanOpened {
-    /// The address of the command state.
-    state: usize,
-    /// The scopes of the environment around them.
-    within: Vec<u64>,
-    /// Lean's object of its header. A change of the scope keeps it (`modifyScope`), and a command that Lean code runs
-    /// leaves one of its own (`to_lean`), which no other scope has.
-    header: Obj<Str>,
-    opening: u64,
-}
-
-/// The scopes open in the environment `env`, outermost first: that of the file, then those that are on record.
-fn openings<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> Vec<u64> {
-    let on_record = if rt.elab().environment_scopes.is_unchanged() {
-        rt.elab().environment_scopes.openings(&|_| None)
-    } else {
-        let seen: rustc_hash::FxHashMap<_, _> = super::env::layers_seen_by(rt, env).into_iter().flatten().collect();
-        rt.elab().environment_scopes.openings(&|layer| seen.get(&layer).copied())
-    };
-    std::iter::once(0).chain(on_record.open).collect()
-}
-
-/// How many scopes the environments of `state` have that its lists don't. A state seen first is a copy of one that is
-/// known, or has one scope of its own and those that Lean code opened in it since.
-fn around<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean::CommandState>>) -> usize {
-    if let Some(known) = rt.host.opened.states.iter().find(|s| s.state.borrow().same(state)) { return known.around; }
-    let now = state.get_owned();
-    let outermost = now.borrow().scopes().iter().last().map(Ref::to_owned);
-    let open = openings(rt, now.borrow().env()).len();
-    let of_copied = outermost.as_ref().and_then(|scope| rt.host.opened.states.iter()
-        .find(|s| s.outermost.as_ref().is_some_and(|o| o.borrow().same(scope.borrow()))).map(|s| s.around));
-    let around = of_copied.unwrap_or(open.saturating_sub(1));
-    rt.host.opened.states.push(StateDepth { state: state.to_owned(), outermost, around });
-    around
+/// Which of the scopes open in an environment a native stack has.
+enum Innermost {
+    /// The innermost ones. Its list can have more scopes than the environment: Lean code changes them separately.
+    Environments,
+    /// Those from the stack's own innermost one, if the environment has it. Lean code that opened others in it since
+    /// has no native scopes of them, and Lean's environment says what they add.
+    Own,
 }
 
 /// Keep the native scopes as they are now, before the native stack becomes another one.
@@ -204,38 +156,31 @@ pub(super) fn keep<C: Core>(rt: &mut Rt<H<C>>) {
     scopes.insert(opening, current);
 }
 
-/// Give the native stack the scopes open in the environment `env`, for the innermost ones first: which they are and their
-/// local entries. The innermost scopes of `lists` that the environment doesn't have are those that Lean code opened itself.
-/// The native stack of the code that opened them doesn't have them either, and Lean's environment says what they add.
-fn follow_environment<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, lists: Option<StateList<'_>>) {
-    let mut open = openings(rt, env);
-    let native = rt.elab().command.scopes.len() + 1;
-    let mut not_native = 0;
-    if let Some(StateList { state, around, list }) = lists {
-        let listed = list.iter().count();
-        not_native = listed.saturating_sub(native);
-        let more = (listed + around).saturating_sub(open.len());
-        let headers: Vec<Obj<Str>> = list.iter().take(more).map(|s| s.header().to_owned()).collect();
-        for header in headers.into_iter().rev() {
-            open.push(lean_opened(rt, state, &open, header));
-        }
-    }
+/// Give the native stack the scopes open in the environment `env`: which they are and their local entries.
+fn follow_environment<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, innermost: Innermost) {
+    let open = super::env::open_scopes(rt, env);
     let visibility: rustc_hash::FxHashMap<_, _> = super::env::record_layer_visibility(rt).into_iter().collect();
     let (mut current, mut outer, mut outermost) = stack(rt.elab());
+    let own = outer.last().map_or(outermost, |o| o.opening);
+    let len = match innermost {
+        Innermost::Environments => open.len(),
+        Innermost::Own => open.iter().rposition(|&o| o == own).map_or(open.len(), |i| i + 1),
+    };
     let scopes = &rt.host.opened.scopes;
-    let entries = |scope: &mut Shared<Scope>, opening: u64| {
-        let Some(kept) = scopes.get(&opening) else { return };
+    let entries = |scope: &mut Shared<Scope>, at: usize| {
+        // One that no command ran in yet starts with the entries of the scope around it.
+        let Some(kept) = open[..=at].iter().rev().find_map(|opening| scopes.get(opening)) else { return };
         if Shared::ptr_eq(scope, kept) { return; }
         scope.take_local_entries(kept);
         scope.select_layers(&|layer| visibility.get(&layer).copied());
     };
-    let mut open = open.into_iter().rev().skip(not_native);
-    if let Some(opening) = open.next() { entries(&mut current, opening); set_opening(&mut outer, &mut outermost, 0, opening); }
-    for i in 0..outer.len() {
-        let Some(opening) = open.next() else { break };
-        let at = outer.len() - 1 - i;
-        entries(&mut outer[at].saved, opening);
-        set_opening(&mut outer, &mut outermost, i + 1, opening);
+    let mut at = (0..len).rev();
+    if let Some(i) = at.next() { entries(&mut current, i); set_opening(&mut outer, &mut outermost, 0, open[i]); }
+    for depth in 0..outer.len() {
+        let Some(i) = at.next() else { break };
+        let saved = outer.len() - 1 - depth;
+        entries(&mut outer[saved].saved, i);
+        set_opening(&mut outer, &mut outermost, depth + 1, open[i]);
     }
     let e = rt.elab();
     install(e, (current, outer, outermost));
@@ -247,29 +192,6 @@ fn set_opening(outer: &mut Shared<Vec<OuterScope>>, outermost: &mut u64, depth: 
     match outer.len().checked_sub(depth + 1) {
         Some(at) => if outer[at].opening != opening { outer[at].opening = opening; },
         None => *outermost = opening,
-    }
-}
-
-/// What the scope `header` is that Lean code opened itself in `state`, in an environment with the scopes `within`. It
-/// starts with the local entries of the innermost of those.
-fn lean_opened<C: Core>(rt: &mut Rt<H<C>>, state: usize, within: &[u64], header: Obj<Str>) -> u64 {
-    let known = rt.host.opened.lean.iter()
-        .find(|l| l.state == state && l.within == within && l.header.borrow().same(header.borrow()));
-    if let Some(known) = known { return known.opening; }
-    let opening = rt.elab().alloc_scope_id();
-    let opened = &mut rt.host.opened;
-    if let Some(around) = within.last().and_then(|w| opened.scopes.get(w)).cloned() { opened.scopes.insert(opening, around); }
-    opened.lean.push(LeanOpened { state, within: within.to_vec(), header, opening });
-    opening
-}
-
-/// The scopes that Lean code opened have other objects in `list`, which was made of the native stack.
-fn renew<C: Core>(rt: &mut Rt<H<C>>, list: Ref<'_, List<lean::CommandScope>>) {
-    if rt.host.opened.lean.is_empty() { return; }
-    let (_, outer, outermost) = stack(rt.elab());
-    let openings = outer.iter().rev().map(|o| o.opening).chain(std::iter::once(outermost));
-    for (scope, opening) in list.iter().zip(openings) {
-        if let Some(l) = rt.host.opened.lean.iter_mut().find(|l| l.opening == opening) { l.header = scope.header().to_owned(); }
     }
 }
 
@@ -298,33 +220,22 @@ pub(super) fn enter_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean:
     Caller { stack, lists, on_own_state }
 }
 
-/// The native scopes that `set_native` made of the list of `state` are those of its environment.
-pub(super) fn follow_command<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean::CommandState>>) {
-    let around = around(rt, state);
-    let now = state.get_owned();
-    follow_environment(rt, now.borrow().env(), Some(StateList { state: state.addr(), around, list: now.borrow().scopes() }));
+/// The native scopes that `set_native` made of a command state's list are those of its environment `env`.
+pub(super) fn follow<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) {
+    follow_environment(rt, env, Innermost::Environments);
 }
 
-/// Return to the scopes around the command from those that it left, `list` in `state`: what the command changed in the
+/// Return to the scopes around the command from those that it left in `state`: what the command changed in the
 /// environment is in force where the state's code goes on.
-pub(super) fn leave_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean::CommandState>>, caller: Caller, list: Option<&Obj<List<lean::CommandScope>>>) {
+pub(super) fn leave_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean::CommandState>>, caller: Caller) {
     keep(rt);
-    if let Some(list) = list { renew(rt, list.borrow()); }
     let Caller { stack, lists, on_own_state } = caller;
     let e = rt.elab();
     e.environment_scopes.on_own_state = on_own_state;
     install(e, stack);
     rt.host.outer_scopes = lists;
-    let around = around(rt, state);
     let now = state.get_owned();
-    let list = list.map_or_else(|| now.borrow().scopes().to_owned(), Obj::clone);
-    follow_environment(rt, now.borrow().env(), Some(StateList { state: state.addr(), around, list: list.borrow() }));
-}
-
-/// The native scopes that `set_native` made of `list`, which the Lean command of `frame` left, are those of the
-/// environment `env` that it left.
-pub(super) fn follow_final<C: Core>(rt: &mut Rt<H<C>>, frame: &CommandFrame, env: Ref<'_>, list: Ref<'_, List<lean::CommandScope>>) {
-    follow_environment(rt, env, frame.depth.map(|(state, around)| StateList { state, around, list }));
+    follow_environment(rt, now.borrow().env(), Innermost::Own);
 }
 
 /// Forget the scopes of a top-level command that ended.
@@ -363,8 +274,6 @@ pub(super) struct CommandFrame {
     elaborator: Option<Obj>,
     /// The state of the command, whose scopes are the native ones.
     state: Option<Obj<StRef<lean::CommandState>>>,
-    /// Its address and `StateDepth::around`, also once the command ran.
-    depth: Option<(usize, usize)>,
 }
 
 /// The command elaborator `elaborator` for the command frame about to run: a closure that finds the state the frame
@@ -381,12 +290,6 @@ pub(super) fn start_elaborator<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<
     let frame = rt.host.scope_frame.as_mut()?;
     let elaborator = frame.elaborator.take()?;
     frame.state = Some(state.to_owned());
-    // The state has the native scopes.
-    let now = state.get_owned();
-    let around = openings(rt, now.borrow().env()).len().saturating_sub(rt.elab().command.scopes.len() + 1);
-    let outermost = now.borrow().scopes().iter().last().map(Ref::to_owned);
-    rt.host.opened.states.push(StateDepth { state: state.to_owned(), outermost, around });
-    rt.host.scope_frame.as_mut().expect("a command frame").depth = Some((state.addr(), around));
     Some(elaborator)
 }
 
@@ -405,7 +308,7 @@ impl CommandFrame {
         let Some(stack) = self.original else { return };
         keep(rt);
         install(rt.elab(), stack);
-        follow_environment(rt, env, None);
+        follow(rt, env);
     }
 }
 
