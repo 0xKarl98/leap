@@ -8461,7 +8461,7 @@ fn verbose_builds_tell_lakes_lean_commands() {
             for line in text.lines() {
                 if let Some((icon, rest)) = line.split_once(" [") {
                     let row = rest.split_once("] ").map_or(rest, |(_, row)| row).split(" (").next().unwrap();
-                    module = ["Built ", "Replayed ", "Building "].iter().any(|verb| row.starts_with(verb)) && !row.contains(':');
+                    module = ["Built ", "Replayed ", "Building ", "Replaying "].iter().any(|verb| row.starts_with(verb)) && !row.contains(':');
                     if module { jobs.push(format!("{icon} {row}")); }
                 } else if line.starts_with("Build ") || line.starts_with("Some ") {
                     module = false;
@@ -8474,7 +8474,7 @@ fn verbose_builds_tell_lakes_lean_commands() {
             (out.status.success(), jobs)
         };
         let fresh = build(&["-v"]);
-        let runs = [build(&["-v"]), build(&["--log-level=trace"]), build(&[]), build(&["--fail-level=trace"])];
+        let runs = [build(&["-v"]), build(&["--log-level=trace"]), build(&[]), build(&["--fail-level=trace"]), build(&["--fail-level=info"])];
         std::iter::once(fresh).chain(runs).collect::<Vec<_>>()
     };
     let stock = commands("stock");

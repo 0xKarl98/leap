@@ -9030,13 +9030,20 @@ fn emit_status_row_ref_to_writers(
     };
     let mut failed: Vec<String> = row_failed.then(|| m.to_owned()).into_iter().collect();
     let label = if m == EXTERNAL_MODULE { file_of(m) } else { m.to_owned() };
-    let header = match status {
-        Some("built") if cached && !has_output => format!("{icon} {progress} Cached {label}"),
-        Some("built") if cached && !has_error => format!("{icon} {progress} Replayed {label}"),
-        Some("built") if !has_error && row.olean => format!("{icon} {progress} Converted {label}{elapsed}"),
-        Some("built") if !has_error => format!("{icon} {progress} Built {label}{elapsed}"),
-        _ => format!("✖ {progress} Building {label}{elapsed}"),
+    // Lake's words are past for a job that succeeded and present for one that its log fails (`--wfail`).
+    let (icon, verb) = match status {
+        Some("built") if !has_error => (icon, match (cached, row_failed) {
+            (true, _) if !has_output => "Cached",
+            (true, false) => "Replayed",
+            (true, true) => "Replaying",
+            (false, false) if row.olean => "Converted",
+            (false, true) if row.olean => "Converting",
+            (false, false) => "Built",
+            (false, true) => "Building",
+        }),
+        _ => ('✖', "Building"),
     };
+    let header = format!("{icon} {progress} {verb} {label}{elapsed}");
     let styled_header = format_status_header(&header, cfg.use_ansi, row_failed, has_output, max_lv);
     if cfg.use_ansi && !has_output {
         write!(w, "{ANSI_CLEAR_LINE}{styled_header}").expect("write the build's log");
@@ -18547,6 +18554,6 @@ package dep
         let trace_level = |opts: &mut super::CliOptions| opts.out_level = Some(super::LogLevel::Trace);
         assert_eq!(told(&trace_level, replayed()).0, ["ℹ [1/1] Replayed App.Bad", "trace", info]);
         let (lines, failed) = told(&|opts: &mut super::CliOptions| opts.fail_level = super::LogLevel::Trace, built());
-        assert_eq!((lines[1..].to_vec(), failed), (vec!["trace".to_owned(), info.to_owned()], vec!["App.Bad".to_owned()]));
+        assert_eq!((lines, failed), (["ℹ [1/1] Building App.Bad", "trace", info].map(str::to_owned).to_vec(), vec!["App.Bad".to_owned()]));
     }
 }
