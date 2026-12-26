@@ -1,3 +1,6 @@
+-- leap runs a program that can load native code in its launcher, not as a native executable.
+import Lean.LoadDynlib
+
 partial def answer (input output : IO.FS.Stream) : IO Unit := do
   let line ← input.getLine
   unless line.isEmpty do
