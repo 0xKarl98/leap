@@ -123,6 +123,18 @@ impl<C: Core> Host for ElabHost<'_, C> {
         let info = self.e.enter_parent_decl_info_context();
         (quot, info, decl)
     }
+    fn take_decl_context(&mut self, name: Name) {
+        let (base, scopes) = self.e.split_macro_scopes(name);
+        let names = &mut self.e.m.st().names;
+        let id = if names.display(names.root(base)) == "_root_" { name } else {
+            let short = names.last_str(base).expect("a parser definition's name").to_string();
+            let short = names.str(Name::ANON, &short);
+            self.e.review(short, scopes)
+        };
+        let hint = crate::elab::hygiene::names_hash(&self.e.m.st_ref().names, &[id]);
+        let outer = self.e.enter_decl_quot_context(hint);
+        self.e.leave_decl_quot_context(outer);
+    }
     fn leave_decl_context(&mut self, (outer, info, decl): Self::DeclContext) {
         let _ = self.e.leave_parent_decl_info_context(info, decl);
         self.e.leave_decl_quot_context(outer);
