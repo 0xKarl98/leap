@@ -339,17 +339,18 @@ for how in drop-nodes extra-file sealed-extra-file other-set-file; do
   leap build Root > "$work/snapshot-$how.log" 2>&1 || { cat "$work/snapshot-$how.log" >&2; fail "snapshot-$how: the build without the snapshot failed"; }
   untamper
 done
-# 1e. A parser import plan of junk under its own name: the snapshot installs, and the build makes the plan again rather
-# than abort on it.
+# 1e. A parser import plan of junk under its own name: the snapshot installs, and the get, which leaves the set ready,
+# makes the plan again rather than abort on it.
 settle
 tamper junk-parser-plan
 consumer snapshot-junk-parser-plan
 ! grep -q "warning: the leap cache: dep: .*the snapshot: " "$work/snapshot-junk-parser-plan-get.log" \
   || { cat "$work/snapshot-junk-parser-plan-get.log" >&2; fail "junk-parser-plan: a get refused the snapshot"; }
-plan=$(grep -lx junk "$HOME"/.cache/leap/snapshots/*/parser-plan-*.bin || true)
-[ -n "$plan" ] || fail "junk-parser-plan: the get did not install the plan as the pack holds it"
-leap build Root > "$work/snapshot-junk-parser-plan.log" 2>&1 || { cat "$work/snapshot-junk-parser-plan.log" >&2; fail "junk-parser-plan: the build over a junk parser plan failed"; }
-[ "$(head -c 8 "$plan")" = LEAPEXP1 ] || fail "junk-parser-plan: the build did not make the plan again"
+plans=$(ls "$HOME"/.cache/leap/snapshots/*/parser-plan-*.bin) || fail "junk-parser-plan: the get left no parser plan"
+for plan in $plans; do
+  [ "$(head -c 8 "$plan")" = LEAPEXP1 ] || fail "junk-parser-plan: the get did not make the plan again"
+done
+leap build Root > "$work/snapshot-junk-parser-plan.log" 2>&1 || { cat "$work/snapshot-junk-parser-plan.log" >&2; fail "junk-parser-plan: the build after it failed"; }
 untamper
 
 # 2. No image, the server down: the kernel replays the dependencies' sections, whose modules build from source.
