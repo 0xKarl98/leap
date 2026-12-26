@@ -2176,7 +2176,7 @@ impl Exts {
 
     fn set_scope_changes(&mut self, version: &Obj, changes: ScopeChanges) {
         if changes.is_none() { return; }
-        let index = version.borrow().external::<Version>().expect("a new version").index;
+        let index = exts_version(version.borrow()).expect("a new version");
         self.version_changes[index - 1] = changes;
     }
 
@@ -16483,7 +16483,7 @@ fn modify_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Obj, f: Obj) -> 
     let s = match s { Some(s) => s, None => state(rt, ext, v)? };
     let witness = rt.host.has_elab() && scope_witness(rt)? == Some(ext_idx(ext));
     let before = witness.then(|| scope_depth(s.ref_handle()));
-    let s2 = {
+    let s2: Obj = {
         let _callback = super::meters::pause();
         rt.apply_obj(f, [s.into_obj()])?
     };
