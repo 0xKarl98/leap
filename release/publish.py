@@ -184,9 +184,17 @@ def check(release: Release) -> None:
         kits = json.loads((build / "metadata.json").read_text()).get("executableKits", {})
         if set(kits) != set(release.patches):
             raise Refused(f"{build}'s compiler kits do not match {release.patches}")
+        listed = git("ls-tree", "-r", "--full-tree", "--name-only", release.revision).splitlines()
+
+        def digests(texts: dict[str, str]) -> dict[str, str]:
+            """The SHA-256 by place of TEXTS, files of the release's commit."""
+            return {place: hashlib.sha256(subprocess.run(["git", "-C", str(HERE), "cat-file", "blob", f"{release.revision}:{f}"], stdout=subprocess.PIPE,
+                                                         check=True).stdout).hexdigest() for place, f in texts.items()}
         for patch, kit in zip(release.patches, names, strict=True):
             if sha256(build / kit) != kits[patch].get("sha256") or not re.fullmatch("[0-9a-f]{64}", kits[patch].get("abi", "")):
                 raise Refused(f"{build}'s metadata.json does not match {kit}")
+            if lacks := licenses.kit_wrong(build / kit, digests(licenses.kit_pinned(listed))):
+                raise Refused(f"{build / kit} lacks license texts, or has others than its commit: {', '.join(lacks)}")
         with tarfile.open(archive) as tar:
             inside = tar.extractfile(f"{name}/metadata.json")
             if inside is None or json.loads(inside.read()) != json.loads((build / "metadata.json").read_text()):
@@ -197,10 +205,7 @@ def check(release: Release) -> None:
                 packed = tar.extractfile(f"{name}/bin/{binary}")
                 if packed is None or hashlib.sha256(packed.read()).hexdigest() != recorded.get(binary, {}).get("sha256"):
                     raise Refused(f"{build}'s build.json is not of its tarball's {binary}")
-            texts = licenses.pinned(git("ls-tree", "-r", "--full-tree", "--name-only", release.revision).splitlines())
-            commit = {place: hashlib.sha256(subprocess.run(["git", "-C", str(HERE), "cat-file", "blob", f"{release.revision}:{f}"], stdout=subprocess.PIPE,
-                                                           check=True).stdout).hexdigest() for place, f in texts.items()}
-            if lacks := licenses.wrong(tar, name, record.get("licenses", {}), commit):
+            if lacks := licenses.wrong(tar, name, record.get("licenses", {}), digests(licenses.pinned(listed))):
                 raise Refused(f"{archive} lacks license texts, or has others than its build's record and commit: {', '.join(lacks)}")
         info = record.get("debug", {})
         if (info.get("sha256") != digest or info.get("size") != debug.stat().st_size or
