@@ -1,6 +1,6 @@
 # Third-party software in this kit
 
-The kit has the C compiler, linker, headers and libraries with which leap builds native executables. They are stock Lean's, byte for byte, from its toolchain of the same version, but for `bin/llvm-nm`, which is Rust's. leap links none of them into itself.
+The kit has the C compiler, linker, headers and libraries with which leap builds native executables. They are stock Lean's, byte for byte, from its toolchain of the same version, but for `bin/llvm-nm`, which is Rust's.
 
 | What | Files | License | License text |
 |---|---|---|---|
@@ -13,7 +13,7 @@ The kit has the C compiler, linker, headers and libraries with which leap builds
 | libuv | `lib/libuv.a` | MIT and others | `libuv/` |
 | zlib 1.2.11 | `lib/libz*` | Zlib | `zlib.txt` |
 
-An executable built with the kit contains parts of these libraries. The GCC Runtime Library Exception lets it be under any license. If it contains GNU MP, the LGPL applies to that part: whoever gets the executable must be able to link it again with a changed GNU MP.
+An executable built with the kit contains parts of some of these libraries, or loads them, and each keeps its own license there. For the runtime libraries of GCC, the GCC Runtime Library Exception says when code compiled with them can be under a license of one's choice. For GNU MP and the GNU C Library, the LGPL says what whoever passes the executable on has to give along, among it what is needed to link it again with a changed version of the library.
 
 ## Source code of the GNU libraries
 
@@ -23,4 +23,12 @@ leap changes none of them. Their source code can be downloaded, at no charge, fr
 - The GNU C Library: <https://ftp.gnu.org/gnu/glibc/glibc-2.26.tar.xz> (x86-64), <https://ftp.gnu.org/gnu/glibc/glibc-2.27.tar.xz> (aarch64)
 - GCC: <https://ftp.gnu.org/gnu/gcc/gcc-7.3.0/gcc-7.3.0.tar.xz> (x86-64), <https://ftp.gnu.org/gnu/gcc/gcc-7.4.0/gcc-7.4.0.tar.xz> (aarch64)
 
-Lean builds them by the recipes, with the patches, of Nixpkgs 18.03 (x86-64, <https://releases.nixos.org/nixos/18.03/nixos-18.03.133402.cb0e20d6db9/nixexprs.tar.xz>) and 19.03 (aarch64, <https://releases.nixos.org/nixos/19.03/nixos-19.03.173691.34c7eb7545d/nixexprs.tar.xz>), as `flake.nix` in <https://github.com/leanprover/lean4> says.
+Lean's own release has built them from these, with patches, by recipes that its repository pins. In the tag of the kit's Lean version (`patch` in `../identity.json`, `X.Y.Z` here) these are:
+
+- <https://github.com/leanprover/lean4/blob/vX.Y.Z/flake.nix>, with the versions and changes for each library, GNU MP's among them, and <https://github.com/leanprover/lean4/blob/vX.Y.Z/flake.lock>, with the exact Nixpkgs releases
+- <https://github.com/leanprover/lean4/blob/vX.Y.Z/script/prepare-llvm-linux.sh>, which takes the libraries over into Lean's toolchain
+
+The Nixpkgs releases have the patches and build instructions, or the addresses from which they fetch patches:
+
+- For the GNU C Library, GCC and the build of GNU MP: Nixpkgs 18.03 on x86-64 (<https://releases.nixos.org/nixos/18.03/nixos-18.03.133402.cb0e20d6db9/nixexprs.tar.xz>) and 19.03 on aarch64 (<https://releases.nixos.org/nixos/19.03/nixos-19.03.173691.34c7eb7545d/nixexprs.tar.xz>)
+- For GNU MP's source: Nixpkgs unstable of commit 88d3861acdd3 (<https://releases.nixos.org/nixos/unstable/nixos-26.05pre931542.88d3861acdd3/nixexprs.tar.xz>)
