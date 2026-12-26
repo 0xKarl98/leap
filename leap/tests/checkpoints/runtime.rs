@@ -1560,7 +1560,26 @@ fn lean_patch_version_selection_and_cache_isolation() {
     let newest = *patches.last().unwrap();
     let fixture = Project::temporary("lean-patches");
     let root = &fixture.0;
-    let (leap, leap_home, elan) = leap_install(root);
+    let (leap, leap_home, real_elan) = leap_install(root);
+    // Provide a directory entry for every supported patch even on machines without the newest stock toolchain installed.
+    let elan = root.join("elan");
+    let elan_tc = elan.join("toolchains");
+    fs::create_dir_all(&elan_tc).unwrap();
+    for extra in ["bin", "settings.toml"] {
+        let src = real_elan.join(extra);
+        if src.exists() {
+            std::os::unix::fs::symlink(&src, elan.join(extra)).unwrap();
+        }
+    }
+    for patch in patches {
+        let name = format!("leanprover--lean4---v{}", patch.version);
+        let stock = real_elan.join("toolchains").join(&name);
+        if stock.is_dir() {
+            std::os::unix::fs::symlink(&stock, elan_tc.join(&name)).unwrap();
+        } else {
+            fs::create_dir_all(elan_tc.join(&name)).unwrap();
+        }
+    }
     let src = "\
 import Lean
 #eval IO.println s!\"ELAB:{Lean.versionString}:{Lean.githash}:{Lean.openSSLVersion}:{Lean.openSSLLinkedVersion}\"
@@ -2276,20 +2295,27 @@ fn lean_githash_and_lake_env_match_stock() {
             .collect()
     };
 
-    // 1. `lean --githash` / `-g` and `lake env lean --githash` / `-g`.
+    // 1. `lean --githash` / `-g` and `lake env lean --githash` / `-g`:
+    //    unpinned directories use the default (newest) patch; directories pinned to `LEAN_TOOLCHAIN` match stock.
     let stock_gh = run(&stock_lean, root, &["--githash"], false, &[]);
     assert!(stock_gh.status.success());
     let expected_gh = String::from_utf8_lossy(&stock_gh.stdout).into_owned();
     assert!(!expected_gh.trim().is_empty());
-    for (bin, args) in [
-        (&leap_lean, &["--githash"][..]),
-        (&leap_lean, &["-g"][..]),
-        (&leap_lake, &["env", "lean", "--githash"][..]),
-        (&leap_lake, &["env", "lean", "-g"][..]),
-    ] {
-        let out = run(bin, root, args, true, &[]);
-        assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_gh, "{args:?} mismatch");
+    let default_gh = format!("{}\n", lean_rt::patches::default_patch().githash);
+    let pinned_dir = root.join("pinned");
+    fs::create_dir_all(&pinned_dir).unwrap();
+    fs::write(pinned_dir.join("lean-toolchain"), format!("{}\n", env!("LEAN_TOOLCHAIN"))).unwrap();
+    for (dir, want) in [(root.as_path(), default_gh.as_str()), (pinned_dir.as_path(), expected_gh.as_str())] {
+        for (bin, args) in [
+            (&leap_lean, &["--githash"][..]),
+            (&leap_lean, &["-g"][..]),
+            (&leap_lake, &["env", "lean", "--githash"][..]),
+            (&leap_lake, &["env", "lean", "-g"][..]),
+        ] {
+            let out = run(bin, dir, args, true, &[]);
+            assert!(out.status.success(), "{args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{args:?} mismatch in {}", dir.display());
+        }
     }
 
     // 2. `lake env` outside a Lake workspace (no command + `printenv LEAN_GITHASH`).
@@ -2307,7 +2333,7 @@ fn lean_githash_and_lake_env_match_stock() {
     fn get<'a>(rows: &'a [(String, String)], k: &str) -> &'a str {
         rows.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap()
     }
-    assert_eq!(get(&leap_base, "LEAN_GITHASH"), expected_gh.trim());
+    assert_eq!(get(&leap_base, "LEAN_GITHASH"), default_gh.trim());
     assert_eq!(get(&leap_base, "LEAN_SYSROOT"), leap_tc.to_str().unwrap());
     assert_eq!(get(&leap_base, "LAKE_HOME"), leap_tc.to_str().unwrap());
     assert_eq!(get(&leap_base, "LEAN"), leap_lean.to_str().unwrap());
