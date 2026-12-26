@@ -559,3 +559,22 @@ run_cmd do
   elabCommand (← `(#synth Mark))
   set { s with messages := (← get).messages }
 end
+
+/-! A section that a command opens and leaves open is open in the environment alone. The next `end` closes that one there, so
+the local instances of the section around it last until another `end`. -/
+
+section
+attribute [local instance] one
+run_meta liftCommandElabM (elabCommand (← `(section)))
+end
+/-- info: one -/
+#guard_msgs in #synth Mark
+
+elab "open_section" : tactic => do liftCommandElabM (elabCommand (← `(section)))
+
+section
+def opensSection : Nat := by open_section; exact 1
+end
+/-- info: one -/
+#guard_msgs in #synth Mark
+example : Mark := inferInstance
