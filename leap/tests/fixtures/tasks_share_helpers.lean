@@ -61,9 +61,9 @@ elab "leaving " a:term:max b:term:max : term <= ty => do
   setEnv env
   return e
 
-def shared (k : Nat) : Nat :=
+@[nospecialize] def shared (k : Nat) : Nat :=
   sharing (match k with | 61 => 10 | n => n) (match (0 : Nat) with | 61 => 1 | n => n) (match (61 : Nat) with | 61 => 2 | n => n)
-def left (k : Nat) : Nat := leaving (match k with | 71 => 10 | n => n) (match (0 : Nat) with | 71 => 1 | n => n)
+@[never_extract] def left (k : Nat) : Nat := leaving (match k with | 71 => 10 | n => n) (match (0 : Nat) with | 71 => 1 | n => n)
 def leftAgain (k : Nat) : Nat :=
   leaving (match k with | 81 => 20 | n => n) (match (0 : Nat) with | 81 => 1 | n => n) + match k with | 81 => 1 | n => n
 own_matchers shared left leftAgain
@@ -113,3 +113,34 @@ run_cmd do
 /-- info: (42, 3) -/
 #guard_msgs in
 #eval (backed 102, backed 3)
+
+/-! The attributes of a definition, and what Lean code does after a command, run once its helpers are the module's: they
+are not published again. -/
+@[nospecialize] def withHandler (k : Nat) : Nat := working (match k with | 111 => 10 | n => n)
+@[never_extract] def withTag (k : Nat) : Nat := working (match k with | 112 => 12 | n => n)
+@[specialize] def withSpecialize (f : Nat → Nat) (k : Nat) : Nat := f (working (match k with | 113 => 13 | n => n))
+/-- info: (10, 12, 14) -/
+#guard_msgs in
+#eval (withHandler 111, withTag 112, withSpecialize Nat.succ 113)
+/-- info: fromCode : Nat → Nat -/
+#guard_msgs in
+run_cmd do
+  let d := mkIdent `fromCode
+  elabCommand (← `(@[nospecialize] def $d (k : Nat) : Nat := working (match k with | 114 => 15 | n => n)))
+  elabCommand (← `(#check $d))
+/-- info: 15 -/
+#guard_msgs in
+#eval fromCode 114
+own_matchers withHandler withTag withSpecialize fromCode
+
+macro "from_macro" : term => return Syntax.mkNatLit (working (match (115 : Nat) with | 115 => 16 | n => n))
+/-- info: 16 -/
+#guard_msgs in
+#eval from_macro
+set_option Elab.async true in
+@[simp] theorem inProof (k : Nat) : k = k := by
+  have _x : Nat := working (match k with | 116 => 17 | n => n)
+  rfl
+/-- info: 'inProof' does not depend on any axioms -/
+#guard_msgs in
+#print axioms inProof

@@ -1436,11 +1436,9 @@ impl<C: Core> Elab<C> {
         let private_proof = async_theorem && export == crate::modules::Exported::Absent;
         let main = (crate::env::Const { name, lparams: el.lparams.clone(), ty, kind, unsafe_: mods.arg(5).nargs() > 0 }, export, None, None);
         let mut consts = Vec::new();
-        let aux = self.aux_decls.take();
-        for (i, a) in aux.iter().enumerate() {
-            if i == el.aux_before {
-                consts.push(main.clone());
-            }
+        let [before, after] = self.drain_aux_decls_around(el.aux_before);
+        let main_at = before.len();
+        for a in before.iter().chain(&after) {
             let (ty, value) = (crate::env::strip_unexported_mdata(self.m.st(), a.ty), crate::env::strip_unexported_mdata(self.m.st(), a.value));
             let kind = a.const_kind(value);
             // In the exported view, a proof's nested declarations are found through their theorem. A realization
@@ -1452,9 +1450,7 @@ impl<C: Core> Elab<C> {
             };
             consts.push((crate::env::Const { name: a.name, lparams: a.lparams.clone(), ty, kind, unsafe_: a.unsafe_ }, export, a.kernel_replacement.as_deref().cloned(), a.check_limit));
         }
-        if el.aux_before >= aux.len() {
-            consts.push(main);
-        }
+        consts.insert(main_at, main);
         // A theorem elaborated on a branch of its own has there what the module published since its proof began and
         // the auxiliary declarations made on the branch, with itself.
         if let Some(start) = self.proof_branch_starts.remove(&name) && self.branch_decls.contains(&name) {

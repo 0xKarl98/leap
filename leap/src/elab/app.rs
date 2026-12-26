@@ -983,6 +983,13 @@ impl<C: Core> Elab<C> {
             .collect()
     }
 
+    /// All auxiliary declarations, to be made the module's constants with a declaration that comes after the first
+    /// `before` of them: those before it and those after it (`Elab::drain_aux_decls`).
+    pub(super) fn drain_aux_decls_around(&mut self, before: usize) -> [Vec<super::decl::AuxDecl>; 2] {
+        let after = self.drain_aux_decls(before.min(self.aux_decls.len()));
+        [self.drain_aux_decls(0), after]
+    }
+
     /// Name what a task that starts now adds from a child of the running code's name generator
     /// (`DeclNameGenerator.mkChild`), which goes on past it: tasks made one after the other have different children.
     pub(crate) fn name_as_child(&mut self, t: &mut TaskTerm) {
