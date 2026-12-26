@@ -14,8 +14,8 @@ pub(crate) type Result<T> = std::result::Result<T, crate::error::Error>;
 /// resolve in `context`, the one captured when it was declared: a panic for
 /// [`crate::synthetic::Context::LIVE`], which a check of a job never uses. A check that reaches a binary Nat
 /// operation without a native verdict in `store` stops; the operation's verdict is recorded and the declaration
-/// checked again from the start. A final heartbeat, recursion or frame-store
-/// refusal is decided by one fresh pass with ordinary inference.
+/// checked again from the start. A final limit refusal or a failure after
+/// speculation gets one fresh ordinary pass unless interrupted.
 pub(crate) fn check_declaration(
     mut t: Terms,
     env: &Environment,
@@ -59,13 +59,15 @@ pub(crate) fn check_declaration(
             None => {
                 let frames = en.budget.frames_exhausted();
                 (t, store) = en.into_parts();
-                if first_pass.is_some() || !r.as_ref().is_err_and(|e| retry_limit(e, frames)) {
+                // Even a successful earlier probe may have cached enough
+                // reductions to reach a hard error on a discarded argument.
+                if first_pass.is_some() || !r.as_ref().is_err_and(|e| {
+                    retry_limit(e, frames) || (store.speculative && !matches!(e.exception(), KernelException::Interrupted))
+                }) {
                     break r;
                 }
 
-                // Skipping an inference can leave a descendant to be checked
-                // deeper later. Even an earlier job may have changed the store.
-                // Decide a limit refusal once with ordinary inference, the
+                // Decide the refusal once with ordinary inference, the
                 // original limits and only the image's native verdicts.
                 drop(r);
                 first_pass = Some(store.size());
