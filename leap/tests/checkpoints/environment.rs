@@ -1743,14 +1743,15 @@ fn lean_runs_over_the_builds_that_are_there() {
         }
     }
     fs::create_dir_all(dir.join(".lake/build/lib/lean/Lake")).unwrap();
-    for bin in [&stock, &leap] {
+    let refused = [&stock, &leap].map(|bin| {
         for name in ["OfLake", "Above"] {
             let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]);
             assert!(code == Some(1) && out.is_empty(), "{bin:?} {name}: {code:?}\n{out}\n{err}");
         }
-        let (code, out, err) = run(bin, &["env", "lean", "--run", "Static.lean"]);
-        assert!(code == Some(1) && !out.contains('5'), "{bin:?}: {code:?}\n{out}\n{err}");
-    }
+        run(bin, &["env", "lean", "--run", "Static.lean"])
+    });
+    assert!(refused[0].0 == Some(1) && refused[0].1.contains("Lake/Util/Name.olean' of module Lake.Util.Name does not exist"), "{refused:?}");
+    assert_eq!(refused[1], refused[0]);
     fs::remove_dir(dir.join(".lake/build/lib/lean/Lake")).unwrap();
     write("p/lakefile.toml", &format!("{package}[[require]]\nname = \"dep\"\npath = \"../dep\"\n"));
     // What a build imports is what it was built over, though its source has another import by now and the package is gone.
