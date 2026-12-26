@@ -12100,7 +12100,7 @@ fn run_program_core(
             &log,
         ).into());
     }
-    let (code, output) = program_exit(&out, &run_main, &dir.join("build.log"));
+    let (code, output) = program_exit(&out, &run_main, &dir.join("build.log"), io);
     let observed = std::fs::read(out.join(format!("{run_main}.observed"))).ok()
         .map(|o| serde_json::from_slice(&o)).transpose().map_err(|e| format!("parse {module} observations: {e}"))?;
     drop(temp);
@@ -12597,10 +12597,22 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
     vars
 }
 
-/// The program's exit status and its output (`--run-main`'s OUT/ROOT.run-exit and OUT/ROOT.run).
-fn program_exit(out: &Path, root: &str, log: &Path) -> (i32, Vec<u8>) {
+/// The exit status of a program run with the streams `io`, 128 plus the signal that ended it as a shell gives it, and its
+/// output (`--run-main`'s OUT/ROOT.run-exit and OUT/ROOT.run).
+fn program_exit(out: &Path, root: &str, log: &Path, io: ProgramIo) -> (i32, Vec<u8>) {
     let output = std::fs::read(out.join(format!("{root}.run"))).unwrap_or_default();
     let code = std::fs::read_to_string(out.join(format!("{root}.run-exit"))).unwrap_or_default();
+    if let Some(signal) = code.trim().strip_prefix("signal ").and_then(|signal| signal.parse::<i32>().ok()) {
+        let code = 128 + signal;
+        if io == ProgramIo::Attached {
+            // What the program told has gone to the caller, and the log is only of the build around it.
+            eprintln!("error: the program was terminated by signal {signal}");
+        } else if output.is_empty() && let Ok(text) = std::fs::read_to_string(log) {
+            let tail = extract_log_tail(&text, 20);
+            if !tail.is_empty() { eprintln!("error: {root}: terminated by signal {signal} (exit {code})\n{tail}"); }
+        }
+        return (code, output);
+    }
     let code = code.trim().parse().unwrap_or_else(|_| {
         // The runtime trapped (`trap: MESSAGE`), or the program did not run.
         let tail = std::fs::read_to_string(log)
@@ -12623,14 +12635,6 @@ fn program_exit(out: &Path, root: &str, log: &Path) -> (i32, Vec<u8>) {
         }
         1
     });
-    if code >= 128 && output.is_empty() {
-        if let Ok(text) = std::fs::read_to_string(log) {
-            let tail = extract_log_tail(&text, 20);
-            if !tail.is_empty() {
-                eprintln!("error: {root}: terminated by signal {} (exit {code})\n{tail}", code - 128);
-            }
-        }
-    }
     (code, output)
 }
 

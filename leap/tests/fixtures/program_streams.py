@@ -40,6 +40,13 @@ code = program.wait(LIMIT)
 if (out, err, code) != (b"echo: one\necho: two\nbye\n", b"ready\n", 3) or time.monotonic() - ended > LIMIT:
     sys.exit(f"{command}: {out!r}, {err!r}, exit {code}")
 
+# A high status is the program's own, not a signal's. A signal's is told in one line at most.
+for argument, codes, told in [("200", [200], [b""]), ("killed", [-9, 137], [b"", b"error: the program was terminated by signal 9\n"])]:
+    done = subprocess.run(command + [argument], stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+    out = b"" if argument == "killed" else b"bye\n"
+    if done.returncode not in codes or done.stdout != out or done.stderr not in [b"ready\n" + more for more in told]:
+        sys.exit(f"{command} {argument}: {done.stdout!r}, {done.stderr!r}, exit {done.returncode}")
+
 # In a terminal, where a program outside the foreground's process group would be stopped as it reads.
 pid, terminal = pty.fork()
 if pid == 0:

@@ -5,9 +5,12 @@ partial def answer (input output : IO.FS.Stream) : IO Unit := do
     output.flush
     answer input output
 
-def main : IO UInt32 := do
+/-- Ends with the status that the argument gives, or by a signal. -/
+def main (args : List String) : IO UInt32 := do
   IO.eprintln "ready"
+  if args == ["killed"] then
+    let _ ← IO.Process.output { cmd := "sh", args := #["-c", "kill -KILL $PPID"] }
   answer (← IO.getStdin) (← IO.getStdout)
   let _ ← IO.Process.spawn { cmd := "sleep", args := #["100"], stdin := .null, stdout := .null, stderr := .null }
   IO.println "bye"
-  return 3
+  return ((args[0]?.bind (·.toNat?)).getD 3).toUInt32
