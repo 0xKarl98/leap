@@ -2270,5 +2270,5 @@ end OuterLayerTest
 /// The definitions that `macro_rules`, `elab_rules`, `notation` and their like make have stock's macro scopes (#969).
 #[test]
 fn generated_syntax_definitions_have_stocks_scopes() {
-    check_project(&[("CompPoly", include_str!("../fixtures/generated_definition_scopes.lean"))]);
+    check_project(&[("AeneasMeta", include_str!("../fixtures/generated_definition_scopes.lean"))]);
 }
