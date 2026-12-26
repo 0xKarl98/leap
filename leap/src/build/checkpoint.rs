@@ -5563,27 +5563,21 @@ fn encode_repack_packet(const_bytes: &[u8], skip_indices: &rustc_hash::FxHashSet
     let mut local_st = crate::env::Store::empty();
     let mut memo = super::const_section::DecodeMemo::default();
     let empty_renamed = FxHashMap::default();
-    let mut safe = Vec::with_capacity(count.saturating_sub(skip_indices.len()));
-    let mut unsafe_defs = Vec::new();
+    // In the stored order, in which the module's build submitted them: the section is then the one that a fresh build makes.
+    let mut consts = Vec::with_capacity(count.saturating_sub(skip_indices.len()));
     {
         let mut sink = super::const_section::MutStoreSink { st: &mut local_st, persist: false, renamed: &empty_renamed };
         for i in 0..count {
             if skip_indices.contains(&(i as u32)) {
                 continue;
             }
-            let c = sec.decode_const(i, None, &mut sink, &mut memo);
-            if c.unsafe_ {
-                unsafe_defs.push(c);
-            } else {
-                safe.push(c);
-            }
+            consts.push(sec.decode_const(i, None, &mut sink, &mut memo));
         }
     }
-    safe.extend(unsafe_defs);
-    if safe.is_empty() {
+    if consts.is_empty() {
         return None;
     }
-    let refs: Vec<&crate::env::Const> = safe.iter().collect();
+    let refs: Vec<&crate::env::Const> = consts.iter().collect();
     let empty_env = crate::env::Env::new(Vec::new());
     let (packet, _) = super::write::Writer::transport_ordered_in(&local_st, &empty_env, &refs);
     Some(packet)
