@@ -67,9 +67,9 @@ else
   tag=$(printf '%s\n' "$versions" | awk '$3 == "active" {print $2}')
 fi
 case $tag in v[0-9]* | [0-9]*.*-[0-9]*.*) ;; *) fail "not a release tag: $tag" ;; esac
-lean=$(printf '%s\n' "$tags" | awk -v t="$tag" '$1 == t {print $2; exit}')
-[ -n "$lean" ] || fail "no release $tag in $repo/release/tags.txt"
-toolchain=leanprover--lean4---v$lean
+leans=$(printf '%s\n' "$tags" | awk -v t="$tag" '$1 == t {print $2}' | sort -V)
+[ -n "$leans" ] || fail "no release $tag in $repo/release/tags.txt"
+lean=$(printf '%s\n' "$leans" | tail -n 1)
 name=leap-$tag-linux-$arch
 # Stage on the installation filesystem. The temporary directory is private,
 # executable even with a noexec /tmp, and invisible to the toolchain selector.
@@ -128,7 +128,9 @@ dir=$home/toolchains/$lean/$tag
 links=$HOME/.cache/leap/toolchains
 mkdir -p "$links"
 link_stage=$(mktemp -d "$links/.install.XXXXXXXX")
-ln -s "$dir/toolchain" "$link_stage/toolchain"
+for patch in $leans; do
+  ln -s "$home/toolchains/$patch/$tag/toolchain" "$link_stage/$patch"
+done
 
 # Serialize the release choice, replacement and elan registration. The front
 # may hold .toolchain-install.lock while it invokes this installer.
@@ -168,7 +170,10 @@ cp "$front" "$tmp/leap"
 chmod 755 "$tmp/leap"
 
 # A reinstall holds the old directory's lock until the replacement is in place.
-if [ -d "$dir" ]; then
+if [ -L "$dir" ]; then
+  rm -f "$dir"
+  mv -T "$staged" "$dir"
+elif [ -d "$dir" ]; then
   (
     flock -xn 9 || fail "$dir is in use; retry after its commands finish"
     mv -T "$dir" "$tmp/old"
@@ -177,10 +182,26 @@ if [ -d "$dir" ]; then
 else
   mv -T "$staged" "$dir"
 fi
+# Older patch versions of a multi-patch release link into the newest patch's directory so one unpack serves all of them.
+for patch in $leans; do
+  [ "$patch" = "$lean" ] && continue
+  mkdir -p "$home/toolchains/$patch"
+  link=$home/toolchains/$patch/$tag
+  ln -s "../$lean/$tag" "$tmp/patch-$patch"
+  if [ -d "$link" ] && [ ! -L "$link" ]; then
+    (
+      flock -xn 9 || fail "$link is in use; retry after its commands finish"
+      rm -rf "$link"
+    ) 9< "$link"
+  fi
+  mv -fT "$tmp/patch-$patch" "$link"
+done
 if [ -L "$tmp/current" ]; then
   mv -fT "$tmp/current" "$home/current"
 fi
-mv -fT "$link_stage/toolchain" "$links/$toolchain"
+for patch in $leans; do
+  mv -fT "$link_stage/$patch" "$links/leanprover--lean4---v$patch"
+done
 mv -fT "$tmp/leap" "$home/bin/leap"
 mkdir -p "$home/front/bin"
 for command in leap lean lake; do

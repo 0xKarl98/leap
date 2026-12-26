@@ -9028,16 +9028,24 @@ impl<C: Core> crate::elab::Elab<C> {
 
     /// Close the scopes that Lean's scoped extensions opened from `mark` on and have open: they end with the
     /// environment of the proof's branch.
-    pub(in crate::elab) fn end_lean_scopes(&mut self, mark: usize) {
-        if !super::Meta::<C>::loaded() { return; }
-        let Some(mut meta) = super::Meta::enter(self) else { return };
+    pub(in crate::elab) fn end_lean_scopes(&mut self, mark: usize) -> crate::meta::R<()> {
+        if !super::Meta::<C>::loaded() { return Ok(()); }
+        let Some(mut meta) = super::Meta::enter(self) else { return Ok(()) };
         let rt = &mut meta.rt;
         let open = rt.host.exts.scope_log[mark..].iter().fold(0usize, |open, op| match op {
             ScopeOp::Push => open + 1,
             ScopeOp::Pop => open.saturating_sub(1),
             ScopeOp::Activate(_) | ScopeOp::DelimitsLocal(_) => open,
         });
-        for _ in 0..open { scope_op(rt, ScopeOp::Pop); }
+        let mut result = Ok(());
+        for _ in 0..open {
+            if let Err(e) = scope_op(rt, ScopeOp::Pop) {
+                result = Err(e);
+                break;
+            }
+        }
+        drop(meta);
+        result.or_else(|Trap(t)| crate::meta::err(format!("scope op: {t}")))
     }
 
     /// Register `ns` in `Lean.namespacesExt` for the active forked proof branch or realization
@@ -12483,11 +12491,13 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
     for &i in idxs {
         let s = rt.host.exts.versions[v - 1][&i].clone();
         install_state(rt, i, s, "carry")?;
-        // The carried state has already taken the journal through this version's mark.
+        // The carried state has already taken the journal through this version's mark
+        // and all scope operations through the current scope log.
         let through = rt.host.exts.version_records[v - 1].of(i);
         if let Some((_, taken)) = rt.host.exts.applied.get_mut(&i) {
             *taken = through;
         }
+        rt.host.exts.scope_seen.insert(i, rt.host.exts.scope_log.len());
         rt.host.exts.carried.insert(i);
     }
     Ok(())
@@ -12495,9 +12505,69 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
 
 /// A scope change of the current module, for every scoped extension of its environment, as Lean's `pushScope`
 /// (`section`, `namespace`), `popScope` (`end`), `activateScoped ns` (`namespace`, `open`) and `setDelimitsLocal depth`
-/// (`in`) make it: each extension's state takes it when it is next read ([`scope_catch_up`]).
-pub fn scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) {
+/// (`in`) make it: each module-base extension's state takes it when it is next read ([`scope_catch_up`]), while
+/// scoped extensions already present in an active forwarded command's `forwarded_exts` take it immediately.
+pub fn scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) -> R<()> {
+    if rt.host.exts.forwarded_exts.is_some() {
+        apply_forwarded_scope_op(rt, op)?;
+    }
     rt.host.exts.scope_log.push(op);
+    Ok(())
+}
+
+fn encode_scope_ops<C: Core>(
+    rt: &mut Rt<H<C>>,
+    pending: &[ScopeOp],
+) -> Obj<lean_rt::view::Array<lean_rt::view::Prod<lean_rt::view::Nat, lean_rt::view::Prod<lean::Name, lean_rt::view::Nat>>>> {
+    let mut ops = Vec::with_capacity(pending.len());
+    for &op in pending {
+        let (code, ns, depth) = match op {
+            ScopeOp::Push => (0, Name::ANON, 0),
+            ScopeOp::Pop => (1, Name::ANON, 0),
+            ScopeOp::Activate(ns) => (2, ns, 0),
+            ScopeOp::DelimitsLocal(depth) => (3, Name::ANON, depth),
+        };
+        let ns = super::syntax::lean_name_owned(&mut rt.host, ns);
+        let nat = Obj::<lean_rt::view::Nat>::small;
+        ops.push(Obj::pair(nat(code), Obj::pair(ns, nat(depth))));
+    }
+    Obj::<lean_rt::view::Array<_>>::array_of(ops.into_iter())
+}
+
+fn apply_forwarded_scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) -> R<()> {
+    let Some(exts) = rt.host.exts.forwarded_exts.clone() else {
+        return Ok(());
+    };
+    let from = exts_version(exts.ref_handle())?;
+    if from == 0 || from & realize::FROZEN != 0 {
+        return Ok(());
+    }
+    sync_version(rt, from)?;
+    let indices: Vec<usize> = rt.host.exts.versions[from - 1].keys().copied().collect();
+    let mut scoped = Vec::new();
+    for i in indices {
+        if let Some(ext_state) = scoped_ext(rt, i)? {
+            let ext = ext_state
+                .ref_handle()
+                .downcast::<lean::ScopedEnvExtension<Any, Any, Any>>()
+                .map_err(Trap)?
+                .to_owned();
+            scoped.push(ext);
+        }
+    }
+    if scoped.is_empty() {
+        return Ok(());
+    }
+    let ops = encode_scope_ops(rt, &[op]);
+    let module = rt.elab().module;
+    let mut env = environment(rt, module)?.into_obj();
+    for ext in scoped {
+        env = lean_rt::calls::scope_ops(rt, env, ext, ops.borrow())?;
+    }
+    let next = State::of(Env::of(env.borrow())?.exts());
+    rt.host.exts.forwarded_exts = Some(next);
+    rt.host.exts.clear_envs();
+    Ok(())
 }
 
 /// The module state `s` of extension `i` with the scope changes it has not had applied, through Lean's own
@@ -12515,19 +12585,7 @@ fn scope_catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     }
     let Some(ext_state) = scoped_ext(rt, i)? else { return Ok(s) };
     let ext = ext_state.ref_handle().downcast::<lean::ScopedEnvExtension<Any, Any, Any>>().map_err(Trap)?.to_owned();
-    let mut ops = Vec::with_capacity(pending.len());
-    for op in pending {
-        let (code, ns, depth) = match op {
-            ScopeOp::Push => (0, Name::ANON, 0),
-            ScopeOp::Pop => (1, Name::ANON, 0),
-            ScopeOp::Activate(ns) => (2, ns, 0),
-            ScopeOp::DelimitsLocal(depth) => (3, Name::ANON, depth),
-        };
-        let ns = super::syntax::lean_name_owned(&mut rt.host, ns);
-        let nat = Obj::<lean_rt::view::Nat>::small;
-        ops.push(Obj::pair(nat(code), Obj::pair(ns, nat(depth))));
-    }
-    let ops = Obj::<lean_rt::view::Array<_>>::array_of(ops.into_iter());
+    let ops = encode_scope_ops(rt, &pending);
     let module = rt.elab().module;
     let env_root = environment(rt, module)?;
     let env1 = lean_rt::calls::scope_ops(rt, env_root.into_obj(), ext, ops.borrow())?;
@@ -16636,7 +16694,8 @@ fn run_main_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, main: Ref<'_, lean::Nam
 /// (`Leap.scopeIRDecls`). They include a lakefile's definitions in Lake's
 /// temporary environment and `#eval`'s `_eval` and its closed terms. Returns
 /// `Some(name)` under which to run `n`, or `None` when `n` has no IR declaration
-/// in `env` and is not a host primitive.
+/// in `env` and is not a host primitive. The boxed version of a function `n` comes
+/// with it (`boxed_version`).
 fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name>) -> R<Option<Ref<'static, lean::Name>>> {
     let module = rt.elab().module;
     let module_env = environment(rt, module)?;
@@ -16655,6 +16714,8 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
         };
     }
     let mut todo = vec![n];
+    // The root's boxed version, and whether the root has a name of its own: they go together.
+    let mut boxed: Option<(u32, bool)> = None;
     while let Some(m) = todo.pop() {
         let f = rt.fun_id_of(m);
         if !seen.insert(f) {
@@ -16678,7 +16739,7 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
         if !changed && !m.same(n) && super::file_build() && is_imported_for_eval(rt, env, m)? {
             continue;
         }
-        let scoped = changed || (decl.is_some()
+        let scoped = changed || boxed == Some((f, true)) || (decl.is_some()
             && !env.same(module_env.ref_handle())
             && visible_build_ir_decl(rt, m.erase()).is_none()
             && find(rt, module_env.ref_handle(), m)?.is_none());
@@ -16686,6 +16747,10 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
             continue;
         }
         if let Some(d) = decl {
+            if m.same(n) && let Some(b) = boxed_version(rt, d.borrow()) {
+                boxed = Some((b, scoped));
+                todo.push(rt.fns[b as usize].name());
+            }
             if scoped { own.push(d.clone()); }
             // The names it uses stay: the runtime's function table keeps them.
             let uses = lean_rt::calls::ir_uses(rt, env, d)?.persist();
@@ -16693,6 +16758,15 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
         }
     }
     scope_reachable(rt, n, own).map(Some)
+}
+
+/// The runtime's function for the version for boxed arguments that a function `d` can have. A function value is a closure of it
+/// (`boxed_function`), and nothing in the function's own code names it.
+fn boxed_version<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_, lean::IrDecl>) -> Option<u32> {
+    match d.view() {
+        lean::IrDeclView::Fdecl(f) if !f.xs().is_empty() => Some(rt.fun_id_of(lean_rt::name::mk_str(f.f().to_owned(), "_boxed").borrow())),
+        _ => None,
+    }
 }
 
 /// `load_reachable` once code has left the environment: the declarations that `n` reaches in `env` which the runtime's
@@ -16729,6 +16803,8 @@ fn changed_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, module_env: Ref<'
             && find(rt, module_env, m)?.is_none());
         let used = lean_rt::calls::ir_uses(rt, env, decl.clone())?;
         let uses: Vec<u32> = used.borrow().iter().map(|u| rt.fun_id_of(u)).collect();
+        // The boxed version uses the root, so it gets a name of its own whenever the root does.
+        if m.same(n) && let Some(b) = boxed_version(rt, decl.borrow()) { todo.push(rt.fns[b as usize].name()); }
         // The runtime keeps the names of its functions.
         todo.extend(uses.iter().map(|&u| rt.fns[u as usize].name()));
         nodes.push(Node { f, decl, uses, own });
@@ -19070,7 +19146,9 @@ fn import_modules_in<C: Core>(rt: &mut Rt<H<C>>, imports: Ref<'_>, opts: Ref<'_>
         list.push((super::syntax::native_name_ref(&mut rt.host, module), exported, all, meta));
     }
     if !list.is_empty() {
-        rt.host.dynamic_imports = true;
+        let imported: Vec<Name> = list.iter().map(|&(m, ..)| m).collect();
+        let outside = rt.elab().m.imported_outside(&imported);
+        rt.host.dynamic_imports.get_or_insert_default().outside.extend(outside);
     }
     // As Lean's `withImporting` runs the import: with the importing flag set, and the initializers' permission
     // (`enableInitializersExecution`) used up, whatever the import's outcome.
@@ -19091,7 +19169,10 @@ fn import_modules_in<C: Core>(rt: &mut Rt<H<C>>, imports: Ref<'_>, opts: Ref<'_>
     set(rt, &run_initializers, false)?;
     match result? {
         Ok(env) => Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(env)),
-        Err(e) => Ok(Obj::<lean_rt::view::IoResult<Any>>::error(State::adopt(e).into_obj())),
+        Err(e) => {
+            rt.host.dynamic_imports.get_or_insert_default().refused = true;
+            Ok(Obj::<lean_rt::view::IoResult<Any>>::error(State::adopt(e).into_obj()))
+        }
     }
 }
 
