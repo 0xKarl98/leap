@@ -6,7 +6,7 @@
 set -uo pipefail
 set=$(cd "$1" && pwd) || exit 2
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-new=$(mktemp -d)
+new=$(mktemp -d) || exit 2
 trap 'rm -rf -- "$new"' EXIT
 status=0
 while read -r patch _; do
