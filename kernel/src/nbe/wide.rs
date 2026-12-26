@@ -110,7 +110,7 @@ impl Words {
         usage: &mut Usage,
         budget: &mut Budget,
     ) -> Result<bool, Error> {
-        let mut node = self;
+        let mut node = &mut *self;
         let mut shift = 60u32;
         loop {
             if usage.live >= ADMIT || *entries >= ENTRIES {
