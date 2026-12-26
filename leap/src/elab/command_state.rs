@@ -42,9 +42,23 @@ pub(super) struct ModUses {
     /// Writes in the current command still subject to tactic backtracking
     /// and Lean environment selection.
     pending: Option<LocalEntries<(ModUse, Option<Name>)>>,
+    /// Names the content: every change draws a new one, and a copy keeps it.
+    stamp: u64,
 }
 
 impl ModUses {
+    fn changed(&mut self) {
+        static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.stamp = STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The content's stamp when a proof recorded any entry, so that [`Self::hidden`] can hold of one.
+    pub(super) fn proofs_stamp(&self) -> Option<u64> {
+        let recorded = !self.proofs.is_empty()
+            || self.pending.as_ref().is_some_and(|pending| pending.iter().any(|(_, proof)| proof.is_some()));
+        recorded.then_some(self.stamp)
+    }
+
     fn main_count(&self, key: ModUse) -> usize {
         let mut count = self.main.get(&key).copied().unwrap_or(0);
         if let Some(pending) = &self.pending {
@@ -59,6 +73,7 @@ impl ModUses {
 
     pub(super) fn record(&mut self, key: ModUse, proof: Option<Name>, layer: crate::record::RecordLayer) {
         self.pending.get_or_insert_with(Default::default).push((key, proof), layer);
+        self.changed();
     }
 
     /// Preserve any main-branch registration made after this proof forked.
@@ -69,12 +84,14 @@ impl ModUses {
             } else {
                 self.proofs.entry(key).or_default().insert(proof);
             }
+            self.changed();
         }
     }
 
     pub(super) fn select_layers(&mut self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) {
         if let Some(pending) = &mut self.pending {
             pending.select_layers(visibility);
+            self.changed();
         }
     }
 
@@ -89,6 +106,7 @@ impl ModUses {
                 self.proofs.remove(&key);
             }
         }
+        self.changed();
     }
 
     pub(super) fn hidden(&self, key: ModUse, proof: Option<Name>) -> bool {

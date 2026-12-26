@@ -11039,12 +11039,10 @@ impl<C: Core> Elab<C> {
     /// Whether the module's `extraModUses` has the entry in the local state of the current branch
     /// (`getState (asyncMode := .local)`): not when only other branches' asynchronous proofs recorded it.
     fn has_extra_mod_use(&mut self, module: crate::name::Name, exported: bool, is_meta: bool) -> R<bool> {
-        if self.command.mod_uses.hidden((module, exported, is_meta), self.async_proof) {
-            return Ok(false);
-        }
         // Corpus builds keep their native records in Info without journaling them into Lean extension states.
         if !file_build() {
-            return Ok(self.m.has_extra_mod_use(module, exported, is_meta));
+            return Ok(!self.command.mod_uses.hidden((module, exported, is_meta), self.async_proof)
+                && self.m.has_extra_mod_use(module, exported, is_meta));
         }
         let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
         let rt = &mut meta.rt;
@@ -11058,14 +11056,13 @@ impl<C: Core> Elab<C> {
     /// `copyExtraModUses` reads the source's local entries. Earlier proof
     /// branches may already be in the checked log when this task runs.
     pub(crate) fn extra_mod_uses_in_scope(&mut self) -> R<Vec<(crate::name::Name, bool, bool)>> {
-        let mut entries = if file_build() {
+        if file_build() {
             let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
             let rt = &mut meta.rt;
-            extra_mod_uses_environment(rt).and_then(|env| extra_mod_uses_in(rt, env))
-                .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?
-        } else {
-            self.m.extra_mod_uses()
-        };
+            return extra_mod_uses_environment(rt).and_then(|env| extra_mod_uses_in(rt, env))
+                .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")));
+        }
+        let mut entries = self.m.extra_mod_uses();
         entries.retain(|&key| !self.command.mod_uses.hidden(key, self.async_proof));
         Ok(entries)
     }
