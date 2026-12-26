@@ -206,10 +206,15 @@ pub(super) fn keep<C: Core>(rt: &mut Rt<H<C>>) {
 
 /// Give the native stack the scopes open in the environment `env`, for the innermost ones first: which they are and their
 /// local entries. The innermost scopes of `lists` that the environment doesn't have are those that Lean code opened itself.
+/// The native stack of the code that opened them doesn't have them either, and Lean's environment says what they add.
 fn follow_environment<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, lists: Option<StateList<'_>>) {
     let mut open = openings(rt, env);
+    let native = rt.elab().command.scopes.len() + 1;
+    let mut not_native = 0;
     if let Some(StateList { state, around, list }) = lists {
-        let more = (list.iter().count() + around).saturating_sub(open.len());
+        let listed = list.iter().count();
+        not_native = listed.saturating_sub(native);
+        let more = (listed + around).saturating_sub(open.len());
         let headers: Vec<Obj<Str>> = list.iter().take(more).map(|s| s.header().to_owned()).collect();
         for header in headers.into_iter().rev() {
             open.push(lean_opened(rt, state, &open, header));
@@ -224,7 +229,7 @@ fn follow_environment<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, lists: Option<St
         scope.take_local_entries(kept);
         scope.select_layers(&|layer| visibility.get(&layer).copied());
     };
-    let mut open = open.into_iter().rev();
+    let mut open = open.into_iter().rev().skip(not_native);
     if let Some(opening) = open.next() { entries(&mut current, opening); set_opening(&mut outer, &mut outermost, 0, opening); }
     for i in 0..outer.len() {
         let Some(opening) = open.next() else { break };
