@@ -41,6 +41,8 @@ import tarfile
 import tempfile
 import time
 
+import licenses
+
 REPO = "zksecurity/leap"
 HERE = Path(__file__).resolve().parent
 PLATFORMS = ("linux-x86_64", "linux-aarch64")
@@ -183,6 +185,8 @@ def check(release: Release) -> None:
                 packed = tar.extractfile(f"{name}/bin/{binary}")
                 if packed is None or hashlib.sha256(packed.read()).hexdigest() != recorded.get(binary, {}).get("sha256"):
                     raise Refused(f"{build}'s build.json is not of its tarball's {binary}")
+            if lacks := licenses.missing(tar, name):
+                raise Refused(f"{archive} lacks license texts, or has others than its {licenses.SUMS} says: {', '.join(lacks)}")
         info = record.get("debug", {})
         if (info.get("sha256") != digest or info.get("size") != debug.stat().st_size or
                 not info.get("buildId") or info["buildId"] != recorded["leap-elab"].get("buildId")):

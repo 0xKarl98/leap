@@ -13,6 +13,8 @@ import tempfile
 from typing import Any
 import unittest
 
+from test_licenses import license_files
+
 HERE = Path(__file__).resolve().parent
 
 # GitHub: its releases {tag: {draft, target, latest, files}} and calls in $STATE; `gh release edit` fails while
@@ -78,7 +80,7 @@ class Publish(unittest.TestCase):
         (self.t / "bin/gh").chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", STATE=str(self.state), OUT=str(self.out), ORIGIN=str(self.t / "origin.git"),
                         T3CODE_THREAD_ID="the-thread", **{f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@t"))})
-        for name in ("publish.py", "check-pgo.py", "index.sh"):
+        for name in ("publish.py", "licenses.py", "check-pgo.py", "index.sh"):
             shutil.copy(HERE / name, self.repo / "release")
         self.write("release/old-branches.txt", "lean-4.36\n")
         self.write("release/tags.txt", "4.36-0.14 4.36.0\n4.37-0.14 4.37.0\n")
@@ -133,6 +135,7 @@ class Publish(unittest.TestCase):
         binaries = {b: f"{b} {lean} {platform}".encode() for b in ("leap-elab", "leap-launch")}
         for binary, content in binaries.items():
             (d / name / "bin" / binary).write_bytes(content)
+        license_files(d / name)
         record: dict[str, Any] = {"environment": {"SOURCE_DATE_EPOCH": "1797989055"}, "target": "x86", "rustc": {"version": "rustc 1"},
                                   "binaries": {b: {"sha256": hashlib.sha256(content).hexdigest()} for b, content in binaries.items()}}
         debug = f"debug {lean} {platform}".encode()
@@ -175,6 +178,23 @@ class Publish(unittest.TestCase):
         """The checkout's changes on origin's main."""
         self.git("commit", "-qam", message)
         self.git("push", "-q", "origin", "main")
+
+    def test_a_build_without_a_license_text_is_refused(self) -> None:
+        name = f"leap-{self.main[:10]}-linux-x86_64"
+        archive = self.b37 / f"{name}.tar.gz"
+        for gone in ("LICENSES", "third-party/crates/im-15.1.0/LICENCE.md", "third-party/SHA256SUMS"):
+            with self.subTest(gone):
+                self.b37 = self.build(self.main, "4.37.0")
+                with tempfile.TemporaryDirectory() as d:
+                    subprocess.run(["tar", "-C", d, "-xzf", archive], check=True)
+                    (Path(d) / name / gone).unlink()
+                    subprocess.run(["tar", "-C", d, "-czf", archive, name], check=True)
+                (self.b37 / "SHA256SUMS").write_text(subprocess.run(["sha256sum", archive.name, f"{name}.debug"], cwd=self.b37, check=True, capture_output=True, text=True).stdout)
+                status, err = self.publish(self.b36, self.b37)
+                self.assertEqual(status, 1)
+                self.assertIn("lacks license texts", err)
+                self.assertIn(gone, err)
+        self.assertEqual(self.releases(), {})
 
     def test_every_lean_version_becomes_public_and_listed_together(self) -> None:
         arm = self.build(self.main, "4.37.0", "linux-aarch64")

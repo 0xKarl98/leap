@@ -19,6 +19,8 @@
 #   sysroot/          the LLVM tools leap compiles native code with (opt, llc, rust-lld and their libLLVM) of SRC's
 #                     pinned Rust toolchain, found directly relative to bin/leap-elab
 #   src/lean/         Lean's sources of the toolchain's version, as a stock toolchain has them
+#   LICENSE, NOTICE, LICENSES, third-party/
+#                     leap's license, and those of everything else in the release (release/licenses.py)
 #   elan/             an empty elan installation of the toolchain, whose prefix leap gives Lake and reads nothing of
 #   metadata.json     the commit, the platform, the toolchain, the artifact format (SET/format), LeapMeta's key, and the binary's
 #                     build identity and toolchain set's key (buildId, baseKey: `leap-elab cache-identity`, which the
@@ -137,6 +139,9 @@ cp "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain/bin/leantar" "$root/bin/lean
 # build machine's stock toolchain of the same version.
 mkdir -p "$root/src"
 cp -a "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain/src/lean" "$root/src/lean"
+
+# The license texts of what the release ships: publishing refuses a build that lacks one.
+python3 -B "$repo/release/licenses.py" "$repo" "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain" "$root" "$arch-unknown-linux-gnu"
 
 # Pre-build `LakeOptions` (workspace resolver) and `LeapServer` (LSP adapter) over this release's toolchain so
 # first-run `leap build` and `lake serve` materialize their sets without compiling from source.
