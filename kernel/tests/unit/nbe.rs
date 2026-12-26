@@ -51,6 +51,131 @@ impl<'a> Engine<'a> {
 mod tests {
     use super::*;
 
+    fn check_retry_axiom(mut t: Terms, ty: Expr, limits: crate::limits::Limits) -> (Store, crate::check::Result<()>) {
+        let mut env = Environment::new();
+        let context = crate::synthetic::Context::new(0, [None; crate::synthetic::SPELLINGS.len()], None);
+        let name = env.name("retry");
+        let d = Decl {
+            name,
+            params: vec![],
+            ty,
+            kind: Kind::Axiom,
+            unsafe_: false,
+            partial: false,
+            identity: None,
+        };
+        t.freeze();
+        let (fork, lease) = t.fork_leased();
+        let seed = Arc::new((context.known(), [(10, false)].into_iter().collect()));
+        let mut store = Store::pooled(None, seed).for_context(&context);
+        store.verdicts().insert(11, true);
+        let (_, store, r) = crate::check::check_declaration(fork, &env, &context, store, &d, None, false, limits);
+        t.retire(lease);
+        assert_eq!(store.recorded_verdicts().get(&10), Some(&false));
+        assert_eq!(
+            store.recorded_verdicts().contains_key(&11),
+            store.first_pass == 0
+        );
+        (store, r)
+    }
+
+    #[test]
+    fn limit_retry_only_for_deterministic_limits_even_without_a_current_hit() {
+        use crate::limits::{Limits, with_limits};
+        use std::sync::atomic::AtomicBool;
+        static STOP: AtomicBool = AtomicBool::new(true);
+        for case in ["heartbeat", "frame", "interrupt", "invalid"] {
+            let mut t = Terms::new();
+            let prop = t.node(Node::Sort(0));
+            let a = t.node(Node::Bound(2));
+            let arrow = t.node(Node::Pi(a, a));
+            let body = t.node(Node::Pi(arrow, prop));
+            let mut ty = (0..3).fold(body, |v, _| t.node(Node::Pi(prop, v)));
+            let mut limits = Limits::none();
+            match case {
+                "heartbeat" => limits = Limits::spent(),
+                "frame" => limits.frame_limit = 0,
+                "interrupt" => limits = with_limits(0, 0, &STOP, Limits::declaring),
+                _ => ty = t.node(Node::Lam(prop, prop)),
+            }
+            let (mut store, r) = check_retry_axiom(t, ty, limits);
+            let error = r.unwrap_err();
+            assert!(
+                matches!(
+                    (case, error.exception()),
+                    ("heartbeat", KernelException::DeterministicTimeout)
+                        | ("frame", KernelException::ExcessiveMemory)
+                        | ("interrupt", KernelException::Interrupted)
+                        | ("invalid", KernelException::TypeExpected { .. })
+                ),
+                "{case}: {error:?}"
+            );
+            let capacity = store.size();
+            let first = store.first_pass;
+            assert_eq!(first != 0, matches!(case, "heartbeat" | "frame"));
+            assert_eq!(store.finish_job_size(), capacity.max(first));
+            assert_eq!(store.finish_job_size(), capacity);
+        }
+    }
+
+    #[test]
+    fn limit_retry_discovers_native_operations_in_the_ordinary_pass() {
+        static RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
+        input
+            .read(crate::fixtures::text!("tests/nat-init").as_bytes(), None)
+            .unwrap();
+        let context = input.context();
+        let [nat, add, eq, refl] = ["Nat", "Nat.add", "Eq", "Eq.refl"].map(|s| input.env.name_map()[s]);
+        let t = &mut input.t;
+        let one = t.succ(0);
+        let nt = t.constant(nat, &[]);
+        let zero = t.node(Node::Nat(BigUint::zero().into()));
+        let plus = t.constant(add, &[]);
+        let sum = t.apps(plus, &[zero, zero]);
+        let eq = t.constant(eq, &[one]);
+        let equality = t.apps(eq, &[nt, sum, zero]);
+        let refl = t.constant(refl, &[one]);
+        let proof = t.apps(refl, &[nt, zero]);
+        let prop = t.node(Node::Sort(0));
+        let deep = (0..32).fold(prop, |v, _| t.node(Node::Pi(prop, v)));
+        let ty = t.node(Node::Let(equality, proof, deep));
+        let name = input.env.name("nativeRetry");
+        let d = Decl {
+            name,
+            params: vec![],
+            ty,
+            kind: Kind::Axiom,
+            unsafe_: false,
+            partial: false,
+            identity: None,
+        };
+        t.freeze();
+        let (fork, lease) = t.fork_leased();
+        let limits = crate::limits::with_limits(10000, 1, &RUN, crate::limits::Limits::declaring);
+        let (_, store, r) =
+            crate::check::check_declaration(fork, &input.env, &context, Store::default(), &d, None, false, limits);
+        t.retire(lease);
+        assert!(matches!(r.unwrap_err().exception(), KernelException::DeepRecursion));
+        assert!(store.first_pass > 0);
+        assert_eq!(store.recorded_verdicts().get(&add), Some(&true));
+    }
+
+    #[test]
+    fn retained_metadata_keeps_the_speculative_mark() {
+        let mut store = Store::default();
+        store.speculative = true;
+        store.clear();
+        assert!(store.speculative);
+        store.release_values();
+        assert!(store.speculative);
+        store.reset_keeping_verdicts();
+        assert!(store.speculative);
+        let seed = Arc::new((Known::NONE, FxHashMap::default()));
+        assert!(Store::pooled(Some(store), seed.clone()).speculative);
+        assert!(!Store::pooled(None, seed).speculative);
+    }
+
     /// An engine over an empty environment.
     fn engine(environment: &Environment) -> Engine<'_> {
         Engine::new(

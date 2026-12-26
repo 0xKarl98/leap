@@ -530,6 +530,8 @@ struct LocalInfo {
 /// creates, and to the store's own universe levels. Read-back, which creates
 /// terms, is only used by the term-level interface with stores of its own.
 pub(crate) struct Store {
+    /// Immutable image verdicts, shared by a pool and its fresh limit retries.
+    seed: Option<NativeSeed>,
     /// The universe levels of values; independent of any term storage, so
     /// that a store can outlive the term snapshots it evaluated.
     u: Universes,
@@ -558,6 +560,12 @@ pub(crate) struct Store {
     complete_envs: Table<()>,
     /// Variable and value vector payloads owned by the sparse-key caches.
     sparse_bytes: usize,
+    /// A speculative check can change which reductions another job reaches.
+    /// Keep the mark with the store, including across clears that retain
+    /// signatures or native decisions.
+    pub(crate) speculative: bool,
+    /// Capacity of the discarded first pass, charged at job completion.
+    first_pass: usize,
     lists: Vec<Box<[Level]>>,
     /// Heap payload bytes owned by `lists` and `list_ids` boxed slices.
     lists_bytes: usize,
@@ -627,9 +635,12 @@ pub(crate) struct Store {
     verdict_known: Known,
 }
 
+pub(crate) type NativeSeed = Arc<(Known, FxHashMap<Name, bool>)>;
+
 impl Default for Store {
     fn default() -> Self {
         let mut store = Self {
+            seed: None,
             u: Universes::default(),
             level_eqs: Default::default(),
             imported: Default::default(),
@@ -645,6 +656,8 @@ impl Default for Store {
             sparse_keys: Default::default(),
             complete_envs: Default::default(),
             sparse_bytes: 0,
+            speculative: false,
+            first_pass: 0,
             lists: Default::default(),
             lists_bytes: 0,
             list1: Default::default(),
@@ -697,11 +710,18 @@ impl Default for Store {
 }
 
 impl Store {
+    pub(crate) fn finish_job_size(&mut self) -> usize {
+        let bytes = self.size().max(self.first_pass);
+        self.first_pass = 0;
+        bytes
+    }
+
     /// Start afresh, keeping what is known about constants independently of
     /// any value (relevance signatures and arithmetic authorizations) and the
     /// tables' allocations.
     pub(crate) fn clear(&mut self) {
         let Store {
+            seed: _,
             u,
             level_eqs,
             imported,
@@ -717,6 +737,8 @@ impl Store {
             sparse_keys,
             complete_envs,
             sparse_bytes,
+            speculative: _,
+            first_pass,
             lists,
             lists_bytes,
             list1,
@@ -778,6 +800,7 @@ impl Store {
         sparse_keys.clear();
         complete_envs.clear();
         *sparse_bytes = 0;
+        *first_pass = 0;
         lists.clear();
         *lists_bytes = 0;
         list1.clear();
@@ -830,6 +853,8 @@ impl Store {
     /// Signatures and native authorizations refer only to declaration names.
     pub(crate) fn release_values(&mut self) {
         *self = Self {
+            seed: self.seed.take(),
+            speculative: self.speculative,
             native: std::mem::take(&mut self.native),
             signatures: std::mem::take(&mut self.signatures),
             generation: self.generation,
@@ -841,7 +866,29 @@ impl Store {
     /// This store afresh, keeping its native verdicts, which depend only on declarations installed before them: for a
     /// store that serves the checks of the next package.
     pub(crate) fn reset_keeping_verdicts(&mut self) {
-        *self = Self { native: std::mem::take(&mut self.native), verdict_known: self.verdict_known, ..Self::default() };
+        *self = Self {
+            seed: self.seed.take(),
+            speculative: self.speculative,
+            native: std::mem::take(&mut self.native),
+            verdict_known: self.verdict_known,
+            ..Self::default()
+        };
+    }
+
+    /// Start a worker with the image's verdicts, or reuse its pooled store.
+    pub(crate) fn pooled(store: Option<Self>, seed: NativeSeed) -> Self {
+        let mut store = store.unwrap_or_else(|| Self::with_verdicts(seed.0, seed.1.clone()));
+        store.seed = Some(seed);
+        store
+    }
+
+    /// Discard the worker's values and dynamic decisions before rewinding terms.
+    pub(crate) fn into_seed(self) -> Option<NativeSeed> {
+        self.seed
+    }
+
+    pub(crate) fn record_first_pass(&mut self, capacity: usize) {
+        self.first_pass = capacity;
     }
 
     /// A fresh store holding `verdicts`, checked with the engine-known names `known`.
@@ -881,7 +928,7 @@ impl Store {
     /// definitions, which no check unfolds), and on those names.
     pub(crate) fn for_context(mut self, context: &crate::synthetic::Context) -> Self {
         if self.generation.is_some_and(|g| g != context.generation) {
-            self = Self { native: std::mem::take(&mut self.native), verdict_known: self.verdict_known, ..Self::default() };
+            self.reset_keeping_verdicts();
         }
         self.keep_verdicts_for(context.known());
         self.generation = Some(context.generation);
@@ -944,6 +991,7 @@ impl Store {
             t.size()
         }
         let Store {
+            seed: _,
             u,
             level_eqs,
             imported,
@@ -959,6 +1007,8 @@ impl Store {
             sparse_keys,
             complete_envs,
             sparse_bytes,
+            speculative: _,
+            first_pass: _,
             lists,
             lists_bytes,
             list1,
@@ -1083,6 +1133,7 @@ impl Store {
             t.live_size()
         }
         let Store {
+            seed: _,
             u,
             level_eqs,
             imported,
@@ -1098,6 +1149,8 @@ impl Store {
             sparse_keys,
             complete_envs,
             sparse_bytes,
+            speculative: _,
+            first_pass: _,
             lists,
             lists_bytes,
             list1,
