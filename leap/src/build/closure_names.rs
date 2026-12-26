@@ -235,45 +235,70 @@ fn statements(head: Head<'_>, name: impl Fn(u32, u32) -> Read<u128>, wanted: &Fx
 /// The names of an import closure whose root may wait: for each module its name, artifact, kernel section and imports, the
 /// name of every declaration by module and row, the declarations by name, and for each repeated name the names in its
 /// statement, none of which is repeated.
-struct Index(Vec<u8>);
+///
+/// A build reads the head, the tables of modules, and of the two tables of declarations, nearly all of the file, the few
+/// pieces it asks for. The head has a digest. The declarations have none: the file is only ever written whole.
+struct Index { file: std::fs::File, head: Vec<u8> }
 
-/// The file's first bytes, with a digest of what follows, and the length of each table.
-const INDEX_MAGIC: &[u8; 16] = b"leap-names-0002\n";
+/// The file's first bytes, with a digest of the rest of the head, and the length of each table.
+const INDEX_MAGIC: &[u8; 16] = b"leap-names-0003\n";
 const TABLES: usize = 16 + 32;
-const FIRST: usize = TABLES + 5 * 4;
+const FIRST: usize = TABLES + 6 * 4;
 /// A module's: its name, its artifact, its kernel section, where its imports begin, where its declarations begin.
 const MODULE: usize = 16 + 32 + 32 + 4 + 4;
-const WIDTH: [usize; 5] = [MODULE, 4, 16, 24, 32];
+const WIDTH: [usize; 6] = [MODULE, 4, 32, 4, 16, 24];
 const MODULES: usize = 0;
 const IMPORTS: usize = 1;
-const DECLARED: usize = 2;
-const BY_NAME: usize = 3;
-const MENTIONED: usize = 4;
+const MENTIONED: usize = 2;
+/// Where the names with the same first [`BUCKET_BITS`] bits begin in the table by name, and where the last ones end.
+const BUCKETS: usize = 3;
+const DECLARED: usize = 4;
+const BY_NAME: usize = 5;
+const BUCKET_BITS: u32 = 14;
+
+fn bucket(name: u128) -> usize { (name >> (u128::BITS - BUCKET_BITS)) as usize }
 
 /// A closure's module, in the order of the index.
 struct Module { name: u128, artifact: Hash, section: Hash, imports: Vec<u32>, declared: Vec<u128> }
 
 impl Index {
     fn read(path: &Path) -> Read<Self> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        use std::os::unix::fs::FileExt;
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
         let damaged = || format!("{}: a damaged index of names", path.display());
-        if bytes.len() < FIRST || &bytes[..16] != INDEX_MAGIC || blake3::hash(&bytes[TABLES..]).as_bytes() != &bytes[16..TABLES] { return Err(damaged()); }
-        let index = Self(bytes);
-        if index.table(WIDTH.len()) != index.0.len() { return Err(damaged()); }
+        let file = std::fs::File::open(path).map_err(fail)?;
+        let mut first = [0; FIRST];
+        file.read_exact_at(&mut first, 0).map_err(fail)?;
+        if &first[..16] != INDEX_MAGIC { return Err(damaged()); }
+        let mut index = Self { file, head: first.into() };
+        let len = index.file.metadata().map_err(fail)?.len();
+        if index.table(WIDTH.len()) as u64 != len || index.count(BUCKETS) != (1 << BUCKET_BITS) + 1 { return Err(damaged()); }
+        index.head.resize(index.table(DECLARED), 0);
+        index.file.read_exact_at(&mut index.head[FIRST..], FIRST as u64).map_err(fail)?;
+        if blake3::hash(&index.head[TABLES..]).as_bytes() != &index.head[16..TABLES] { return Err(damaged()); }
         Ok(index)
     }
 
-    fn u32(&self, at: usize) -> u32 { u32::from_le_bytes(self.0[at..at + 4].try_into().expect("4 bytes")) }
+    fn u32(&self, at: usize) -> u32 { u32::from_le_bytes(self.head[at..at + 4].try_into().expect("4 bytes")) }
 
-    fn u128(&self, at: usize) -> u128 { u128::from_le_bytes(self.0[at..at + 16].try_into().expect("16 bytes")) }
+    fn u128(&self, at: usize) -> u128 { u128::from_le_bytes(self.head[at..at + 16].try_into().expect("16 bytes")) }
 
-    fn hash(&self, at: usize) -> Hash { self.0[at..at + 32].try_into().expect("32 bytes") }
+    fn hash(&self, at: usize) -> Hash { self.head[at..at + 32].try_into().expect("32 bytes") }
 
     fn count(&self, table: usize) -> usize { self.u32(TABLES + 4 * table) as usize }
 
     fn table(&self, table: usize) -> usize { FIRST + (0..table).map(|t| self.count(t) * WIDTH[t]).sum::<usize>() }
 
     fn module(&self, module: usize) -> usize { self.table(MODULES) + module * MODULE }
+
+    /// The entries `entries` of a table of declarations.
+    fn entries(&self, table: usize, entries: std::ops::Range<usize>) -> Read<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        if entries.start > entries.end || entries.end > self.count(table) { return Err("a damaged index of names".into()); }
+        let mut bytes = vec![0; entries.len() * WIDTH[table]];
+        self.file.read_exact_at(&mut bytes, (self.table(table) + entries.start * WIDTH[table]) as u64).map_err(|e| format!("the index of names: {e}"))?;
+        Ok(bytes)
+    }
 
     /// Where the entries of `module` are in the table that has the field `field` of a module for their beginning.
     fn range(&self, module: usize, field: usize, table: usize) -> std::ops::Range<usize> {
@@ -286,26 +311,29 @@ impl Index {
         self.range(module, 80, IMPORTS).map(move |i| self.u32(first + 4 * i))
     }
 
-    fn declared(&self, module: usize) -> impl Iterator<Item = u128> + '_ {
-        let first = self.table(DECLARED);
-        self.range(module, 84, DECLARED).map(move |i| self.u128(first + 16 * i))
+    /// The names that `module` declares, by row.
+    fn declared(&self, module: usize) -> Read<Vec<u128>> {
+        let bytes = self.entries(DECLARED, self.range(module, 84, DECLARED))?;
+        Ok(bytes.chunks_exact(16).map(|name| u128::from_le_bytes(name.try_into().expect("16 bytes"))).collect())
     }
 
-    /// Where `name` is, or would be, in a table sorted by the names its entries begin with.
-    fn position(&self, table: usize, name: u128) -> usize {
-        let (first, mut low, mut high) = (self.table(table), 0, self.count(table));
-        while low < high {
-            let middle = (low + high) / 2;
-            if self.u128(first + WIDTH[table] * middle) < name { low = middle + 1 } else { high = middle }
-        }
-        low
+    /// The name of the declaration `row` of `module`.
+    fn name(&self, module: usize, row: usize) -> Read<u128> {
+        let at = self.range(module, 84, DECLARED).nth(row).ok_or("a kernel section's reference is out of range")?;
+        Reader(&self.entries(DECLARED, at..at + 1)?).array().map(u128::from_le_bytes)
     }
 
     /// The declarations of `name`: module and row.
-    fn declarations(&self, name: u128) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let first = self.table(BY_NAME);
-        (self.position(BY_NAME, name)..self.count(BY_NAME)).map(move |i| first + 24 * i)
-            .take_while(move |&entry| self.u128(entry) == name).map(|entry| (self.u32(entry + 16), self.u32(entry + 20)))
+    fn declarations(&self, name: u128) -> Read<Vec<(u32, u32)>> {
+        let first = self.table(BUCKETS) + 4 * bucket(name);
+        let mut entries = Reader(&self.entries(BY_NAME, self.u32(first) as usize..self.u32(first + 4) as usize)?);
+        let mut found = Vec::new();
+        while !entries.0.is_empty() {
+            let (declared, module, row) = (u128::from_le_bytes(entries.array()?), entries.u32()?, entries.u32()?);
+            if module as usize >= self.count(MODULES) { return Err("a damaged index of names".into()); }
+            if declared == name { found.push((module, row)); }
+        }
+        Ok(found)
     }
 
     /// The names in statements of repeated names: each with the repeated name.
@@ -319,7 +347,10 @@ impl Index {
         let mut by_name: Vec<(u128, u32, u32)> = modules.iter().zip(0..)
             .flat_map(|(module, m)| module.declared.iter().zip(0..).map(move |(&name, row)| (name, m, row))).collect();
         by_name.sort_unstable();
-        let counts = [modules.len(), modules.iter().map(|m| m.imports.len()).sum(), by_name.len(), by_name.len(), mentioned.len()];
+        let mut buckets = vec![0u32; (1 << BUCKET_BITS) + 1];
+        for &(name, _, _) in &by_name { buckets[bucket(name) + 1] += 1; }
+        for i in 1..buckets.len() { buckets[i] += buckets[i - 1]; }
+        let counts = [modules.len(), modules.iter().map(|m| m.imports.len()).sum(), mentioned.len(), buckets.len(), by_name.len(), by_name.len()];
         let mut bytes = Vec::with_capacity(FIRST + counts.iter().zip(WIDTH).map(|(n, width)| n * width).sum::<usize>());
         bytes.extend(INDEX_MAGIC);
         bytes.extend([0; 32]);
@@ -335,11 +366,12 @@ impl Index {
             row += module.declared.len() as u32;
         }
         for module in modules { for import in &module.imports { bytes.extend(import.to_le_bytes()); } }
-        for module in modules { for name in &module.declared { bytes.extend(name.to_le_bytes()); } }
-        for (name, module, row) in by_name { bytes.extend(name.to_le_bytes()); bytes.extend(module.to_le_bytes()); bytes.extend(row.to_le_bytes()); }
         for (repeated, name) in mentioned { bytes.extend(repeated.to_le_bytes()); bytes.extend(name.to_le_bytes()); }
+        for first in buckets { bytes.extend(first.to_le_bytes()); }
         let digest = *blake3::hash(&bytes[TABLES..]).as_bytes();
         bytes[16..TABLES].copy_from_slice(&digest);
+        for module in modules { for name in &module.declared { bytes.extend(name.to_le_bytes()); } }
+        for (name, module, row) in by_name { bytes.extend(name.to_le_bytes()); bytes.extend(module.to_le_bytes()); bytes.extend(row.to_le_bytes()); }
         let new = path.with_extension(format!("new-{}", std::process::id()));
         std::fs::write(&new, &bytes).and_then(|()| std::fs::rename(&new, path)).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -400,20 +432,26 @@ pub(super) fn may_wait(path: &Path, closure: &[(&str, Hash)], open: impl Fn(&Has
 
     let mut fresh_names: FxHashMap<u128, Vec<(u32, u32)>> = Default::default();
     for (&m, summary) in fresh.iter().zip(&summaries) { for (&name, row) in summary.declared.iter().zip(0..) { fresh_names.entry(name).or_default().push((m as u32, row)); } }
-    let declarations = |name: u128| -> Vec<(u32, u32)> {
-        let kept = index.iter().flat_map(|index| index.declarations(name)).filter_map(|(m, row)| Some((to_closure[m as usize], row)).filter(|&(m, _)| m != u32::MAX));
-        fresh_names.get(&name).into_iter().flatten().copied().chain(kept).collect()
+    let declarations = |name: u128| -> Read<Vec<(u32, u32)>> {
+        let mut copies = fresh_names.get(&name).cloned().unwrap_or_default();
+        if let Some(index) = &index {
+            copies.extend(index.declarations(name)?.into_iter().map(|(m, row)| (to_closure[m as usize], row)).filter(|&(m, _)| m != u32::MAX));
+        }
+        Ok(copies)
     };
     let is_repeated = |copies: &[(u32, u32)]| copies.iter().any(|copy| copy.0 != copies[0].0);
     // The repeated names that a module read now has a declaration of. The others were compared when they were indexed.
-    let copies: FxHashMap<u128, Vec<(u32, u32)>> = fresh_names.keys().map(|&name| (name, declarations(name))).filter(|(_, copies)| is_repeated(copies)).collect();
+    let mut copies: FxHashMap<u128, Vec<(u32, u32)>> = Default::default();
+    for &name in fresh_names.keys() {
+        let found = declarations(name)?;
+        if is_repeated(&found) { copies.insert(name, found); }
+    }
     let mut wanted: std::collections::BTreeMap<u32, FxHashSet<u32>> = Default::default();
     for &(m, row) in copies.values().flatten() { wanted.entry(m).or_default().insert(row); }
     let wanted: Vec<(u32, FxHashSet<u32>)> = wanted.into_iter().collect();
     let declared = |m: usize, row: usize| -> Read<u128> {
         match (kept[m], &index) {
-            (Some(kept), Some(index)) => index.range(kept, 84, DECLARED).nth(row).map(|i| index.u128(index.table(DECLARED) + 16 * i))
-                .ok_or_else(|| "a kernel section's reference is out of range".into()),
+            (Some(kept), Some(index)) => index.name(kept, row),
             _ => at(&summaries[read[&m]].declared, row).copied(),
         }
     };
@@ -426,7 +464,10 @@ pub(super) fn may_wait(path: &Path, closure: &[(&str, Hash)], open: impl Fn(&Has
     }).into_iter().collect::<Read<Vec<_>>>()?;
     let statement: FxHashMap<(u32, u32), Statement> = compared.into_iter().flatten().collect();
     // Of the index only names that are still repeated, and whose copies are those it compared.
-    let mut mentioned: Vec<(u128, u128)> = index.iter().flat_map(Index::mentions).filter(|(name, _)| !copies.contains_key(name) && is_repeated(&declarations(*name))).collect();
+    let mut mentioned: Vec<(u128, u128)> = Vec::new();
+    for (name, mention) in index.iter().flat_map(Index::mentions) {
+        if !copies.contains_key(&name) && is_repeated(&declarations(name)?) { mentioned.push((name, mention)); }
+    }
     for (&name, copies) in &copies {
         let first = &statement[&copies[0]];
         for copy in copies {
@@ -435,12 +476,15 @@ pub(super) fn may_wait(path: &Path, closure: &[(&str, Hash)], open: impl Fn(&Has
         }
         mentioned.extend(first.mentions.iter().map(|&mention| (name, mention)));
     }
-    if mentioned.iter().any(|&(_, mention)| is_repeated(&declarations(mention))) { return Ok(false); }
+    let mut looked_up = FxHashSet::default();
+    for &(_, mention) in &mentioned {
+        if looked_up.insert(mention) && is_repeated(&declarations(mention)?) { return Ok(false); }
+    }
     if index.is_some() && fresh.len() <= READ_AGAIN { return Ok(true); }
     mentioned.sort_unstable();
     let modules = closure.iter().enumerate().map(|(m, &(name, artifact))| Ok(match (kept[m], &index) {
         (Some(kept), Some(index)) => Module {
-            name: module_name(name), artifact, section: section(m), declared: index.declared(kept).collect(),
+            name: module_name(name), artifact, section: section(m), declared: index.declared(kept)?,
             imports: index.imports(kept).map(|j| import(index, j)).collect::<Read<_>>()?,
         },
         _ => {
@@ -597,10 +641,13 @@ mod tests {
         assert_eq!(closure.ask(&[BASE, ("A", &["Base"], same)]), (Ok(true), 0));
         assert_eq!(closure.ask(&[BASE, ("A", &["Base"], same), ("C", &["Base", "A"], |_| {})]), (Ok(true), 1));
         let index = closure.dir.join("index");
-        let mut bytes = std::fs::read(&index).unwrap();
-        *bytes.last_mut().unwrap() ^= 1;
-        std::fs::write(&index, bytes).unwrap();
-        assert_eq!(closure.ask(&[BASE, ("A", &["Base"], same)]), (Ok(true), 2));
+        let whole = std::fs::read(&index).unwrap();
+        let mut changed = whole.clone();
+        changed[FIRST] ^= 1;
+        for damaged in [changed, whole[..whole.len() - 1].to_vec(), whole[..FIRST - 1].to_vec(), Vec::new()] {
+            std::fs::write(&index, damaged).unwrap();
+            assert_eq!(closure.ask(&[BASE, ("A", &["Base"], same)]), (Ok(true), 2));
+        }
     }
 
     #[test]
