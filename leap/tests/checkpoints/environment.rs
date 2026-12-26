@@ -8544,36 +8544,49 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
     let run = |own: bool, command: &mut Command| {
         if own { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
         let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
-            .env("LEAP_NO_INSTR", "1").env("TOOLCHAIN", env!("LEAN_TOOLCHAIN")).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+            .env("LEAP_NO_INSTR", "1").env("TOOLCHAIN", env!("LEAN_TOOLCHAIN")).env("SYSROOT", stock.parent().unwrap()).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
         assert!(out.status.success(), "{command:?}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
     let python = |args: &[&std::ffi::OsStr]| { let mut c = Command::new("python3"); c.args(["-B", SCRIPT]).args(args); c };
     let messages = |built_by_leap: bool, own: bool, lean: &std::path::Path| -> std::collections::BTreeMap<String, Vec<String>> {
         let projects = root.join(if built_by_leap { "leap" } else { "stock" });
+        let project = projects.join("new-value");
+        let source = project.join("Lib/Basic.lean");
         if !projects.exists() {
             run(false, &mut python(&["make".as_ref(), projects.as_ref()]));
             for project in run(false, &mut python(&["projects".as_ref()])).lines() {
                 let build = if built_by_leap { leap.clone() } else { stock.join("lake") };
                 run(built_by_leap, Command::new(build).current_dir(projects.join(project)).arg("build"));
             }
+            // leap has built the value that this one changes to before, and has it in its cache. The changed source looks
+            // older than its build.
+            let built = fs::read(&source).unwrap();
+            fs::write(&source, "def value := 88\n").unwrap();
+            run(true, Command::new(&leap).current_dir(&project).arg("build"));
+            fs::write(&source, built).unwrap();
+            if !built_by_leap { run(false, Command::new(stock.join("lake")).current_dir(&project).arg("build")); }
+            run(true, Command::new(&leap).current_dir(&project).arg("build"));
             run(false, &mut python(&["change".as_ref(), projects.as_ref()]));
+            fs::File::options().append(true).open(&source).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         }
-        serde_json::from_str(&run(own, &mut python(&[lean.as_ref(), projects.as_ref()]))).unwrap()
+        let set = || fs::read_to_string(project.join(".lake/leap/set/modules.txt")).unwrap();
+        let before = set();
+        let told = serde_json::from_str(&run(own, &mut python(&[lean.as_ref(), projects.as_ref()]))).unwrap();
+        assert_eq!(set(), before, "a refused project keeps its builds");
+        told
     };
     let expected = messages(false, false, &stock.join("lean"));
     for built_by_leap in [true, false] {
         let mut told = messages(built_by_leap, true, &shims.join("lean"));
-        // leap has the modules of one project at a time, no build that its sources have left behind, and Lean's own modules
-        // as the toolchain has them. It says so.
+        // leap has the modules of one project at a time, and no build that its sources have left behind. It says so.
         for (case, value, refusal) in [
-            ("modules of two projects", Some("49"), ["several Lake projects", "`OnlyB` from ROOT/b/"]),
-            ("another project for the package", Some("51"), ["several Lake projects", "`Dep` from ROOT/other/"]),
-            ("imports that changed since the build", Some("7"), ["ROOT/new-import, ", "has changed since it was built"]),
-            ("a value that changed since the build", Some("7"), ["ROOT/new-value, ", "has changed since it was built"]),
-            ("a directory before what Lean's own modules import", None, ["ROOT/with-std/", "has modules of `Std` before Lean's own"]),
+            ("modules of two projects", "49", ["several Lake projects", "`OnlyB` from ROOT/b/"]),
+            ("another project for the package", "51", ["several Lake projects", "`Dep` from ROOT/other/"]),
+            ("imports that changed since the build", "7", ["ROOT/new-import, ", "has changed since it was built"]),
+            ("a value that changed since the build", "7", ["ROOT/new-value, ", "has changed since it was built"]),
         ] {
-            if let Some(value) = value { assert_eq!(expected[case], [value]); }
+            assert_eq!(expected[case], [value]);
             let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
             assert!(refused.len() == 1 && refusal.iter().all(|text| refused[0].contains(text)), "{case}: {refused:?}");
         }

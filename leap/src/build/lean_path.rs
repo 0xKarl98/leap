@@ -40,8 +40,8 @@ pub(crate) fn changed_since_built(project: &Path) -> String {
         server can't use such a build: run `lake build` there", project.display())
 }
 
-/// The names that Lean's own modules are below, each with those that come with it.
-const TOOLCHAIN_ROOTS: [(&str, usize); 4] = [("Init", 1), ("Std", 2), ("Lean", 3), ("Lake", 4)];
+/// The names that Lean's own modules are below.
+const TOOLCHAIN_ROOTS: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
 
 /// Whether one of the directories `dirs` has files below a name of the toolchain's, which Lean's search then takes there.
 fn first_with<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>, root: &str) -> Option<usize> {
@@ -53,18 +53,28 @@ pub(crate) fn directories(entries: &[String]) -> Vec<PathBuf> {
     entries.iter().map(|e| real_path(Path::new(if e.is_empty() { "." } else { e }))).collect()
 }
 
-/// Whether the search can find one of Lean's own modules in `dirs`.
-pub(crate) fn shadows_toolchain(dirs: &[PathBuf]) -> bool {
-    TOOLCHAIN_ROOTS.iter().any(|(root, _)| first_with(dirs, root).is_some())
+/// The directory of `dirs` from which the search takes the toolchain's name `root` in place of the toolchain's own,
+/// one of `libs`. `lake env` has that one in `LEAN_PATH` too, and the directories after it have no say in the name.
+fn shadow(dirs: &[PathBuf], libs: &[PathBuf], root: &str) -> Option<usize> {
+    first_with(dirs, root).filter(|&at| !libs.contains(&dirs[at]))
+}
+
+/// Whether the search finds one of the names of Lean's own modules in one of `dirs` before the toolchain's directory, one
+/// of `libs`.
+pub(crate) fn shadows_toolchain(dirs: &[PathBuf], libs: &[PathBuf]) -> bool {
+    TOOLCHAIN_ROOTS.iter().any(|root| shadow(dirs, libs, root).is_some())
 }
 
 pub(crate) struct Search<'a> {
-    /// The modules that every file can import.
+    /// The modules that every file can import, and what each imports.
     toolchain: &'a FxHashSet<String>,
+    toolchain_imports: &'a dyn Fn() -> FxHashMap<String, Vec<String>>,
     /// The search path as Lean tells it: the entries of `LEAN_PATH`, then the toolchain's directory.
     shown: &'a [String],
     /// The directories of the entries of `LEAN_PATH`.
     dirs: Vec<PathBuf>,
+    /// The toolchain's directory, in each of its installations.
+    libs: Vec<PathBuf>,
     open: &'a mut dyn FnMut(&Path) -> Result<WorkspaceLayout, String>,
     pub projects: Vec<Project>,
     /// The project of each directory that the search has reached.
@@ -78,10 +88,10 @@ pub(crate) struct Search<'a> {
 impl<'a> Search<'a> {
     /// A search of `dirs`, the first entries of `shown`, after the modules of the project `own`.
     pub(crate) fn new(
-        toolchain: &'a FxHashSet<String>, shown: &'a [String], dirs: Vec<PathBuf>, own: Option<Project>,
+        toolchain: &'a FxHashSet<String>, toolchain_imports: &'a dyn Fn() -> FxHashMap<String, Vec<String>>, shown: &'a [String], dirs: Vec<PathBuf>, libs: Vec<PathBuf>, own: Option<Project>,
         open: &'a mut dyn FnMut(&Path) -> Result<WorkspaceLayout, String>,
     ) -> Self {
-        Self { toolchain, shown, dirs, open, projects: own.into_iter().collect(), covering: Default::default(), roots: Default::default(), built: Default::default() }
+        Self { toolchain, toolchain_imports, shown, dirs, libs, open, projects: own.into_iter().collect(), covering: Default::default(), roots: Default::default(), built: Default::default() }
     }
 
     /// The index in `projects` of the one that has `imports`, and all that they import, where Lean finds them; none when
@@ -93,9 +103,17 @@ impl<'a> Search<'a> {
         // Lean reads each import with all that it imports before the next one.
         let mut todo: Vec<String> = imports.iter().rev().cloned().collect();
         let mut changed = None;
+        // Lean's own modules import only each other, and need no look where the search finds them all with the toolchain.
+        let toolchain_imports = shadows_toolchain(&self.dirs, &self.libs).then(self.toolchain_imports);
         while let Some(module) = todo.pop() {
             if !seen.insert(module.clone()) { continue; }
-            if self.toolchain.contains(&module) { self.check_toolchain_module(&module)?; continue; }
+            if self.toolchain.contains(&module) {
+                if let Some(with) = &toolchain_imports {
+                    self.check_toolchain_module(&module)?;
+                    todo.extend(with.get(&module).into_iter().flatten().rev().cloned());
+                }
+                continue;
+            }
             // Lake gives the modules of its workspace with all that they import.
             if own && let Some(dir) = self.projects[0].dir_of(&module) {
                 found.push((module, dir.to_owned()));
@@ -103,11 +121,11 @@ impl<'a> Search<'a> {
             }
             let (dir, project, source) = match self.place(&module) {
                 Ok(place) => place,
-                // A source that is newer than its build can import what the build doesn't.
+                // The source can import what the build doesn't.
                 Err(missing) => return Err(changed.filter(|_| !imports.contains(&module)).unwrap_or(missing)),
             };
             if let Some(source) = source {
-                if changed.is_none() && self.newer_than_build(dir, project, &module, &source) {
+                if changed.is_none() && self.seems_changed(dir, project, &module, &source) {
                     changed = Some(changed_since_built(&self.projects[project].dir));
                 }
                 todo.extend(plan::import_names(&std::fs::read_to_string(source).unwrap_or_default()).into_iter().rev());
@@ -126,30 +144,25 @@ impl<'a> Search<'a> {
         Err(format!("the imports of this file come from several Lake projects, and leap's language server takes them from one:\n  {}", places.join("\n  ")))
     }
 
-    /// Lean's own `module` comes from the toolchain, unless a directory of `LEAN_PATH` has its top-level name, or that of
-    /// a module that it can import.
+    /// Lean's own `module` comes from the toolchain, unless another directory of `LEAN_PATH` has its top-level name before.
     fn check_toolchain_module(&self, module: &str) -> Result<(), String> {
         let root = crate::name::module_parts(module).next().unwrap_or(module);
-        if let Some(at) = first_with(&self.dirs, root) {
+        if let Some(at) = shadow(&self.dirs, &self.libs, root) {
             if !plan::mod_to_file_path(&self.dirs[at], module, "olean").is_file() {
                 return Err(super::lsp_env::format_import_not_found(module, self.shown, &[]));
             }
             return Err(format!("{} has a `{module}` before Lean's own, and leap's language server has only Lean's own", self.dirs[at].display()));
         }
-        let with = TOOLCHAIN_ROOTS.iter().find(|(name, _)| *name == root).map_or(TOOLCHAIN_ROOTS.len(), |(_, with)| *with);
-        match TOOLCHAIN_ROOTS[..with].iter().find_map(|(name, _)| Some((name, first_with(&self.dirs, name)?))) {
-            Some((name, at)) => Err(format!("{} has modules of `{name}` before Lean's own, which `{module}` needs; leap's language server has only Lean's own",
-                self.dirs[at].display())),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
-    /// Whether the source of `module` was written after its build.
-    fn newer_than_build(&self, dir: usize, project: usize, module: &str, source: &Path) -> bool {
+    /// Whether the source of `module` looks like another one than it was built of, which chooses between two errors: by Lake's
+    /// record of its build, or by the times for one of leap's.
+    fn seems_changed(&self, dir: usize, project: usize, module: &str, source: &Path) -> bool {
+        let olean = plan::mod_to_file_path(&self.dirs[dir], module, "olean");
+        if olean.is_file() { return !plan::source_traced(module, source, &olean); }
         let time = |file: &Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
-        let built = time(&plan::mod_to_file_path(&self.dirs[dir], module, "olean"))
-            .max(time(&self.projects[project].dir.join(".lake/leap/set/modules.txt")));
-        time(source) > built
+        time(source) > time(&self.projects[project].dir.join(".lake/leap/set/modules.txt"))
     }
 
     /// The index of the directory of `module`, its project, and its source; Lean's error when it isn't there.
@@ -268,6 +281,20 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_shadows_leans_modules_only_before_the_toolchains() {
+        let root = crate::cli::TempDir::new("leap-shadow");
+        let at = std::fs::canonicalize(root.path()).unwrap();
+        for dir in ["lib/lean/Init", "lib/lean/Lean", "own/Lib", "copy/Lean"] { std::fs::create_dir_all(at.join(dir)).unwrap(); }
+        std::os::unix::fs::symlink(at.join("lib"), at.join("link")).unwrap();
+        let shadows = |entries: &[&str]| {
+            let entries: Vec<String> = entries.iter().map(|e| at.join(e).display().to_string()).collect();
+            shadows_toolchain(&directories(&entries), &[at.join("lib/lean")])
+        };
+        for entries in [&["own"][..], &["own", "lib/lean"], &["own", "link/lean"], &["lib/lean", "copy"]] { assert!(!shadows(entries), "{entries:?}"); }
+        for entries in [&["copy"][..], &["own", "copy", "lib/lean"]] { assert!(shadows(entries), "{entries:?}"); }
+    }
 
     #[test]
     fn a_real_path_can_end_in_directories_that_are_not_there() {

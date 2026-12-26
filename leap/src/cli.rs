@@ -12984,23 +12984,23 @@ pub(crate) fn try_toolchain_prefix() -> Result<PathBuf, String> {
     try_toolchain_prefix_for(lean_rt::patches::active().version)
 }
 
+/// Where elan installs the toolchain of `version`.
+fn elan_toolchain(version: &str) -> PathBuf {
+    std::env::var_os("ELAN_HOME")
+        .map_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".elan"), PathBuf::from)
+        .join("toolchains").join(toolchain_name_for(version))
+}
+
+/// The installations of the toolchain of `version`: the one that leap's release brings, then elan's.
+fn toolchain_prefixes(version: &str) -> Vec<PathBuf> {
+    let bundled = exe_root().map(|root| root.join("elan/toolchains").join(toolchain_name_for(version)));
+    bundled.into_iter().chain([elan_toolchain(version)]).filter(|prefix| prefix.is_dir()).collect()
+}
+
 fn try_toolchain_prefix_for(version: &str) -> Result<PathBuf, String> {
-    let active_name = toolchain_name_for(version);
-    if let Some(root) = exe_root() {
-        let bundled = root.join("elan/toolchains").join(&active_name);
-        if bundled.is_dir() {
-            return Ok(bundled);
-        }
-    }
-    let elan = std::env::var_os("ELAN_HOME")
-        .map_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".elan"), PathBuf::from);
-    let prefix = elan.join("toolchains").join(&active_name);
-    if prefix.is_dir() {
-        return Ok(prefix);
-    }
-    Err(format!(
+    toolchain_prefixes(version).into_iter().next().ok_or_else(|| format!(
         "toolchain leanprover/lean4:v{version} is not installed at {}",
-        prefix.display()
+        elan_toolchain(version).display()
     ))
 }
 
@@ -13073,9 +13073,10 @@ fn lsp_project(
     let shown = plan_olean_search_path(None, None);
     let entries = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
     let dirs = lean_path::directories(&shown[..entries]);
+    let libs: Vec<PathBuf> = toolchain_prefixes(lean_rt::patches::active().version).iter().map(|p| lean_path::real_path(&p.join("lib/lean"))).collect();
     let toolchain = valid_set_modules(base).unwrap_or_default();
     let of_projects = !imports.iter().all(|m| toolchain.contains(m));
-    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs) { return alone(own); }
+    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs) { return alone(own); }
     // Where a project has its modules needs no plan of them: one that doesn't concern the file can be broken.
     let mut open = |dir: &Path| {
         let ws = lsp_open_workspace(dir, base)?;
@@ -13093,7 +13094,9 @@ fn lsp_project(
         .map(|(dir, plan)| lean_path::Project::new(lean_path::real_path(dir), plan.workspace.clone()));
     let configures = own_project.is_some();
     let mut layout = |dir: &Path| open(dir).map(|plan| plan.workspace);
-    let mut search = lean_path::Search::new(&toolchain, &shown, dirs, own_project, &mut layout);
+    let toolchain_imports = || crate::build::deps::DependencySet::load(base).modules.into_iter()
+        .map(|m| (m.header.module, m.header.direct.into_iter().map(|i| i.module).collect())).collect();
+    let mut search = lean_path::Search::new(&toolchain, &toolchain_imports, &shown, dirs, libs, own_project, &mut layout);
     let chosen = match search.project_of(imports, configures)? {
         None => return alone(own),
         Some(0) if configures => return alone(own),
@@ -13429,9 +13432,31 @@ fn run_lsp_dep_build(
     Ok(())
 }
 
+/// Whether the builds that Lean finds of the modules `visited` of a project on `LEAN_PATH` are of its sources as they are, by
+/// their contents: leap has the modules from the project's sources and its cache, and Lean from the builds alone. They are when
+/// leap's set has what leap builds of the sources and no `.olean` beside it is of others, or when Lake finds each `.olean` up to
+/// date. Neither changes the project.
+fn builds_are_of_sources(
+    ws: &Workspace, plan: &Plan, visited: &rustc_hash::FxHashSet<String>,
+    verified_natives: &rustc_hash::FxHashSet<(String, String)>, native_keys: &std::collections::HashMap<String, String>,
+) -> bool {
+    let modules: Vec<&crate::build::plan::Module> = plan.modules.iter().filter(|m| visited.contains(&m.name)).collect();
+    if modules.len() != visited.len() { return false; }
+    if ws_imports_up_to_date(ws, plan, visited, verified_natives, native_keys, false, true) {
+        let search_path = plan_olean_search_path(Some(plan), None);
+        return crate::build::par::map(&modules, |m| {
+            stock_built_olean(m, &search_path).is_none_or(|olean| crate::build::plan::source_traced(&m.name, &m.file, &olean))
+        }).into_iter().all(|current| current);
+    }
+    // Its check goes without a resolver that isn't there yet.
+    resolver(&ws.base);
+    ws.check_stock_oleans_cached(&modules).is_some_and(|fresh| modules.iter().all(|m| fresh.contains_key(&m.name)))
+}
+
 /// Return `true` when `.lake/leap/set` already holds up-to-date artifacts for every module in
 /// `visited` (the transitive workspace import closure of an open LSP file) matching the current
-/// dependency set and `UserCache` entries for their sources, settings, and imports.
+/// dependency set and `UserCache` entries for their sources, settings, and imports. With `allow_interface`, an artifact is
+/// up to date also when only what its module doesn't see of its imports has changed since, as for a build.
 fn ws_imports_up_to_date(
     ws: &Workspace,
     plan: &Plan,
@@ -13439,6 +13464,7 @@ fn ws_imports_up_to_date(
     verified_natives: &rustc_hash::FxHashSet<(String, String)>,
     native_keys: &std::collections::HashMap<String, String>,
     require_natives: bool,
+    allow_interface: bool,
 ) -> bool {
     let log_reason = |reason: &str| {
         if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
@@ -13540,15 +13566,17 @@ fn ws_imports_up_to_date(
         let cache = crate::build::user_cache::UserCache::open();
         let needed_names: rustc_hash::FxHashSet<&str> = needed_own.iter().map(|m| m.name.as_str()).collect();
         let settings = plan.settings_for(&needed_names);
-        let Some(hits) = cached_artifacts(&cache, &base_set, &needed_own, &settings, native_keys, &ws.dir, false, false, &preferred_stand_ins) else {
+        let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base_set), &needed_own, &settings, native_keys, &ws.dir,
+            allow_interface.then_some(ws_set_dir.as_path()), false, false, allow_interface, &preferred_stand_ins);
+        if hits.len() != needed_own.len() {
             log_reason("user_cache_miss");
             return false;
-        };
-        if !hits.iter().all(|(name, entry)| ws_hashes.get(name.as_str()) == Some(&entry.artifact)) {
+        }
+        if !hits.iter().all(|(name, _, entry, _)| ws_hashes.get(name.as_str()) == Some(&entry.artifact)) {
             log_reason("ws_hash_mismatch");
             return false;
         }
-        for (name, entry) in &hits {
+        for (name, _, entry, _) in &hits {
             if native_keys.get(name).is_some_and(|k| k.starts_with("u:"))
                 && crate::build::user_cache::stand_in(&cache, entry)
             {
@@ -14000,9 +14028,11 @@ pub(crate) fn resolve_lsp_document_with_progress(
     let set_dir = if needed_ws_imports.is_empty() {
         base_toolchain
     } else {
-        let up_to_date = ws_imports_up_to_date(&ws, &plan, &visited, &verified_natives, &native_keys, !never);
+        let up_to_date = ws_imports_up_to_date(&ws, &plan, &visited, &verified_natives, &native_keys, !never, false);
         crate::build::lsp_env::lsp_phase("setup: ws_imports_up_to_date");
-        if !up_to_date {
+        if !project.configured && !builds_are_of_sources(&ws, &plan, &visited, &verified_natives, &native_keys) {
+            dep_build_error = Some(crate::build::lean_path::changed_since_built(&ws.dir));
+        } else if !up_to_date {
             let run_olean_only = never
                 && (ws.has_lake_build() || ws_has_any_cached_import(&ws, &plan, &visited, &native_keys));
             if !never || run_olean_only {

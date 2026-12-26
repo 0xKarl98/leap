@@ -5,6 +5,7 @@ there, to be built in this order; `lsp_outside_files.py change DIRECTORY` then m
 `lsp_outside_files.py LEAN DIRECTORY` prints the messages of each case as JSON."""
 import json
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
@@ -100,7 +101,16 @@ CASES = {
     "the project's import before Lean's own": ("outside", ["with-lean"], VALUE),
     "Lean's own modules in the project's server": ("a", ["with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
     "a directory before what Lean's own modules import": ("outside", ["with-std"], "import Lean.Data.Json\n#eval 1\n"),
+    "a directory before what Lean's module doesn't import": ("outside", ["with-std"], "import Lean.Data.Name\n#eval 1\n"),
     "a directory of Lean's that the file doesn't need": ("outside", ["with-lake"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
+    "the LEAN_PATH of lake env": ("a", ["env a"], VALUE),
+    "the LEAN_PATH of lake env, with Lean's own modules": ("a", ["env a"], "import Lean.Data.Json\n#eval 1\n"),
+    "the LEAN_PATH of lake env, outside the project": ("outside", ["env a"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
+    "the LEAN_PATH of lake env, with a package": ("outside", ["env app"], ONLY_APP),
+    "a link to the toolchain's directory": ("outside", ["a", "toolchain"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
+    "a directory after the toolchain's": ("outside", ["toolchain", "with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
+    "a directory before the toolchain's": ("outside", ["with-lean", "toolchain"], "import Lean.Data.Json\n#eval 1\n"),
+    "a module that the toolchain lacks": ("outside", ["toolchain", "with-lean"], "import Lean.Absent\n"),
     "a project inside the server's": ("app", ["app/nested"], "import Nested\n#eval nested\n"),
 }
 
@@ -113,6 +123,7 @@ def make(root: Path) -> None:
     for project in ["outside", DEP, *PROJECTS]:
         (root / project).mkdir(parents=True, exist_ok=True)
         (root / project / "lean-toolchain").write_text(os.environ["TOOLCHAIN"] + "\n")
+    (root / "toolchain").symlink_to(Path(os.environ["SYSROOT"], "lib"))
 
 
 def change(root: Path) -> None:
@@ -125,7 +136,13 @@ def change(root: Path) -> None:
 
 
 def entry(root: Path, name: str) -> str:
-    """The entry of LEAN_PATH for a project, or for a directory that is one itself; a relative one stays so."""
+    """The entry of LEAN_PATH for a project, or for a directory that is one itself; a relative one stays so. `env P` is what
+    Lake has there for the project P."""
+    if name.startswith("env "):
+        lake = Path(os.environ["SYSROOT"], "bin/lake")
+        return subprocess.run([lake, "env", "printenv", "LEAN_PATH"], cwd=root / name[4:], check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+    if name == "toolchain":
+        return str(root / "toolchain/lean")
     if name == ".":
         return str(root / "outside")
     directory = name if name.endswith("oleans") else f"{name}/{OUT}"
@@ -138,7 +155,7 @@ LOCKS = {name.split("/")[0]: Lock() for name in sorted(PROJECTS)}
 
 def messages(lean: str, root: Path, case: str) -> list[str]:
     directory, entries, _ = CASES[case]
-    names = {name.removeprefix("../").split("/")[0] for name in [directory, *entries]}
+    names = {name.removeprefix("../").removeprefix("env ").split("/")[0] for name in [directory, *entries]}
     locks = [LOCKS[name] for name in sorted(names & LOCKS.keys())]
     for lock in locks:
         lock.acquire()
