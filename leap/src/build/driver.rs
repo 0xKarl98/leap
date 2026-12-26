@@ -4866,6 +4866,9 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         kernel.keep_module(&e.m.env, &own);
         stages.check += delta(crate::instr::count_with_workers(), i0);
     }
+    // A root that waits has no declarations. One of its own is a request to the kernel, but a constant that Lean code realized
+    // for an import, and that the module adopts, is none.
+    if let Some(source) = source && !consts.is_empty() { super::commit_root(m, &source); }
     let refs: Vec<&crate::env::Const> = consts.iter().collect();
     if !refs.is_empty() {
         // The kernel checks while the caller writes the module's persistent-extension entries.
@@ -6789,7 +6792,6 @@ fn finish(cx: &mut Cx, m: &str, k: usize, stock: usize, start: usize, consts: &[
 fn commit_module(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate::env::Const], records: &[crate::record::Record], parser: &crate::parse::state::Module,
     our_parser: &serde_json::Value, our_visibility: &serde_json::Value, region: Option<crate::elab::lean_meta::ExportedRegions>, terminal_single: bool, stages: &mut Stages) -> Result<(), Status> {
     if cx.artifacts.waiting[k] {
-        assert!(consts.is_empty(), "{m} waits, and its declarations did not go to the kernel");
         return Err(Status::Waiting { source: None });
     }
     let i0 = crate::instr::count_with_workers();
