@@ -15369,20 +15369,29 @@ fn branch_module_uses<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, ext: Ref<'_>, mo
     {
         return Ok(last.seen.clone());
     }
-    let entries = whole.ref_handle().field(1).field(0).downcast::<lean_rt::view::List<lean::ExtraModUse>>().map_err(Trap)?;
-    let mut kept = Vec::new();
-    let mut hides = false;
-    for entry in entries.iter() {
-        let key = (native_name_ref(&mut rt.host, entry.module()), entry.is_exported(), entry.is_meta());
-        if rt.host.elab_ref().command.mod_uses.hidden(key, proof) { hides = true; } else { kept.push(entry.erase()); }
-    }
-    let seen = if hides {
+    let module = env_state(rt, ext, 0, env)?;
+    let mut uses = |state: &State| -> R<Vec<(crate::elab::command_state::ModUse, Obj)>> {
+        let entries = state.ref_handle().field(1).field(0).downcast::<lean_rt::view::List<lean::ExtraModUse>>().map_err(Trap)?;
+        Ok(entries.iter().map(|e| {
+            ((native_name_ref(&mut rt.host, e.module()), e.is_exported(), e.is_meta()), e.erase().to_owned())
+        }).collect())
+    };
+    // Newest first. What Lean code added to this very environment comes on top of the module's, and it is its own.
+    let mut entries = uses(&whole)?;
+    let own = if whole.ref_handle().addr() == module.ref_handle().addr() { 0 } else {
+        let shared = entries.iter().rev().zip(uses(&module)?.iter().rev()).take_while(|(a, b)| a.0 == b.0).count();
+        entries.len() - shared
+    };
+    let count = entries.len();
+    let mut i = 0;
+    entries.retain(|&(key, _)| { i += 1; i <= own || !rt.host.elab_ref().command.mod_uses.hidden(key, proof) });
+    let seen = if entries.len() < count {
         // Neither instance is read.
         let instance = Obj::scalar(0);
         let none = lean_rt::calls::phm_empty(rt, Erased, Erased, instance.borrow(), instance.borrow())?;
         let mut state = Obj::ctor(0, [Obj::scalar(0), none.erase()], 0);
-        for entry in kept.into_iter().rev() {
-            state = rt.apply_obj(descr.ref_handle().field(3).to_owned(), [state, entry.to_owned()])?;
+        for (_, entry) in entries.into_iter().rev() {
+            state = rt.apply_obj(descr.ref_handle().field(3).to_owned(), [state, entry])?;
         }
         Some(State::from(Obj::ctor(0, [whole.ref_handle().field(0).to_owned(), state], 0)))
     } else {

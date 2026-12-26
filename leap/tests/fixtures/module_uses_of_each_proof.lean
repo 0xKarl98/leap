@@ -65,3 +65,16 @@ def inside₂ : { n : Nat // n = n } := ⟨0, by uses Array.size_map; trivial⟩
 /-- info: 1 Init.Data.Array.Lemmas false false -/
 #guard_msgs in
 #eval showUses [`Init.Data.Array.Lemmas]
+
+/-- The proof's environment before it recorded a use, with those of the one after it copied to it, twice. -/
+elab "copies " x:ident : tactic => do
+  let before ← getEnv
+  recordExtraModUseFromDecl (isMeta := false) x.getId
+  let after ← getEnv
+  setEnv (copyExtraModUses after (copyExtraModUses after before))
+
+theorem copied₁ : True := by copies Option.map_map; trivial
+theorem copied₂ : True := by copies Option.map_map; uses Option.map_map; trivial
+/-- info: 2 Init.Data.Option.Lemmas false false -/
+#guard_msgs in
+#eval showUses [`Init.Data.Option.Lemmas]
