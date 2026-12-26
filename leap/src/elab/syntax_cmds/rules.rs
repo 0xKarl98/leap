@@ -199,35 +199,35 @@ fn quoted_kind<H: Host>(h: &mut H, content: &Stx) -> Name {
     }
 }
 
-/// `checkRuleAltKind`: the alternative `alt` with its first pattern's quotation one of kind `expected`, and that
-/// quotation's content.
+/// Lean's `checkRuleAltKind`: the alternative `alt` with its first pattern's quotation one of kind `expected` (of an
+/// ambiguous quotation, the interpretation of that kind), and the syntax that it quotes. The command `cmd` checks all
+/// its alternatives before anything else.
 fn check_alt<H: Host>(h: &mut H, alt: &Stx, expected: Name, cmd: &str) -> R<(Stx, Stx)> {
-    let mut pats = super::quot::alt_pats_iter(alt)?;
-    let first = pats.next().ok_or("unsupported syntax")?;
-    let mut q = Q::new(&mut *h);
+    let first = super::quot::alt_pats_iter(alt)?.next().ok_or("unsupported syntax")?;
+    let q = Q::new(&mut *h);
     if !q.is_quot(first) {
         return Err("unsupported syntax".into());
     }
-    q.quot_kind_pub(first)?;
     let quoted = q.quot_content_pub(first);
     let actual = quoted_kind(h, &quoted);
     if check_rule_kind(h, actual, expected) {
         return Ok((alt.clone(), quoted));
     }
-    if actual != h.st().names.of("choice") {
-        let actual = h.st_ref().names.display(actual);
-        return Err(format!("invalid {cmd} alternative, unexpected syntax node kind `{actual}`").into());
-    }
-    let matching = quoted.args().iter().find(|alt| {
-        let actual = quoted_kind(h, alt);
-        check_rule_kind(h, actual, expected)
-    });
-    let Some(matching) = matching else {
-        let expected = h.st_ref().names.display(expected);
-        return Err(format!("invalid {cmd} alternative, expected syntax node kind `{expected}`").into());
+    let refused = |h: &H, what: &str, kind: Name| {
+        let kind = crate::pretty::names::to_string(&h.st_ref().names, kind);
+        Err(super::Error::at(alt, format!("invalid {cmd} alternative, {what} syntax node kind `{kind}`")))
     };
-    let at = alt.args()[1].args().iter().position(|g| !matches!(g, Stx::Atom(..))).expect("a pattern group");
-    Ok((with_arg(alt, &[1, at, 0, 1], matching.clone()), matching.clone()))
+    if actual != h.st().names.of("choice") {
+        return refused(h, "unexpected", actual);
+    }
+    for choice in quoted.args() {
+        let actual = quoted_kind(h, choice);
+        if check_rule_kind(h, actual, expected) {
+            let at = alt.args()[1].args().iter().position(|g| !matches!(g, Stx::Atom(..))).expect("a pattern group");
+            return Ok((with_arg(alt, &[1, at, 0, 1], choice.clone()), choice.clone()));
+        }
+    }
+    refused(h, "expected", expected)
 }
 
 /// `stx` with `new` at the arguments `path`.
@@ -300,25 +300,23 @@ pub fn macro_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
             span_ref(keyword_pos, keyword_end)
         });
         let name = made_command(h, if explicit_kind { 0 } else { no_kind_group_scopes(i, n) }, |h| {
+            let checked = alts.iter().map(|alt| check_alt(h, alt, k, "macro_rules")).collect::<R<Vec<_>>>()?;
             let name = rules_name(h, kind, k);
             let deprecated = h.is_deprecated_syntax(k);
             h.with_deprecation_context(deprecated, |h| {
                 // The alternatives with one pattern and a syntax quotation on the right, for native expansion.
                 let mut pure = Some(Vec::new());
-                let mut checked = Vec::with_capacity(alts.len());
-                for alt in &alts {
-                    let (alt, quoted) = check_alt(h, alt, k, "macro_rules")?;
-                    let (rhs, q) = (arg(&alt, 3), Q::new(&mut *h));
+                for (alt, quoted) in &checked {
+                    let (rhs, q) = (arg(alt, 3), Q::new(&mut *h));
                     pure = match pure {
-                        Some(mut v) if super::quot::alt_pats(&alt)?.len() == 1 && q.is_quot(&rhs) => {
-                            v.push((Pat::Quot(quoted), q.quot_content_pub(&rhs)));
+                        Some(mut v) if super::quot::alt_pats(alt)?.len() == 1 && q.is_quot(&rhs) => {
+                            v.push((Pat::Quot(quoted.clone()), q.quot_content_pub(&rhs)));
                             Some(v)
                         }
                         _ => None,
                     };
-                    checked.push(alt.to_syntax());
                 }
-                rules(h, kind, k, name, checked, &attrs, out)?;
+                rules(h, kind, k, name, checked.iter().map(|(alt, _)| alt.to_syntax()).collect(), &attrs, out)?;
                 if let Some(alts) = pure {
                     native(h, kind, k, name, &alts, out);
                 }
@@ -401,29 +399,35 @@ pub fn elab_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
     let alts: Vec<Stx> = arg(&arg(stx, 7), 0).args().to_vec();
     let opt_ident = |h: &mut H, s: Stx| if is_none(h, &s) { None } else { ident(&arg(&s, 1)) };
     let cat = opt_ident(h, arg(stx, 5));
-    let expty = opt_ident(h, arg(stx, 6));
+    let expty = (!is_none(h, &arg(stx, 6))).then(|| arg(&arg(stx, 6), 1));
     let groups = kind_groups(h, &arg(stx, 4), alts, "elab_rules")?;
     let explicit_kind = !is_none(h, &arg(stx, 4));
     elab_rule_groups(h, groups, out, |h, i, n, RuleGroup { kind: k, alts, .. }, out| {
-        let deprecated = h.is_deprecated_syntax(k);
-        h.with_deprecation_context(deprecated, |h| made_command(h, if explicit_kind { 0 } else { no_kind_group_scopes(i, n) }, |h| {
+        made_command(h, if explicit_kind { 0 } else { no_kind_group_scopes(i, n) }, |h| {
             let checked = alts.iter().map(|alt| Ok(check_alt(h, alt, k, "elab_rules")?.0.to_syntax())).collect::<R<Vec<_>>>()?;
-            elab_aux(h, kind, &arg(stx, 2), k, cat, expty, &arg(stx, 0), &arg(stx, 1), out, checked)
-        }))
+            let deprecated = h.is_deprecated_syntax(k);
+            h.with_deprecation_context(deprecated, |h| {
+                elab_aux(h, kind, &arg(stx, 2), k, cat, expty.as_ref(), &arg(stx, 0), &arg(stx, 1), out, checked)
+            })
+        })
     })
 }
 
 /// `elabElabRulesAux` on the checked alternatives `alts` of kind `k`: `aux_def elabRules k : ty := value` with the
 /// elaborator type and attribute of category `cat` (`term` when only `expty` is given), after the attributes
-/// `attrs` given, of the attribute kind `attr_kind`.
+/// `attrs` given, of the attribute kind `attr_kind`. The category is compared as it is written: with macro scopes, as an
+/// identifier in a quotation has them, it is none of these.
 #[allow(clippy::too_many_arguments)]
-pub fn elab_aux<H: Host>(h: &mut H, kind: Kind, attr_kind: &Stx, k: Name, cat: Option<Name>, expty: Option<Name>,
+pub fn elab_aux<H: Host>(h: &mut H, kind: Kind, attr_kind: &Stx, k: Name, cat: Option<Name>, expty: Option<&Stx>,
     doc: &Stx, attrs: &Stx, out: &mut Out, mut alts: Vec<Syntax>) -> R<()> {
     let cat = match (cat, expty) {
-        (Some(c), _) => h.st_ref().names.display(h.st_ref().names.erase_macro_scopes(c)),
+        (Some(c), _) => crate::pretty::names::to_string(&h.st_ref().names, c),
         (None, Some(_)) => "term".to_string(),
         (None, None) => return Err("invalid elab_rules command, specify category using `elab_rules : <cat> ...`".into()),
     };
+    if let Some(expty) = expty && !matches!(cat.as_str(), "term" | "doElem") {
+        return Err(super::Error::at(expty, format!("syntax category `{cat}` does not support expected type specification")));
+    }
     let (attr, ty) = match cat.as_str() {
         "term" => ("term_elab", "Lean.Elab.Term.TermElab"),
         "command" => ("command_elab", "Lean.Elab.Command.CommandElab"),
@@ -431,16 +435,13 @@ pub fn elab_aux<H: Host>(h: &mut H, kind: Kind, attr_kind: &Stx, k: Name, cat: O
         "doElem" => return Err("elab_rules : doElem: not ported yet".into()),
         c => return Err(format!("unsupported syntax category `{c}`").into()),
     };
-    if expty.is_some() && cat != "term" {
-        return Err(format!("syntax category `{cat}` does not support expected type specification").into());
-    }
     let mut q = Q::new(&mut *h);
     let throw = q.capp("Lean.Elab.throwUnsupportedSyntax", vec![]);
     alts.push(otherwise(&mut q, throw));
     let value = if cat == "term" {
         let stx = Syntax::ident(q.h.quoted_name("stx"));
         let body = q.match_alts(vec![stx.clone()], alts);
-        match expty {
+        match expty.and_then(ident) {
             // `fun stx expectedType? => Lean.Elab.Term.withExpectedType expectedType? fun $expId => match stx with …`
             Some(id) => {
                 let expected = Syntax::ident(q.h.quoted_name("expectedType?"));
