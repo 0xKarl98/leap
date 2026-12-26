@@ -340,6 +340,12 @@ pub fn rules<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, mut alts: Vec<
     aux_def(h, name, |h| publish_macro(h, kind, k, name, &value, attrs, out))
 }
 
+fn publish_macro<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<()> {
+    elab_def(h, name, "Lean.Macro", value, attrs, out)?;
+    out.macros.push((k, name, kind));
+    Ok(())
+}
+
 /// The definition `name : ty := value` as `meta def` adds it, after the auxiliary declarations it makes.
 pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<()> {
     let ty = Q::new(h).cid(ty);

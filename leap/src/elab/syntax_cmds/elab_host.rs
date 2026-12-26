@@ -250,12 +250,15 @@ impl<C: Core> Elab<C> {
         let private = self.m.st_ref().names.display(self.m.st_ref().names.root(decl)) == "_private";
         self.set_exporting(!private && self.syntax_exposed(attrs));
         // Retain the instantiated body (`mkBodyInfo`) for consumers of the info tree, as `elabFunValues` does.
-        let r: crate::meta::R<_> = self.elab_type(ty).and_then(|ty| self.with_body_info(value, |me| {
-            let x = me.elab(value, Some(ty))?;
-            // `elabMutualDef`'s `synthesizeSyntheticMVarsNoPostponing`.
-            me.synthesize(crate::elab::Postpone::No)?;
-            Ok((ty, me.m.instantiate_mvars(x)))
-        }));
+        let r: crate::meta::R<_> = self.elab_type(ty).and_then(|ty| {
+            let x = self.with_body_info(value, |me| {
+                let x = me.elab(value, Some(ty))?;
+                // `elabMutualDef`'s `synthesizeSyntheticMVarsNoPostponing`.
+                me.synthesize(crate::elab::Postpone::No)?;
+                Ok(me.m.instantiate_mvars(x))
+            })?;
+            Ok((ty, x))
+        });
         let (ty, mut x) = match r {
             Ok(r) => r,
             Err(e) => return Err(match e.report_message() {
