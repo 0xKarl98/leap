@@ -340,3 +340,37 @@ run_cmd do
   setEnv s.env
   elabCommand (← `(#synth Mark))
 end
+
+/-! Scopes that Lean code opens itself: another one of the same name is another scope. -/
+
+/--
+info: one
+---
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+    elabCommand (← `(#synth Mark))
+  withNamespace `A do
+    elabCommand (← `(#synth Mark))
+/--
+info: one
+---
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
+run_cmd do
+  withNamespace `A do
+    withNamespace `B do
+      elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+      modifyScope fun sc => { sc with isNoncomputable := true }
+      elabCommand (← `(#synth Mark))
+    elabCommand (← `(#synth Mark))

@@ -163,6 +163,9 @@ struct LeanOpened {
     /// The scopes of the environment around them.
     within: Vec<u64>,
     header: String,
+    /// Lean's object of its namespace, which a change of the scope keeps (`modifyScope`). Lean code that opens another
+    /// scope there makes a new one.
+    namespace: Obj<lean::Name>,
     opening: u64,
 }
 
@@ -208,9 +211,9 @@ fn follow_environment<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, lists: Option<St
     let mut open = openings(rt, env);
     if let Some(StateList { state, around, list }) = lists {
         let more = (list.iter().count() + around).saturating_sub(open.len());
-        let headers: Vec<String> = list.iter().take(more).map(|s| s.header().as_str().to_owned()).collect();
-        for header in headers.into_iter().rev() {
-            open.push(lean_opened(rt, state, &open, header));
+        let scopes: Vec<_> = list.iter().take(more).map(|s| (s.header().as_str().to_owned(), s.curr_namespace().to_owned())).collect();
+        for (header, namespace) in scopes.into_iter().rev() {
+            open.push(lean_opened(rt, state, &open, header, namespace));
         }
     }
     let visibility: rustc_hash::FxHashMap<_, _> = super::env::record_layer_visibility(rt).into_iter().collect();
@@ -244,16 +247,26 @@ fn set_opening(outer: &mut Shared<Vec<OuterScope>>, outermost: &mut u64, depth: 
 }
 
 /// What the scope `header` is that Lean code opened itself in `state`, in an environment with the scopes `within`. It
-/// starts with the local entries of the innermost of those. One that is open again under the same header right after
-/// another was closed counts as that one.
-fn lean_opened<C: Core>(rt: &mut Rt<H<C>>, state: usize, within: &[u64], header: String) -> u64 {
-    let known = rt.host.opened.lean.iter().find(|l| l.state == state && l.within == within && l.header == header);
+/// starts with the local entries of the innermost of those.
+fn lean_opened<C: Core>(rt: &mut Rt<H<C>>, state: usize, within: &[u64], header: String, namespace: Obj<lean::Name>) -> u64 {
+    let known = rt.host.opened.lean.iter()
+        .find(|l| l.state == state && l.within == within && l.header == header && l.namespace.borrow().same(namespace.borrow()));
     if let Some(known) = known { return known.opening; }
     let opening = rt.elab().alloc_scope_id();
     let opened = &mut rt.host.opened;
     if let Some(around) = within.last().and_then(|w| opened.scopes.get(w)).cloned() { opened.scopes.insert(opening, around); }
-    opened.lean.push(LeanOpened { state, within: within.to_vec(), header, opening });
+    opened.lean.push(LeanOpened { state, within: within.to_vec(), header, namespace, opening });
     opening
+}
+
+/// The scopes that Lean code opened have other objects in `list`, which was made of the native stack.
+fn renew<C: Core>(rt: &mut Rt<H<C>>, list: Ref<'_, List<lean::CommandScope>>) {
+    if rt.host.opened.lean.is_empty() { return; }
+    let (_, outer, outermost) = stack(rt.elab());
+    let openings = outer.iter().rev().map(|o| o.opening).chain(std::iter::once(outermost));
+    for (scope, opening) in list.iter().zip(openings) {
+        if let Some(l) = rt.host.opened.lean.iter_mut().find(|l| l.opening == opening) { l.namespace = scope.curr_namespace().to_owned(); }
+    }
 }
 
 /// The native scopes around a command that Lean code runs (`enter_state`).
@@ -292,6 +305,7 @@ pub(super) fn follow_command<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<le
 /// environment is in force where the state's code goes on.
 pub(super) fn leave_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean::CommandState>>, caller: Caller, list: Option<&Obj<List<lean::CommandScope>>>) {
     keep(rt);
+    if let Some(list) = list { renew(rt, list.borrow()); }
     let Caller { stack, lists, on_own_state } = caller;
     let e = rt.elab();
     e.environment_scopes.on_own_state = on_own_state;
