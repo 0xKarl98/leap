@@ -8457,9 +8457,8 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
             let dir = projects.join(project);
             fs::create_dir_all(dir.join("Lib")).unwrap();
             fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
-            fs::write(dir.join("lakefile.toml"), format!("name = \"{project}\"\ndefaultTargets = [\"Lib\", \"{only}\"{}]\n{config}\
-                [[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"{only}\"\n",
-                if project == "app" { ", \"dep/Dep\"" } else { "" })).unwrap();
+            fs::write(dir.join("lakefile.toml"), format!("name = \"{project}\"\ndefaultTargets = [\"Lib\", \"{only}\"]\n{config}\
+                [[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"{only}\"\n")).unwrap();
             fs::write(dir.join("Lib/Basic.lean"), format!("def value := {value}\n")).unwrap();
             fs::write(dir.join("Lib.lean"), if project == "b" { "import Lib.Basic\nimport Lib.Extra\n" } else { "import Lib.Basic\n" }).unwrap();
             if project == "b" { fs::write(dir.join("Lib/Extra.lean"), "def extra := 1\n").unwrap(); }
@@ -8470,7 +8469,7 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
                 fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
                 fs::write(dep.join("Dep.lean"), "def dep := 100\n").unwrap();
             }
-            fs::write(dir.join(format!("{only}.lean")), format!("def val{} := {value}\n", &only["Only".len()..])).unwrap();
+            fs::write(dir.join(format!("{only}.lean")), format!("{}def val{} := {value}\n", if project == "app" { "import Dep\n" } else { "" }, &only["Only".len()..])).unwrap();
             run(Command::new(if name == "leap" { leap.clone() } else { stock.join("lake") }).current_dir(&dir).arg("build"));
         }
         serde_json::from_slice(&run(Command::new("python3").args(["-B", "tests/fixtures/lsp_outside_files.py"]).arg(lean).arg(&projects))).unwrap()
