@@ -921,9 +921,12 @@ struct Transfer {
 }
 
 impl Transfer {
-    /// The attempts without a byte after which the transfer has failed, each twice as long after the one before it as that one.
-    const ATTEMPTS: u32 = 5;
+    /// The attempts in a row without a byte after which the transfer has failed, when none came before and when some did, each twice as long
+    /// after the one before it as that one.
+    const ATTEMPTS: [u32; 2] = [2, 5];
     const WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+    /// The seconds without a byte after which a transfer has broken off.
+    const STALL: &str = if cfg!(test) { "3" } else { "30" };
 
     /// With `progress`, curl's progress bar on standard error when it is a terminal.
     fn start(url: &str, errors: PathBuf, progress: bool) -> Result<Self, String> {
@@ -934,9 +937,9 @@ impl Transfer {
 
     fn curl(url: &str, errors: &Path, progress: bool, from: u64) -> Result<(std::process::Child, std::process::ChildStdout), String> {
         let mut curl = std::process::Command::new("curl");
-        // curl retries a server's transient error (HTTP 408, 429, 5xx), and ends a transfer that brings nothing for 30 s.
-        curl.args([if progress { "--progress-bar" } else { "--silent" }, "--show-error", "--location", "--fail", "--retry", "2",
-            "--speed-limit", "1", "--speed-time", "30", "--output", "-"]).stdout(std::process::Stdio::piped());
+        // Without `--retry`: curl would begin again where it began after it has written some of the bytes.
+        curl.args([if progress { "--progress-bar" } else { "--silent" }, "--show-error", "--location", "--fail",
+            "--speed-limit", "1", "--speed-time", Self::STALL, "--output", "-"]).stdout(std::process::Stdio::piped());
         if from > 0 { curl.args(["--continue-at", &from.to_string()]); }
         curl.arg(url);
         leap_sys::process::die_with_parent_cmd(&mut curl);
@@ -961,8 +964,8 @@ impl Transfer {
             "" => format!("{}: curl {status}", self.url),
             error => format!("{}: {error} ({status})", self.url),
         };
-        // One that never began, or that curl cannot go on with: its output failed (23), or the server sends no ranges (33).
-        if self.bytes == 0 || self.attempts == Self::ATTEMPTS || matches!(status.code(), None | Some(23 | 33)) { return Err(failed); }
+        // What curl cannot go on with: its output failed (23), or the server sends no ranges (33).
+        if self.attempts == Self::ATTEMPTS[usize::from(self.bytes > 0)] || matches!(status.code(), None | Some(23 | 33)) { return Err(failed); }
         std::thread::sleep(Self::WAIT * 2u32.pow(self.attempts));
         self.attempts += 1;
         (self.curl, self.out) = Self::curl(&self.url, &self.errors, self.progress, self.bytes)?;
@@ -1961,7 +1964,8 @@ pub(super) mod tests {
     /// An HTTP server, on its own thread, of the files under `dir`: 404 for a file it lacks, a range of one when asked. A
     /// file with a `.cut` beside it (holding a number N) is announced whole and sent only in its first N bytes, whatever
     /// is asked of it, a connection that always drops there; one with a `.drop`, in pieces of at most N bytes, each on
-    /// a connection of its own.
+    /// a connection of its own; one with a `.stall`, likewise, each but the last on a connection that then brings nothing.
+    /// One with a `.busy` is refused with HTTP 503 as often as it says.
     pub(in crate::build) fn serve(dir: PathBuf) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1992,10 +1996,18 @@ pub(super) mod tests {
                 let _ = match read {
                     Ok(body) => {
                         let (from, to) = range.map_or((0, body.len()), |(a, b)| (a, b.map_or(body.len(), |b| b + 1)));
-                        let cut = number("cut").or(number("drop").map(|n| from + n)).map_or(to, |n| n.clamp(from, to));
+                        if let Some(n) = number("busy").filter(|n| *n > 0) {
+                            std::fs::write(file.with_extension("busy"), (n - 1).to_string()).unwrap();
+                            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
+                        let stall = number("stall");
+                        let cut = number("cut").or(number("drop").or(stall).map(|n| from + n)).map_or(to, |n| n.clamp(from, to));
                         let status = if range.is_some() { format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{}", to - 1, body.len()) } else { "200 OK".into() };
                         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", to - from);
-                        stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body[from..cut]))
+                        let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body[from..cut]));
+                        if stall.is_some() && cut < to { std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(20)); drop(stream); }); }
+                        sent
                     }
                     Err(_) => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                 };
@@ -2051,13 +2063,16 @@ pub(super) mod tests {
         assert_eq!(std::fs::read(cache.join(&artifact)).unwrap(), whole);
         assert!(download_marker(&cache, &key).is_file());
         assert!(!staged(&cache));
-        // A connection that drops: the transfer goes on where it stopped.
-        let (dropping, at) = server("dropping", Some(bytes.as_slice()));
-        std::fs::write(at.with_extension("drop"), (bytes.len() / 7).to_string()).unwrap();
-        let resumed = root.join("cache-dropping");
-        std::fs::create_dir_all(&resumed).unwrap();
-        assert!(matches!(get_from(&serve(dropping), &key, &resumed, true, || {}), Ok(Got::Unpacked { modules: 1, .. })));
-        assert_eq!(std::fs::read(resumed.join(&artifact)).unwrap(), &whole[..record.cut as usize]);
+        // A connection that drops or stalls: the transfer goes on where it stopped. A server that is busy at first is asked again.
+        for (how, n) in [("drop", bytes.len() / 7), ("stall", bytes.len() * 2 / 3), ("busy", 2)] {
+            let (dir, at) = server(how, Some(bytes.as_slice()));
+            std::fs::write(at.with_extension(how), n.to_string()).unwrap();
+            let resumed = root.join(format!("cache-{how}"));
+            std::fs::create_dir_all(&resumed).unwrap();
+            let got = get_from(&serve(dir), &key, &resumed, true, || {});
+            assert!(matches!(got, Ok(Got::Unpacked { modules: 1, bytes: b }) if b == bytes.len() as u64), "{how}: {:?}", got.err());
+            assert_eq!(std::fs::read(resumed.join(&artifact)).unwrap(), &whole[..record.cut as usize], "{how}");
+        }
         // `get --full`'s completion: the deferred frames downloaded together, the artifacts completed from them.
         let full = root.join("cache-full");
         assert!(matches!(get_from(&good_server, &key, &full, true, || {}), Ok(Got::Unpacked { modules: 1, .. })));
