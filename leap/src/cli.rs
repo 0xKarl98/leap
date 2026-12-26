@@ -789,7 +789,7 @@ fn copy_writable(from: &Path, to: &Path) -> bool {
     std::fs::copy(from, to).is_ok() && std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o644)).is_ok()
 }
 
-fn has_lakefile(dir: &Path) -> bool {
+pub(crate) fn has_lakefile(dir: &Path) -> bool {
     dir.join("lakefile.lean").is_file() || dir.join("lakefile.toml").is_file()
 }
 
@@ -10972,11 +10972,16 @@ pub(crate) fn lsp_workspace_modules(
 ) -> (Vec<crate::lsp::refs::WorkspaceModuleInfo>, Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(base) = try_toolchain_set() else { return (Vec::new(), Vec::new(), Vec::new()) };
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let project = lsp_project(file, workspace_dir, lake_mode, &import_names(&text), &base, &mut |_| {});
-    let Ok(Some(project)) = project else { return (Vec::new(), Vec::new(), Vec::new()) };
-    let Ok(ws) = lsp_open_workspace(&project.imports, &base) else { return (Vec::new(), Vec::new(), Vec::new()) };
-    try_workspace_plan_with_progress(&ws, &[], &mut |_| {}).map_or_else(
-        |_| (Vec::new(), Vec::new(), Vec::new()),
+    let imports = crate::build::plan::import_names(&text);
+    let Ok(Some(project)) = lsp_project(file, workspace_dir, lake_mode, &imports, &base, &mut |_| {}) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let plan = project.plan.or_else(|| {
+        let ws = lsp_open_workspace(&project.imports, &base).ok()?;
+        try_workspace_plan_with_progress(&ws, &[], &mut |_| {}).ok()
+    });
+    plan.map_or_else(
+        || (Vec::new(), Vec::new(), Vec::new()),
         |plan| {
             let (ilean_dirs, src_dirs) = crate::lsp::refs::collect_ilean_and_src_dirs_from_env(&plan.env);
             (workspace_module_infos(&plan), ilean_dirs, src_dirs)
@@ -12990,18 +12995,16 @@ fn find_lake_workspace(start: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The modules that the header of `text` imports; none when it doesn't parse.
-fn import_names(text: &str) -> Vec<String> {
-    crate::build::plan::parse_imports(text).map_or_else(|_| Vec::new(), |(_, imports)| imports.into_iter().map(|i| i.module).collect())
-}
-
 /// The Lake workspaces of a language server's document.
-#[derive(Debug, PartialEq, Eq)]
 struct LspProject {
-    /// The one whose modules it imports.
+    /// The one whose modules it imports, and its plan when the search has it.
     imports: PathBuf,
-    /// The one that configures it, whose options it has. A file that finds its imports by `LEAN_PATH` alone has none.
-    configures: Option<PathBuf>,
+    plan: Option<Plan>,
+    /// Whether that one configures it: `lake setup-file` gives options, native libraries and errors about imports for its
+    /// own workspace. Lean has only the module files of one that it finds by `LEAN_PATH`.
+    configured: bool,
+    /// The options that another workspace gives it.
+    settings: Option<String>,
 }
 
 /// The workspaces of the document `file` with the imports `imports`. The one that configures it is the one around it,
@@ -13010,88 +13013,35 @@ struct LspProject {
 fn lsp_project(
     file: &Path, client_dir: &Path, lake_mode: bool, imports: &[String], base: &Path, on_progress: &mut dyn FnMut(&str),
 ) -> Result<Option<LspProject>, String> {
+    use crate::build::lean_path::{Project, Search, real_path};
     let own = find_lake_workspace(file)
         .or_else(|| if lake_mode { find_lake_workspace(client_dir) } else { None })
         .or_else(|| std::env::current_dir().ok().filter(|dir| has_lakefile(dir)));
-    let lean_path = std::env::var("LEAN_PATH").unwrap_or_default();
-    let listed: Vec<PathBuf> = lean_path.split(':').filter(|dir| !dir.is_empty()).map(|dir| real_path(Path::new(dir))).collect();
-    let root = own.clone().map(|dir| real_path(&dir));
-    if own.is_some() && listed.iter().all(|dir| root.as_ref().is_some_and(|root| dir.starts_with(root))) {
-        return Ok(own.map(|dir| LspProject { imports: dir.clone(), configures: Some(dir) }));
-    }
-    let mut layouts: Vec<(PathBuf, crate::build::plan::WorkspaceLayout)> = Vec::new();
-    let mut open = |dir: &Path, layouts: &mut Vec<(PathBuf, crate::build::plan::WorkspaceLayout)>| {
-        if layouts.iter().any(|(opened, _)| opened == dir) { return; }
-        let layout = lsp_open_workspace(dir, base).and_then(|ws| match try_workspace_plan_with_progress(&ws, &[], on_progress) {
-            Ok(plan) => Ok(plan.workspace),
-            Err((e, layout)) => layout.ok_or(e),
-        });
-        // One that doesn't resolve has no modules for the search. The file's own reports its error when it is opened.
-        if let Ok(layout) = layout { layouts.push((dir.to_owned(), layout)); }
-    };
-    if let Some(root) = &root { open(root, &mut layouts); }
-    // Only projects that no other one here requires: `lake env` lists a workspace after its packages, which it has around
-    // them or beside it.
-    for dir in listed.iter().rev() {
-        let mut around: Vec<&Path> = dir.ancestors().filter(|dir| has_lakefile(dir)).collect();
-        while !layouts.iter().any(|(_, layout)| layout.packages.iter().any(|p| real_path(Path::new(&p.lean_lib_dir)) == *dir))
-            && let Some(project) = around.pop()
-        {
-            open(project, &mut layouts);
-        }
-    }
+    let alone = |own: Option<PathBuf>| Ok(own.map(|imports| LspProject { imports, plan: None, configured: true, settings: None }));
+    let shown = plan_olean_search_path(None, None);
+    let entries = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
     let toolchain = valid_set_modules(base).unwrap_or_default();
-    let imports: Vec<&str> = imports.iter().map(String::as_str).filter(|m| !toolchain.contains(*m)).collect();
-    let chosen = project_of_imports(&imports, root.as_deref(), &listed, &layouts)?;
-    Ok(match (chosen, own) {
-        (Some(dir), Some(own)) if Some(dir) == root.as_deref() => Some(LspProject { imports: own.clone(), configures: Some(own) }),
-        (Some(dir), own) => Some(LspProject { imports: dir.to_owned(), configures: own }),
-        (None, own) => own.map(|dir| LspProject { imports: dir.clone(), configures: Some(dir) }),
-    })
-}
-
-/// `path` without symbolic links and `..`, also when only its first directories exist: a project that leap alone built has
-/// none for `.olean` files.
-fn real_path(path: &Path) -> PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut rest = Vec::new();
-    for dir in path.ancestors() {
-        if let Ok(real) = std::fs::canonicalize(dir) {
-            return rest.iter().rev().fold(real, |path, name| path.join(name));
-        }
-        let Some(name) = dir.file_name() else { break };
-        rest.push(name.to_owned());
-    }
-    path
-}
-
-/// The project among `layouts` in which Lake finds each of `imports` where Lean's search does: in the project `own`, or
-/// else in the first directory of `listed` (`LEAN_PATH`) with its top-level name. None when the search finds none of them.
-fn project_of_imports<'a>(
-    imports: &[&str], own: Option<&Path>, listed: &[PathBuf], layouts: &'a [(PathBuf, crate::build::plan::WorkspaceLayout)],
-) -> Result<Option<&'a Path>, String> {
-    let canonical = |dir: &str| real_path(Path::new(dir));
-    let own = own.and_then(|own| layouts.iter().find(|(dir, _)| dir == own));
-    let found: Vec<(&str, PathBuf)> = imports.iter().filter_map(|&import| {
-        let dir = own.and_then(|(_, layout)| layout.module_lean_lib_dir(import)).map(canonical).or_else(|| {
-            listed.iter().find(|dir| layouts.iter().any(|(_, layout)| layout.lean_lib_dirs_with_root(import).any(|d| canonical(d) == **dir))).cloned()
-        });
-        Some((import, dir?))
-    }).collect();
-    if found.is_empty() { return Ok(None); }
-    // Where the directory's package lacks the module, the search ends there all the same, and the import fails.
-    let has = |layout: &crate::build::plan::WorkspaceLayout, import: &str, dir: &Path| {
-        if layout.lean_lib_dirs_of(import).any(|d| canonical(d) == dir) {
-            layout.module_lean_lib_dir(import).is_some_and(|d| canonical(d) == dir)
-        } else {
-            layout.lean_lib_dirs_with_root(import).any(|d| canonical(d) == dir)
-        }
+    if entries == 0 || imports.iter().all(|m| toolchain.contains(m)) { return alone(own); }
+    let mut open = |dir: &Path| {
+        let ws = lsp_open_workspace(dir, base)?;
+        try_workspace_plan_with_progress(&ws, &[], on_progress).map_err(|(e, _)| e)
     };
-    if let Some((dir, _)) = layouts.iter().find(|(_, layout)| found.iter().all(|(import, dir)| has(layout, import, dir))) {
-        return Ok(Some(dir));
-    }
-    let places: Vec<String> = found.iter().map(|(import, dir)| format!("`{import}` from {}", dir.display())).collect();
-    Err(format!("the imports of this file come from several Lake projects, and leap's language server takes them from one:\n  {}", places.join("\n  ")))
+    let own_project = match &own {
+        // One that doesn't resolve reports its error when its file is set up.
+        Some(dir) => match open(&real_path(dir)) {
+            Ok(plan) => Some(Project::new(real_path(dir), plan)),
+            Err(_) => return alone(own),
+        },
+        None => None,
+    };
+    let configures = own_project.is_some();
+    let mut search = Search::new(&toolchain, &shown, entries, own_project, &mut open);
+    let chosen = search.project_of(imports, configures)?;
+    let mut projects = std::mem::take(&mut search.projects);
+    let settings = if configures && chosen != 0 { projects[0].plan.external_server_settings().map(|raw| raw.get().to_owned()) } else { None };
+    let Project { dir, plan, .. } = projects.swap_remove(chosen);
+    let configured = configures && chosen == 0;
+    Ok(Some(LspProject { imports: if configured { own.expect("the server's project") } else { dir }, plan: Some(plan), configured, settings }))
 }
 
 /// The workspace `dir` for the language server, which goes on without it when it can't be opened.
@@ -13735,8 +13685,8 @@ pub(crate) fn resolve_lsp_document_with_progress(
         workspace_modules: Vec::new(),
         startup_error,
     };
-    let parsed_imports = import_names(text);
-    let project = match lsp_project(&file_path, workspace_dir, lake_mode, &parsed_imports, &base_toolchain, on_progress) {
+    let parsed_imports = crate::build::plan::import_names(text);
+    let mut project = match lsp_project(&file_path, workspace_dir, lake_mode, &parsed_imports, &base_toolchain, on_progress) {
         Ok(Some(project)) => project,
         Ok(None) => return alone(None),
         Err(e) => return alone(Some(e)),
@@ -13764,7 +13714,10 @@ pub(crate) fn resolve_lsp_document_with_progress(
     // rather than `rel_mod` (which includes `srcDir` prefixes and fails as an unknown target).
     let file_canon = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
     let file_spec = file_in_ws.display().to_string();
-    let (cached_match, cached_default) = try_cached_lsp_plan(&ws, &file_in_ws, &file_spec);
+    let (cached_match, cached_default) = match project.plan.take().filter(|_| !file_in_ws.starts_with(&ws.dir)) {
+        Some(plan) => (None, Some(plan)),
+        None => try_cached_lsp_plan(&ws, &file_in_ws, &file_spec),
+    };
     let plan = if let Some(p) = cached_match {
         Ok(p)
     } else if file_in_ws.starts_with(&ws.dir) && file_in_ws.is_file() {
@@ -13866,20 +13819,14 @@ pub(crate) fn resolve_lsp_document_with_progress(
         .map(|m| m.name.clone())
         .or(rel_mod)
         .unwrap_or_else(|| standalone_module_name(&file_path));
-    // `lake setup-file` gives options, native libraries and errors about imports for its own workspace. Lean has only the
-    // module files of one that it finds by `LEAN_PATH`.
-    let configured = project.configures.as_ref() == Some(&project.imports);
+    let configured = project.configured;
     let module_settings = if !configured {
-        project.configures.as_ref().and_then(|dir| {
-            let own = lsp_open_workspace(dir, &ws.base).ok()?;
-            try_workspace_plan_with_progress(&own, &[], on_progress).ok()?.external_server_settings()
-        })
+        project.settings.take()
     } else if plan_mod.is_some() {
-        plan.server_settings(&module_name)
+        plan.server_settings(&module_name).map(|raw| raw.get().to_owned())
     } else {
-        plan.external_server_settings()
-    }
-    .map(|raw| raw.get().to_owned());
+        plan.external_server_settings().map(|raw| raw.get().to_owned())
+    };
     // Analyze buffer imports (and transitive on-disk workspace imports) to detect direct or
     // transitive missing workspace-library imports and self-imports (matching `lake setup-file`),
     // while keeping valid-graph workspace imports to check/build alongside them.
@@ -14692,59 +14639,6 @@ fn format_setup_file_failures(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_real_path_can_end_in_directories_that_are_not_there() {
-        let root = super::TempDir::new("leap-real-path");
-        let at = std::fs::canonicalize(root.path()).unwrap();
-        for dir in ["a", "b"] { std::fs::create_dir(at.join(dir)).unwrap(); }
-        std::os::unix::fs::symlink(at.join("a"), at.join("link")).unwrap();
-        assert_eq!(super::real_path(&at.join("b/../a/lib/lean")), at.join("a/lib/lean"));
-        assert_eq!(super::real_path(&at.join("link/./lib")), at.join("a/lib"));
-        assert_eq!(super::real_path(&at.join("a")), at.join("a"));
-    }
-
-    #[test]
-    fn imports_choose_the_project_that_leans_search_finds() {
-        use crate::build::plan::{GlobMeta, WorkspaceLayout, WorkspaceLib, WorkspacePkg};
-        use std::path::{Path, PathBuf};
-        // The workspace of the packages, each with its directory for `.olean` files and its libraries.
-        let layout = |packages: &[(&str, &[&str])]| WorkspaceLayout {
-            packages: packages.iter().map(|(dir, _)| WorkspacePkg {
-                key_name: (*dir).to_owned(), dir: PathBuf::from(dir), lean_lib_dir: format!("{dir}/lib"), ir_dir: format!("{dir}/ir"),
-            }).collect(),
-            libraries: packages.iter().flat_map(|(dir, libs)| libs.iter().map(move |lib| WorkspaceLib {
-                pkg_key_name: (*dir).to_owned(), src_dir: PathBuf::from(dir), roots: vec![(*lib).to_owned()], should_precompile_imports: false,
-                globs: vec![GlobMeta { kind: "one".to_owned(), name: (*lib).to_owned() }],
-            })).collect(),
-            exe_roots: Vec::new(),
-        };
-        let layouts = [
-            (PathBuf::from("/a"), layout(&[("/a", &["Lib", "OnlyA"]), ("/a/dep", &["Dep"])])),
-            (PathBuf::from("/b"), layout(&[("/b", &["Lib", "OnlyB"])])),
-            (PathBuf::from("/c"), layout(&[("/c", &["Lib.Other"])])),
-        ];
-        let search = |own: Option<&str>, listed: &[&str], imports: &[&str]| {
-            let listed: Vec<PathBuf> = listed.iter().map(|dir| Path::new(dir).join("lib")).collect();
-            super::project_of_imports(imports, own.map(Path::new), &listed, &layouts).map(|dir| dir.map(|dir| dir.display().to_string()))
-        };
-        let found = |dir: &str| Ok(Some(dir.to_owned()));
-        assert_eq!(search(None, &["/a", "/b"], &["Lib.Basic"]), found("/a"));
-        assert_eq!(search(None, &["/b", "/a"], &["Lib.Basic"]), found("/b"));
-        assert_eq!(search(None, &["/a", "/b"], &["OnlyB"]), found("/b"));
-        assert_eq!(search(None, &["/a", "/b"], &["Lib", "OnlyB"]).unwrap_err().lines().skip(1).collect::<Vec<_>>(),
-            ["  `Lib` from /a/lib", "  `OnlyB` from /b/lib"]);
-        // The packages of a workspace, in any order.
-        assert_eq!(search(None, &["/a/dep", "/a"], &["Dep", "Lib"]), found("/a"));
-        assert_eq!(search(None, &["/a"], &["Dep"]), Ok(None));
-        // The server's own project comes first, and `LEAN_PATH` has what it lacks.
-        assert_eq!(search(Some("/a"), &["/b"], &["Lib"]), found("/a"));
-        assert_eq!(search(Some("/a"), &["/b"], &["OnlyB"]), found("/b"));
-        assert_eq!(search(None, &["/d"], &["Lib"]), Ok(None));
-        // The first directory with the top-level name ends the search, though it lacks the module.
-        assert_eq!(search(None, &["/c", "/a"], &["Lib.Basic"]), found("/c"));
-        assert_eq!(search(None, &["/a/dep", "/a", "/c"], &["Dep", "Lib.Other"]), found("/a"));
-    }
-
     #[test]
     fn short_write_never_publishes_a_partial_file() {
         let dir = super::TempDir::new("leap-short-write");

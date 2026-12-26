@@ -2035,33 +2035,17 @@ impl WorkspaceLayout {
     /// The workspace package that owns `module` (searching each package's libraries then
     /// executable roots in `Workspace.findTargetModule?` order).
     pub fn module_pkg(&self, module: &str) -> Option<&WorkspacePkg> {
-        self.module_pkgs(module).next()
+        self.module_places(module).next().map(|(i, _)| &self.packages[i])
     }
 
-    /// Every package that has a place for `module`, the owner first.
-    fn module_pkgs<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s WorkspacePkg> + use<'s, 'm> {
+    /// The packages with a place for `module`, the one that owns it first: the index of each, and the module's source there.
+    pub fn module_places<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = (usize, PathBuf)> + use<'s, 'm> {
         let parts = split_lean_name(module);
-        self.packages.iter().filter(move |pkg| {
-            self.libraries.iter().any(|l| l.pkg_key_name == pkg.key_name && l.is_buildable_parts(&parts))
-                || self.exe_roots.iter().any(|e| e.pkg_key_name == pkg.key_name && e.root == module)
+        self.packages.iter().enumerate().filter_map(move |(i, pkg)| {
+            let library = self.libraries.iter().find(|l| l.pkg_key_name == pkg.key_name && l.is_buildable_parts(&parts)).map(|l| l.src_file(module));
+            let source = library.or_else(|| self.exe_roots.iter().find(|e| e.pkg_key_name == pkg.key_name && e.root == module).map(|e| e.src_file.clone()));
+            Some((i, source?))
         })
-    }
-
-    /// The `leanLibDir`s of the packages that have a module with the top-level name of `module`, by which Lean's search
-    /// takes a directory (`SearchPath.findRootWithExt`), whether or not they have `module` itself.
-    pub fn lean_lib_dirs_with_root<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s str> + use<'s, 'm> {
-        let root = split_lean_name(module)[0];
-        self.packages.iter().filter(move |pkg| {
-            self.libraries.iter().filter(|l| l.pkg_key_name == pkg.key_name)
-                .flat_map(|l| l.roots.iter().chain(l.globs.iter().map(|g| &g.name)))
-                .chain(self.exe_roots.iter().filter(|e| e.pkg_key_name == pkg.key_name).map(|e| &e.root))
-                .any(|name| split_lean_name(name)[0] == root)
-        }).map(|pkg| pkg.lean_lib_dir.as_str())
-    }
-
-    /// The `leanLibDir`s of the packages that have a place for `module`.
-    pub fn lean_lib_dirs_of<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s str> + use<'s, 'm> {
-        self.module_pkgs(module).map(|pkg| pkg.lean_lib_dir.as_str())
     }
 
     /// The Lake `leanLibDir` (`LEAN_PATH` entry) of the package that owns `module`.
@@ -2166,6 +2150,11 @@ fn find_ws_lib_by_src<'a>(abs_file: &'a Path, parsed_libs: &[ParsedLib<'_>], cwd
         }
     }
     None
+}
+
+/// The modules that the header of `text` imports; none when it doesn't parse.
+pub fn import_names(text: &str) -> Vec<String> {
+    parse_imports(text).map_or_else(|_| Vec::new(), |(_, imports)| imports.into_iter().map(|i| i.module).collect())
 }
 
 /// `Lean.modToFilePath dir mod_name ext`.

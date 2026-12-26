@@ -1,52 +1,113 @@
 """LSP test: `lean --server` on a file outside any Lake project (#1053). Lean's server runs `lake setup-file` for it in its
-own directory, whose project configures the file, and finds the other imports by `LEAN_PATH`, for each top-level module in
-the first directory that has it. `lsp_outside_files.py LEAN DIRECTORY` prints the messages of each case as JSON; the
-directory has the projects `a`, `b`, `custom` and `app`, which has a package, and the empty directory `outside`."""
+own directory, whose project configures the file. The other modules, with all that they import, come from `LEAN_PATH`: each
+from the first directory that has its top-level name. `lsp_outside_files.py make DIRECTORY` makes the projects in PROJECTS
+there, to be built in this order; `lsp_outside_files.py LEAN DIRECTORY` prints the messages of each case as JSON."""
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench/lsp"))
 from diff import LspClient
 
-lean, root = sys.argv[1], Path(sys.argv[2]).resolve()
 OUT = ".lake/build/lib/lean"
-A, B, CUSTOM = f"{root}/a/{OUT}", f"{root}/b/{OUT}", f"{root}/custom/artifacts/oleans"
-VALUE, ONLY_B = "import Lib.Basic\n#eval value\n", "import OnlyB\n#eval valB\n"
+DEP = "app/.lake/packages/dep"
+
+
+def config(name: str, targets: list[str], options: str = "", **libraries: str) -> str:
+    """A `lakefile.toml` with the libraries given by the one root of each."""
+    return f"name = \"{name}\"\ndefaultTargets = {json.dumps(targets)}\n{options}" + "".join(
+        f"[[lean_lib]]\nname = \"{library}\"\nroots = [\"{root}\"]\n" for library, root in libraries.items())
+
+
+PROJECTS = {
+    # `Unbuilt` is declared here, and built only in `b`.
+    "a": {"lakefile.toml": config("a", ["Lib", "OnlyA"], Lib="Lib", OnlyA="OnlyA", Unbuilt="Unbuilt"),
+          "Lib.lean": "import Lib.Basic\n", "Lib/Basic.lean": "def value := 7\n", "OnlyA.lean": "def valA := 7\n", "Unbuilt.lean": "def built := 1\n"},
+    "b": {"lakefile.toml": config("b", ["Lib", "OnlyB", "Unbuilt"], "leanOptions = {autoImplicit = false}\n", Lib="Lib", OnlyB="OnlyB", Unbuilt="Unbuilt"),
+          "Lib.lean": "import Lib.Basic\nimport Lib.Extra\n", "Lib/Basic.lean": "def value := 42\n", "Lib/Extra.lean": "def extra := 1\n",
+          "OnlyB.lean": "def valB := 42\n", "Unbuilt.lean": "def built := 777\n"},
+    "custom": {"lakefile.toml": config("custom", ["Lib"], "buildDir = \"artifacts\"\nleanLibDir = \"oleans\"\n", Lib="Lib"),
+               "Lib.lean": "import Lib.Basic\n", "Lib/Basic.lean": "def value := 9\n"},
+    # Its library has a place for every module, also for `Init`.
+    "wild": {"lakefile.lean": "import Lake\nopen Lake DSL\npackage wild\n@[default_target]\nlean_lib Wild where\n  srcDir := \"src\"\n  globs := #[.submodules .anonymous]\n",
+             "src/Foo.lean": "prelude\naxiom foo : Prop\n"},
+    # The package and the project share the name `Shared`.
+    "app": {"lakefile.toml": config("app", ["Lib", "OnlyApp", "Second"], "[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n",
+                                    Lib="Lib", OnlyApp="OnlyApp", Second="Shared.Second"),
+            "Lib.lean": "import Lib.Basic\n", "Lib/Basic.lean": "def value := 11\n", "OnlyApp.lean": "import Dep\nimport Shared.First\ndef valApp := 11\n",
+            "Shared/Second.lean": "def second := 2\n",
+            ".lake/packages/dep/lakefile.toml": config("dep", ["Dep"], Dep="Dep", First="Shared.First"), ".lake/packages/dep/Dep.lean": "def dep := 100\n",
+            ".lake/packages/dep/Shared/First.lean": "def first := 1\n"},
+    "app/nested": {"lakefile.toml": config("nested", ["Nested"], Nested="Nested"), "Nested.lean": "def nested := 42\n"},
+    "other": {"lakefile.toml": config("other", ["Dep"], Dep="Dep"), "Dep.lean": "def dep := 40\n"},
+}
+VALUE, ONLY_B, EXTRA = "import Lib.Basic\n#eval value\n", "import OnlyB\n#eval valB\n", "import Lib.Extra\n#eval extra\n"
+SECOND, ONLY_APP = "import Shared.Second\n#eval second\n", "import OnlyApp\n#eval valApp + dep\n"
 # Only `b` turns `autoImplicit` off.
 IMPLICIT = "def ident (x : \u03b1) := x\n"
-# The server's directory, LEAN_PATH, and the file.
+# The server's directory, the entries of LEAN_PATH, and the file.
 CASES = {
-    "in the project": ("a", None, VALUE),
-    "in the project, with its LEAN_PATH": ("a", A, VALUE),
-    "with neither": ("outside", None, VALUE),
-    "LEAN_PATH alone": ("outside", A, VALUE),
-    "a directory without modules first": ("outside", f"{root}/outside:{A}", VALUE),
-    "a relative directory": ("outside", f"../a/{OUT}", VALUE),
-    "the first of two": ("outside", f"{A}:{B}", VALUE),
-    "the first of two, the other way": ("outside", f"{B}:{A}", VALUE),
-    "a module of the second": ("outside", f"{A}:{B}", ONLY_B),
-    "the project's own before LEAN_PATH": ("a", B, VALUE),
-    "beside the project": ("a", B, ONLY_B),
-    # `b` has the module, and `a` only others below the same name.
-    "a module that the first lacks": ("outside", f"{A}:{B}", "import Lib.Extra\n#eval extra\n"),
-    "a module of the second alone": ("outside", f"{B}:{A}", "import Lib.Extra\n#eval extra\n"),
-    "a project with a package": ("outside", f"{root}/app/.lake/packages/dep/{OUT}:{root}/app/{OUT}", "import Dep\nimport Lib.Basic\n#eval value + dep\n"),
-    "modules of two projects": ("outside", f"{A}:{B}", "import OnlyA\nimport OnlyB\n#eval valA + valB\n"),
-    "the project's options": ("b", None, VALUE + IMPLICIT),
-    "no options by LEAN_PATH": ("outside", B, VALUE + IMPLICIT),
-    "no imports and no options": ("outside", B, IMPLICIT),
-    "the server's options beside LEAN_PATH": ("b", A, "import OnlyA\n#eval valA\n" + IMPLICIT),
-    "a directory that the project names": ("outside", CUSTOM, VALUE),
-    "one that it doesn't have": ("outside", f"{root}/custom/{OUT}", VALUE),
+    "in the project": ("a", [], VALUE),
+    "in the project, with its LEAN_PATH": ("a", ["a"], VALUE),
+    "with neither": ("outside", [], VALUE),
+    "LEAN_PATH alone": ("outside", ["a"], VALUE),
+    "a directory without modules first": ("outside", [".", "a"], VALUE),
+    "a relative directory": ("outside", ["../a"], VALUE),
+    "the first of two": ("outside", ["a", "b"], VALUE),
+    "the first of two, the other way": ("outside", ["b", "a"], VALUE),
+    "a module of the second": ("outside", ["a", "b"], ONLY_B),
+    "the project's own before LEAN_PATH": ("a", ["b"], VALUE),
+    "beside the project": ("a", ["b"], ONLY_B),
+    "a module that the first lacks": ("outside", ["a", "b"], EXTRA),
+    "a module of the first, the other way": ("outside", ["b", "a"], EXTRA),
+    "a module that the first has not built": ("outside", ["a", "b"], "import Unbuilt\n#eval built\n"),
+    "modules of two projects": ("outside", ["a", "b"], "import OnlyA\nimport OnlyB\n#eval valA + valB\n"),
+    "the project's options": ("b", [], VALUE + IMPLICIT),
+    "no options by LEAN_PATH": ("outside", ["b"], VALUE + IMPLICIT),
+    "no imports and no options": ("outside", ["b"], IMPLICIT),
+    "only the toolchain's modules": ("outside", ["b"], "import Lean.Data.Json\n#eval 1\n"),
+    "the server's options beside LEAN_PATH": ("b", ["a"], "import OnlyA\n#eval valA\n" + IMPLICIT),
+    "a directory that the project names": ("outside", ["custom/artifacts/oleans"], VALUE),
+    "one that it doesn't have": ("outside", ["custom"], VALUE),
+    "a library of all modules": ("outside", ["wild"], "import Foo\n#check foo\n"),
+    "a library of all modules first": ("outside", ["wild", "a"], VALUE),
+    "a project with a package": ("outside", [DEP, "app"], "import Dep\nimport Lib.Basic\n#eval value + dep\n"),
+    "a module that needs the package": ("outside", [DEP, "app"], ONLY_APP),
+    "a module without its package": ("outside", ["app"], ONLY_APP),
+    "a package that isn't there": ("outside", ["app"], "import Lib.Basic\nimport Dep\n#eval value\n"),
+    "another project for the package": ("outside", ["other", DEP, "app"], ONLY_APP),
+    "a name that the package has too": ("outside", [DEP, "app"], SECOND),
+    "a name that the package has too, the other way": ("outside", ["app", DEP], SECOND),
+    "a project inside the server's": ("app", ["app/nested"], "import Nested\n#eval nested\n"),
 }
-results = {}
-for name, (directory, lean_path, text) in CASES.items():
+
+
+def make(root: Path) -> None:
+    for project, files in PROJECTS.items():
+        for file, text in files.items():
+            (root / project / file).parent.mkdir(parents=True, exist_ok=True)
+            (root / project / file).write_text(text)
+    for project in ["outside", DEP, *PROJECTS]:
+        (root / project).mkdir(parents=True, exist_ok=True)
+        (root / project / "lean-toolchain").write_text(os.environ["TOOLCHAIN"] + "\n")
+
+
+def entry(root: Path, name: str) -> str:
+    """The entry of LEAN_PATH for a project, or for a directory that is one itself; a relative one stays so."""
+    if name == ".":
+        return str(root / "outside")
+    directory = name if name.endswith("oleans") else f"{name}/{OUT}"
+    return directory if name.startswith("..") else f"{root}/{directory}"
+
+
+def messages(lean: str, root: Path, case: str) -> list[str]:
+    directory, entries, text = CASES[case]
     env = {k: v for k, v in os.environ.items() if k != "LEAN_PATH"}
-    if lean_path is not None:
-        env["LEAN_PATH"] = lean_path
-    file = root / "outside" / "Open.lean"
+    if entries:
+        env["LEAN_PATH"] = ":".join(entry(root, e) for e in entries)
+    file = root / "outside" / f"Open{list(CASES).index(case)}.lean"
     file.write_text(text)
     client = LspClient([lean, "--server"], root / directory, env)
     client.start()
@@ -54,7 +115,17 @@ for name, (directory, lean_path, text) in CASES.items():
         client.initialize((root / "outside").as_uri())
         client.did_open(file.as_uri(), text, 1)
         client.wait_for_diagnostics(file.as_uri(), 1)
-        results[name] = [d["message"].strip().replace(str(root), "ROOT") for d in client.diagnostics.get(file.as_uri())]
+        return [d["message"].strip().replace(str(root), "ROOT") for d in client.diagnostics.get(file.as_uri())]
     finally:
         client.close()
-print(json.dumps(results, ensure_ascii=False))
+
+
+if sys.argv[1] == "make":
+    make(Path(sys.argv[2]).resolve())
+elif sys.argv[1] == "projects":
+    print("\n".join(PROJECTS))
+else:
+    root = Path(sys.argv[2]).resolve()
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda case: messages(sys.argv[1], root, case), CASES))
+    print(json.dumps(dict(zip(CASES, results)), ensure_ascii=False))

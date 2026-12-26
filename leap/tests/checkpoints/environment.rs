@@ -8431,10 +8431,12 @@ run_cmd do
 }
 
 /// `lean --server` finds the imports of a file outside any Lake project as Lean's does (#1053): in the project of its own
-/// directory, or else through `LEAN_PATH`, whose projects don't configure the file.
+/// directory, or else through `LEAN_PATH`, whose projects don't configure the file. The projects are built by leap, and by
+/// stock's Lake for both servers.
 #[test]
 fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() {
     use std::fs;
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_outside_files.py");
     let fixture = Project::temporary("lsp_outside_files");
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);
@@ -8442,49 +8444,37 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
     let shims = root.join("shims");
     fs::create_dir_all(&shims).unwrap();
     std::os::unix::fs::symlink(&leap, shims.join("lean")).unwrap();
-    let messages = |name: &str, lean: std::path::PathBuf| -> std::collections::BTreeMap<String, Vec<String>> {
-        let projects = root.join(name);
-        fs::create_dir_all(projects.join("outside")).unwrap();
-        fs::write(projects.join("outside/lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
-        let run = |command: &mut Command| {
-            if name == "leap" { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
-            let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
-                .env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
-            assert!(out.status.success(), "{name}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            out.stdout
-        };
-        for (project, value, only, config) in [
-            ("a", 7, "OnlyA", ""), ("b", 42, "OnlyB", "leanOptions = {autoImplicit = false}\n"),
-            ("custom", 9, "OnlyCustom", "buildDir = \"artifacts\"\nleanLibDir = \"oleans\"\n"),
-            ("app", 11, "OnlyApp", "[[require]]\nname = \"dep\"\npath = \".lake/packages/dep\"\n"),
-        ] {
-            let dir = projects.join(project);
-            fs::create_dir_all(dir.join("Lib")).unwrap();
-            fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
-            fs::write(dir.join("lakefile.toml"), format!("name = \"{project}\"\ndefaultTargets = [\"Lib\", \"{only}\"]\n{config}\
-                [[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"{only}\"\n")).unwrap();
-            fs::write(dir.join("Lib/Basic.lean"), format!("def value := {value}\n")).unwrap();
-            fs::write(dir.join("Lib.lean"), if project == "b" { "import Lib.Basic\nimport Lib.Extra\n" } else { "import Lib.Basic\n" }).unwrap();
-            if project == "b" { fs::write(dir.join("Lib/Extra.lean"), "def extra := 1\n").unwrap(); }
-            if project == "app" {
-                let dep = dir.join(".lake/packages/dep");
-                fs::create_dir_all(&dep).unwrap();
-                fs::write(dep.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
-                fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
-                fs::write(dep.join("Dep.lean"), "def dep := 100\n").unwrap();
-            }
-            fs::write(dir.join(format!("{only}.lean")), format!("{}def val{} := {value}\n", if project == "app" { "import Dep\n" } else { "" }, &only["Only".len()..])).unwrap();
-            run(Command::new(if name == "leap" { leap.clone() } else { stock.join("lake") }).current_dir(&dir).arg("build"));
-        }
-        serde_json::from_slice(&run(Command::new("python3").args(["-B", "tests/fixtures/lsp_outside_files.py"]).arg(lean).arg(&projects))).unwrap()
+    let run = |own: bool, command: &mut Command| {
+        if own { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
+        let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
+            .env("LEAP_NO_INSTR", "1").env("TOOLCHAIN", env!("LEAN_TOOLCHAIN")).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        assert!(out.status.success(), "{command:?}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
     };
-    let (mut stock, mut leap) = (messages("stock", stock.join("lean")), messages("leap", shims.join("lean")));
-    // leap has the modules of one project at a time, and says so.
-    let two = "modules of two projects";
-    assert_eq!(stock.remove(two).unwrap(), ["49"]);
-    let refused = leap.remove(two).unwrap();
-    assert!(refused.len() == 1 && refused[0].contains("several Lake projects") && refused[0].contains("`OnlyB` from ROOT/b/"), "{refused:?}");
-    assert_eq!(leap.len(), stock.len());
-    let differ: Vec<_> = stock.iter().filter(|(case, messages)| leap.get(*case) != Some(messages)).map(|(case, messages)| (case, messages, leap.get(case))).collect();
-    assert!(differ.is_empty(), "the case, stock's messages and leap's: {differ:#?}");
+    let python = |args: &[&std::ffi::OsStr]| { let mut c = Command::new("python3"); c.args(["-B", SCRIPT]).args(args); c };
+    let messages = |built_by_leap: bool, own: bool, lean: &std::path::Path| -> std::collections::BTreeMap<String, Vec<String>> {
+        let projects = root.join(if built_by_leap { "leap" } else { "stock" });
+        if !projects.exists() {
+            run(false, &mut python(&["make".as_ref(), projects.as_ref()]));
+            for project in run(false, &mut python(&["projects".as_ref()])).lines() {
+                let build = if built_by_leap { leap.clone() } else { stock.join("lake") };
+                run(built_by_leap, Command::new(build).current_dir(projects.join(project)).arg("build"));
+            }
+        }
+        serde_json::from_str(&run(own, &mut python(&[lean.as_ref(), projects.as_ref()]))).unwrap()
+    };
+    let expected = messages(false, false, &stock.join("lean"));
+    for built_by_leap in [true, false] {
+        let mut told = messages(built_by_leap, true, &shims.join("lean"));
+        // leap has the modules of one project at a time, and says so.
+        for (case, sum, module) in [("modules of two projects", "49", "`OnlyB` from ROOT/b/"), ("another project for the package", "51", "`Dep` from ROOT/other/")] {
+            assert_eq!(expected[case], [sum]);
+            let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
+            assert!(refused.len() == 1 && refused[0].contains("several Lake projects") && refused[0].contains(module), "{case}: {refused:?}");
+        }
+        assert_eq!(told.len(), expected.len());
+        let differ: Vec<_> = expected.iter().filter(|(case, messages)| told.get(*case) != Some(messages))
+            .map(|(case, messages)| (case, messages, told.get(case))).collect();
+        assert!(differ.is_empty(), "built by leap: {built_by_leap}. The case, stock's messages and leap's: {differ:#?}");
+    }
 }
