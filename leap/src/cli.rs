@@ -8575,7 +8575,7 @@ impl Workspace {
         }
         let mut planned = Planned::default();
         let plan = |targets: &[String], planned: &mut Planned| {
-            let Ok(plan) = self.try_plan_inner(targets, cfg, &mut false) else { return };
+            let Ok(plan) = self.try_plan_inner(targets, cfg, &mut false, false) else { return };
             if plan.modules.iter().any(|m| m.package != plan.root) && self.is_dependency_built(&plan, cfg) {
                 planned.cached.extend(plan.dependencies_unordered().iter().map(|m| m.name.clone()));
             }
