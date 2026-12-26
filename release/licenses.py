@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""release/licenses.py CHECKOUT STOCK ROOT TARGET: the license texts of all that the release ROOT ships, written into it. CHECKOUT is
-leap's, STOCK the stock Lean toolchain the release takes files from, TARGET the Rust target it is built for.
+"""release/licenses.py CHECKOUT STOCK ROOT ARCH: the license texts of all that the release ROOT ships, written into it, and their
+inventory, printed: a JSON object of each one's path from ROOT and its SHA-256, for the build's record (build.json). CHECKOUT is
+leap's, STOCK the stock Lean toolchain the release takes files from, ARCH the machine it is built for (uname -m).
 
 LICENSE and NOTICE are leap's. LICENSES is stock Lean's: it has the texts of Lean, LLVM (libc++ too), CaDiCaL and leantar. third-party/ has
-the others: crates/NAME-VERSION/ of each crate linked into the binaries, rust/ of Rust's standard library, tools and the LLVM they
-use, libuv/ (release/third-party/libuv), leap-kernel/ with the kernel's own notice, and README.md, which says what is from where. third-party/SHA256SUMS lists every one of
-these files by its path from ROOT, and `missing` says which of them an archive lacks.
+the others: crates/NAME-VERSION/ of each crate linked into leap's binaries and into stock's leantar (by the lock file of its release,
+leantar/VERSION/), rust/ of Rust's standard library, tools and the LLVM they use, libuv/, musl/ (leantar's C library), leap-kernel/ with the
+kernel's own notice, and README.md, which says what is from where.
 
 A crate without a license text ends it, and so does one whose license is not in ACCEPTED: someone has to read that license
-first."""
+first. So does a binary that names a crate which is not among those collected (`embedded`), and a leantar of another version.
+`wrong` holds an archive against the inventory."""
 from __future__ import annotations
 
 import hashlib
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -31,23 +34,25 @@ ACCEPTED = {
 TEXT = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
 # zstd is under the BSD license or the GPL: leap has it under the first, whose text is beside this one.
 OTHER = {Path("zstd/COPYING")}
-TOP = ("LICENSE", "NOTICE", "LICENSES", "third-party/README.md")
-SUMS = "third-party/SHA256SUMS"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+# What rustc leaves in a binary of the crates linked into it: the paths of the sources that its panics name.
+EMBEDDED = re.compile(rb"registry/src/[^/\0]+/([A-Za-z0-9_-]+-[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*)/")
+BINARIES = ("bin/leap-elab", "bin/leap-launch", "bin/leantar")
 README = """# Third-party software in this release
 
 leap itself is under `../LICENSE`, with `../NOTICE`, and its kernel's notice is `leap-kernel/NOTICE`. This directory and `../LICENSES` have the licenses of what else the release contains.
 
 | What | Where it is used | License text |
 |---|---|---|
-| Lean's sources, `leantar`, CaDiCaL, LLVM's libc++ | `src/lean`, `bin/leantar`, `toolchain/bin/cadical`, `bin/leap-elab` | `../LICENSES` |
+| Lean's sources, `leantar` itself, CaDiCaL, LLVM's libc++ | `src/lean`, `bin/leantar`, `toolchain/bin/cadical`, `bin/leap-elab` | `../LICENSES` |
 | libuv | `bin/leap-elab` | `libuv/` |
+| musl | `bin/leantar` | `musl/` |
 | Rust's standard library, and `opt`, `llc`, `rust-lld` and `libLLVM` as Rust ships them | the binaries in `bin/`, `sysroot/` | `rust/`, and LLVM's in `../LICENSES` |
 
-These Rust crates are linked into the binaries, unmodified. Each one's text is in `crates/NAME-VERSION/`, and its source at the address given.
+These Rust crates are linked into leap's binaries or into `leantar`, unmodified. Each one's text is in `crates/NAME-VERSION/`, and its source at the address given.
 
-| Crate | Version | License | Source |
-|---|---|---|---|
+| Crate | Version | License | Linked into | Source |
+|---|---|---|---|---|
 """
 
 
@@ -74,62 +79,97 @@ def texts(crate: Path) -> list[Path]:
                   and (f := p.relative_to(crate)) not in OTHER)
 
 
-def crates(packages: list[dict[str, Any]], to: Path) -> str:
-    """The license texts of PACKAGES, copied to TO/NAME-VERSION, and their rows of README.md."""
+def crates(users: dict[str, list[dict[str, Any]]], to: Path) -> str:
+    """The license texts of the packages that each of USERS is linked with, copied to TO/NAME-VERSION, and their rows of README.md."""
+    packages = {(p["name"], p["version"]): p for linked_with in users.values() for p in linked_with}
     rows = []
-    for p in packages:
-        name = f"{p['name']} {p['version']}"
+    for (name, version), p in sorted(packages.items()):
         if p["source"] != CRATES_IO:
-            raise Refused(f"{name} is not from crates.io but {p['source']}")
+            raise Refused(f"{name} {version} is not from crates.io but {p['source']}")
         if p["license"] not in ACCEPTED:
-            raise Refused(f"the license of {name}, {p['license']}, is not among those accepted: read it, then add it to ACCEPTED")
+            raise Refused(f"the license of {name} {version}, {p['license']}, is not among those accepted: read it, then add it to ACCEPTED")
         source = Path(p["manifest_path"]).parent
         if not (found := texts(source)):
-            raise Refused(f"{name} has no license text")
+            raise Refused(f"{name} {version} has no license text")
         for f in found:
-            target = to / f"{p['name']}-{p['version']}" / f
+            target = to / f"{name}-{version}" / f
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / f, target)
-        rows.append(f"| {p['name']} | {p['version']} | {p['license']} | https://crates.io/crates/{p['name']}/{p['version']} |\n")
+        by = ", ".join(user for user, ps in users.items() if any((q["name"], q["version"]) == (name, version) for q in ps))
+        rows.append(f"| {name} | {version} | {p['license']} | {by} | https://crates.io/crates/{name}/{version} |\n")
     return "".join(rows)
 
 
-def collect(checkout: Path, stock: Path, root: Path, target: str) -> None:
+def embedded(binary: bytes) -> set[str]:
+    """The crates, as NAME-VERSION, that BINARY names: some of those linked into it, never others."""
+    return {m.decode() for m in EMBEDDED.findall(binary)}
+
+
+def pinned(paths: list[str]) -> dict[str, str]:
+    """Where a release has the texts that a checkout has at PATHS (all of its files): its place, and the file."""
+    fixed = {"LICENSE": "LICENSE", "NOTICE": "NOTICE", "third-party/leap-kernel/NOTICE": "kernel/NOTICE"}
+    return fixed | {p.removeprefix("release/"): p for p in paths if p.startswith("release/third-party/")}
+
+
+def collect(checkout: Path, stock: Path, root: Path, arch: str) -> dict[str, str]:
     def rust(*cmd: str) -> str:  # the checkout's pinned toolchain applies in leap/
         return subprocess.run(cmd, cwd=checkout / "leap", stdout=subprocess.PIPE, text=True, check=True).stdout
-    for f in ("LICENSE", "NOTICE"):
-        shutil.copyfile(checkout / f, root / f)
-    shutil.copyfile(stock / "LICENSES", root / "LICENSES")
+
+    def graph(manifest: Path, target: str) -> list[dict[str, Any]]:
+        return linked(json.loads(rust("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target, "--manifest-path", str(manifest))))
     third = root / "third-party"
-    shutil.copytree(checkout / "release/third-party", third)
-    (third / "leap-kernel").mkdir()
-    shutil.copyfile(checkout / "kernel/NOTICE", third / "leap-kernel/NOTICE")
+    for place, f in pinned([str(p.relative_to(checkout)) for p in (checkout / "release/third-party").rglob("*") if p.is_file()]).items():
+        (root / place).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(checkout / f, root / place)
+    shutil.copyfile(stock / "LICENSES", root / "LICENSES")
     docs = Path(rust("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
     (third / "rust").mkdir()
     for f in ("COPYRIGHT.html", "COPYRIGHT-library.html"):
         shutil.copyfile(docs / f, third / "rust" / f)
     shutil.copytree(docs / "licenses", third / "rust/licenses")
-    packages = linked(json.loads(rust("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target)))
-    (third / "README.md").write_text(README + crates(packages, third / "crates"))
+    version = subprocess.run([root / "bin/leantar", "--version"], stdout=subprocess.PIPE, text=True, check=True).stdout.split()[-1]
+    if not (lock := checkout / "release/leantar" / version).is_dir():
+        raise Refused(f"release/leantar has no Cargo.toml and Cargo.lock of leantar {version}: take those of the release that stock Lean's CMakeLists.txt names")
+    with tempfile.TemporaryDirectory() as d:
+        shutil.copytree(lock, Path(d) / "leantar")
+        (Path(d) / "leantar/src").mkdir()
+        for f in ("lib.rs", "main.rs", "tar.rs"):  # cargo wants the targets' files
+            (Path(d) / "leantar/src" / f).touch()
+        users = {"leap": graph(checkout / "leap/Cargo.toml", f"{arch}-unknown-linux-gnu"),
+                 "leantar": graph(Path(d) / "leantar/Cargo.toml", f"{arch}-unknown-linux-musl")}
+    (third / "README.md").write_text(README + crates(users, third / "crates"))
+    for binary, user in zip(BINARIES, ("leap", "leap", "leantar")):
+        if unknown := embedded((root / binary).read_bytes()) - {f"{p['name']}-{p['version']}" for p in users[user]}:
+            raise Refused(f"{binary} has crates that {user}'s lock file does not: {', '.join(sorted(unknown))}")
     files = sorted(["LICENSE", "NOTICE", "LICENSES", *(str(p.relative_to(root)) for p in third.rglob("*") if p.is_file())])
-    (root / SUMS).write_text("".join(f"{hashlib.sha256((root / f).read_bytes()).hexdigest()}  {f}\n" for f in files))
+    if empty := [f for f in files if not (root / f).stat().st_size]:
+        raise Refused(f"empty: {', '.join(empty)}")
+    return {f: hashlib.sha256((root / f).read_bytes()).hexdigest() for f in files}
 
 
-def missing(archive: tarfile.TarFile, name: str) -> list[str]:
-    """The license files that the release directory NAME of ARCHIVE should have and lacks, or has with other bytes."""
-    def digest(f: str) -> str | None:
-        try:
-            packed = archive.extractfile(f"{name}/{f}")
-        except KeyError:
-            return None
-        return hashlib.sha256(packed.read()).hexdigest() if packed is not None else None
-    if digest(SUMS) is None:
-        return [SUMS]
-    listing = archive.extractfile(f"{name}/{SUMS}")
-    assert listing is not None
-    sums = {f: d for d, f in (line.split("  ", 1) for line in listing.read().decode().splitlines())}
-    parts = [part for part in ("third-party/libuv/", "third-party/rust/", "third-party/crates/") if not any(f.startswith(part) for f in sums)]
-    return [f for f in TOP if f not in sums] + parts + [f for f, d in sums.items() if digest(f) != d]
+def wrong(archive: tarfile.TarFile, name: str, inventory: dict[str, str], commit: dict[str, str]) -> list[str]:
+    """What the license files of the release directory NAME of ARCHIVE lack, or have with other bytes, against the build's INVENTORY,
+    which itself is to have the texts of its COMMIT (their SHA-256 by place: `pinned`), stock's, Rust's, and one of every crate that the archive's
+    binaries name. The archive is read once, in its own order: a compressed one cannot be read otherwise in reasonable time."""
+    found: dict[str, str] = {}
+    named: set[str] = set()
+    for member in archive:
+        place = member.name.removeprefix(f"{name}/")
+        texts_ = place in ("LICENSE", "NOTICE", "LICENSES") or place.startswith("third-party/")
+        if not member.isfile() or not (texts_ or place in BINARIES):
+            continue
+        packed = archive.extractfile(member)
+        assert packed is not None
+        data = packed.read()
+        if place in BINARIES:
+            named |= embedded(data)
+        elif data:
+            found[place] = hashlib.sha256(data).hexdigest()
+    want = {"LICENSES", "third-party/README.md", "third-party/rust/COPYRIGHT.html", "third-party/rust/COPYRIGHT-library.html"}
+    lacks = {f for f in want if f not in inventory} | {f for f, d in commit.items() if inventory.get(f) != d}
+    lacks |= {f for f in found.keys() | inventory.keys() if found.get(f) != inventory.get(f)}
+    have = {f.split("/")[2] for f in inventory if f.startswith("third-party/crates/")}
+    return sorted(lacks | {f"third-party/crates/{c}" for c in named - have})
 
 
 def main(argv: list[str]) -> int:
@@ -137,7 +177,7 @@ def main(argv: list[str]) -> int:
         print((__doc__ or "").split("\n\n")[0], file=sys.stderr)
         return 2
     try:
-        collect(Path(argv[0]), Path(argv[1]), Path(argv[2]), argv[3])
+        print(json.dumps(collect(Path(argv[0]), Path(argv[1]), Path(argv[2]), argv[3]), indent=1))
     except Refused as e:
         print(f"release/licenses.py: {e}", file=sys.stderr)
         return 1

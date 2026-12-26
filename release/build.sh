@@ -140,8 +140,8 @@ cp "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain/bin/leantar" "$root/bin/lean
 mkdir -p "$root/src"
 cp -a "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain/src/lean" "$root/src/lean"
 
-# The license texts of what the release ships: publishing refuses a build that lacks one.
-python3 -B "$repo/release/licenses.py" "$repo" "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain" "$root" "$arch-unknown-linux-gnu"
+# The license texts of what the release ships, and their inventory for the record: publishing refuses a build that lacks one.
+python3 -B "$repo/release/licenses.py" "$repo" "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain" "$root" "$arch" > "$stage/licenses.json"
 
 # Pre-build `LakeOptions` (workspace resolver) and `LeapServer` (LSP adapter) over this release's toolchain so
 # first-run `leap build` and `lake serve` materialize their sets without compiling from source.
@@ -223,6 +223,7 @@ Path(out).write_text(json.dumps({
     'profile': profile,
     'environment': {k: v for k, v in sorted(os.environ.items()) if read.match(k)},
     'binaries': binaries,
+    'licenses': json.loads(Path(stage, 'licenses.json').read_text()),
     'debug': {'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data), 'buildId': debug_id},
 }, indent=1) + '\n')
 RECORD

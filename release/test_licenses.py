@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -13,14 +12,19 @@ import unittest
 import licenses
 
 
-def license_files(root: Path) -> None:
-    """What `licenses.collect` leaves in the release ROOT, in small."""
-    files = ["LICENSE", "NOTICE", "LICENSES", "third-party/README.md", "third-party/libuv/LICENSE", "third-party/rust/COPYRIGHT.html",
-             "third-party/crates/im-15.1.0/LICENCE.md"]
-    for f in files:
+IM = b"\0panicked at /home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/im-15.1.0/src/lib.rs\0"
+PINNED = ("LICENSE", "NOTICE", "kernel/NOTICE", "release/third-party/libuv/LICENSE", "release/third-party/libuv/LICENSE-tree.h", "release/third-party/musl/COPYRIGHT")
+
+
+def license_files(root: Path) -> dict[str, str]:
+    """What `licenses.collect` leaves in the release ROOT, in small, and its inventory. The texts at PINNED are as the commit has them."""
+    texts = {place: f"the text of {f}\n" for place, f in licenses.pinned(list(PINNED)).items()}
+    texts |= {f: f"the text of {f}\n" for f in ("LICENSES", "third-party/README.md", "third-party/rust/COPYRIGHT.html", "third-party/rust/COPYRIGHT-library.html",
+                                               "third-party/crates/im-15.1.0/LICENCE.md", "third-party/crates/im-15.1.0/NOTICE")}
+    for f, text in texts.items():
         (root / f).parent.mkdir(parents=True, exist_ok=True)
-        (root / f).write_text(f"the text of {f}\n")
-    (root / licenses.SUMS).write_text("".join(f"{hashlib.sha256((root / f).read_bytes()).hexdigest()}  {f}\n" for f in files))
+        (root / f).write_text(text)
+    return {f: hashlib.sha256(text.encode()).hexdigest() for f, text in texts.items()}
 
 
 class Licenses(unittest.TestCase):
@@ -49,39 +53,81 @@ class Licenses(unittest.TestCase):
     def test_a_crate_s_texts_are_its_own_and_those_of_the_code_it_brings(self) -> None:
         zstd = self.package("zstd-sys", "BSD-3-Clause", "LICENSE.BSD-3-Clause", "zstd/LICENSE", "zstd/COPYING")
         plain = self.package("im", "MPL-2.0+", "LICENCE.md", "NOTICE")
-        rows = licenses.crates([plain, zstd], self.t / "crates")
+        rows = licenses.crates({"leap": [plain, zstd], "leantar": [zstd]}, self.t / "crates")
         self.assertEqual(sorted(str(f.relative_to(self.t / "crates")) for f in (self.t / "crates").rglob("*") if f.is_file()),
                          ["im-1.0.0/LICENCE.md", "im-1.0.0/NOTICE", "zstd-sys-1.0.0/LICENSE.BSD-3-Clause", "zstd-sys-1.0.0/zstd/LICENSE"])
-        self.assertEqual(rows.splitlines()[0], "| im | 1.0.0 | MPL-2.0+ | https://crates.io/crates/im/1.0.0 |")
+        self.assertEqual(rows.splitlines()[0], "| im | 1.0.0 | MPL-2.0+ | leap | https://crates.io/crates/im/1.0.0 |")
+        self.assertIn("| BSD-3-Clause | leap, leantar |", rows.splitlines()[1])
 
     def test_a_crate_without_a_text_or_with_an_unread_license_stops_the_release(self) -> None:
         for package, why in ((self.package("bare", "MIT"), "no license text"), (self.package("copyleft", "GPL-3.0-only", "COPYING"), "GPL-3.0-only, is not among"),
                              (self.package("silent", None, "LICENSE"), "None, is not among"),
                              (self.package("fork", "MIT", "LICENSE", source="git+https://example.org/fork"), "not from crates.io")):
             with self.subTest(package["name"]), self.assertRaisesRegex(licenses.Refused, why):
-                licenses.crates([package], self.t / "crates")
+                licenses.crates({"leap": [package]}, self.t / "crates")
 
-    def lacks(self, root: Path) -> list[str]:
+    def test_a_binary_names_crates_that_are_linked_into_it(self) -> None:
+        path = b"registry/src/index.crates.io-1949cf8c6b5b557f/"
+        binary = b"\0/x/" + path + b"zstd-safe-7.4.2/src/lib.rs\0/y/" + path + b"zstd-sys-2.2.0+zstd.1.6.0/src/a.rs" + path + b"broken\0/z/hashbrown-0.15.2/src/raw.rs"
+        self.assertEqual(licenses.embedded(binary), {"zstd-safe-7.4.2", "zstd-sys-2.2.0+zstd.1.6.0"})
+
+    def wrong(self, root: Path, inventory: dict[str, str], commit: dict[str, str]) -> list[str]:
         packed = io.BytesIO()
-        with tarfile.open(fileobj=packed, mode="w") as tar:
+        with tarfile.open(fileobj=packed, mode="w:gz") as tar:
             tar.add(root, "leap")
         packed.seek(0)
         with tarfile.open(fileobj=packed) as tar:
-            return licenses.missing(tar, "leap")
+            return licenses.wrong(tar, "leap", inventory, commit)
 
-    def test_an_archive_lacks_what_is_gone_changed_or_never_listed(self) -> None:
+    def test_an_archive_has_the_texts_of_its_build_and_commit(self) -> None:
         root = self.t / "root"
-        license_files(root)
-        self.assertEqual(self.lacks(root), [])
-        (root / "NOTICE").unlink()
-        (root / "third-party/libuv/LICENSE").write_text("")
-        self.assertEqual(self.lacks(root), ["NOTICE", "third-party/libuv/LICENSE"])
-        license_files(root)
-        sums = root / licenses.SUMS
-        sums.write_text("".join(line for line in sums.read_text().splitlines(True) if "LICENSES" not in line and "/rust/" not in line))
-        self.assertEqual(self.lacks(root), ["LICENSES", "third-party/rust/"])
-        os.remove(sums)
-        self.assertEqual(self.lacks(root), [licenses.SUMS])
+        for binary in licenses.BINARIES:
+            (root / binary).parent.mkdir(parents=True, exist_ok=True)
+            (root / binary).write_bytes(IM if binary == "bin/leantar" else b"")
+        whole = license_files(root)
+        commit = {place: whole[place] for place in licenses.pinned(list(PINNED))}
+        self.assertEqual(self.wrong(root, whole, commit), [])
+        kernel, tree, im = "third-party/leap-kernel/NOTICE", "third-party/libuv/LICENSE-tree.h", "third-party/crates/im-15.1.0"
+        gone = {kernel: [kernel], tree: [tree], im: [f"{im}/LICENCE.md", f"{im}/NOTICE"]}
+        for what, files in gone.items():
+            with self.subTest(what):
+                for f in files:
+                    (root / f).unlink()
+                self.assertEqual(self.wrong(root, whole, commit), files)
+                # Neither in the build's record: the commit has it, or a binary names the crate.
+                self.assertEqual(self.wrong(root, {f: d for f, d in whole.items() if f not in files}, commit), [what])
+                license_files(root)
+        for f, text in (("LICENSES", ""), ("NOTICE", "other"), ("third-party/rust/more.txt", "not recorded")):
+            with self.subTest(f):
+                (root / f).write_text(text)
+                self.assertEqual(self.wrong(root, whole, commit), [f])
+                if f in whole:
+                    license_files(root)
+                else:
+                    (root / f).unlink()
+        self.assertEqual(self.wrong(root, whole | {"NOTICE": "0" * 64}, commit), ["NOTICE"])
+        self.assertIn("LICENSES", self.wrong(root, {}, commit))
+
+    def test_an_archive_is_read_once_and_forwards(self) -> None:
+        """Whatever the order of its files: each step back in a compressed archive reads all before it again."""
+        root = self.t / "root"
+        whole = license_files(root)
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w") as tar:
+            for f in sorted(whole, reverse=True):
+                tar.add(root / f, f"leap/{f}")
+        read: list[int] = []
+
+        class Archive(io.BytesIO):
+            def read(self, size: int | None = -1) -> bytes:
+                read.append(self.tell())
+                return super().read(size)
+        with tarfile.open(fileobj=Archive(packed.getvalue())) as tar:
+            tar.getmembers()  # the publisher has looked for others already
+            read.clear()
+            self.assertEqual(licenses.wrong(tar, "leap", whole, {}), [])
+        self.assertEqual(read, sorted(read))
+        self.assertGreaterEqual(len(read), len(whole))
 
 
 if __name__ == "__main__":

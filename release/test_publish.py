@@ -13,7 +13,7 @@ import tempfile
 from typing import Any
 import unittest
 
-from test_licenses import license_files
+from test_licenses import IM, PINNED, license_files
 
 HERE = Path(__file__).resolve().parent
 
@@ -88,6 +88,9 @@ class Publish(unittest.TestCase):
         self.write("leap/lean-meta/lean-toolchain", "leanprover/lean4:v4.37.0\n")
         self.write("leap/lean-meta/lean-patches.tsv", "4.37.0\t" + "a" * 40 + "\t0x40100000\n")
         self.write("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n## 4.37-0.15, 4.36-0.15\n\n- Fast.\n\n## 4.37-0.14\n\n- Old.\n")
+        for f in PINNED:
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            self.write(f, f"the text of {f}\n")
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.t / "origin.git"], check=True)
         self.git("init", "-q", "-b", "main")
         self.git("remote", "add", "origin", str(self.t / "origin.git"))
@@ -135,8 +138,8 @@ class Publish(unittest.TestCase):
         binaries = {b: f"{b} {lean} {platform}".encode() for b in ("leap-elab", "leap-launch")}
         for binary, content in binaries.items():
             (d / name / "bin" / binary).write_bytes(content)
-        license_files(d / name)
-        record: dict[str, Any] = {"environment": {"SOURCE_DATE_EPOCH": "1797989055"}, "target": "x86", "rustc": {"version": "rustc 1"},
+        (d / name / "bin/leantar").write_bytes(IM)
+        record: dict[str, Any] = {"licenses": license_files(d / name), "environment": {"SOURCE_DATE_EPOCH": "1797989055"}, "target": "x86", "rustc": {"version": "rustc 1"},
                                   "binaries": {b: {"sha256": hashlib.sha256(content).hexdigest()} for b, content in binaries.items()}}
         debug = f"debug {lean} {platform}".encode()
         (d / f"{name}.debug").write_bytes(debug)
@@ -182,13 +185,18 @@ class Publish(unittest.TestCase):
     def test_a_build_without_a_license_text_is_refused(self) -> None:
         name = f"leap-{self.main[:10]}-linux-x86_64"
         archive = self.b37 / f"{name}.tar.gz"
-        for gone in ("LICENSES", "third-party/crates/im-15.1.0/LICENCE.md", "third-party/SHA256SUMS"):
+        for gone, recorded in (("LICENSES", True), ("third-party/crates/im-15.1.0/LICENCE.md", True), ("third-party/leap-kernel/NOTICE", False),
+                               ("third-party/libuv/LICENSE-tree.h", False), ("third-party/musl/COPYRIGHT", False)):
             with self.subTest(gone):
                 self.b37 = self.build(self.main, "4.37.0")
                 with tempfile.TemporaryDirectory() as d:
                     subprocess.run(["tar", "-C", d, "-xzf", archive], check=True)
                     (Path(d) / name / gone).unlink()
                     subprocess.run(["tar", "-C", d, "-czf", archive, name], check=True)
+                if not recorded:  # the build never had it: its commit does
+                    record = json.loads((self.b37 / "build.json").read_text())
+                    del record["licenses"][gone]
+                    (self.b37 / "build.json").write_text(json.dumps(record))
                 (self.b37 / "SHA256SUMS").write_text(subprocess.run(["sha256sum", archive.name, f"{name}.debug"], cwd=self.b37, check=True, capture_output=True, text=True).stdout)
                 status, err = self.publish(self.b36, self.b37)
                 self.assertEqual(status, 1)

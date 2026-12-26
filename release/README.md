@@ -16,7 +16,9 @@ The installed `bin/leap-elab` keeps its symbol table for function names in backt
 
 ### Licenses
 
-A release has the license texts of everything it ships: leap's `LICENSE` and `NOTICE`, stock Lean's `LICENSES`, and in `third-party/` those of the Rust crates, Rust's own libraries and tools, and libuv. [`licenses.py`](licenses.py) collects them when the release is built. It stops at a crate without a text, or with a license that nobody has accepted yet. Publishing refuses an archive that lacks one of them. Code from a new source that is not a crate needs its text in [`third-party/`](third-party) here and its row in the table in `licenses.py`.
+A release has the license texts of everything it ships: leap's `LICENSE` and `NOTICE`, stock Lean's `LICENSES`, and in `third-party/` those of the Rust crates in leap and in `leantar`, Rust's own libraries and tools, libuv and musl. [`licenses.py`](licenses.py) collects them when the release is built and lists them in `build.json`. It stops at a crate without a text, or with a license that nobody has accepted yet. Publishing refuses an archive whose texts are not those that `build.json` lists and the commit has.
+
+Code from a new source that is not a crate needs its text in [`third-party/`](third-party) here and its row in the table in `licenses.py`. A Lean version with a new `leantar` needs that version's `Cargo.toml` and `Cargo.lock` in [`leantar/`](leantar).
 
 ## Binary cache
 
