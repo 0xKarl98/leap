@@ -937,8 +937,9 @@ impl Transfer {
 
     fn curl(url: &str, errors: &Path, progress: bool, from: u64) -> Result<(std::process::Child, std::process::ChildStdout), String> {
         let mut curl = std::process::Command::new("curl");
-        // Without `--retry`: curl would begin again where it began after it has written some of the bytes.
-        curl.args([if progress { "--progress-bar" } else { "--silent" }, "--show-error", "--location", "--fail",
+        // Without retries of curl's own, also where the user's configuration of curl asks for them: it would begin again where it began after
+        // it has written some of the bytes.
+        curl.args([if progress { "--progress-bar" } else { "--silent" }, "--show-error", "--location", "--fail", "--retry", "0",
             "--speed-limit", "1", "--speed-time", Self::STALL, "--output", "-"]).stdout(std::process::Stdio::piped());
         if from > 0 { curl.args(["--continue-at", &from.to_string()]); }
         curl.arg(url);
