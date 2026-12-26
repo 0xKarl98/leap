@@ -611,18 +611,42 @@ mod tests {
             let decl_info = Obj::ctor(0, [Obj::scalar(0)], 0);
             Obj::ctor(0, [mk_name(name), empty_arr, Obj::scalar(0), vdecl1, decl_info], 0)
         };
+        let mk_two_call_decl = |name: &str, callee1: &str, callee2: &str| {
+            let empty_arr = Obj::array(std::iter::empty::<Obj>());
+            let fap1 = Obj::ctor(6, [mk_name(callee1), empty_arr.clone()], 0);
+            let fap2 = Obj::ctor(6, [mk_name(callee2), empty_arr.clone()], 0);
+            let ret = Obj::ctor(10, [Obj::ctor(0, [Obj::scalar(1)], 0)], 0);
+            let vdecl2 = Obj::ctor(0, [Obj::scalar(1), Obj::scalar(0), fap2, ret], 0);
+            let vdecl1 = Obj::ctor(0, [Obj::scalar(0), Obj::scalar(0), fap1, vdecl2], 0);
+            let decl_info = Obj::ctor(0, [Obj::scalar(0)], 0);
+            Obj::ctor(0, [mk_name(name), empty_arr, Obj::scalar(0), vdecl1, decl_info], 0)
+        };
         let priv_a = "_private.M.0._regBuiltin.hyg_30";
         let priv_b = "_private.M.0._regBuiltin.hyg_33";
         let helper_a = "_private.M.0._regBuiltin.hyg_30._closed_0";
+        let helper_a2 = "_private.M.0._regBuiltin.hyg_30._closed_1";
         let helper_b = "_private.M.0._regBuiltin.hyg_33._closed_0";
+        let nonbij_a = "_private.M.0._regBuiltin.nonbij_a";
+        let nonbij_b = "_private.M.0._regBuiltin.nonbij_b";
+        let shared_local = "M.sharedLocal";
+        let calls_shared_a = "_private.M.0._regBuiltin.shared_a";
+        let calls_shared_b = "_private.M.0._regBuiltin.shared_b";
         let pub_a = "M.initA";
         let pub_b = "M.initB";
 
         let da = mk_call_decl(priv_a, helper_a, "k");
         let db = mk_call_decl(priv_b, helper_b, "k");
         let ha = mk_call_decl(helper_a, "Lean.registerBuiltinDSimproc", "BitVec.reduceGetElem");
+        let ha2 = mk_call_decl(helper_a2, "Lean.registerBuiltinDSimproc", "BitVec.reduceGetElem");
         let hb = mk_call_decl(helper_b, "Lean.registerBuiltinDSimproc", "BitVec.reduceGetElem");
         let hb_diff = mk_call_decl(helper_b, "Lean.registerBuiltinDSimproc", "BitVec.other");
+        let d_nonbij_a = mk_two_call_decl(nonbij_a, helper_a, helper_a2);
+        let d_nonbij_b = mk_two_call_decl(nonbij_b, helper_b, helper_b);
+        let d_shared_call_a = mk_call_decl(calls_shared_a, shared_local, "k");
+        let d_shared_call_b = mk_call_decl(calls_shared_b, shared_local, "k");
+        let d_shared_ours = mk_call_decl(shared_local, "Lean.registerBuiltinDSimproc", "v1");
+        let d_shared_stock_same = mk_call_decl(shared_local, "Lean.registerBuiltinDSimproc", "v1");
+        let d_shared_stock_diff = mk_call_decl(shared_local, "Lean.registerBuiltinDSimproc", "v2");
         let pa = mk_call_decl(pub_a, "Lean.registerBuiltinDSimproc", "x");
         let pb = mk_call_decl(pub_b, "Lean.registerBuiltinDSimproc", "x");
 
@@ -630,12 +654,26 @@ mod tests {
             let mut ours_decls = FxHashMap::default();
             ours_decls.insert(OwnedSym::of(mk_name(priv_a).borrow()), da.borrow());
             ours_decls.insert(OwnedSym::of(mk_name(helper_a).borrow()), ha.borrow());
+            ours_decls.insert(OwnedSym::of(mk_name(helper_a2).borrow()), ha2.borrow());
+            ours_decls.insert(OwnedSym::of(mk_name(nonbij_a).borrow()), d_nonbij_a.borrow());
+            ours_decls.insert(OwnedSym::of(mk_name(calls_shared_a).borrow()), d_shared_call_a.borrow());
+            ours_decls.insert(OwnedSym::of(mk_name(shared_local).borrow()), d_shared_ours.borrow());
             ours_decls.insert(OwnedSym::of(mk_name(pub_a).borrow()), pa.borrow());
             let mut stock_decls = FxHashMap::default();
             stock_decls.insert(OwnedSym::of(mk_name(priv_b).borrow()), db.borrow());
             stock_decls.insert(
                 OwnedSym::of(mk_name(helper_b).borrow()),
                 if use_diff { hb_diff.borrow() } else { hb.borrow() },
+            );
+            stock_decls.insert(OwnedSym::of(mk_name(nonbij_b).borrow()), d_nonbij_b.borrow());
+            stock_decls.insert(OwnedSym::of(mk_name(calls_shared_b).borrow()), d_shared_call_b.borrow());
+            stock_decls.insert(
+                OwnedSym::of(mk_name(shared_local).borrow()),
+                if use_diff {
+                    d_shared_stock_diff.borrow()
+                } else {
+                    d_shared_stock_same.borrow()
+                },
             );
             stock_decls.insert(OwnedSym::of(mk_name(pub_b).borrow()), pb.borrow());
             let mut stock_meta = FxHashSet::default();
@@ -681,6 +719,17 @@ mod tests {
         let pub_entry_a = mk_pair(pub_a, "");
         let pub_entry_b = mk_pair(pub_b, "");
         assert!(!checker.same_io_unit_entry(pub_entry_a.borrow(), pub_entry_b.borrow(), &mut id));
+
+        // 6. Non-bijective pairing (two distinct ours helpers onto one stock helper) is rejected.
+        let nb_entry_a = mk_pair(nonbij_a, "");
+        let nb_entry_b = mk_pair(nonbij_b, "");
+        assert!(!checker.same_io_unit_entry(nb_entry_a.borrow(), nb_entry_b.borrow(), &mut id));
+
+        // 7. Same-named local helper is followed: passes when bodies match, fails when they differ.
+        let sh_entry_a = mk_pair(calls_shared_a, "");
+        let sh_entry_b = mk_pair(calls_shared_b, "");
+        assert!(checker.same_io_unit_entry(sh_entry_a.borrow(), sh_entry_b.borrow(), &mut id));
+        assert!(!checker_diff.same_io_unit_entry(sh_entry_a.borrow(), sh_entry_b.borrow(), &mut id));
     }
 
     #[test]
