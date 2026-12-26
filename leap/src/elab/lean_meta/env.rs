@@ -9028,16 +9028,24 @@ impl<C: Core> crate::elab::Elab<C> {
 
     /// Close the scopes that Lean's scoped extensions opened from `mark` on and have open: they end with the
     /// environment of the proof's branch.
-    pub(in crate::elab) fn end_lean_scopes(&mut self, mark: usize) {
-        if !super::Meta::<C>::loaded() { return; }
-        let Some(mut meta) = super::Meta::enter(self) else { return };
+    pub(in crate::elab) fn end_lean_scopes(&mut self, mark: usize) -> crate::meta::R<()> {
+        if !super::Meta::<C>::loaded() { return Ok(()); }
+        let Some(mut meta) = super::Meta::enter(self) else { return Ok(()) };
         let rt = &mut meta.rt;
         let open = rt.host.exts.scope_log[mark..].iter().fold(0usize, |open, op| match op {
             ScopeOp::Push => open + 1,
             ScopeOp::Pop => open.saturating_sub(1),
             ScopeOp::Activate(_) | ScopeOp::DelimitsLocal(_) => open,
         });
-        for _ in 0..open { scope_op(rt, ScopeOp::Pop); }
+        let mut result = Ok(());
+        for _ in 0..open {
+            if let Err(e) = scope_op(rt, ScopeOp::Pop) {
+                result = Err(e);
+                break;
+            }
+        }
+        drop(meta);
+        result.or_else(|Trap(t)| crate::meta::err(format!("scope op: {t}")))
     }
 
     /// Register `ns` in `Lean.namespacesExt` for the active forked proof branch or realization
@@ -12499,12 +12507,12 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
 /// (`section`, `namespace`), `popScope` (`end`), `activateScoped ns` (`namespace`, `open`) and `setDelimitsLocal depth`
 /// (`in`) make it: each module-base extension's state takes it when it is next read ([`scope_catch_up`]), while
 /// scoped extensions already present in an active forwarded command's `forwarded_exts` take it immediately.
-pub fn scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) {
+pub fn scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) -> R<()> {
     if rt.host.exts.forwarded_exts.is_some() {
-        apply_forwarded_scope_op(rt, op)
-            .unwrap_or_else(|e| panic!("meta layer: forwarded scope op: {e:?}"));
+        apply_forwarded_scope_op(rt, op)?;
     }
     rt.host.exts.scope_log.push(op);
+    Ok(())
 }
 
 fn encode_scope_ops<C: Core>(

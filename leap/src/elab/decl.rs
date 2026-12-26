@@ -2520,7 +2520,8 @@ impl<C: Core> Elab<C> {
             }
             self.effects.parser.truncate(parser);
             self.restore_syntax(syntax);
-            self.end_lean_scopes(lean_scopes);
+            let ended = self.end_lean_scopes(lean_scopes);
+            return result.and_then(|value| ended.map(|()| value));
         }
         result
     }

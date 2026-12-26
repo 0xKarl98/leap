@@ -10583,13 +10583,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// A scope change mirrored on the scoped extensions of the current module's Lean environment.
-    pub(crate) fn lean_meta_scope(&mut self, op: ScopeOp) {
+    pub(crate) fn lean_meta_scope(&mut self, op: ScopeOp) -> R<()> {
         if !file_build() {
-            return;
+            return Ok(());
         }
-        if let Some(mut meta) = Meta::enter(self) {
-            env::scope_op(&mut meta.rt, op);
-        }
+        let Some(mut meta) = Meta::enter(self) else { return Ok(()) };
+        let result = env::scope_op(&mut meta.rt, op);
+        drop(meta);
+        result.or_else(|Trap(t)| err(format!("scope op: {t}")))
     }
 
     /// Apply pending scope changes to `macroAttribute` when already materialized so `open` and

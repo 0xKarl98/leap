@@ -881,7 +881,7 @@ impl<C: Core> Elab<C> {
                 self.elab_nested_command(&stx.args()[0])
             }).and_then(|_| {
                 self.take_macro_scopes(1);
-                self.end_local_scope(1);
+                self.end_local_scope(1)?;
                 self.elab_nested_command(&stx.args()[2])
             });
             self.take_macro_scopes(1);
@@ -967,7 +967,7 @@ impl<C: Core> Elab<C> {
             } else {
                 0
             };
-            self.end_local_scope(depth);
+            self.end_local_scope(depth)?;
             return Ok(());
         }
         if [k.namespace, k.section, k.noncomputable_section, k.end, k.open, k.variable, k.universe,
@@ -1015,7 +1015,7 @@ impl<C: Core> Elab<C> {
     fn with_declaration_namespace<T>(&mut self, open: &Syntax, ns: Name, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.scope_command(open)?;
         let depth = self.m.st_ref().names.num_parts(ns);
-        self.end_local_scope(depth);
+        self.end_local_scope(depth)?;
         self.command.scope.sync(&mut self.m);
         let result = f(self);
         let ended = self.end_scopes(Some(ns));
@@ -3628,7 +3628,7 @@ impl<C: Core> Elab<C> {
                 let header = self.m.st().names.mk(Name::ANON, p);
                 let ns = self.m.st().names.mk(self.command.scope.ns, p);
                 self.push_scope(header, ns)?;
-                self.activate_scoped(ns);
+                self.activate_scoped(ns)?;
             }
             self.lean_meta_sync_macro_scopes();
         } else if k == self.k.section || k == self.k.noncomputable_section {
@@ -3681,7 +3681,7 @@ impl<C: Core> Elab<C> {
             self.process_open(&c.arg(1))?;
             for i in before..self.command.scope.active.len() {
                 let layer = self.m.local_entry_layer();
-                self.scope_effect(ParserEffect::Activate(self.command.scope.active[i], layer));
+                self.scope_effect(ParserEffect::Activate(self.command.scope.active[i], layer))?;
             }
             self.lean_meta_sync_macro_scopes();
         } else if k == self.k.variable {
@@ -3770,7 +3770,7 @@ impl<C: Core> Elab<C> {
         self.command.scope.simp_depth = self.command.scopes.len();
         self.command.scope.ns = ns;
         let layer = self.m.local_entry_layer();
-        self.scope_effect(ParserEffect::PushScope(layer));
+        self.scope_effect(ParserEffect::PushScope(layer))?;
         Ok(())
     }
 
@@ -3833,15 +3833,15 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `activateScoped`: the scoped entries of `ns` active, for the elaborator and the parser.
-    pub(super) fn activate_scoped(&mut self, ns: Name) {
+    pub(super) fn activate_scoped(&mut self, ns: Name) -> R<()> {
         let layer = self.m.local_entry_layer();
         self.scope_open(ns);
-        self.scope_effect(ParserEffect::Activate(ns, layer));
+        self.scope_effect(ParserEffect::Activate(ns, layer))
     }
 
     /// A change of scopes, for the parser and, through the meta layer, for the scoped extensions of Lean's
     /// environment, which Lean code reads.
-    fn scope_effect(&mut self, e: ParserEffect) {
+    fn scope_effect(&mut self, e: ParserEffect) -> R<()> {
         use super::lean_meta::ScopeOp;
         let op = match &e {
             ParserEffect::PushScope(_) => ScopeOp::Push,
@@ -3850,21 +3850,22 @@ impl<C: Core> Elab<C> {
             ParserEffect::EndLocalScope(depth, _) => ScopeOp::DelimitsLocal(*depth),
             ParserEffect::Register(..) => unreachable!("a parser entry is not a scope change"),
         };
-        self.lean_meta_scope(op);
+        self.lean_meta_scope(op)?;
         match e {
             ParserEffect::PushScope(layer) => self.environment_scopes.push(layer),
             ParserEffect::PopScope(layer) => self.environment_scopes.pop(layer),
             _ => {}
         }
         self.effects.parser.push(e);
+        Ok(())
     }
 
     /// Lean's `end_local_scope depth`: the innermost `depth` scopes stop delimiting local entries (`setDelimitsLocal`),
     /// for Lean's scoped extensions and the parser, and the local simp entries added in them belong to the scope
     /// outside them.
-    fn end_local_scope(&mut self, depth: usize) {
+    fn end_local_scope(&mut self, depth: usize) -> R<()> {
         let layer = self.m.local_entry_layer();
-        self.scope_effect(ParserEffect::EndLocalScope(depth, layer));
+        self.scope_effect(ParserEffect::EndLocalScope(depth, layer))?;
         let len = self.command.scopes.len();
         let d = depth.min(len);
         if d > 0 {
@@ -3895,6 +3896,7 @@ impl<C: Core> Elab<C> {
                 self.command.scopes[i].local_attrs_from.get_or_insert(mark);
             }
         }
+        Ok(())
     }
 
     /// Lean's `isNamespace`: a namespace of the imports, or one this file registered.
@@ -3937,7 +3939,7 @@ impl<C: Core> Elab<C> {
                 self.command.scope.add_local_attrs(added);
             }
             let layer = self.m.local_entry_layer();
-            self.scope_effect(ParserEffect::PopScope(layer));
+            self.scope_effect(ParserEffect::PopScope(layer))?;
         }
         self.command.scope.sync(&mut self.m);
         Ok(())
@@ -4005,8 +4007,8 @@ mod tests {
         e.push_scope(ns_b, ns_b).unwrap();
         push_local(&mut e, pre_b);
         // `end_local_scope 0` and over-deep `end_local_scope 99` must not panic; depth 2 clears both A and B.
-        e.end_local_scope(0);
-        e.end_local_scope(2);
+        e.end_local_scope(0).unwrap();
+        e.end_local_scope(2).unwrap();
         assert_eq!(e.command.scope.simp_depth, 0);
         push_local(&mut e, post_b);
         e.end_scopes(Some(ns_b)).unwrap();
@@ -4015,13 +4017,13 @@ mod tests {
         // A second nested scope C with `end_local_scope 1` must preserve both `post_b` and `post_c` in A.
         e.push_scope(ns_c, ns_c).unwrap();
         push_local(&mut e, pre_c);
-        e.end_local_scope(1);
+        e.end_local_scope(1).unwrap();
         assert_eq!(e.command.scope.simp_depth, 0);
         push_local(&mut e, post_c);
         e.end_scopes(Some(ns_c)).unwrap();
         push_local(&mut e, post_a);
         e.end_scopes(Some(ns_a)).unwrap();
-        e.end_local_scope(99);
+        e.end_local_scope(99).unwrap();
 
         let kept: Vec<Name> = e.command.scope.simproc_erasures.iter().map(|(n, _)| *n).collect();
         assert_eq!(kept, vec![post_b, post_c, post_a]);
@@ -4032,9 +4034,9 @@ mod tests {
         let y = e.m.n("Y");
         e.push_scope(ns_a, ns_a).unwrap();
         e.push_scope(ns_b, ns_b).unwrap();
-        e.end_local_scope(1);
+        e.end_local_scope(1).unwrap();
         push_local(&mut e, x);
-        e.end_local_scope(2);
+        e.end_local_scope(2).unwrap();
         push_local(&mut e, y);
         e.end_scopes(Some(ns_b)).unwrap();
         let in_a: Vec<Name> = e.command.scope.simproc_erasures.iter().map(|(n, _)| *n).collect();

@@ -191,7 +191,6 @@ pub(super) fn enter_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean:
     scopes.on_own_state |= own;
     let made = state.get_owned();
     let scopes_list = made.borrow().scopes();
-    let separate_default = own && !stack.1.is_empty();
     let known = rt.host.state_scopes.iter()
         .find(|s| s.state.as_ref().is_some_and(|st| st.borrow().same(state)))
         .and_then(|s| Some((s.stack_of(scopes_list)?, s.separate)))
@@ -199,7 +198,7 @@ pub(super) fn enter_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean:
             // Lean code such as `Frontend.processCommand` (used by Verso) runs each command in a fresh
             // `ST.Ref` over the previous command's `Command.State`, preserving the `scopes` list object.
             rt.host.state_scopes.iter().rev()
-                .find_map(|s| s.exact_stack_of(scopes_list).map(|st| (st, separate_default)))
+                .find_map(|s| s.exact_stack_of(scopes_list).map(|st| (st, s.separate)))
         });
     if let Some((known, separate)) = known {
         let e = rt.elab();
@@ -216,7 +215,7 @@ pub(super) fn enter_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean:
         }
         return Caller { stack, lists, separate, on_own_state };
     }
-    let separate = separate_default;
+    let separate = own && !stack.1.is_empty();
     if separate { rt.elab().command.scopes = Vec::new().into(); }
     Caller { stack, lists, separate, on_own_state }
 }

@@ -98,3 +98,28 @@ elab "#forwarded_section_erase" : command => do
 #forwarded_section_erase
 
 theorem afterFwdSection : False := by simp
+
+-- 6. A forwarded command whose environment is discarded (`withoutModifyingEnv`):
+--    `open scoped` inside it must not leak into subsequent commands (neither native nor Lean).
+axiom DiscardP : Prop
+
+namespace DiscardNS
+@[scoped simp] axiom discardRule : DiscardP
+end DiscardNS
+
+open Lean Elab Command in
+elab "#discarded_open_scoped" : command =>
+  withoutModifyingEnv do
+    elabCommand (← `(command| open scoped DiscardNS))
+
+#discarded_open_scoped
+
+theorem afterDiscardedOpen : True := by
+  fail_if_success (have : DiscardP := by simp)
+  trivial
+
+/-- info: false -/
+#guard_msgs in
+#eval show Lean.Meta.MetaM Bool from do
+  let thms ← Lean.Meta.getSimpTheorems
+  return thms.isLemma (.decl ``DiscardNS.discardRule)
