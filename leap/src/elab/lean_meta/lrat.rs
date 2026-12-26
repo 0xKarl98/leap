@@ -10,7 +10,6 @@ use lean_rt::obj::{Any, Obj, Ref};
 use lean_rt::view::{Array, Nat, Prod, Str};
 use lean_rt::views::{Except, LratAction, LratActionView};
 use num_bigint::BigInt;
-use std::fmt::Write;
 
 type Action = LratAction<Array<Any>, Nat>;
 type Ids = Array<Nat>;
@@ -41,6 +40,19 @@ fn add(id: Obj<Nat>, clause: Obj<Array<Any>>, rup: Obj<Ids>, rat: Obj<Array<Reso
     Ok(Obj::add_rat(id, clause, pivot, rup, rat))
 }
 
+// The lists in an action are usually short, but a certificate can keep millions of them alive.
+// Reuse the temporary storage and give each Lean array exactly as many slots as it needs.
+#[derive(Default)]
+struct Lists {
+    clause: Vec<Obj<Any>>,
+    ids: Vec<Obj<Nat>>,
+    rat: Vec<Obj<Resolution>>,
+}
+
+fn finish<T>(items: &mut Vec<Obj<T>>) -> Obj<Array<T>> {
+    if items.is_empty() { Obj::empty() } else { Obj::array_of(items.drain(..)) }
+}
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -67,10 +79,11 @@ impl Parser<'_> {
 
     fn actions(&mut self) -> Parsed<Obj<Proof>> {
         let binary = matches!(self.peek()?, b'a' | b'd');
+        let mut lists = Lists::default();
         let mut actions = Obj::<Array<_>>::empty();
         while self.pos < self.bytes.len() {
             if binary {
-                actions = actions.push(self.binary_action()?);
+                actions = actions.push(self.binary_action(&mut lists)?);
                 continue;
             }
             if self.peek()? == b'c' {
@@ -78,7 +91,7 @@ impl Parser<'_> {
                     self.pos += 1;
                 }
             } else {
-                actions = actions.push(self.text_action()?);
+                actions = actions.push(self.text_action(&mut lists)?);
             }
             // skipByteChar LF <|> skipString CRLF reports the second alternative's mismatch.
             if self.peek()? == b'\n' {
@@ -124,42 +137,39 @@ impl Parser<'_> {
         Ok(Obj::small(n as usize))
     }
 
-    fn binary_ids(&mut self) -> Parsed<Obj<Ids>> {
-        let mut ids = Obj::<Array<_>>::empty();
+    fn binary_ids(&mut self, ids: &mut Vec<Obj<Nat>>) -> Parsed<Obj<Ids>> {
         loop {
             let b = self.peek()?;
             if b == 0 || b & 1 != 0 {
-                return Ok(ids);
+                return Ok(finish(ids));
             }
-            ids = ids.push(self.binary_pos()?);
+            ids.push(self.binary_pos()?);
         }
     }
 
-    fn binary_action(&mut self) -> Parsed<Obj<Action>> {
+    fn binary_action(&mut self, lists: &mut Lists) -> Parsed<Obj<Action>> {
         match self.take()? {
             b'd' => {
-                let ids = self.binary_ids()?;
+                let ids = self.binary_ids(&mut lists.ids)?;
                 self.skip(0)?;
                 Ok(Obj::<Action>::del(ids))
             }
             b'a' => {
                 let id = self.binary_pos()?;
-                let mut clause = Obj::<Array<_>>::empty();
                 while self.peek()? != 0 {
-                    clause = clause.push(Obj::of_i64(self.binary_lit()?).erase());
+                    lists.clause.push(Obj::of_i64(self.binary_lit()?).erase());
                 }
                 self.skip(0)?;
-                let rup = self.binary_ids()?;
-                let mut rat = Obj::<Array<_>>::empty();
+                let rup = self.binary_ids(&mut lists.ids)?;
                 while self.peek()? != 0 {
                     let n = self.binary_lit()?;
                     if n >= 0 {
                         return Err("parsed non negative lit where negative was expected".into());
                     }
-                    rat = rat.push(Obj::pair(Obj::small((-n) as usize), self.binary_ids()?));
+                    lists.rat.push(Obj::pair(Obj::small((-n) as usize), self.binary_ids(&mut lists.ids)?));
                 }
                 self.skip(0)?;
-                add(id, clause, rup, rat)
+                add(id, finish(&mut lists.clause), rup, finish(&mut lists.rat))
             }
             b => Err(format!("Expected a or d got: {b}").into()),
         }
@@ -199,7 +209,7 @@ impl Parser<'_> {
     }
 
     // many (attempt p). A failed attempt leaves the iterator at the start of the item.
-    fn attempt<T>(&mut self, p: fn(&mut Self) -> Parsed<T>) -> Option<T> {
+    fn attempt<T>(&mut self, p: impl FnOnce(&mut Self) -> Parsed<T>) -> Option<T> {
         let pos = self.pos;
         match p(self) {
             Ok(x) => Some(x),
@@ -210,105 +220,110 @@ impl Parser<'_> {
         }
     }
 
-    fn text_list<T>(&mut self, item: fn(&mut Self) -> Parsed<Obj<T>>) -> Parsed<Obj<Array<T>>> {
-        let mut items = Obj::<Array<_>>::empty();
+    fn text_list<T>(&mut self, items: &mut Vec<Obj<T>>, item: fn(&mut Self) -> Parsed<Obj<T>>) -> Parsed<Obj<Array<T>>> {
         while let Some(x) = self.attempt(item) {
             // The trailing space is outside the attempt, so its failure commits.
             self.skip(b' ')?;
-            items = items.push(x);
+            items.push(x);
         }
-        Ok(items)
+        Ok(finish(items))
     }
 
-    fn resolution(&mut self) -> Parsed<Obj<Resolution>> {
+    fn resolution(&mut self, ids: &mut Vec<Obj<Nat>>) -> Parsed<Obj<Resolution>> {
         self.skip(b'-')?;
         let id = self.positive()?;
         self.skip(b' ')?;
-        Ok(Obj::pair(id, self.text_list(Self::positive)?))
+        Ok(Obj::pair(id, self.text_list(ids, Self::positive)?))
     }
 
-    fn text_action(&mut self) -> Parsed<Obj<Action>> {
+    fn text_action(&mut self, lists: &mut Lists) -> Parsed<Obj<Action>> {
         let id = self.positive()?;
         self.skip(b' ')?;
         if self.peek()? == b'd' {
             self.pos += 1;
             self.skip(b' ')?;
-            let ids = self.text_list(Self::positive)?;
+            let ids = self.text_list(&mut lists.ids, Self::positive)?;
             self.skip(b'0')?;
             return Ok(Obj::<Action>::del(ids));
         }
-        let clause = self.text_list(Self::text_lit)?;
+        let clause = self.text_list(&mut lists.clause, Self::text_lit)?;
         self.skip(b'0')?;
         self.skip(b' ')?;
-        let rup = self.text_list(Self::positive)?;
-        let mut rat = Obj::<Array<_>>::empty();
+        let rup = self.text_list(&mut lists.ids, Self::positive)?;
         while self.bytes.get(self.pos) == Some(&b'-') {
-            let Some(hint) = self.attempt(Self::resolution) else { break };
-            rat = rat.push(hint);
+            let Some(hint) = self.attempt(|p| p.resolution(&mut lists.ids)) else { break };
+            lists.rat.push(hint);
         }
         self.skip(b'0')?;
-        add(id, clause, rup, rat)
+        add(id, clause, rup, finish(&mut lists.rat))
     }
 }
 
-fn id(out: &mut String, n: Ref<Nat>) {
+fn id(out: &mut impl FnMut(&str), n: Ref<Nat>) {
     if let Some(n) = n.small() {
-        write!(out, "{n} ").unwrap();
+        out(itoa::Buffer::new().format(n));
     } else {
-        write!(out, "{} ", n.big()).unwrap();
+        out(&n.big().to_string());
     }
+    out(" ");
 }
 
-fn ids(out: &mut String, list: Ref<Ids>) {
+fn ids(out: &mut impl FnMut(&str), list: Ref<Ids>) {
     for n in list.iter() {
         id(out, n);
     }
 }
 
-fn clause(out: &mut String, lits: Ref<Array<Any>>) {
+fn clause(out: &mut impl FnMut(&str), lits: Ref<Array<Any>>) {
     for lit in lits.iter() {
         let n = lit.downcast::<Int>().expect("a clause literal");
         if let Some(n) = n.small() {
-            write!(out, "{n} ").unwrap();
+            out(itoa::Buffer::new().format(n));
         } else {
-            write!(out, "{} ", n.big()).unwrap();
+            out(&n.big().to_string());
         }
+        out(" ");
     }
-    out.push_str("0 ");
+    out("0 ");
 }
 
-fn serialize(actions: Ref<Proof>) -> String {
-    let mut out = String::new();
+fn print_actions(actions: Ref<Proof>, out: &mut impl FnMut(&str)) {
     for action in actions.iter() {
         match action.view() {
             LratActionView::AddEmpty(a) => {
-                id(&mut out, a.id_());
-                out.push_str("0 ");
-                ids(&mut out, a.rup_hints());
+                id(out, a.id_());
+                out("0 ");
+                ids(out, a.rup_hints());
             }
             LratActionView::AddRup(a) => {
-                id(&mut out, a.id_());
-                clause(&mut out, a.c());
-                ids(&mut out, a.rup_hints());
+                id(out, a.id_());
+                clause(out, a.c());
+                ids(out, a.rup_hints());
             }
             LratActionView::AddRat(a) => {
-                id(&mut out, a.id_());
-                clause(&mut out, a.c());
-                ids(&mut out, a.rup_hints());
+                id(out, a.id_());
+                clause(out, a.c());
+                ids(out, a.rup_hints());
                 for hint in a.rat_hints().iter() {
-                    out.push('-');
-                    id(&mut out, hint.fst());
-                    ids(&mut out, hint.snd());
+                    out("-");
+                    id(out, hint.fst());
+                    ids(out, hint.snd());
                 }
             }
             LratActionView::Del(a) => {
-                out.push_str("1 d ");
-                ids(&mut out, a.ids());
+                out("1 d ");
+                ids(out, a.ids());
             }
         }
-        out.push_str("0\n");
+        out("0\n");
     }
-    out
+}
+
+fn serialize(actions: Ref<Proof>) -> Obj<Str> {
+    // Count with the same printer, then fill one Lean string without a second certificate-sized buffer.
+    let mut bytes = 0usize;
+    print_actions(actions, &mut |s| bytes = bytes.checked_add(s.len()).expect("certificate size"));
+    Obj::string_from_parts(bytes, |mut out| print_actions(actions, &mut out))
 }
 
 lean_rt::prim! {
@@ -323,7 +338,7 @@ lean_rt::prim! {
 
 lean_rt::prim! {
     fn print_proof[C: Core](_rt: MetaHost<C>) for lean_rt::overrides::LratProofToString => (proof) -> Obj<Str> {
-        Ok(Obj::string_of(&serialize(proof)))
+        Ok(serialize(proof))
     }
 }
 
@@ -354,7 +369,7 @@ mod tests {
         for bytes in [text.as_slice(), binary.as_slice()] {
             let proof = parse(bytes).unwrap();
             let proof = proof.borrow();
-            assert_eq!(serialize(proof), "1 d 1 64 0\n2 -3 0 0\n3 1 -2 0 1 2 0\n4 5 0 2 -3 1 2 -7 0\n5 0 3 4 0\n");
+            assert_eq!(serialize(proof).borrow().as_str(), "1 d 1 64 0\n2 -3 0 0\n3 1 -2 0 1 2 0\n4 5 0 2 -3 1 2 -7 0\n5 0 3 4 0\n");
             let LratActionView::AddRat(a) = proof.get(1).unwrap().view() else { panic!("RAT without hints") };
             assert_eq!(a.pivot().fst().small(), Some(3));
             assert!(!a.pivot().snd().downcast::<lean_rt::view::Bool>().unwrap().get());
@@ -370,7 +385,7 @@ mod tests {
     fn text_values_preserve_arbitrary_precision() {
         let text = "184467440737095516161 -9999999999999999999999999 0 -9223372036854775808 0\n";
         let proof = parse(text.as_bytes()).unwrap();
-        assert_eq!(serialize(proof.borrow()), text);
+        assert_eq!(serialize(proof.borrow()).borrow().as_str(), text);
         let LratActionView::AddRat(a) = proof.borrow().get(0).unwrap().view() else { panic!("RAT with a large pivot") };
         assert_eq!(a.pivot().fst().big().to_string(), "9999999999999999999999999");
     }
