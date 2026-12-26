@@ -42,20 +42,27 @@ def versoPreModifiedEraseIn : Nat := 1
 --    already in `forwarded_exts`.
 /--
 ```lean
+axiom P : Prop
+axiom Q : Prop
+
 namespace S
-@[scoped simp] axiom scopedRule : False
+@[scoped simp] axiom scopedRule : P
 end S
 
-@[simp] axiom baseRule : False
+@[simp] axiom baseRule : Q
 attribute [-simp] baseRule
 
 section
 open scoped S
-theorem inSec : False := by simp
+theorem inSec : P := by simp
+theorem erasedInSec : True := by
+  fail_if_success (have : Q := by simp)
+  trivial
 end
 
 theorem afterSec : True := by
-  have : ¬ False := id
+  fail_if_success (have : P := by simp)
+  fail_if_success (have : Q := by simp)
   trivial
 ```
 -/
