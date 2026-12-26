@@ -1013,12 +1013,25 @@ impl<C: Core> Elab<C> {
     /// Elaborate inside the macro's namespace. Local entries added by the declaration pass through its scopes
     /// (`end_local_scope`), while the namespace and the scoped entries it activated leave at `end`.
     fn with_declaration_namespace<T>(&mut self, open: &Syntax, ns: Name, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        self.scope_command(open)?;
+        let mark = self.command.scopes.len();
         let depth = self.m.st_ref().names.num_parts(ns);
-        self.end_local_scope(depth)?;
-        self.command.scope.sync(&mut self.m);
-        let result = f(self);
-        let ended = self.end_scopes(Some(ns));
+        let result = self.scope_command(open).and_then(|_| {
+            self.end_local_scope(depth)?;
+            self.command.scope.sync(&mut self.m);
+            f(self)
+        });
+        let ended = if self.command.scopes.len() == mark + depth {
+            self.end_scopes(Some(ns))
+        } else {
+            let mut r = Ok(());
+            while self.command.scopes.len() > mark {
+                let header = self.command.scopes.last().expect("opened scope").header;
+                if let Err(e) = self.end_scopes(Some(header)) && r.is_ok() {
+                    r = Err(e);
+                }
+            }
+            r
+        };
         result.and_then(|value| ended.map(|()| value))
     }
 
@@ -3764,13 +3777,13 @@ impl<C: Core> Elab<C> {
     /// is registered as a namespace.
     fn push_scope(&mut self, header: Name, ns: Name) -> R<()> {
         self.register_namespace(ns)?;
+        let layer = self.m.local_entry_layer();
+        self.scope_effect(ParserEffect::PushScope(layer))?;
         let saved = self.command.scope.clone();
         let id = self.alloc_scope_id();
         self.command.scopes.push(OuterScope { id, header, saved, local_attrs_from: None });
         self.command.scope.simp_depth = self.command.scopes.len();
         self.command.scope.ns = ns;
-        let layer = self.m.local_entry_layer();
-        self.scope_effect(ParserEffect::PushScope(layer))?;
         Ok(())
     }
 
@@ -4044,6 +4057,59 @@ mod tests {
         e.end_scopes(Some(ns_a)).unwrap();
         let outside: Vec<Name> = e.command.scope.simproc_erasures.iter().map(|(n, _)| *n).collect();
         assert_eq!(outside, vec![post_b, post_c, post_a, y]);
+    }
+
+    #[test]
+    fn with_declaration_namespace_closes_scopes_on_scope_op_error() {
+        use super::super::lean_meta::{FAIL_SCOPE_OP, ScopeOp};
+        struct ResetFail;
+        impl Drop for ResetFail {
+            fn drop(&mut self) {
+                FAIL_SCOPE_OP.with(|f| f.set(None));
+            }
+        }
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let mut modules = crate::modules::Modules::empty();
+        modules.current = Some(modules.add_module(m.st.names.of("Example"), &[], false));
+        m.modules = Some(modules);
+        let mut e = Elab::new(m);
+        let ns = e.m.n("A.B");
+        let open = e.namespace_syntax(ns);
+
+        // Failing `end_local_scope` must still close the namespace opened for the declaration.
+        {
+            let _reset = ResetFail;
+            FAIL_SCOPE_OP.with(|f| f.set(Some(|op| matches!(op, ScopeOp::DelimitsLocal(_)))));
+            let mut ran = false;
+            let res = e.with_declaration_namespace(&open, ns, |_| {
+                ran = true;
+                Ok(())
+            });
+            assert!(res.is_err());
+            assert!(!ran);
+            assert!(e.command.scopes.is_empty());
+            assert_eq!(e.command.scope.ns, Name::ANON);
+        }
+
+        // Failing `activate_scoped` partway through `namespace A.B` must close the already-opened scope(s).
+        {
+            let _reset = ResetFail;
+            FAIL_SCOPE_OP.with(|f| f.set(Some(|op| matches!(op, ScopeOp::Activate(_)))));
+            let res = e.with_declaration_namespace(&open, ns, |_| Ok(()));
+            assert!(res.is_err());
+            assert!(e.command.scopes.is_empty());
+            assert_eq!(e.command.scope.ns, Name::ANON);
+        }
+
+        // Failing `push_scope` on the first part leaves no dangling scope.
+        {
+            let _reset = ResetFail;
+            FAIL_SCOPE_OP.with(|f| f.set(Some(|op| matches!(op, ScopeOp::Push))));
+            let res = e.with_declaration_namespace(&open, ns, |_| Ok(()));
+            assert!(res.is_err());
+            assert!(e.command.scopes.is_empty());
+            assert_eq!(e.command.scope.ns, Name::ANON);
+        }
     }
 }
 

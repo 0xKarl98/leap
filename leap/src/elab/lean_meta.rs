@@ -89,6 +89,11 @@ pub use simp::{LeanDisch, LeanEnv, LeanFn, LeanMethod, LeanSimpOptions, LeanSimp
 pub(crate) use simp::CongrView;
 pub(in crate::elab) use simp::{SymmLookup, SymmTrie};
 pub use env::ScopeOp;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SCOPE_OP: std::cell::Cell<Option<fn(ScopeOp) -> bool>> = const { std::cell::Cell::new(None) };
+}
 mod state;
 mod tactic_dispatch;
 mod syntax;
@@ -10584,6 +10589,10 @@ impl<C: Core> Elab<C> {
 
     /// A scope change mirrored on the scoped extensions of the current module's Lean environment.
     pub(crate) fn lean_meta_scope(&mut self, op: ScopeOp) -> R<()> {
+        #[cfg(test)]
+        if FAIL_SCOPE_OP.with(|f| f.get().is_some_and(|pred| pred(op))) {
+            return err("injected scope op failure");
+        }
         if !file_build() {
             return Ok(());
         }
