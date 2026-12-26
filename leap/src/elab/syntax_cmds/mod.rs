@@ -128,7 +128,7 @@ pub trait Host {
     /// The definition `decl : ty := value` as `meta def` elaborates it: the auxiliary declarations its
     /// elaboration makes, then the definition. Their terms are the elaboration's, which the next one discards
     /// unless persisted.
-    fn elab_value(&mut self, value: &crate::syntax::Syntax, ty: Name, decl: Name, attrs: &Stx) -> R<Definition>;
+    fn elab_value(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<Definition>;
     /// The exported view of a generated declaration, with its declaration attributes.
     fn decl_export(&self, c: &Const, attrs: &Stx) -> Exported;
     /// The regular hints Lean gives a definition whose value is `value` (one more than `getMaxHeight`).

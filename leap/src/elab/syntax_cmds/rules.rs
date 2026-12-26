@@ -2,7 +2,7 @@
 //! (`elabAuxDef`): the definition's name as stock's declaration name generator makes it, and its value, the
 //! alternatives' syntax match elaborated by the term elaborator.
 use super::cmd::{attr_kind, private_name};
-use super::quot::{Alternative, Pat, Q};
+use super::quot::{Pat, Q};
 use super::{Host, Out, R, arg, ident, is_none};
 use crate::name::{Name, Part};
 use crate::parse::module::Kind;
@@ -191,36 +191,55 @@ fn quoted_kind<H: Host>(h: &mut H, content: &Stx) -> Name {
     }
 }
 
-fn rule_patterns<H: Host>(q: &mut Q<'_, H>, alt: &Stx, expected: Name, cmd: &str) -> R<Vec<Pat>> {
+/// `checkRuleAltKind`: the alternative `alt` with its first pattern's quotation one of kind `expected`, and that
+/// quotation's content.
+fn check_alt<H: Host>(h: &mut H, alt: &Stx, expected: Name, cmd: &str) -> R<(Stx, Stx)> {
     let mut pats = super::quot::alt_pats_iter(alt)?;
     let first = pats.next().ok_or("unsupported syntax")?;
+    let mut q = Q::new(&mut *h);
     if !q.is_quot(first) {
         return Err("unsupported syntax".into());
     }
     q.quot_kind_pub(first)?;
-    let mut quoted = q.quot_content_pub(first);
-    let actual = quoted_kind(q.h, &quoted);
-    if !check_rule_kind(q.h, actual, expected) {
-        let choice = q.h.st().names.of("choice");
-        if actual != choice {
-            let actual = q.h.st_ref().names.display(actual);
-            return Err(format!("invalid {cmd} alternative, unexpected syntax node kind `{actual}`").into());
-        }
-        let matching = quoted.args().iter().find(|alt| {
-            let actual = quoted_kind(q.h, alt);
-            check_rule_kind(q.h, actual, expected)
-        });
-        let Some(matching) = matching else {
-            let expected = q.h.st_ref().names.display(expected);
-            return Err(format!("invalid {cmd} alternative, expected syntax node kind `{expected}`").into());
-        };
-        quoted = matching.clone();
+    let quoted = q.quot_content_pub(first);
+    let actual = quoted_kind(h, &quoted);
+    if check_rule_kind(h, actual, expected) {
+        return Ok((alt.clone(), quoted));
     }
-    let mut compiled = vec![Pat::Quot(quoted)];
-    for pat in pats {
-        compiled.push(q.pat_pub(pat)?);
+    if actual != h.st().names.of("choice") {
+        let actual = h.st_ref().names.display(actual);
+        return Err(format!("invalid {cmd} alternative, unexpected syntax node kind `{actual}`").into());
     }
-    Ok(compiled)
+    let matching = quoted.args().iter().find(|alt| {
+        let actual = quoted_kind(h, alt);
+        check_rule_kind(h, actual, expected)
+    });
+    let Some(matching) = matching else {
+        let expected = h.st_ref().names.display(expected);
+        return Err(format!("invalid {cmd} alternative, expected syntax node kind `{expected}`").into());
+    };
+    let at = alt.args()[1].args().iter().position(|g| !matches!(g, Stx::Atom(..))).expect("a pattern group");
+    Ok((with_arg(alt, &[1, at, 0, 1], matching.clone()), matching.clone()))
+}
+
+/// `stx` with `new` at the arguments `path`.
+fn with_arg(stx: &Stx, path: &[usize], new: Stx) -> Stx {
+    let [i, rest @ ..] = path else { return new };
+    let Stx::Node(info, kind, args) = stx else { return stx.clone() };
+    let args: Vec<Stx> = args.iter().enumerate().map(|(j, a)| if j == *i { with_arg(a, rest, new.clone()) } else { a.clone() }).collect();
+    Stx::Node(*info, *kind, args.into())
+}
+
+/// The alternative `` | `(pat) => rhs`` of a command that Lean's quotations make.
+pub fn quot_alt<H: Host>(h: &mut H, pat: Stx, rhs: Syntax) -> Syntax {
+    let pat = super::notation::term_quot(h, pat).to_syntax();
+    Q::new(h).match_alt(vec![pat], rhs)
+}
+
+/// `| _ => no_error_if_unused% $throw`.
+fn otherwise<H: Host>(q: &mut Q<'_, H>, throw: Syntax) -> Syntax {
+    let (hole, throw) = (q.hole(), q.no_error_if_unused(throw));
+    q.match_alt(vec![hole], throw)
 }
 
 /// A `macro_rules` command. Without `(kind := k)`, `expandNoKindMacroRulesAux`: the alternatives of the first
@@ -276,30 +295,26 @@ pub fn macro_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         let name = rules_name(h, kind, k);
         let deprecated = h.is_deprecated_syntax(k);
         h.with_deprecation_context(deprecated, |h| {
-            aux_def(h, name, |h| {
-                let mut q = Q::new(&mut *h);
-                let mut compiled = Vec::new();
-                // The alternatives with one pattern and a syntax quotation on the right, for native expansion.
-                let mut pure = Some(Vec::new());
-                for alt in &alts {
-                    let pats = rule_patterns(&mut q, alt, k, "macro_rules")?;
-                    let rhs_stx = arg(alt, 3);
-                    pure = match (pure, pats.as_slice()) {
-                        (Some(mut v), [p]) if q.is_quot(&rhs_stx) => {
-                            v.push((p.clone(), q.quot_content_pub(&rhs_stx)));
-                            Some(v)
-                        }
-                        _ => None,
-                    };
-                    let rhs = rhs_stx.to_syntax();
-                    compiled.push(Alternative { patterns: pats, rhs, reference: Some(arg(alt, 0).to_syntax()) });
-                }
-                rules(h, kind, k, name, compiled, &attrs, out)?;
-                if let Some(alts) = pure {
-                    native(h, kind, k, name, &alts, out);
-                }
-                Ok(())
-            })
+            // The alternatives with one pattern and a syntax quotation on the right, for native expansion.
+            let mut pure = Some(Vec::new());
+            let mut checked = Vec::with_capacity(alts.len());
+            for alt in &alts {
+                let (alt, quoted) = check_alt(h, alt, k, "macro_rules")?;
+                let (rhs, q) = (arg(&alt, 3), Q::new(&mut *h));
+                pure = match pure {
+                    Some(mut v) if super::quot::alt_pats(&alt)?.len() == 1 && q.is_quot(&rhs) => {
+                        v.push((Pat::Quot(quoted), q.quot_content_pub(&rhs)));
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                checked.push(alt.to_syntax());
+            }
+            rules(h, kind, k, name, checked, &attrs, out)?;
+            if let Some(alts) = pure {
+                native(h, kind, k, name, &alts, out);
+            }
+            super::R::Ok(())
         })?;
         // `withRef (mkNullNode #[tk, mkNullNode alts])`: the range leaves out the documentation and modifiers.
         let range = span(std::iter::once(&keyword).chain(&alts));
@@ -315,28 +330,20 @@ pub fn rules_name<H: Host>(h: &mut H, kind: Kind, k: Name) -> Name {
     aux_def_name(h, &[mr, k], matches!(kind, Kind::Local))
 }
 
-/// `elabMacroRulesAux`'s definition `name` (in its quotation context, `aux_def`): the macro of kind `k` whose
-/// alternatives are `alts`, `fun $alts:matchAlt* | _ => no_error_if_unused% throw Lean.Macro.Exception.unsupportedSyntax`.
-pub fn rules<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, mut alts: Vec<Alternative>, attrs: &Stx, out: &mut Out) -> R<()> {
+/// `elabMacroRulesAux`'s definition `name`: the macro of kind `k` whose alternatives are `alts`,
+/// `fun $alts:matchAlt* | _ => no_error_if_unused% throw Lean.Macro.Exception.unsupportedSyntax`.
+pub fn rules<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, mut alts: Vec<Syntax>, attrs: &Stx, out: &mut Out) -> R<()> {
     let mut q = Q::new(&mut *h);
-    let x = q.fresh_pub("x");
     let throw = q.throw_unsupported("Lean.Macro.Exception.unsupportedSyntax");
-    alts.push(Alternative::generated(vec![Pat::Hole], throw));
-    let body = q.h.with_fresh_macro_scope(|h| Q::new(h).compile_alternatives(vec![Syntax::ident(x)], alts))?;
-    let value = q.fun_pub(x, body);
-    publish_macro(h, kind, k, name, &value, attrs, out)
-}
-
-fn publish_macro<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<()> {
-    elab_def(h, name, "Lean.Macro", value, attrs, out)?;
-    out.macros.push((k, name, kind));
-    Ok(())
+    alts.push(otherwise(&mut q, throw));
+    let value = q.fun_alts(alts);
+    aux_def(h, name, |h| publish_macro(h, kind, k, name, &value, attrs, out))
 }
 
 /// The definition `name : ty := value` as `meta def` adds it, after the auxiliary declarations it makes.
 pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<()> {
-    let ty = h.st().names.of(ty);
-    let definition = h.elab_value(value, ty, name, attrs)?;
+    let ty = Q::new(h).cid(ty);
+    let definition = h.elab_value(value, &ty, name, attrs)?;
     for (c, exported) in definition.consts {
         if c.name == name {
             out.add_meta_def(h, c, exported);
@@ -385,25 +392,18 @@ pub fn elab_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         h.take_macro_scopes(if explicit_kind { 0 } else { no_kind_group_scopes(i, n) });
         let deprecated = h.is_deprecated_syntax(k);
         h.with_deprecation_context(deprecated, |h| {
-            elab_aux(h, kind, &arg(stx, 2), k, cat, expty, &arg(stx, 0), &arg(stx, 1), out, |q| {
-                let mut compiled = Vec::new();
-                for alt in &alts {
-                    let pats = rule_patterns(q, alt, k, "elab_rules")?;
-                    let rhs = arg(alt, 3).to_syntax();
-                    compiled.push(Alternative { patterns: pats, rhs, reference: Some(arg(alt, 0).to_syntax()) });
-                }
-                Ok(compiled)
-            })
+            let checked = alts.iter().map(|alt| Ok(check_alt(h, alt, k, "elab_rules")?.0.to_syntax())).collect::<R<Vec<_>>>()?;
+            elab_aux(h, kind, &arg(stx, 2), k, cat, expty, &arg(stx, 0), &arg(stx, 1), out, checked)
         })
     })
 }
 
-/// `elabElabRulesAux` on the compiled alternatives `alts` of kind `k`: `aux_def elabRules k : ty := value` with the
+/// `elabElabRulesAux` on the checked alternatives `alts` of kind `k`: `aux_def elabRules k : ty := value` with the
 /// elaborator type and attribute of category `cat` (`term` when only `expty` is given), after the attributes
 /// `attrs` given, of the attribute kind `attr_kind`.
 #[allow(clippy::too_many_arguments)]
 pub fn elab_aux<H: Host>(h: &mut H, kind: Kind, attr_kind: &Stx, k: Name, cat: Option<Name>, expty: Option<Name>,
-    doc: &Stx, attrs: &Stx, out: &mut Out, alts: impl FnOnce(&mut Q<'_, H>) -> R<Vec<Alternative>>) -> R<()> {
+    doc: &Stx, attrs: &Stx, out: &mut Out, mut alts: Vec<Syntax>) -> R<()> {
     let cat = match (cat, expty) {
         (Some(c), _) => h.st_ref().names.display(h.st_ref().names.erase_macro_scopes(c)),
         (None, Some(_)) => "term".to_string(),
@@ -419,41 +419,34 @@ pub fn elab_aux<H: Host>(h: &mut H, kind: Kind, attr_kind: &Stx, k: Name, cat: O
     if expty.is_some() && cat != "term" {
         return Err(format!("syntax category `{cat}` does not support expected type specification").into());
     }
+    let mut q = Q::new(&mut *h);
+    let throw = q.capp("Lean.Elab.throwUnsupportedSyntax", vec![]);
+    alts.push(otherwise(&mut q, throw));
+    let value = if cat == "term" {
+        let stx = Syntax::ident(q.h.quoted_name("stx"));
+        let body = q.match_alts(vec![stx.clone()], alts);
+        match expty {
+            // `fun stx expectedType? => Lean.Elab.Term.withExpectedType expectedType? fun $expId => match stx with …`
+            Some(id) => {
+                let expected = Syntax::ident(q.h.quoted_name("expectedType?"));
+                let of_type = q.fun_pub(id, body);
+                let body = q.capp("Lean.Elab.Term.withExpectedType", vec![expected.clone(), of_type]);
+                q.fun_binders(vec![stx, expected], body)
+            }
+            None => {
+                let hole = q.hole();
+                q.fun_binders(vec![stx, hole], body)
+            }
+        }
+    } else {
+        q.fun_alts(alts)
+    };
     let er = h.st().names.of("elabRules");
     let name = aux_def_name(h, &[er, k], matches!(kind, Kind::Local));
-    aux_def(h, name, |h| elab_aux_def(h, name, ty, &cat, expty, attrs, out, alts))?;
+    aux_def(h, name, |h| elab_def(h, name, ty, &value, attrs, out))?;
     let attrs = with_attribute(h, attrs, attr_kind, attr, k);
     out.decorate(h, name, doc, &attrs);
     Ok(())
-}
-
-/// `elabElabRulesAux`'s definition `name` of type `ty`, in its quotation context.
-#[allow(clippy::too_many_arguments)]
-fn elab_aux_def<H: Host>(h: &mut H, name: Name, ty: &str, cat: &str, expty: Option<Name>, attrs: &Stx, out: &mut Out,
-    alts: impl FnOnce(&mut Q<'_, H>) -> R<Vec<Alternative>>) -> R<()> {
-    let mut q = Q::new(&mut *h);
-    let mut alts = alts(&mut q)?;
-    let stx = q.fresh_pub("stx");
-    let throw = q.capp("Lean.Elab.throwUnsupportedSyntax", vec![]);
-    alts.push(Alternative::generated(vec![Pat::Hole], throw));
-    let body = q.h.with_fresh_macro_scope(|h| Q::new(h).compile_alternatives(vec![Syntax::ident(stx)], alts))?;
-    let value = if cat == "term" {
-        // `fun stx expectedType? => Lean.Elab.Term.withExpectedType expectedType? fun e => match stx with …`, or
-        // `fun stx _ => match stx with …`, the hole binding a fresh `x` (`expandFunBinders`).
-        let (e, body) = match expty {
-            Some(id) => {
-                let e = q.fresh_pub("expectedType?");
-                let f = q.fun_pub(id, body);
-                (e, q.capp("Lean.Elab.Term.withExpectedType", vec![Syntax::ident(e), f]))
-            }
-            None => (q.fresh_pub("x"), body),
-        };
-        let f = q.fun_pub(e, body);
-        q.fun_pub(stx, f)
-    } else {
-        q.fun_pub(stx, body)
-    };
-    elab_def(h, name, ty, &value, attrs, out)
 }
 
 /// The optional attributes `attrs` with the instance `attr_kind attr k` last.

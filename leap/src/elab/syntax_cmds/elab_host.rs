@@ -133,7 +133,7 @@ impl<C: Core> Host for ElabHost<'_, C> {
     fn is_node_kind(&self, n: Name) -> bool {
         self.view.scope.kinds.contains(&n)
     }
-    fn elab_value(&mut self, v: &crate::syntax::Syntax, ty: Name, decl: Name, attrs: &Stx) -> R<super::Definition> {
+    fn elab_value(&mut self, v: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.e.syntax_value(v, ty, decl, attrs)
     }
     fn decl_export(&self, c: &Const, attrs: &Stx) -> crate::modules::Exported {
@@ -233,13 +233,12 @@ impl<C: Core> Elab<C> {
 
     /// The definition `decl : ty := value` as `meta def` elaborates it: the auxiliary declarations the elaboration
     /// makes (matchers), then the definition, metavariables instantiated, with the regular hints Lean gives it.
-    /// Term macros expand after quotation compilation, as in an ordinary definition. The elaboration's terms
-    /// are discarded by the next elaboration unless persisted; auxiliary metadata stays as the command commits it.
-    pub(super) fn syntax_value(&mut self, value: &crate::syntax::Syntax, ty: Name, decl: Name, attrs: &Stx) -> R<super::Definition> {
+    /// The elaboration's terms are discarded by the next elaboration unless persisted; auxiliary metadata stays as the command commits it.
+    pub(super) fn syntax_value(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.with_fresh_aux_name_base(decl, |me| me.syntax_value_inner(value, ty, decl, attrs))
     }
 
-    fn syntax_value_inner(&mut self, value: &crate::syntax::Syntax, ty: Name, decl: Name, attrs: &Stx) -> R<super::Definition> {
+    fn syntax_value_inner(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.reset();
         self.command.scope.sync(&mut self.m);
         // `elabMutualDef`'s context: the declaration name for auxiliary names, exported unless private or the body
@@ -250,17 +249,15 @@ impl<C: Core> Elab<C> {
         self.let_recs_to_lift.clear();
         let private = self.m.st_ref().names.display(self.m.st_ref().names.root(decl)) == "_private";
         self.set_exporting(!private && self.syntax_exposed(attrs));
-        let ty = self.m.st().cnst(ty, &[]);
-        let value = self.expand_term_macros(value)?;
         // Retain the instantiated body (`mkBodyInfo`) for consumers of the info tree, as `elabFunValues` does.
-        let r: crate::meta::R<_> = self.with_body_info(&value, |me| {
-            let x = me.elab(&value, Some(ty))?;
+        let r: crate::meta::R<_> = self.elab_type(ty).and_then(|ty| self.with_body_info(value, |me| {
+            let x = me.elab(value, Some(ty))?;
             // `elabMutualDef`'s `synthesizeSyntheticMVarsNoPostponing`.
             me.synthesize(crate::elab::Postpone::No)?;
-            Ok(me.m.instantiate_mvars(x))
-        });
-        let mut x = match r {
-            Ok(x) => x,
+            Ok((ty, me.m.instantiate_mvars(x)))
+        }));
+        let (ty, mut x) = match r {
+            Ok(r) => r,
             Err(e) => return Err(match e.report_message() {
                 Ok(m) => format!("elaboration: {}", self.error_text(&m)),
                 Err(_) => "elaboration: postponed or out of fuel".into(),
