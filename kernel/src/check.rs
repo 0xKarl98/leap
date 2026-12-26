@@ -43,6 +43,9 @@ pub(crate) fn check_declaration(
             d.partial,
         );
         en.native_on_demand();
+        if first_pass.is_none() {
+            en.enable_wide_inference();
+        }
         en.limit_recursion(limits.max_rec_depth());
         en.start_attempt(crate::limits::Budget::from(limits));
         let r = check_typed(&mut en, d, value, theorem);
@@ -53,7 +56,7 @@ pub(crate) fn check_declaration(
                     (t, store) = en.into_parts();
                     break Err(interrupted);
                 }
-                (t, store) = en.into_parts();
+                (t, store) = en.into_native_retry();
                 crate::native::authorized(&mut t, env, context, store.verdicts(), op);
             }
             None => {

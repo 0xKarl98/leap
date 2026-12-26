@@ -49,6 +49,7 @@ impl<'a> Engine<'a> {
 }
 
 mod tests {
+    include!("nbe/wide_inference.rs");
     use super::*;
 
     fn check_retry_axiom(mut t: Terms, ty: Expr, limits: crate::limits::Limits) -> (Store, crate::check::Result<()>) {
