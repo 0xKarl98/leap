@@ -2313,7 +2313,7 @@ fn lean_githash_and_lake_env_match_stock() {
     assert!(stock_gh.status.success());
     let expected_gh = String::from_utf8_lossy(&stock_gh.stdout).into_owned();
     assert!(!expected_gh.trim().is_empty());
-    let default_gh = format!("{}\n", lean_rt::patches::default_patch().githash);
+    let default_gh = format!("{}\n", lean_rt::patches::PATCHES.last().unwrap().githash);
     let pinned_dir = root.join("pinned");
     fs::create_dir_all(&pinned_dir).unwrap();
     fs::write(pinned_dir.join("lean-toolchain"), format!("{}\n", env!("LEAN_TOOLCHAIN"))).unwrap();
