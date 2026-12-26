@@ -2261,15 +2261,15 @@ mod tests {
     /// Lean code can end the process with the status that a lane ends with for the kernel.
     #[test]
     fn only_a_lane_that_says_so_ended_for_the_kernel() {
-        use std::os::unix::process::ExitStatusExt;
+        let exit = |code: i32| Command::new("sh").arg("-c").arg(format!("exit {code}")).status().unwrap();
         let work = std::env::temp_dir().join(format!("leap-for-kernel-{}", std::process::id()));
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).unwrap();
-        let (ended, other) = (ExitStatus::from_raw(FOR_KERNEL << 8), ExitStatus::from_raw(1 << 8));
+        let (ended, other) = (exit(FOR_KERNEL), exit(1));
         assert!(!ended_for_kernel(ended, &work));
         let mut failures = Failures::new();
-        let exit = replay_after(ended, false, &work.join("panic.txt"), &work.join("active.json"), &mut failures, &mut 0, &work, None).unwrap();
-        assert_eq!(exit.map(|exit| exit.code), Some(FOR_KERNEL), "the build ends");
+        let build = replay_after(ended, false, &work.join("panic.txt"), &work.join("active.json"), &mut failures, &mut 0, &work, None).unwrap();
+        assert_eq!(build.map(|build| build.code), Some(FOR_KERNEL), "the build ends");
         for (result, expected) in [(ended, true), (ended, false), (other, false)] {
             if expected || result == other { fs::write(work.join(FOR_KERNEL_FILE), "").unwrap(); }
             assert_eq!(ended_for_kernel(result, &work), expected);
