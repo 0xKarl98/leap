@@ -339,9 +339,9 @@ enum OutputMode {
     /// Lake build monitor format (`✔/⚠/✖ [i/n] Built M`, `severity: file:line:col: text`,
     /// progress banners, and failure summary).
     Lake,
-    /// `lake lean`'s: Lake's format for the file's imports, whose build it is; leap's own notes on the build only where
-    /// they leave nothing behind (a terminal) or are asked for (`-v`).
-    LakeLean,
+    /// That of a command that builds what it then runs (`lake lean`, `lake exe`): Lake's format for that build, and
+    /// leap's own notes on it only where they leave nothing behind (a terminal) or are asked for (`-v`).
+    LakeThenRun,
     /// Stock `lean` CLI format (`SerialMessage.toString` on stdout, empty stderr on normal runs,
     /// no Lake progress banners or failure summary).
     RawLean,
@@ -1209,7 +1209,8 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             };
             let rest = &args[i + 1..];
             let (workspace, _) = opts.workspace_dir();
-            run_exe(&workspace_at(&workspace), name, rest, BuildCfg::new(LogStream::Other, &opts))
+            let cfg = BuildCfg { output: OutputMode::LakeThenRun, ..BuildCfg::new(LogStream::Other, &opts) };
+            run_exe(&workspace_at(&workspace), name, rest, cfg)
         }
         "test" | "lint" | "check-test" | "check-lint" => {
             let (positionals, rest) = match opts.parse_all(args, &mut i) {
@@ -2345,6 +2346,7 @@ fn run_exe(ws: &Workspace, name: &str, rest: &[String], cfg: BuildCfg) -> i32 {
     };
     if ws.build(&mut plan, std::slice::from_ref(&exe.root), cfg, true) { return 1; }
     ws.launcher(&exe);
+    clear_any_transient();
     // As `lake exe` runs it: in the workspace's augmented environment.
     crate::launch::run_program_with_env(&ws.exe_path(&exe), rest, &plan.env)
 }
@@ -2689,7 +2691,7 @@ fn run_leap_lean(
         cfg.output = OutputMode::RawLean;
     } else {
         include_end_pos = defines.iter().rfind(|(k, _)| k == "printMessageEndPos").is_some_and(|(_, v)| v == "true");
-        cfg.output = OutputMode::LakeLean;
+        cfg.output = OutputMode::LakeThenRun;
     }
     let resolved = resolve_lean_file(file, workspace, workspace_explicit);
     if !resolved.is_file() {
@@ -4870,7 +4872,7 @@ impl Workspace {
             base_dir
         };
         let base = base_dir;
-        let mut built_raw = if update_set || cfg.output == OutputMode::LakeLean { built_modules(&run_out) } else { Vec::new() };
+        let mut built_raw = if update_set || cfg.output == OutputMode::LakeThenRun { built_modules(&run_out) } else { Vec::new() };
         if !update_set {
             // `leap lean`: the imports it built stay, as the `.olean` files of `lake lean` do, and the file, which it checked and
             // did not build, goes. A dependency's own overrides are in no shared set.
@@ -8350,14 +8352,14 @@ fn write_log_line(cfg: BuildCfg, line: &str, transient: bool) {
 }
 
 fn log_line(cfg: BuildCfg, line: &str) {
-    if cfg.show_info() && (cfg.output != OutputMode::LakeLean || cfg.is_verbose()) {
+    if cfg.show_info() && (cfg.output != OutputMode::LakeThenRun || cfg.is_verbose()) {
         write_log_line(cfg, line, false);
     }
 }
 
 /// Ephemeral build-phase status banner: replaced in place on a TTY, plain line otherwise.
 fn log_progress(cfg: BuildCfg, line: &str) {
-    if cfg.show_info() && (cfg.output != OutputMode::LakeLean || cfg.use_ansi || cfg.is_verbose()) {
+    if cfg.show_info() && (cfg.output != OutputMode::LakeThenRun || cfg.use_ansi || cfg.is_verbose()) {
         write_log_line(cfg, line, true);
     }
 }
@@ -12567,7 +12569,7 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
         let ws = Workspace::new(workspace.to_path_buf());
         ws.allow(ProjectWork::None);
         let mut cfg = BuildCfg::new(LogStream::Other, opts);
-        cfg.output = OutputMode::LakeLean;
+        cfg.output = OutputMode::LakeThenRun;
         let plan = ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
         (plan.env, ws.prefix)
     } else {
