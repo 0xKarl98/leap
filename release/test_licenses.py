@@ -1,6 +1,7 @@
 """python3 -m unittest test_licenses, in release/: licenses.py against a small graph of crates."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import io
 from pathlib import Path
@@ -83,7 +84,7 @@ class Licenses(unittest.TestCase):
         root = self.t / "root"
         for binary in licenses.BINARIES:
             (root / binary).parent.mkdir(parents=True, exist_ok=True)
-            (root / binary).write_bytes(IM if binary == "bin/leantar" else b"")
+            (root / binary).write_bytes(IM if binary == "bin/leantar" else b"ELF")
         whole = license_files(root)
         commit = {place: whole[place] for place in licenses.pinned(list(PINNED))}
         self.assertEqual(self.wrong(root, whole, commit), [])
@@ -107,14 +108,49 @@ class Licenses(unittest.TestCase):
                     (root / f).unlink()
         self.assertEqual(self.wrong(root, whole | {"NOTICE": "0" * 64}, commit), ["NOTICE"])
         self.assertIn("LICENSES", self.wrong(root, {}, commit))
+        (root / "bin/leantar").unlink()
+        self.assertEqual(self.wrong(root, whole, commit), ["bin/leantar"])
+
+    def test_only_one_file_in_the_release_directory_counts(self) -> None:
+        root = self.t / "root"
+        whole = license_files(root)
+        for binary in licenses.BINARIES:
+            (root / binary).parent.mkdir(parents=True, exist_ok=True)
+            (root / binary).write_bytes(b"ELF")
+        musl = "third-party/musl/COPYRIGHT"
+
+        def wrong(change: Callable[[tarfile.TarFile], None], *without: str) -> list[str]:
+            packed = io.BytesIO()
+            with tarfile.open(fileobj=packed, mode="w") as tar:
+                tar.add(root, "leap", filter=lambda m: None if m.name.removeprefix("leap/") in without else m)
+                change(tar)
+            packed.seek(0)
+            with tarfile.open(fileobj=packed) as tar:
+                return licenses.wrong(tar, "leap", whole, {})
+
+        def link(tar: tarfile.TarFile) -> None:
+            member = tarfile.TarInfo("leap/LICENSE")
+            member.type, member.linkname = tarfile.SYMTYPE, "NOTICE"
+            tar.addfile(member)
+        self.assertEqual(wrong(lambda tar: None), [])
+        for f in ("LICENSE", musl):  # beside the directory, where the publisher does not take it from
+            self.assertEqual(wrong(lambda tar: tar.add(root / f, f), f), [f])
+            self.assertEqual(wrong(lambda tar: tar.add(root / f, f"other/{f}"), f), [f])
+        self.assertEqual(wrong(lambda tar: tar.addfile(tarfile.TarInfo("leap/LICENSE"))), ["LICENSE"])  # a second, empty one
+        self.assertEqual(wrong(lambda tar: tar.add(root / musl, f"leap/{musl}")), [musl])
+        self.assertEqual(wrong(link), ["LICENSE"])
+        self.assertEqual(wrong(link, "LICENSE"), ["LICENSE"])
 
     def test_an_archive_is_read_once_and_forwards(self) -> None:
         """Whatever the order of its files: each step back in a compressed archive reads all before it again."""
         root = self.t / "root"
         whole = license_files(root)
+        for binary in licenses.BINARIES:
+            (root / binary).parent.mkdir(parents=True, exist_ok=True)
+            (root / binary).write_bytes(b"ELF")
         packed = io.BytesIO()
         with tarfile.open(fileobj=packed, mode="w") as tar:
-            for f in sorted(whole, reverse=True):
+            for f in sorted([*whole, *licenses.BINARIES], reverse=True):
                 tar.add(root / f, f"leap/{f}")
         read: list[int] = []
 

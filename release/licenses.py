@@ -30,6 +30,7 @@ ACCEPTED = {
     "MIT", "MIT OR Apache-2.0", "MIT/Apache-2.0", "Apache-2.0", "Apache-2.0 OR MIT", "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
     "BSD-3-Clause", "BSD-3-Clause AND BSD-2-Clause", "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
     "CC0-1.0 OR MIT-0 OR Apache-2.0", "(MIT OR Apache-2.0) AND Unicode-3.0", "MPL-2.0+", "Unlicense OR MIT", "Zlib", "Zlib OR Apache-2.0 OR MIT",
+    "Apache-2.0 OR BSL-1.0", "BSD-2-Clause OR Apache-2.0 OR MIT",
 }
 TEXT = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
 # zstd is under the BSD license or the GPL: leap has it under the first, whose text is beside this one.
@@ -148,25 +149,22 @@ def collect(checkout: Path, stock: Path, root: Path, arch: str) -> dict[str, str
 
 
 def wrong(archive: tarfile.TarFile, name: str, inventory: dict[str, str], commit: dict[str, str]) -> list[str]:
-    """What the license files of the release directory NAME of ARCHIVE lack, or have with other bytes, against the build's INVENTORY,
+    """What the license files of the release directory NAME of ARCHIVE lack, or have twice or with other bytes, against the build's INVENTORY,
     which itself is to have the texts of its COMMIT (their SHA-256 by place: `pinned`), stock's, Rust's, and one of every crate that the archive's
     binaries name. The archive is read once, in its own order: a compressed one cannot be read otherwise in reasonable time."""
-    found: dict[str, str] = {}
+    found: dict[str, str] = {}  # by place, "" for one that is empty, no file, or there twice: extracting keeps the last
     named: set[str] = set()
     for member in archive:
         place = member.name.removeprefix(f"{name}/")
-        texts_ = place in ("LICENSE", "NOTICE", "LICENSES") or place.startswith("third-party/")
-        if not member.isfile() or not (texts_ or place in BINARIES):
+        if place == member.name or member.isdir() or not (place in ("LICENSE", "NOTICE", "LICENSES", *BINARIES) or place.startswith("third-party/")):
             continue
-        packed = archive.extractfile(member)
-        assert packed is not None
-        data = packed.read()
-        if place in BINARIES:
-            named |= embedded(data)
-        elif data:
-            found[place] = hashlib.sha256(data).hexdigest()
+        packed = archive.extractfile(member) if member.isfile() else None
+        data = packed.read() if packed is not None else b""
+        named |= embedded(data) if place in BINARIES else set()
+        found[place] = hashlib.sha256(data).hexdigest() if data and place not in found else ""
+    lacks = {f for f in BINARIES if not found.pop(f, "")}
     want = {"LICENSES", "third-party/README.md", "third-party/rust/COPYRIGHT.html", "third-party/rust/COPYRIGHT-library.html"}
-    lacks = {f for f in want if f not in inventory} | {f for f, d in commit.items() if inventory.get(f) != d}
+    lacks |= {f for f in want if f not in inventory} | {f for f, d in commit.items() if inventory.get(f) != d}
     lacks |= {f for f in found.keys() | inventory.keys() if found.get(f) != inventory.get(f)}
     have = {f.split("/")[2] for f in inventory if f.startswith("third-party/crates/")}
     return sorted(lacks | {f"third-party/crates/{c}" for c in named - have})
