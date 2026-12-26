@@ -1172,7 +1172,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                 leap_sys::allocator::configure_build_allocator();
             }
             let cfg = BuildCfg::new(LogStream::Build, &opts);
-            let mut plan = ws.plan(&targets, cfg);
+            let mut plan = ws.plan_for_build(&targets, cfg);
             let modules = plan_modules(&plan);
             let failed = ws.build_with_exes(&mut plan, &modules, cfg, true, true);
             maybe_hint_update(as_lake, opts.verbosity == Verbosity::Quiet, opts.offline);
@@ -3048,7 +3048,7 @@ fn run_leap_lean(
                 log_progress(cfg, "Using cached workspace plan.");
                 return if ws.build_with_target_file(&mut plan, std::slice::from_ref(&target_name), cfg, lean_file) { 1 } else { 0 };
             }
-            match ws.try_plan_inner(std::slice::from_ref(&file_spec), cfg, &mut announced_resolving) {
+            match ws.try_plan_inner(std::slice::from_ref(&file_spec), cfg, &mut announced_resolving, false) {
                 Ok(mut plan) => {
                     if let Some(status) = refused(&ws, &plan) { return status; }
                     let modules = plan_modules(&plan);
@@ -3553,6 +3553,7 @@ struct Workspace {
     /// Native build outputs produced inline by the last plan's resolver run, kept in memory so concurrent builds
     /// cannot clobber a shared `natives-built.json`.
     inline_natives: std::cell::RefCell<Option<Vec<BuiltNative>>>,
+    inline_custom_targets: std::cell::RefCell<Option<Vec<crate::build::plan::CustomTarget>>>,
     inline_stock: std::cell::RefCell<Option<rustc_hash::FxHashMap<String, PathBuf>>>,
     /// In-flight background `plan_cache::store_bytes` thread, joined before refreshing the entry or exiting.
     plan_store: std::cell::RefCell<JoinOnDrop>,
@@ -3626,6 +3627,7 @@ impl Workspace {
             cached_plan: std::cell::Cell::new(false),
             plan_entry: Default::default(),
             inline_natives: Default::default(),
+            inline_custom_targets: Default::default(),
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
@@ -4214,11 +4216,17 @@ impl Workspace {
 
     /// Resolve `targets` into a build plan, distinguishing `unknown target` from other resolver failures.
     /// `announced_resolving` ensures `"Resolving workspace..."` is logged at most once across fallback attempts.
-    fn try_plan_inner(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Result<Plan, PlanError> {
+    fn try_plan_inner(
+        &self,
+        targets: &[String],
+        cfg: BuildCfg,
+        announced_resolving: &mut bool,
+        run_custom_targets_inline: bool,
+    ) -> Result<Plan, PlanError> {
         // The sources have the plan, unless one is gone.
         if self.headers.get() == crate::build::plan::Headers::SourcesElseBuilds {
             self.headers.set(crate::build::plan::Headers::Sources);
-            let planned = self.try_plan_inner(targets, cfg, announced_resolving);
+            let planned = self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline);
             self.headers.set(crate::build::plan::Headers::SourcesElseBuilds);
             if !matches!(planned, Err(PlanError::Failed(_))) { return planned; }
         }
@@ -4234,6 +4242,7 @@ impl Workspace {
             .filter(|(plan, _)| *announced_resolving || Self::check_git_checkouts(&plan.git_checkouts, cfg));
         self.cached_plan.set(cached.is_some());
         *self.inline_natives.borrow_mut() = None;
+        *self.inline_custom_targets.borrow_mut() = None;
         *self.plan_entry.borrow_mut() = cached.as_ref().map(|(_, h)| (entry.clone(), *h));
         let is_no_targets = targets == [NO_TARGETS_SPEC];
         if let Some((mut plan, plan_hash)) = cached {
@@ -4379,6 +4388,8 @@ impl Workspace {
         let githash = resolver_githash(&resolver);
         self.seed_lake_configs(&githash);
         self.start_pack_prewarm();
+        let manifest_path = self.dir.join("lake-manifest.json");
+        let manifest_existed_before = std::fs::symlink_metadata(&manifest_path).is_ok();
         let mut announced_natives = false;
         for again in [false, true] {
             let _ = std::fs::remove_file(&meta_out);
@@ -4404,6 +4415,7 @@ impl Workspace {
             let mut resolved: Option<Result<(Plan, Vec<u8>, crate::build::plan::ScannedHeaders, crate::build::plan::WorkspaceCatalog, Vec<crate::build::toml_workspace::ExtractedPkgConfig>), String>> = None;
             let mut inline_natives_sent = false;
             let mut inline_natives_checked_only = false;
+            let mut inline_custom_targets_sent = false;
             let mut inline_stock_sent = false;
             // On a fresh checkout only Lake knows a Lean root's requirements. Keep
             // the lock in this process across the root handshake and the checkouts,
@@ -4515,6 +4527,23 @@ impl Workspace {
                                     inline_natives_checked_only = to_build_lines.is_empty() && !to_check_lines.is_empty();
                                 }
                             }
+                            if run_custom_targets_inline
+                                && !again
+                                && !root_handled
+                                && !cfg.olean_only
+                                && !is_no_targets
+                                && natives_out_opt.is_some()
+                                && !plan.custom_targets.is_empty()
+                            {
+                                let custom_lines: String = plan
+                                    .custom_targets
+                                    .iter()
+                                    .map(|t| format!("@CUSTOM_TARGETS\t{} {}\n", t.package, t.target))
+                                    .collect();
+                                let _ = std::io::Write::write_all(&mut pipe, custom_lines.as_bytes());
+                                let _ = std::io::Write::flush(&mut pipe);
+                                inline_custom_targets_sent = true;
+                            }
                             if !again
                                 && let (Some(stock_list), Some(stock_out)) = (&stock_list_opt, &stock_out_opt)
                             {
@@ -4599,6 +4628,9 @@ impl Workspace {
                 Some(Err(msg)) => return Err(PlanError::Failed(format!("{msg}\n").into_bytes())),
                 None => return Err(PlanError::Failed(b"resolver produced no workspace metadata\n".to_vec())),
             };
+            if inline_custom_targets_sent {
+                *self.inline_custom_targets.borrow_mut() = Some(plan.custom_targets.clone());
+            }
             // Lake logs configuration diagnostics before the build monitor.
             // Quiet mode still displays materialization warnings.
             if !again && !cfg.show_info() && !cfg.is_raw_lean() && cfg.out_level <= LogLevel::Warning {
@@ -4710,6 +4742,9 @@ impl Workspace {
             meta_observed.env.remove("LEAP_FRONTEND_OPTIONS_OUT");
             meta_observed.captured.env.remove("LEAP_FRONTEND_OPTIONS_OUT");
             crate::build::toml_workspace::record_git_checkouts(&mut meta_observed, &plan.git_checkouts);
+            if !again && !manifest_existed_before && manifest_path.is_file() {
+                plan_cache::refresh_created_manifest(&mut meta_observed, &manifest_path);
+            }
             let kept_path = self.kept();
             let kept_abs = std::path::absolute(&kept_path).unwrap_or_else(|_| kept_path.clone());
             let mut plan_observed = meta_observed.clone();
@@ -4832,8 +4867,15 @@ impl Workspace {
         self.plan_with_state(targets, cfg, &mut announced)
     }
 
+    /// Like [`Workspace::plan`], also running any requested custom Lake targets inline inside a cold
+    /// `LakeOptions meta` invocation so `build_inner` does not launch a second resolver process.
+    fn plan_for_build(&self, targets: &[String], cfg: BuildCfg) -> Plan {
+        let mut announced = false;
+        self.planned(self.try_plan_inner(targets, cfg, &mut announced, true), targets)
+    }
+
     fn plan_with_state(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Plan {
-        self.planned(self.try_plan_inner(targets, cfg, announced_resolving), targets)
+        self.planned(self.try_plan_inner(targets, cfg, announced_resolving, false), targets)
     }
 
     /// Load the workspace, which has no manifest: `lake env` makes one, and says so, before it runs its command.
@@ -6493,12 +6535,10 @@ impl Workspace {
         let out = self.state.join(format!("{kind}-driver-{}.json", unique_suffix()));
         let _out_guard = TempPath::new(out.clone());
         let leap = std::env::current_exe().expect("this executable");
-        let (sysroot, search) = self.prepare_lake_sysroot(&leap);
-        let args = [String::from("driver"), kind.into(), out.display().to_string(), sysroot.display().to_string()];
+        let args = [String::from("driver"), kind.into(), out.display().to_string(), self.prefix.display().to_string()];
         let res = resolver(&self.base);
         let mut env = resolver_given(&res, &self.base).to_vec();
         env.push(("LAKE_NO_CACHE", "1".into()));
-        env.push(("PATH", search));
         let (code, _, output) = self.run_jobs(&res, &args, &leap, &env);
         if code != 0 {
             std::io::Write::write_all(&mut std::io::stderr(), format_resolver_output(&output).as_bytes()).expect("print the resolver's output");
@@ -6513,8 +6553,11 @@ impl Workspace {
     fn run_script(&self, package: &str, name: &str, args: &[String]) -> i32 {
         let leap = std::env::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
-        let args: Vec<String> = ["script", package, name, &sysroot.display().to_string()].into_iter().map(String::from)
-            .chain(args.iter().cloned()).collect();
+        let args: Vec<String> = ["script", package, name, &self.prefix.display().to_string(), &sysroot.display().to_string()]
+            .into_iter()
+            .map(String::from)
+            .chain(args.iter().cloned())
+            .collect();
         let res = resolver(&self.base);
         let mut env = resolver_given(&res, &self.base).to_vec();
         env.push(("LAKE_NO_CACHE", "1".into()));
@@ -6525,13 +6568,21 @@ impl Workspace {
     /// Run any custom Lake `target` declarations requested directly (e.g. `leap build auditModules`).
     fn custom_targets(&self, plan: &Plan, cfg: BuildCfg) {
         if plan.custom_targets.is_empty() { return; }
+        if self.inline_custom_targets.borrow_mut().take().as_deref() == Some(plan.custom_targets.as_slice()) {
+            return;
+        }
         let list = self.state.join(format!("custom-targets-{}.txt", unique_suffix()));
         let _list_guard = TempPath::new(list.clone());
         let lines: String = plan.custom_targets.iter().map(|t| format!("{} {}\n", t.package, t.target)).collect();
         std::fs::write(&list, &lines).unwrap_or_else(|e| fail(&format!("{}: {e}", list.display())));
         let leap = std::env::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
-        let args = [String::from("custom-targets"), list.display().to_string(), sysroot.display().to_string()];
+        let args = [
+            String::from("custom-targets"),
+            list.display().to_string(),
+            self.prefix.display().to_string(),
+            sysroot.display().to_string(),
+        ];
         let res = resolver(&self.base);
         let mut env = resolver_given(&res, &self.base).to_vec();
         env.push(("LAKE_NO_CACHE", "1".into()));
@@ -7348,7 +7399,7 @@ impl Workspace {
             Some(closure) => (plan, native_keys, closure),
             None => {
                 let targets: Vec<String> = refs.roots.iter().map(|r| format!("@{top}/+{r}")).collect();
-                roots_plan = self.try_plan_inner(&targets, cfg, &mut true)
+                roots_plan = self.try_plan_inner(&targets, cfg, &mut true, false)
                     .map_err(|_| format!("the roots {} are no modules of {top}'s", refs.roots.join(", ")))?;
                 let (rows, verified) = self.available_natives(&roots_plan);
                 roots_keys = roots_plan.native_fingerprints(&rows, &verified);
@@ -7722,8 +7773,8 @@ impl Workspace {
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
         let leap = std::env::current_exe().expect("this executable");
-        let (sysroot, search) = self.prepare_lake_sysroot(&leap);
-        let args: Vec<String> = ["update".to_string(), sysroot.display().to_string()].into_iter().chain(packages.iter().cloned()).collect();
+        let (_sysroot, search) = self.prepare_lake_sysroot(&leap);
+        let args: Vec<String> = ["update".to_string(), self.prefix.display().to_string()].into_iter().chain(packages.iter().cloned()).collect();
         let resolver = self.prepared_resolver(cfg);
         let mut env = resolver_given(&resolver, &self.base).to_vec();
         env.push(("LAKE_NO_CACHE", "1".into()));
@@ -8043,6 +8094,7 @@ impl Workspace {
             cached_plan: Default::default(),
             plan_entry: Default::default(),
             inline_natives: Default::default(),
+            inline_custom_targets: Default::default(),
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
@@ -8050,7 +8102,7 @@ impl Workspace {
             headers: Default::default(), over_stock: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         };
-        apart.try_plan_inner(&[], quiet, &mut false)
+        apart.try_plan_inner(&[], quiet, &mut false, false)
     }
 
     /// The marker that archives this workspace's builds admitted hold partial artifacts not yet completed
@@ -8359,11 +8411,11 @@ impl Workspace {
     /// no package has, or with `built_only` one that is not built ([`Workspace::unbuilt_import`]).
     fn plan_imports(&self, imports: &[String], built_only: bool, cfg: BuildCfg, announced_resolving: &mut bool) -> Result<Plan, Box<MissingImport>> {
         let missing = |k: usize, known: bool, plan: Plan| Box::new(MissingImport { import: imports[k].clone(), built: imports[..k].to_vec(), known, plan });
-        match self.try_plan_inner(imports, cfg, announced_resolving) {
+        match self.try_plan_inner(imports, cfg, announced_resolving, false) {
             // No package has a module, or one's source is not there, which is Lake's error when it would build it.
             Err(error) if built_only || matches!(error, PlanError::UnknownTarget) => {
                 for (k, import) in imports.iter().enumerate() {
-                    match self.try_plan_inner(std::slice::from_ref(import), cfg, announced_resolving) {
+                    match self.try_plan_inner(std::slice::from_ref(import), cfg, announced_resolving, false) {
                         Ok(plan) if !built_only || self.unbuilt_import(&plan, std::slice::from_ref(import), cfg).is_none() => {}
                         Ok(plan) => return Err(missing(k, true, plan)),
                         Err(PlanError::Failed(output)) if !built_only => { self.planned(Err(PlanError::Failed(output)), imports); }
@@ -11033,7 +11085,7 @@ pub(crate) fn lsp_workspace_modules(
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let state = dir.join(".lake/leap");
-    let ws = Workspace { dir, prefix, base, state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), over_stock: Default::default(), _query_scope: plan_cache::QueryScope::enter() };
+    let ws = Workspace { dir, prefix, base, state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), over_stock: Default::default(), _query_scope: plan_cache::QueryScope::enter() };
     try_workspace_plan_with_progress(&ws, &[], &mut |_| {}).map_or_else(
         |_| (Vec::new(), Vec::new(), Vec::new()),
         |plan| {
@@ -13725,7 +13777,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         };
     }
     let ws = Workspace {
-        dir: ws_dir.clone(), prefix, base: base_toolchain.clone(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), over_stock: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir: ws_dir.clone(), prefix, base: base_toolchain.clone(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), over_stock: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     };
 
     let file_lex = clean_lexical_path(&file_path);
@@ -15747,6 +15799,7 @@ package dep
             prefix: tmp.path().join("prefix"),
             cached_plan: std::cell::Cell::new(false),
             inline_natives: std::cell::RefCell::new(None),
+            inline_custom_targets: std::cell::RefCell::new(None),
             inline_stock: std::cell::RefCell::new(None),
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
@@ -18393,6 +18446,7 @@ package dep
             prefix: tmp.path().join("prefix"),
             cached_plan: std::cell::Cell::new(false),
             inline_natives: std::cell::RefCell::new(None),
+            inline_custom_targets: std::cell::RefCell::new(None),
             inline_stock: std::cell::RefCell::new(None),
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
