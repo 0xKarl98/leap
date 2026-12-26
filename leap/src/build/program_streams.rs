@@ -14,7 +14,7 @@ impl Passed {
     /// Copies of them, which the processes started from now on inherit.
     pub(crate) fn take() -> Result<Self> {
         // `dup2` leaves its copy open in a started process, unlike `try_clone_to_owned`.
-        let copy = |fd: BorrowedFd<'_>| {
+        let copy = |fd: BorrowedFd<'_>| -> Result<OwnedFd> {
             let copy = fd.try_clone_to_owned()?;
             leap_sys::process::dup2(fd.as_raw_fd(), copy.as_raw_fd()).map_err(Error::from_raw_os_error)?;
             Ok(copy)
