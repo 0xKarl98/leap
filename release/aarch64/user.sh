@@ -34,4 +34,7 @@ if grep -h '^warning: the leap cache' "$out/get.log" "$out/build.log" || grep '^
 fi
 grep -q "^downloaded what a build derived from mathlib's dependency set" "$out/get.log" "$out/build.log" ||
   { echo "release/aarch64/user.sh: the snapshot of Mathlib's set was not taken" >&2; exit 1; }
+# Mathlib's own cache tool works with the release too: it unpacks with the toolchain's leantar.
+"$HOME/.leap/front/bin/lake" exe cache get Mathlib.Init 2>&1 | tee "$out/mathlib-cache.log"
+ls .lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Init.olean > /dev/null
 echo "release/aarch64/user.sh: $taken archives and the snapshot of their set taken, none of their modules built"

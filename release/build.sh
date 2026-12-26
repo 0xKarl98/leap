@@ -12,6 +12,7 @@
 #   bin/leap-elab     the binary (cargo's `measure` profile: fat LTO; x86-64-v3 on x86-64, ARMv8.0-A on aarch64)
 #   bin/leap-launch   version-free front (installed as ~/.leap/bin/leap and ~/.leap/front/bin/{leap,lean,lake}) and
 #                     stub for compiled Lean executables
+#   bin/leantar       stock's, at the place under `lean --print-prefix` where Mathlib's `lake exe cache` runs it
 #   bin/native/       the toolchain's native library, built for this binary over SET (`leap-elab native-env`)
 #   programs/         pre-built helper program artifacts (`LakeOptions` resolver and `LeapServer` LSP adapter)
 #   toolchain/        SET, which the installation links as leap's toolchain set (~/.cache/leap/toolchains/NAME)
@@ -123,6 +124,9 @@ done
 for command in leap lean lake; do
   ln -s leap-elab "$root/bin/$command"
 done
+# Mathlib's cache tool takes leantar from the toolchain it runs in, by its prefix.
+cp "${ELAN_HOME:-$HOME/.elan}/toolchains/$toolchain/bin/leantar" "$root/bin/leantar"
+"$("$root/bin/lean" --print-prefix)/bin/leantar" --version
 # Lean's own sources, where a toolchain has them (src/lean), for editors' go-to-definition into Init, Std and Lean: the
 # build machine's stock toolchain of the same version.
 mkdir -p "$root/src"
