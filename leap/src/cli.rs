@@ -8138,15 +8138,16 @@ impl Workspace {
         let dir = waiting_dir(&self.state);
         let of = |module: &str| crate::build::of_root(&dir, module, "waits");
         let status = std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status");
-        let rows = status.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a status row")).filter(|row| row["waiting"] == true);
         let mut waiting = Vec::new();
-        for row in rows {
+        for row in waiting_rows(&status) {
             let root = waiting_row(&row);
             write_atomic(&of(&root.module), &serde_json::to_vec(&root).expect("a root")).unwrap_or_else(|e| fail(&format!("{}: {e}", of(&root.module).display())));
             waiting.push(root.module);
         }
-        if dir.is_dir() {
-            for (module, _) in built { let _ = std::fs::remove_file(of(module)); }
+        let marks: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().filter_map(|file| Some(file.ok()?.path()))
+            .filter(|mark| mark.extension().is_some_and(|e| e == "waits") && !waiting.iter().any(|root| of(root) == *mark)).collect();
+        if !marks.is_empty() {
+            for (module, _) in built { if marks.contains(&of(module)) { let _ = std::fs::remove_file(of(module)); } }
         }
         waiting
     }
@@ -8627,6 +8628,12 @@ struct WaitingRoot {
     closure: Vec<String>,
 }
 
+/// The rows of the roots that wait in a build's `status`.
+fn waiting_rows(status: &str) -> Vec<serde_json::Value> {
+    status.lines().filter(|line| line.contains("\"waiting\":true"))
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a status row")).filter(|row| row["waiting"] == true).collect()
+}
+
 /// The root of the status row `row`, which waits.
 fn waiting_row(row: &serde_json::Value) -> crate::build::Waits {
     serde_json::from_value(serde_json::json!({"module": row["module"], "imports": row["imports"]})).expect("a waiting root's row")
@@ -8685,11 +8692,15 @@ impl WaitingRoots {
     /// Record the roots that the build in `out` left waiting, without messages and from nothing but the source of their key
     /// and their imports.
     fn record(&self, out: &Path) {
-        let Ok(rows) = std::fs::read_to_string(out.join("status.jsonl")) else { return };
-        let rows: Vec<serde_json::Value> = rows.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
-        let artifacts = rows.iter().filter_map(|row| Some((row["module"].as_str()?, crate::artifact::of_hex(row["artifact"].as_str()?).ok()?))).collect();
+        #[derive(serde::Deserialize)]
+        struct Row<'a> { #[serde(borrow)] module: std::borrow::Cow<'a, str>, artifact: Option<std::borrow::Cow<'a, str>> }
+        if self.roots.is_empty() { return; }
+        let Ok(status) = std::fs::read_to_string(out.join("status.jsonl")) else { return };
+        let rows: Vec<Row> = status.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let artifacts = rows.iter().filter_map(|row| Some((&*row.module, crate::artifact::of_hex(row.artifact.as_deref()?).ok()?))).collect();
+        let waiting = waiting_rows(&status);
         for root in &self.roots {
-            let waits = rows.iter().find(|row| row["module"] == root.module.as_str() && row["waiting"] == true && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
+            let waits = waiting.iter().find(|row| row["module"] == root.module.as_str() && row["waiting"] == true && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
             let silent = !std::fs::metadata(out.join(format!("{}.messages", root.module))).is_ok_and(|messages| messages.len() > 0);
             let file = self.file(root);
             // Without a record the next build elaborates it again.
