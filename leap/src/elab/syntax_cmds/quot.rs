@@ -299,9 +299,6 @@ impl<'a, H: Host> Q<'a, H> {
     pub fn quot_kind_pub(&mut self, stx: &Stx) -> R<Name> {
         self.quot_kind(stx)
     }
-    pub fn pat_pub(&mut self, p: &Stx) -> R<Pat> {
-        self.pat(p)
-    }
     pub fn fun_pub(&mut self, x: Name, body: Syntax) -> Syntax {
         self.fun1(x, body)
     }

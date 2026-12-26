@@ -10,7 +10,7 @@ macro_rules
   | `(my_rules ($x)) => do
     let y ← `(fun z => z + $x)
     `($y 1)
-macro_rules (kind := termMy_rules_) | stx => Macro.throwUnsupported
+macro_rules (kind := termMy_rules_) | _stx => Macro.throwUnsupported
 macro "my_macro " x:term : term => `($x + 2)
 macro "my_many " xs:ident* : command => `(variable {$xs* : Nat})
 macro "my_do " x:term : tactic => do
@@ -38,12 +38,55 @@ partial def scopes (e : Expr) : Array (Name × List MacroScope) := (go e |>.run 
     | .mdata _ e | .proj _ _ e => go e
     | _ => pure ()
 
+/--
+info: elabRules_commandMy_command__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (x, [2]), (__discr, [15])]
+---
+info: elabRules_tacticMy_tactic__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (x, [2]), (info, [60]), (scp, [60]), (quotCtx, [60]), (__do_lift, [54, 0]), (__discr, [15])]
+---
+info: elabRules_termMy_elab__1: #[(stx, [3]), (x, [6]), (__discr, [8]), (__discr, [11]), (__discr, [12]), (__discr, [14])]
+---
+info: elabRules_termMy_elab__2: #[(stx, [3]), (expectedType?, [3]), (__discr, [12]), (__discr, [15]), (__discr, [16]), (__discr, [18])]
+---
+info: elabRules_termMy_term__1: #[(stx, [7]), (x, [6]), (__discr, [8]), (__discr, [11]), (__discr, [12]), (x, [2]), (__discr, [14])]
+---
+info: elabRules_termMy_typed__1: #[(stx, [7]), (expectedType?, [7]), (__discr, [12]), (__discr, [15]), (__discr, [16]), (x, [2]), (__discr, [18])]
+---
+info: macroRules_commandMy_many__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (x, [2]), (info, [58]), (scp, [58]), (quotCtx, [58]), (__discr, [15])]
+---
+info: macroRules_tacticMy_do__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (x, [2]), (info, [61]), (scp, [61]), (quotCtx, [61]), (__discr, [15])]
+---
+info: macroRules_termMy_local_1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (info, [43]), (scp, [43]), (quotCtx, [43]), (__discr, [14])]
+---
+info: macroRules_termMy_macro__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (x, [2]), (info, [55]), (scp, [55]), (quotCtx, [55]), (__discr, [15])]
+---
+info: macroRules_termMy_notation__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (info, [48]), (scp, [48]), (quotCtx, [48]), (__discr, [15])]
+---
+info: macroRules_termMy_rules__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (info, [47]), (scp, [47]), (quotCtx, [47]), (__discr, [15])]
+---
+info: macroRules_termMy_rules__2: #[(x, [5]), (__discr, [9]), (__discr, [13]), (__discr, [14]), (rhs, [16]), (x, [65]), (x, [65]), (rhs, [15]), (info, [255]), (scp, [255]), (quotCtx, [255]), (info, [335]), (scp, [335]), (quotCtx, [335]), (info, [81]), (scp, [81]), (quotCtx, [81]), (__discr, [18]), (__discr, [19]), (__discr, [20]), (__discr, [21]), (__discr, [22]), (__discr, [23]), (__discr, [24]), (__discr, [26]), (__discr, [27]), (__discr, [28]), (__discr, [30]), (__discr, [31]), (__discr, [32]), (__discr, [34]), (__discr, [35]), (__discr, [36]), (__discr, [38]), (__discr, [40])]
+---
+info: macroRules_term_My_plus__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (__discr, [14]), (rhs, [3]), (lhs, [3]), (info, [61]), (scp, [61]), (quotCtx, [61]), (__discr, [16])]
+---
+info: termMy_rules__termMy_rules__1: #[]
+---
+info: unexpand_Nat_add_1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (__discr, [14]), (__discr, [15]), (rhs, [3]), (lhs, [3]), (f, [4]), (info, [96]), (scp, [96]), (quotCtx, [96]), (__discr, [17]), (__discr, [19]), (__discr, [20]), (__discr, [22])]
+---
+info: unexpand_Nat_succ_1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (__discr, [14]), (f, [2]), (info, [83]), (scp, [83]), (quotCtx, [83]), (__discr, [16]), (__discr, [18]), (__discr, [19]), (__discr, [21])]
+---
+info: unexpand_Nat_zero_1: #[(x, [5]), (__discr, [9]), (f, [2]), (info, [37]), (scp, [37]), (quotCtx, [37]), (__discr, [13])]
+-/
+#guard_msgs in
 run_cmd do
   let env ← getEnv
-  let made := env.constants.map₂.toList.filter fun (n, _) => (n.toString.splitOn "_aux_").length > 1 && !n.isInternalDetail
-  for (n, c) in made.toArray.qsort (·.1.toString < ·.1.toString) do
-    let some v := c.value? | continue
-    logInfo m!"{(privateToUserName n).eraseMacroScopes}: {scopes v}"
+  let mut made : Array (String × Expr) := #[]
+  for (n, c) in env.constants.map₂.toList do
+    let (.str _ s, some v) := (n, c.value?) | continue
+    unless s.startsWith "_aux_" do continue
+    -- The names without the module's.
+    let inPrivate := s!"_private_{(← getMainModule).toString.replace "." "_"}_0_"
+    made := made.push (("___".intercalate ((s.splitOn "___").drop 1)).replace inPrivate "", v)
+  for (n, v) in made.qsort (·.1 < ·.1) do
+    logInfo s!"{n}: {scopes v}"
 
 example : (my_rules (3)) = 4 := rfl
 example : (my_macro 1) = 3 := rfl

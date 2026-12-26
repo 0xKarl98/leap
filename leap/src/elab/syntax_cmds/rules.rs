@@ -106,6 +106,14 @@ fn no_kind_group_scopes(i: usize, n: usize) -> usize {
     }
 }
 
+/// Elaborate, by `elaborate`, a command that the elaborators of `n` commands made, one of another, each in a fresh macro
+/// scope (`elabCommand`): its quotations are in the last one.
+pub fn made_command<H: Host, T>(h: &mut H, n: usize, elaborate: impl FnOnce(&mut H) -> T) -> T {
+    if n == 0 { return elaborate(h); }
+    h.take_macro_scopes(n - 1);
+    h.with_fresh_macro_scope(elaborate)
+}
+
 /// `elabAuxDef` on the definition `decl`: the scopes of its own `elabCommand`, the definition's and the two declaration
 /// macros Lean tries on it, then `define`, the definition's elaboration (its quotations' expansion included), in its
 /// quotation context.
@@ -291,30 +299,32 @@ pub fn macro_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
             keyword_end = remaining_end.or(keyword_end);
             span_ref(keyword_pos, keyword_end)
         });
-        h.take_macro_scopes(if explicit_kind { 0 } else { no_kind_group_scopes(i, n) });
-        let name = rules_name(h, kind, k);
-        let deprecated = h.is_deprecated_syntax(k);
-        h.with_deprecation_context(deprecated, |h| {
-            // The alternatives with one pattern and a syntax quotation on the right, for native expansion.
-            let mut pure = Some(Vec::new());
-            let mut checked = Vec::with_capacity(alts.len());
-            for alt in &alts {
-                let (alt, quoted) = check_alt(h, alt, k, "macro_rules")?;
-                let (rhs, q) = (arg(&alt, 3), Q::new(&mut *h));
-                pure = match pure {
-                    Some(mut v) if super::quot::alt_pats(&alt)?.len() == 1 && q.is_quot(&rhs) => {
-                        v.push((Pat::Quot(quoted), q.quot_content_pub(&rhs)));
-                        Some(v)
-                    }
-                    _ => None,
-                };
-                checked.push(alt.to_syntax());
-            }
-            rules(h, kind, k, name, checked, &attrs, out)?;
-            if let Some(alts) = pure {
-                native(h, kind, k, name, &alts, out);
-            }
-            super::R::Ok(())
+        let name = made_command(h, if explicit_kind { 0 } else { no_kind_group_scopes(i, n) }, |h| {
+            let name = rules_name(h, kind, k);
+            let deprecated = h.is_deprecated_syntax(k);
+            h.with_deprecation_context(deprecated, |h| {
+                // The alternatives with one pattern and a syntax quotation on the right, for native expansion.
+                let mut pure = Some(Vec::new());
+                let mut checked = Vec::with_capacity(alts.len());
+                for alt in &alts {
+                    let (alt, quoted) = check_alt(h, alt, k, "macro_rules")?;
+                    let (rhs, q) = (arg(&alt, 3), Q::new(&mut *h));
+                    pure = match pure {
+                        Some(mut v) if super::quot::alt_pats(&alt)?.len() == 1 && q.is_quot(&rhs) => {
+                            v.push((Pat::Quot(quoted), q.quot_content_pub(&rhs)));
+                            Some(v)
+                        }
+                        _ => None,
+                    };
+                    checked.push(alt.to_syntax());
+                }
+                rules(h, kind, k, name, checked, &attrs, out)?;
+                if let Some(alts) = pure {
+                    native(h, kind, k, name, &alts, out);
+                }
+                super::R::Ok(())
+            })?;
+            R::Ok(name)
         })?;
         // `withRef (mkNullNode #[tk, mkNullNode alts])`: the range leaves out the documentation and modifiers.
         let range = span(std::iter::once(&keyword).chain(&alts));
@@ -395,12 +405,11 @@ pub fn elab_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
     let groups = kind_groups(h, &arg(stx, 4), alts, "elab_rules")?;
     let explicit_kind = !is_none(h, &arg(stx, 4));
     elab_rule_groups(h, groups, out, |h, i, n, RuleGroup { kind: k, alts, .. }, out| {
-        h.take_macro_scopes(if explicit_kind { 0 } else { no_kind_group_scopes(i, n) });
         let deprecated = h.is_deprecated_syntax(k);
-        h.with_deprecation_context(deprecated, |h| {
+        h.with_deprecation_context(deprecated, |h| made_command(h, if explicit_kind { 0 } else { no_kind_group_scopes(i, n) }, |h| {
             let checked = alts.iter().map(|alt| Ok(check_alt(h, alt, k, "elab_rules")?.0.to_syntax())).collect::<R<Vec<_>>>()?;
             elab_aux(h, kind, &arg(stx, 2), k, cat, expty, &arg(stx, 0), &arg(stx, 1), out, checked)
-        })
+        }))
     })
 }
 

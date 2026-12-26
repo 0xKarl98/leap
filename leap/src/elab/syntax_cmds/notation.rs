@@ -175,8 +175,7 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
     // other is still made.
     // `elabCommand` on `macro_rules | `($pat) => ``($qrhs)`, which takes the command of its kind.
     let deprecated = h.is_deprecated_syntax(k);
-    let r = h.with_deprecation_context(deprecated, |h| {
-        h.take_macro_scopes(2);
+    let r = h.with_deprecation_context(deprecated, |h| super::rules::made_command(h, 2, |h| {
         let name = super::rules::rules_name(h, kind, k);
         // Its ``($qrhs)`` is prechecked as it elaborates (`elabPrecheckedQuot`).
         let r = h.precheck_notation(&qrhs, matches!(kind, Kind::Local));
@@ -186,7 +185,7 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
         super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out)?;
         super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out);
         Ok(())
-    });
+    }));
     out.log(r);
     // Lean 4.37 `elabNotation`: deprecated constants on the RHS were reported by the quotation precheck.
     let r = h.with_deprecation_context(true, |h| unexpander(h, kind, &pat, &qrhs, out));
@@ -538,14 +537,13 @@ pub fn elab_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
     // The `elab_rules` is a command of its own, whose error is logged.
     // `elabCommand` on the `elab_rules`, which takes the command of its kind.
     let deprecated = h.is_deprecated_syntax(k);
-    let r = h.with_deprecation_context(deprecated, |h| {
-        h.take_macro_scopes(2);
+    let r = h.with_deprecation_context(deprecated, |h| super::rules::made_command(h, 2, |h| {
         let empty = null(h, vec![]);
         let global = node(h, "Lean.Parser.Term.attrKind", vec![empty]);
         let no_attrs = null(h, vec![]);
         let alt = super::rules::quot_alt(h, pat, rhs.to_syntax());
         super::rules::elab_aux(h, Kind::Global, &global, k, Some(cat), expty, &arg(stx, 0), &no_attrs, out, vec![alt])
-    });
+    }));
     out.log(r);
     Ok(())
 }
@@ -562,8 +560,7 @@ pub fn macro_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
     // The `macro_rules` is a command of its own, whose error is logged.
     // `elabCommand` on the `macro_rules`, which takes the command of its kind.
     let deprecated = h.is_deprecated_syntax(k);
-    let r = h.with_deprecation_context(deprecated, |h| {
-        h.take_macro_scopes(2);
+    let r = h.with_deprecation_context(deprecated, |h| super::rules::made_command(h, 2, |h| {
         let name = super::rules::rules_name(h, rules_kind, k);
         let mut q = Q::new(&mut *h);
         let cat = q.h.st_ref().names.erase_macro_scopes(cat);
@@ -580,7 +577,7 @@ pub fn macro_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         let no_attrs = null(h, vec![]);
         out.decorate(h, name, &arg(stx, 0), &no_attrs);
         Ok(())
-    });
+    }));
     out.log(r);
     Ok(())
 }
