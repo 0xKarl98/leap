@@ -17,18 +17,16 @@ stock_version=$("$stock_cadical" --version)
   echo "cadical.sh: tag $tag does not match stock Lean ($lean_toolchain) cadical $stock_version" >&2
   exit 1
 }
-if [ -f "$repo/leap/lean-meta/lean-patches.tsv" ]; then
-  while read -r patch _; do
-    [ -n "$patch" ] || continue
-    patch_cadical=$elan/toolchains/leanprover--lean4---v$patch/bin/cadical
-    [ -x "$patch_cadical" ] || continue
-    patch_version=$("$patch_cadical" --version)
-    [ "$patch_version" = "$stock_version" ] || {
-      echo "cadical.sh: stock Lean v$patch cadical $patch_version differs from $lean_toolchain cadical $stock_version" >&2
-      exit 1
-    }
-  done < <(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$repo/leap/lean-meta/lean-patches.tsv")
-fi
+while read -r patch _; do
+  [ -n "$patch" ] || continue
+  patch_cadical=$elan/toolchains/leanprover--lean4---v$patch/bin/cadical
+  [ -x "$patch_cadical" ] || continue
+  patch_version=$("$patch_cadical" --version)
+  [ "$patch_version" = "$stock_version" ] || {
+    echo "cadical.sh: stock Lean v$patch cadical $patch_version differs from $lean_toolchain cadical $stock_version" >&2
+    exit 1
+  }
+done < <(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$repo/leap/lean-meta/lean-patches.tsv")
 mkdir -p "$set/bin"
 # The build runs in the clone: SET as an absolute path.
 set=$(cd "$set" && pwd)

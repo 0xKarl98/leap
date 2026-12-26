@@ -51,20 +51,45 @@ class CadicalTests(unittest.TestCase):
             f"bench/cadical.sh pins {tag}, but stock Lean {toolchain} ships CaDiCaL {stock_version}",
         )
 
-        if LEAN_PATCHES.is_file():
-            for line in LEAN_PATCHES.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-                patch_version = stripped.split()[0]
-                patch_bin = stock_cadical_path(elan_home, patch_version)
-                if patch_bin.is_file():
-                    got = subprocess.check_output([str(patch_bin), "--version"], text=True).strip()
-                    self.assertEqual(
-                        got,
-                        stock_version,
-                        f"stock Lean v{patch_version} ships CaDiCaL {got}, expected {stock_version}",
-                    )
+        self.assertTrue(LEAN_PATCHES.is_file(), f"missing {LEAN_PATCHES}")
+        for line in LEAN_PATCHES.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            patch_version = stripped.split()[0]
+            patch_bin = stock_cadical_path(elan_home, patch_version)
+            if patch_bin.is_file():
+                got = subprocess.check_output([str(patch_bin), "--version"], text=True).strip()
+                self.assertEqual(
+                    got,
+                    stock_version,
+                    f"stock Lean v{patch_version} ships CaDiCaL {got}, expected {stock_version}",
+                )
+
+    def test_cadical_sh_rejects_patch_version_mismatch(self) -> None:
+        tag, _ = parse_cadical_pin(CADICAL_SH.read_text(encoding="utf-8"))
+        version = tag.removeprefix("rel-")
+        patches = [
+            line.strip().split()[0]
+            for line in LEAN_PATCHES.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        if len(patches) < 2:
+            self.skipTest("lean-patches.tsv lists only the base version")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            elan_home = root / "elan"
+            write_stub_cadical(stock_cadical_path(elan_home, patches[0]), version)
+            write_stub_cadical(stock_cadical_path(elan_home, patches[1]), "9.9.9")
+            env = {**os.environ, "ELAN_HOME": str(elan_home)}
+            proc = subprocess.run(
+                ["bash", str(CADICAL_SH), str(root / "set"), "/nonexistent"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(f"stock Lean v{patches[1]} cadical 9.9.9 differs", proc.stderr)
 
     def test_cadical_sh_rejects_stock_version_mismatch(self) -> None:
         toolchain = LEAN_TOOLCHAIN.read_text(encoding="utf-8").strip()
