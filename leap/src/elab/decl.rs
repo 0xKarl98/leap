@@ -745,7 +745,9 @@ impl<C: Core> Elab<C> {
         self.suppress_tactic_hygiene = suppressed;
         self.m.leave_view(view);
         self.set_exporting(exporting);
-        self.merge_realized(key, fresh_made.as_deref().unwrap_or_default());
+        if let Some(made) = fresh_made {
+            self.merge_realized(key, &made);
+        }
         self.aux_name_idx += 1;
         r
     }
@@ -2520,7 +2522,8 @@ impl<C: Core> Elab<C> {
             }
             self.effects.parser.truncate(parser);
             self.restore_syntax(syntax);
-            self.end_lean_scopes(lean_scopes);
+            let ended = self.end_lean_scopes(lean_scopes);
+            return result.and_then(|value| ended.map(|()| value));
         }
         result
     }
