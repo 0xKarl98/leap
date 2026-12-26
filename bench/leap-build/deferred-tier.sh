@@ -184,7 +184,9 @@ no_cache_failure() {
 }
 # rebuilt LOG WHAT: LOG tells of an evicted artifact of WHAT, which builds from source, and of no cache failure.
 rebuilt() {
-  grep "the leap cache: " "$1" | grep -q -- "$2.*building it from source" || { cat "$1" >&2; fail "$1 tells of no artifact of $2 building from source"; }
+  local cache_lines
+  cache_lines=$(grep "the leap cache: " "$1" || true)
+  grep -q -- "$2.*building it from source" <<< "$cache_lines" || { cat "$1" >&2; fail "$1 tells of no artifact of $2 building from source"; }
   no_cache_failure "$1"
 }
 # messages LOG FILE: the Lean messages LOG has of FILE.
@@ -229,7 +231,7 @@ no_cache_failure "$work/image.log"
 # which it was not the top package): with every module in the cache, a get downloads the derived files alone.
 settle
 serve
-rm -rf "$HOME/.cache/leap/snapshots" "$HOME/.cache/leap/startup" "$HOME"/.cache/leap/downloads/*.derived
+rm -rf "$HOME/.cache/leap/snapshots" "$HOME/.cache/leap/startup" "$HOME"/.cache/leap/downloads/*/*.derived
 leap cache get > "$work/image-again-get.log" 2>&1 || { cat "$work/image-again-get.log" >&2; fail "image: leap cache get again failed"; }
 grep -q "^downloaded what a build derived from dep's dependency set" "$work/image-again-get.log" \
   || { cat "$work/image-again-get.log" >&2; fail "image: a get with every module cached did not bring the missing derived files"; }
@@ -335,7 +337,7 @@ for how in drop-nodes extra-file sealed-extra-file other-set-file; do
   grep -q "warning: the leap cache: dep: .*the snapshot: " "$work/snapshot-$how-get.log" \
     || { cat "$work/snapshot-$how-get.log" >&2; fail "snapshot-$how: a get took the snapshot or told of no failure"; }
   ls "$HOME"/.cache/leap/snapshots/"$(derived_set)"-image-*/kernel.image > /dev/null 2>&1 || fail "snapshot-$how: the image did not install beside the refused snapshot"
-  ! ls "$HOME"/.cache/leap/downloads/*.derived > /dev/null 2>&1 || fail "snapshot-$how: a get with a refused snapshot recorded the derived files as had"
+  ! ls "$HOME"/.cache/leap/downloads/*/*.derived > /dev/null 2>&1 || fail "snapshot-$how: a get with a refused snapshot recorded the derived files as had"
   leap build Root > "$work/snapshot-$how.log" 2>&1 || { cat "$work/snapshot-$how.log" >&2; fail "snapshot-$how: the build without the snapshot failed"; }
   untamper
 done
@@ -412,7 +414,9 @@ no_cache_failure "$work/fresh-full-build.log"
 # 3c. `get --full` after a get that admitted the archive and ended before its marker: the cache's hits are completed,
 # and a build reading the proof then needs no server.
 consumer interrupted
-rm "$HOME/.cache/leap/downloads/"[0-9a-f]*[0-9a-f]
+markers=$(find "$HOME/.cache/leap/downloads" -mindepth 2 -type f -regextype egrep -regex '.*/[0-9.]+/[0-9a-f]{64}')
+[ -n "$markers" ] || fail "interrupted: the get left no marker"
+rm $markers
 leap cache get --full > "$work/interrupted.log" 2>&1 || { cat "$work/interrupted.log" >&2; fail "interrupted: leap cache get --full failed"; }
 [ "$(partial)" = 0 ] || { cat "$work/interrupted.log" >&2; fail "interrupted: $(partial) artifacts still partial after --full"; }
 stop
@@ -514,7 +518,8 @@ for p in base dep; do
   # A pack the server has already, by its content, is the same: the release cache shares it.
   cp -al --update=none "$work/baseline-out/$p"/*/"$(basename "$format")"/. "$format/"
 done
-! find "$work/baseline-out" -path '*/manifests/*' | grep -q . || fail "baseline: the producer's baseline wrote ordinary manifests"
+baseline_manifests=$(find "$work/baseline-out" -path '*/manifests/*')
+[ -z "$baseline_manifests" ] || fail "baseline: the producer's baseline wrote ordinary manifests"
 python3 -c 'import json, sys; sys.exit(not all(m["native"].startswith("v:") for m in json.load(open(sys.argv[1]))["modules"]))' "$work/baseline-out/dep.baseline.json" ||
   fail "baseline: the key of dep's baseline takes no verified native fingerprint of each of its modules"
 # Publishing (release/cache-publish.sh, ROLE baseline): a baseline twice goes up as itself; another manifest under its key
