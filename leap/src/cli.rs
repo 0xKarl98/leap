@@ -10776,20 +10776,18 @@ fn base_on_stand_ins(
     let base_non_tc: rustc_hash::FxHashSet<&str> = tail.iter().map(|(n, _)| n.as_str()).collect();
     let plan_imports: rustc_hash::FxHashMap<&str, &[crate::build::plan::Import]> =
         plan.modules.iter().map(|m| (m.name.as_str(), m.imports.as_slice())).collect();
-    assert!(
-        plan.modules.iter().all(|m| {
-            m.imports
-                .iter()
-                .all(|i| !base_non_tc.contains(i.module.as_str()) || plan_imports.contains_key(i.module.as_str()))
-        }),
-        "plan must contain every imported non-toolchain module of base_set"
-    );
+    // The plan of a build over chosen builds ([`Over`]) has only what is built: what the set's modules import, their artifacts say.
+    let is_whole = plan.modules.iter().all(|m| {
+        m.imports.iter().all(|i| !base_non_tc.contains(i.module.as_str()) || plan_imports.contains_key(i.module.as_str()))
+    });
+    let set = (!is_whole).then(|| crate::build::deps::DependencySet::load(&base_set.dir));
+    let set_imports: rustc_hash::FxHashMap<&str, &[crate::artifact::DirectImport]> =
+        set.iter().flat_map(|set| &set.modules).map(|m| (m.header.module.as_str(), m.header.direct.as_slice())).collect();
     let mut on_stand_ins: rustc_hash::FxHashSet<String> = Default::default();
     for (name, _) in tail {
         let is_stand_in = direct.contains(name.as_str());
-        let upstream = plan_imports
-            .get(name.as_str())
-            .is_some_and(|imps| imps.iter().any(|i| on_stand_ins.contains(i.module.as_str())));
+        let upstream = plan_imports.get(name.as_str()).is_some_and(|imps| imps.iter().any(|i| on_stand_ins.contains(i.module.as_str())))
+            || set_imports.get(name.as_str()).is_some_and(|imps| imps.iter().any(|i| on_stand_ins.contains(i.module.as_str())));
         if is_stand_in || upstream {
             on_stand_ins.insert(name.clone());
         }
@@ -18272,6 +18270,9 @@ package dep
         assert!(base_stand_ins.contains("Dep.Mid"));
         assert!(!base_stand_ins.contains("Dep.Clean"));
         assert!(!base_stand_ins.contains("Tc.Core"));
+        // As much is known when the plan has only what is built.
+        let of_app = super::Plan { modules: full_plan.modules.iter().filter(|m| m.package.as_deref() == Some("app")).cloned().collect(), ..full_plan.clone() };
+        assert_eq!(super::base_on_stand_ins(&dep_manifest, &of_app), base_stand_ins);
 
         let hits = vec![
             ("App.Direct".into(), mk_entry(h_app_direct), false),
