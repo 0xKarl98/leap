@@ -157,11 +157,11 @@ impl Host for Checker<'_> {
         self.e.lean_builtin_command(decl, "notation", false, qrhs).map_err(|e| format!("{e:?}").into())
     }
     fn with_prechecked_quotation<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let opts = *self.e.m.opts();
+        let opts = self.e.m.opts;
         self.e.command.scope.options.push(("quotPrecheck".into(), "false".into()));
         let r = f(self);
         self.e.command.scope.options.pop();
-        *self.e.m.opts_mut() = opts;
+        self.e.m.opts = opts;
         r
     }
     fn set_exporting(&mut self, exporting: bool) -> bool {
