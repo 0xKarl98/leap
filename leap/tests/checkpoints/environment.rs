@@ -157,10 +157,16 @@ fn a_task_that_ends_in_a_later_definition_leaves_its_helpers() {
     check_project(&[("CompPoly", include_str!("../fixtures/task_ends_in_later_definition.lean"))]);
 }
 
-/// Two that go on in the environment of one ended task at the same time both have its helpers.
+/// Two that go on in the environment of one ended task at the same time both have its helpers. A proof that a reader
+/// elaborates has them too.
 #[test]
 fn tasks_share_the_helpers_of_one_that_ended() {
-    check_project(&[("CompPoly", include_str!("../fixtures/tasks_share_helpers.lean"))]);
+    let project = check_project(&[("CompPoly", include_str!("../fixtures/tasks_share_helpers.lean"))]);
+    let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
+    let out = project.0.join("readers");
+    let log = run_build(&project, &out, "CompPoly", &[("LEAP_TEST_PROOF_WORKERS", "2".into())]);
+    assert!(log.contains("proof reader: completed=1 resumed=0 "), "{log}");
+    assert_eq!(messages, std::fs::read_to_string(out.join("CompPoly.messages")).unwrap(), "{log}");
 }
 
 /// A section variable's instance of a universe-polymorphic class is closed in the local context Lean code checks a
