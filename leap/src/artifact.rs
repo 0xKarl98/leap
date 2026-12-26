@@ -513,6 +513,12 @@ impl Directory {
         }
     }
 
+    /// `cur` past a directory that [`Directory::encode_flat`] wrote.
+    pub fn skip_flat(cur: &mut &[u8]) -> Option<()> {
+        *cur = cur.get(17 + *cur.get(16)? as usize * 49..)?;
+        Some(())
+    }
+
     pub fn decode_flat(cur: &mut &[u8]) -> Option<Self> {
         fn take<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (head, tail) = cur.split_at_checked(n)?;
