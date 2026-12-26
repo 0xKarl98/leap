@@ -8504,6 +8504,10 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
                         if let Some(others_ended) = others_ended {
                             for _ in 0..others { if others_ended.recv().is_err() { break; } }
                         }
+                        // Lean says nothing before a file's messages, but curl's progress bar on a terminal has to say what it is of.
+                        if top && cfg.is_raw_lean() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                            eprintln!("Downloading {package} from the leap cache (once)...");
+                        }
                         log_line(cfg, &format!("Downloading {package} from the leap cache..."));
                     };
                     // The top package's archive, the largest, shows its progress.
