@@ -113,6 +113,8 @@ sources = {name: (proj / name).read_text() for name in ("Proj.lean", "Proj/M5.le
 for name in sources: (proj / name).write_text("import (\n")
 assert export() == while_waiting, "the export of a root that waits reads the sources"
 for name, text in sources.items(): (proj / name).write_text(text)
+code, out = run(work / "waits", "lean", "Use.lean")
+assert code == 0, out
 whole_again()
 for name in sources: (proj / name).write_text("import (\n")
 assert export() == while_waiting, "the export of the committed root differs"
