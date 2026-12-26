@@ -69,8 +69,8 @@ spy_clang = spy_kit / "bin/clang"
 spy_clang.unlink()
 spy_clang.write_text(
     "#!/usr/bin/env bash\n"
-    f"python3 -c 'import json,sys; open({str(clang_log)!r},\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
-    f"exec {str(kit / 'bin/clang')!r} \"$@\"\n"
+    f"python3 -c 'import json,sys; open({json.dumps(str(clang_log))},\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
+    f"exec {shlex.quote(str(kit / 'bin/clang'))} \"$@\"\n"
 )
 spy_clang.chmod(0o755)
 
@@ -112,10 +112,11 @@ stock_out = subprocess.run(
 ).stdout
 
 leap_env = {**os.environ, "HOME": str(spy_home), "LEAP_NATIVE": "off"}
-subprocess.run(
-    [str(release / "bin/leap"), "--offline", "-j", "1", "build", "pin"],
+leap_res = subprocess.run(
+    [str(release / "bin/leap"), "build", "--offline", "-j", "1", "pin"],
     cwd=leap_ws, env=leap_env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
 )
+assert clang_log.is_file(), f"clang spy was not invoked; leap output:\n{leap_res.stdout}"
 
 def expand_rsp(argv: list[str], cwd: Path) -> list[str]:
     out = []
@@ -208,9 +209,9 @@ for line in clang_log.read_text().splitlines():
     if "-c" in argv:
         o_idx = argv.index("-o") + 1
         o_name = Path(argv[o_idx]).name.split(".tmp.")[0]
-        leap_compiles[o_name] = norm_compile(argv, spy_kit)
+        leap_compiles[o_name] = norm_compile(argv, cache)
     else:
-        leap_link = norm_link(argv, spy_kit)
+        leap_link = norm_link(argv, cache)
 
 assert set(stock_compiles) == {"Lib.c.o.export", "Main.c.o.export"}, stock_compiles
 assert set(leap_compiles) == set(stock_compiles), (leap_compiles.keys(), stock_compiles.keys())
