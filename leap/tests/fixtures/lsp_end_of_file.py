@@ -52,7 +52,8 @@ EXIT = "import Logs\n#exit\n"
 IMPORTING = [
     ("OfLogs", ["import Logs\n"], ["end of OfLogs"]),
     ("OfDeclines", ["import Declines\n"], []),
-    ("Exits", [EXIT, EXIT + "example := nothing\n", EXIT + "example := nothing\nexample := 1\n", EXIT + "-- x\n"],
+    ("Exits", [EXIT, EXIT + "#check Int\n", EXIT + "#check Int\n", EXIT + "#check Bool\n",
+               EXIT + "#check Bool\nexample := nothing\n", EXIT + "-- x\n", EXIT],
      ["using 'exit' to interrupt Lean"]),
 ]
 
