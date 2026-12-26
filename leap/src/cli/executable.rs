@@ -21,6 +21,7 @@ const LOADERS: &[&str] = &[
     "lean_dynlib_load",
     "lean_dynlib_get",
     "lean_dynlib_symbol_run_as_init",
+    "lean_main",
 ];
 
 #[derive(serde::Deserialize)]
