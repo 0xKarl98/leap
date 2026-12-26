@@ -1622,7 +1622,7 @@ fn build_with(
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages, None);
                 let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 let s = match s {
-                    Status::Waiting { .. } if reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || reads.untracked) => Status::Waiting { source: None },
+                    Status::Waiting { .. } if reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || reads.untracked || reads.dynamic_imports) => Status::Waiting { source: None },
                     s => s,
                 };
                 // Built in place of stock's file, which was not usable: another there may be.
