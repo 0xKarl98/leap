@@ -76,14 +76,28 @@ impl Image {
     /// Read the parts `files`, each with the hash its build's trace recorded, in their order (a later part points into
     /// earlier ones), and verify them for `toolchain`.
     pub fn read(files: &[(&Path, u64)], toolchain: &Toolchain) -> Result<Image, Refusal> {
+        let with_hash: Vec<(&Path, Option<u64>)> = files.iter().map(|&(p, h)| (p, Some(h))).collect();
+        Self::read_parts(&with_hash, toolchain)
+    }
+
+    /// Read the parts `files` in order and verify their headers, heap structure and shapes for `toolchain` without
+    /// requiring a Lake `.trace` hash (used by `leanchecker` on standalone `.olean` files).
+    pub fn read_unhashed(files: &[&Path], toolchain: &Toolchain) -> Result<Image, Refusal> {
+        let no_hash: Vec<(&Path, Option<u64>)> = files.iter().map(|&p| (p, None)).collect();
+        Self::read_parts(&no_hash, toolchain)
+    }
+
+    fn read_parts(files: &[(&Path, Option<u64>)], toolchain: &Toolchain) -> Result<Image, Refusal> {
         let mut parts: Vec<Part> = Vec::with_capacity(files.len());
         let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(files.len());
         for &(path, recorded) in files {
             let bytes = std::fs::read(path).map_err(|e| Refusal(format!("{}: {e}", path.display())))?;
             let at = |what: String| Refusal(format!("{}: {what}", path.display()));
-            let actual = lake_hash(&bytes);
-            if actual != recorded {
-                return Err(at(format!("its hash {actual:016x} is not the {recorded:016x} its build recorded")));
+            if let Some(recorded) = recorded {
+                let actual = lake_hash(&bytes);
+                if actual != recorded {
+                    return Err(at(format!("its hash {actual:016x} is not the {recorded:016x} its build recorded")));
+                }
             }
             let blake = *blake3::hash(&bytes).as_bytes();
             let part = verify(bytes, toolchain, &parts).map_err(at)?;

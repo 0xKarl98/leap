@@ -18,6 +18,7 @@ pub(crate) mod export;
 mod format_fixtures;
 pub(crate) mod interface;
 pub mod layout;
+pub mod leanchecker;
 pub(crate) mod lsp_env;
 pub(crate) mod module_data;
 pub(crate) mod memory;
