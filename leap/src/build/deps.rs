@@ -1436,9 +1436,10 @@ impl DependencySet {
             return true;
         }
 
-        // Few hashes are asked of the base: those of modules just built, and those of the builds they replace.
-        let base_has = |hash: &Hash| in_base.hashes().any(|h| h == hash);
         let prev_hashes: rustc_hash::FxHashSet<Hash> = prev_ws.iter().map(|m| m.hash).collect();
+        let new_hashes: rustc_hash::FxHashSet<Hash> = made.iter().map(|(_, h)| *h).collect();
+        // Those of both that the base has too.
+        let base_hashes: rustc_hash::FxHashSet<&Hash> = in_base.hashes().filter(|h| prev_hashes.contains(*h) || new_hashes.contains(*h)).collect();
         let mut seen_link: rustc_hash::FxHashSet<Hash> = Default::default();
         let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (_, hash) in &made {
@@ -1446,7 +1447,7 @@ impl DependencySet {
                 continue;
             }
             let to = crate::artifact::path(&artifacts, hash);
-            if !(prev_hashes.contains(hash) || base_has(hash)) || !to.is_file() {
+            if !(prev_hashes.contains(hash) || base_hashes.contains(hash)) || !to.is_file() {
                 links.push((resolve_artifact_path(stores, hash), to));
             }
         }
@@ -1501,7 +1502,7 @@ impl DependencySet {
         if let Some(_readers_ex) = lock_set_file(dir, READERS_LOCK, true, true) {
             if unpruned.exists() {
                 let named: rustc_hash::FxHashSet<PathBuf> =
-                    in_base.hashes().chain(made.iter().map(|(_, h)| h)).map(|h| crate::artifact::path(&artifacts, h)).collect();
+                    in_base.hashes().chain(&new_hashes).map(|h| crate::artifact::path(&artifacts, h)).collect();
                 let stale: Vec<PathBuf> = std::fs::read_dir(&artifacts)
                     .unwrap_or_else(|e| panic!("{}: {e}", artifacts.display()))
                     .map(|e| e.expect("a set's artifact").path())
@@ -1516,10 +1517,9 @@ impl DependencySet {
                 }
                 let _ = std::fs::remove_file(&unpruned);
             } else {
-                let new_hashes: rustc_hash::FxHashSet<&Hash> = made.iter().map(|(_, h)| h).collect();
                 let stale: Vec<PathBuf> = prev_hashes
                     .iter()
-                    .filter(|h| !new_hashes.contains(*h) && !base_has(h))
+                    .filter(|h| !new_hashes.contains(*h) && !base_hashes.contains(*h))
                     .map(|h| crate::artifact::path(&artifacts, h))
                     .collect();
                 for result in super::par::map(&stale, |p| match std::fs::remove_file(p) {
@@ -2987,6 +2987,10 @@ mod tests {
         let mut bad_origin = bytes.clone();
         bad_origin[origin0_off] = 3;
         assert!(decode_set_index(&bad_origin, &tc, &mh, 2).is_none());
+
+        let mut bad_section = bytes.clone();
+        bad_section[entries_start + 73 + 17] = 0;
+        assert!(decode_set_index(&bad_section, &tc, &mh, 2).is_none());
 
         // Entry 0: hash(32) + mod_id(4) + origin(1) + base(32) + n_direct(4) + dir1(17 + 1*49).
         let entry1_start = entries_start + 32 + 4 + 1 + 32 + 4 + 17 + 49;
