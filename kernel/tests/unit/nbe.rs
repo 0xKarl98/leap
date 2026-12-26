@@ -162,6 +162,21 @@ mod tests {
         assert_eq!(store.recorded_verdicts().get(&add), Some(&true));
     }
 
+    #[test]
+    fn retained_metadata_keeps_the_speculative_mark() {
+        let mut store = Store::default();
+        store.speculative = true;
+        store.clear();
+        assert!(store.speculative);
+        store.release_values();
+        assert!(store.speculative);
+        store.reset_keeping_verdicts();
+        assert!(store.speculative);
+        let seed = Arc::new((Known::NONE, FxHashMap::default()));
+        assert!(Store::pooled(Some(store), seed.clone()).speculative);
+        assert!(!Store::pooled(None, seed).speculative);
+    }
+
     /// An engine over an empty environment.
     fn engine(environment: &Environment) -> Engine<'_> {
         Engine::new(

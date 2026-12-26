@@ -563,6 +563,10 @@ pub(crate) struct Store {
     complete_envs: Table<()>,
     /// Variable and value vector payloads owned by the sparse-key caches.
     sparse_bytes: usize,
+    /// A speculative check can change which reductions another job reaches.
+    /// Keep the mark with the store, including across clears that retain
+    /// signatures or native decisions.
+    pub(crate) speculative: bool,
     /// Capacity of the discarded first pass, charged at job completion.
     first_pass: usize,
     /// Support belongs to one declaration, including its native retries.
@@ -659,6 +663,7 @@ impl Default for Store {
             sparse_keys: Default::default(),
             complete_envs: Default::default(),
             sparse_bytes: 0,
+            speculative: false,
             first_pass: 0,
             wide: None,
             support: wide::Usage::default(),
@@ -742,6 +747,7 @@ impl Store {
             sparse_keys,
             complete_envs,
             sparse_bytes,
+            speculative: _,
             first_pass,
             wide,
             support,
@@ -862,6 +868,7 @@ impl Store {
     pub(crate) fn release_values(&mut self) {
         *self = Self {
             seed: self.seed.take(),
+            speculative: self.speculative,
             native: std::mem::take(&mut self.native),
             signatures: std::mem::take(&mut self.signatures),
             generation: self.generation,
@@ -875,6 +882,7 @@ impl Store {
     pub(crate) fn reset_keeping_verdicts(&mut self) {
         *self = Self {
             seed: self.seed.take(),
+            speculative: self.speculative,
             native: std::mem::take(&mut self.native),
             verdict_known: self.verdict_known,
             ..Self::default()
@@ -1013,6 +1021,7 @@ impl Store {
             sparse_keys,
             complete_envs,
             sparse_bytes,
+            speculative: _,
             first_pass: _,
             wide: _,
             support,
@@ -1157,6 +1166,7 @@ impl Store {
             sparse_keys,
             complete_envs,
             sparse_bytes,
+            speculative: _,
             first_pass: _,
             wide: _,
             support,
