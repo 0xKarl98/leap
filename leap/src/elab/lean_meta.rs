@@ -89,6 +89,11 @@ pub use simp::{LeanDisch, LeanEnv, LeanFn, LeanMethod, LeanSimpOptions, LeanSimp
 pub(crate) use simp::CongrView;
 pub(in crate::elab) use simp::{SymmLookup, SymmTrie};
 pub use env::ScopeOp;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SCOPE_OP: std::cell::Cell<Option<fn(ScopeOp) -> bool>> = const { std::cell::Cell::new(None) };
+}
 mod state;
 mod tactic_dispatch;
 mod syntax;
@@ -10624,13 +10629,18 @@ impl<C: Core> Elab<C> {
     }
 
     /// A scope change mirrored on the scoped extensions of the current module's Lean environment.
-    pub(crate) fn lean_meta_scope(&mut self, op: ScopeOp) {
+    pub(crate) fn lean_meta_scope(&mut self, op: ScopeOp) -> R<()> {
+        #[cfg(test)]
+        if FAIL_SCOPE_OP.with(|f| f.get().is_some_and(|pred| pred(op))) {
+            return err("injected scope op failure");
+        }
         if !file_build() {
-            return;
+            return Ok(());
         }
-        if let Some(mut meta) = Meta::enter(self) {
-            env::scope_op(&mut meta.rt, op);
-        }
+        let Some(mut meta) = Meta::enter(self) else { return Ok(()) };
+        let result = env::scope_op(&mut meta.rt, op);
+        drop(meta);
+        result.or_else(|Trap(t)| err(format!("scope op: {t}")))
     }
 
     /// Apply pending scope changes to `macroAttribute` when already materialized so `open` and
