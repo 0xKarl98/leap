@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench/lsp"))
@@ -102,7 +103,24 @@ def entry(root: Path, name: str) -> str:
     return directory if name.startswith("..") else f"{root}/{directory}"
 
 
+# leap's servers build a project's modules as they open a file, so those of one project run one after the other.
+LOCKS = {name.split("/")[0]: Lock() for name in sorted(PROJECTS)}
+
+
 def messages(lean: str, root: Path, case: str) -> list[str]:
+    directory, entries, _ = CASES[case]
+    names = {name.removeprefix("../").split("/")[0] for name in [directory, *entries]}
+    locks = [LOCKS[name] for name in sorted(names & LOCKS.keys())]
+    for lock in locks:
+        lock.acquire()
+    try:
+        return open_file(lean, root, case)
+    finally:
+        for lock in locks:
+            lock.release()
+
+
+def open_file(lean: str, root: Path, case: str) -> list[str]:
     directory, entries, text = CASES[case]
     env = {k: v for k, v in os.environ.items() if k != "LEAN_PATH"}
     if entries:
