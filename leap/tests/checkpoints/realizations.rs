@@ -1731,6 +1731,7 @@ fn private_import_realization_not_redeclared_in_exporting_context() {
     let base = r#"module
 public section
 def depPick (n : Nat) (_h : n = n) : Nat := n
+def depPickH (n : Nat) (_h : n = n) : Nat := n
 "#;
     let priv_realizer = r#"module
 public import CompPoly.Fields.BLS12_377
@@ -1740,7 +1741,7 @@ public section
   ⟨depPick n rfl, by simp [Nat.add_zero]⟩
 
 @[expose] def realizeDepPickHCongr (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) :
-    { _u : Unit // depPick a ha = depPick b hb } :=
+    { _u : Unit // depPickH a ha = depPickH b hb } :=
   ⟨(), by grind⟩
 "#;
     let consumer = r#"module
@@ -1756,11 +1757,11 @@ theorem useDepPickThm (n : Nat) (h : n + 0 = n + 0) :
   simp [Nat.add_zero]
 
 @[expose] def useDepPickHCongr (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) :
-    { _u : Unit // depPick a ha = depPick b hb } :=
+    { _u : Unit // depPickH a ha = depPickH b hb } :=
   ⟨(), by grind⟩
 
 theorem useDepPickHCongrThm (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) :
-    depPick a ha = depPick b hb := by
+    depPickH a ha = depPickH b hb := by
   grind
 "#;
     check_project(&[
