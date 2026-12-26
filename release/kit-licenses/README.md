@@ -13,7 +13,7 @@ The kit has the C compiler, linker, headers and libraries with which leap builds
 | libuv | `lib/libuv.a` | MIT and others | `libuv/` |
 | zlib 1.2.11 | `lib/libz*` | Zlib | `zlib.txt` |
 
-An executable built with the kit contains parts of some of these libraries, or loads them, and each keeps its own license there. For the runtime libraries of GCC, the GCC Runtime Library Exception says when code compiled with them can be under a license of one's choice. For GNU MP and the GNU C Library, the LGPL says what whoever passes the executable on has to give along, among it what is needed to link it again with a changed version of the library.
+An executable built with the kit contains parts of some of these libraries, or loads them, and each keeps its own license there. For the runtime libraries of GCC, the GCC Runtime Library Exception says when code compiled with them can be under a license of one's choice. For GNU MP and the GNU C Library, see the LGPL's conditions on distributing a linked executable, including how recipients can use a modified library. The kit links GNU MP statically, and the GNU C Library as a shared library with its small startup and `nonshared` objects.
 
 ## Source code of the GNU libraries
 
@@ -25,8 +25,8 @@ leap changes none of them. Their source code can be downloaded, at no charge, fr
 
 Lean's own release has built them from these, with patches, by recipes that its repository pins. In the tag of the kit's Lean version (`patch` in `../identity.json`, `X.Y.Z` here) these are:
 
-- <https://github.com/leanprover/lean4/blob/vX.Y.Z/flake.nix>, with the versions and changes for each library, GNU MP's among them, and <https://github.com/leanprover/lean4/blob/vX.Y.Z/flake.lock>, with the exact Nixpkgs releases
-- <https://github.com/leanprover/lean4/blob/vX.Y.Z/script/prepare-llvm-linux.sh>, which takes the libraries over into Lean's toolchain
+- `https://github.com/leanprover/lean4/blob/vX.Y.Z/flake.nix`, with the versions and changes for each library, GNU MP's among them, and `https://github.com/leanprover/lean4/blob/vX.Y.Z/flake.lock`, with the exact Nixpkgs releases
+- `https://github.com/leanprover/lean4/blob/vX.Y.Z/script/prepare-llvm-linux.sh`, which takes the libraries over into Lean's toolchain
 
 The Nixpkgs releases have the patches and build instructions, or the addresses from which they fetch patches:
 
