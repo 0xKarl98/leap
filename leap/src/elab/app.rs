@@ -253,6 +253,8 @@ pub(super) struct EnvForward {
     replayed: Vec<Name>,
     branch_decls: Vec<Name>,
     registrations: Vec<super::decl::AuxRestore>,
+    /// The constants of the effects that ended tasks made ([`TaskMade::published`]).
+    published: Vec<Name>,
 }
 
 struct AppState {
@@ -418,6 +420,7 @@ impl<C: Core> Elab<C> {
             replayed: self.replayed[base.replayed.min(self.replayed.len())..].to_vec(),
             branch_decls,
             registrations: self.aux_registrations(base.aux_restore),
+            published: self.effects.consts[base.effects.0..].iter().map(|c| c.name).filter(|n| self.task_made.published.contains(n)).collect(),
         }
     }
     /// Replay `f` onto the state it was taken from (Lean's `SavedState.restore` of an observed alternative).
@@ -441,6 +444,7 @@ impl<C: Core> Elab<C> {
         self.new_entries.extend_tagged(&f.entries);
         self.command.marked_meta.extend(&f.marked_meta);
         self.effects.consts.extend(f.effects.0.iter().cloned());
+        self.task_made.published.extend(f.published.iter().copied());
         self.effects.entries.extend_tagged(&f.effects.1);
         self.effects.parser.extend(f.effects.2.iter().cloned());
         self.effects.commands.extend(f.effects.3.iter().cloned());
@@ -2738,5 +2742,43 @@ mod replay_tests {
         assert_eq!(el.aux_decls.iter().map(|d| d.name).collect::<Vec<_>>(), vec![after]);
         assert_eq!(el.compile_queue.iter().map(|g| g.names[0]).collect::<Vec<_>>(), vec![after]);
         assert_eq!(el.command_aux_commits.len(), 1);
+    }
+
+    #[test]
+    fn a_replayed_helper_of_a_task_is_still_published() {
+        let mut el = Elab::new(Meta::new(Store::empty(), Env::new(Vec::new()), Default::default()));
+        let prop = el.m.st.prop();
+        let name = el.m.n("task_aux");
+        let initial = el.save_elab();
+        el.push_aux_decl(AuxDecl {
+            name, lparams: vec![], ty: prop, value: prop, kind: AuxKind::Axiom,
+            exported: Exported::AsIs, unsafe_: false, partial: false,
+            check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone,
+        }, None, None);
+        el.leave_task_made([0; 3], vec![(name, None)]);
+        let sees = || std::iter::once(name).collect();
+        let constants = |el: &Elab<Meta>| el.effects.consts.iter().filter(|c| c.name == name).count();
+        el.take_task_made(sees());
+        el.commit_aux_since(0).unwrap();
+        assert_eq!((constants(&el), el.aux_decls.len()), (1, 0));
+
+        // The restore takes the constant back, so that another branch can publish it. The replay has it again.
+        let inside = el.with_saved_tactic_state(&initial, |el| {
+            let left = constants(el);
+            el.take_task_made(sees());
+            (left, el.aux_decls.len())
+        });
+        assert_eq!(inside, (0, 1));
+        assert_eq!((constants(&el), el.aux_decls.len()), (1, 0));
+        el.take_task_made(sees());
+        assert_eq!(el.aux_decls.len(), 0);
+
+        // Without a replay, it is published again, once.
+        el.restore_elab(&initial);
+        el.take_task_made(sees());
+        assert_eq!((constants(&el), el.aux_decls.len()), (0, 1));
+        el.commit_aux_since(0).unwrap();
+        el.take_task_made(sees());
+        assert_eq!((constants(&el), el.aux_decls.len()), (1, 0));
     }
 }
