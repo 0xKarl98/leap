@@ -2979,6 +2979,19 @@ fn run_leap_lean(
         None
     };
 
+    // `lean` does not know of the module of a library that the file is. A dependency's is built as a file of none, over a set that can have
+    // the module itself: the name it goes by.
+    let named_by_lean = |ws: &Workspace, plan: &mut Plan, module: String| -> String {
+        let of_dependency = plan.modules.iter().any(|m| m.name == module && m.package != plan.root);
+        if mode != LeanInvocationMode::RawLean || !of_dependency { return module; }
+        let name = {
+            let base = load_manifest(&ws.base);
+            invocation_module_name(&file_in_ws, mode, |name| name == module || plan.modules.iter().any(|m| m.name == name) || base.names().any(|n| n == name))
+        };
+        plan.rename_as_own(&module, &name);
+        name
+    };
+
     if has_lakefile(&ws_abs) {
         let ws = Workspace::new(ws_abs.clone());
         ws.allow(ProjectWork::None);
@@ -3007,6 +3020,7 @@ fn run_leap_lean(
                     }
                 }
                 plan.source_hash = None;
+                let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                 log_progress(cfg, "Using cached workspace plan.");
                 return if ws.build_with_target_file(&mut plan, &modules, cfg, lean_file) { 1 } else { 0 };
             }
@@ -3045,6 +3059,7 @@ fn run_leap_lean(
                     apply_lean_invocation(target_mod, mode, defines);
                 }
                 plan.source_hash = None;
+                let target_name = named_by_lean(&ws, &mut plan, target_name);
                 log_progress(cfg, "Using cached workspace plan.");
                 return if ws.build_with_target_file(&mut plan, std::slice::from_ref(&target_name), cfg, lean_file) { 1 } else { 0 };
             }
@@ -3061,6 +3076,7 @@ fn run_leap_lean(
                         }
                     }
                     plan.source_hash = None;
+                    let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                     return if ws.build_with_target_file(&mut plan, &modules, cfg, lean_file) { 1 } else { 0 };
                 }
                 Err(PlanError::UnknownTarget) => {
@@ -4916,7 +4932,7 @@ impl Workspace {
         } else { Vec::new() };
         let programs = (!roots.is_empty()).then(|| executable::Programs::prepare(self, plan, &roots, &native_keys, cfg, false));
         let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
-        let mut dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only);
+        let mut dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.is_some());
         if !cfg.no_cache && !cfg.olean_only {
             if dep_count == 0 {
                 // A workspace that imports none of its dependency packages yet has them ready for when it does.
@@ -4929,7 +4945,7 @@ impl Workspace {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
-                        dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only);
+                        dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.is_some());
                     }
                 }
             }
@@ -4942,7 +4958,7 @@ impl Workspace {
                 DependencySetMatch::None => Default::default(),
             };
             if self.take_oleans_as_is(plan, &dependencies, &cached) {
-                dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, true);
+                dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, true, lean_file.is_some());
             }
             let cached = match &dep_match {
                 DependencySetMatch::Complete(packed) => self.cached_own_modules(plan, &native_keys, &packed.dir),
@@ -6892,7 +6908,7 @@ impl Workspace {
         leap_only: bool,
         check_stock_oleans: bool,
     ) -> Option<PackedDeps> {
-        match self.dependency_set_match(plan, native_keys, leap_only, check_stock_oleans, false) {
+        match self.dependency_set_match(plan, native_keys, leap_only, check_stock_oleans, false, false) {
             DependencySetMatch::Complete(packed) => Some(packed),
             DependencySetMatch::Partial { .. } | DependencySetMatch::None => None,
         }
@@ -6905,6 +6921,7 @@ impl Workspace {
         leap_only: bool,
         check_stock_oleans: bool,
         allow_partial: bool,
+        for_file: bool,
     ) -> DependencySetMatch {
         // A baseline the workspace selected ([`Workspace::cache_get_baseline`]) is its set while it is there.
         if let Some(dir) = self.baseline_set(plan) {
@@ -7090,6 +7107,10 @@ impl Workspace {
         if let Some(packed) = default_hit.or_else(|| load_memo(&keyed_memo, None)) {
             return DependencySetMatch::Complete(packed);
         }
+        let wider_memo = keyed_dir.join(format!("{}-wider.json", &inputs[..32]));
+        if for_file && let Some(packed) = load_memo(&wider_memo, None) {
+            return DependencySetMatch::Complete(packed);
+        }
         let dependencies = plan.dependencies();
         let settings = plan.settings();
         let taken = crate::build::plan_cache::now();
@@ -7147,14 +7168,16 @@ impl Workspace {
         let stamp_pairs: Option<Vec<(crate::build::plan_cache::Stamp, crate::build::plan_cache::Stamp)>> =
             crate::build::par::map(&files, |f| crate::build::plan_cache::file_stamps(f)).into_iter().collect();
         let sets_root = crate::elab::lean_meta::cache_dir().join("sets");
-        let PackedDeps { dir, messages } = pack_canonical_dependency_set_in(
+        let wider = if for_file { self.wider_set(plan, &sets_root, &base, &entries) } else { None };
+        let is_wider = wider.is_some();
+        let PackedDeps { dir, messages } = wider.unwrap_or_else(|| pack_canonical_dependency_set_in(
             &sets_root,
             &base,
             &self.base.join("head.jsonl"),
             cache.store(),
             &dependencies,
             &entries,
-        );
+        ));
         let has_any_override = plan.modules.iter().any(|m| m.is_ad_hoc_override());
         if !has_external_override
             && let Some(stamp_pairs) = stamp_pairs
@@ -7177,16 +7200,45 @@ impl Workspace {
             let bytes = serde_json::to_vec(&m).expect("the memo as JSON");
             // Preserve default `.lake/leap/dependency-set.json` byte-for-byte under CLI `-D` overrides;
             // still write the keyed memo under `.lake/leap/dep-memos/` when external inputs are unchanged.
-            if !has_any_override {
+            if !has_any_override && !is_wider {
                 write_output(&memo, &bytes);
                 write_memo_bin(&memo, &m, fast_key);
             }
+            // The project's builds have a set of their own dependencies alone.
+            let keyed_memo = if is_wider { wider_memo } else { keyed_memo };
             if write_atomic(&keyed_memo, &bytes).is_ok() {
                 write_memo_bin(&keyed_memo, &m, fast_key);
                 prune_dep_memos(&keyed_dir, &keyed_memo);
             }
         }
         DependencySetMatch::Complete(PackedDeps { dir, messages })
+    }
+
+    /// For a file that `lean` checks: the smallest set in `sets_root` that has its dependencies `entries`, among other modules, when a build has
+    /// left it ready ([`is_ready`]) and their own set is not. The file sees its own imports alone, as over their own set. None of the plan's
+    /// other modules may be one of the set's.
+    fn wider_set(&self, plan: &Plan, sets_root: &Path, base: &crate::build::deps::DependencySet,
+        entries: &[(String, crate::artifact::Hash, crate::build::user_cache::Entry)]) -> Option<PackedDeps>
+    {
+        let line = |module: &str, hash: &crate::artifact::Hash| format!("{module} {}\n", crate::artifact::hex(hash));
+        let first: String = base.modules.iter().map(|m| line(&m.header.module, &m.hash)).collect();
+        let layers = crate::build::deps::Layers::over(base).text();
+        let needed: Vec<String> = entries.iter().map(|(module, _, entry)| line(module, &entry.artifact)).collect();
+        let own: Vec<String> = plan.modules.iter().filter(|m| m.package == plan.root).map(|m| format!("{} ", m.name)).collect();
+        let mut sets: Vec<(usize, PathBuf)> = std::fs::read_dir(sets_root).ok()?.filter_map(|set| {
+            let set = set.ok()?.path();
+            let modules = std::fs::read_to_string(set.join("modules.txt")).ok()?;
+            let rest: rustc_hash::FxHashSet<&str> = modules.strip_prefix(&first)?.split_inclusive('\n').collect();
+            let holds = rest.len() >= needed.len() && needed.iter().all(|line| rest.contains(line.as_str()))
+                && !rest.iter().any(|line| own.iter().any(|module| line.starts_with(module.as_str())))
+                && std::fs::read_to_string(set.join("layers")).is_ok_and(|text| text == layers);
+            holds.then_some((rest.len(), set))
+        }).collect();
+        sets.sort();
+        let (_, dir) = sets.into_iter().find(|(_, set)| crate::build::deps::DependencySet::is_complete(set) && is_ready(set))?;
+        crate::build::deps::DependencySet::renew(&dir);
+        let messages = entries.iter().filter(|(_, _, e)| !e.messages.is_empty()).map(|(m, _, e)| (m.clone(), e.messages.clone())).collect();
+        Some(PackedDeps { dir, messages })
     }
 
     /// The release server's keys of the workspace's dependency packages that the root's manifest pins by git
@@ -11136,6 +11188,11 @@ fn load_manifest(dir: &Path) -> std::rc::Rc<crate::build::deps::SetManifest> {
 fn has_snapshot(dir: &Path) -> bool {
     let key = crate::build::cache::dependency_set(&load_manifest(dir).key());
     crate::build::cache::snapshot_complete(&crate::build::cache::cache_root(&crate::elab::lean_meta::cache_dir()).join(&key), &key)
+}
+
+/// Whether the user's cache has the snapshot and the kernel image of the set `dir`.
+fn is_ready(dir: &Path) -> bool {
+    has_snapshot(dir) && crate::build::cache::has_kernel_image(&crate::elab::lean_meta::cache_dir(), &load_manifest(dir).key())
 }
 
 /// Forget the sets [`load_set`] and [`load_manifest`] hold: a command that waits for a build process holds none of
@@ -18497,7 +18554,7 @@ package dep
 
         // 1. First lookup hits JSON and writes `LDSB0002` `dependency-set.bin` with `fast_key` for `[11; 32]`.
         assert!(matches!(
-            ws.dependency_set_match(&plan, &native_keys, false, true, false),
+            ws.dependency_set_match(&plan, &native_keys, false, true, false, false),
             super::DependencySetMatch::Complete(ref p) if p.dir == set_dir
         ));
         let bin_bytes = std::fs::read(state.join("dependency-set.bin")).expect("dependency-set.bin created");
@@ -18505,14 +18562,14 @@ package dep
 
         // 2. Second lookup takes the `fast_key` hit path and passes the `#[cfg(any(debug_assertions, test))]` cross-check.
         assert!(matches!(
-            ws.dependency_set_match(&plan, &native_keys, false, true, false),
+            ws.dependency_set_match(&plan, &native_keys, false, true, false, false),
             super::DependencySetMatch::Complete(ref p) if p.dir == set_dir
         ));
 
         // 3. Different `source_hash` with identical deps misses `fast_key`, falls back to full `inputs`, and refreshes `.bin`.
         plan.source_hash = Some([22u8; 32]);
         assert!(matches!(
-            ws.dependency_set_match(&plan, &native_keys, false, true, false),
+            ws.dependency_set_match(&plan, &native_keys, false, true, false, false),
             super::DependencySetMatch::Complete(ref p) if p.dir == set_dir
         ));
         let bin_bytes_2 = std::fs::read(state.join("dependency-set.bin")).expect("dependency-set.bin refreshed");
@@ -18521,7 +18578,7 @@ package dep
         // 4. Simulated stale `source_hash` (mutated dependency without clearing `source_hash`) must trip the cross-check.
         plan.modules[0].precompile = true;
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ws.dependency_set_match(&plan, &native_keys, false, true, false)
+            ws.dependency_set_match(&plan, &native_keys, false, true, false, false)
         }));
         assert!(caught.is_err(), "stale source_hash on fast_key hit must panic in test/debug cross-check");
     }
