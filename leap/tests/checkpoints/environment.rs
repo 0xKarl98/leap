@@ -117,14 +117,18 @@ fn import_modules_has_the_constants_of_its_own_imports() {
     assert_eq!(loads(&leap), expected);
     // Two of them at once are an error that the program can catch and go on from. (Which name the error is of, when they share several, is the
     // order of a hash table: these share one.)
-    fs::write(dir.join("Both.lean"), "import Lean\nopen Lean\ndef main : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
+    let both = "open Lean\ndef main : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
         for modules in [[`A], [`A, `C], [`C, `B], [`OfB, `B], [`C, `OfB], [`OfB, `C], [`A], [`PA, `PB], [`TA, `TB], [`P, `T], [`PB, `PA], [`TB, `TA], [`TA], [`PA, `PB]] do\n    try\n      \
         let env ← importModules (modules.map fun m => { module := m }).toArray {}\n      \
-        IO.println s!\"{modules}: {(env.find? `a).map (·.value?.map toString)} {(env.find? `MyP).map (toString ·.type)}\"\n    catch e => IO.println s!\"{modules}: {e}\"\n").unwrap();
-    let both = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Both.lean"]);
-    let expected = both(&stock);
-    assert!(expected.0 == Some(0) && expected.1.contains("[A, C]: import C failed, environment already contains 'a' from A"), "{expected:?}");
-    assert_eq!(both(&leap), expected);
+        IO.println s!\"{modules}: {(env.find? `a).map (·.value?.map toString)} {(env.find? `MyP).map (toString ·.type)}\"\n    catch e => IO.println s!\"{modules}: {e}\"\n";
+    // What the program itself imports has no part in it.
+    for import in ["", "import P\n", "import T\n"] {
+        fs::write(dir.join("Both.lean"), format!("import Lean\n{import}{both}")).unwrap();
+        let loads = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Both.lean"]);
+        let expected = loads(&stock);
+        assert!(expected.0 == Some(0) && expected.1.contains("[A, C]: import C failed, environment already contains 'a' from A"), "{import:?} {expected:?}");
+        assert_eq!(loads(&leap), expected, "{import:?}");
+    }
 }
 
 /// An attribute's handler that adds a declaration under `Elab.async := false` gets the kernel's refusal as an exception
