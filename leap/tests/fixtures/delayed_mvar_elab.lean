@@ -79,9 +79,20 @@ def mkDroppingChain (levels : Nat) : MetaM Expr := do
 
 elab "mk_drop2%" : term => mkDroppingChain 2
 elab "mk_drop3%" : term => mkDroppingChain 3
+elab "mk_drop4%" : term => mkDroppingChain 4
+elab "mk_drop12%" : term => mkDroppingChain 12
 
 def testDrop2Def : Nat := mk_drop2%
 def testDrop3Def : Nat := mk_drop3%
+def testDrop4Def : Nat := mk_drop4%
+
+def testDrop3LetRec : Nat :=
+  let rec go : Nat := 0
+  mk_drop3%
+
+def testDrop4LetRec : Nat :=
+  let rec go : Nat := 0
+  mk_drop4%
 
 elab "test_drop2_elab" : command =>
   let _ : Nat := mk_drop2%
@@ -91,5 +102,29 @@ elab "test_drop3_elab" : command =>
   let _ : Nat := mk_drop3%
   pure ()
 
+elab "test_drop4_elab" : command =>
+  let _ : Nat := mk_drop4%
+  pure ()
+
+elab "test_drop3_letrec_elab" : command =>
+  let _ : Nat :=
+    let rec go : Nat := 0
+    mk_drop3%
+  pure ()
+
+elab "test_drop4_letrec_elab" : command =>
+  let _ : Nat :=
+    let rec go : Nat := 0
+    mk_drop4%
+  pure ()
+
 test_drop2_elab
 test_drop3_elab
+test_drop4_elab
+test_drop3_letrec_elab
+test_drop4_letrec_elab
+
+-- Upper bound: beyond stock's `instantiateMVars` passes, the delayed metavariable reaches the kernel.
+/-- error: (kernel) declaration has metavariables 'testDrop12Def' -/
+#guard_msgs in
+def testDrop12Def : Nat := mk_drop12%
