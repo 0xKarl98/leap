@@ -6106,8 +6106,9 @@ impl<'a> Engine<'a> {
         // Even a declined projection can affect later reduction decisions
         // through live storage, or intern a suffix before a missing cell.
         self.s.speculative = true;
-        let usage = &mut self.s.support;
-        self.s.wide.get_or_insert_with(|| WideReads::new(usage));
+        if self.s.wide.is_none() {
+            self.s.wide = Some(WideReads::new(&mut self.s.support));
+        }
         if !self.wide_step()? { return Ok(env); }
         let node = self.s.envs[env.0 as usize];
         let mut run = 0;
