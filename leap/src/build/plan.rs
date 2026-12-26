@@ -2026,21 +2026,21 @@ impl WorkspaceLayout {
     /// The workspace package that owns `module` (searching each package's libraries then
     /// executable roots in `Workspace.findTargetModule?` order).
     pub fn module_pkg(&self, module: &str) -> Option<&WorkspacePkg> {
+        self.module_pkgs(module).next()
+    }
+
+    /// Every package that has a place for `module`, the owner first.
+    fn module_pkgs<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s WorkspacePkg> + use<'s, 'm> {
         let parts = split_lean_name(module);
-        for pkg in &self.packages {
-            let owned = self
-                .libraries
-                .iter()
-                .any(|l| l.pkg_key_name == pkg.key_name && l.is_buildable_parts(&parts))
-                || self
-                    .exe_roots
-                    .iter()
-                    .any(|e| e.pkg_key_name == pkg.key_name && e.root == module);
-            if owned {
-                return Some(pkg);
-            }
-        }
-        None
+        self.packages.iter().filter(move |pkg| {
+            self.libraries.iter().any(|l| l.pkg_key_name == pkg.key_name && l.is_buildable_parts(&parts))
+                || self.exe_roots.iter().any(|e| e.pkg_key_name == pkg.key_name && e.root == module)
+        })
+    }
+
+    /// The `leanLibDir`s of the packages that have a place for `module`.
+    pub fn lean_lib_dirs_of<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s str> + use<'s, 'm> {
+        self.module_pkgs(module).map(|pkg| pkg.lean_lib_dir.as_str())
     }
 
     /// The Lake `leanLibDir` (`LEAN_PATH` entry) of the package that owns `module`.
