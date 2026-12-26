@@ -334,8 +334,8 @@ LEAN
 )
 
 # Multiple executables in one workspace share compiled library `.c.o.export` objects,
-# and cached loader-refusal metadata is preserved across `module` (unchecked meta import)
-# and legacy (checked) consumers.
+# and a library compiled under a `module` root (unchecked `meta` import) still refuses
+# a legacy consumer without recompiling the shared object.
 mkdir "$work/multi_exe"
 cp lean-toolchain "$work/multi_exe/"
 (
