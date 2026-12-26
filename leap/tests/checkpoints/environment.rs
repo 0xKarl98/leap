@@ -8425,3 +8425,59 @@ run_cmd do
         output_text(&out6),
     );
 }
+
+/// `build -v`, `--log-level=trace` and `--fail-level=trace` tell the `lean` command of each module, built or replayed, as
+/// stock's Lake does (#897).
+#[test]
+fn verbose_builds_tell_lakes_lean_commands() {
+    use std::fs;
+    let fixture = Project::temporary("verbose_builds");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lake = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let commands = |name: &str| {
+        let ws = root.join(name);
+        fs::create_dir_all(ws.join("Lib")).unwrap();
+        fs::write(ws.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+        fs::write(ws.join("lakefile.toml"), "name = \"proj\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n\
+            moreLeanArgs = [\"-DmaxRecDepth=600\"]\n").unwrap();
+        fs::write(ws.join("Lib/Basic.lean"), "def value := 7\n").unwrap();
+        fs::write(ws.join("Lib/Plain.lean"), "def plain := 1\n").unwrap();
+        fs::write(ws.join("Lib.lean"), "import Lib.Basic\nimport Lib.Plain\n#eval value\n").unwrap();
+        let build = |args: &[&str]| {
+            let mut command = if name == "leap" {
+                let mut leap = Command::new(&leap);
+                leap.arg("--no-olean").env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache());
+                leap
+            } else {
+                Command::new(&lake)
+            };
+            let out = run_fixture_command(command.current_dir(&ws).arg("build").args(args).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1")
+                .env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+            let text = String::from_utf8_lossy(&out.stdout).replace(&*ws.to_string_lossy(), "WS");
+            // Each module's row with the log below it, without the job's number and time, in the modules' order.
+            let mut jobs: Vec<String> = Vec::new();
+            let mut module = false;
+            for line in text.lines() {
+                if let Some((icon, rest)) = line.split_once(" [") {
+                    let row = rest.split_once("] ").map_or(rest, |(_, row)| row).split(" (").next().unwrap();
+                    module = ["Built ", "Replayed ", "Building "].iter().any(|verb| row.starts_with(verb)) && !row.contains(':');
+                    if module { jobs.push(format!("{icon} {row}")); }
+                } else if line.starts_with("Build ") || line.starts_with("Some ") {
+                    module = false;
+                } else if module {
+                    let job = jobs.last_mut().unwrap();
+                    *job = format!("{job}\n{line}");
+                }
+            }
+            jobs.sort();
+            (out.status.success(), jobs)
+        };
+        let fresh = build(&["-v"]);
+        let runs = [build(&["-v"]), build(&["--log-level=trace"]), build(&[]), build(&["--fail-level=trace"])];
+        std::iter::once(fresh).chain(runs).collect::<Vec<_>>()
+    };
+    let stock = commands("stock");
+    assert!(stock[0].0 && stock[0].1.len() == 3 && stock[0].1.iter().all(|job| job.contains("trace: .> LEAN_PATH=")), "{stock:#?}");
+    assert_eq!(commands("leap"), stock);
+}

@@ -417,6 +417,11 @@ impl BuildCfg {
     fn is_verbose(self) -> bool {
         !self.is_raw_lean() && self.verbosity == Verbosity::Verbose
     }
+
+    /// Whether the traces in a job's log show, or fail it (`-v`, `--log-level=trace`, `--fail-level=trace`).
+    fn tells_traces(self) -> bool {
+        !self.is_raw_lean() && self.out_level.min(self.fail_level) == LogLevel::Trace
+    }
 }
 
 /// Lake-compatible CLI options shared across `leap` and `lake` entry points, accepted both before and after
@@ -5149,7 +5154,7 @@ impl Workspace {
                 .filter(|m| present.contains(m.name.as_str()) && scope.needed.contains(m.name.as_str()))
                 .filter_map(|m| {
                     let raw = msg_map.get(m.name.as_str()).copied().unwrap_or("");
-                    (!raw.is_empty() || !m.warnings.is_empty()).then_some((m, raw))
+                    (!raw.is_empty() || !m.warnings.is_empty() || cfg.tells_traces()).then_some((m, raw))
                 })
                 .collect();
             if !to_replay.is_empty() {
@@ -5233,7 +5238,7 @@ impl Workspace {
                 log_progress(cfg, &format!("Workspace modules up to date ({n} {noun} cached)."));
             }
             let total = replayed_count + unbuilt.len();
-            let compile_trace = (hits.iter().any(|(_, e, _)| !e.messages.is_empty())
+            let compile_trace = (cfg.tells_traces() || hits.iter().any(|(_, e, _)| !e.messages.is_empty())
                 || plan.modules.iter().any(|m| !m.warnings.is_empty()))
                 .then(|| CompileTraceContext::from_plan(plan, &self.prefix))
                 .flatten();
@@ -5338,7 +5343,7 @@ impl Workspace {
                         .iter()
                         .any(|&(m, entry)| {
                             ws.covered.contains(m)
-                                && (!entry.messages.is_empty() || plan_warnings.contains_key(m))
+                                && (cfg.tells_traces() || !entry.messages.is_empty() || plan_warnings.contains_key(m))
                         })
                         .then(|| {
                             CompileTraceContext::from_modules(
@@ -8657,9 +8662,8 @@ fn settings_postpone_compile(settings: &serde_json::value::RawValue) -> bool {
 
 /// Compact, lazy formatter for Lake's `compileLeanModule` command trace
 /// (`Lake/Build/Module.lean:1177-1186`, `Lake/Build/Actions.lean:42-77`,
-/// `Lake/Util/Proc.lean:14-19`). Built once before `plan.modules` is dropped and formatted on demand
-/// only when a module row fails (verbose `-v` / `--log-level=trace` / `--fail-level=trace` build
-/// traces are tracked in #897).
+/// `Lake/Util/Proc.lean:14-19`). Built once before `plan.modules` is dropped and formatted on demand,
+/// when a module row fails or the build shows or fails on traces (`BuildCfg::tells_traces`).
 struct CompileTraceContext {
     lean_bin: PathBuf,
     /// `Workspace.leanPath`: workspace packages' `leanLibDir`s in reverse package order, `:`-joined.
@@ -8983,9 +8987,14 @@ fn emit_status_row_ref_to_writers(
         let file = file_of(m);
         lines.extend(lake_messages(messages, &file));
     }
+    // The log of a module's job has the `lean` command that made its files, also when it is replayed. A stock build that
+    // leap converts is none of its own jobs.
+    let command = || compile_trace.and_then(|c| abs_file.and_then(|f| c.format_for(m, f)));
+    let told_command = (cfg.tells_traces() && !row.olean).then(command).flatten();
     let max_lv = lines
         .iter()
         .map(|(severity, _)| LogLevel::of_severity(severity))
+        .chain(told_command.is_some().then_some(LogLevel::Trace))
         .max();
     let has_error = max_lv == Some(LogLevel::Error);
     let cached = row.cached;
@@ -9039,9 +9048,7 @@ fn emit_status_row_ref_to_writers(
     writeln!(w, "{styled_header}").expect("write the build's log");
     if has_output {
         let min_msg_lv = if row_failed { LogLevel::Trace } else { cfg.out_level };
-        let trace_line = row_failed
-            .then(|| compile_trace.and_then(|c| abs_file.and_then(|f| c.format_for(m, f))))
-            .flatten();
+        let trace_line = told_command.filter(|_| min_msg_lv == LogLevel::Trace).or_else(|| row_failed.then(command).flatten());
         for (severity, line) in &lines[..plan_warning_count] {
             if LogLevel::of_severity(severity) >= min_msg_lv {
                 writeln!(w, "{line}").expect("write the build's log");
@@ -18513,18 +18520,33 @@ package dep
         let t_pos = out_s.find("trace: .> LEAN_PATH=").expect(&out_s);
         assert!(w_pos < t_pos, "expected warning < trace on --wfail, got:\n{out_s}");
 
-        // 4. Verbose build (`-v`) on clean success does not emit partial trace lines (tracked in #897).
-        let mut opts_v = super::CliOptions::default();
-        opts_v.verbosity = super::Verbosity::Verbose;
-        let mut cfg_v = super::BuildCfg::new(super::LogStream::Build, &opts_v);
-        cfg_v.use_ansi = false;
+        // 4. A module that succeeds, built or replayed: its command with `-v` and `--log-level=trace`, and it fails with
+        // `--fail-level=trace`; nothing about the command of a converted stock build.
         let empty_warnings: rustc_hash::FxHashMap<&str, &[String]> = Default::default();
-        let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
-        let failed = super::emit_status_row_to_writers(
-            dir, &files, &empty_warnings, Some(&ctx), &row_ok, "", 1, 1, cfg_v, false, &scope, &mut out_buf, &mut err_buf,
-        );
-        assert!(failed.is_empty());
-        let out_s = String::from_utf8(out_buf).unwrap();
-        assert!(!out_s.contains("trace: .> LEAN_PATH="), "{out_s}");
+        let told = |change: &dyn Fn(&mut super::CliOptions), row: serde_json::Value| {
+            let mut opts = super::CliOptions::default();
+            change(&mut opts);
+            let mut cfg = super::BuildCfg::new(super::LogStream::Build, &opts);
+            cfg.use_ansi = false;
+            let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+            let failed = super::emit_status_row_to_writers(
+                dir, &files, &empty_warnings, Some(&ctx), &row, "1:0-1:3: info: 7\n", 1, 1, cfg, false, &scope, &mut out_buf, &mut err_buf,
+            );
+            let out = String::from_utf8(out_buf).unwrap();
+            let lines = out.lines().map(|l| if l.starts_with("trace: .> LEAN_PATH=") { "trace" } else { l }.to_owned()).collect::<Vec<_>>();
+            (lines, failed)
+        };
+        let built = || serde_json::json!({"module": "App.Bad", "status": "built", "cached": false});
+        let replayed = || serde_json::json!({"module": "App.Bad", "status": "built", "cached": true});
+        let converted = serde_json::json!({"module": "App.Bad", "status": "built", "cached": false, "olean": true});
+        let info = "info: App/Bad.lean:1:0: 7";
+        let verbose = |opts: &mut super::CliOptions| opts.verbosity = super::Verbosity::Verbose;
+        assert_eq!(told(&verbose, built()).0, ["ℹ [1/1] Built App.Bad", "trace", info, "✔ [1/1] Ran App.Bad:irArts"]);
+        assert_eq!(told(&verbose, replayed()).0, ["ℹ [1/1] Replayed App.Bad", "trace", info, "✔ [1/1] Ran App.Bad:irArts"]);
+        assert_eq!(told(&verbose, converted).0, ["ℹ [1/1] Converted App.Bad", info, "✔ [1/1] Ran App.Bad:irArts"]);
+        let trace_level = |opts: &mut super::CliOptions| opts.out_level = Some(super::LogLevel::Trace);
+        assert_eq!(told(&trace_level, replayed()).0, ["ℹ [1/1] Replayed App.Bad", "trace", info]);
+        let (lines, failed) = told(&|opts: &mut super::CliOptions| opts.fail_level = super::LogLevel::Trace, built());
+        assert_eq!((lines[1..].to_vec(), failed), (vec!["trace".to_owned(), info.to_owned()], vec!["App.Bad".to_owned()]));
     }
 }
