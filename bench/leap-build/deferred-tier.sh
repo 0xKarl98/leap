@@ -5,7 +5,7 @@
 # that the manifest of the package that depends on the other alone names; a range-answering server serves the manifests, the
 # packs and their deferred packs (deferred-tier/serve.py). Each consumer, in a home of its own on the checkout's toolchain
 # set (deps/leap/NAME, NAME what `leapmeta-key.py dir HEAD` names), downloads it (`leap cache get`), which leaves the
-# dependency's artifacts partial, and builds the workspace. A deferred part the build cannot have (the server down or
+# dependency's artifacts partial and the dependency set ready, and builds the workspace. A deferred part the build cannot have (the server down or
 # serving corrupt suffixes, --offline, --no-cache) evicts its partial artifact, whose module then builds from source,
 # as it would without the cache: each such build succeeds, with an online build's messages.
 # - over the shipped kernel image, with the server down: the build fetches nothing, and the artifacts stay partial;
@@ -215,9 +215,13 @@ PY
 consumer image
 ls "$HOME"/.cache/leap/snapshots/*/module-visibility.bin > /dev/null 2>&1 || fail "image: the get installed the snapshot without its visibility cache"
 ls "$HOME"/.cache/leap/snapshots/*/parser-plan-*.bin > /dev/null 2>&1 || fail "image: the get installed the snapshot without its parser import plan"
+# It also left the dependency set and the caches of its images, which the first start over it makes otherwise.
+ready() { (cd "$HOME/.cache/leap" && ls -d sets/*/ startup/*/olean-entries.bin); }
+ready_before=$(ready) || fail "image: the get left no dependency set, or none of its startup caches"
 before=$(partial)
 stop
 leap build Root > "$work/image.log" 2>&1 || { cat "$work/image.log" >&2; fail "image: the build over the shipped image failed with the server down"; }
+[ "$(ready | grep ^sets/)" = "$(grep ^sets/ <<< "$ready_before")" ] || fail "image: the first build made another dependency set than the get left"
 [ "$(partial)" = "$before" ] || fail "image: the build completed artifacts ($before partial before, $(partial) after)"
 no_cache_failure "$work/image.log"
 
