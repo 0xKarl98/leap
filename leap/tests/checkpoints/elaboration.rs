@@ -855,6 +855,12 @@ fn delayed_mvar_elab_matches_stock() {
     check_project(&[("Aeneas", include_str!("../fixtures/delayed_mvar_elab.lean"))]);
 }
 
+/// `elab` compares its category as written, with the macro scopes an identifier in a quotation has.
+#[test]
+fn elab_compares_the_category_with_its_macro_scopes() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/elab_category_scopes.lean"))]);
+}
+
 /// Direct `maxRecDepth` reporting in `decide`, pointer-identity preservation in `instantiateMVars`,
 /// mutual-clique smart unfolding, and caller message scope in `mkAuxTheorem`.
 #[test]
