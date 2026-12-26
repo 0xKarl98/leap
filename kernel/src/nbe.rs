@@ -6151,15 +6151,19 @@ impl<'a> Engine<'a> {
             (start, UNUSED)
         };
         let id = self.sparse_frame(parent, node.len, node.subst, mask, start, inline);
-        let stored = self.s.wide.as_mut().unwrap()
+        match self.s.wide.as_mut().unwrap()
             .remember_frame(parent, hash, id, &mut self.s.support, &mut self.budget)
-            .map_err(|error| self.fail(error))?;
-        Ok(if stored { id } else { env })
+        {
+            Ok(stored) => Ok(if stored { id } else { env }),
+            Err(error) => Err(self.fail(error)),
+        }
     }
 
     fn wide_step(&mut self) -> Result<bool> {
-        self.s.wide.as_mut().unwrap().step(&self.s.support, &mut self.budget)
-            .map_err(|error| self.fail(error))
+        match self.s.wide.as_mut().unwrap().step(&self.s.support, &mut self.budget) {
+            Ok(step) => Ok(step),
+            Err(error) => Err(self.fail(error)),
+        }
     }
 
     /// One conservative word per expression. Only a clear bit licenses
@@ -6182,8 +6186,11 @@ impl<'a> Engine<'a> {
             if !self.wide_step()? { return Ok(None); }
             let e = match step {
                 Finish(e, siblings) => {
-                    if !self.s.wide.as_mut().unwrap().insert(e, bits, &mut self.s.support, &mut self.budget)
-                        .map_err(|error| self.fail(error))? { return Ok(None); }
+                    match self.s.wide.as_mut().unwrap().insert(e, bits, &mut self.s.support, &mut self.budget) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(None),
+                        Err(error) => return Err(self.fail(error)),
+                    }
                     bits |= siblings;
                     continue;
                 }
