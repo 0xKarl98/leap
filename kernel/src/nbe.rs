@@ -1449,6 +1449,10 @@ pub(crate) struct Engine<'a> {
     /// reused after rollback receives its new key before any evacuation.
     region_subst_keys: FxHashMap<u32, u64>,
     closures: FxHashMap<(bool, Expr, EnvId, Expr), V>,
+    pool_probes: bool,
+    /// Last argument pair to exhaust its local probe, and the steps
+    /// available for a repeated pair in this attempt. Never a verdict.
+    retry: Option<(V, V, u32)>,
     /// Remaining conversion and reduction steps of the current argument
     /// probe.
     probe: Option<u32>,
@@ -2053,6 +2057,8 @@ impl<'a> Engine<'a> {
             dropped_whnf_fps: FxHashMap::default(),
             region_subst_keys: FxHashMap::default(),
             closures: FxHashMap::default(),
+            pool_probes: false,
+            retry: None,
             probe: None,
             aborted: false,
             failure: None,
@@ -2096,6 +2102,12 @@ impl<'a> Engine<'a> {
     /// before checking again.
     pub(crate) fn wanted(&self) -> Option<Name> {
         if self.wanted.is_some() && self.budget.frames_exhausted() { None } else { self.wanted }
+    }
+
+    /// Only for a declaration pass whose limit refusals are retried from
+    /// scratch. Both the allowance and stopping early can affect that limit.
+    pub(crate) fn enable_probe_pool(&mut self) {
+        self.pool_probes = true;
     }
 
     pub(crate) fn limit_recursion(&mut self, max_rec_depth: u32) {
@@ -6887,13 +6899,35 @@ impl<'a> Engine<'a> {
             if a == b {
                 continue;
             }
-            self.probe = Some(PROBE_BUDGET);
+            // Unfolding can duplicate an expensive argument at the leaves
+            // of a tree. On a repeat, try the accumulated allowance in place
+            // of a fresh one. Repeatedly probing one pair in a linear chain
+            // therefore never increases its allowance. Only distinct failures
+            // between repeats can fund a longer comparison.
+            let allowance = match self.retry {
+                Some((x, y, credit)) if a == x && b == y && !self.in_region() && self.first_trial_env == NONE => {
+                    self.retry = None;
+                    credit
+                }
+                _ => PROBE_BUDGET,
+            };
+            self.probe = Some(allowance);
             let r = self.conv(a, b);
-            self.probe = None;
+            let exhausted = self.probe.take() == Some(0);
             if std::mem::take(&mut self.aborted) {
                 self.failure = None;
-                decided = false;
-                continue;
+                if !self.pool_probes {
+                    decided = false;
+                    continue;
+                }
+                // Stopping early changes the caches even before a larger
+                // allowance is drawn. Every draw follows such an abort.
+                self.s.speculative = true;
+                if exhausted && !self.in_region() && self.first_trial_env == NONE {
+                    let credit = self.retry.map_or(0, |(_, _, n)| n);
+                    self.retry = Some((a, b, credit.saturating_add(PROBE_BUDGET)));
+                }
+                return Ok(false);
             }
             if !r? {
                 return Ok(false);

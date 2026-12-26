@@ -161,21 +161,6 @@ mod tests {
         assert_eq!(store.recorded_verdicts().get(&add), Some(&true));
     }
 
-    #[test]
-    fn retained_metadata_keeps_the_speculative_mark() {
-        let mut store = Store::default();
-        store.speculative = true;
-        store.clear();
-        assert!(store.speculative);
-        store.release_values();
-        assert!(store.speculative);
-        store.reset_keeping_verdicts();
-        assert!(store.speculative);
-        let seed = Arc::new((Known::NONE, FxHashMap::default()));
-        assert!(Store::pooled(Some(store), seed.clone()).speculative);
-        assert!(!Store::pooled(None, seed).speculative);
-    }
-
     /// An engine over an empty environment.
     fn engine(environment: &Environment) -> Engine<'_> {
         Engine::new(
@@ -909,6 +894,91 @@ mod tests {
             }
             assert_eq!(en.s.vals[application.0 as usize].whnf_or_domain, NONE);
         }
+    }
+
+    #[test]
+    fn retained_metadata_keeps_the_speculative_mark() {
+        let mut store = Store::default();
+        store.speculative = true;
+        store.clear();
+        assert!(store.speculative);
+        store.release_values();
+        assert!(store.speculative);
+        store.reset_keeping_verdicts();
+        assert!(store.speculative);
+        let seed = Arc::new((Known::NONE, FxHashMap::default()));
+        assert!(Store::pooled(Some(store), seed.clone()).speculative);
+        assert!(!Store::pooled(None, seed).speculative);
+    }
+
+    #[test]
+    fn repeated_argument_probe_can_finish_without_waiving_limits() {
+        let mut env = Environment::new();
+        let mut t = Terms::new();
+        let one = t.succ(0);
+        let ty = t.node(Node::Sort(one));
+        let prop = t.node(Node::Sort(0));
+        let mut body = prop;
+        // A chain longer than a local probe even with cached reductions.
+        for i in 0..PROBE_BUDGET + 1 {
+            let name = env.str_name(0, &format!("alias{i}"));
+            env.insert(Decl {
+                name,
+                params: vec![],
+                ty,
+                kind: Kind::Definition { value: body, hints: Hints::Regular(i) },
+                unsafe_: false,
+                partial: false,
+                identity: None,
+            })
+            .unwrap();
+            body = t.constant(name, &[]);
+        }
+        let fn_ty = t.node(Node::Pi(ty, ty));
+        t.freeze();
+        let mut en = Engine::new(
+            crate::limits::Config::DEFAULT,
+            t,
+            None,
+            &env,
+            &crate::synthetic::Context::LIVE,
+            Store::default(),
+            vec![],
+            false,
+            false,
+        );
+        let f_ty = en.eval(ROOT, fn_ty).ok().unwrap();
+        let f = en.fresh(0, f_ty);
+        let a = en.eval(ROOT, body).ok().unwrap();
+        let b = en.eval(ROOT, prop).ok().unwrap();
+        assert_eq!(en.whnf(a).ok(), Some(b));
+        let x = en.neutral_apply(f, a);
+        let y = en.neutral_apply(f, b);
+        assert_eq!(en.probe_spines(x, y).ok(), Some(false));
+        assert!(en.retry.is_none());
+        assert!(!en.s.speculative);
+        en.enable_probe_pool();
+        assert_eq!(en.probe_spines(x, y).ok(), Some(false));
+        assert_eq!(en.retry, Some((a, b, PROBE_BUDGET)));
+        assert!(en.s.speculative);
+        // A linear succession of the same pair does not earn more work.
+        assert_eq!(en.probe_spines(x, y).ok(), Some(false));
+        assert_eq!(en.retry, Some((a, b, PROBE_BUDGET)));
+        // A different ordered comparison adds its own failed allowance.
+        assert_eq!(en.probe_spines(y, x).ok(), Some(false));
+        assert_eq!(en.retry, Some((b, a, 2 * PROBE_BUDGET)));
+        let (x, y) = (y, x);
+        en.probe = Some(1);
+        assert!(en.probe_spines(x, y).is_err());
+        assert!(en.aborted);
+        en.aborted = false;
+        en.probe = None;
+        let _ = en.take_failure();
+        assert_eq!(en.probe_spines(x, y).ok(), Some(true));
+        assert!(en.retry.is_none());
+        en.budget = crate::limits::Budget::fixed(0);
+        assert!(en.probe_spines(x, y).is_err());
+        assert!(en.budget.spent());
     }
 
     #[test]
