@@ -134,6 +134,11 @@ impl Artifacts {
         self.closure(k).into_iter().filter(|&j| j != k).map(|j| Some((self.names[j].as_str(), artifact(j)?))).collect()
     }
 
+    /// The names and artifacts of the modules `imports`.
+    pub(super) fn imported(&self, imports: impl Iterator<Item = usize>) -> Vec<(&str, String)> {
+        imports.map(|j| (self.names[j].as_str(), crate::artifact::hex(&if j < self.deps { self.dep_artifacts[j].0 } else { self.hash(j) }))).collect()
+    }
+
     /// Drop the per-module graph tables (`names`, `direct`, `order`, `dep_artifacts`) in a template before forking:
     /// every forked worker rebuilds them from its extended layout in [`Artifacts::extended`], so keeping them in the
     /// template only holds dead memory and causes workers to free inherited pages on replace.

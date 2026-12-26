@@ -103,9 +103,30 @@ assert code == 0 and "does not depend on any axioms" in out, out
 edit("M5", "again")
 rows, _ = build()
 assert rows["Proj"].get("waiting"), rows["Proj"]
-done = subprocess.run(["leap", "export", "Proj"], executable=leap, cwd=proj, capture_output=True, text=True, env={**os.environ, "HOME": str(work / "waits/home")}, timeout=300)
-assert done.returncode == 0 and all(line.startswith("{") for line in done.stdout.splitlines()) and '"again"' in done.stdout, (done.stdout[:2000], done.stderr)
+def export():
+    done = subprocess.run(["leap", "export", "Proj"], executable=leap, cwd=proj, capture_output=True, text=True, env={**os.environ, "HOME": str(work / "waits/home")}, timeout=300)
+    return done.returncode, done.stdout, done.stderr
+# The export is of the last build, also when the sources changed since, and the same with the root committed.
+while_waiting = export()
+assert while_waiting[0] == 0 and '"again"' in while_waiting[1], (while_waiting[1][:2000], while_waiting[2])
+sources = {name: (proj / name).read_text() for name in ("Proj.lean", "Proj/M5.lean")}
+for name in sources: (proj / name).write_text("import (\n")
+assert export() == while_waiting, "the export of a root that waits reads the sources"
+for name, text in sources.items(): (proj / name).write_text(text)
 whole_again()
+for name in sources: (proj / name).write_text("import (\n")
+assert export() == while_waiting, "the export of the committed root differs"
+for name, text in sources.items(): (proj / name).write_text(text)
+# Over other builds of its imports it is not built.
+(proj / "Proj.lean").write_text(sources["Proj.lean"] + "\n")
+edit("M5", "over")
+rows, _ = build()
+assert rows["Proj"].get("waiting"), rows["Proj"]
+edit("M1", "over")
+code, out = run(work / "waits", "build", "Other")
+assert code == 0 and export()[0] == 1 and "not built" in export()[2], (out, export())
+rows, _ = build()
+assert rows["Proj"].get("waiting") and export()[0] == 0, (rows["Proj"], export())
 
 # An executable whose root waits, with nothing else to do.
 edit("M5", "app")
@@ -130,20 +151,22 @@ print("an earlier artifact of a root that waits is in no set")
 
 # A linter that looks for a file at the end of the root, silently: the next build asks it again.
 plain = source["M11"]
-write("M11", """import Lean
+linter = """import Lean
 open Lean Elab Command
 initialize addLinter { run := fun stx => do
   if stx.isOfKind ``Parser.Command.eoi && (← getMainModule) == `Proj then
-    if ← System.FilePath.pathExists "warn" then logWarning "the file is there" }
-""")
-rows, _ = build()
-assert rows["Proj"].get("waiting"), rows["Proj"]
-(proj / "warn").write_text("")
-rows, out = build()
-assert "the file is there" in out, out
-code, out = run(work / "waits", "build", "--wfail")
-assert code == 1 and "the file is there" in out, out
-(proj / "warn").unlink()
+    if ← QUESTION then logWarning "the file is there" }
+"""
+for question in ('System.FilePath.pathExists "warn"', '(try discard <| IO.FS.realPath "warn"; pure true catch _ => pure false)'):
+    write("M11", linter.replace("QUESTION", question))
+    rows, out = build()
+    assert rows["Proj"].get("waiting") and "the file is there" not in out, (rows["Proj"], out)
+    (proj / "warn").write_text("")
+    rows, out = build()
+    assert "the file is there" in out, (question, out)
+    code, out = run(work / "waits", "build", "--wfail")
+    assert code == 1 and "the file is there" in out, (question, out)
+    (proj / "warn").unlink()
 # With the edit undone, only the root is left to build: it is not left waiting.
 write("M11", plain)
 rows, _ = build()

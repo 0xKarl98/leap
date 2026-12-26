@@ -5684,6 +5684,7 @@ pub fn take_file_reads<C: Core>(e: &mut Elab<C>) -> Option<FileReads> {
     Some(FileReads {
         untracked: !observed.env.is_empty() || !observed.spawned.is_empty() || observed.clock || observed.wrote_non_temp,
         dynamic_imports: std::mem::take(&mut meta.rt.host.dynamic_imports),
+        resolved_paths: observed.cwd || !observed.real.is_empty(),
         files: observed
             .read_details
             .iter()
@@ -5702,6 +5703,8 @@ pub struct FileReads {
     /// Whether elaboration called `Lean.importModules` with at least one module, which can read beyond the module's
     /// header interface level and disables interface-key reuse in [`crate::build::user_cache::UserCache`].
     pub dynamic_imports: bool,
+    /// Whether it asked for the current directory, or resolved a path, there or not.
+    pub resolved_paths: bool,
 }
 
 /// Record the reference cells Lean code sets from here on, to set them back ([`undo_prefix_refs`]): the first commands

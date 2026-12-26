@@ -6663,10 +6663,29 @@ fn exact_required_mask_from(
 pub(crate) const DEFER_ROOTS: &str = "LEAP_DEFER_ROOTS";
 
 /// What builds keep of the root `module` in `dir` ([`DEFER_ROOTS`]): the index of its imports' names
-/// ([`super::closure_names`], `names`), what it was elaborated over (`over`), that it is built, though no set has it
-/// (`waits`), and that the kernel takes it at once ([`commit_root`], `commits`).
+/// ([`super::closure_names`], `names`), what it was elaborated over (`over`), its imports, as no set has it ([`Waits`],
+/// `waits`), and that the kernel takes it at once ([`commit_root`], `commits`).
 pub(crate) fn of_root(dir: &Path, module: &str, what: &str) -> PathBuf {
     dir.join(format!("{}.{what}", blake3::hash(module.as_bytes()).to_hex()))
+}
+
+/// A root that waits, as it was built, for what takes the workspace's builds as they are, whatever became of the sources.
+/// It declares nothing: its environment is that of its imports.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Waits {
+    pub module: String,
+    /// The modules its header imports, in that order, and their artifacts.
+    pub imports: Vec<(String, String)>,
+}
+
+impl Waits {
+    /// The roots that wait, of `dir` ([`of_root`]), over the artifacts that `artifact` says the workspace's set has.
+    pub fn over(dir: &Path, artifact: impl Fn(&str) -> Option<crate::artifact::Hash>) -> Vec<Waits> {
+        let Ok(files) = fs::read_dir(dir) else { return Vec::new() };
+        files.filter_map(|file| Some(file.ok()?.path())).filter(|path| path.extension().is_some_and(|e| e == "waits"))
+            .filter_map(|path| serde_json::from_slice::<Waits>(&fs::read(path).ok()?).ok())
+            .filter(|root| root.imports.iter().all(|(module, hash)| artifact(module).is_some_and(|a| crate::artifact::hex(&a) == *hash))).collect()
+    }
 }
 
 /// End this build, in which the root `module` waits, though it does more than import: an importer's hook at the end of the

@@ -1167,20 +1167,12 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let modules: Vec<String> = modules.iter().map(|s| s.to_string()).collect();
             let workspace = std::path::absolute(opts.workspace_dir().0).expect("the workspace's directory");
             let set = workspace.join(".lake/leap/set");
-            // The last build may have left them for whatever needs them first.
-            let waiting: Vec<String> = modules.iter().filter(|m| crate::build::of_root(&waiting_dir(&workspace.join(".lake/leap")), m, "waits").exists()).cloned().collect();
-            if !waiting.is_empty() {
-                let ws = workspace_at(&workspace);
-                let cfg = BuildCfg::new(LogStream::Other, &opts);
-                let mut plan = ws.plan(&waiting.iter().map(|m| format!("+{m}")).collect::<Vec<_>>(), cfg);
-                if ws.build(&mut plan, &waiting, cfg, true) { return 1; }
-            }
             if !std::fs::read_to_string(set.join("format")).is_ok_and(|f| f.trim() == crate::artifact::hex(&crate::artifact::toolchain())) {
                 fail(&format!("{}: no build of this leap's artifact format; run `leap build` first", set.display()));
             }
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
-            match crate::build::export::run(&set, &modules, targets.as_deref(), export, &mut lock) {
+            match crate::build::export::run(&set, &waiting_dir(&workspace.join(".lake/leap")), &modules, targets.as_deref(), export, &mut lock) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("uncaught exception: {e}");
@@ -4896,11 +4888,7 @@ impl Workspace {
             let set_dir = self.built_set();
             let run_store = run_out.join("artifacts");
             let user_store = crate::build::user_cache::UserCache::open().store().to_path_buf();
-            let waiting = waiting_modules(&run_out);
-            for root in &waiting {
-                let mark = crate::build::of_root(&waiting_dir(&self.state), root, "waits");
-                write_atomic(&mark, b"").unwrap_or_else(|e| fail(&format!("{}: {e}", mark.display())));
-            }
+            let waiting = self.keep_waiting(&run_out, &built_raw);
             let head = base.join("head.jsonl");
             // The set over stock's build starts from the workspace's.
             if set_dir != self.set() || !crate::build::deps::DependencySet::try_update_incremental(
@@ -8144,19 +8132,41 @@ impl Workspace {
         self.over_stock.borrow().as_ref().map_or_else(|| self.set(), |(own, _)| own.path().to_path_buf())
     }
 
-    /// Whether a build left the root `module` waiting for the kernel ([`WaitingRoots`]). The set may have it since.
-    fn waits(&self, module: &str) -> bool { crate::build::of_root(&waiting_dir(&self.state), module, "waits").exists() }
+    /// The modules that the build in `out` left waiting for the kernel ([`WaitingRoots`]), whose imports are kept for what
+    /// takes the workspace's builds as they are ([`crate::build::Waits`]). Those of the modules `built` go.
+    fn keep_waiting(&self, out: &Path, built: &[(String, crate::artifact::Hash)]) -> Vec<String> {
+        let dir = waiting_dir(&self.state);
+        let of = |module: &str| crate::build::of_root(&dir, module, "waits");
+        let status = std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status");
+        let rows = status.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a status row")).filter(|row| row["waiting"] == true);
+        let mut waiting = Vec::new();
+        for row in rows {
+            let module = row["module"].as_str().expect("a status row's module").to_owned();
+            // A root that waits since an earlier build has its imports kept.
+            if let Ok(imports) = serde_json::from_value(row["imports"].clone()) {
+                let root = crate::build::Waits { module: module.clone(), imports };
+                write_atomic(&of(&module), &serde_json::to_vec(&root).expect("a root")).unwrap_or_else(|e| fail(&format!("{}: {e}", of(&module).display())));
+            }
+            waiting.push(module);
+        }
+        if dir.is_dir() {
+            for (module, _) in built { let _ = std::fs::remove_file(of(module)); }
+        }
+        waiting
+    }
 
     /// The position in `imports`, modules outside the toolchain that a file of `plan` imports, of the first that has no build `lean`
     /// would read under `lake env`: leap's in the workspace's set, stock's `.olean` on the search path, or one in a complete set
     /// of its package's modules it imports, or in the baseline the workspace selected. It need not be up to date.
     fn unbuilt_import(&self, plan: &Plan, imports: &[String], cfg: BuildCfg) -> Option<usize> {
         let set = crate::build::deps::DependencySet::is_complete(&self.set()).then(|| load_manifest(&self.set()));
+        let artifacts: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = set.iter().flat_map(|set| &set.modules).map(|(name, hash)| (name.as_str(), *hash)).collect();
+        let waiting = crate::build::Waits::over(&waiting_dir(&self.state), |module| artifacts.get(module).copied());
         let search_path = plan_olean_search_path(Some(plan), None);
         // One of all the plan's dependencies.
         let mut baseline = None;
         imports.iter().position(|import| {
-            if set.as_ref().is_some_and(|set| set.names().any(|name| name == import)) || self.waits(import) { return false; }
+            if artifacts.contains_key(import.as_str()) || waiting.iter().any(|root| root.module == *import) { return false; }
             if crate::build::lsp_env::find_olean(import, &search_path, &[]).is_some_and(|olean| olean.is_file()) { return false; }
             if !plan.modules.iter().any(|m| m.name == *import && m.package != plan.root) { return true; }
             if let Some(set) = baseline.get_or_insert_with(|| self.baseline_set(plan).map(|dir| load_manifest(&dir))) {
@@ -12019,14 +12029,6 @@ fn built_modules(out: &Path) -> Vec<(String, crate::artifact::Hash)> {
         }
         let hash = crate::artifact::of_hex(row["artifact"].as_str()?).expect("an artifact hash");
         Some((row["module"].as_str().expect("a status row's module").to_owned(), hash))
-    }).collect()
-}
-
-/// The modules that the build in `out` left waiting for the kernel ([`WaitingRoots`]).
-fn waiting_modules(out: &Path) -> Vec<String> {
-    std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status").lines().filter_map(|l| {
-        let row: serde_json::Value = serde_json::from_str(l).expect("a status row");
-        (row["waiting"] == true).then(|| row["module"].as_str().expect("a status row's module").to_owned())
     }).collect()
 }
 
