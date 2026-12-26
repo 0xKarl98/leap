@@ -8425,3 +8425,36 @@ run_cmd do
         output_text(&out6),
     );
 }
+
+/// `lean --server` finds the imports of a file outside any Lake project in the project of its own directory, or else through
+/// `LEAN_PATH`, as Lean's does (#1053).
+#[test]
+fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() {
+    use std::fs;
+    let fixture = Project::temporary("lsp_outside_files");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin");
+    let shims = root.join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    std::os::unix::fs::symlink(&leap, shims.join("lean")).unwrap();
+    for (name, lean) in [("stock", stock.join("lean")), ("leap", shims.join("lean"))] {
+        let (project, outside) = (root.join(name).join("project"), root.join(name).join("outside"));
+        fs::create_dir_all(project.join("Lib")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for dir in [&project, &outside] {
+            fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+        }
+        fs::write(project.join("lakefile.toml"), "name = \"project\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n").unwrap();
+        fs::write(project.join("Lib/Basic.lean"), "def value := 7\n").unwrap();
+        fs::write(project.join("Lib.lean"), "import Lib.Basic\n").unwrap();
+        let run = |command: &mut Command| {
+            if name == "leap" { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
+            let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
+                .env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+            assert!(out.status.success(), "{name}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        };
+        run(Command::new(if name == "leap" { leap.clone() } else { stock.join("lake") }).current_dir(&project).arg("build"));
+        run(Command::new("python3").args(["-B", "tests/fixtures/lsp_outside_files.py"]).arg(lean).arg(&project).arg(&outside));
+    }
+}

@@ -10795,7 +10795,7 @@ pub(crate) fn lsp_workspace_modules(
     lake_mode: bool,
 ) -> (Vec<crate::lsp::refs::WorkspaceModuleInfo>, Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(base) = try_toolchain_set() else { return (Vec::new(), Vec::new(), Vec::new()) };
-    let Some(dir) = find_lake_workspace(file).or_else(|| if lake_mode { find_lake_workspace(workspace_dir) } else { None }) else {
+    let Some(dir) = lsp_workspace(file, workspace_dir, lake_mode) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
     let dir = clean_lexical_path(&dir);
@@ -12778,6 +12778,25 @@ fn find_lake_workspace(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The Lake workspace whose modules the document `file` of a language server can import: the one around the file, that of
+/// the client's folder `client_dir` for `lake serve`, or that of the server's own directory, in which Lean's server runs
+/// `lake setup-file` for any file. Where Lake finds none, Lean takes `LEAN_PATH` as it is.
+fn lsp_workspace(file: &Path, client_dir: &Path, lake_mode: bool) -> Option<PathBuf> {
+    find_lake_workspace(file)
+        .or_else(|| if lake_mode { find_lake_workspace(client_dir) } else { None })
+        .or_else(|| std::env::current_dir().ok().filter(|dir| has_lakefile(dir)))
+        .or_else(|| workspace_of_lean_path(&std::env::var("LEAN_PATH").ok()?))
+}
+
+/// The Lake workspace that the directories of `lean_path` belong to, as `lake env` sets `LEAN_PATH`: the one that has
+/// others of them as its packages, else that of the last one.
+fn workspace_of_lean_path(lean_path: &str) -> Option<PathBuf> {
+    let packages: Vec<PathBuf> = lean_path.split(':')
+        .filter_map(|dir| clean_lexical_path(Path::new(dir)).to_str()?.strip_suffix("/.lake/build/lib/lean").map(PathBuf::from)).collect();
+    let around = |package: &PathBuf| Some(PathBuf::from(package.to_str()?.rsplit_once("/.lake/packages/")?.0));
+    packages.iter().filter_map(around).chain(packages.iter().rev().cloned()).find(|dir| has_lakefile(dir))
+}
+
 fn valid_set_modules(dir: &Path) -> Option<rustc_hash::FxHashSet<String>> {
     let _reader = crate::build::deps::acquire_reader_lease(dir);
     let _update = crate::build::deps::lock_update(dir, false);
@@ -13391,9 +13410,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         }
     };
 
-    let ws_root = find_lake_workspace(&file_path)
-        .or_else(|| if lake_mode { find_lake_workspace(workspace_dir) } else { None });
-    let Some(ws_dir) = ws_root else {
+    let Some(ws_dir) = lsp_workspace(&file_path, workspace_dir, lake_mode) else {
         return LspWorkspaceSetup {
             toolchain_dir: base_toolchain.clone(),
             set_dir: base_toolchain,
