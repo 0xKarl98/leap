@@ -19,6 +19,7 @@ pub(super) fn obtain(base: &Hash, offline: bool) -> Result<PathBuf, String> {
     let entry = &meta["executableKits"][patch];
     let sum = entry["sha256"].as_str().ok_or(missing)?;
     let abi = entry["abi"].as_str().ok_or(missing)?;
+    let loaders = entry["loaders"].as_str().ok_or(missing)?;
     if sum.len() != 64
         || !sum.bytes().all(|b| b.is_ascii_hexdigit())
         || meta["toolchain"] != TOOLCHAIN
@@ -49,12 +50,16 @@ pub(super) fn obtain(base: &Hash, offline: bool) -> Result<PathBuf, String> {
             return Err(format!("native kit {key} mismatch"));
         }
     }
-    if record["patch"] != patch || record["abi"] != abi {
+    if record["patch"] != patch || record["abi"] != abi || record["loaders"] != loaders {
         return Err(format!("native kit does not match Lean {patch}"));
     }
     let table = std::fs::read(kit.join("abi.tsv")).map_err(|_| missing)?;
     if abi != format!("{:x}", Sha256::digest(&table)) {
         return Err("native ABI record is damaged".into());
+    }
+    let loaders_table = std::fs::read(kit.join("loaders.tsv")).map_err(|_| missing)?;
+    if loaders != format!("{:x}", Sha256::digest(&loaders_table)) {
+        return Err("native runtime-loader record is damaged".into());
     }
     Ok(kit)
 }

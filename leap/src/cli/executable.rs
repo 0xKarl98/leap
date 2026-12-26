@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LOADERS: &[&str] = &[
-    "lean_compacted_region_free",
-    "lean_compacted_region_save",
-    "lean_compacted_region_read",
     "lean_load_dynlib",
     "lean_load_plugin",
     "lean_dynlib_load",
@@ -40,16 +37,14 @@ struct Differences {
     initializers: FxHashMap<String, String>,
 }
 
-fn mismatches(kit: &Path) -> Result<Differences, String> {
-    let path = kit.join("abi.tsv");
-    let records = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bad = Differences::default();
+fn parse_table(bytes: &[u8], label: &Path, bad: &mut Differences) -> Result<(), String> {
+    let records = std::str::from_utf8(bytes).map_err(|e| format!("{}: {e}", label.display()))?;
     for row in records.lines() {
         let mut fields = row.split('\t');
         let (Some(owner), Some(symbol), Some(reason), None) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
-            return Err(format!("invalid native ABI record in {}", path.display()));
+            return Err(format!("invalid native ABI record in {}", label.display()));
         };
         if reason == "module-init" {
             bad.initializers.insert(
@@ -57,14 +52,35 @@ fn mismatches(kit: &Path) -> Result<Differences, String> {
                 format!("{owner} has different initializers from stock Lean"),
             );
         }
-        bad.symbols.insert(
-            symbol.to_owned(),
-            format!("{owner}: {symbol} differs from stock Lean ({reason})"),
-        );
+        let message = if reason == "runtime-loader" {
+            format!("{owner}: {symbol} may load modules at run time")
+        } else {
+            format!("{owner}: {symbol} differs from stock Lean ({reason})")
+        };
+        bad.symbols.entry(symbol.to_owned()).or_insert(message);
     }
+    Ok(())
+}
+
+fn parse_mismatches(
+    abi_bytes: &[u8],
+    abi_label: &Path,
+    loaders_bytes: &[u8],
+    loaders_label: &Path,
+) -> Result<Differences, String> {
+    let mut bad = Differences::default();
+    parse_table(abi_bytes, abi_label, &mut bad)?;
+    parse_table(loaders_bytes, loaders_label, &mut bad)?;
     Ok(bad)
 }
 
+fn mismatches(kit: &Path) -> Result<Differences, String> {
+    let abi_path = kit.join("abi.tsv");
+    let abi_bytes = std::fs::read(&abi_path).map_err(|e| format!("{}: {e}", abi_path.display()))?;
+    let loaders_path = kit.join("loaders.tsv");
+    let loaders_bytes = std::fs::read(&loaders_path).map_err(|e| format!("{}: {e}", loaders_path.display()))?;
+    parse_mismatches(&abi_bytes, &abi_path, &loaders_bytes, &loaders_path)
+}
 fn check_symbols(output: &str, bad: &BTreeMap<String, String>) -> Option<String> {
     for line in output.lines() {
         let name = line.split_once('@').map_or(line, |(name, _)| name);
@@ -174,17 +190,78 @@ pub(crate) fn check_inputs(path: &Path) {
 
 // Both lists are in import order. A module initializer calls the initializers
 // of its direct imports, even when no declaration in the import is referenced.
-fn propagate(ws: &Workspace, plan: &Plan, reasons: &mut FxHashMap<String, String>) {
+fn propagate_initializers(
+    ws: &Workspace,
+    plan: &Plan,
+    all_initializers: &mut FxHashMap<String, String>,
+    rt_initializers: &mut FxHashMap<String, String>,
+) {
+    if all_initializers.is_empty() {
+        return;
+    }
     for m in &super::load_set(&ws.base).modules {
-        if let Some(reason) = m.header.direct.iter().find_map(|i| reasons.get(&i.module).cloned()) {
-            reasons.entry(m.header.module.clone()).or_insert(reason);
+        let mut init_all = None;
+        let mut init_rt = None;
+        for imp in &m.header.direct {
+            if init_all.is_none() {
+                init_all = all_initializers.get(&imp.module).cloned();
+            }
+            if !imp.meta && init_rt.is_none() {
+                init_rt = rt_initializers.get(&imp.module).cloned();
+            }
+        }
+        if let Some(r) = init_all {
+            all_initializers.entry(m.header.module.clone()).or_insert(r);
+        }
+        if let Some(r) = init_rt {
+            rt_initializers.entry(m.header.module.clone()).or_insert(r);
         }
     }
     for m in &plan.modules {
-        if let Some(reason) = m.imports.iter().find_map(|i| reasons.get(&i.module).cloned()) {
-            reasons.entry(m.name.clone()).or_insert(reason);
+        let mut init_all = None;
+        let mut init_rt = None;
+        for imp in &m.imports {
+            if init_all.is_none() {
+                init_all = all_initializers.get(&imp.module).cloned();
+            }
+            if !imp.is_meta && init_rt.is_none() {
+                init_rt = rt_initializers.get(&imp.module).cloned();
+            }
+        }
+        if let Some(r) = init_all {
+            all_initializers.entry(m.name.clone()).or_insert(r);
+        }
+        if let Some(r) = init_rt {
+            rt_initializers.entry(m.name.clone()).or_insert(r);
         }
     }
+}
+
+/// Workspace modules reachable from `root` at runtime: for a `module` root, follow only
+/// non-`meta` imports (matching `EmitC.lean`'s runtime initialization phase); for a legacy
+/// non-`module` root, follow all imports.
+fn runtime_workspace_closure<'a>(plan: &'a Plan, root: &str, runtime_only: bool) -> rustc_hash::FxHashSet<&'a str> {
+    let by_name: FxHashMap<&str, &crate::build::plan::Module> =
+        plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
+    let mut needed = rustc_hash::FxHashSet::default();
+    let Some(&root_mod) = by_name.get(root) else {
+        return needed;
+    };
+    let mut stack = vec![root_mod];
+    needed.insert(root_mod.name.as_str());
+    while let Some(m) = stack.pop() {
+        for imp in &m.imports {
+            if runtime_only && imp.is_meta {
+                continue;
+            }
+            if let Some(&dep) = by_name.get(imp.module.as_str())
+                && needed.insert(dep.name.as_str())
+            {
+                stack.push(dep);
+            }
+        }
+    }
+    needed
 }
 
 pub(super) struct Programs {
@@ -228,64 +305,65 @@ impl Programs {
             refused: FxHashMap::default(),
             kit: None,
         };
-        let mut reasons = FxHashMap::default();
-        for name in ["Lean.CompactedRegion", "Lean.LoadDynlib"] {
-            reasons.insert(
-                name.to_owned(),
-                format!("imports {name}, which may load modules at run time"),
-            );
-        }
-        propagate(ws, plan, &mut reasons);
-        let mut eligible = Vec::new();
-        for root in roots {
-            if let Some(reason) = reasons.get(root) {
-                this.refused.insert(root.clone(), reason.clone());
-            } else {
-                eligible.push(root.clone());
-            }
-        }
-        if eligible.is_empty() {
+        if roots.is_empty() {
             return this;
         }
         let base = load_manifest(&ws.base).key();
         let kit = match kit::obtain(&base, cfg.no_cache || check) {
             Ok(kit) => kit,
             Err(reason) => {
-                for root in eligible {
-                    this.refused.insert(root, reason.clone());
+                for root in roots {
+                    this.refused.insert(root.clone(), reason.clone());
                 }
                 return this;
             }
         };
         let Differences {
             symbols,
-            mut initializers,
+            initializers: base_initializers,
         } = mismatches(&kit).unwrap_or_else(|e| fail(&e));
         this.symbols = symbols;
-        if !initializers.is_empty() {
-            propagate(ws, plan, &mut initializers);
-        }
+        let mut all_initializers = base_initializers.clone();
+        let mut rt_initializers = base_initializers;
+        propagate_initializers(ws, plan, &mut all_initializers, &mut rt_initializers);
+
+        let is_module_root: FxHashMap<&str, bool> = plan
+            .modules
+            .iter()
+            .map(|m| (m.name.as_str(), m.module))
+            .collect();
         let mut selected = rustc_hash::FxHashSet::default();
-        for root in eligible {
-            if let Some(reason) = initializers.get(&root) {
-                this.refused.insert(root, reason.clone());
+        let mut eligible_roots = Vec::new();
+        for root in roots {
+            let runtime_only = is_module_root.get(root.as_str()).copied().unwrap_or(false);
+            let initializers = if runtime_only {
+                &rt_initializers
+            } else {
+                &all_initializers
+            };
+            if let Some(reason) = initializers.get(root) {
+                this.refused.insert(root.clone(), reason.clone());
                 continue;
             }
-            let needed = transitive_module_closure(plan, std::slice::from_ref(&root));
+            let needed = runtime_workspace_closure(plan, root, runtime_only);
             if needed.is_empty() {
-                this.refused.insert(root, "no current native build plan".into());
+                this.refused.insert(root.clone(), "no current native build plan".into());
                 continue;
             }
             selected.extend(needed.iter().copied());
+            eligible_roots.push(root.clone());
             let mut names: Vec<_> = needed.into_iter().map(str::to_owned).collect();
             names.sort_unstable();
-            this.closures.insert(root, names);
+            this.closures.insert(root.clone(), names);
         }
-        let settings = plan.settings_for(&selected);
-        for m in plan.modules.iter().filter(|m| selected.contains(m.name.as_str())) {
+        // Compute compile-input hashes over the full transitive closure (including `meta` imports)
+        // so edits to compile-time macro dependencies invalidate C slots for runtime modules.
+        let full_closure = transitive_module_closure(plan, &eligible_roots);
+        let settings = plan.settings_for(&full_closure);
+        let mut all_inputs: FxHashMap<String, Hash> = FxHashMap::default();
+        for m in plan.modules.iter().filter(|m| full_closure.contains(m.name.as_str())) {
             let path = ws.dir.join(&m.file);
             let source = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-            this.sources.insert(m.name.clone(), (path, blake3::hash(&source)));
             let key = UserCache::module_key_with_natives(
                 &base,
                 &m.name,
@@ -296,11 +374,15 @@ impl Programs {
             let imports: Vec<_> = m
                 .imports
                 .iter()
-                .filter_map(|i| this.slots.get(&i.module).map(|s| s.inputs))
+                .filter_map(|i| all_inputs.get(&i.module).copied())
                 .collect();
             let inputs = UserCache::key(&key, &imports);
-            this.slots
-                .insert(m.name.clone(), Slot::new(&dir.join("sources"), &m.name, inputs));
+            all_inputs.insert(m.name.clone(), inputs);
+            if selected.contains(m.name.as_str()) {
+                this.sources.insert(m.name.clone(), (path, blake3::hash(&source)));
+                this.slots
+                    .insert(m.name.clone(), Slot::new(&dir.join("sources"), &m.name, inputs));
+            }
         }
         this.kit = Some(kit);
         this
@@ -464,6 +546,21 @@ mod tests {
         for name in LOADERS {
             assert!(check_symbols(&format!("{name}@LEAN"), &bad).unwrap().contains(name));
         }
-        assert_eq!(check_symbols("l_Lib_f2\nlean_dynlib_get_other\n", &bad), None);
+        assert_eq!(check_symbols("l_Lib_f2\nlean_dynlib_get_other\nlean_compacted_region_read\n", &bad), None);
+    }
+
+    #[test]
+    fn parse_mismatches_merges_abi_and_runtime_loaders() {
+        let abi = b"Lean.Foo\tl_Lean_Foo_bar\tsignature\n";
+        let loaders = b"Lean.Environment\tl_Lean_importModules\truntime-loader\nLean.Foo\tl_Lean_Foo_bar\truntime-loader\n";
+        let diff = parse_mismatches(abi, Path::new("abi.tsv"), loaders, Path::new("loaders.tsv")).unwrap();
+        assert_eq!(
+            diff.symbols.get("l_Lean_Foo_bar").map(String::as_str),
+            Some("Lean.Foo: l_Lean_Foo_bar differs from stock Lean (signature)")
+        );
+        assert_eq!(
+            diff.symbols.get("l_Lean_importModules").map(String::as_str),
+            Some("Lean.Environment: l_Lean_importModules may load modules at run time")
+        );
     }
 }
