@@ -383,3 +383,15 @@ run_cmd do
     logInfo m!"in A: {← found}"
   if ← found then throwError "after A"
   withNamespace `A do if ← found then throwError "in the second A"
+
+/-! The section that such a command goes back to is open once: nothing of it is left after its end. -/
+section
+attribute [local instance] one
+run_cmd do
+  let s ← get
+  elabCommand (← `(end))
+  set { s with scopes := s.scopes.map fun (sc : Scope) => { sc with isNoncomputable := true } }
+end
+run_cmd do
+  withNamespace `A do elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+  if ← liftTermElabM do return (← Meta.trySynthInstance (mkConst `Mark)) matches .some _ then throwError "after A"

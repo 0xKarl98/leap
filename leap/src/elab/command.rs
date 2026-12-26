@@ -3779,10 +3779,10 @@ impl<C: Core> Elab<C> {
 
     /// The parser view and the native elaborator's local simp scopes following the scopes a Lean command left,
     /// now the native ones, its environment's scoped entries already pushed and popped with them (`pushScope`,
-    /// `popScopes`, `activateScoped`): the scopes it closed and opened.
-    pub(crate) fn follow_lean_scopes(&mut self) {
+    /// `popScopes`, `activateScoped`): the scopes it closed and opened. `sees` tells the layers of that environment.
+    pub(crate) fn follow_lean_scopes(&mut self, sees: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) {
         let len = self.command.scopes.len();
-        let (old, new) = self.environment_scopes.now_and_for(len);
+        let (old, new) = self.environment_scopes.now_and_for(len, sees);
         if old == new {
             return;
         }

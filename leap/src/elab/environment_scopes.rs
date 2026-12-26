@@ -71,9 +71,10 @@ impl EnvironmentScopes {
         self.changes.mark() == 0
     }
 
-    /// How many scopes are open, and how many are when the command has `len`.
-    pub(super) fn now_and_for(&self, len: usize) -> (usize, usize) {
-        let now = self.openings(&|_| None);
+    /// How many scopes are open in an environment that sees the layers for which `sees` holds, and how many are when the
+    /// command has `len`.
+    pub(super) fn now_and_for(&self, len: usize, sees: &dyn Fn(RecordLayer) -> Option<bool>) -> (usize, usize) {
+        let now = self.openings(sees);
         (now.open.len(), len.saturating_add_signed(now.lifted))
     }
 
@@ -122,17 +123,17 @@ mod tests {
         s.settle();
         s.on_own_state = true;
         s.push(2, 3);
-        assert_eq!(s.now_and_for(1), (2, 2));
+        assert_eq!(s.now_and_for(1, &|_| None), (2, 2));
         s.select_layers(&|l| (l == 3).then_some(false));
-        assert_eq!(s.now_and_for(1), (1, 1));
+        assert_eq!(s.now_and_for(1, &|_| None), (1, 1));
         s.select_layers(&|l| (l == 3).then_some(true));
-        assert_eq!(s.now_and_for(1), (2, 2));
+        assert_eq!(s.now_and_for(1, &|_| None), (2, 2));
         let mark = s.mark();
         s.push(3, 4);
         s.truncate(mark);
-        assert_eq!(s.now_and_for(1), (2, 2));
+        assert_eq!(s.now_and_for(1, &|_| None), (2, 2));
         for _ in 0..4 { s.pop(None, MODULE_LAYER); }
-        assert_eq!(s.now_and_for(1), (0, 0));
+        assert_eq!(s.now_and_for(1, &|_| None), (0, 0));
     }
 
     #[test]

@@ -4012,7 +4012,8 @@ impl<C: Core> Meta<C> {
                 // A command of the file's: the scopes it leaves are the parser's. Commands Lean code runs leave
                 // theirs to their caller.
                 if rt.host.forward_depth == 0 {
-                    rt.elab().follow_lean_scopes();
+                    let seen: FxHashMap<_, _> = env::layers_seen_by(rt, env1).into_iter().flatten().collect();
+                    rt.elab().follow_lean_scopes(&|layer| seen.get(&layer).copied());
                 }
             }
         }
