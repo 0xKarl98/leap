@@ -29,7 +29,8 @@ def write_imports(value: int) -> None:
 
 
 def start() -> LspClient:
-    client = LspClient([LEAN, "--server"], ROOT, dict(os.environ))
+    # Each file has a dependency set of its own to prepare, all at the same time.
+    client = LspClient([LEAN, "--server"], ROOT, dict(os.environ), timeout=900)
     client.start()
     client.initialize(ROOT.as_uri())
     return client
