@@ -15,6 +15,10 @@
 //! `(modIdx, moduleDataOrder)` order. Outside the public scope, a terminal wildcard with simple
 //! domains needs only the eligibility checks. Other declarations run Lean's `addConstImportData`
 //! and `addImport`. Lean's `extractKeys` / `dropKeys` and `getMatch` process the growing tree.
+//!
+//! Because Stage 2 only runs `addImport` on the buckets a query needs (unlike stock, which scans
+//! every imported constant on the first query), import failures are logged lazily per materialized
+//! bucket rather than all up front on the first call.
 #![forbid(unsafe_code)]
 
 use super::MetaHost;
@@ -308,18 +312,17 @@ impl BucketStore {
     }
 }
 
-/// The imported search index belongs to the retained environment header.
-pub(super) struct LibrarySearchCache {
+/// Stage 1 + Stage 2 imported search index shared by `LibrarySearch` and `Rewrites`.
+struct SearchIndex {
     header: Obj<lean::EnvironmentHeader>,
     module_data_len: usize,
     mod_meta: Vec<ModOrderMeta>,
     buckets: BucketStore,
     matches: Matches,
     context: Option<ImportContext>,
-    stars: Stars,
 }
 
-impl LibrarySearchCache {
+impl SearchIndex {
     fn empty(header: Obj<lean::EnvironmentHeader>, module_data_len: usize) -> Self {
         Self {
             header,
@@ -328,31 +331,30 @@ impl LibrarySearchCache {
             buckets: BucketStore::default(),
             matches: Matches::default(),
             context: None,
-            stars: Stars::default(),
         }
     }
 }
 
-/// The imported rewrite-lemma search index (`Lean.Meta.Rewrites`) belongs to the retained environment header.
-pub(super) struct RewritesCache {
-    header: Obj<lean::EnvironmentHeader>,
-    module_data_len: usize,
-    mod_meta: Vec<ModOrderMeta>,
-    buckets: BucketStore,
-    matches: Matches,
-    context: Option<ImportContext>,
+/// The imported search index belongs to the retained environment header.
+pub(super) struct LibrarySearchCache {
+    index: SearchIndex,
+    stars: Stars,
 }
 
-impl RewritesCache {
-    fn empty(header: Obj<lean::EnvironmentHeader>, module_data_len: usize) -> Self {
-        Self {
-            header,
-            module_data_len,
-            mod_meta: Vec::with_capacity(module_data_len),
-            buckets: BucketStore::default(),
-            matches: Matches::default(),
-            context: None,
-        }
+/// The imported rewrite-lemma search index (`Lean.Meta.Rewrites`) belongs to the retained environment header.
+pub(super) struct RewritesCache(SearchIndex);
+
+fn index_ref<C: Core>(rt: &Rt<H<C>>, kind: SearchKind) -> &SearchIndex {
+    match kind {
+        SearchKind::LibrarySearch => &rt.host.exts.library_search.as_ref().expect("import index").index,
+        SearchKind::Rewrites => &rt.host.exts.rewrites.as_ref().expect("rewrites index").0,
+    }
+}
+
+fn index_mut<C: Core>(rt: &mut Rt<H<C>>, kind: SearchKind) -> &mut SearchIndex {
+    match kind {
+        SearchKind::LibrarySearch => &mut rt.host.exts.library_search.as_mut().expect("import index").index,
+        SearchKind::Rewrites => &mut rt.host.exts.rewrites.as_mut().expect("rewrites index").0,
     }
 }
 
@@ -1822,6 +1824,8 @@ fn classify_constant_type<B: StaticExpr>(
 /// only constants whose reduced body is `Eq _ lhs rhs` or `Iff lhs rhs` produce entries
 /// (indexing `lhs` for forward and `rhs` for backward). Non-`Eq`/`Iff` rigid heads,
 /// telescope variables, sorts, and literals cannot reduce to `Eq`/`Iff` under `withReducible`.
+/// Sides headed by a bound variable land in `root_star` and are never materialized for `Rewrites`,
+/// because `Rewrites.droppedKeys` removes `[.star]`.
 fn classify_rewrites_constant_type<B: StaticExpr>(
     b: &mut B,
     buckets: &mut BucketStore,
@@ -1856,26 +1860,47 @@ fn classify_rewrites_constant_type<B: StaticExpr>(
     }
 }
 
+fn classify_for_kind<B: StaticExpr>(
+    kind: SearchKind,
+    b: &mut B,
+    buckets: &mut BucketStore,
+    entry: BucketEntry,
+    ty: B::Id,
+    pi_doms: &mut Vec<B::Id>,
+    scratch: &mut Vec<B::Id>,
+    sub_scratch: &mut Vec<B::Id>,
+) {
+    match kind {
+        SearchKind::LibrarySearch => classify_constant_type(b, buckets, entry, ty, pi_doms, scratch),
+        SearchKind::Rewrites => classify_rewrites_constant_type(b, buckets, entry, ty, pi_doms, scratch, sub_scratch),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stage 1 builder: scans `env.header.moduleData` once per imported header
 // ---------------------------------------------------------------------------
 
 fn ensure_stage1<C: Core>(
     rt: &mut Rt<H<C>>,
+    kind: SearchKind,
     header: Ref<'_, lean::EnvironmentHeader>,
 ) -> R<()> {
     let module_data = header.module_data();
     let n_mods = module_data.len();
-    if let Some(cache) = &rt.host.exts.library_search
-        && cache.header.borrow().same(header)
-        && cache.module_data_len == n_mods
+    let cached = match kind {
+        SearchKind::LibrarySearch => rt.host.exts.library_search.as_ref().map(|c| &c.index),
+        SearchKind::Rewrites => rt.host.exts.rewrites.as_ref().map(|c| &c.0),
+    };
+    if let Some(index) = cached
+        && index.header.borrow().same(header)
+        && index.module_data_len == n_mods
     {
         return Ok(());
     }
 
     let is_module_env = header.is_module();
     let eff_modules = header.modules();
-    let mut cache = LibrarySearchCache::empty(header.to_owned(), n_mods);
+    let mut index = SearchIndex::empty(header.to_owned(), n_mods);
 
     // A module imported for its IR alone (`hasData` false) has the `.ir` part as its `ModuleData`, which has no
     // constants: Lean's scan finds none in it.
@@ -1895,173 +1920,6 @@ fn ensure_stage1<C: Core>(
     let mut caches = Stage1Caches::default();
     let mut sec_pi_doms: Vec<u32> = Vec::new();
     let mut sec_scratch: Vec<u32> = Vec::new();
-    let mut store_pi_doms: Vec<Expr> = Vec::new();
-    let mut store_scratch: Vec<Expr> = Vec::new();
-    let mut lean_name_cache: FxHashMap<usize, Option<Name>> = FxHashMap::default();
-
-    for (mod_idx, info) in mod_infos.into_iter().enumerate() {
-        let mod_idx_u32 = mod_idx as u32;
-        let Some((k_info, import_all)) = info else {
-            cache.mod_meta.push(ModOrderMeta::Olean);
-            continue;
-        };
-        if let Some((module, private)) = k_info {
-            cache.mod_meta.push(if private {
-                ModOrderMeta::Private { module, ranks: None }
-            } else {
-                ModOrderMeta::Public
-            });
-            let meta = &rt.host.elab_ref().m;
-            let forms = meta.module_part_forms(module, private);
-            let st = meta.st_ref();
-            let env = meta.env();
-            let info = meta.info();
-            let mut cur_mapped: Option<(u32, FxHashMap<u32, Option<Name>>)> = None;
-            for (env_idx, is_axiom) in forms {
-                let name = env.name_at(env_idx);
-                if is_blacklisted_native(&st.names, &wk, name, is_module_env, import_all)
-                    || info.aux_recursors.contains(&name)
-                    || info.no_confusion.contains(&name)
-                    || info.matchers.contains_key(&name)
-                {
-                    continue;
-                }
-                let entry = BucketEntry::env(mod_idx_u32, env_idx, is_axiom);
-                match env.unmaterialized_source(env_idx) {
-                    Some((mapped_mod, row)) => {
-                        let sec = env.mapped_module(mapped_mod).section();
-                        let (ty_node, flags) = sec.const_type_and_flags(row as usize);
-                        if (flags & (1 << 8)) != 0 || (!is_axiom && (flags & 0xff) == 7) {
-                            continue;
-                        }
-                        if cur_mapped.as_ref().is_none_or(|(m, _)| *m != mapped_mod) {
-                            cur_mapped = Some((mapped_mod, FxHashMap::default()));
-                        }
-                        let name_cache = &mut cur_mapped.as_mut().unwrap().1;
-                        let mut backend = SectionExpr {
-                            sec,
-                            st,
-                            env,
-                            info,
-                            wk: &wk,
-                            caches: &mut caches,
-                            name_cache,
-                        };
-                        classify_constant_type(
-                            &mut backend,
-                            &mut cache.buckets,
-                            entry,
-                            ty_node,
-                            &mut sec_pi_doms,
-                            &mut sec_scratch,
-                        );
-                    }
-                    None => {
-                        let c = env.at(st, env_idx);
-                        if c.unsafe_ || (!is_axiom && matches!(c.kind, Kind::Rec { .. })) {
-                            continue;
-                        }
-                        let mut backend = StoreExpr {
-                            st,
-                            env,
-                            info,
-                            wk: &wk,
-                            caches: &mut caches,
-                        };
-                        classify_constant_type(
-                            &mut backend,
-                            &mut cache.buckets,
-                            entry,
-                            c.ty,
-                            &mut store_pi_doms,
-                            &mut store_scratch,
-                        );
-                    }
-                }
-            }
-        } else {
-            cache.mod_meta.push(ModOrderMeta::Olean);
-            let mdata = module_data.get(mod_idx).expect("module_data index");
-            let consts = mdata.constants();
-            let mut lean_pi_doms: Vec<Ref<'_, lean::Expr>> = Vec::new();
-            let mut lean_scratch: Vec<Ref<'_, lean::Expr>> = Vec::new();
-            for pos in 0..consts.len() {
-                let cinfo = consts.get(pos).expect("mdata.constants index");
-                let (cval, is_unsafe, is_rec) = match cinfo.view() {
-                    ConstantInfoView::AxiomInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
-                    ConstantInfoView::DefnInfo(v) => {
-                        (v.val().to_constant_val(), v.val().safety() == 0, false)
-                    }
-                    ConstantInfoView::ThmInfo(v) => (v.val().to_constant_val(), false, false),
-                    ConstantInfoView::OpaqueInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
-                    ConstantInfoView::QuotInfo(v) => (v.val().to_constant_val(), false, false),
-                    ConstantInfoView::InductInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
-                    ConstantInfoView::CtorInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
-                    ConstantInfoView::RecInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), true),
-                };
-                if is_unsafe || is_rec {
-                    continue;
-                }
-                let cname = cval.name();
-                if is_blacklisted_lean(cname, is_module_env, import_all) {
-                    continue;
-                }
-                let entry = BucketEntry::olean(mod_idx_u32, pos);
-                let mut backend = OleanExpr {
-                    rt,
-                    wk: &wk,
-                    caches: &mut caches,
-                    name_cache: &mut lean_name_cache,
-                    _marker: std::marker::PhantomData,
-                };
-                classify_constant_type(
-                    &mut backend,
-                    &mut cache.buckets,
-                    entry,
-                    cval.type_(),
-                    &mut lean_pi_doms,
-                    &mut lean_scratch,
-                );
-            }
-        }
-    }
-
-    rt.host.exts.library_search = Some(cache);
-    Ok(())
-}
-
-fn ensure_rewrites_stage1<C: Core>(
-    rt: &mut Rt<H<C>>,
-    header: Ref<'_, lean::EnvironmentHeader>,
-) -> R<()> {
-    let module_data = header.module_data();
-    let n_mods = module_data.len();
-    if let Some(cache) = &rt.host.exts.rewrites
-        && cache.header.borrow().same(header)
-        && cache.module_data_len == n_mods
-    {
-        return Ok(());
-    }
-
-    let eff_modules = header.modules();
-    let mut cache = RewritesCache::empty(header.to_owned(), n_mods);
-
-    let mut mod_infos: Vec<Option<Option<(Name, bool)>>> = Vec::with_capacity(n_mods);
-    for mod_idx in 0..n_mods {
-        let eff = eff_modules.get(mod_idx).expect("an effective import per module");
-        if !eff.has_data() {
-            mod_infos.push(None);
-            continue;
-        }
-        let mdata = module_data.get(mod_idx).expect("module_data index");
-        let k_info = super::env::module_data_info(rt, mdata);
-        mod_infos.push(Some(k_info));
-    }
-
-    let wk = WellKnown::lookup(&rt.host.elab_ref().m.st_ref().names);
-    let mut caches = Stage1Caches::default();
-    let mut sec_pi_doms: Vec<u32> = Vec::new();
-    let mut sec_scratch: Vec<u32> = Vec::new();
     let mut sec_sub_scratch: Vec<u32> = Vec::new();
     let mut store_pi_doms: Vec<Expr> = Vec::new();
     let mut store_scratch: Vec<Expr> = Vec::new();
@@ -2070,12 +1928,12 @@ fn ensure_rewrites_stage1<C: Core>(
 
     for (mod_idx, info) in mod_infos.into_iter().enumerate() {
         let mod_idx_u32 = mod_idx as u32;
-        let Some(k_info) = info else {
-            cache.mod_meta.push(ModOrderMeta::Olean);
+        let Some((k_info, import_all)) = info else {
+            index.mod_meta.push(ModOrderMeta::Olean);
             continue;
         };
         if let Some((module, private)) = k_info {
-            cache.mod_meta.push(if private {
+            index.mod_meta.push(if private {
                 ModOrderMeta::Private { module, ranks: None }
             } else {
                 ModOrderMeta::Public
@@ -2088,7 +1946,13 @@ fn ensure_rewrites_stage1<C: Core>(
             let mut cur_mapped: Option<(u32, FxHashMap<u32, Option<Name>>)> = None;
             for (env_idx, is_axiom) in forms {
                 let name = env.name_at(env_idx);
-                if is_rewrites_blacklisted_native(&st.names, name)
+                let blacklisted = match kind {
+                    SearchKind::LibrarySearch => {
+                        is_blacklisted_native(&st.names, &wk, name, is_module_env, import_all)
+                    }
+                    SearchKind::Rewrites => is_rewrites_blacklisted_native(&st.names, name),
+                };
+                if blacklisted
                     || info.aux_recursors.contains(&name)
                     || info.no_confusion.contains(&name)
                     || info.matchers.contains_key(&name)
@@ -2116,9 +1980,10 @@ fn ensure_rewrites_stage1<C: Core>(
                             caches: &mut caches,
                             name_cache,
                         };
-                        classify_rewrites_constant_type(
+                        classify_for_kind(
+                            kind,
                             &mut backend,
-                            &mut cache.buckets,
+                            &mut index.buckets,
                             entry,
                             ty_node,
                             &mut sec_pi_doms,
@@ -2138,9 +2003,10 @@ fn ensure_rewrites_stage1<C: Core>(
                             wk: &wk,
                             caches: &mut caches,
                         };
-                        classify_rewrites_constant_type(
+                        classify_for_kind(
+                            kind,
                             &mut backend,
-                            &mut cache.buckets,
+                            &mut index.buckets,
                             entry,
                             c.ty,
                             &mut store_pi_doms,
@@ -2151,7 +2017,7 @@ fn ensure_rewrites_stage1<C: Core>(
                 }
             }
         } else {
-            cache.mod_meta.push(ModOrderMeta::Olean);
+            index.mod_meta.push(ModOrderMeta::Olean);
             let mdata = module_data.get(mod_idx).expect("module_data index");
             let consts = mdata.constants();
             let mut lean_pi_doms: Vec<Ref<'_, lean::Expr>> = Vec::new();
@@ -2175,7 +2041,11 @@ fn ensure_rewrites_stage1<C: Core>(
                     continue;
                 }
                 let cname = cval.name();
-                if is_rewrites_blacklisted_lean(cname) {
+                let blacklisted = match kind {
+                    SearchKind::LibrarySearch => is_blacklisted_lean(cname, is_module_env, import_all),
+                    SearchKind::Rewrites => is_rewrites_blacklisted_lean(cname),
+                };
+                if blacklisted {
                     continue;
                 }
                 let entry = BucketEntry::olean(mod_idx_u32, pos);
@@ -2186,9 +2056,10 @@ fn ensure_rewrites_stage1<C: Core>(
                     name_cache: &mut lean_name_cache,
                     _marker: std::marker::PhantomData,
                 };
-                classify_rewrites_constant_type(
+                classify_for_kind(
+                    kind,
                     &mut backend,
-                    &mut cache.buckets,
+                    &mut index.buckets,
                     entry,
                     cval.type_(),
                     &mut lean_pi_doms,
@@ -2199,7 +2070,14 @@ fn ensure_rewrites_stage1<C: Core>(
         }
     }
 
-    rt.host.exts.rewrites = Some(cache);
+    match kind {
+        SearchKind::LibrarySearch => {
+            rt.host.exts.library_search = Some(LibrarySearchCache { index, stars: Stars::default() });
+        }
+        SearchKind::Rewrites => {
+            rt.host.exts.rewrites = Some(RewritesCache(index));
+        }
+    }
     Ok(())
 }
 
@@ -2300,17 +2178,11 @@ fn collect_entries_for_star_lemmas(buckets: &BucketStore) -> Vec<BucketEntry> {
 }
 
 fn mod_meta_ref<C: Core>(rt: &Rt<H<C>>, kind: SearchKind) -> &[ModOrderMeta] {
-    match kind {
-        SearchKind::LibrarySearch => &rt.host.exts.library_search.as_ref().expect("Stage 1 cache").mod_meta,
-        SearchKind::Rewrites => &rt.host.exts.rewrites.as_ref().expect("Stage 1 rewrites cache").mod_meta,
-    }
+    &index_ref(rt, kind).mod_meta
 }
 
 fn mod_meta_mut<C: Core>(rt: &mut Rt<H<C>>, kind: SearchKind) -> &mut [ModOrderMeta] {
-    match kind {
-        SearchKind::LibrarySearch => &mut rt.host.exts.library_search.as_mut().expect("Stage 1 cache").mod_meta,
-        SearchKind::Rewrites => &mut rt.host.exts.rewrites.as_mut().expect("Stage 1 rewrites cache").mod_meta,
-    }
+    &mut index_mut(rt, kind).mod_meta
 }
 
 fn sort_entries<C: Core, T>(
@@ -2422,11 +2294,7 @@ fn begin_search<C: Core>(
 ) -> R<()> {
     // findImportMatches splits the outer generator even on a warm match.
     let child = split_generator(rt, cstate)?;
-    let already_init = match kind {
-        SearchKind::LibrarySearch => rt.host.exts.library_search.as_ref().expect("import index").matches.tree.is_some(),
-        SearchKind::Rewrites => rt.host.exts.rewrites.as_ref().expect("rewrites index").matches.tree.is_some(),
-    };
-    if already_init {
+    if index_ref(rt, kind).matches.tree.is_some() {
         return Ok(());
     }
     let ctx = calls::lazy_discr_create_tree_ctx(rt, cctx.to_owned())?;
@@ -2435,10 +2303,7 @@ fn begin_search<C: Core>(
         ctx: super::env::retain_value(rt, ctx.borrow())?,
         ngen: super::env::retain_value(rt, child.borrow())?,
     };
-    match kind {
-        SearchKind::LibrarySearch => rt.host.exts.library_search.as_mut().expect("import index").context = Some(context),
-        SearchKind::Rewrites => rt.host.exts.rewrites.as_mut().expect("rewrites index").context = Some(context),
-    }
+    index_mut(rt, kind).context = Some(context);
     Ok(())
 }
 
@@ -2456,21 +2321,11 @@ fn populate<C: Core>(
     base: Option<Obj<ImportTree>>,
 ) -> R<(Obj<ImportTree>, Obj<Array<lean::LazyImportFailure>>)> {
     let (env, ctx, ngen) = {
-        let context = match kind {
-            SearchKind::LibrarySearch => rt.host.exts.library_search.as_ref().expect("import index").context.as_ref().expect("first search"),
-            SearchKind::Rewrites => rt.host.exts.rewrites.as_ref().expect("rewrites index").context.as_ref().expect("first search"),
-        };
+        let context = index_ref(rt, kind).context.as_ref().expect("first search");
         (context.env.clone(), context.ctx.clone(), context.ngen.clone())
     };
     let pair = calls::ngen_mk_child(rt, ngen)?;
-    match kind {
-        SearchKind::LibrarySearch => {
-            rt.host.exts.library_search.as_mut().expect("import index").context.as_mut().expect("first search").ngen = pair.borrow().snd().to_owned();
-        }
-        SearchKind::Rewrites => {
-            rt.host.exts.rewrites.as_mut().expect("rewrites index").context.as_mut().expect("first search").ngen = pair.borrow().snd().to_owned();
-        }
-    }
+    index_mut(rt, kind).context.as_mut().expect("first search").ngen = pair.borrow().snd().to_owned();
     let child = pair.borrow().fst().to_owned();
     env.with(rt, |rt, env| {
         let (extra, failures) = populate_batch(rt, kind, entries, header, env, act, child, ctx)?;
@@ -2516,7 +2371,7 @@ fn populate_batch<C: Core>(
     for &e in entries {
         if kind == SearchKind::LibrarySearch
             && all_imports_visible
-            && rt.host.exts.library_search.as_ref().expect("import index").buckets.terminal_stars.contains(&e)
+            && index_ref(rt, SearchKind::LibrarySearch).buckets.terminal_stars.contains(&e)
         {
             let name = rt.host.elab_ref().m.env().name_at(e.idx());
             let name = super::syntax::lean_name_owned(&mut rt.host, name);
@@ -2776,6 +2631,113 @@ fn build_local_tree<C: Core>(
     }
 }
 
+/// Shared Stage 2 import search: selects the Stage 1 buckets for `ty`, materializes only newly
+/// reached declarations into the growing `LazyDiscrTree`, extracts/drops `dropped_keys`, runs
+/// `getMatch`, and commits the updated tree and query coverage on success.
+#[allow(clippy::too_many_arguments)]
+fn query_import_matches<C: Core>(
+    rt: &mut Rt<H<C>>,
+    kind: SearchKind,
+    env: Ref<'_>,
+    header: Ref<'_, lean::EnvironmentHeader>,
+    act: Obj<Any>,
+    dropped_keys: Ref<'_, List<List<lean::LazyDiscrKey>>>,
+    ty: Obj<lean::Expr>,
+    mctx: Ref<'_, lean::MetaContext>,
+    mstate: Ref<'_, StRef<lean::MetaState>>,
+    cctx: Ref<'_, lean::CoreContext>,
+    cstate: Ref<'_, StRef<lean::CoreState>>,
+) -> R<Result<Obj<MatchBuckets>, Obj<Any>>> {
+    begin_search(rt, kind, env, cctx, cstate)?;
+
+    let query_key = match classify_query(rt, ty.clone(), mctx, mstate, cctx, cstate)? {
+        Ok(qk) => qk,
+        Err(exc) => return Ok(Err(exc)),
+    };
+
+    // A failed getMatch leaves the last successful import tree in the
+    // reference. Commit its query and declaration coverage with that tree.
+    let index = index_ref(rt, kind);
+    let matches = &index.matches;
+    let first = matches.tree.is_none();
+    let mut entries = if matches.queries.contains(&query_key) {
+        Vec::new()
+    } else {
+        collect_entries_for_query(&index.buckets, query_key)
+    };
+    if kind == SearchKind::LibrarySearch && first {
+        entries.extend(collect_entries_for_star_lemmas(&index.buckets));
+    }
+    entries.retain(|e| !matches.inserted.contains(e));
+    let base = matches.tree.clone();
+    let tree = if entries.is_empty() && base.is_some() {
+        base.unwrap().erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?
+    } else {
+        sort_entries(rt, kind, &mut entries, |&e| e);
+        entries.dedup();
+        let (tree, failures) = super::env::import_work(rt, |rt| {
+            populate(rt, kind, &entries, header, act, base)
+        })?;
+        if !failures.borrow().is_empty() {
+            let out = calls::log_library_failures(rt, failures.borrow(), mctx, mstate, cctx, cstate, Erased)?;
+            if let Err(exc) = out.into_result() {
+                return Ok(Err(exc));
+            }
+        }
+        let tree = tree.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?;
+        match kind {
+            SearchKind::LibrarySearch => {
+                // Lean extracts the dropped paths from the whole imported tree
+                // before matching. Bring each new portion up to the same point,
+                // including the two extra directions contributed by iff lemmas.
+                let extracted = calls::lazy_discr_extract_keys(
+                    rt, Erased, tree, dropped_keys, mctx, mstate, cctx, cstate, Erased,
+                )?;
+                let pair = match extracted.into_result() {
+                    Ok(pair) => pair,
+                    Err(exc) => return Ok(Err(exc)),
+                };
+                // The first pass selects all potential dropped declarations.
+                if first {
+                    let mut stars = Obj::<Array<DeclModEntry>>::empty().reserve(pair.borrow().fst().len());
+                    for item in pair.borrow().fst().iter() {
+                        let tagged = item.downcast::<Prod<Nat, DeclModEntry>>().map_err(Trap)?;
+                        stars = stars.push(tagged.snd().to_owned());
+                    }
+                    let stars = super::env::retain_value(rt, stars.borrow())?;
+                    rt.host.exts.library_search.as_mut().expect("import index").stars.append(stars);
+                }
+                pair.borrow().snd().to_owned()
+            }
+            SearchKind::Rewrites => {
+                let dropped = calls::lazy_discr_drop_keys(
+                    rt, Erased, tree, dropped_keys.to_owned(), mctx, mstate, cctx, cstate, Erased,
+                )?;
+                match dropped.into_result() {
+                    Ok(t) => t,
+                    Err(exc) => return Ok(Err(exc)),
+                }
+            }
+        }
+    };
+    let import_match_out = calls::lazy_discr_get_match(
+        rt, Erased, tree, ty, mctx, mstate, cctx, cstate, Erased,
+    )?;
+    match import_match_out.into_result() {
+        Ok(pair) => {
+            let buckets = pair.borrow().fst().to_owned();
+            let updated_tree = super::env::retain_value(rt, pair.borrow().snd())?;
+            let updated_tree = updated_tree.erase().downcast().map_err(Trap)?;
+            let matches = &mut index_mut(rt, kind).matches;
+            matches.tree = Some(updated_tree);
+            matches.queries.insert(query_key);
+            matches.inserted.extend(entries);
+            Ok(Ok(buckets))
+        }
+        Err(exc) => Ok(Err(exc)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Overrides
 // ---------------------------------------------------------------------------
@@ -2798,7 +2760,7 @@ lean_rt::prim! {
         };
         let env = cstate.get(rt).env().to_owned();
         let header = calls::env_header(rt, env.borrow())?;
-        ensure_stage1(rt, header.borrow())?;
+        ensure_stage1(rt, SearchKind::LibrarySearch, header.borrow())?;
         let local_dropped = super::env::retain_value(rt, local_dropped.borrow())?;
         rt.host.exts.library_search.as_mut().expect("import index").stars.append(local_dropped);
         let local_match_out = calls::lazy_discr_get_match(
@@ -2817,83 +2779,10 @@ lean_rt::prim! {
             Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
         };
 
-        begin_search(rt, SearchKind::LibrarySearch, env.borrow(), cctx, cstate)?;
-
-        let query_key = match classify_query(rt, ty.clone(), mctx, mstate, cctx, cstate)? {
-            Ok(qk) => qk,
-            Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
-        };
-
-        // A failed getMatch leaves the last successful import tree in the
-        // reference. Commit its query and declaration coverage with that tree.
-        let index = rt.host.exts.library_search.as_ref().expect("import index");
-        let matches = &index.matches;
-        let first = matches.tree.is_none();
-        let mut entries = if matches.queries.contains(&query_key) {
-            Vec::new()
-        } else {
-            collect_entries_for_query(&index.buckets, query_key)
-        };
-        if first { entries.extend(collect_entries_for_star_lemmas(&index.buckets)); }
-        entries.retain(|e| !matches.inserted.contains(e));
-        let base = matches.tree.clone();
-        let tree = if entries.is_empty() && base.is_some() {
-            base.unwrap().erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?
-        } else {
-            sort_entries(rt, SearchKind::LibrarySearch, &mut entries, |&e| e);
-            entries.dedup();
-            let (tree, failures) = super::env::import_work(rt, |rt| {
-                populate(rt, SearchKind::LibrarySearch, &entries, header.borrow(), act, base)
-            })?;
-            if !failures.borrow().is_empty() {
-                let out = calls::log_library_failures(rt, failures.borrow(), mctx, mstate, cctx, cstate, Erased)?;
-                if let Err(exc) = out.into_result() {
-                    return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc));
-                }
-            }
-            // Lean extracts the dropped paths from the whole imported tree
-            // before matching. Bring each new portion up to the same point,
-            // including the two extra directions contributed by iff lemmas.
-            let tree = tree.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?;
-            let extracted = calls::lazy_discr_extract_keys(rt, Erased, tree, dropped_keys.borrow(), mctx, mstate, cctx, cstate, Erased)?;
-            let pair = match extracted.into_result() {
-                Ok(pair) => pair,
-                Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
-            };
-            // The first pass selects all potential dropped declarations.
-            if first {
-                let mut stars = Obj::<Array<DeclModEntry>>::empty().reserve(pair.borrow().fst().len());
-                for item in pair.borrow().fst().iter() {
-                    let tagged = item.downcast::<Prod<Nat, DeclModEntry>>().map_err(Trap)?;
-                    stars = stars.push(tagged.snd().to_owned());
-                }
-                let stars = super::env::retain_value(rt, stars.borrow())?;
-                rt.host.exts.library_search.as_mut().expect("import index").stars.append(stars);
-            }
-            pair.borrow().snd().to_owned()
-        };
-        let import_match_out = calls::lazy_discr_get_match(
-            rt,
-            Erased,
-            tree,
-            ty,
-            mctx,
-            mstate,
-            cctx,
-            cstate,
-            Erased,
-        )?;
-        let import_buckets = match import_match_out.into_result() {
-            Ok(pair) => {
-                let buckets = pair.borrow().fst().to_owned();
-                let updated_tree = super::env::retain_value(rt, pair.borrow().snd())?;
-                let updated_tree = updated_tree.erase().downcast().map_err(Trap)?;
-                let matches = &mut rt.host.exts.library_search.as_mut().expect("import index").matches;
-                matches.tree = Some(updated_tree);
-                matches.queries.insert(query_key);
-                matches.inserted.extend(entries);
-                buckets
-            }
+        let import_buckets = match query_import_matches(
+            rt, SearchKind::LibrarySearch, env.borrow(), header.borrow(), act, dropped_keys.borrow(), ty, mctx, mstate, cctx, cstate,
+        )? {
+            Ok(b) => b,
             Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
         };
 
@@ -2920,7 +2809,7 @@ lean_rt::prim! {
         }
         let env = cstate.get(rt).env().to_owned();
         let header = calls::env_header(rt, env.borrow())?;
-        ensure_stage1(rt, header.borrow())?;
+        ensure_stage1(rt, SearchKind::LibrarySearch, header.borrow())?;
         if rt.host.exts.library_search.as_ref().expect("import index").stars.entries.is_none() {
             // getStarLemmas initializes the cache through an ordinary query for True.
             let goal = calls::expr_const(rt, Obj::<lean::Name>::of_str("True"), Obj::list_of(std::iter::empty()))?;
@@ -2977,66 +2866,12 @@ lean_rt::prim! {
         let dropped_keys = calls::rewrites_dropped_keys(rt)?;
         let env = cstate.get(rt).env().to_owned();
         let header = calls::env_header(rt, env.borrow())?;
-        ensure_rewrites_stage1(rt, header.borrow())?;
-        begin_search(rt, SearchKind::Rewrites, env.borrow(), cctx, cstate)?;
+        ensure_stage1(rt, SearchKind::Rewrites, header.borrow())?;
 
-        let query_key = match classify_query(rt, ty.clone(), mctx, mstate, cctx, cstate)? {
-            Ok(qk) => qk,
-            Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
-        };
-
-        let index = rt.host.exts.rewrites.as_ref().expect("rewrites index");
-        let matches = &index.matches;
-        let mut entries = if matches.queries.contains(&query_key) {
-            Vec::new()
-        } else {
-            collect_entries_for_query(&index.buckets, query_key)
-        };
-        entries.retain(|e| !matches.inserted.contains(e));
-        let base = matches.tree.clone();
-        let tree = if entries.is_empty() && base.is_some() {
-            base.unwrap().erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?
-        } else {
-            sort_entries(rt, SearchKind::Rewrites, &mut entries, |&e| e);
-            entries.dedup();
-            let (tree, failures) = super::env::import_work(rt, |rt| {
-                populate(rt, SearchKind::Rewrites, &entries, header.borrow(), act, base)
-            })?;
-            if !failures.borrow().is_empty() {
-                let out = calls::log_library_failures(rt, failures.borrow(), mctx, mstate, cctx, cstate, Erased)?;
-                if let Err(exc) = out.into_result() {
-                    return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc));
-                }
-            }
-            let tree = tree.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?;
-            let dropped = calls::lazy_discr_drop_keys(rt, Erased, tree, dropped_keys, mctx, mstate, cctx, cstate, Erased)?;
-            match dropped.into_result() {
-                Ok(t) => t,
-                Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
-            }
-        };
-        let import_match_out = calls::lazy_discr_get_match(
-            rt,
-            Erased,
-            tree,
-            ty,
-            mctx,
-            mstate,
-            cctx,
-            cstate,
-            Erased,
-        )?;
-        let import_buckets = match import_match_out.into_result() {
-            Ok(pair) => {
-                let buckets = pair.borrow().fst().to_owned();
-                let updated_tree = super::env::retain_value(rt, pair.borrow().snd())?;
-                let updated_tree = updated_tree.erase().downcast().map_err(Trap)?;
-                let matches = &mut rt.host.exts.rewrites.as_mut().expect("rewrites index").matches;
-                matches.tree = Some(updated_tree);
-                matches.queries.insert(query_key);
-                matches.inserted.extend(entries);
-                buckets
-            }
+        let import_buckets = match query_import_matches(
+            rt, SearchKind::Rewrites, env.borrow(), header.borrow(), act, dropped_keys.borrow(), ty, mctx, mstate, cctx, cstate,
+        )? {
+            Ok(b) => b,
             Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
         };
 
