@@ -4,8 +4,30 @@
 #![forbid(unsafe_code)]
 use crate::artifact::{Hash, hex};
 use rustc_hash::FxHashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileStamp {
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ino: u64,
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ino: meta.ino(),
+    })
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Slot {
@@ -25,9 +47,11 @@ pub(crate) struct Record {
     // None records an outstanding leanir compilation. There is no C file
     // in this case, but the checked artifact is still reusable.
     pub references: Option<Vec<String>>,
-    /// Content hash of `module.c` (zeros when `references.is_none()`).
-    #[serde(default)]
+    /// Content hash of `module.c` (blake3 of empty slice when `references.is_none()`).
     pub source_hash: Hash,
+    /// Metadata stamp of `module.c` at `save` time so no-op builds verify unchanged
+    /// C outputs via `lstat` instead of re-reading and hashing every `module.c`.
+    pub c_stamp: Option<FileStamp>,
     digest: Hash,
 }
 
@@ -41,11 +65,16 @@ impl Slot {
         if rec.inputs != self.inputs {
             return None;
         }
-        let source = match rec.references {
-            Some(_) => std::fs::read(self.path()).ok()?,
-            None => Vec::new(),
+        let source_hash: Hash = match rec.references {
+            Some(_) => {
+                if rec.c_stamp.is_some() && file_stamp(&self.path()) == rec.c_stamp {
+                    rec.source_hash
+                } else {
+                    blake3::hash(&std::fs::read(self.path()).ok()?).into()
+                }
+            }
+            None => blake3::hash(&[]).into(),
         };
-        let source_hash: Hash = blake3::hash(&source).into();
         let digest = Self::digest_hash(&source_hash, rec.references.as_deref(), &rec.artifact, &rec.inputs);
         if digest != rec.digest {
             return None;
@@ -89,22 +118,23 @@ impl Slot {
     pub fn save(&self, artifact: Hash, output: Option<crate::elab::lean_meta::emit_c::Emitted>) -> Result<(), String> {
         let path = self.path();
         let write = |err| format!("writing {}: {err}", path.display());
-        let (source, references) = if let Some(output) = output {
+        let (source, references, c_stamp) = if let Some(output) = output {
             crate::cli::write_atomic(&path, output.source.as_bytes()).map_err(write)?;
-            (output.source, Some(output.references))
+            (output.source, Some(output.references), file_stamp(&path))
         } else {
             if let Err(e) = std::fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 return Err(write(e));
             }
-            (String::new(), None)
+            (String::new(), None, None)
         };
         let source_hash: Hash = blake3::hash(source.as_bytes()).into();
         let rec = Record {
             artifact,
             inputs: self.inputs,
             source_hash,
+            c_stamp,
             digest: Self::digest_hash(&source_hash, references.as_deref(), &artifact, &self.inputs),
             references,
         };
@@ -150,5 +180,29 @@ mod tests {
             Slot::digest(&[], None, &artifact, &inputs),
             Slot::digest(&[], Some(&[]), &artifact, &inputs),
         );
+    }
+
+    #[test]
+    fn slot_stamp_hits_and_detects_modified_c() {
+        let root = std::env::temp_dir().join(format!("leap-slot-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let artifact = [3; 32];
+        let inputs = [4; 32];
+        let slot = Slot::new(&root, "Mod", inputs);
+        slot.save(
+            artifact,
+            Some(crate::elab::lean_meta::emit_c::Emitted {
+                source: "int main(void) { return 0; }\n".into(),
+                references: vec!["l_foo".into()],
+            }),
+        )
+        .unwrap();
+        let rec = slot.read().expect("stamp hit");
+        assert_eq!(rec.artifact, artifact);
+        assert!(rec.c_stamp.is_some());
+        // Modifying module.c changes its stamp and fails digest validation.
+        std::fs::write(slot.path(), "int main(void) { return 1; }\n").unwrap();
+        assert!(slot.read().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

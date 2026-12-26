@@ -242,17 +242,11 @@ pub struct Target {
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeCompileSpec {
-    #[serde(default)]
     pub weak_leanc_args: Vec<String>,
-    #[serde(default)]
     pub leanc_args: Vec<String>,
-    #[serde(default)]
     pub backend_llvm: bool,
-    #[serde(default)]
     pub custom_native_facet: Option<String>,
-    #[serde(default)]
     pub has_link_inputs: bool,
-    #[serde(default)]
     pub pkg_bootstrap: bool,
 }
 
@@ -261,19 +255,12 @@ pub struct NativeCompileSpec {
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExeLinkSpec {
-    #[serde(default)]
     pub support_interpreter: bool,
-    #[serde(default)]
     pub shared_lean: bool,
-    #[serde(default)]
     pub exe_only_link_args: Vec<String>,
-    #[serde(default)]
     pub weak_link_args: Vec<String>,
-    #[serde(default)]
     pub link_args: Vec<String>,
-    #[serde(default)]
     pub has_extern_libs: bool,
-    #[serde(default)]
     pub root_native: NativeCompileSpec,
 }
 
@@ -282,7 +269,6 @@ pub struct ExeLinkSpec {
 pub struct Exe {
     pub root: String,
     pub file: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<ExeLinkSpec>,
 }
 
@@ -338,7 +324,6 @@ pub struct Module {
     #[serde(default, rename = "bySrcOwner", skip_serializing_if = "is_false")]
     pub by_src_owner: bool,
     /// Native C-compilation specification for this module when linking a native executable directly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeCompileSpec>,
 }
 
@@ -1772,7 +1757,6 @@ pub struct ExeMeta {
     pub file: PathBuf,
     pub root_src_stem: PathBuf,
     pub root: SeedModuleMeta,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<ExeLinkSpec>,
 }
 
@@ -1818,7 +1802,6 @@ pub struct SeedModuleMeta {
     pub allow_non_modules: bool,
     pub requires_module_system: bool,
     pub has_natives: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeCompileSpec>,
 }
 
@@ -1849,7 +1832,6 @@ pub struct LibMeta {
     pub has_natives: bool,
     /// The library's default facets build its modules' elaboration artifacts alone (`elabArts`), without their IR.
     pub elab_only_default: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeCompileSpec>,
 }
 
@@ -3445,7 +3427,7 @@ mod tests {
                 "precompileImports": false,
                 "allowNonModules": false,
                 "requiresModuleSystem": false,
-                "hasNatives": false, "elabOnlyDefault": false
+                "hasNatives": false, "elabOnlyDefault": false, "native": null
             }],
             "rootModules": [],
             "libs": [
@@ -3464,7 +3446,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": false,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "pkgId": "dep",
@@ -3481,7 +3463,7 @@ mod tests {
                     "precompileImports": true,
                     "allowNonModules": false,
                     "requiresModuleSystem": true,
-                    "hasNatives": true, "elabOnlyDefault": false
+                    "hasNatives": true, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -3515,13 +3497,13 @@ mod tests {
                     "pkgId": "app", "pkgBaseName": "app", "pkgKeyName": "app", "pkgPrettyName": "app",
                     "pkgDir": root.join("app"), "name": "App", "srcDir": root.join("app"),
                     "roots": ["App"], "globs": [{"kind": "andSubmodules", "name": "App"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "pkgId": "dep", "pkgBaseName": "dep", "pkgKeyName": "dep", "pkgPrettyName": "dep",
                     "pkgDir": root.join("dep"), "name": "Dep", "srcDir": root.join("dep"),
                     "roots": ["Dep"], "globs": [{"kind": "andSubmodules", "name": "Dep"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -3570,7 +3552,7 @@ mod tests {
                 "precompileImports": false,
                 "allowNonModules": false,
                 "requiresModuleSystem": false,
-                "hasNatives": false, "elabOnlyDefault": false
+                "hasNatives": false, "elabOnlyDefault": false, "native": null
             }],
             "rootModules": [],
             "libs": [
@@ -3578,13 +3560,13 @@ mod tests {
                     "pkgId": "ws", "pkgBaseName": "ws", "pkgKeyName": "ws", "pkgPrettyName": "ws",
                     "pkgDir": &ws, "name": "Pkg", "srcDir": &ws,
                     "roots": ["Pkg"], "globs": [{"kind": "andSubmodules", "name": "Pkg"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "pkgId": "ws", "pkgBaseName": "ws", "pkgKeyName": "ws", "pkgPrettyName": "ws",
                     "pkgDir": &ws, "name": "Sub", "srcDir": &ws,
                     "roots": ["Sub"], "globs": [{"kind": "andSubmodules", "name": "Sub"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -4136,8 +4118,8 @@ mod tests {
             "rootBaseName": "ws",
             "targets": [
                 {"target": "LibOnly", "modules": ["LibOnly"], "exe": null},
-                {"target": "sharedexe", "modules": ["Shared"], "exe": {"root": "Shared", "file": tmp.join("sharedexe")}},
-                {"target": "exeonly", "modules": ["ExeOnly"], "exe": {"root": "ExeOnly", "file": tmp.join("exeonly")}}
+                {"target": "sharedexe", "modules": ["Shared"], "exe": {"root": "Shared", "file": tmp.join("sharedexe"), "link": null}},
+                {"target": "exeonly", "modules": ["ExeOnly"], "exe": {"root": "ExeOnly", "file": tmp.join("exeonly"), "link": null}}
             ],
             "seedModules": [
                 {
@@ -4156,7 +4138,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "name": "Shared",
@@ -4174,7 +4156,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "name": "ExeOnly",
@@ -4192,7 +4174,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "rootModules": [],
@@ -4214,7 +4196,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -4962,7 +4944,8 @@ mod tests {
                 "allowNonModules": true,
                 "requiresModuleSystem": false,
                 "hasNatives": false,
-                "elabOnlyDefault": false
+                "elabOnlyDefault": false,
+                "native": null
             }],
             "rootModules": [],
             "libs": [{
@@ -4971,7 +4954,7 @@ mod tests {
                 "roots": ["App"],
                 "globs": [{"kind": "submodules", "name": "App"}],
                 "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": true,
-                "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
             }],
             "exes": [],
             "packages": [{"keyName": "app", "baseName": "app", "dir": root.to_str().unwrap(), "leanLibDir": root.join(".lake/build/lib/lean").to_str().unwrap(), "irDir": root.join(".lake/build/ir").to_str().unwrap(), "defaultTargets": ["App"], "customTargets": []}],
