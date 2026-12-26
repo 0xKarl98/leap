@@ -968,6 +968,14 @@ mod tests {
         // A different ordered comparison adds its own failed allowance.
         assert_eq!(en.probe_spines(y, x).ok(), Some(false));
         assert_eq!(en.retry, Some((b, a, 2 * PROBE_BUDGET)));
+        // A repeat below the threshold neither spends nor earns credit.
+        assert_eq!(en.probe_spines(y, x).ok(), Some(false));
+        assert_eq!(en.retry, Some((b, a, 2 * PROBE_BUDGET)));
+        for _ in 0..15 {
+            assert_eq!(en.probe_spines(x, y).ok(), Some(false));
+            assert_eq!(en.probe_spines(y, x).ok(), Some(false));
+        }
+        assert_eq!(en.retry, Some((b, a, 32 * PROBE_BUDGET)));
         let (x, y) = (y, x);
         en.probe = Some(1);
         assert!(en.probe_spines(x, y).is_err());

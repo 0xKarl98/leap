@@ -7160,12 +7160,13 @@ impl<'a> Engine<'a> {
                 continue;
             }
             // Unfolding can duplicate an expensive argument at the leaves
-            // of a tree. On a repeat, try the accumulated allowance in place
-            // of a fresh one. Repeatedly probing one pair in a linear chain
-            // therefore never increases its allowance. Only distinct failures
-            // between repeats can fund a longer comparison.
+            // of a tree. Save up a batch of failed allowances before
+            // spending them on a repeat. Small draws can drain the pool
+            // without reaching the end of the duplicated argument.
             let allowance = match self.retry {
-                Some((x, y, credit)) if a == x && b == y && !self.in_region() && self.first_trial_env == NONE => {
+                Some((x, y, credit))
+                    if a == x && b == y && credit >= 32 * PROBE_BUDGET && !self.in_region() && self.first_trial_env == NONE =>
+                {
                     self.retry = None;
                     credit
                 }
@@ -7184,8 +7185,13 @@ impl<'a> Engine<'a> {
                 // allowance is drawn. Every draw follows such an abort.
                 self.s.speculative = true;
                 if exhausted && !self.in_region() && self.first_trial_env == NONE {
-                    let credit = self.retry.map_or(0, |(_, _, n)| n);
-                    self.retry = Some((a, b, credit.saturating_add(PROBE_BUDGET)));
+                    // A linear run of one exhausted pair earns only one allowance.
+                    let credit = match self.retry {
+                        Some((x, y, n)) if a == x && b == y => n,
+                        Some((_, _, n)) => n.saturating_add(PROBE_BUDGET),
+                        None => PROBE_BUDGET,
+                    };
+                    self.retry = Some((a, b, credit));
                 }
                 return Ok(false);
             }
