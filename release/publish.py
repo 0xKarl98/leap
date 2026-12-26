@@ -84,8 +84,9 @@ class Release:
         return f"leap-kit-sources-{self.tag}-{platform}.tar"
 
     def downloads(self, platform: str) -> list[str]:
+        """In the order they are added to a public release: a kit is never there without its source."""
         name = f"{self.tag}-{platform}"
-        return [f"leap-{name}.tar.zst", f"leap-unpack-{name}", f"leap-{name}.debug", *self.kits(self.tag, platform), self.sources(platform)]
+        return [f"leap-{name}.tar.zst", f"leap-unpack-{name}", f"leap-{name}.debug", self.sources(platform), *self.kits(self.tag, platform)]
 
     def files(self, platform: str) -> list[str]:
         return [*(f"{kind}{self.suffix(platform)}.json" for kind in ("metadata", "build")), *self.downloads(platform)]
