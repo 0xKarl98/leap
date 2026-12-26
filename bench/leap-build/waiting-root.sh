@@ -136,7 +136,7 @@ edit("M1", "over")
 code, out = run(work / "waits", "build", "Other")
 assert code == 0 and export()[0] == 1 and "not built" in export()[2], (out, export())
 rows, _ = build()
-assert rows["Proj"].get("waiting") and export()[0] == 0, (rows["Proj"], export())
+assert "artifact" in rows["Proj"] and export()[0] == 0, (rows["Proj"], export()[2])
 
 # An executable whose root waits, with nothing else to do.
 edit("M5", "app")
