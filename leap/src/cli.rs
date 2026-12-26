@@ -4902,7 +4902,7 @@ impl Workspace {
                 let dep_mods = plan.dependencies();
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
-                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg) {
+                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg).got {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -4994,7 +4994,10 @@ impl Workspace {
                 let dep_mods = plan.dependencies_unordered();
                 self.keep(&dep_mods);
             }
-            if failed.is_empty() && !cfg.olean_only && let Some(ref packed) = full {
+            if failed.is_empty() && !cfg.olean_only && let Some(ref packed) = full
+                && plan.dependencies_unordered().len() >= 32 && crate::build::deps::DependencySet::is_complete(&packed.dir)
+                && !has_snapshot(&packed.dir)
+            {
                 self.warm_dependency_set(plan, &warm_natives, &verified_natives, &packed.dir);
             }
             full.map(|p| p.dir).unwrap_or(base_path)
@@ -5113,9 +5116,6 @@ impl Workspace {
         verified_natives: &rustc_hash::FxHashSet<(String, String)>,
         dep_dir: &Path,
     ) {
-        if plan.dependencies().len() < 32 || !crate::build::deps::DependencySet::is_complete(dep_dir) {
-            return;
-        }
         let _dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
         let (dep_roots, dep_natives) = {
             let dep_set = load_set(dep_dir);
@@ -5124,13 +5124,6 @@ impl Workspace {
                 release_loaded_sets();
                 return;
             };
-            let snap_key = crate::build::cache::dependency_set(&dep_set.key());
-            let snap_dir = crate::build::cache::cache_root(&crate::elab::lean_meta::cache_dir()).join(&snap_key);
-            if crate::build::cache::snapshot_complete(&snap_dir, &snap_key) {
-                drop(dep_set);
-                release_loaded_sets();
-                return;
-            }
             let dep_names: rustc_hash::FxHashSet<&str> =
                 dep_set.modules.iter().map(|m| m.header.module.as_str()).collect();
             if dep_names.contains("Leap.StartupSeed") {
@@ -7204,17 +7197,36 @@ impl Workspace {
         closure
     }
 
+    /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set or, when it imports none, the one
+    /// that the download brought a snapshot of (`derived`), with what a start over it makes once.
+    fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, derived: &[(String, crate::artifact::Hash)], cfg: BuildCfg) {
+        let dir = if plan.dependencies_unordered().is_empty() {
+            if derived.is_empty() { return; }
+            write_dependency_set(&crate::elab::lean_meta::cache_dir().join("sets"), &load_set(&self.base), &self.base.join("head.jsonl"),
+                crate::build::user_cache::UserCache::open().store(), derived)
+        } else {
+            match self.dependency_set(plan, native_keys, cfg.no_olean, true) {
+                Some(packed) => packed.dir,
+                None => return,
+            }
+        };
+        log_progress(cfg, "Preparing the dependencies for the first file...");
+        let (native_files, verified) = self.available_natives(plan);
+        self.warm_dependency_set(plan, &native_files, &verified, &dir);
+    }
+
     /// Admit the downloaded archives `downloads` ([`download_archives`]), a package's after those it depends on, each
     /// its artifacts of its package's modules alone and its index entries under the keys of those modules
     /// ([`Workspace::package_index_keys`]), saying what came: `Unpacked` when an archive came, `Had` when none did but the
     /// user's cache had one, `Missing` when none was there. An archive with an artifact of another module, or an entry
     /// under another key, is refused, with a warning.
     fn admit_archives(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>,
-        downloads: Downloads, cfg: BuildCfg) -> crate::build::dependency_cache::Got
+        downloads: Downloads, cfg: BuildCfg) -> Admitted
     {
         use crate::build::dependency_cache::{Fetched, Got};
         let cache = crate::elab::lean_meta::cache_dir();
         let mut got = Got::Missing;
+        let derived = std::cell::RefCell::new(Vec::new());
         // The packages' default targets' plan, with their native libraries built, when the workspace's plan lacks modules
         // that an archive holds: one of all packages but the top one, as Lake takes a while to make each, and the top one's.
         let (mut whole_others, mut whole_top) = (None, None);
@@ -7243,7 +7255,12 @@ impl Workspace {
                         // The derived image is slim over this binary's toolchain image: a release bundles it, and a
                         // home of another binary makes it when it has none.
                         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg),
+                        let reconstruct = |refs: &crate::build::dependency_cache::DerivedRefs| {
+                            let set = self.reconstruct_set(plan, native_keys, &package, refs, cfg)?;
+                            derived.replace(set.modules[set.toolchain..].iter().map(|m| (m.name.clone(), m.artifact)).collect());
+                            Ok(set)
+                        };
+                        match staged.admit_derived(&cache, reconstruct,
                             || toolchain_startup_snapshots(&self.base, &home)) {
                             Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
                             Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
@@ -7278,7 +7295,7 @@ impl Workspace {
                 log_warn(cfg, &format!("warning: {}: {e}", pending.display()));
             }
         }
-        got
+        Admitted { got, derived: derived.into_inner() }
     }
 
     /// The dependency set that `refs`, what the top package `top`'s manifest names its build derived from, is over, made
@@ -8123,7 +8140,8 @@ impl Workspace {
             let top: Vec<_> = self.archive_keys(&plan).into_iter()
                 .filter(|(_, key, top)| *top && crate::build::dependency_cache::derived_missing(key, &cache, &graph)).collect();
             if !top.is_empty() {
-                self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg);
+                let admitted = self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg);
+                self.ready_dependencies(&plan, &native_keys, &admitted.derived, cfg);
             }
             return 0;
         }
@@ -8138,9 +8156,13 @@ impl Workspace {
         if pinned { self.natives(&plan, cfg); }
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
-        let got = self.admit_archives(&plan, &plan.native_fingerprints(&rows, &verified), downloads, cfg);
-        match got {
-            crate::build::dependency_cache::Got::Unpacked { .. } => 0,
+        let native_keys = plan.native_fingerprints(&rows, &verified);
+        let admitted = self.admit_archives(&plan, &native_keys, downloads, cfg);
+        match admitted.got {
+            crate::build::dependency_cache::Got::Unpacked { .. } => {
+                self.ready_dependencies(&plan, &native_keys, &admitted.derived, cfg);
+                0
+            }
             crate::build::dependency_cache::Got::Had => {
                 log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before");
                 0
@@ -8390,6 +8412,13 @@ impl Workspace {
             lean_version: lean_rt::patches::active().version.to_owned(),
         });
     }
+}
+
+/// What a download brought into the user's cache ([`Workspace::admit_archives`]), and the modules, with their artifacts, of the dependency set
+/// that its snapshot and kernel image are of, past the toolchain's.
+struct Admitted {
+    got: crate::build::dependency_cache::Got,
+    derived: Vec<(String, crate::artifact::Hash)>,
 }
 
 /// Archives while they download ([`download_archives`]): each package's on a thread of its own, in order, and the packages besides the top one.
@@ -8698,6 +8727,12 @@ fn pack_canonical_dependency_set_in(
             (!entry.messages.is_empty()).then(|| (name.clone(), entry.messages.clone()))
         })
         .collect();
+    PackedDeps { dir: write_dependency_set(sets_root, base, head, store, &modules), messages }
+}
+
+/// The dependency set under `sets_root` of the modules of `base` and then `modules`, each with its artifact in `store`, in canonical order:
+/// written unless it is there.
+fn write_dependency_set(sets_root: &Path, base: &crate::build::deps::DependencySet, head: &Path, store: &Path, modules: &[(String, crate::artifact::Hash)]) -> PathBuf {
     let mut key = blake3::Hasher::new();
     for hash in base.modules.iter().map(|m| &m.hash).chain(modules.iter().map(|(_, h)| h)) {
         key.update(hash);
@@ -8707,16 +8742,10 @@ fn pack_canonical_dependency_set_in(
     if crate::build::deps::DependencySet::is_complete(&dir) {
         crate::build::deps::DependencySet::renew(&dir);
     } else {
-        crate::build::deps::DependencySet::write(
-            &dir,
-            base,
-            store,
-            &modules,
-            head,
-            Some(crate::build::deps::Layers::over(base)),
-        ).unwrap_or_else(|e| fail(&e));
+        crate::build::deps::DependencySet::write(&dir, base, store, modules, head, Some(crate::build::deps::Layers::over(base)))
+            .unwrap_or_else(|e| fail(&e));
     }
-    PackedDeps { dir, messages }
+    dir
 }
 
 /// Result of resolving cached workspace dependencies into a canonical dependency set.
@@ -11051,6 +11080,12 @@ fn load_set(dir: &Path) -> std::rc::Rc<crate::build::deps::DependencySet> {
 fn load_manifest(dir: &Path) -> std::rc::Rc<crate::build::deps::SetManifest> {
     LOADED_MANIFESTS.with_borrow_mut(|loaded| loaded.entry(dir.to_path_buf())
         .or_insert_with(|| std::rc::Rc::new(crate::build::deps::SetManifest::load(dir))).clone())
+}
+
+/// Whether the user's cache has the snapshot of the set `dir`.
+fn has_snapshot(dir: &Path) -> bool {
+    let key = crate::build::cache::dependency_set(&load_manifest(dir).key());
+    crate::build::cache::snapshot_complete(&crate::build::cache::cache_root(&crate::elab::lean_meta::cache_dir()).join(&key), &key)
 }
 
 /// Forget the sets [`load_set`] and [`load_manifest`] hold: a command that waits for a build process holds none of
