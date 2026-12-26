@@ -217,7 +217,10 @@ impl Pending {
         if self.0.back()?.is_empty() {
             usage.live -= Self::bytes(&self.0.pop_back().unwrap());
         }
-        self.0.back_mut()?.pop()
+        match self.0.back_mut() {
+            Some(block) => block.pop(),
+            None => None,
+        }
     }
 
     pub(super) fn release(self, usage: &mut Usage) {
