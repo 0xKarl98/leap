@@ -7303,7 +7303,8 @@ impl Workspace {
 
     /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set or, when it imports none, the one
     /// that the download brought a snapshot of (`derived`), with what a start over it makes once.
-    fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, derived: &[(String, crate::artifact::Hash)], cfg: BuildCfg) {
+    fn ready_dependencies(&self, got: &GotDependencies, cfg: BuildCfg) {
+        let GotDependencies { plan, native_keys, derived } = got;
         let dir = if plan.dependencies_unordered().is_empty() {
             if derived.is_empty() { return; }
             write_dependency_set(&crate::elab::lean_meta::cache_dir().join("sets"), &load_set(&self.base), &self.base.join("head.jsonl"),
@@ -7809,9 +7810,17 @@ impl Workspace {
             std::fs::remove_file(&selection).unwrap_or_else(|e| fail(&format!("{}: {e}", selection.display())));
             log_line(cfg, "the workspace's baseline is deselected: its builds use their own dependencies again");
         }
-        let status = self.get_dependencies(cfg);
-        if status != 0 || !full { return status; }
-        self.complete_dependencies(cfg)
+        let got = match self.get_dependencies(cfg) {
+            Ok(got) => got,
+            Err(status) => return status,
+        };
+        // Completed before a set is made of them: its links would stay the prefixes.
+        if full {
+            let status = self.complete_dependencies(cfg);
+            if status != 0 { return status; }
+        }
+        if let Some(got) = got { self.ready_dependencies(&got, cfg); }
+        0
     }
 
     /// The workspace's selection of a baseline ([`Workspace::cache_get_baseline`], [`BaselineSelection`]), whose set its
@@ -8228,8 +8237,8 @@ impl Workspace {
         (hits.into_iter().map(|(_, _, entry, _)| entry.artifact).collect(), dependencies.len())
     }
 
-    /// `leap cache get`'s download: the exit status.
-    fn get_dependencies(&self, cfg: BuildCfg) -> i32 {
+    /// `leap cache get`'s download: what it brought, if it had to bring something, or the exit status of a failure.
+    fn get_dependencies(&self, cfg: BuildCfg) -> Result<Option<GotDependencies>, i32> {
         let mut plan = self.plan(&[], cfg);
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
@@ -8243,10 +8252,10 @@ impl Workspace {
             let top: Vec<_> = self.archive_keys(&plan).into_iter()
                 .filter(|(_, key, top)| *top && crate::build::dependency_cache::derived_missing(key, &cache, &graph)).collect();
             if !top.is_empty() {
-                let admitted = self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg);
-                self.ready_dependencies(&plan, &native_keys, &admitted.derived, cfg);
+                let Admitted { derived, .. } = self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg);
+                return Ok(Some(GotDependencies { plan, native_keys, derived }));
             }
-            return 0;
+            return Ok(None);
         }
         let keys = self.archive_keys(&plan);
         let pinned = !keys.is_empty();
@@ -8262,17 +8271,14 @@ impl Workspace {
         let native_keys = plan.native_fingerprints(&rows, &verified);
         let admitted = self.admit_archives(&plan, &native_keys, downloads, cfg);
         match admitted.got {
-            crate::build::dependency_cache::Got::Unpacked { .. } => {
-                self.ready_dependencies(&plan, &native_keys, &admitted.derived, cfg);
-                0
-            }
+            crate::build::dependency_cache::Got::Unpacked { .. } => Ok(Some(GotDependencies { plan, native_keys, derived: admitted.derived })),
             crate::build::dependency_cache::Got::Had => {
                 log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before");
-                0
+                Ok(None)
             }
             crate::build::dependency_cache::Got::Missing => {
                 log_line(cfg, "the workspace's dependencies are not in the leap cache: `leap build` builds them from source");
-                1
+                Err(1)
             }
         }
     }
@@ -8521,6 +8527,14 @@ impl Workspace {
 /// that its snapshot and kernel image are of, past the toolchain's.
 struct Admitted {
     got: crate::build::dependency_cache::Got,
+    derived: Vec<(String, crate::artifact::Hash)>,
+}
+
+/// What `leap cache get` brought ([`Workspace::get_dependencies`]): the workspace's plan, with the keys of its native libraries, and what
+/// [`Admitted::derived`] says.
+struct GotDependencies {
+    plan: Plan,
+    native_keys: std::collections::HashMap<String, String>,
     derived: Vec<(String, crate::artifact::Hash)>,
 }
 

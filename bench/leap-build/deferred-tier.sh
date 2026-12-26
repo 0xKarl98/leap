@@ -125,8 +125,8 @@ for f in $(cd "$work/served-again" && find . -path '*/packs/*.tar.zst'); do
   [ -e "$work/served/$f" ] || fail "base's pack is not the same packed again"
 done
 
-# consumer NAME: a fresh home and copy of the workspace, its dependency downloaded partial; HOME and the working
-# directory its. The previous consumer's home and workspace go, each about 2 GB of what its builds derived.
+# consumer NAME [--full]: a fresh home and copy of the workspace, its dependency downloaded partial, or whole with --full; HOME and the
+# working directory its. The previous consumer's home and workspace go, each about 2 GB of what its builds derived.
 # settle: the background completion that a build of the current consumer started (`leap cache complete`, its pid in
 # .lake/leap/completion.pid) has ended, so that it sends no request while another consumer counts them.
 settle() {
@@ -148,11 +148,11 @@ consumer() {
   tar -C "$work/producer-ws" --exclude=./.lake/leap --exclude=./.lake/build -cf - . | tar -C "$work/$1-ws" -xf -
   cd "$work/$1-ws"
   serve
-  leap cache get > "$work/$1-get.log" 2>&1 || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get failed"; }
+  leap cache get "${@:2}" > "$work/$1-get.log" 2>&1 || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get failed"; }
   for p in dep base; do
     grep -q "^downloaded $p " "$work/$1-get.log" || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get did not download $p"; }
   done
-  ls "$HOME/.cache/leap/partial/"*.json > /dev/null 2>&1 || fail "$1: leap cache get left no partial artifact"
+  [ $# = 2 ] || ls "$HOME/.cache/leap/partial/"*.json > /dev/null 2>&1 || fail "$1: leap cache get left no partial artifact"
 }
 # partial: how many of the downloaded artifacts are still partial.
 partial() {
@@ -390,6 +390,8 @@ for flag in --offline --no-cache; do
   ! leap $flag cache get --full > "$work/full$flag.log" 2>&1 || fail "full: leap $flag cache get --full did not fail"
   grep -q "forbid" "$work/full$flag.log" || { cat "$work/full$flag.log" >&2; fail "full: leap $flag cache get --full is no usage error"; }
 done
+# The set that the consumer's own get made is of the prefixes, as those are whose builds a completion comes after.
+rm -rf "$HOME/.cache/leap/sets"
 leap cache get --full > "$work/full.log" 2>&1 || { cat "$work/full.log" >&2; fail "full: leap cache get --full failed"; }
 [ "$(partial)" = 0 ] || fail "full: $(partial) artifacts still partial after --full"
 [ "$(set_links_partial)" = 0 ] || fail "full: a dependency set links a prefix after --full"
@@ -397,6 +399,15 @@ stop
 leap build Root > "$work/full-build.log" 2>&1 || { cat "$work/full-build.log" >&2; fail "full: the build after --full failed with the server down"; }
 [ "$(set_links_partial)" = 0 ] || fail "full: a dependency set links a prefix after the build"
 no_cache_failure "$work/full-build.log"
+
+# 3b'. `get --full` from nothing: the set it leaves ready is of the whole artifacts, and a build reading the proof needs no server.
+consumer fresh-full --full
+[ "$(partial)" = 0 ] || fail "fresh-full: $(partial) artifacts still partial after --full"
+ls "$HOME/.cache/leap/sets/"*/modules.txt > /dev/null 2>&1 || fail "fresh-full: the get left no dependency set"
+[ "$(set_links_partial)" = 0 ] || fail "fresh-full: the set links a prefix after --full"
+stop
+leap build --offline Proof > "$work/fresh-full-build.log" 2>&1 || { cat "$work/fresh-full-build.log" >&2; fail "fresh-full: the build reading a proof failed offline"; }
+no_cache_failure "$work/fresh-full-build.log"
 
 # 3c. `get --full` after a get that admitted the archive and ended before its marker: the cache's hits are completed,
 # and a build reading the proof then needs no server.
