@@ -16414,7 +16414,7 @@ package dep
         let cfg_wfail = super::BuildCfg::new(super::LogStream::Other, &opts_wfail);
         let (failed, _out, err) = emit_captured(&row_warn_cached, warn_msg, 1, 2, cfg_wfail, false, &scope_a);
         assert_eq!(failed, ["Ext.WarnA"]);
-        assert!(err.contains("Replayed Ext.WarnA"), "got: {err}");
+        assert!(err.contains("Replaying Ext.WarnA"), "got: {err}");
 
         // Lake's `irArts` job of a module consumes its import info too: the import info's warning is reported under
         // the module's job and again under `Ran M:irArts`.
