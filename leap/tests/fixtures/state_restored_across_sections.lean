@@ -156,3 +156,187 @@ run_cmd do
 #guard_msgs (drop error) in
 #synth Mark
 end
+
+/-! The local instances are those of the environment, whatever list of scopes a state has with it, and however that list
+was changed. -/
+
+section
+attribute [local instance] one
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  let s ← get
+  let copy := { s with scopes := s.scopes.map fun (sc : Scope) => { sc with isNoncomputable := true } }
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  set copy
+  elabCommand (← `(#synth Mark))
+/-- info: one -/
+#guard_msgs in
+#synth Mark
+end
+
+section
+attribute [local instance] one
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  modifyScope fun sc => { sc with isNoncomputable := true }
+  let s ← get
+  modifyScope fun sc => { sc with isNoncomputable := false }
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  set s
+  elabCommand (← `(#synth Mark))
+/-- info: one -/
+#guard_msgs in
+#synth Mark
+end
+
+/-- info: one -/
+#guard_msgs in
+run_cmd do
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+  let s ← get
+  let copy := { s with scopes := s.scopes.map fun (sc : Scope) => { sc with isNoncomputable := true } }
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  set copy
+  elabCommand (← `(#synth Mark))
+/-- info: one -/
+#guard_msgs in
+#synth Mark
+end
+
+/--
+info: one
+---
+info: two
+-/
+#guard_msgs in
+run_cmd do
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+  let s ← get
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  let t ← get
+  set { s with scopes := s.scopes.map fun (sc : Scope) => { sc with isNoncomputable := true } }
+  elabCommand (← `(#synth Mark))
+  set { t with messages := (← get).messages }
+  modifyScope fun sc => { sc with isNoncomputable := true }
+  elabCommand (← `(#synth Mark))
+/-- info: two -/
+#guard_msgs in
+#synth Mark
+end
+
+section
+/--
+info: one
+---
+info: two
+-/
+#guard_msgs in
+run_cmd do
+  let z ← get
+  elabCommand (← `(attribute [local instance] $(mkIdent `one)))
+  let s ← get
+  set z
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  let t ← get
+  elabCommand (← `(end))
+  set s
+  modifyScope fun sc => { sc with isNoncomputable := true }
+  elabCommand (← `(#synth Mark))
+  set { t with messages := (← get).messages }
+  modifyScope fun sc => { sc with isNoncomputable := true }
+  elabCommand (← `(#synth Mark))
+/-- info: two -/
+#guard_msgs in
+#synth Mark
+end
+
+section
+attribute [local instance] one
+/--
+info: one
+---
+info: two
+-/
+#guard_msgs in
+run_cmd do
+  let s ← get
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  let t ← get
+  setEnv s.env
+  elabCommand (← `(#synth Mark))
+  setEnv t.env
+  elabCommand (← `(#synth Mark))
+/-- info: two -/
+#guard_msgs in
+#synth Mark
+end
+
+section
+attribute [local instance] one
+/--
+info: one
+---
+info: two
+-/
+#guard_msgs in
+run_cmd do
+  let s ← get
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  let t ← get
+  set { s with scopes := t.scopes }
+  elabCommand (← `(#synth Mark))
+  set { t with messages := (← get).messages }
+  elabCommand (← `(#synth Mark))
+/-- info: two -/
+#guard_msgs in
+#synth Mark
+end
+
+section
+attribute [local instance] one
+run_cmd do
+  let s ← get
+  elabCommand (← `(end))
+  elabCommand (← `(section))
+  elabCommand (← `(attribute [local instance] $(mkIdent `two)))
+  setEnv s.env
+/-- info: one -/
+#guard_msgs in
+#synth Mark
+end
+
+/-! A copy of the state in a run of its own, and a section that such a run leaves open. -/
+
+section
+attribute [local instance] one
+/--
+info: one
+---
+info: two
+-/
+#guard_msgs in
+run_cmd do
+  let (_, s) ← liftCoreM <| liftExcept <| ← ((do
+    elabCommand (← `(end))
+    elabCommand (← `(section))
+    elabCommand (← `(attribute [local instance] $(mkIdent `two)))) : CommandElabM Unit) |>.run (← read) |>.run (← get) |>.toBaseIO
+  elabCommand (← `(#synth Mark))
+  setEnv s.env
+  elabCommand (← `(#synth Mark))
+end

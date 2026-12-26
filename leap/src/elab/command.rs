@@ -3790,7 +3790,7 @@ impl<C: Core> Elab<C> {
         for depth in (new + 1..=old).rev() {
             self.leave_local_simp_scope(depth + len - new);
             self.effects.parser.push(ParserEffect::PopScope(layer));
-            self.environment_scopes.pop(layer);
+            self.environment_scopes.pop(None, layer);
         }
         for d in old..new {
             self.effects.parser.push(ParserEffect::PushScope(layer));
@@ -3864,7 +3864,7 @@ impl<C: Core> Elab<C> {
                 let opening = self.command.scopes.last().expect("the scope around the new one").opening;
                 self.environment_scopes.push(opening, layer);
             }
-            ParserEffect::PopScope(layer) => self.environment_scopes.pop(layer),
+            ParserEffect::PopScope(layer) => self.environment_scopes.pop(self.closed_opening.take(), layer),
             _ => {}
         }
         self.effects.parser.push(e);
@@ -3940,6 +3940,7 @@ impl<C: Core> Elab<C> {
                     Some(_) => "invalid 'end', name mismatch".to_string(),
                 });
             }
+            self.closed_opening = Some(outer.opening);
             let propagated = outer.local_attrs_from.map(|before| self.command.scope.local_attrs_since(before));
             // The scope's local simp theorems leave their sets.
             self.leave_local_simp_scope(self.command.scopes.len() + 1);

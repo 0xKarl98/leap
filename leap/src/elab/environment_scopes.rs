@@ -5,78 +5,76 @@
 use super::local_entries::LocalEntries;
 use crate::record::RecordLayer;
 
-#[derive(Clone, Copy, Default)]
-struct Open {
-    all: usize,
-    /// Those that no scope of the command corresponds to, negative when such commands closed more than they opened.
-    lifted: isize,
-}
-
 #[derive(Clone, Copy)]
-struct Change {
-    /// The scope it opens (`OuterScope::opening`), none for a change that closes one.
-    opens: Option<u64>,
-    lifted: bool,
+enum Change {
+    /// The scope opened (`OuterScope::opening`).
+    Open(u64),
+    /// The scope closed, or none for the innermost one.
+    Close(Option<u64>),
 }
 
-impl Open {
-    fn after(self, change: &Change) -> Open {
-        let lifted = if change.lifted { 1 } else { 0 };
-        if change.opens.is_some() {
-            Open { all: self.all + 1, lifted: self.lifted + lifted }
-        } else if self.all > 0 {
-            Open { all: self.all - 1, lifted: self.lifted - lifted }
-        } else {
-            // `popScope` leaves an extension its last state.
-            self
-        }
-    }
+/// The scopes open in an environment.
+#[derive(Clone, Default)]
+pub(super) struct Openings {
+    /// Which they are, outermost first (`OuterScope::opening`), without the one that is open at the start of a file.
+    pub(super) open: Vec<u64>,
+    /// How many of them no scope of the command corresponds to, negative when commands on states of their own closed more
+    /// than they opened.
+    lifted: isize,
 }
 
 #[derive(Clone, Default)]
 pub struct EnvironmentScopes {
     /// The scopes open as the command started.
-    start: Open,
-    /// Which those are, outermost first.
-    start_openings: std::sync::Arc<Vec<u64>>,
-    changes: LocalEntries<Change>,
+    start: std::sync::Arc<Openings>,
+    /// The changes since, each with whether a command on a state of its own made it.
+    changes: LocalEntries<(Change, bool)>,
     /// Whether the commands that Lean code runs now are on a command state of its own.
     pub(super) on_own_state: bool,
 }
 
 impl EnvironmentScopes {
     pub(super) fn push(&mut self, opening: u64, layer: RecordLayer) {
-        self.changes.push(Change { opens: Some(opening), lifted: self.on_own_state }, layer);
+        self.changes.push((Change::Open(opening), self.on_own_state), layer);
     }
 
-    pub(super) fn pop(&mut self, layer: RecordLayer) {
-        self.changes.push(Change { opens: None, lifted: self.on_own_state }, layer);
+    /// The scope `opening` closes, or the innermost one.
+    pub(super) fn pop(&mut self, opening: Option<u64>, layer: RecordLayer) {
+        self.changes.push((Change::Close(opening), self.on_own_state), layer);
     }
 
-    fn open(&self) -> Open {
-        self.changes.iter().fold(self.start, Open::after)
+    /// The scopes open in an environment that sees the layers for which `sees` holds (none: as the selected one does).
+    pub(super) fn openings(&self, sees: &dyn Fn(RecordLayer) -> Option<bool>) -> Openings {
+        let mut now = (*self.start).clone();
+        let mut opened = rustc_hash::FxHashSet::default();
+        for ((change, lifted), layer, visible) in self.changes.all() {
+            if let Change::Open(opening) = change { opened.insert(opening); }
+            if !sees(layer).unwrap_or(visible) { continue; }
+            match change {
+                Change::Open(opening) => {
+                    now.open.push(opening);
+                    now.lifted += isize::from(lifted);
+                }
+                // One that Lean code opened itself (`addScope`) has no change that opens it.
+                Change::Close(Some(opening)) if !opened.contains(&opening) && !self.start.open.contains(&opening) => {}
+                // `popScope` leaves an extension its last state.
+                Change::Close(_) => {
+                    if now.open.pop().is_some() { now.lifted -= isize::from(lifted); }
+                }
+            }
+        }
+        now
+    }
+
+    /// Whether the command has opened or closed no scope.
+    pub(super) fn is_unchanged(&self) -> bool {
+        self.changes.mark() == 0
     }
 
     /// How many scopes are open, and how many are when the command has `len`.
     pub(super) fn now_and_for(&self, len: usize) -> (usize, usize) {
-        let open = self.open();
-        (open.all, len.saturating_add_signed(open.lifted))
-    }
-
-    /// The scopes open in an environment that sees the layers for which `sees` holds (none: as the selected one does),
-    /// outermost first, and every scope that some environment of the command opened or started with.
-    pub(super) fn openings(&self, sees: &dyn Fn(RecordLayer) -> Option<bool>) -> Openings {
-        let mut open = self.start_openings.to_vec();
-        let mut known: rustc_hash::FxHashSet<u64> = open.iter().copied().collect();
-        for (change, layer, visible) in self.changes.all() {
-            known.extend(change.opens);
-            if !sees(layer).unwrap_or(visible) { continue; }
-            match change.opens {
-                Some(opening) => open.push(opening),
-                None => { open.pop(); }
-            }
-        }
-        Openings { open, known }
+        let now = self.openings(&|_| None);
+        (now.open.len(), len.saturating_add_signed(now.lifted))
     }
 
     /// The position of the next change, for `since` and `truncate`.
@@ -103,31 +101,14 @@ impl EnvironmentScopes {
 
     /// The command ended: its changes are the module's.
     pub(super) fn settle(&mut self) {
-        self.start_openings = std::sync::Arc::new(self.openings(&|_| None).open);
-        self.start = self.open();
+        self.start = std::sync::Arc::new(self.openings(&|_| None));
         self.changes = LocalEntries::default();
-    }
-}
-
-/// The scopes open in an environment ([`EnvironmentScopes::openings`]).
-pub(super) struct Openings {
-    open: Vec<u64>,
-    known: rustc_hash::FxHashSet<u64>,
-}
-
-impl Openings {
-    /// How many of the scopes `stack` (outermost first) are the environment's innermost ones, none if one of them is not
-    /// open there. A scope that Lean code opened itself is in no environment's record until the command ends: it doesn't
-    /// tell.
-    pub(super) fn agreement(&self, stack: impl Iterator<Item = u64>) -> Option<usize> {
-        let stack: Vec<u64> = stack.filter(|opening| self.known.contains(opening)).collect();
-        self.open.ends_with(&stack).then_some(stack.len())
     }
 }
 
 /// Changes that an overloaded alternative made (`EnvironmentScopes::since`).
 #[derive(Clone)]
-pub(super) struct ScopeChanges(LocalEntries<Change>);
+pub(super) struct ScopeChanges(LocalEntries<(Change, bool)>);
 
 #[cfg(test)]
 mod tests {
@@ -150,23 +131,22 @@ mod tests {
         s.push(3, 4);
         s.truncate(mark);
         assert_eq!(s.now_and_for(1), (2, 2));
-        for _ in 0..4 { s.pop(MODULE_LAYER); }
+        for _ in 0..4 { s.pop(None, MODULE_LAYER); }
         assert_eq!(s.now_and_for(1), (0, 0));
     }
 
     #[test]
-    fn an_environment_tells_its_sections_from_others_at_their_depth() {
+    fn an_environment_has_its_own_section_at_a_depth() {
         let mut s = EnvironmentScopes::default();
         s.push(1, MODULE_LAYER);
         s.settle();
         // Layer 2 closes section 1 and layer 3 opens section 5 in its place.
-        s.pop(2);
+        s.pop(Some(1), 2);
         s.push(5, 3);
-        let agreement = |s: &EnvironmentScopes, sees: &dyn Fn(RecordLayer) -> Option<bool>, stack: &[u64]| s.openings(sees).agreement(stack.iter().copied());
-        assert_eq!([agreement(&s, &|_| None, &[1]), agreement(&s, &|_| None, &[5]), agreement(&s, &|_| None, &[])], [None, Some(1), Some(0)]);
-        let before = |l: RecordLayer| (l >= 2).then_some(false);
-        assert_eq!([agreement(&s, &before, &[1]), agreement(&s, &before, &[5]), agreement(&s, &before, &[])], [Some(1), None, Some(0)]);
-        // A scope that no environment has a record of doesn't tell.
-        assert_eq!(agreement(&s, &before, &[1, 9]), Some(1));
+        let open = |s: &EnvironmentScopes, seen: u32| s.openings(&|l| (l >= 2).then_some(l <= seen as RecordLayer)).open;
+        assert_eq!([open(&s, 1), open(&s, 2), open(&s, 3)], [vec![1], vec![], vec![5]]);
+        // The end of a section that Lean code opened itself closes none of those on record.
+        s.pop(Some(9), 4);
+        assert_eq!(open(&s, 4), [5]);
     }
 }

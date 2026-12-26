@@ -168,6 +168,8 @@ pub struct CommandRoots {
     pub scope: Shared<Scope>,
     /// The enclosing scopes, outermost first.
     pub scopes: Shared<Vec<command::OuterScope>>,
+    /// What the outermost scope is (`OuterScope::opening`): 0 for that of the file.
+    pub outermost_opening: u64,
     /// The namespaces this file registered, layered so discarded Lean environments drop theirs.
     pub file_namespaces: LayeredNameSet,
     /// The number of top-level commands of the file entered so far (the end of input counts as one).
