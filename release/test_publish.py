@@ -13,7 +13,7 @@ import tempfile
 from typing import Any
 import unittest
 
-from test_licenses import IM, PINNED, license_files
+from test_licenses import IM, KIT_PINNED, PINNED, kit_files, license_files, pack_kit
 
 HERE = Path(__file__).resolve().parent
 
@@ -88,7 +88,7 @@ class Publish(unittest.TestCase):
         self.write("leap/lean-meta/lean-toolchain", "leanprover/lean4:v4.37.0\n")
         self.write("leap/lean-meta/lean-patches.tsv", "4.37.0\t" + "a" * 40 + "\t0x40100000\n")
         self.write("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n## 4.37-0.15, 4.36-0.15\n\n- Fast.\n\n## 4.37-0.14\n\n- Old.\n")
-        for f in PINNED:
+        for f in {*PINNED, *KIT_PINNED}:
             (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
             self.write(f, f"the text of {f}\n")
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.t / "origin.git"], check=True)
@@ -134,7 +134,8 @@ class Publish(unittest.TestCase):
         for patch in patches or [lean]:
             kit = d / f"leap-kit-{revision[:10]}-{patch}-{platform}.tar.zst"
             names.append(kit.name)
-            kit.write_text(f"{revision} {patch} {platform}")
+            kit_files(d / "kit", f"{revision} {patch} {platform}")
+            pack_kit(d / "kit", kit)
             kits[patch] = {"sha256": hashlib.sha256(kit.read_bytes()).hexdigest(), "abi": "a" * 64}
         meta_obj: dict[str, Any] = {"revision": revision, "toolchain": f"leanprover/lean4:v{lean}",
                                     "platform": platform, "executableKits": kits}
@@ -162,6 +163,27 @@ class Publish(unittest.TestCase):
         shutil.rmtree(d / name)
         (d / "SHA256SUMS").write_text(subprocess.run(["sha256sum", f"{name}.tar.gz", f"{name}.debug", *names], cwd=d, check=True, capture_output=True, text=True).stdout)
         return d
+
+    def test_a_kit_without_a_license_text_is_refused(self) -> None:
+        kit = next(self.b37.glob("*.tar.zst"))
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_files(Path(tmp) / "kit", "one")
+            (Path(tmp) / "kit/third-party/GPL-3.0.txt").unlink()
+            pack_kit(Path(tmp) / "kit", kit)
+        digest = hashlib.sha256(kit.read_bytes()).hexdigest()
+        archive, debug = next(self.b37.glob("*.tar.gz")), next(self.b37.glob("*.debug"))
+        with tempfile.TemporaryDirectory() as tmp:  # the build says it of itself, as one without the text would
+            subprocess.run(["tar", "-C", tmp, "-xzf", archive], check=True)
+            [root] = Path(tmp).iterdir()
+            meta = json.loads((root / "metadata.json").read_text())
+            meta["executableKits"]["4.37.0"]["sha256"] = digest
+            for f in (root / "metadata.json", self.b37 / "metadata.json"):
+                f.write_text(json.dumps(meta))
+            subprocess.run(["tar", "-C", tmp, "-czf", archive, root.name], check=True)
+        (self.b37 / "SHA256SUMS").write_text(subprocess.check_output(["sha256sum", archive.name, debug.name, kit.name], cwd=self.b37, text=True))
+        status, err = self.publish(self.b36, self.b37)
+        self.assertEqual(status, 1)
+        self.assertIn("lacks license texts, or has others than its commit: third-party/GPL-3.0.txt", err)
 
     def test_swapped_kit(self) -> None:
         kit = next(self.b37.glob("*.tar.zst"))
