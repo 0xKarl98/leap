@@ -83,7 +83,7 @@ fn import_modules_has_the_constants_of_its_own_imports() {
     let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
     let dir = root.join("p");
     fs::create_dir(&dir).unwrap();
-    let libs: String = ["A", "B", "C", "OfB"].map(|lib| format!("[[lean_lib]]\nname = \"{lib}\"\n")).concat();
+    let libs: String = ["A", "B", "C", "OfB", "P", "PA", "PB", "T", "TA", "TB"].map(|lib| format!("[[lean_lib]]\nname = \"{lib}\"\n")).concat();
     for (file, text) in [
         ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
         ("lakefile.toml", &format!("name = \"p\"\n{libs}")),
@@ -91,6 +91,13 @@ fn import_modules_has_the_constants_of_its_own_imports() {
         ("B.lean", "def a := 5\ntheorem t : a = 5 := rfl\n"),
         ("C.lean", "theorem a : 2 = 2 := rfl\n"),
         ("OfB.lean", "import B\ndef ofB := a\n"),
+        // Two axioms of one name are one constant when they are of a proposition, which the modules they come with say.
+        ("P.lean", "axiom MyP : Prop\n"),
+        ("PA.lean", "import P\naxiom common : MyP\n"),
+        ("PB.lean", "import P\naxiom common : MyP\n"),
+        ("T.lean", "axiom MyP : Type\n"),
+        ("TA.lean", "import T\naxiom common : MyP\n"),
+        ("TB.lean", "import T\naxiom common : MyP\n"),
         ("Load.lean", "import Lean\nopen Lean\ndef main (names : List String) : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
             for name in names do\n    let env ← importModules #[{ module := name.toName }] {}\n    \
             for c in [`a, `t, `ofB] do\n      let some info := env.find? c | IO.println s!\"{name} {c}: {env.contains c}\"\n      \
@@ -103,7 +110,7 @@ fn import_modules_has_the_constants_of_its_own_imports() {
         let output = run_fixture_command(&mut command);
         (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
     };
-    for bin in [&stock, &leap] { let built = run(bin, &["build", "A", "B", "C", "OfB"]); assert_eq!(built.0, Some(0), "{built:?}"); }
+    for bin in [&stock, &leap] { let built = run(bin, &["build", "A", "B", "C", "OfB", "PA", "PB", "TA", "TB"]); assert_eq!(built.0, Some(0), "{built:?}"); }
     let loads = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Load.lean", "A", "B", "C", "OfB", "A"]);
     let expected = loads(&stock);
     assert!(expected.0 == Some(0) && expected.1.contains("B a: true false"), "{expected:?}");
@@ -111,9 +118,9 @@ fn import_modules_has_the_constants_of_its_own_imports() {
     // Two of them at once are an error that the program can catch and go on from. (Which name the error is of, when they share several, is the
     // order of a hash table: these share one.)
     fs::write(dir.join("Both.lean"), "import Lean\nopen Lean\ndef main : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
-        for modules in [[`A], [`A, `C], [`C, `B], [`OfB, `B], [`C, `OfB], [`OfB, `C], [`A]] do\n    try\n      \
+        for modules in [[`A], [`A, `C], [`C, `B], [`OfB, `B], [`C, `OfB], [`OfB, `C], [`A], [`PA, `PB], [`TA, `TB], [`P, `T], [`PB, `PA], [`TB, `TA], [`TA], [`PA, `PB]] do\n    try\n      \
         let env ← importModules (modules.map fun m => { module := m }).toArray {}\n      \
-        IO.println s!\"{modules}: {(env.find? `a).map (·.value?.map toString)}\"\n    catch e => IO.println s!\"{modules}: {e}\"\n").unwrap();
+        IO.println s!\"{modules}: {(env.find? `a).map (·.value?.map toString)} {(env.find? `MyP).map (toString ·.type)}\"\n    catch e => IO.println s!\"{modules}: {e}\"\n").unwrap();
     let both = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Both.lean"]);
     let expected = both(&stock);
     assert!(expected.0 == Some(0) && expected.1.contains("[A, C]: import C failed, environment already contains 'a' from A"), "{expected:?}");
