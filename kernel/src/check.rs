@@ -45,6 +45,7 @@ pub(crate) fn check_declaration(
         en.native_on_demand();
         if first_pass.is_none() {
             en.enable_wide_inference();
+            en.enable_probe_pool();
         }
         en.limit_recursion(limits.max_rec_depth());
         en.start_attempt(crate::limits::Budget::from(limits));
