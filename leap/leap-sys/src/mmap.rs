@@ -139,15 +139,19 @@ pub fn page_size() -> usize {
 
 // The kernel worker cannot open /proc/self/auxv after disabling dumpability.
 // libc has the auxiliary vector in memory from process startup.
+#[cfg(target_os = "linux")]
 fn aux_page_size() -> usize {
-    // SAFETY: `getauxval(AT_PAGESZ)` / `sysconf(_SC_PAGESIZE)` requests an integer value and takes no pointers.
-    let page = unsafe {
-        #[cfg(target_os = "linux")]
-        { libc::getauxval(libc::AT_PAGESZ) as usize }
-        #[cfg(not(target_os = "linux"))]
-        { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-    };
+    // SAFETY: AT_PAGESZ requests an integer value and takes no pointers.
+    let page = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
     assert!(page >= 4096 && page.is_power_of_two(), "the page size in the auxiliary vector");
+    page
+}
+
+#[cfg(not(target_os = "linux"))]
+fn aux_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` requests an integer value and takes no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    assert!(page >= 4096 && page.is_power_of_two(), "the host page size");
     page
 }
 

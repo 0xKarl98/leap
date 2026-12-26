@@ -228,18 +228,19 @@ pub struct CachedHeader {
 
 /// Advise the kernel against sequential readahead on `[offset, offset + size)` of `file` before
 /// header probes (`read_at` / `read_exact_at`).
+#[cfg(target_os = "linux")]
 pub fn try_advise_random(file: &File, offset: usize, size: usize) -> std::io::Result<()> {
-    // SAFETY: `file.as_raw_fd()` is an open descriptor; `posix_fadvise` / `F_RDAHEAD` is advisory.
-    let rc = unsafe {
-        #[cfg(target_os = "linux")]
-        { libc::posix_fadvise(file.as_raw_fd(), offset as libc::off_t, size as libc::off_t, libc::POSIX_FADV_RANDOM) }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = (offset, size);
-            if libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0) == 0 { 0 } else { leap_sys::stdio::errno() }
-        }
-    };
+    // SAFETY: `file.as_raw_fd()` is an open descriptor; `posix_fadvise` is advisory.
+    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), offset as libc::off_t, size as libc::off_t, libc::POSIX_FADV_RANDOM) };
     if rc == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(rc)) }
+}
+
+/// Advise the kernel against sequential readahead on `file` before header probes (`F_RDAHEAD`).
+#[cfg(target_os = "macos")]
+pub fn try_advise_random(file: &File, _offset: usize, _size: usize) -> std::io::Result<()> {
+    // SAFETY: `file.as_raw_fd()` is an open descriptor; `fcntl(F_RDAHEAD, 0)` is advisory.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Advise the kernel against sequential readahead on `[offset, offset + size)` of `file`, ignoring errors.
