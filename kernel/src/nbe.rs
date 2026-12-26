@@ -1451,6 +1451,7 @@ pub(crate) struct Engine<'a> {
     native: Native,
     /// Only the first pass of a declaration can project wide keys.
     wide_inference: bool,
+    wide_remaining: u32,
     /// The operation whose missing verdict stopped this check ([`Native::OnDemand`]).
     wanted: Option<Name>,
     /// Binder depth: every variable in scope has a smaller level.
@@ -2064,6 +2065,7 @@ impl<'a> Engine<'a> {
             eager: false,
             native: Native::Recorded,
             wide_inference: false,
+            wide_remaining: 1 << 25,
             wanted: None,
             d: 0,
             depth: 0,
@@ -2123,6 +2125,9 @@ impl<'a> Engine<'a> {
 
     pub(crate) fn enable_wide_inference(&mut self) {
         self.wide_inference = true;
+        if self.s.wide.is_some() {
+            self.wide_remaining = 0;
+        }
     }
 
     pub(crate) fn limit_recursion(&mut self, max_rec_depth: u32) {
@@ -6022,13 +6027,8 @@ impl<'a> Engine<'a> {
 
     #[cold]
     fn infer_wide(&mut self, env: EnvId, e: Expr, p: PackedNode, scope: u32) -> Result<V> {
-        // A checked let adds a binding without raising the rigid depth.
-        // Reserve projection for deep chains. Scanning saturated terms in
-        // mostly rigid environments can cost more than ordinary inference.
-        const MIN_EXTRA_BINDINGS: u32 = 1024;
         let key = if !self.in_region() && self.first_trial_env == NONE && self.probe.is_none()
-            && (e as usize) < self.t.base_node_len()
-            && self.s.envs[env.0 as usize].len.saturating_sub(self.d) >= MIN_EXTRA_BINDINGS
+            && (e as usize) < self.t.base_node_len() && self.project_wide(env)
         {
             self.wide_key(env, e)?
         } else {
@@ -6040,6 +6040,16 @@ impl<'a> Engine<'a> {
         let t = self.guarded(|en| en.infer_compound(true, key, e, p))?;
         self.insert_infer(pack(key.0, e), (t, scope));
         Ok(t)
+    }
+
+    // A checked let adds a binding without raising the rigid depth.
+    // Count that excess on wide memo misses to defer the scan on cheap
+    // declarations. Short chains can still build up enough repeated work.
+    fn project_wide(&mut self, env: EnvId) -> bool {
+        let len = self.s.envs[env.0 as usize].len;
+        if len <= 64 { return false; }
+        self.wide_remaining = self.wide_remaining.saturating_sub(len.saturating_sub(self.d));
+        self.wide_remaining == 0
     }
 
     fn is_wide_frame(&self, id: EnvId) -> bool {
@@ -6094,7 +6104,7 @@ impl<'a> Engine<'a> {
             run += 1;
         }
         if run == 0 { return Ok(env); }
-        let Some(bits) = self.read_word(e, 0)? else { return Ok(env) };
+        let Some(bits) = self.read_word(e)? else { return Ok(env) };
         let mask = bits | u64::MAX.checked_shl(run).unwrap_or(0);
         if mask == node.presence { return Ok(env); }
         let mut saved = [UNUSED; 64];
@@ -6136,61 +6146,67 @@ impl<'a> Engine<'a> {
             .map_err(|error| self.fail(error))
     }
 
-    /// Variables in [start, start + 64). A binder shifts the window on its body.
-    /// None declines the hint. Only a complete mask can justify reuse.
-    fn read_word(&mut self, root: Expr, start: u32) -> Result<Option<u64>> {
-        if let Some(mask) = self.s.wide.as_ref().unwrap().get(root, start) {
+    /// One conservative word per expression. Only a clear bit licenses
+    /// dropping a binding. A partial traversal never supplies a word.
+    fn read_word(&mut self, root: Expr) -> Result<Option<u64>> {
+        if let Some(mask) = self.s.wide.as_ref().unwrap().get(root) {
             return Ok(Some(mask));
         }
         let mut stack = wide::Pending::default();
-        let result = self.scan_word(root, start, &mut stack);
+        let result = self.scan_word(root, &mut stack);
         stack.release(&mut self.s.support);
         result
     }
 
-    fn scan_word(&mut self, root: Expr, start: u32, stack: &mut wide::Pending) -> Result<Option<u64>> {
-        use wide::Step::{Finish, Visit};
-        // A subtree contributes the union of its children's read masks. Save
-        // the accumulated bits of earlier siblings when descending, so only
-        // compound subtrees need memo entries, and only one lookup per visit.
+    fn scan_word(&mut self, root: Expr, stack: &mut wide::Pending) -> Result<Option<u64>> {
+        use wide::Step::{Finish, Shift, Visit};
         let mut bits = 0;
-        stack.push(Visit(root, start), &mut self.s.support);
+        stack.push(Visit(root), &mut self.s.support);
         while let Some(step) = stack.pop(&mut self.s.support) {
             if !self.wide_step()? { return Ok(None); }
-            let (e, at) = match step {
-                Finish(e, at, siblings) => {
-                    if !self.s.wide.as_mut().unwrap().insert(e, at, bits, &mut self.s.support, &mut self.budget)
+            let e = match step {
+                Finish(e, siblings) => {
+                    if !self.s.wide.as_mut().unwrap().insert(e, bits, &mut self.s.support, &mut self.budget)
                         .map_err(|error| self.fail(error))? { return Ok(None); }
                     bits |= siblings;
                     continue;
                 }
-                Visit(e, at) => (e, at),
+                Shift(body) => {
+                    // The body runs first, in isolation. Its index 64
+                    // becomes 63 and is outside the cached word.
+                    let loose = self.t.scope.loose_from_packed(&self.view().packed(body));
+                    bits = (bits >> 1) | (u64::from(loose > 64) << 63);
+                    continue;
+                }
+                Visit(e) => e,
             };
             let p = self.view().packed(e);
-            if u64::from(at) >= self.t.scope.loose_from_packed(&p) { continue; }
             let mask = self.t.scope.mask_from_packed(&p);
             if mask != ALL_VARIABLES {
-                bits |= mask.checked_shr(at).unwrap_or(0);
+                bits |= mask;
                 continue;
             }
             if p.kind() == PackedKind::Bound {
-                bits |= p.unary().checked_sub(at).and_then(|d| 1u64.checked_shl(d)).unwrap_or(0);
+                bits |= 1u64.checked_shl(p.unary()).unwrap_or(0);
                 continue;
             }
-            if let Some(word) = self.s.wide.as_ref().unwrap().get(e, at) {
+            if let Some(word) = self.s.wide.as_ref().unwrap().get(e) {
                 bits |= word;
                 continue;
             }
-            stack.push(Finish(e, at, bits), &mut self.s.support);
+            stack.push(Finish(e, bits), &mut self.s.support);
             bits = 0;
-            let deeper = at.saturating_add(1);
             let node = self.view().view_node(e);
-            let mut visit = |child, pos| stack.push(Visit(child, pos), &mut self.s.support);
+            let mut push = |step| stack.push(step, &mut self.s.support);
             match node {
-                NodeView::App(a, b) => { visit(a, at); visit(b, at); }
-                NodeView::Pi(a, b) | NodeView::Lam(a, b) => { visit(a, at); visit(b, deeper); }
-                NodeView::Let(a, v, b) => { visit(a, at); visit(v, at); visit(b, deeper); }
-                NodeView::Proj(_, _, a) => visit(a, at),
+                NodeView::App(a, b) => { push(Visit(a)); push(Visit(b)); }
+                NodeView::Pi(a, b) | NodeView::Lam(a, b) => {
+                    push(Visit(a)); push(Shift(b)); push(Visit(b));
+                }
+                NodeView::Let(a, v, b) => {
+                    push(Visit(a)); push(Visit(v)); push(Shift(b)); push(Visit(b));
+                }
+                NodeView::Proj(_, _, a) => push(Visit(a)),
                 _ => {}
             }
         }

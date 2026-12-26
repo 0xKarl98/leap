@@ -19,9 +19,10 @@ fn support_masks_shift_binders_and_keep_the_complete_suffix() {
     let a = en.extend(base, x);
     let b = en.extend(base, y);
     en.s.wide = Some(WideReads::new(&mut en.s.support));
-    assert_eq!(en.read_word(term, 0), Ok(Some(0)));
-    assert_eq!(en.read_word(term, 64), Ok(Some(1)));
-    assert_eq!(en.read_word(term, 128), Ok(Some(1)));
+    // The distant variable can contribute an unknown high bit at
+    // both binders, even though neither position is actually read.
+    assert_eq!(en.read_word(term), Ok(Some(3 << 62)));
+    assert_eq!(en.read_word(body), Ok(Some((1 << 63) | 1)));
     let key = en.wide_key(a, term).unwrap();
     assert_ne!(key, a);
     assert_eq!(en.wide_key(b, term), Ok(key));
@@ -60,7 +61,7 @@ fn wide_support_is_charged_through_retry_and_dropped_at_the_job_boundary() {
     let live = en.s.live_size();
     let cap = en.s.size();
     en.s.wide = Some(WideReads::new(&mut en.s.support));
-    assert_eq!(en.read_word(e, 128), Ok(Some(1)));
+    assert_eq!(en.read_word(e), Ok(Some(0)));
     let peak = en.s.support.peak;
     assert!(peak > en.s.support.live);
     assert_eq!(en.s.live_size(), live + en.s.support.live);
@@ -79,7 +80,7 @@ fn wide_support_is_charged_through_retry_and_dropped_at_the_job_boundary() {
     );
     retry.start_attempt(crate::limits::Budget::fixed(1));
     assert_eq!(retry.region_at, usize::MAX);
-    assert_eq!(retry.s.wide.as_ref().unwrap().get(e, 128), Some(1));
+    assert_eq!(retry.s.wide.as_ref().unwrap().get(e), Some(0));
     let (_, mut store) = retry.into_parts();
     assert!(store.wide.is_none());
     assert_eq!(store.live_size(), live);
@@ -109,7 +110,7 @@ fn clearing_and_changing_generation_drop_sparse_prefixes() {
 #[test]
 fn wide_keys_require_stable_terms_exact_scope_and_a_live_inference() {
     let environment = Environment::new();
-    for case in ["hit", "shallow", "changed", "rewound", "miss", "scope", "trial", "region", "probe"] {
+    for case in ["hit", "deferred", "changed", "rewound", "miss", "scope", "trial", "region", "probe"] {
         let mut en = engine(&environment);
         let x = en.t.node(Node::Bound(1024));
         let term = en.t.node(Node::App(x, x));
@@ -133,8 +134,9 @@ fn wide_keys_require_stable_terms_exact_scope_and_a_live_inference() {
         if case != "miss" {
             en.insert_infer(pack(key.0, term), (one, if case == "scope" { 0 } else { scope }));
         }
+        en.wide_remaining = 0;
         match case {
-            "shallow" => en.d = 2,
+            "deferred" => en.wide_remaining = 1026,
             "trial" => en.first_trial_env = en.s.envs.len() as u32,
             "region" => en.open_region(),
             "probe" => en.probe = Some(PROBE_BUDGET),
@@ -177,19 +179,28 @@ fn wide_suffix_declines_detached_dense_frames_and_obeys_frame_limits() {
 #[test]
 fn wide_unused_capture_in_a_beta_redex() {
     let environment = Environment::new();
-    for warm in [false, true] {
+    for (warm, paired) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut en = engine(&environment);
         en.enable_wide_inference();
+        en.wide_remaining = 0;
         let one = en.t.succ(0);
         let prop = en.t.node(Node::Sort(0));
         let ty = en.t.node(Node::Sort(one));
         let expected = en.t.node(Node::Pi(prop, ty));
         // In the lambda environment, slots 1..=65 are read. Slot 0
         // belongs to the beta binder and never occurs in the body.
+        // With one read per domain the high carry reaches slot 0
+        // and conservatively keeps it. Pairing reads leaves a real hole.
+        let stride = if paired { 2 } else { 1 };
         let mut tail = prop;
-        for i in (0..65).rev() {
-            let outer = en.t.node(Node::Bound(2 * i + 2));
-            tail = en.t.node(Node::Pi(outer, tail));
+        for j in (0..65).step_by(stride).rev() {
+            let index = (j + j / stride + 2) as u32;
+            let mut domain = en.t.node(Node::Bound(index));
+            if paired && j < 64 {
+                let next = en.t.node(Node::Bound(index + 2));
+                domain = en.t.node(Node::Let(ty, domain, next));
+            }
+            tail = en.t.node(Node::Pi(domain, tail));
         }
         let lam = en.t.node(Node::Lam(prop, tail));
         let head = en.t.node(Node::Lam(ty, lam));
@@ -206,20 +217,21 @@ fn wide_unused_capture_in_a_beta_redex() {
         let prev = if warm { closed } else { open };
         en.d = 1;
         let first = en.infer(true, prev, lam).unwrap();
-        assert!(en.closed(first));
+        assert_eq!(en.closed(first), warm || paired);
         assert!(
             en.lookup_infer(pack((if warm { open } else { closed }).0, lam))
                 .is_none()
         );
         let again = en.infer(true, if warm { open } else { closed }, lam).unwrap();
         assert_ne!(first, again);
-        assert!(en.closed(again));
-        let projected = if warm { again } else { first };
-        let Val::LamType(_, captured, _) = en.view().val(projected) else { panic!() };
-        assert_eq!(en.view().lookup(captured, 0), Err(LookupErr::OutsidePruned));
+        assert_eq!(en.closed(again), !warm || paired);
+        let with_open = if warm { again } else { first };
+        let Val::LamType(_, captured, _) = en.view().val(with_open) else { panic!() };
+        let slot = if paired { Err(LookupErr::OutsidePruned) } else { Ok(x) };
+        assert_eq!(en.view().lookup(captured, 0), slot);
         en.d = 0;
         let result = en.infer(true, env, redex).unwrap();
-        assert_eq!(result, projected);
+        assert_eq!(result, if warm == paired { again } else { first });
         assert!(en.closed(result));
         assert_eq!(en.quote(result), Ok(expected));
         let reference = en.eval(ROOT, expected).unwrap();
@@ -313,16 +325,56 @@ fn wide_frame_index_requires_exact_substitution_and_retained_values() {
 }
 
 #[test]
+fn the_binder_carry_covers_index_64_without_shifting_its_domain() {
+    let environment = Environment::new();
+    let mut en = engine(&environment);
+    let far = en.t.node(Node::Bound(64));
+    let domain = en.t.node(Node::Bound(3));
+    let value = en.t.node(Node::Bound(8));
+    let body = en.t.node(Node::App(far, domain));
+    let lam = en.t.node(Node::Lam(domain, body));
+    let pi = en.t.node(Node::Pi(domain, body));
+    let term = en.t.node(Node::Let(domain, value, body));
+    en.t.freeze();
+    en.s.wide = Some(WideReads::new(&mut en.s.support));
+    let common = (1 << 63) | (1 << 3) | (1 << 2);
+    assert_eq!(en.read_word(lam), Ok(Some(common)));
+    assert_eq!(en.read_word(pi), Ok(Some(common)));
+    assert_eq!(en.read_word(term), Ok(Some(common | (1 << 8))));
+    assert_eq!(en.read_word(body), Ok(Some(1 << 3)));
+}
+
+#[test]
 fn a_declined_wide_key_also_marks_an_ordinary_error_for_retry() {
-    let mut t = Terms::new();
-    let one = t.succ(0);
-    let prop = t.node(Node::Sort(0));
-    let ty = t.node(Node::Sort(one));
-    let far = t.node(Node::Bound(1024));
-    // The value has type Sort 1, but the let requires a proof of Prop.
-    let bad = t.node(Node::Let(prop, prop, far));
-    let root = (0..1024).fold(bad, |body, _| t.node(Node::Let(ty, prop, body)));
-    let (store, result) = check_retry_axiom(t, root, crate::limits::Limits::none());
+    let mut environment = Environment::new();
+    let name = environment.name("retry");
+    let mut en = engine(&environment);
+    let prop = en.t.node(Node::Sort(0));
+    let far = en.t.node(Node::Bound(129));
+    let term = en.t.node(Node::Let(prop, prop, far));
+    let bad = en.t.node(Node::Let(prop, prop, prop));
+    en.t.freeze();
+    en.enable_wide_inference();
+    let pv = en.eval(ROOT, prop).unwrap();
+    let env = (0..129).fold(ROOT, |env, _| en.extend(env, pv));
+    en.wide_remaining = 258;
+    assert!(!en.project_wide(env));
+    assert_eq!(en.wide_remaining, 129);
+    assert!(!en.s.speculative);
+    assert!(en.project_wide(env));
+    assert_eq!(en.wide_key(env, term), Ok(env));
+    let (mut t, mut store) = en.into_parts();
+    assert!(store.speculative);
+    store.clear();
+    let context = crate::synthetic::Context::new(0, [None; crate::synthetic::SPELLINGS.len()], None);
+    let d = Decl {
+        name, params: vec![], ty: bad, kind: Kind::Axiom, unsafe_: false, partial: false, identity: None,
+    };
+    let (fork, lease) = t.fork_leased();
+    let (_, store, result) = crate::check::check_declaration(
+        fork, &environment, &context, store, &d, None, false, crate::limits::Limits::none(),
+    );
+    t.retire(lease);
     assert!(store.first_pass > 0);
     assert!(!store.speculative);
     assert!(result.unwrap_err().to_string().contains("let value type mismatch"));

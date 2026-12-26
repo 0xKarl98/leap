@@ -8,13 +8,13 @@ mod tests {
         let mut wide = WideReads::new(&mut usage);
         let empty = usage.live;
         let mut budget = Budget::unlimited();
-        assert!(wide.insert(2, 4, u64::MAX, &mut usage, &mut budget).unwrap());
+        assert!(wide.insert(2, u64::MAX, &mut usage, &mut budget).unwrap());
         assert_eq!(wide.frame(EnvId(2), 4), None);
         let words = usage.live - empty;
         assert!(wide.remember_frame(EnvId(2), 4, EnvId(3), &mut usage, &mut budget).unwrap());
         assert_eq!(wide.frame(EnvId(2), 4), Some(EnvId(3)));
         assert_eq!(wide.frame(EnvId(1), 4), None);
-        assert_eq!(wide.get(2, 4), Some(u64::MAX));
+        assert_eq!(wide.get(2), Some(u64::MAX));
         assert_eq!(usage.live, empty + 2 * words);
         assert_eq!(usage.live, usage.peak);
     }
@@ -29,30 +29,26 @@ mod tests {
             inverse = inverse.wrapping_mul(2u64.wrapping_sub(route(inverse)));
         }
         assert_eq!(route(inverse), 1);
-        let key = |n: u64| {
-            let k = n.wrapping_mul(inverse);
-            ((k >> 32) as Expr, k as u32)
-        };
+        let key = |n: u64| n.wrapping_mul(inverse);
         let mut budget = Budget::unlimited();
+        let insert = |w: &mut WideReads, n: u64, usage: &mut Usage, budget: &mut Budget| {
+            w.words.insert(key(n), !n, &mut w.steps, &mut w.entries, usage, budget)
+        };
         for n in 0..512 {
-            let (e, at) = key(n);
-            wide.insert(e, at, !n, &mut usage, &mut budget).unwrap();
+            insert(&mut wide, n, &mut usage, &mut budget).unwrap();
         }
-        let (e, at) = key(512);
         static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         let mut stopped = Budget::from(with_limits(0, 0, &STOP, Limits::declaring));
         let before = usage.live;
-        assert!(wide.insert(e, at, !512, &mut usage, &mut stopped).is_err());
+        assert!(insert(&mut wide, 512, &mut usage, &mut stopped).is_err());
         assert_eq!(usage.live, before);
         assert!(stopped.spent());
-        assert_eq!(wide.get(e, at), None);
+        assert_eq!(wide.words.get(key(512)), None);
         for n in 512..4096 {
-            let (e, at) = key(n);
-            wide.insert(e, at, !n, &mut usage, &mut budget).unwrap();
+            insert(&mut wide, n, &mut usage, &mut budget).unwrap();
         }
         for n in 0..4096 {
-            let (e, at) = key(n);
-            assert_eq!(wide.get(e, at), Some(!n));
+            assert_eq!(wide.words.get(key(n)), Some(!n));
         }
         fn allocated(node: &Words) -> usize {
             match node {
@@ -71,10 +67,10 @@ mod tests {
         let mut usage = Usage::default();
         let mut stack = Pending::default();
         for n in 0..1000 {
-            stack.push(Step::Visit(n, 0), &mut usage);
+            stack.push(Step::Visit(n), &mut usage);
         }
         for n in (100..1000).rev() {
-            assert_eq!(stack.pop(&mut usage), Some(Step::Visit(n, 0)));
+            assert_eq!(stack.pop(&mut usage), Some(Step::Visit(n)));
         }
         assert!(usage.live > 0 && usage.peak > usage.live);
         stack.release(&mut usage);
@@ -92,11 +88,11 @@ mod tests {
         assert!(budget.beat().is_ok());
         assert!(budget.spent());
         let mut budget = Budget::unlimited();
-        assert!(wide.insert(9, 64, 5, &mut usage, &mut budget).unwrap());
+        assert!(wide.insert(9, 5, &mut usage, &mut budget).unwrap());
         wide.entries = ENTRIES;
         assert!(!wide.step(&usage, &mut budget).unwrap());
-        assert!(!wide.insert(9, 128, 7, &mut usage, &mut budget).unwrap());
-        assert_eq!(wide.get(9, 128), None);
+        assert!(!wide.insert(10, 7, &mut usage, &mut budget).unwrap());
+        assert_eq!(wide.get(10), None);
         wide.entries = 1;
         let live = usage.live;
         usage.live = ADMIT;
@@ -107,7 +103,7 @@ mod tests {
         wide.steps = STEPS - 1;
         assert!(wide.step(&usage, &mut budget).unwrap());
         assert!(!wide.step(&usage, &mut budget).unwrap());
-        assert_eq!(wide.get(9, 64), Some(5));
+        assert_eq!(wide.get(9), Some(5));
         assert!(!budget.spent());
         static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         let mut stopped = Budget::from(with_limits(0, 0, &STOP, Limits::declaring));
@@ -140,6 +136,7 @@ mod tests {
             false,
         );
         en.enable_wide_inference();
+        en.wide_remaining = 0;
         let pv = en.eval(ROOT, prop).unwrap();
         let tv = en.eval(ROOT, ty).unwrap();
         let env = (0..1024).fold(ROOT, |env, _| en.extend(env, pv));
@@ -154,7 +151,7 @@ mod tests {
         assert_eq!(en.infer(true, b, term), Ok(tv));
         let wide = en.s.wide.as_ref().unwrap();
         assert_eq!(wide.steps, STEPS);
-        assert_eq!(wide.get(term, 0), None);
+        assert_eq!(wide.get(term), None);
         assert!(en.lookup_infer(pack(b.0, term)).is_some());
         let (_, store) = en.into_native_retry();
         assert_eq!(store.wide.unwrap().steps, STEPS);

@@ -19,10 +19,10 @@ impl Usage {
 
 // A step is one traversal action, one prefix of at most 64 cells, or
 // one entry redistributed during a split. Even cache hits spend work.
-const STEPS: u32 = 1 << 28;
-const ENTRIES: u32 = 1 << 26;
+const STEPS: u32 = 1 << 27;
+const ENTRIES: u32 = 1 << 24;
 // Allow for one operation between size checks: a traversal block or a split distributing at most 512 entries.
-const ADMIT: usize = (1536 << 20) - (64 << 10);
+const ADMIT: usize = (512 << 20) - (64 << 10);
 
 pub(super) struct WideReads {
     steps: u32,
@@ -55,8 +55,8 @@ impl WideReads {
         Ok(true)
     }
 
-    pub(super) fn get(&self, e: Expr, start: u32) -> Option<u64> {
-        self.words.get(pack(e, start))
+    pub(super) fn get(&self, e: Expr) -> Option<u64> {
+        self.words.get(u64::from(e))
     }
 
     pub(super) fn frame(&self, parent: EnvId, hash: u32) -> Option<EnvId> {
@@ -77,12 +77,11 @@ impl WideReads {
     pub(super) fn insert(
         &mut self,
         e: Expr,
-        start: u32,
         mask: u64,
         usage: &mut Usage,
         budget: &mut Budget,
     ) -> Result<bool, Error> {
-        self.words.insert(pack(e, start), mask, &mut self.steps, &mut self.entries, usage, budget)
+        self.words.insert(u64::from(e), mask, &mut self.steps, &mut self.entries, usage, budget)
     }
 }
 
@@ -190,8 +189,9 @@ fn put(map: &mut FxHashMap<u64, u64>, key: u64, value: u64, usage: &mut Usage) {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
-    Visit(Expr, u32),
-    Finish(Expr, u32, u64),
+    Visit(Expr),
+    Shift(Expr),
+    Finish(Expr, u64),
 }
 const BLOCK: usize = 256;
 
