@@ -266,6 +266,9 @@ impl<C: Core> Elab<C> {
                 Err(_) => "elaboration: postponed or out of fuel".into(),
             }.into()),
         };
+        // `elabMutualDef` instantiates elaborated values again after `elabFunValues` (`MutualDef.lean:1404`),
+        // resolving delayed metavariables whose pending values became mvar-free during the first pass's write-back.
+        x = self.m.instantiate_mvars(x);
         let (mut lparams, mut ty, mut aux_before, mut custom_hints) = (Vec::new(), ty, None, None);
         let mut groups = Vec::new();
         if !self.let_recs_to_lift.is_empty() {
@@ -300,6 +303,9 @@ impl<C: Core> Elab<C> {
             aux_before = Some(elab.aux_before);
             custom_hints = elab.hints;
             groups = elab.groups;
+        } else {
+            // `MutualClosure.main` instantiates main values (`MutualDef.lean:1125`) even with no `let rec`s.
+            x = self.m.instantiate_mvars(x);
         }
         let mut out = Vec::new();
         let aux_all = self.aux_decls.take();
@@ -339,6 +345,9 @@ impl<C: Core> Elab<C> {
             push_aux(self, a, &mut out)?;
         }
         self.commit_aux_info();
+        // `instantiateMVarsAtPreDecls` (`MutualDef.lean:1442`) runs before checking for unassigned metavariables.
+        ty = self.m.instantiate_mvars(ty);
+        x = self.m.instantiate_mvars(x);
         if self.m.st_ref().ex.has_any_mvar(x) {
             return Err("elaboration: the value has metavariables left".into());
         }

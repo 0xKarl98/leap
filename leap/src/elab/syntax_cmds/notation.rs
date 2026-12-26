@@ -19,7 +19,7 @@ fn atom(s: &str) -> Stx {
 }
 fn mk_ident<H: Host>(h: &mut H, s: &str) -> Stx {
     let n = h.st().names.of(s);
-    Stx::Ident(Info::None, (0, 0), n, Vec::new())
+    Stx::Ident(Info::None, crate::parse::stx::IdentRaw::EMPTY, n, Vec::new())
 }
 fn num<H: Host>(h: &mut H, k: u32) -> Stx {
     node(h, "num", vec![atom(&k.to_string())])
@@ -287,7 +287,7 @@ fn unexpander<H: Host>(h: &mut H, kind: Kind, pat: &Stx, qrhs: &Stx, out: &mut O
 fn unexpander_def<H: Host>(h: &mut H, name: Name, pat: &Stx, args: Vec<Stx>, out: &mut Out) -> R<()> {
     let mut q = Q::new(&mut *h);
     let f = q.fresh_pub("f");
-    let f_id = Stx::Ident(Info::None, (0, 0), f, Vec::new());
+    let f_id = Stx::Ident(Info::None, crate::parse::stx::IdentRaw::EMPTY, f, Vec::new());
     // `$f:ident`, its kind named.
     let (nesting, spec) = (null(q.h, vec![]), node(q.h, "antiquotName", vec![atom(":"), atom("ident")]));
     let lhs = node(q.h, "ident.antiquot", vec![atom("$"), nesting, f_id, spec]);
@@ -490,7 +490,7 @@ fn macro_syntax<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<(Name, Vec<St
         } else {
             // `` `(x) ``.
             let x = h.quoted_name("x");
-            Stx::Ident(Info::None, (0, 0), x, Vec::new())
+            Stx::Ident(Info::None, crate::parse::stx::IdentRaw::EMPTY, x, Vec::new())
         };
         let (part, pat) = syntax_and_pat(h, named, &id, &arg(&a, 1))?;
         parts.push(part);
@@ -534,7 +534,7 @@ pub fn elab_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
     }
     let tail = arg(stx, 8);
     let cat = ident(&arg(&tail, 1)).ok_or("unsupported syntax")?;
-    let expty = if is_none(h, &arg(&tail, 2)) { None } else { ident(&arg(&arg(&tail, 2), 1)) };
+    let expty = (!is_none(h, &arg(&tail, 2))).then(|| arg(&arg(&tail, 2), 1));
     let pat = Stx::node(k, pats);
     let rhs = arg(&tail, 4);
     // The `elab_rules` is a command of its own, whose error is logged.
@@ -545,7 +545,7 @@ pub fn elab_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         let empty = null(h, vec![]);
         let global = node(h, "Lean.Parser.Term.attrKind", vec![empty]);
         let no_attrs = null(h, vec![]);
-        super::rules::elab_aux(h, Kind::Global, &global, k, Some(cat), expty, &arg(stx, 0), &no_attrs, out, |_q| {
+        super::rules::elab_aux(h, Kind::Global, &global, k, Some(cat), expty.as_ref(), &arg(stx, 0), &no_attrs, out, |_q| {
             Ok(vec![Alternative::generated(vec![Pat::Quot(pat)], rhs.to_syntax())])
         })
     });
