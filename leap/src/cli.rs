@@ -14415,6 +14415,24 @@ fn format_setup_file_failures(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn lean_path_names_the_workspace_of_its_directories() {
+        use super::workspace_of_lean_path;
+        let root = super::TempDir::new("leap-lean-path");
+        let (ws, other) = (root.path().join("ws"), root.path().join("other"));
+        for dir in [&ws, &other, &ws.join(".lake/packages/dep")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("lakefile.toml"), "").unwrap();
+        }
+        let built = |dir: &std::path::Path| format!("{}/.lake/build/lib/lean", dir.display());
+        let dep = built(&ws.join(".lake/packages/dep"));
+        assert_eq!(workspace_of_lean_path(&dep), Some(ws.clone()));
+        assert_eq!(workspace_of_lean_path(&format!("{dep}:{}", built(&ws))), Some(ws.clone()));
+        assert_eq!(workspace_of_lean_path(&format!("/nowhere:{}:{}/", built(&other), built(&ws))), Some(ws));
+        assert_eq!(workspace_of_lean_path(&format!("{}:", built(&other))), Some(other));
+        assert_eq!(workspace_of_lean_path(&format!("{}:/nowhere", root.path().display())), None);
+    }
+
+    #[test]
     fn short_write_never_publishes_a_partial_file() {
         let dir = super::TempDir::new("leap-short-write");
         let path = dir.path().join("artifact");
