@@ -14468,7 +14468,7 @@ mod tests {
             packages: packages.iter().map(|(dir, _)| WorkspacePkg {
                 key_name: (*dir).to_owned(), dir: PathBuf::from(dir), lean_lib_dir: format!("{dir}/lib"), ir_dir: format!("{dir}/ir"),
             }).collect(),
-            libraries: packages.iter().flat_map(|(dir, libs)| libs.iter().map(|lib| WorkspaceLib {
+            libraries: packages.iter().flat_map(|(dir, libs)| libs.iter().map(move |lib| WorkspaceLib {
                 pkg_key_name: (*dir).to_owned(), src_dir: PathBuf::from(dir), roots: vec![(*lib).to_owned()], globs: Vec::new(), should_precompile_imports: false,
             })).collect(),
             exe_roots: Vec::new(),
