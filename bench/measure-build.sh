@@ -58,7 +58,7 @@ fits() {
   for crate in 9leap_elab 7lean_rt 11leap_kernel; do
     identity=$("$bin/llvm-nm" "$2" | most "$crate")
     [[ -n $identity && $identity = "$("$bin/llvm-profdata" show --all-functions "$1" | most "$crate")" ]] ||
-      { echo "measure-build.sh: the PGO profile (leap/pgo) is of another ${crate##*[0-9]} than this build's, which is as slow as an untrained one. bench/pgo.sh makes a new one." >&2; return 1; }
+      { echo "measure-build.sh: the PGO profile (leap/pgo) is of another ${crate##*[0-9]} than this build's, which is compiled without counts for it. bench/pgo.sh makes a new one." >&2; return 1; }
   done
 }
 rm -f "$target/measure/build.json"
