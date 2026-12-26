@@ -1026,7 +1026,7 @@ impl<C: Core> Elab<C> {
             let mut r = Ok(());
             while self.command.scopes.len() > mark {
                 let header = self.command.scopes.last().expect("opened scope").header;
-                if let Err(e) = self.end_scopes(Some(header)) && r.is_ok() {
+                if let Err(e) = self.end_scopes((!header.is_anon()).then_some(header)) && r.is_ok() {
                     r = Err(e);
                 }
             }
@@ -3863,11 +3863,15 @@ impl<C: Core> Elab<C> {
             ParserEffect::EndLocalScope(depth, _) => ScopeOp::DelimitsLocal(*depth),
             ParserEffect::Register(..) => unreachable!("a parser entry is not a scope change"),
         };
+        if let ParserEffect::PopScope(layer) = e {
+            let res = self.lean_meta_scope(op);
+            self.environment_scopes.pop(layer);
+            self.effects.parser.push(e);
+            return res;
+        }
         self.lean_meta_scope(op)?;
-        match e {
-            ParserEffect::PushScope(layer) => self.environment_scopes.push(layer),
-            ParserEffect::PopScope(layer) => self.environment_scopes.pop(layer),
-            _ => {}
+        if let ParserEffect::PushScope(layer) = e {
+            self.environment_scopes.push(layer);
         }
         self.effects.parser.push(e);
         Ok(())
