@@ -847,6 +847,14 @@ fn forwarded_syntax_and_verso_section_var_docs() {
     check_project(&[("Aeneas", include_str!("../fixtures/forwarded_syntax_and_verso_doc.lean"))]);
 }
 
+/// `instantiateMVars` matches stock's single-pass write-back without re-checking resolvability,
+/// and `elab` commands run the post-`elabFunValues` / pre-decl `instantiateMVars` passes like
+/// stock `elabMutualDef` so nested delayed metavariables resolve before the metavariable check.
+#[test]
+fn delayed_mvar_elab_matches_stock() {
+    check_project(&[("Aeneas", include_str!("../fixtures/delayed_mvar_elab.lean"))]);
+}
+
 /// Direct `maxRecDepth` reporting in `decide`, pointer-identity preservation in `instantiateMVars`,
 /// mutual-clique smart unfolding, and caller message scope in `mkAuxTheorem`.
 #[test]

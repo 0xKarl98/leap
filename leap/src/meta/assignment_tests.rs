@@ -945,7 +945,7 @@ fn pass2_tracks_aliases_through_shadowing_and_sibling_scopes() {
 }
 
 #[test]
-fn pass2_resolves_delayed_mvar_when_pending_normalization_drops_unused_mvar_arg() {
+fn pass2_writes_back_pending_and_resolves_on_next_call() {
     fn delayed(m: &mut Meta, param: Expr, body: Expr) -> (Expr, u32) {
         let prop = m.st.prop();
         let ty = m.st.pi(Name::ANON, BI::Default, prop, prop);
@@ -969,8 +969,9 @@ fn pass2_resolves_delayed_mvar_when_pending_normalization_drops_unused_mvar_arg(
     let y = m.push_local_raw(Name::ANON, prop, None, BI::Default);
     let hole = m.new_mvar(prop, MKind::Natural);
 
-    // 1. Single-level: `inner` drops `u` (applied to unassigned `hole`), so normalizing
-    //    `outer`'s pending eliminates `hole` and makes `outer` resolvable in the same pass.
+    // 1. Single-level: `inner` drops `u` (applied to unassigned `hole`). Matching stock
+    //    `instantiate_mvars.cpp:734-746`, the first call leaves `outer a` unexpanded while
+    //    normalizing and writing back `outer_pending := f x`; the second call resolves `outer a`.
     let fx = m.st.app(f, x);
     let (inner, _) = delayed(&mut m, u, fx);
     let inner_hole = m.st.app(inner, hole);
@@ -978,10 +979,12 @@ fn pass2_resolves_delayed_mvar_when_pending_normalization_drops_unused_mvar_arg(
     let call = m.st.app(outer, a);
     let expected = m.st.app(f, a);
     let once = m.instantiate_mvars(call);
-    assert_eq!(once, expected, "first instantiate_mvars must resolve outer in one pass");
-    assert_eq!(m.instantiate_mvars(once), expected);
+    assert_eq!(once, call, "first instantiate_mvars matches stock: writes back pending without re-checking");
+    assert_eq!(m.assignment(outer_pending), Some(fx));
+    assert_eq!(m.instantiate_mvars(once), expected, "second instantiate_mvars resolves outer after write-back");
 
-    // 2. Shared pending: a second delayed mvar sharing `outer_pending` also resolves in one pass.
+    // 2. Shared pending: a second delayed mvar sharing `outer_pending` now resolves immediately
+    //    because `outer_pending` was written back to `f x`.
     let ty = m.st.pi(Name::ANON, BI::Default, prop, prop);
     let outer2 = m.new_mvar(ty, MKind::SyntheticOpaque);
     let E::MVar(outer2_id) = m.st.get(outer2) else { unreachable!() };
@@ -989,18 +992,23 @@ fn pass2_resolves_delayed_mvar_when_pending_normalization_drops_unused_mvar_arg(
     let call2 = m.st.app(outer2, b);
     assert_eq!(m.instantiate_mvars(call2), m.st.app(f, b));
 
-    // 3. Two-level nesting: `top` -> `mid` -> `inner2 hole`, resolved in a single pass.
+    // 3. Two-level nesting: `top` -> `mid a` -> `inner2 hole`. First call writes back `mid_pending := f y`
+    //    while leaving `top b` unexpanded; on the second call `is_resolvable_expr(mid a)` is now true,
+    //    so `top b` resolves completely to `f b`.
     let fy = m.st.app(f, y);
     let (inner2, _) = delayed(&mut m, u, fy);
     let inner2_hole = m.st.app(inner2, hole);
-    let (mid, _) = delayed(&mut m, x, inner2_hole);
+    let (mid, mid_pending) = delayed(&mut m, x, inner2_hole);
     let mid_a = m.st.app(mid, a);
     let (top, _) = delayed(&mut m, y, mid_a);
     let top_call = m.st.app(top, b);
-    assert_eq!(m.instantiate_mvars(top_call), m.st.app(f, b));
+    let t1 = m.instantiate_mvars(top_call);
+    assert_eq!(t1, top_call);
+    assert_eq!(m.assignment(mid_pending), Some(fy));
+    assert_eq!(m.instantiate_mvars(t1), m.st.app(f, b));
 
     // 4. Genuine unresolvable case: `inner_keep` actually uses `u`, so `hole` survives
-    //    normalization and `outer_keep` must stay unexpanded.
+    //    normalization and `outer_keep` stays unexpanded across calls.
     let fu = m.st.app(f, u);
     let (inner_keep, _) = delayed(&mut m, u, fu);
     let inner_keep_hole = m.st.app(inner_keep, hole);
@@ -1008,4 +1016,5 @@ fn pass2_resolves_delayed_mvar_when_pending_normalization_drops_unused_mvar_arg(
     let keep_call = m.st.app(outer_keep, a);
     assert_eq!(m.instantiate_mvars(keep_call), keep_call);
     assert_eq!(m.assignment(keep_pending), Some(m.st.app(f, hole)));
+    assert_eq!(m.instantiate_mvars(keep_call), keep_call);
 }
