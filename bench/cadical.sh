@@ -45,12 +45,13 @@ got=$(git -C "$src/cadical" rev-parse HEAD)
 cd "$src/cadical"
 # src/cadical.mk: every C++ source but the model-based tester's and every C source, `-O3 -DNDEBUG -DNBUILD`, with the
 # toolchain's `-DNCLOSEFROM`.
-ls src/*.cpp | grep -v mobical | xargs -P "$(nproc)" -I{} sh -c \
+jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+ls src/*.cpp | grep -v mobical | xargs -P "$jobs" -I{} sh -c \
   'c++ -std=c++11 -O3 -DNDEBUG -DNBUILD -DNCLOSEFROM -c "$1" -o "$(basename "$1" .cpp).o"' _ {}
 shopt -s nullglob
 c_sources=(src/*.c)
 if [ "${#c_sources[@]}" -gt 0 ]; then
-  printf '%s\n' "${c_sources[@]}" | xargs -P "$(nproc)" -I{} sh -c \
+  printf '%s\n' "${c_sources[@]}" | xargs -P "$jobs" -I{} sh -c \
     'c++ -x c -O3 -DNDEBUG -DNBUILD -DNCLOSEFROM -c "$1" -o "$(basename "$1" .c).o"' _ {}
 fi
 c++ -o "$set/bin/cadical" *.o
