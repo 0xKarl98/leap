@@ -8553,13 +8553,10 @@ impl<C: Core> Elab<C> {
         }
         // A realization adopted from an imported module's hidden copy keeps that module in
         // `module_of`, so `is_imported_const` stays true even though this module bound it locally.
-        if (self.is_imported_const(n)
-            && !self.command.realized_consts.contains(&n)
-            && !self.branch_realized.contains(&n)
-            && !self.command.async_realized.contains(&n)
-            && self.realizing.is_empty())
-            || !Meta::<C>::loaded()
-        {
+        let adopted = self.m.installed_modules().is_some_and(|ms| {
+            self.m.env().index_of(n).is_some_and(|i| ms.has_adopted(i))
+        });
+        if (self.is_imported_const(n) && !adopted) || !Meta::<C>::loaded() {
             return false;
         }
         let Some(meta) = Meta::enter(self) else { return false };

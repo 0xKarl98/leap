@@ -1810,6 +1810,8 @@ elab "try_fail_then_succeed" : tactic => do
     throwError "forced rollback"
   catch _ =>
     s.restore
+  let envAfterRestore ← getEnv
+  logInfo m!"after_restore={envAfterRestore.contains `depPick.congr_simp (skipRealize := true)}"
   evalTactic (← `(tactic| simp only [Nat.add_zero]))
   let env ← getEnv
   logInfo m!"after_ok={env.contains `depPick.congr_simp (skipRealize := true)}"
@@ -1827,5 +1829,6 @@ theorem leafUse (n : Nat) (h : n + 0 = n + 0) (h_step : depPick (n + 0) h) :
         ("CompPoly", leaf),
     ]);
     let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
+    assert!(messages.contains("after_restore=false"), "{messages}");
     assert!(messages.contains("after_ok=true"), "{messages}");
 }
