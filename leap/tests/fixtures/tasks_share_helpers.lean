@@ -138,7 +138,7 @@ macro "from_macro" : term => return Syntax.mkNatLit (working (match (115 : Nat) 
 #guard_msgs in
 #eval from_macro
 set_option Elab.async true in
-@[simp] theorem inProof (k : Nat) : k = k := by
+@[simp] theorem inProof (k : Nat) : k + 0 = k := by
   have _x : Nat := working (match k with | 116 => 17 | n => n)
   rfl
 /-- info: 'inProof' does not depend on any axioms -/
