@@ -1022,7 +1022,11 @@ fn prune(root: &Path, current: &str, now: SystemTime, retention: Retention) -> s
     for (used, name, lease_path, _lease) in idle {
         let expired = retention.idle.is_some_and(|idle| now.duration_since(used).unwrap_or_default() >= idle);
         if expired || retained >= retention.keep || name.ends_with(".tmp") {
-            std::fs::remove_dir_all(root.join(&name))?;
+            // A writer that finished since the entries were listed has published its transaction under the set's name.
+            match std::fs::remove_dir_all(root.join(&name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                removed => removed?,
+            }
             // A transaction may share its key with the published set.
             if !name.ends_with(".tmp") {
                 std::fs::remove_file(lease_path)?;
@@ -1569,6 +1573,22 @@ pub(crate) mod tests {
         prune(root, "snap-3", SystemTime::now(), PROJECT).unwrap();
         assert!(root.join(".ws-dep-staging/dep-staging-1/kernel.image").is_file());
         assert!(!root.join(".ws-dep-staging.lease").exists());
+    }
+
+    #[test]
+    fn prune_leaves_a_set_published_after_it_listed_the_transaction() {
+        let project = Project::new();
+        let root = &project.0;
+        fs::create_dir_all(root.join("made.tmp")).unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // Pruning opens the lease of each entry that it lists, and looks for the processes that use it afterwards.
+                while !root.join("made.lease").exists() { std::thread::yield_now(); }
+                fs::rename(root.join("made.tmp"), root.join("made")).unwrap();
+            });
+            prune(root, "other", SystemTime::now(), Retention { keep: 1, idle: None }).unwrap();
+        });
+        assert!(root.join("made").is_dir());
     }
 
     #[test]
