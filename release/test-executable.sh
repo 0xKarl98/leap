@@ -66,7 +66,7 @@ LEAN
 build() { "$leap" --offline -j 2 build "$@"; }
 run() { "$leap" --offline -j 2 exe hello "$@"; }
 file=.lake/build/bin/hello
-launcher() { tail -c8 "$file" | grep -qFx LEAPEXE1; }
+launcher() { tail -c8 "$file" | grep -Fx LEAPEXE1 >/dev/null; }
 build Greetings
 test ! -e .lake/leap/executables
 run one | grep -Fx 'hello one'
