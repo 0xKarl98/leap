@@ -49,3 +49,47 @@ elab "test_nested_delayed_elab" : command =>
   pure ()
 
 test_nested_delayed_elab
+
+-- 3. Multi-level dropping chains (2 and 3 dropping levels, requiring 3 and 4 `instantiateMVars`
+--    passes respectively) must succeed in both ordinary `def` and `elab` commands, matching stock
+--    `elabMutualDef`'s four passes (`elabFunValues`, post-`elabFunValues`, `MutualClosure.main`,
+--    and `instantiateMVarsAtPreDecls`).
+def mkDroppingChain (levels : Nat) : MetaM Expr := do
+  let nat := Lean.mkConst ``Nat
+  let f := Lean.mkConst ``Nat.succ
+  withLCtx {} {} do
+    withLocalDeclD `x nat fun x => do
+      let rec build (k : Nat) (acc : Expr) : MetaM Expr := do
+        match k with
+        | 0 => pure acc
+        | k + 1 =>
+          withLocalDeclD `y nat fun y => do
+            let hole ← mkFreshExprMVar nat
+            let inner ← mkFreshExprMVar (mkForall `z .default nat nat)
+            let innerPending ← mkFreshExprMVar nat
+            assignDelayedMVar inner.mvarId! #[y] innerPending.mvarId!
+            innerPending.mvarId!.assign acc
+            build k (mkApp inner hole)
+      let body ← build levels (mkApp f x)
+      let outer ← mkFreshExprMVar (mkForall `w .default nat nat)
+      let outerPending ← mkFreshExprMVar nat
+      assignDelayedMVar outer.mvarId! #[x] outerPending.mvarId!
+      outerPending.mvarId!.assign body
+      pure (mkApp outer (mkNatLit 7))
+
+elab "mk_drop2%" : term => mkDroppingChain 2
+elab "mk_drop3%" : term => mkDroppingChain 3
+
+def testDrop2Def : Nat := mk_drop2%
+def testDrop3Def : Nat := mk_drop3%
+
+elab "test_drop2_elab" : command =>
+  let _ : Nat := mk_drop2%
+  pure ()
+
+elab "test_drop3_elab" : command =>
+  let _ : Nat := mk_drop3%
+  pure ()
+
+test_drop2_elab
+test_drop3_elab
