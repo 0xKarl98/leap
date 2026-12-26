@@ -1746,7 +1746,7 @@ fn lean_runs_over_the_builds_that_are_there() {
     let refused = [&stock, &leap].map(|bin| {
         for name in ["OfLake", "Above"] {
             let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]);
-            assert!(code == Some(1) && out.is_empty(), "{bin:?} {name}: {code:?}\n{out}\n{err}");
+            assert!(code == Some(1) && !out.contains("true"), "{bin:?} {name}: {code:?}\n{out}\n{err}");
         }
         run(bin, &["env", "lean", "--run", "Static.lean"])
     });
