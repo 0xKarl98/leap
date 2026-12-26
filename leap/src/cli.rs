@@ -5231,7 +5231,7 @@ impl Workspace {
         };
         // A build of most modules loads most of them into the kernel anyway: its roots are committed in it.
         let few_missing = 2 * hits.len() > unbuilt.len();
-        let waiting = (cfg.defer_roots && crate::build::partial::may_leave_roots() && few_missing && !is_deps && !cfg.olean_only && !matches!(exact_set, ExactSet::All)).then(|| {
+        let waiting = (cfg.defer_roots && few_missing && !is_deps && !cfg.olean_only && !matches!(exact_set, ExactSet::All)).then(|| {
             let hit: rustc_hash::FxHashSet<&str> = hits.iter().map(|(m, ..)| m.as_str()).collect();
             // An executable's modules are all committed.
             let needed = if let ExactSet::Targets(roots) = &exact_set { transitive_module_closure(plan, roots) } else { Default::default() };
@@ -5241,16 +5241,16 @@ impl Workspace {
             })
         });
         // Whether only roots are left that wait since an earlier build, over the very modules it had.
-        let still_waiting = waiting.as_ref().filter(|waiting| hits.len() + waiting.roots.len() == unbuilt.len()).filter(|waiting| {
+        let still_waiting = waiting.as_ref().filter(|waiting| hits.len() + waiting.roots.len() == unbuilt.len()).and_then(|waiting| {
             let artifacts = hits.iter().map(|(m, _, entry, _)| (m.as_str(), entry.artifact)).collect();
-            waiting.roots.iter().all(|root| waiting.waits(root, &artifacts))
+            waiting.roots.iter().map(|root| waiting.kept(root, &artifacts)).collect::<Option<Vec<_>>>()
         });
         if (hits.len() == unbuilt.len() || still_waiting.is_some()) && !any_required_iface_hit {
             let hits: Vec<(String, crate::build::user_cache::Entry, bool)> =
                 hits.into_iter().map(|(m, _, entry, is_iface)| (m, entry, is_iface)).collect();
             let base_stand_ins = base_on_stand_ins(&base_set, plan);
             cached_build(&cache, plan, &base_stand_ins, out, &hits);
-            if let Some(waiting) = still_waiting { waiting.add_rows(out); }
+            if let Some(roots) = still_waiting { WaitingRoots::add_rows(&roots, out); }
             if !is_deps && !unbuilt.is_empty() {
                 let n = unbuilt.len();
                 let noun = if n == 1 { "module" } else { "modules" };
@@ -8141,13 +8141,9 @@ impl Workspace {
         let rows = status.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a status row")).filter(|row| row["waiting"] == true);
         let mut waiting = Vec::new();
         for row in rows {
-            let module = row["module"].as_str().expect("a status row's module").to_owned();
-            // A root that waits since an earlier build has its imports kept.
-            if let Ok(imports) = serde_json::from_value(row["imports"].clone()) {
-                let root = crate::build::Waits { module: module.clone(), imports };
-                write_atomic(&of(&module), &serde_json::to_vec(&root).expect("a root")).unwrap_or_else(|e| fail(&format!("{}: {e}", of(&module).display())));
-            }
-            waiting.push(module);
+            let root = waiting_row(&row);
+            write_atomic(&of(&root.module), &serde_json::to_vec(&root).expect("a root")).unwrap_or_else(|e| fail(&format!("{}: {e}", of(&root.module).display())));
+            waiting.push(root.module);
         }
         if dir.is_dir() {
             for (module, _) in built { let _ = std::fs::remove_file(of(module)); }
@@ -8631,6 +8627,11 @@ struct WaitingRoot {
     closure: Vec<String>,
 }
 
+/// The root of the status row `row`, which waits.
+fn waiting_row(row: &serde_json::Value) -> crate::build::Waits {
+    serde_json::from_value(serde_json::json!({"module": row["module"], "imports": row["imports"]})).expect("a waiting root's row")
+}
+
 /// What a workspace's builds keep of its roots ([`crate::build::of_root`]).
 fn waiting_dir(state: &Path) -> PathBuf { state.join("waiting") }
 
@@ -8665,16 +8666,18 @@ impl WaitingRoots {
 
     fn file(&self, root: &WaitingRoot) -> PathBuf { crate::build::of_root(&self.dir, &root.module, "over") }
 
-    fn waits(&self, root: &WaitingRoot, artifacts: &rustc_hash::FxHashMap<&str, crate::artifact::Hash>) -> bool {
-        Self::over(root, artifacts).is_some_and(|over| std::fs::read_to_string(self.file(root)).is_ok_and(|recorded| recorded == over))
+    /// The record of `root` over the workspace's artifacts, if there is one.
+    fn kept(&self, root: &WaitingRoot, artifacts: &rustc_hash::FxHashMap<&str, crate::artifact::Hash>) -> Option<crate::build::Waits> {
+        let (over, root): (String, crate::build::Waits) = serde_json::from_slice(&std::fs::read(self.file(root)).ok()?).ok()?;
+        (Self::over(self.roots.iter().find(|r| r.module == root.module)?, artifacts)? == over).then_some(root)
     }
 
-    /// Add the roots' rows to those of a build in `out` that had nothing else to do.
-    fn add_rows(&self, out: &Path) {
+    /// Add the rows of `roots`, which still wait, to those of a build in `out` that had nothing else to do.
+    fn add_rows(roots: &[crate::build::Waits], out: &Path) {
         use std::io::Write;
         let path = out.join("status.jsonl");
         let mut rows = String::new();
-        for root in &self.roots { rows += &format!("{}\n", serde_json::json!({"module": root.module, "status": "built", "cached": true, "waiting": true})); }
+        for root in roots { rows += &format!("{}\n", serde_json::json!({"module": root.module, "status": "built", "cached": true, "waiting": true, "imports": root.imports})); }
         std::fs::File::options().append(true).open(&path).and_then(|mut file| file.write_all(rows.as_bytes()))
             .unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
     }
@@ -8686,12 +8689,12 @@ impl WaitingRoots {
         let rows: Vec<serde_json::Value> = rows.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
         let artifacts = rows.iter().filter_map(|row| Some((row["module"].as_str()?, crate::artifact::of_hex(row["artifact"].as_str()?).ok()?))).collect();
         for root in &self.roots {
-            let waits = rows.iter().any(|row| row["module"] == root.module.as_str() && row["waiting"] == true && row["source"] == crate::artifact::hex(&root.source));
+            let waits = rows.iter().find(|row| row["module"] == root.module.as_str() && row["waiting"] == true && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
             let silent = !std::fs::metadata(out.join(format!("{}.messages", root.module))).is_ok_and(|messages| messages.len() > 0);
             let file = self.file(root);
             // Without a record the next build elaborates it again.
-            let _ = match Self::over(root, &artifacts).filter(|_| waits && silent) {
-                Some(over) => std::fs::create_dir_all(&self.dir).and_then(|()| write_atomic(&file, over.as_bytes())),
+            let _ = match Self::over(root, &artifacts).zip(waits).filter(|_| silent) {
+                Some(kept) => std::fs::create_dir_all(&self.dir).and_then(|()| write_atomic(&file, &serde_json::to_vec(&kept).expect("a root's record"))),
                 None => std::fs::remove_file(&file),
             };
         }
@@ -11925,8 +11928,7 @@ fn quiet_build_with_poll(
 /// the user's store, so that their modules build from source, as they would without the cache, and the command runs
 /// again. Each artifact counts once, and a run that evicts none ends the command with the failure's message, so the
 /// command ends. A build that could not restore a module while others were restored over a baseline runs again too, once,
-/// without baselines (`build::partial::restart_without_baselines`), and a build with a root that cannot wait for the
-/// kernel, once for each (`build::partial::restart_with_root`). The run shares this process's terminal and process
+/// without baselines (`build::partial::restart_without_baselines`). The run shares this process's terminal and process
 /// group, which a terminal's signal reaches whole: this process waits for the run to end on it; a signal to this process
 /// alone ends the run after a grace period, and this process's end, the run. Its exit status is the command's.
 fn rerun_past_cache_misses() -> i32 {
@@ -11942,7 +11944,6 @@ fn rerun_past_cache_misses() -> i32 {
     leap_sys::process::install_managed_child_signals();
     let mut retried = std::collections::BTreeSet::new();
     let mut without_baselines = false;
-    let mut roots = std::collections::BTreeSet::new();
     let code = loop {
         let mut run = Command::new(&exe);
         run.arg0(&arg0).args(&rest).env(crate::build::partial::EVICT_VAR, &evict);
@@ -11958,10 +11959,6 @@ fn rerun_past_cache_misses() -> i32 {
         if !without_baselines && let Some(module) = crate::build::partial::baseline_failed(&evict) {
             without_baselines = true;
             eprintln!("the leap cache: {module}: building again over the present artifacts");
-            continue;
-        }
-        if let Some(root) = crate::build::partial::take_root(&evict) && roots.insert(root.clone()) {
-            eprintln!("{root} does more than import: building again, with its imports checked together");
             continue;
         }
         match crate::build::partial::evict_failed(&evict, &mut retried, |line| eprintln!("{line}")) {

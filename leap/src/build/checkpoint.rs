@@ -4523,10 +4523,15 @@ impl<'a> Zygote<'a> {
     }
 
     /// Whether `k`, whose imports are all published, waits for the kernel after all: not if their names could make the kernel
-    /// refuse them. The kernel then takes it now, over the sections that waited.
+    /// refuse them, or if its elaboration in this build needed the kernel ([`commit_root`]). The kernel then takes it now, over
+    /// the sections that waited.
     fn settle_waiting(&mut self, k: usize) {
         if !self.cx.artifacts.waiting[k] { return; }
         let dir = PathBuf::from(std::env::var_os(DEFER_ROOTS).expect("the indexes of names"));
+        if of_root(&dir, &self.layout.names[k], "commits").exists() {
+            eprintln!("{}: built again and committed now, as it needs the kernel", self.layout.names[k]);
+            return self.commit_waiting(k);
+        }
         let index = of_root(&dir, &self.layout.names[k], "names");
         let (artifacts, stores) = (&self.cx.artifacts, self.cx.artifacts.stores());
         let may_wait = fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
@@ -6688,18 +6693,25 @@ impl Waits {
     }
 }
 
-/// End this build, in which the root `module` waits, though it does more than import: an importer's hook at the end of the
-/// file declared something, or the file changed since [`waiting_roots`] read it. The command runs the build again, and
-/// that build and later ones have the kernel take the root, until it declares nothing ([`root_committed`]).
-pub(super) fn commit_root(module: &str) -> ! {
+/// End this lane, in which the root `module` waits, though it needs the kernel: Lean code at the end of the file asks the
+/// kernel, which lacks the root's imports, or declares something, or the file changed since [`waiting_roots`] read it. The
+/// build has the root built again, alone, over a kernel that takes it ([`super::recovery::COMMIT_ROOT`]). In later builds
+/// it does not wait while its file is `source`, the digest of what this lane read.
+pub(crate) fn commit_root(module: &str, source: &crate::artifact::Hash) -> ! {
     let mark = of_root(Path::new(&std::env::var_os(DEFER_ROOTS).expect("the directory of the roots")), module, "commits");
-    fs::create_dir_all(mark.parent().expect("a directory")).and_then(|()| fs::write(&mark, "")).required("write", || mark);
-    super::partial::restart_with_root(module)
+    fs::create_dir_all(mark.parent().expect("a directory")).and_then(|()| fs::write(&mark, source)).required("write", || mark);
+    super::recovery::end_lane(super::recovery::COMMIT_ROOT)
 }
 
-/// The kernel took `module`, which declares nothing: it may wait from here on, if it only imports.
-pub(super) fn root_committed(module: &str) {
-    if let Some(dir) = std::env::var_os(DEFER_ROOTS) { let _ = fs::remove_file(of_root(Path::new(&dir), module, "commits")); }
+/// Whether the root `module` with the text `text` may wait as far as earlier builds know ([`commit_root`]). What they know
+/// of another text goes.
+fn may_wait_again(dir: &Path, module: &str, text: &str) -> bool {
+    let mark = of_root(dir, module, "commits");
+    match fs::read(&mark) {
+        Ok(source) if source == blake3::hash(text.as_bytes()).as_bytes() => false,
+        Ok(_) => fs::remove_file(&mark).is_ok(),
+        Err(_) => true,
+    }
 }
 
 /// The roots that wait for the kernel, where the build may defer them ([`DEFER_ROOTS`]): a module that only imports, that
@@ -6713,8 +6725,7 @@ fn waiting_roots(layout: &Layout, selected: &[bool], exact_all: bool, exact_requ
     for imports in &layout.imports { for &(j, _) in imports { imported[j] = true; } }
     for k in layout.dep_end..n {
         waiting[k] = selected[k] && !imported[k] && !exact_required[k] && layout.oleans[k].is_none()
-            && fs::read_to_string(&layout.files[k]).is_ok_and(|text| super::plan::only_imports(&text))
-            && !of_root(Path::new(&dir), &layout.names[k], "commits").exists();
+            && fs::read_to_string(&layout.files[k]).is_ok_and(|text| super::plan::only_imports(&text) && may_wait_again(Path::new(&dir), &layout.names[k], &text));
     }
     waiting
 }

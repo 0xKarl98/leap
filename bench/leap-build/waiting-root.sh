@@ -117,6 +117,14 @@ whole_again()
 for name in sources: (proj / name).write_text("import (\n")
 assert export() == while_waiting, "the export of the committed root differs"
 for name, text in sources.items(): (proj / name).write_text(text)
+# A build with nothing to do leaves what the export needs, whatever became of it.
+edit("M5", "kept")
+rows, _ = build()
+assert rows["Proj"].get("waiting"), rows["Proj"]
+now = export()
+for record in (proj / ".lake/leap/waiting").glob("*.waits"): record.unlink()
+rows, out = build()
+assert all(row.get("cached") for row in rows.values()) and export() == now, (rows, out)
 # Over other builds of its imports it is not built.
 (proj / "Proj.lean").write_text(sources["Proj.lean"] + "\n")
 edit("M5", "over")
@@ -177,25 +185,54 @@ print("what a linter reads at the end of the root is read again")
 # into more than imports, which the kernel gets in this build.
 root = (proj / "Proj.lean").read_text()
 kept = source["M9"]
-def rewrites(name, text): return kept + f"theorem M9.{name} : 1 = 1 := rfl\n#eval IO.FS.writeFile \"Proj.lean\" {json.dumps(text)}\n"
+def rewrites(name, text, more=""):
+    return kept + f"""theorem M9.{name} : 1 = 1 := rfl
+#eval show IO Unit from do
+  {more}IO.FS.writeFile "Proj.lean" {json.dumps(text)}
+"""
 write("M9", rewrites("imports", root + "-- Changed.\n"))
 rows, _ = build()
 assert rows["Proj"].get("waiting") and (proj / "Proj.lean").read_text() != root, rows["Proj"]
 (proj / "Proj.lean").write_text(root)
 rows, _ = build()
 assert "artifact" in rows["Proj"] and not rows["Proj"].get("cached"), rows["Proj"]
-write("M9", rewrites("declares", root + "theorem more : 1 = 1 := rfl\n"))
+# The module lists a directory, so that no cache has it, and says that it ran: the root alone is built again.
+write("M9", rewrites("declares", root + "theorem more : 1 = 1 := rfl\n",
+    'let _ ← System.FilePath.readDir "."\n  IO.FS.withFile "ran" .append fun h => h.putStrLn "ran"\n  '))
 rows, out = build()
-assert "artifact" in rows["Proj"] and "Proj" in in_set(work / "waits") and out.count("does more than import") == 1, (rows["Proj"], out)
+assert "artifact" in rows["Proj"] and "Proj" in in_set(work / "waits"), (rows["Proj"], out)
+assert (proj / "ran").read_text() == "ran\n", (proj / "ran").read_text()
 (proj / "Proj.lean").write_text(root)
 write("M9", kept)
 edit("M5", "back")
 rows, out = build()
-assert "artifact" in rows["Proj"] and "does more than import" not in out, (rows["Proj"], out)
-edit("M5", "last")
-rows, _ = build()
-assert rows["Proj"].get("waiting"), rows["Proj"]
+assert rows["Proj"].get("waiting"), (rows["Proj"], out)
 print("a root that changes during the build is built as it was read")
+
+# A linter that asks the kernel at the end of the root about what an edit just made. The kernel answers over all of the
+# root's imports, once: after the first such build the root does not wait.
+write("M11", """import Lean
+open Lean Elab Command
+initialize addLinter { run := fun stx => do
+  if stx.isOfKind ``Parser.Command.eoi && (← getMainModule) == `Proj then
+    IO.FS.withFile "asked" .append fun h => h.putStrLn "asked"
+    unless (Kernel.isDefEq (← getEnv) {} (mkConst `flag) (mkConst ``Bool.true)).toOption == some true do
+      logError "the kernel says otherwise" }
+""")
+write("M5", source["M5"] + "def flag : Bool := true\n")
+rows, out = build()
+assert "artifact" in rows["Proj"] and "says otherwise" not in out, (rows["Proj"], out)
+(proj / "asked").unlink()
+edit("M6", "asks")
+rows, out = build()
+assert "artifact" in rows["Proj"] and (proj / "asked").read_text() == "asked\n", (rows["Proj"], out, (proj / "asked").read_text())
+write("M5", source["M5"].replace("flag : Bool := true", "flag : Bool := false"))
+rows, out = build(1)
+assert "says otherwise" in out, out
+write("M5", source["M5"].replace("flag : Bool := false", "flag : Bool := true"))
+write("M11", plain)
+rows, _ = build()
+print("what asks the kernel about the root's imports has its answer")
 
 # Two axioms of one name and another type: only the kernel's view of all imports has both.
 write("M7", source["M7"] + "axiom clash : Nat\n")

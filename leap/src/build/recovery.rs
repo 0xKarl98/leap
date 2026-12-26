@@ -446,6 +446,7 @@ fn finalize_terminal_lane_exit(
 fn replay_after(result: ExitStatus, oom_evidence: bool, panic_file: &Path, active_file: &Path,
     failures: &mut Failures, outside_kernel_losses: &mut u32, out: &Path, checks: Option<&Path>) -> std::io::Result<Option<WorkerExit>> {
     let code = result.code().unwrap_or_else(|| 128 + result.signal().unwrap_or(0));
+    if code == COMMIT_ROOT { return Ok(None); }
     // A cache failure ends the build: no verdict on the module, which neither builds again nor stands in.
     if result.code() == Some(super::partial::EXIT) {
         let message = fs::read_to_string(panic_file.with_file_name(super::partial::FAILURE_FILE)).ok();
@@ -580,6 +581,10 @@ impl Watch {
 
 /// A lane process's exit status after the module it built: the zygote forks the lane again for its next one.
 pub(super) const NEXT_MODULE: i32 = 75;
+
+/// The exit status of a lane process whose module, a root that was to wait for the kernel, is built again with a kernel that
+/// takes it ([`super::checkpoint::commit_root`]).
+pub(super) const COMMIT_ROOT: i32 = 77;
 
 /// End a lane's process with `code`, its output flushed: without the thread-local destructors and exit handlers that
 /// `std::process::exit` runs, which would free the state the process shares with its zygote and so copy its pages.

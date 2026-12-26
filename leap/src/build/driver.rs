@@ -1620,6 +1620,7 @@ fn build_with(
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages, None);
+                if let Some(kernel) = &mut cx.e.m.kernel { kernel.set_waiting_root(None); }
                 let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 let s = match s {
                     Status::Waiting { .. } if reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || reads.untracked || reads.dynamic_imports || reads.resolved_paths) => Status::Waiting { source: None },
@@ -4032,7 +4033,10 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         Ok(t) => t,
         Err(e) => return Status::Failed { stage: "load", command: None, line: None, kind: None, reason: e.to_string() },
     };
-    if waiting && !super::plan::only_imports(&text) { super::checkpoint::commit_root(m); }
+    if let Some(source) = source {
+        if !super::plan::only_imports(&text) { super::commit_root(m, &source); }
+        if let Some(kernel) = &mut cx.e.m.kernel { kernel.set_waiting_root(Some((m.to_owned(), source))); }
+    }
     let boot = cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
     let i0 = crate::instr::raw();
     let (fe, header) = {
@@ -6770,10 +6774,9 @@ fn finish(cx: &mut Cx, m: &str, k: usize, stock: usize, start: usize, consts: &[
 fn commit_module(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate::env::Const], records: &[crate::record::Record], parser: &crate::parse::state::Module,
     our_parser: &serde_json::Value, our_visibility: &serde_json::Value, region: Option<crate::elab::lean_meta::ExportedRegions>, terminal_single: bool, stages: &mut Stages) -> Result<(), Status> {
     if cx.artifacts.waiting[k] {
-        if !consts.is_empty() { super::checkpoint::commit_root(m); }
+        assert!(consts.is_empty(), "{m} waits, and its declarations did not go to the kernel");
         return Err(Status::Waiting { source: None });
     }
-    if consts.is_empty() { super::checkpoint::root_committed(m); }
     let i0 = crate::instr::count_with_workers();
     let section = match cx.e.m.kernel.as_mut().map(|kernel| kernel.commit_module(crate::kernel::worker::Provenance::Source)) {
         Some(Ok(section)) => section,
