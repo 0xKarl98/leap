@@ -6179,61 +6179,70 @@ impl<'a> Engine<'a> {
     }
 
     fn scan_word(&mut self, root: Expr, stack: &mut wide::Pending) -> Result<Option<u64>> {
-        use wide::Step::{Finish, Shift, Visit};
+        use wide::Step::Visit;
         let mut bits = 0;
         stack.push(Visit(root), &mut self.s.support);
         while let Some(step) = stack.pop(&mut self.s.support) {
             if !self.wide_step()? { return Ok(None); }
-            let e = match step {
-                Finish(e, siblings) => {
-                    match self.s.wide.as_mut().unwrap().insert(e, bits, &mut self.s.support, &mut self.budget) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(None),
-                        Err(error) => return Err(self.fail(error)),
-                    }
-                    bits |= siblings;
-                    continue;
-                }
-                Shift(body) => {
-                    // The body runs first, in isolation. Its index 64
-                    // becomes 63 and is outside the cached word.
-                    let loose = self.t.scope.loose_from_packed(&self.view().packed(body));
-                    bits = (bits >> 1) | (u64::from(loose > 64) << 63);
-                    continue;
-                }
-                Visit(e) => e,
-            };
-            let p = self.view().packed(e);
-            let mask = self.t.scope.mask_from_packed(&p);
-            if mask != ALL_VARIABLES {
-                bits |= mask;
-                continue;
-            }
-            if p.kind() == PackedKind::Bound {
-                bits |= 1u64.checked_shl(p.unary()).unwrap_or(0);
-                continue;
-            }
-            if let Some(word) = self.s.wide.as_ref().unwrap().get(e) {
-                bits |= word;
-                continue;
-            }
-            stack.push(Finish(e, bits), &mut self.s.support);
-            bits = 0;
-            let node = self.view().view_node(e);
-            let mut push = |step| stack.push(step, &mut self.s.support);
-            match node {
-                NodeView::App(a, b) => { push(Visit(a)); push(Visit(b)); }
-                NodeView::Pi(a, b) | NodeView::Lam(a, b) => {
-                    push(Visit(a)); push(Shift(b)); push(Visit(b));
-                }
-                NodeView::Let(a, v, b) => {
-                    push(Visit(a)); push(Visit(v)); push(Shift(b)); push(Visit(b));
-                }
-                NodeView::Proj(_, _, a) => push(Visit(a)),
-                _ => {}
-            }
+            let Some(next) = self.scan_step(step, stack, bits)? else { return Ok(None); };
+            bits = next;
         }
         Ok(Some(bits))
+    }
+
+    fn scan_step(&mut self, step: wide::Step, stack: &mut wide::Pending, bits: u64) -> Result<Option<u64>> {
+        use wide::Step::{Finish, Shift, Visit};
+        let e = match step {
+            Finish(e, siblings) => {
+                match self.s.wide.as_mut().unwrap().insert(e, bits, &mut self.s.support, &mut self.budget) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(error) => return Err(self.fail(error)),
+                }
+                return Ok(Some(bits | siblings));
+            }
+            Shift(body) => {
+                // The body runs first, in isolation. Its index 64
+                // becomes 63 and is outside the cached word.
+                let loose = self.t.scope.loose_from_packed(&self.view().packed(body));
+                return Ok(Some((bits >> 1) | (u64::from(loose > 64) << 63)));
+            }
+            Visit(e) => e,
+        };
+        let p = self.view().packed(e);
+        let mask = self.t.scope.mask_from_packed(&p);
+        if mask != ALL_VARIABLES {
+            return Ok(Some(bits | mask));
+        }
+        if p.kind() == PackedKind::Bound {
+            return Ok(Some(bits | 1u64.checked_shl(p.unary()).unwrap_or(0)));
+        }
+        if let Some(word) = self.s.wide.as_ref().unwrap().get(e) {
+            return Ok(Some(bits | word));
+        }
+        stack.push(Finish(e, bits), &mut self.s.support);
+        let node = self.view().view_node(e);
+        let usage = &mut self.s.support;
+        match node {
+            NodeView::App(a, b) => {
+                stack.push(Visit(a), usage);
+                stack.push(Visit(b), usage);
+            }
+            NodeView::Pi(a, b) | NodeView::Lam(a, b) => {
+                stack.push(Visit(a), usage);
+                stack.push(Shift(b), usage);
+                stack.push(Visit(b), usage);
+            }
+            NodeView::Let(a, v, b) => {
+                stack.push(Visit(a), usage);
+                stack.push(Visit(v), usage);
+                stack.push(Shift(b), usage);
+                stack.push(Visit(b), usage);
+            }
+            NodeView::Proj(_, _, a) => stack.push(Visit(a), usage),
+            _ => {}
+        }
+        Ok(Some(0))
     }
 
     fn infer_compound(&mut self, check: bool, env: EnvId, e: Expr, p: PackedNode) -> Result<V> {
