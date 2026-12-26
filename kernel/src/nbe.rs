@@ -6022,8 +6022,13 @@ impl<'a> Engine<'a> {
 
     #[cold]
     fn infer_wide(&mut self, env: EnvId, e: Expr, p: PackedNode, scope: u32) -> Result<V> {
+        // A checked let adds a binding without raising the rigid depth.
+        // Reserve projection for deep chains. Scanning saturated terms in
+        // mostly rigid environments can cost more than ordinary inference.
+        const MIN_EXTRA_BINDINGS: u32 = 1024;
         let key = if !self.in_region() && self.first_trial_env == NONE && self.probe.is_none()
-            && (e as usize) < self.t.base_node_len() && self.s.envs[env.0 as usize].len > 128
+            && (e as usize) < self.t.base_node_len()
+            && self.s.envs[env.0 as usize].len.saturating_sub(self.d) >= MIN_EXTRA_BINDINGS
         {
             self.wide_key(env, e)?
         } else {

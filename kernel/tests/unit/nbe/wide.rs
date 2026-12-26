@@ -142,7 +142,7 @@ mod tests {
         en.enable_wide_inference();
         let pv = en.eval(ROOT, prop).unwrap();
         let tv = en.eval(ROOT, ty).unwrap();
-        let env = (0..128).fold(ROOT, |env, _| en.extend(env, pv));
+        let env = (0..1024).fold(ROOT, |env, _| en.extend(env, pv));
         let a = en.extend(env, tv);
         let x = en.fresh(0, tv);
         let b = en.extend(env, x);
