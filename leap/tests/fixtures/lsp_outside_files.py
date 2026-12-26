@@ -52,6 +52,7 @@ CHANGES = {
     "broken-elsewhere": {"OnlyA.lean": "import OnlyA\n"},
     "with-lean": {f"{OUT}/Lean": None},
     "with-std": {f"{OUT}/Std": None},
+    "with-lake": {f"{OUT}/Lake": None},
 }
 PROJECTS |= {name: PROJECTS["a"] for name in CHANGES}
 VALUE, ONLY_B, EXTRA = "import Lib.Basic\n#eval value\n", "import OnlyB\n#eval valB\n", "import Lib.Extra\n#eval extra\n"
@@ -99,6 +100,7 @@ CASES = {
     "the project's import before Lean's own": ("outside", ["with-lean"], VALUE),
     "Lean's own modules in the project's server": ("a", ["with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
     "a directory before what Lean's own modules import": ("outside", ["with-std"], "import Lean.Data.Json\n#eval 1\n"),
+    "a directory of Lean's that the file doesn't need": ("outside", ["with-lake"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),
     "a project inside the server's": ("app", ["app/nested"], "import Nested\n#eval nested\n"),
 }
 
