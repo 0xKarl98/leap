@@ -13,7 +13,7 @@ use crate::build::{
 use rustc_hash::FxHashMap;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -339,6 +339,38 @@ struct ObjectMeta {
     inputs_hash: Hash,
     o_stamp: FileStamp,
     refused: Option<String>,
+}
+
+enum ProgramReady {
+    UpToDate,
+    Direct(PathBuf),
+    Helper(PathBuf),
+}
+
+fn same_executable_inode(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (a.symlink_metadata(), b.symlink_metadata()) else {
+        return false;
+    };
+    ma.is_file()
+        && mb.is_file()
+        && mb.permissions().mode() & 0o111 != 0
+        && ma.dev() == mb.dev()
+        && ma.ino() == mb.ino()
+}
+
+/// Atomically publish a freshly-linked direct-path program by hard-linking (with copy fallback
+/// across filesystems). Keeping `TempPath` armed guarantees cleanup even if POSIX `rename`
+/// observes identical inodes.
+fn publish_direct_program(program: &Path, file: &Path) -> std::io::Result<()> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let staging = super::TempPath::new(file.with_file_name(format!("{name}.tmp-{}", super::unique_suffix())));
+    if std::fs::hard_link(program, staging.path()).is_err() {
+        let mut input = std::fs::File::open(program)?;
+        let mut output = std::fs::File::create_new(staging.path())?;
+        std::io::copy(&mut input, &mut output)?;
+        output.set_permissions(input.metadata()?.permissions())?;
+    }
+    std::fs::rename(staging.path(), file)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -694,7 +726,7 @@ impl Programs {
         files: &[(&str, PathBuf, Hash)],
         cfg: BuildCfg,
         check: bool,
-    ) -> Option<Result<(PathBuf, bool), String>> {
+    ) -> Option<Result<ProgramReady, String>> {
         let link: &ExeLinkSpec = exe.link.as_ref()?;
         if link.support_interpreter {
             return Some(Err("the target requests interpreter support".into()));
@@ -789,7 +821,11 @@ impl Programs {
             let already_published = stamp.published_stamp.is_some()
                 && file_stamp(&file) == stamp.published_stamp
                 && is_executable_file(&file);
-            return Some(Ok((program, already_published)));
+            return Some(Ok(if already_published {
+                ProgramReady::UpToDate
+            } else {
+                ProgramReady::Direct(program)
+            }));
         }
 
         if check {
@@ -1018,10 +1054,10 @@ impl Programs {
         {
             let _ = super::write_atomic(&stamp_path, &bytes);
         }
-        Some(Ok((program, false)))
+        Some(Ok(ProgramReady::Direct(program)))
     }
 
-    fn program(&self, ws: &Workspace, exe: &Exe, cfg: BuildCfg, check: bool) -> Result<(PathBuf, bool), String> {
+    fn program(&self, ws: &Workspace, exe: &Exe, cfg: BuildCfg, check: bool) -> Result<ProgramReady, String> {
         if let Some(reason) = self.refused.get(&exe.root) {
             return Err(reason.clone());
         }
@@ -1110,16 +1146,41 @@ impl Programs {
             fail("unexpected Lake executable path");
         }
         self.verify_sources_unchanged(needed);
-        Ok((program, false))
+        Ok(ProgramReady::Helper(program))
     }
 
     pub fn publish(&self, ws: &Workspace, exe: &Exe, cfg: BuildCfg, check: bool) -> bool {
         let file = ws.exe_path(exe);
         match self.program(ws, exe, cfg, check) {
-            Ok((program, already_published)) => {
-                if already_published {
-                    return true;
+            Ok(ProgramReady::UpToDate) => true,
+            Ok(ProgramReady::Direct(program)) => {
+                if !same_executable_inode(&program, &file) {
+                    if check {
+                        if !identical(&program, &file) {
+                            ws.launcher(exe);
+                            return false;
+                        }
+                    } else {
+                        std::fs::create_dir_all(file.parent().expect("executable parent"))
+                            .unwrap_or_else(|e| fail(&e.to_string()));
+                        publish_direct_program(&program, &file)
+                            .unwrap_or_else(|e| fail(&format!("{}: {e}", file.display())));
+                    }
                 }
+                // Record the published file's stamp so subsequent no-op builds skip republishing.
+                let stamp_path = program_dir(ws, &file).join("stamp.json");
+                if let Ok(bytes) = std::fs::read(&stamp_path)
+                    && let Ok(mut stamp) = serde_json::from_slice::<ExeStamp>(&bytes)
+                    && let Some(pub_stamp) = file_stamp(&file)
+                {
+                    stamp.published_stamp = Some(pub_stamp);
+                    if let Ok(updated) = serde_json::to_vec(&stamp) {
+                        let _ = super::write_atomic(&stamp_path, &updated);
+                    }
+                }
+                true
+            }
+            Ok(ProgramReady::Helper(program)) => {
                 if !identical(&program, &file) {
                     if check {
                         ws.launcher(exe);
@@ -1134,17 +1195,6 @@ impl Programs {
                         output.set_permissions(input.metadata()?.permissions())
                     })
                     .unwrap_or_else(|e| fail(&format!("{}: {e}", file.display())));
-                }
-                // Record the published file's stamp so subsequent no-op builds skip copying and hashing.
-                let stamp_path = program_dir(ws, &file).join("stamp.json");
-                if let Ok(bytes) = std::fs::read(&stamp_path)
-                    && let Ok(mut stamp) = serde_json::from_slice::<ExeStamp>(&bytes)
-                    && let Some(pub_stamp) = file_stamp(&file)
-                {
-                    stamp.published_stamp = Some(pub_stamp);
-                    if let Ok(updated) = serde_json::to_vec(&stamp) {
-                        let _ = super::write_atomic(&stamp_path, &updated);
-                    }
                 }
                 true
             }
@@ -1290,5 +1340,36 @@ mod tests {
         let with_lake = core_static_linker_flags(CORE_LAKE, true);
         assert!(with_lake.iter().any(|s| s == "-lLake"));
         assert_eq!(with_lake, core_static_linker_flags(0, false));
+    }
+
+    #[test]
+    fn publish_direct_program_hard_links_and_cleans_staging() {
+        let dir = crate::cli::TempDir::new("leap-pub-direct");
+        let prog = dir.path().join("program");
+        let out = dir.path().join("bin_exe");
+        std::fs::write(&prog, b"v1").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        publish_direct_program(&prog, &out).unwrap();
+        assert!(same_executable_inode(&prog, &out));
+        assert_eq!(std::fs::read(&out).unwrap(), b"v1");
+
+        // Re-publishing the same inode leaves no staging file behind despite POSIX rename no-op.
+        publish_direct_program(&prog, &out).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "unexpected leftover staging files: {entries:?}");
+
+        // Replacing `program` with a new inode atomically updates `out`.
+        let prog_tmp = dir.path().join("program.new");
+        std::fs::write(&prog_tmp, b"v2").unwrap();
+        std::fs::set_permissions(&prog_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&prog_tmp, &prog).unwrap();
+        assert!(!same_executable_inode(&prog, &out));
+        publish_direct_program(&prog, &out).unwrap();
+        assert!(same_executable_inode(&prog, &out));
+        assert_eq!(std::fs::read(&out).unwrap(), b"v2");
     }
 }
