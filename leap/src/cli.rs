@@ -12604,10 +12604,8 @@ fn program_exit(out: &Path, root: &str, log: &Path, io: ProgramIo) -> (i32, Vec<
     let code = std::fs::read_to_string(out.join(format!("{root}.run-exit"))).unwrap_or_default();
     if let Some(signal) = code.trim().strip_prefix("signal ").and_then(|signal| signal.parse::<i32>().ok()) {
         let code = 128 + signal;
-        if io == ProgramIo::Attached {
-            // What the program told has gone to the caller, and the log is only of the build around it.
-            eprintln!("error: the program was terminated by signal {signal}");
-        } else if output.is_empty() && let Ok(text) = std::fs::read_to_string(log) {
+        // An attached program told the caller itself what it had to, and the log is only of the build around it.
+        if io != ProgramIo::Attached && output.is_empty() && let Ok(text) = std::fs::read_to_string(log) {
             let tail = extract_log_tail(&text, 20);
             if !tail.is_empty() { eprintln!("error: {root}: terminated by signal {signal} (exit {code})\n{tail}"); }
         }

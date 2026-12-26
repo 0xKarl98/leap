@@ -25,27 +25,42 @@ def expect(fd: int, wanted: bytes) -> bytes:
     return got
 
 
-# Each line's reply comes before the next line is sent. The two outputs stay apart, and the exit status is the program's.
-program = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-out, err = b"", expect(program.stderr.fileno(), b"ready\n")
-for line in (b"one", b"two"):
-    program.stdin.write(line + b"\n")
-    program.stdin.flush()
-    out += expect(program.stdout.fileno(), b"echo: " + line + b"\n")
-program.stdin.close()
-ended = time.monotonic()
-out, err = out + program.stdout.read(), err + program.stderr.read()
-code = program.wait(LIMIT)
-# The program leaves a `sleep 100` behind, which has none of its streams.
-if (out, err, code) != (b"echo: one\necho: two\nbye\n", b"ready\n", 3) or time.monotonic() - ended > LIMIT:
-    sys.exit(f"{command}: {out!r}, {err!r}, exit {code}")
+def start(*arguments: str, stdin: int) -> subprocess.Popen:
+    return subprocess.Popen(command + list(arguments), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
-# A high status is the program's own, not a signal's. A signal's is told in one line at most.
-for argument, codes, told in [("200", [200], [b""]), ("killed", [-9, 137], [b"", b"error: the program was terminated by signal 9\n"])]:
-    done = subprocess.run(command + [argument], stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
-    out = b"" if argument == "killed" else b"bye\n"
-    if done.returncode not in codes or done.stdout != out or done.stderr not in [b"ready\n" + more for more in told]:
-        sys.exit(f"{command} {argument}: {done.stdout!r}, {done.stderr!r}, exit {done.returncode}")
+
+def end_group(program: subprocess.Popen) -> None:
+    """End what is left of the program and of what it started."""
+    try:
+        os.killpg(program.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+# Each line's reply comes before the next line is sent. The two outputs stay apart, and the exit status is the program's.
+program = start(stdin=subprocess.PIPE)
+try:
+    out, err = b"", expect(program.stderr.fileno(), b"ready\n")
+    for line in (b"one", b"two"):
+        program.stdin.write(line + b"\n")
+        program.stdin.flush()
+        out += expect(program.stdout.fileno(), b"echo: " + line + b"\n")
+    # The program leaves a `sleep 100` behind, which has none of its streams: they end with the program.
+    more_out, more_err = program.communicate(timeout=LIMIT)
+finally:
+    end_group(program)
+if (out + more_out, err + more_err, program.returncode) != (b"echo: one\necho: two\nbye\n", b"ready\n", 3):
+    sys.exit(f"{command}: {out + more_out!r}, {err + more_err!r}, exit {program.returncode}")
+
+# A high status is the program's own, not a signal's. What the program starts has the three standard descriptors alone.
+for argument, codes, out in [("200", [200], b"bye\n"), ("killed", [-signal.SIGKILL, 128 + signal.SIGKILL], b""), ("descriptors", [3], b"0\n1\n2\nbye\n")]:
+    program = start(argument, stdin=subprocess.DEVNULL)
+    try:
+        done = program.communicate(timeout=LIMIT)
+    finally:
+        end_group(program)
+    if program.returncode not in codes or done != (out, b"ready\n"):
+        sys.exit(f"{command} {argument}: {done[0]!r}, {done[1]!r}, exit {program.returncode}")
 
 # In a terminal, where a program outside the foreground's process group would be stopped as it reads.
 pid, terminal = pty.fork()

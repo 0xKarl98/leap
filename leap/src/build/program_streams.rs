@@ -38,8 +38,8 @@ pub(super) fn attach() -> bool {
     for (copy, stream) in named.split(' ').zip([1, 2]) {
         let copy: i32 = copy.parse().expect("the number of a stream");
         leap_sys::process::dup2(copy, stream).expect("attach the program's output");
-        // A process that the program leaves running must not hold the caller's stream open by the copy.
-        leap_sys::process::dup2(nothing.as_raw_fd(), copy).expect("close the copy of a stream");
+        // A process that the program starts must not have the copy, by which it would hold the caller's stream open.
+        leap_sys::process::dup2_cloexec(nothing.as_raw_fd(), copy).expect("drop the copy of a stream");
     }
     true
 }

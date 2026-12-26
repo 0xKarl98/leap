@@ -5,12 +5,16 @@ partial def answer (input output : IO.FS.Stream) : IO Unit := do
     output.flush
     answer input output
 
-/-- Ends with the status that the argument gives, or by a signal. -/
+/-- Ends with the status that the argument gives, or by a signal; or tells the descriptors that a program it starts has. -/
 def main (args : List String) : IO UInt32 := do
   IO.eprintln "ready"
   if args == ["killed"] then
     let _ ← IO.Process.output { cmd := "sh", args := #["-c", "kill -KILL $PPID"] }
+  if args == ["descriptors"] then
+    let child ← IO.Process.output { cmd := "sh", args := #["-c", "ls -l /proc/$$/fd | sed -n 's/.* \\([0-9]*\\) -> .*/\\1/p'"] }
+    IO.print child.stdout
   answer (← IO.getStdin) (← IO.getStdout)
-  let _ ← IO.Process.spawn { cmd := "sleep", args := #["100"], stdin := .null, stdout := .null, stderr := .null }
+  if args.isEmpty then
+    let _ ← IO.Process.spawn { cmd := "sleep", args := #["100"], stdin := .null, stdout := .null, stderr := .null }
   IO.println "bye"
   return ((args[0]?.bind (·.toNat?)).getD 3).toUInt32
