@@ -32,7 +32,6 @@ export LEAP_VERIFY_DEP_MEMO_KEY=1
 out=$(realpath -m "$1")
 repo=$(pwd)
 source "$repo/bench/lean-version.sh"
-export ELAN_HOME=${ELAN_HOME:-$HOME/.elan}
 mapfile -t LEAN_ELAN_PATCHES < <(awk '!/^[[:space:]]*(#|$)/ {print "leanprover--lean4---v" $1}' "$repo/leap/lean-meta/lean-patches.tsv")
 # Link the shared base toolchain set under every supported patch directory name (matching install.sh).
 link_toolchains() {
