@@ -1,10 +1,11 @@
-//! Two-level lazy-bucket index for `Lean.Meta.LibrarySearch.{libSearchFindDecls, getStarLemmas}`.
+//! Two-level lazy-bucket indices for `Lean.Meta.LibrarySearch.{libSearchFindDecls, getStarLemmas}`
+//! and `Lean.Meta.Rewrites.rwFindDecls`.
 //!
-//! Stock `LibrarySearch` eagerly scans every imported module's `ModuleData.constants` and runs
-//! `addConstImportData` + `addImport` on all ~350k constants on the first `exact?` / `apply?` query.
-//! In Leap, `K_MODULE_DATA` views hold lazy artifact constants; touching `mdata.constants` for all
-//! modules forces `part_constant_names`, `part_constant_infos`, and `addImport` across the whole
-//! import closure.
+//! Stock `LibrarySearch` and `Rewrites` eagerly scan every imported module's `ModuleData.constants`
+//! and run `addConstImportData` + `addImport` on all ~350k constants on the first `exact?` /
+//! `apply?` / `rw?` query. In Leap, `K_MODULE_DATA` views hold lazy artifact constants; touching
+//! `mdata.constants` for all modules forces `part_constant_names`, `part_constant_infos`, and
+//! `addImport` across the whole import closure.
 //!
 //! Instead, Stage 1 does a single pure-Rust pass over `env.header.moduleData` (reading `ConstSection`
 //! expression nodes in place for `K_MODULE_DATA` modules and safe `views::Expr` for `.olean` modules,
@@ -13,7 +14,7 @@
 //! matching the current query (typically ~200–1000 constants out of ~350k), sorted in exact
 //! `(modIdx, moduleDataOrder)` order. Outside the public scope, a terminal wildcard with simple
 //! domains needs only the eligibility checks. Other declarations run Lean's `addConstImportData`
-//! and `addImport`. Lean's `extractKeys` and `getMatch` process the growing tree.
+//! and `addImport`. Lean's `extractKeys` / `dropKeys` and `getMatch` process the growing tree.
 #![forbid(unsafe_code)]
 
 use super::MetaHost;
@@ -35,10 +36,19 @@ use std::cmp::Ordering;
 
 type H<C> = MetaHost<C>;
 type DeclModEntry = Prod<lean::Name, Any>;
+type RwResultEntry = Prod<lean::Name, Prod<Any, Nat>>;
 type MatchBuckets = Array<Array<Array<Any>>>;
 
 const ADD_IMPORT_NAME: &str =
     "_private.Lean.Meta.Tactic.LibrarySearch.0.Lean.Meta.LibrarySearch.addImport";
+const ADD_REWRITES_IMPORT_NAME: &str =
+    "_private.Lean.Meta.Tactic.Rewrites.0.Lean.Meta.Rewrites.addImport";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchKind {
+    LibrarySearch,
+    Rewrites,
+}
 
 /// Compact 8-byte reference to a constant in `env.header.moduleData`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +108,7 @@ enum RootKey {
     Arrow,
     Other,
     Lit,
+    Proj,
 }
 
 /// Type-argument key for 2-level `Eq α lhs rhs` bucketing.
@@ -249,11 +260,9 @@ impl Stars {
     }
 }
 
-/// The imported search index belongs to the retained environment header.
-pub(super) struct LibrarySearchCache {
-    header: Obj<lean::EnvironmentHeader>,
-    module_data_len: usize,
-    mod_meta: Vec<ModOrderMeta>,
+/// Two-level Stage 1 bucket storage shared by `LibrarySearch` and `Rewrites`.
+#[derive(Default)]
+struct BucketStore {
     root_buckets: FxHashMap<RootKey, Vec<BucketEntry>>,
     root_star: Vec<BucketEntry>,
     terminal_stars: FxHashSet<BucketEntry>,
@@ -263,32 +272,9 @@ pub(super) struct LibrarySearchCache {
     eq_star_star_ty: FxHashMap<TyKey, Vec<BucketEntry>>,
     eq_star_star_star: Vec<BucketEntry>,
     eq_fallback: Vec<BucketEntry>,
-    matches: Matches,
-    context: Option<ImportContext>,
-    stars: Stars,
 }
 
-impl LibrarySearchCache {
-    fn empty(header: Obj<lean::EnvironmentHeader>, module_data_len: usize) -> Self {
-        Self {
-            header,
-            module_data_len,
-            mod_meta: Vec::with_capacity(module_data_len),
-            root_buckets: FxHashMap::default(),
-            root_star: Vec::new(),
-            terminal_stars: FxHashSet::default(),
-            root_fallback: Vec::new(),
-            eq_ty_lhs: FxHashMap::default(),
-            eq_star_rhs: FxHashMap::default(),
-            eq_star_star_ty: FxHashMap::default(),
-            eq_star_star_star: Vec::new(),
-            eq_fallback: Vec::new(),
-            matches: Matches::default(),
-            context: None,
-            stars: Stars::default(),
-        }
-    }
-
+impl BucketStore {
     #[inline]
     fn push_root(&mut self, k: RootKey, e: BucketEntry) {
         self.root_buckets.entry(k).or_default().push(e);
@@ -318,6 +304,54 @@ impl LibrarySearchCache {
         match ty {
             TyKey::Star => self.eq_star_star_star.push(e),
             other => self.eq_star_star_ty.entry(other).or_default().push(e),
+        }
+    }
+}
+
+/// The imported search index belongs to the retained environment header.
+pub(super) struct LibrarySearchCache {
+    header: Obj<lean::EnvironmentHeader>,
+    module_data_len: usize,
+    mod_meta: Vec<ModOrderMeta>,
+    buckets: BucketStore,
+    matches: Matches,
+    context: Option<ImportContext>,
+    stars: Stars,
+}
+
+impl LibrarySearchCache {
+    fn empty(header: Obj<lean::EnvironmentHeader>, module_data_len: usize) -> Self {
+        Self {
+            header,
+            module_data_len,
+            mod_meta: Vec::with_capacity(module_data_len),
+            buckets: BucketStore::default(),
+            matches: Matches::default(),
+            context: None,
+            stars: Stars::default(),
+        }
+    }
+}
+
+/// The imported rewrite-lemma search index (`Lean.Meta.Rewrites`) belongs to the retained environment header.
+pub(super) struct RewritesCache {
+    header: Obj<lean::EnvironmentHeader>,
+    module_data_len: usize,
+    mod_meta: Vec<ModOrderMeta>,
+    buckets: BucketStore,
+    matches: Matches,
+    context: Option<ImportContext>,
+}
+
+impl RewritesCache {
+    fn empty(header: Obj<lean::EnvironmentHeader>, module_data_len: usize) -> Self {
+        Self {
+            header,
+            module_data_len,
+            mod_meta: Vec::with_capacity(module_data_len),
+            buckets: BucketStore::default(),
+            matches: Matches::default(),
+            context: None,
         }
     }
 }
@@ -528,6 +562,39 @@ fn is_blacklisted_lean(n: Ref<'_, lean::Name>, is_module_env: bool, mod_import_a
         if !accessible_private {
             return true;
         }
+    }
+    false
+}
+
+/// Exact name-only blacklist from `Lean.Meta.Rewrites.addImport` (`Rewrites.lean:47-55`)
+/// and `Lean.Meta.allowCompletion` (`CompletionName.lean:45-52`). Note that unlike
+/// `LibrarySearch`, `Rewrites` does NOT reject `isInternalDetail` (e.g. `foo.eq_1`).
+#[inline]
+fn is_rewrites_ignored_leaf(s: &str) -> bool {
+    s == "injEq" || s == "sizeOf_spec" || s.ends_with("_inj") || s.ends_with("_inj'")
+}
+
+fn is_rewrites_blacklisted_native(names: &Names, n: Name) -> bool {
+    if is_metaprogramming_native(names, n) || is_internal_name_modulo_private_native(names, n) {
+        return true;
+    }
+    if !n.is_anon()
+        && let Part::Str(sym) = names.part(n)
+        && is_rewrites_ignored_leaf(names.sym_str(sym))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_rewrites_blacklisted_lean(n: Ref<'_, lean::Name>) -> bool {
+    if is_metaprogramming_lean(n) || is_internal_name_modulo_private_lean(n) {
+        return true;
+    }
+    if let NameView::Str(v) = n.view()
+        && is_rewrites_ignored_leaf(v.str().as_str())
+    {
+        return true;
     }
     false
 }
@@ -755,6 +822,7 @@ enum HeadKind {
     Lit,
     Sort,
     Pi,
+    Lam,
     Other,
     Fallback,
 }
@@ -866,7 +934,8 @@ impl StaticExpr for SectionExpr<'_, '_> {
             E::Nat(_) | E::BigNat(_) | E::Str(_) => HeadKind::Lit,
             E::Sort(_) => HeadKind::Sort,
             E::Pi(_, _, _, _) => HeadKind::Pi,
-            E::MData(_, _) | E::Let(_, _, _, _, _) | E::Lam(_, _, _, _) | E::Proj(_, _, _) => {
+            E::Lam(_, _, _, _) => HeadKind::Lam,
+            E::MData(_, _) | E::Let(_, _, _, _, _) | E::Proj(_, _, _) => {
                 HeadKind::Fallback
             }
             E::App(_, _) | E::FVar(_) | E::MVar(_) => HeadKind::Other,
@@ -1025,7 +1094,8 @@ impl StaticExpr for StoreExpr<'_, '_> {
             E::Nat(_) | E::BigNat(_) | E::Str(_) => HeadKind::Lit,
             E::Sort(_) => HeadKind::Sort,
             E::Pi(_, _, _, _) => HeadKind::Pi,
-            E::MData(_, _) | E::Let(_, _, _, _, _) | E::Lam(_, _, _, _) | E::Proj(_, _, _) => {
+            E::Lam(_, _, _, _) => HeadKind::Lam,
+            E::MData(_, _) | E::Let(_, _, _, _, _) | E::Proj(_, _, _) => {
                 HeadKind::Fallback
             }
             E::App(_, _) | E::FVar(_) | E::MVar(_) => HeadKind::Other,
@@ -1131,7 +1201,8 @@ impl<'a, C: Core> StaticExpr for OleanExpr<'a, '_, C> {
             ExprView::Lit(_) => HeadKind::Lit,
             ExprView::Sort(_) => HeadKind::Sort,
             ExprView::ForallE(_) => HeadKind::Pi,
-            ExprView::Mdata(_) | ExprView::LetE(_) | ExprView::Lam(_) | ExprView::Proj(_) => {
+            ExprView::Lam(_) => HeadKind::Lam,
+            ExprView::Mdata(_) | ExprView::LetE(_) | ExprView::Proj(_) => {
                 HeadKind::Fallback
             }
             ExprView::App(_) | ExprView::Fvar(_) | ExprView::Mvar(_) => HeadKind::Other,
@@ -1346,6 +1417,7 @@ fn classify_subterm<B: StaticExpr>(b: &mut B, id: B::Id, scratch: &mut Vec<B::Id
         HeadKind::BVar(_) => SubClass::Star,
         HeadKind::Lit => SubClass::Exact(SubKey::Lit),
         HeadKind::Sort => SubClass::Exact(SubKey::Other),
+        HeadKind::Lam if nargs == 0 => SubClass::Exact(SubKey::Other),
         HeadKind::Pi if nargs == 0 => {
             if let Some((_, body)) = b.peel_pi(head) {
                 match b.classify_pi_body(body) {
@@ -1427,7 +1499,7 @@ fn classify_subterm<B: StaticExpr>(b: &mut B, id: B::Id, scratch: &mut Vec<B::Id
 
 fn classify_eq<B: StaticExpr>(
     b: &mut B,
-    cache: &mut LibrarySearchCache,
+    buckets: &mut BucketStore,
     entry: BucketEntry,
     ty_id: B::Id,
     lhs_id: B::Id,
@@ -1436,50 +1508,50 @@ fn classify_eq<B: StaticExpr>(
     scratch: &mut Vec<B::Id>,
 ) {
     let Some(ty_key) = classify_eq_ty(b, ty_id, scratch) else {
-        cache.eq_fallback.push(entry);
+        buckets.eq_fallback.push(entry);
         return;
     };
     if !eq_type_definitely_not_prop(b, ty_id, pi_doms, scratch) {
-        cache.push_eq_unknown_sides(ty_key, entry);
+        buckets.push_eq_unknown_sides(ty_key, entry);
         return;
     }
 
-    let push_rhs_as_star_lhs = |b: &mut B, cache: &mut LibrarySearchCache, scratch: &mut Vec<B::Id>| {
+    let push_rhs_as_star_lhs = |b: &mut B, buckets: &mut BucketStore, scratch: &mut Vec<B::Id>| {
         match classify_subterm(b, rhs_id, scratch) {
-            SubClass::Fallback => cache.push_eq_unknown_sides(ty_key, entry),
-            SubClass::Exact(rk) => cache.push_eq_star_rhs(ty_key, rk, entry),
+            SubClass::Fallback => buckets.push_eq_unknown_sides(ty_key, entry),
+            SubClass::Exact(rk) => buckets.push_eq_star_rhs(ty_key, rk, entry),
             SubClass::ConstAndLit(c, n) => {
-                cache.push_eq_star_rhs(ty_key, SubKey::Const(c, n), entry);
-                cache.push_eq_star_rhs(ty_key, SubKey::Lit, entry);
+                buckets.push_eq_star_rhs(ty_key, SubKey::Const(c, n), entry);
+                buckets.push_eq_star_rhs(ty_key, SubKey::Lit, entry);
             }
             SubClass::LitAndStar => {
-                cache.push_eq_star_rhs(ty_key, SubKey::Lit, entry);
-                cache.push_eq_star_star(ty_key, entry);
+                buckets.push_eq_star_rhs(ty_key, SubKey::Lit, entry);
+                buckets.push_eq_star_star(ty_key, entry);
             }
             SubClass::ConstAndStar(c, n) => {
-                cache.push_eq_star_rhs(ty_key, SubKey::Const(c, n), entry);
-                cache.push_eq_star_star(ty_key, entry);
+                buckets.push_eq_star_rhs(ty_key, SubKey::Const(c, n), entry);
+                buckets.push_eq_star_star(ty_key, entry);
             }
-            SubClass::Star => cache.push_eq_star_star(ty_key, entry),
+            SubClass::Star => buckets.push_eq_star_star(ty_key, entry),
         }
     };
 
     match classify_subterm(b, lhs_id, scratch) {
-        SubClass::Fallback => cache.push_eq_unknown_sides(ty_key, entry),
-        SubClass::Exact(lk) => cache.push_eq_ty_lhs(ty_key, lk, entry),
+        SubClass::Fallback => buckets.push_eq_unknown_sides(ty_key, entry),
+        SubClass::Exact(lk) => buckets.push_eq_ty_lhs(ty_key, lk, entry),
         SubClass::ConstAndLit(c, n) => {
-            cache.push_eq_ty_lhs(ty_key, SubKey::Const(c, n), entry);
-            cache.push_eq_ty_lhs(ty_key, SubKey::Lit, entry);
+            buckets.push_eq_ty_lhs(ty_key, SubKey::Const(c, n), entry);
+            buckets.push_eq_ty_lhs(ty_key, SubKey::Lit, entry);
         }
         SubClass::LitAndStar => {
-            cache.push_eq_ty_lhs(ty_key, SubKey::Lit, entry);
-            push_rhs_as_star_lhs(b, cache, scratch);
+            buckets.push_eq_ty_lhs(ty_key, SubKey::Lit, entry);
+            push_rhs_as_star_lhs(b, buckets, scratch);
         }
         SubClass::ConstAndStar(c, n) => {
-            cache.push_eq_ty_lhs(ty_key, SubKey::Const(c, n), entry);
-            push_rhs_as_star_lhs(b, cache, scratch);
+            buckets.push_eq_ty_lhs(ty_key, SubKey::Const(c, n), entry);
+            push_rhs_as_star_lhs(b, buckets, scratch);
         }
-        SubClass::Star => push_rhs_as_star_lhs(b, cache, scratch),
+        SubClass::Star => push_rhs_as_star_lhs(b, buckets, scratch),
     }
 }
 
@@ -1533,29 +1605,111 @@ fn alias_result<B: StaticExpr>(b: &B, c: Name, nargs: u32) -> Option<RootKey> {
 /// direct constant heads in safe definitions. Eq and Iff need their
 /// argument keys too, so leave those and computed heads unclassified.
 fn index_alias<B: StaticExpr>(
-    b: &mut B, cache: &mut LibrarySearchCache, e: BucketEntry, mut c: Name, mut nargs: u32,
+    b: &mut B, buckets: &mut BucketStore, e: BucketEntry, mut c: Name, mut nargs: u32,
 ) {
     loop {
         match alias_result(b, c, nargs) {
             Some(RootKey::Const(n, k)) if b.wk().eq != Some(n) && b.wk().iff != Some(n) => {
-                cache.push_root(RootKey::Const(c, nargs), e);
+                buckets.push_root(RootKey::Const(c, nargs), e);
                 if b.is_rigid_const(n) {
-                    cache.push_root(RootKey::Const(n, k), e);
+                    buckets.push_root(RootKey::Const(n, k), e);
                     break;
                 }
                 (c, nargs) = (n, k);
             }
             Some(RootKey::Other) => {
-                cache.push_root(RootKey::Const(c, nargs), e);
-                cache.push_root(RootKey::Other, e);
+                buckets.push_root(RootKey::Const(c, nargs), e);
+                buckets.push_root(RootKey::Other, e);
                 break;
             }
             _ => {
-                cache.root_fallback.push(e);
+                buckets.root_fallback.push(e);
                 break;
             }
         }
     }
+}
+
+/// Head of an `@[reducible]` definition's body after consuming `nargs` lambdas and any outer
+/// `forall` / `let` binders that `forallTelescopeReducing` peels (`Rewrites.addImport`).
+fn fixed_rewrites_result(mut value: Expr, mut nargs: u32, get: impl Fn(Expr) -> E) -> Option<RootKey> {
+    loop {
+        match get(value) {
+            E::MData(_, inner) => value = inner,
+            E::Lam(_, _, _, body) => {
+                nargs = nargs.checked_sub(1)?;
+                value = body;
+            }
+            E::Pi(_, _, _, body) | E::Let(_, _, _, body, _) if nargs == 0 => {
+                value = body;
+            }
+            _ => break,
+        }
+    }
+    loop {
+        match get(value) {
+            E::MData(_, inner) => value = inner,
+            E::App(f, _) => {
+                nargs = nargs.checked_add(1)?;
+                value = f;
+            }
+            _ => break,
+        }
+    }
+    match get(value) {
+        E::Const(c, _) => Some(RootKey::Const(c, nargs)),
+        E::Sort(_) => Some(RootKey::Other),
+        E::Nat(_) | E::BigNat(_) | E::Str(_) => Some(RootKey::Lit),
+        _ => None,
+    }
+}
+
+fn rewrites_alias_result<B: StaticExpr>(b: &B, c: Name, nargs: u32) -> Option<RootKey> {
+    let (st, env, info) = b.sources();
+    if !matches!(info.red.get(&c), Some(Red::Reducible))
+        || info.projections.contains_key(&c)
+        || info.matchers.contains_key(&c)
+        || info.aux_recursors.contains(&c)
+        || b.wk().native_ops.contains(&c)
+    {
+        return None;
+    }
+    let i = env.index_of(c)?;
+    if let Some((m, row)) = env.unmaterialized_source(i) {
+        let sec = env.mapped_module(m).section();
+        let body = Expr(sec.definition_node(row as usize)?);
+        match fixed_rewrites_result(body, nargs, |e| sec.expr_view(e.0))? {
+            RootKey::Const(n, k) => Some(RootKey::Const(sec.find_name(n.0, &st.names)?, k)),
+            k => Some(k),
+        }
+    } else {
+        let d = env.at(st, i);
+        match d.kind {
+            Kind::Def { value, partial: false, .. } if !d.unsafe_ => {
+                fixed_rewrites_result(value, nargs, |e| st.ex.get(e))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// True when a non-rigid outer head reduces along safe reducible aliases (peeling `Lam`/`Pi`/`Let`
+/// as `forallTelescopeReducing` does) directly to a rigid non-`Eq`, non-`Iff` head (`False`,
+/// `LE.le`, `Sort`, literal, etc.), so `Rewrites.addImport` can never match `Eq` or `Iff`.
+fn alias_chain_skips_rewrites<B: StaticExpr>(b: &mut B, mut c: Name, mut nargs: u32) -> bool {
+    for _ in 0..16 {
+        match rewrites_alias_result(b, c, nargs) {
+            Some(RootKey::Const(n, k)) if b.wk().eq != Some(n) && b.wk().iff != Some(n) => {
+                if b.is_rigid_const(n) {
+                    return true;
+                }
+                (c, nargs) = (n, k);
+            }
+            Some(RootKey::Other | RootKey::Lit) => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Cases where withNewLocalInstancesImp can classify a binder without
@@ -1574,7 +1728,7 @@ fn quick_domain<B: StaticExpr>(b: &mut B, mut dom: B::Id) -> bool {
 
 fn classify_root<B: StaticExpr>(
     b: &mut B,
-    cache: &mut LibrarySearchCache,
+    buckets: &mut BucketStore,
     entry: BucketEntry,
     id: B::Id,
     pi_doms: &[B::Id],
@@ -1585,30 +1739,46 @@ fn classify_root<B: StaticExpr>(
     let nargs = scratch.len() as u32;
     match b.head_kind(head) {
         HeadKind::BVar(_) => {
-            cache.root_star.push(entry);
+            buckets.root_star.push(entry);
             // A whole declaration headed by a telescope variable has a
             // single terminal .star. Iff directions still need the other
             // entries, and a reducing domain can report an import error.
             if allow_iff_sub && !entry.is_olean() && pi_doms.iter().all(|&d| quick_domain(b, d)) {
-                cache.terminal_stars.insert(entry);
+                buckets.terminal_stars.insert(entry);
             }
         }
-        HeadKind::Lit => cache.push_root(RootKey::Lit, entry),
-        HeadKind::Sort => cache.push_root(RootKey::Other, entry),
+        HeadKind::Lit => buckets.push_root(RootKey::Lit, entry),
+        HeadKind::Sort => buckets.push_root(RootKey::Other, entry),
+        HeadKind::Lam if nargs == 0 => buckets.push_root(RootKey::Other, entry),
         HeadKind::Pi if nargs == 0 => {
             if let Some((_, body)) = b.peel_pi(head) {
                 match b.classify_pi_body(body) {
-                    PiBody::NonDep => cache.push_root(RootKey::Arrow, entry),
-                    PiBody::DepNoLam => cache.push_root(RootKey::Other, entry),
-                    PiBody::DepMaybeBeta => cache.root_fallback.push(entry),
+                    PiBody::NonDep => buckets.push_root(RootKey::Arrow, entry),
+                    PiBody::DepNoLam => buckets.push_root(RootKey::Other, entry),
+                    PiBody::DepMaybeBeta => buckets.root_fallback.push(entry),
                 }
             } else {
-                cache.root_fallback.push(entry);
+                buckets.root_fallback.push(entry);
             }
         }
         HeadKind::Const(Some(c)) => {
             if !b.is_rigid_const(c) {
-                index_alias(b, cache, entry, c, nargs);
+                if let Some(nparams) = b.non_class_proj_nparams(c)
+                    && nargs > nparams
+                {
+                    let struct_arg = scratch[(nargs - 1 - nparams) as usize];
+                    let s_head = unwind_app(b, struct_arg, scratch);
+                    let stuck = match b.head_kind(s_head) {
+                        HeadKind::BVar(_) => true,
+                        HeadKind::Const(Some(sc)) => b.is_rigid_non_ctor_const(sc),
+                        _ => false,
+                    };
+                    if stuck {
+                        buckets.push_root(RootKey::Proj, entry);
+                        return;
+                    }
+                }
+                index_alias(b, buckets, entry, c, nargs);
                 return;
             }
             let is_eq = b.wk().eq == Some(c) && nargs == 3;
@@ -1616,25 +1786,25 @@ fn classify_root<B: StaticExpr>(
                 let rhs_id = scratch[0];
                 let lhs_id = scratch[1];
                 let ty_id = scratch[2];
-                classify_eq(b, cache, entry, ty_id, lhs_id, rhs_id, pi_doms, scratch);
+                classify_eq(b, buckets, entry, ty_id, lhs_id, rhs_id, pi_doms, scratch);
                 return;
             }
-            cache.push_root(RootKey::Const(c, nargs), entry);
+            buckets.push_root(RootKey::Const(c, nargs), entry);
             let is_iff = allow_iff_sub && b.wk().iff == Some(c) && nargs == 2;
             if is_iff {
                 let q = scratch[0];
                 let p = scratch[1];
-                classify_root(b, cache, entry, p, pi_doms, false, scratch);
-                classify_root(b, cache, entry, q, pi_doms, false, scratch);
+                classify_root(b, buckets, entry, p, pi_doms, false, scratch);
+                classify_root(b, buckets, entry, q, pi_doms, false, scratch);
             }
         }
-        _ => cache.root_fallback.push(entry),
+        _ => buckets.root_fallback.push(entry),
     }
 }
 
 fn classify_constant_type<B: StaticExpr>(
     b: &mut B,
-    cache: &mut LibrarySearchCache,
+    buckets: &mut BucketStore,
     entry: BucketEntry,
     mut ty: B::Id,
     pi_doms: &mut Vec<B::Id>,
@@ -1645,7 +1815,45 @@ fn classify_constant_type<B: StaticExpr>(
         pi_doms.push(dom);
         ty = body;
     }
-    classify_root(b, cache, entry, ty, pi_doms, true, scratch);
+    classify_root(b, buckets, entry, ty, pi_doms, true, scratch);
+}
+
+/// Stage 1 classifier for `Lean.Meta.Rewrites.addImport` (`Rewrites.lean:58-66`):
+/// only constants whose reduced body is `Eq _ lhs rhs` or `Iff lhs rhs` produce entries
+/// (indexing `lhs` for forward and `rhs` for backward). Non-`Eq`/`Iff` rigid heads,
+/// telescope variables, sorts, and literals cannot reduce to `Eq`/`Iff` under `withReducible`.
+fn classify_rewrites_constant_type<B: StaticExpr>(
+    b: &mut B,
+    buckets: &mut BucketStore,
+    entry: BucketEntry,
+    mut ty: B::Id,
+    pi_doms: &mut Vec<B::Id>,
+    scratch: &mut Vec<B::Id>,
+    sub_scratch: &mut Vec<B::Id>,
+) {
+    pi_doms.clear();
+    while let Some((dom, body)) = b.peel_pi(ty) {
+        pi_doms.push(dom);
+        ty = body;
+    }
+    let head = unwind_app(b, ty, scratch);
+    let nargs = scratch.len() as u32;
+    match b.head_kind(head) {
+        HeadKind::Const(Some(c)) => {
+            if (b.wk().eq == Some(c) && nargs == 3) || (b.wk().iff == Some(c) && nargs == 2) {
+                let rhs_id = scratch[0];
+                let lhs_id = scratch[1];
+                classify_root(b, buckets, entry, lhs_id, pi_doms, false, sub_scratch);
+                classify_root(b, buckets, entry, rhs_id, pi_doms, false, sub_scratch);
+            } else if b.is_rigid_const(c) {
+                // Rigid non-Eq/non-Iff constant cannot unfold under withReducible.
+            } else if !alias_chain_skips_rewrites(b, c, nargs) {
+                buckets.root_fallback.push(entry);
+            }
+        }
+        HeadKind::BVar(_) | HeadKind::Sort | HeadKind::Lit => {}
+        _ => buckets.root_fallback.push(entry),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,7 +1949,7 @@ fn ensure_stage1<C: Core>(
                         };
                         classify_constant_type(
                             &mut backend,
-                            &mut cache,
+                            &mut cache.buckets,
                             entry,
                             ty_node,
                             &mut sec_pi_doms,
@@ -1762,7 +1970,7 @@ fn ensure_stage1<C: Core>(
                         };
                         classify_constant_type(
                             &mut backend,
-                            &mut cache,
+                            &mut cache.buckets,
                             entry,
                             c.ty,
                             &mut store_pi_doms,
@@ -1808,7 +2016,7 @@ fn ensure_stage1<C: Core>(
                 };
                 classify_constant_type(
                     &mut backend,
-                    &mut cache,
+                    &mut cache.buckets,
                     entry,
                     cval.type_(),
                     &mut lean_pi_doms,
@@ -1819,6 +2027,179 @@ fn ensure_stage1<C: Core>(
     }
 
     rt.host.exts.library_search = Some(cache);
+    Ok(())
+}
+
+fn ensure_rewrites_stage1<C: Core>(
+    rt: &mut Rt<H<C>>,
+    header: Ref<'_, lean::EnvironmentHeader>,
+) -> R<()> {
+    let module_data = header.module_data();
+    let n_mods = module_data.len();
+    if let Some(cache) = &rt.host.exts.rewrites
+        && cache.header.borrow().same(header)
+        && cache.module_data_len == n_mods
+    {
+        return Ok(());
+    }
+
+    let eff_modules = header.modules();
+    let mut cache = RewritesCache::empty(header.to_owned(), n_mods);
+
+    let mut mod_infos: Vec<Option<Option<(Name, bool)>>> = Vec::with_capacity(n_mods);
+    for mod_idx in 0..n_mods {
+        let eff = eff_modules.get(mod_idx).expect("an effective import per module");
+        if !eff.has_data() {
+            mod_infos.push(None);
+            continue;
+        }
+        let mdata = module_data.get(mod_idx).expect("module_data index");
+        let k_info = super::env::module_data_info(rt, mdata);
+        mod_infos.push(Some(k_info));
+    }
+
+    let wk = WellKnown::lookup(&rt.host.elab_ref().m.st_ref().names);
+    let mut caches = Stage1Caches::default();
+    let mut sec_pi_doms: Vec<u32> = Vec::new();
+    let mut sec_scratch: Vec<u32> = Vec::new();
+    let mut sec_sub_scratch: Vec<u32> = Vec::new();
+    let mut store_pi_doms: Vec<Expr> = Vec::new();
+    let mut store_scratch: Vec<Expr> = Vec::new();
+    let mut store_sub_scratch: Vec<Expr> = Vec::new();
+    let mut lean_name_cache: FxHashMap<usize, Option<Name>> = FxHashMap::default();
+
+    for (mod_idx, info) in mod_infos.into_iter().enumerate() {
+        let mod_idx_u32 = mod_idx as u32;
+        let Some(k_info) = info else {
+            cache.mod_meta.push(ModOrderMeta::Olean);
+            continue;
+        };
+        if let Some((module, private)) = k_info {
+            cache.mod_meta.push(if private {
+                ModOrderMeta::Private { module, ranks: None }
+            } else {
+                ModOrderMeta::Public
+            });
+            let meta = &rt.host.elab_ref().m;
+            let forms = meta.module_part_forms(module, private);
+            let st = meta.st_ref();
+            let env = meta.env();
+            let info = meta.info();
+            let mut cur_mapped: Option<(u32, FxHashMap<u32, Option<Name>>)> = None;
+            for (env_idx, is_axiom) in forms {
+                let name = env.name_at(env_idx);
+                if is_rewrites_blacklisted_native(&st.names, name)
+                    || info.aux_recursors.contains(&name)
+                    || info.no_confusion.contains(&name)
+                    || info.matchers.contains_key(&name)
+                {
+                    continue;
+                }
+                let entry = BucketEntry::env(mod_idx_u32, env_idx, is_axiom);
+                match env.unmaterialized_source(env_idx) {
+                    Some((mapped_mod, row)) => {
+                        let sec = env.mapped_module(mapped_mod).section();
+                        let (ty_node, flags) = sec.const_type_and_flags(row as usize);
+                        if (flags & (1 << 8)) != 0 || (!is_axiom && (flags & 0xff) == 7) {
+                            continue;
+                        }
+                        if cur_mapped.as_ref().is_none_or(|(m, _)| *m != mapped_mod) {
+                            cur_mapped = Some((mapped_mod, FxHashMap::default()));
+                        }
+                        let name_cache = &mut cur_mapped.as_mut().unwrap().1;
+                        let mut backend = SectionExpr {
+                            sec,
+                            st,
+                            env,
+                            info,
+                            wk: &wk,
+                            caches: &mut caches,
+                            name_cache,
+                        };
+                        classify_rewrites_constant_type(
+                            &mut backend,
+                            &mut cache.buckets,
+                            entry,
+                            ty_node,
+                            &mut sec_pi_doms,
+                            &mut sec_scratch,
+                            &mut sec_sub_scratch,
+                        );
+                    }
+                    None => {
+                        let c = env.at(st, env_idx);
+                        if c.unsafe_ || (!is_axiom && matches!(c.kind, Kind::Rec { .. })) {
+                            continue;
+                        }
+                        let mut backend = StoreExpr {
+                            st,
+                            env,
+                            info,
+                            wk: &wk,
+                            caches: &mut caches,
+                        };
+                        classify_rewrites_constant_type(
+                            &mut backend,
+                            &mut cache.buckets,
+                            entry,
+                            c.ty,
+                            &mut store_pi_doms,
+                            &mut store_scratch,
+                            &mut store_sub_scratch,
+                        );
+                    }
+                }
+            }
+        } else {
+            cache.mod_meta.push(ModOrderMeta::Olean);
+            let mdata = module_data.get(mod_idx).expect("module_data index");
+            let consts = mdata.constants();
+            let mut lean_pi_doms: Vec<Ref<'_, lean::Expr>> = Vec::new();
+            let mut lean_scratch: Vec<Ref<'_, lean::Expr>> = Vec::new();
+            let mut lean_sub_scratch: Vec<Ref<'_, lean::Expr>> = Vec::new();
+            for pos in 0..consts.len() {
+                let cinfo = consts.get(pos).expect("mdata.constants index");
+                let (cval, is_unsafe, is_rec) = match cinfo.view() {
+                    ConstantInfoView::AxiomInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
+                    ConstantInfoView::DefnInfo(v) => {
+                        (v.val().to_constant_val(), v.val().safety() == 0, false)
+                    }
+                    ConstantInfoView::ThmInfo(v) => (v.val().to_constant_val(), false, false),
+                    ConstantInfoView::OpaqueInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
+                    ConstantInfoView::QuotInfo(v) => (v.val().to_constant_val(), false, false),
+                    ConstantInfoView::InductInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
+                    ConstantInfoView::CtorInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), false),
+                    ConstantInfoView::RecInfo(v) => (v.val().to_constant_val(), v.val().is_unsafe(), true),
+                };
+                if is_unsafe || is_rec {
+                    continue;
+                }
+                let cname = cval.name();
+                if is_rewrites_blacklisted_lean(cname) {
+                    continue;
+                }
+                let entry = BucketEntry::olean(mod_idx_u32, pos);
+                let mut backend = OleanExpr {
+                    rt,
+                    wk: &wk,
+                    caches: &mut caches,
+                    name_cache: &mut lean_name_cache,
+                    _marker: std::marker::PhantomData,
+                };
+                classify_rewrites_constant_type(
+                    &mut backend,
+                    &mut cache.buckets,
+                    entry,
+                    cval.type_(),
+                    &mut lean_pi_doms,
+                    &mut lean_scratch,
+                    &mut lean_sub_scratch,
+                );
+            }
+        }
+    }
+
+    rt.host.exts.rewrites = Some(cache);
     Ok(())
 }
 
@@ -1846,7 +2227,7 @@ fn matching_sub_keys(q: QuerySubKey) -> [Option<SubKey>; 2] {
     }
 }
 
-fn collect_entries_for_query(cache: &LibrarySearchCache, qk: QueryKey) -> Vec<BucketEntry> {
+fn collect_entries_for_query(buckets: &BucketStore, qk: QueryKey) -> Vec<BucketEntry> {
     let mut out = Vec::new();
     let mut extend_opt = |v: Option<&Vec<BucketEntry>>| {
         if let Some(slice) = v {
@@ -1855,27 +2236,31 @@ fn collect_entries_for_query(cache: &LibrarySearchCache, qk: QueryKey) -> Vec<Bu
     };
     match qk {
         QueryKey::Const(Some(c), n) => {
-            extend_opt(cache.root_buckets.get(&RootKey::Const(c, n)));
-            out.extend_from_slice(&cache.root_fallback);
+            extend_opt(buckets.root_buckets.get(&RootKey::Const(c, n)));
+            out.extend_from_slice(&buckets.root_fallback);
         }
         QueryKey::Const(None, _) => {
-            out.extend_from_slice(&cache.root_fallback);
+            out.extend_from_slice(&buckets.root_fallback);
         }
         QueryKey::Arrow => {
-            extend_opt(cache.root_buckets.get(&RootKey::Arrow));
-            extend_opt(cache.root_buckets.get(&RootKey::Other));
-            out.extend_from_slice(&cache.root_fallback);
+            extend_opt(buckets.root_buckets.get(&RootKey::Arrow));
+            extend_opt(buckets.root_buckets.get(&RootKey::Other));
+            out.extend_from_slice(&buckets.root_fallback);
         }
         QueryKey::Other => {
-            extend_opt(cache.root_buckets.get(&RootKey::Other));
-            out.extend_from_slice(&cache.root_fallback);
+            extend_opt(buckets.root_buckets.get(&RootKey::Other));
+            out.extend_from_slice(&buckets.root_fallback);
         }
         QueryKey::Lit => {
-            extend_opt(cache.root_buckets.get(&RootKey::Lit));
-            out.extend_from_slice(&cache.root_fallback);
+            extend_opt(buckets.root_buckets.get(&RootKey::Lit));
+            out.extend_from_slice(&buckets.root_fallback);
         }
-        QueryKey::Proj | QueryKey::Fvar => {
-            out.extend_from_slice(&cache.root_fallback);
+        QueryKey::Proj => {
+            extend_opt(buckets.root_buckets.get(&RootKey::Proj));
+            out.extend_from_slice(&buckets.root_fallback);
+        }
+        QueryKey::Fvar => {
+            out.extend_from_slice(&buckets.root_fallback);
         }
         QueryKey::Star => {}
         QueryKey::Eq { ty, lhs, rhs } => {
@@ -1884,37 +2269,56 @@ fn collect_entries_for_query(cache: &LibrarySearchCache, qk: QueryKey) -> Vec<Bu
             let rhs_keys = matching_sub_keys(rhs);
             for tk in ty_keys.into_iter().flatten() {
                 for lk in lhs_keys.into_iter().flatten() {
-                    extend_opt(cache.eq_ty_lhs.get(&(tk, lk)));
+                    extend_opt(buckets.eq_ty_lhs.get(&(tk, lk)));
                 }
                 for rk in rhs_keys.into_iter().flatten() {
-                    extend_opt(cache.eq_star_rhs.get(&(tk, rk)));
+                    extend_opt(buckets.eq_star_rhs.get(&(tk, rk)));
                 }
                 if tk != TyKey::Star {
-                    extend_opt(cache.eq_star_star_ty.get(&tk));
+                    extend_opt(buckets.eq_star_star_ty.get(&tk));
                 }
             }
-            out.extend_from_slice(&cache.eq_fallback);
-            out.extend_from_slice(&cache.root_fallback);
+            out.extend_from_slice(&buckets.eq_fallback);
+            out.extend_from_slice(&buckets.root_fallback);
         }
     }
     out
 }
 
-fn collect_entries_for_star_lemmas(cache: &LibrarySearchCache) -> Vec<BucketEntry> {
+fn collect_entries_for_star_lemmas(buckets: &BucketStore) -> Vec<BucketEntry> {
     let mut out = Vec::with_capacity(
-        cache.root_star.len()
-            + cache.eq_star_star_star.len()
-            + cache.eq_fallback.len()
-            + cache.root_fallback.len(),
+        buckets.root_star.len()
+            + buckets.eq_star_star_star.len()
+            + buckets.eq_fallback.len()
+            + buckets.root_fallback.len(),
     );
-    out.extend_from_slice(&cache.root_star);
-    out.extend_from_slice(&cache.eq_star_star_star);
-    out.extend_from_slice(&cache.eq_fallback);
-    out.extend_from_slice(&cache.root_fallback);
+    out.extend_from_slice(&buckets.root_star);
+    out.extend_from_slice(&buckets.eq_star_star_star);
+    out.extend_from_slice(&buckets.eq_fallback);
+    out.extend_from_slice(&buckets.root_fallback);
     out
 }
 
-fn sort_entries<C: Core, T>(rt: &mut Rt<H<C>>, entries: &mut [T], key: impl Fn(&T) -> BucketEntry) {
+fn mod_meta_ref<C: Core>(rt: &Rt<H<C>>, kind: SearchKind) -> &[ModOrderMeta] {
+    match kind {
+        SearchKind::LibrarySearch => &rt.host.exts.library_search.as_ref().expect("Stage 1 cache").mod_meta,
+        SearchKind::Rewrites => &rt.host.exts.rewrites.as_ref().expect("Stage 1 rewrites cache").mod_meta,
+    }
+}
+
+fn mod_meta_mut<C: Core>(rt: &mut Rt<H<C>>, kind: SearchKind) -> &mut [ModOrderMeta] {
+    match kind {
+        SearchKind::LibrarySearch => &mut rt.host.exts.library_search.as_mut().expect("Stage 1 cache").mod_meta,
+        SearchKind::Rewrites => &mut rt.host.exts.rewrites.as_mut().expect("Stage 1 rewrites cache").mod_meta,
+    }
+}
+
+fn sort_entries<C: Core, T>(
+    rt: &mut Rt<H<C>>,
+    kind: SearchKind,
+    entries: &mut [T],
+    key: impl Fn(&T) -> BucketEntry,
+) {
     if entries.len() <= 1 {
         return;
     }
@@ -1928,23 +2332,19 @@ fn sort_entries<C: Core, T>(rt: &mut Rt<H<C>>, entries: &mut [T], key: impl Fn(&
             j += 1;
         }
         if j - i >= 2 {
-            let mode = {
-                let cache = rt.host.exts.library_search.as_ref().expect("Stage 1 cache");
-                match &cache.mod_meta[mod_idx as usize] {
-                    ModOrderMeta::Olean => 0u8,
-                    ModOrderMeta::Public => 1u8,
-                    ModOrderMeta::Private { ranks: Some(_), .. } => 2u8,
-                    ModOrderMeta::Private { module, ranks: None } => {
-                        let module = *module;
-                        let meta = &rt.host.elab_ref().m;
-                        let mod_consts = meta.module_part_constant_names(module, true);
-                        let ranks = compute_phm_ranks(&meta.st_ref().names, &mod_consts);
-                        let cache = rt.host.exts.library_search.as_mut().expect("Stage 1 cache");
-                        if let ModOrderMeta::Private { ranks: slot, .. } = &mut cache.mod_meta[mod_idx as usize] {
-                            *slot = Some(ranks);
-                        }
-                        2u8
+            let mode = match &mod_meta_ref(rt, kind)[mod_idx as usize] {
+                ModOrderMeta::Olean => 0u8,
+                ModOrderMeta::Public => 1u8,
+                ModOrderMeta::Private { ranks: Some(_), .. } => 2u8,
+                ModOrderMeta::Private { module, ranks: None } => {
+                    let module = *module;
+                    let meta = &rt.host.elab_ref().m;
+                    let mod_consts = meta.module_part_constant_names(module, true);
+                    let ranks = compute_phm_ranks(&meta.st_ref().names, &mod_consts);
+                    if let ModOrderMeta::Private { ranks: slot, .. } = &mut mod_meta_mut(rt, kind)[mod_idx as usize] {
+                        *slot = Some(ranks);
                     }
+                    2u8
                 }
             };
             match mode {
@@ -1958,8 +2358,7 @@ fn sort_entries<C: Core, T>(rt: &mut Rt<H<C>>, entries: &mut [T], key: impl Fn(&
                     });
                 }
                 _ => {
-                    let cache = rt.host.exts.library_search.as_ref().expect("Stage 1 cache");
-                    let ModOrderMeta::Private { ranks: Some(ranks), .. } = &cache.mod_meta[mod_idx as usize] else {
+                    let ModOrderMeta::Private { ranks: Some(ranks), .. } = &mod_meta_ref(rt, kind)[mod_idx as usize] else {
                         unreachable!()
                     };
                     let env = rt.host.elab_ref().m.env();
@@ -1973,10 +2372,10 @@ fn sort_entries<C: Core, T>(rt: &mut Rt<H<C>>, entries: &mut [T], key: impl Fn(&
     }
 }
 
-fn add_import_closure<C: Core>(rt: &mut Rt<H<C>>) -> R<Obj<Any>> {
+fn add_import_closure<C: Core>(rt: &mut Rt<H<C>>, name: &str) -> R<Obj<Any>> {
     let fid = rt
-        .find_str(ADD_IMPORT_NAME)
-        .ok_or_else(|| Trap(format!("missing {ADD_IMPORT_NAME}")))?;
+        .find_str(name)
+        .ok_or_else(|| Trap(format!("missing {name}")))?;
     super::closure(rt, fid)
 }
 
@@ -2016,13 +2415,18 @@ fn mctx_with_reducible<C: Core>(
 
 fn begin_search<C: Core>(
     rt: &mut Rt<H<C>>,
+    kind: SearchKind,
     env: Ref<'_>,
     cctx: Ref<'_, lean::CoreContext>,
     cstate: Ref<'_, StRef<lean::CoreState>>,
 ) -> R<()> {
     // findImportMatches splits the outer generator even on a warm match.
     let child = split_generator(rt, cstate)?;
-    if rt.host.exts.library_search.as_ref().expect("import index").matches.tree.is_some() {
+    let already_init = match kind {
+        SearchKind::LibrarySearch => rt.host.exts.library_search.as_ref().expect("import index").matches.tree.is_some(),
+        SearchKind::Rewrites => rt.host.exts.rewrites.as_ref().expect("rewrites index").matches.tree.is_some(),
+    };
+    if already_init {
         return Ok(());
     }
     let ctx = calls::lazy_discr_create_tree_ctx(rt, cctx.to_owned())?;
@@ -2031,8 +2435,10 @@ fn begin_search<C: Core>(
         ctx: super::env::retain_value(rt, ctx.borrow())?,
         ngen: super::env::retain_value(rt, child.borrow())?,
     };
-    let index = rt.host.exts.library_search.as_mut().expect("import index");
-    index.context = Some(context);
+    match kind {
+        SearchKind::LibrarySearch => rt.host.exts.library_search.as_mut().expect("import index").context = Some(context),
+        SearchKind::Rewrites => rt.host.exts.rewrites.as_mut().expect("rewrites index").context = Some(context),
+    }
     Ok(())
 }
 
@@ -2043,19 +2449,31 @@ type ImportTree = lean::LazyDiscrTree<Prod<Nat, Any>>;
 
 fn populate<C: Core>(
     rt: &mut Rt<H<C>>,
+    kind: SearchKind,
     entries: &[BucketEntry],
     header: Ref<'_, lean::EnvironmentHeader>,
     act: Obj<Any>,
     base: Option<Obj<ImportTree>>,
 ) -> R<(Obj<ImportTree>, Obj<Array<lean::LazyImportFailure>>)> {
-    let context = rt.host.exts.library_search.as_ref().expect("import index").context.as_ref().expect("first search");
-    let (env, ctx, ngen) = (context.env.clone(), context.ctx.clone(), context.ngen.clone());
+    let (env, ctx, ngen) = {
+        let context = match kind {
+            SearchKind::LibrarySearch => rt.host.exts.library_search.as_ref().expect("import index").context.as_ref().expect("first search"),
+            SearchKind::Rewrites => rt.host.exts.rewrites.as_ref().expect("rewrites index").context.as_ref().expect("first search"),
+        };
+        (context.env.clone(), context.ctx.clone(), context.ngen.clone())
+    };
     let pair = calls::ngen_mk_child(rt, ngen)?;
-    let index = rt.host.exts.library_search.as_mut().expect("import index");
-    index.context.as_mut().expect("first search").ngen = pair.borrow().snd().to_owned();
+    match kind {
+        SearchKind::LibrarySearch => {
+            rt.host.exts.library_search.as_mut().expect("import index").context.as_mut().expect("first search").ngen = pair.borrow().snd().to_owned();
+        }
+        SearchKind::Rewrites => {
+            rt.host.exts.rewrites.as_mut().expect("rewrites index").context.as_mut().expect("first search").ngen = pair.borrow().snd().to_owned();
+        }
+    }
     let child = pair.borrow().fst().to_owned();
     env.with(rt, |rt, env| {
-        let (extra, failures) = populate_batch(rt, entries, header, env, act, child, ctx)?;
+        let (extra, failures) = populate_batch(rt, kind, entries, header, env, act, child, ctx)?;
         let base = base.map_or_else(Obj::none, Obj::some);
         let tree = calls::extend_library_tree(rt, Erased, base, extra.borrow())?;
         // Imported pending entries can hold local variables opened by
@@ -2069,8 +2487,10 @@ fn populate<C: Core>(
 /// Lean's import tasks populate the index from ModuleData.constants. Only that construction
 /// belongs to the import. The caller selects the entries, splits the name generator, extracts
 /// the dropped keys and performs the match against its goal.
+#[allow(clippy::too_many_arguments)]
 fn populate_batch<C: Core>(
     rt: &mut Rt<H<C>>,
+    kind: SearchKind,
     entries: &[BucketEntry],
     header: Ref<'_, lean::EnvironmentHeader>,
     env: Obj<Any>,
@@ -2094,7 +2514,10 @@ fn populate_batch<C: Core>(
     // import. Let forallTelescope report the failed lookup and omit the entry.
     let all_imports_visible = !super::env::exporting(env.borrow());
     for &e in entries {
-        if all_imports_visible && rt.host.exts.library_search.as_ref().expect("import index").terminal_stars.contains(&e) {
+        if kind == SearchKind::LibrarySearch
+            && all_imports_visible
+            && rt.host.exts.library_search.as_ref().expect("import index").buckets.terminal_stars.contains(&e)
+        {
             let name = rt.host.elab_ref().m.env().name_at(e.idx());
             let name = super::syntax::lean_name_owned(&mut rt.host, name);
             if calls::lazy_discr_blacklist(rt, env.clone(), name.clone())?
@@ -2178,10 +2601,135 @@ fn push_import_matches<C: Core>(
             let id = pair.fst().to_machine::<u64>().expect("import entry");
             group.push((BucketEntry::from_id(id), pair.snd()));
         }
-        sort_entries(rt, &mut group, |&(e, _)| e);
+        sort_entries(rt, SearchKind::LibrarySearch, &mut group, |&(e, _)| e);
         out.extend(group.iter().map(|(_, v)| (*v).to_owned()));
     }
     Ok(())
+}
+
+/// Exact port of `Lean.Meta.Rewrites.incPrio` (`Rewrites.lean:113-117`):
+/// `.forward` (tag 0) -> `(nm, false, 2 * score)`, `.backward` (tag 1) -> `(nm, true, score)`.
+#[inline]
+fn apply_rw_inc_prio(score: usize, pair: Ref<'_, DeclModEntry>) -> Obj<RwResultEntry> {
+    let nm = pair.fst().to_owned();
+    let is_backward = pair.snd().unbox() != 0;
+    let symm = Obj::scalar(usize::from(is_backward));
+    let prio = if is_backward { score as u64 } else { (score as u64).saturating_mul(2) };
+    Obj::pair(nm, Obj::pair(symm, Obj::<Nat>::of_u64(prio)))
+}
+
+fn push_rw_local_matches(out: &mut Vec<Obj<RwResultEntry>>, buckets: Ref<'_, MatchBuckets>) -> R<()> {
+    for (score, group) in buckets.iter().enumerate().rev() {
+        for terminal in group.iter() {
+            for entry in terminal.iter() {
+                let pair = entry.downcast::<DeclModEntry>().map_err(Trap)?;
+                out.push(apply_rw_inc_prio(score, pair));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_rw_import_matches<C: Core>(
+    rt: &mut Rt<H<C>>,
+    out: &mut Vec<Obj<RwResultEntry>>,
+    buckets: Ref<'_, MatchBuckets>,
+) -> R<()> {
+    let mut group = smallvec::SmallVec::<[(BucketEntry, Ref<'_, DeclModEntry>); 8]>::new();
+    for (score, score_group) in buckets.iter().enumerate().rev() {
+        for terminal in score_group.iter() {
+            group.clear();
+            for entry in terminal.iter() {
+                let pair = entry.downcast::<Prod<Nat, DeclModEntry>>().map_err(Trap)?;
+                let id = pair.fst().to_machine::<u64>().expect("import entry");
+                group.push((BucketEntry::from_id(id), pair.snd()));
+            }
+            sort_entries(rt, SearchKind::Rewrites, &mut group, |&(e, _)| e);
+            for &(_, v) in &group {
+                out.push(apply_rw_inc_prio(score, v));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn classify_query<C: Core>(
+    rt: &mut Rt<H<C>>,
+    ty: Obj<lean::Expr>,
+    mctx: Ref<'_, lean::MetaContext>,
+    mstate: Ref<'_, StRef<lean::MetaState>>,
+    cctx: Ref<'_, lean::CoreContext>,
+    cstate: Ref<'_, StRef<lean::CoreState>>,
+) -> R<Result<QueryKey, Obj<Any>>> {
+    let mctx_red = mctx_with_reducible(rt, mctx)?;
+    let key_out = calls::lazy_discr_get_key_args(
+        rt,
+        ty,
+        true,
+        true,
+        mctx_red.borrow(),
+        mstate,
+        cctx,
+        cstate,
+        Erased,
+    )?;
+    let (root_key, root_args) = match key_out.into_result() {
+        Ok(pair) => (pair.borrow().fst().to_owned(), pair.borrow().snd().to_owned()),
+        Err(exc) => return Ok(Err(exc)),
+    };
+
+    let eq_name = rt.host.elab_ref().m.st_ref().names.find_str(Name::ANON, "Eq");
+    let query_key = match root_key.borrow().view() {
+        LazyDiscrKeyView::Const(c) => {
+            let nargs = c.field1().to_machine::<u32>().unwrap_or(u32::MAX);
+            let cname = find_lean_name(&rt.host.elab_ref().m.st_ref().names, c.field0());
+            if eq_name.is_some() && cname == eq_name && nargs == 3 && root_args.borrow().len() == 3 {
+                let rhs_expr = root_args.borrow().get(0).expect("rhs").to_owned();
+                let lhs_expr = root_args.borrow().get(1).expect("lhs").to_owned();
+                let ty_expr = root_args.borrow().get(2).expect("ty").to_owned();
+
+                let mut sub = |expr: Obj<lean::Expr>| -> R<Result<QuerySubKey, Obj<Any>>> {
+                    let out = calls::lazy_discr_get_key_args(
+                        rt,
+                        expr,
+                        true,
+                        false,
+                        mctx_red.borrow(),
+                        mstate,
+                        cctx,
+                        cstate,
+                        Erased,
+                    )?;
+                    match out.into_result() {
+                        Ok(p) => Ok(Ok(key_to_query_subkey(rt, p.borrow().fst()))),
+                        Err(exc) => Ok(Err(exc)),
+                    }
+                };
+                let ty_q = match sub(ty_expr)? {
+                    Ok(k) => k,
+                    Err(exc) => return Ok(Err(exc)),
+                };
+                let lhs_q = match sub(lhs_expr)? {
+                    Ok(k) => k,
+                    Err(exc) => return Ok(Err(exc)),
+                };
+                let rhs_q = match sub(rhs_expr)? {
+                    Ok(k) => k,
+                    Err(exc) => return Ok(Err(exc)),
+                };
+                QueryKey::Eq { ty: ty_q, lhs: lhs_q, rhs: rhs_q }
+            } else {
+                QueryKey::Const(cname, nargs)
+            }
+        }
+        LazyDiscrKeyView::Arrow => QueryKey::Arrow,
+        LazyDiscrKeyView::Other => QueryKey::Other,
+        LazyDiscrKeyView::Lit(_) => QueryKey::Lit,
+        LazyDiscrKeyView::Proj(_) => QueryKey::Proj,
+        LazyDiscrKeyView::Fvar(_) => QueryKey::Fvar,
+        LazyDiscrKeyView::Star => QueryKey::Star,
+    };
+    Ok(Ok(query_key))
 }
 
 fn match_groups<'a>(buckets: Ref<'a, MatchBuckets>) -> impl Iterator<Item = Ref<'a, Array<Any>>> {
@@ -2240,7 +2788,7 @@ lean_rt::prim! {
         if !super::boundary::elaborates_in(rt, cstate) {
             return rt.fallback_fn((ty, mctx, mstate, cctx, cstate, w));
         }
-        let act = add_import_closure(rt)?;
+        let act = add_import_closure(rt, ADD_IMPORT_NAME)?;
         let dropped_keys = calls::library_search_dropped_keys(rt)?;
 
         // createModuleTreeRef appends this module’s dropped entries before matching.
@@ -2269,76 +2817,11 @@ lean_rt::prim! {
             Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
         };
 
-        begin_search(rt, env.borrow(), cctx, cstate)?;
+        begin_search(rt, SearchKind::LibrarySearch, env.borrow(), cctx, cstate)?;
 
-        // Classify query `ty` under `withReducible` using Lean's exact `MatchClone.getKeyArgs`.
-        let mctx_red = mctx_with_reducible(rt, mctx)?;
-        let key_out = calls::lazy_discr_get_key_args(
-            rt,
-            ty.clone(),
-            true,
-            true,
-            mctx_red.borrow(),
-            mstate,
-            cctx,
-            cstate,
-            Erased,
-        )?;
-        let (root_key, root_args) = match key_out.into_result() {
-            Ok(pair) => (pair.borrow().fst().to_owned(), pair.borrow().snd().to_owned()),
+        let query_key = match classify_query(rt, ty.clone(), mctx, mstate, cctx, cstate)? {
+            Ok(qk) => qk,
             Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
-        };
-
-        let eq_name = rt.host.elab_ref().m.st_ref().names.find_str(Name::ANON, "Eq");
-        let query_key = match root_key.borrow().view() {
-            LazyDiscrKeyView::Const(c) => {
-                let nargs = c.field1().to_machine::<u32>().unwrap_or(u32::MAX);
-                let cname = find_lean_name(&rt.host.elab_ref().m.st_ref().names, c.field0());
-                if eq_name.is_some() && cname == eq_name && nargs == 3 && root_args.borrow().len() == 3 {
-                    let rhs_expr = root_args.borrow().get(0).expect("rhs").to_owned();
-                    let lhs_expr = root_args.borrow().get(1).expect("lhs").to_owned();
-                    let ty_expr = root_args.borrow().get(2).expect("ty").to_owned();
-
-                    let mut sub = |expr: Obj<lean::Expr>| -> R<Result<QuerySubKey, Obj<Any>>> {
-                        let out = calls::lazy_discr_get_key_args(
-                            rt,
-                            expr,
-                            true,
-                            false,
-                            mctx_red.borrow(),
-                            mstate,
-                            cctx,
-                            cstate,
-                            Erased,
-                        )?;
-                        match out.into_result() {
-                            Ok(p) => Ok(Ok(key_to_query_subkey(rt, p.borrow().fst()))),
-                            Err(exc) => Ok(Err(exc)),
-                        }
-                    };
-                    let ty_q = match sub(ty_expr)? {
-                        Ok(k) => k,
-                        Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
-                    };
-                    let lhs_q = match sub(lhs_expr)? {
-                        Ok(k) => k,
-                        Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
-                    };
-                    let rhs_q = match sub(rhs_expr)? {
-                        Ok(k) => k,
-                        Err(exc) => return Ok(Obj::<IoResult<Array<DeclModEntry>>>::error(exc)),
-                    };
-                    QueryKey::Eq { ty: ty_q, lhs: lhs_q, rhs: rhs_q }
-                } else {
-                    QueryKey::Const(cname, nargs)
-                }
-            }
-            LazyDiscrKeyView::Arrow => QueryKey::Arrow,
-            LazyDiscrKeyView::Other => QueryKey::Other,
-            LazyDiscrKeyView::Lit(_) => QueryKey::Lit,
-            LazyDiscrKeyView::Proj(_) => QueryKey::Proj,
-            LazyDiscrKeyView::Fvar(_) => QueryKey::Fvar,
-            LazyDiscrKeyView::Star => QueryKey::Star,
         };
 
         // A failed getMatch leaves the last successful import tree in the
@@ -2349,18 +2832,18 @@ lean_rt::prim! {
         let mut entries = if matches.queries.contains(&query_key) {
             Vec::new()
         } else {
-            collect_entries_for_query(index, query_key)
+            collect_entries_for_query(&index.buckets, query_key)
         };
-        if first { entries.extend(collect_entries_for_star_lemmas(index)); }
+        if first { entries.extend(collect_entries_for_star_lemmas(&index.buckets)); }
         entries.retain(|e| !matches.inserted.contains(e));
         let base = matches.tree.clone();
         let tree = if entries.is_empty() && base.is_some() {
             base.unwrap().erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?
         } else {
-            sort_entries(rt, &mut entries, |&e| e);
+            sort_entries(rt, SearchKind::LibrarySearch, &mut entries, |&e| e);
             entries.dedup();
             let (tree, failures) = super::env::import_work(rt, |rt| {
-                populate(rt, &entries, header.borrow(), act, base)
+                populate(rt, SearchKind::LibrarySearch, &entries, header.borrow(), act, base)
             })?;
             if !failures.borrow().is_empty() {
                 let out = calls::log_library_failures(rt, failures.borrow(), mctx, mstate, cctx, cstate, Erased)?;
@@ -2452,9 +2935,123 @@ lean_rt::prim! {
     }
 }
 
+lean_rt::prim! {
+    /// Two-level lazy-bucket `Lean.Meta.Rewrites.rwFindDecls`.
+    fn rw_find_decls[C: Core](rt: H<C>) for lean_rt::overrides::RewritesFindDecls
+        => (module_ref, ty, mctx, mstate, cctx, cstate, w) -> Obj<IoResult<Array<RwResultEntry>>>
+    {
+        if !super::boundary::elaborates_in(rt, cstate) {
+            return rt.fallback_fn((module_ref, ty, mctx, mstate, cctx, cstate, w));
+        }
+        let local_tree_typed = module_ref.borrow().get_owned();
+        let local_tree = Obj::<lean::LazyDiscrTree<Any>>::new(
+            local_tree_typed.borrow().tries().to_owned(),
+            local_tree_typed.borrow().roots().to_owned(),
+        );
+        let local_out = calls::lazy_discr_get_match(
+            rt,
+            Erased,
+            local_tree,
+            ty.clone(),
+            mctx,
+            mstate,
+            cctx,
+            cstate,
+            Erased,
+        )?;
+        let local_buckets = match local_out.into_result() {
+            Ok(pair) => {
+                let buckets = pair.borrow().fst().to_owned();
+                let updated_erased = pair.borrow().snd();
+                let updated = Obj::<lean::LazyDiscrTree<Prod<lean::Name, Any>>>::new(
+                    updated_erased.tries().to_owned(),
+                    updated_erased.roots().to_owned(),
+                );
+                let _ = module_ref.borrow().swap(rt, updated)?;
+                buckets
+            }
+            Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
+        };
+
+        let act = add_import_closure(rt, ADD_REWRITES_IMPORT_NAME)?;
+        let dropped_keys = calls::rewrites_dropped_keys(rt)?;
+        let env = cstate.get(rt).env().to_owned();
+        let header = calls::env_header(rt, env.borrow())?;
+        ensure_rewrites_stage1(rt, header.borrow())?;
+        begin_search(rt, SearchKind::Rewrites, env.borrow(), cctx, cstate)?;
+
+        let query_key = match classify_query(rt, ty.clone(), mctx, mstate, cctx, cstate)? {
+            Ok(qk) => qk,
+            Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
+        };
+
+        let index = rt.host.exts.rewrites.as_ref().expect("rewrites index");
+        let matches = &index.matches;
+        let mut entries = if matches.queries.contains(&query_key) {
+            Vec::new()
+        } else {
+            collect_entries_for_query(&index.buckets, query_key)
+        };
+        entries.retain(|e| !matches.inserted.contains(e));
+        let base = matches.tree.clone();
+        let tree = if entries.is_empty() && base.is_some() {
+            base.unwrap().erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?
+        } else {
+            sort_entries(rt, SearchKind::Rewrites, &mut entries, |&e| e);
+            entries.dedup();
+            let (tree, failures) = super::env::import_work(rt, |rt| {
+                populate(rt, SearchKind::Rewrites, &entries, header.borrow(), act, base)
+            })?;
+            if !failures.borrow().is_empty() {
+                let out = calls::log_library_failures(rt, failures.borrow(), mctx, mstate, cctx, cstate, Erased)?;
+                if let Err(exc) = out.into_result() {
+                    return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc));
+                }
+            }
+            let tree = tree.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?;
+            let dropped = calls::lazy_discr_drop_keys(rt, Erased, tree, dropped_keys, mctx, mstate, cctx, cstate, Erased)?;
+            match dropped.into_result() {
+                Ok(t) => t,
+                Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
+            }
+        };
+        let import_match_out = calls::lazy_discr_get_match(
+            rt,
+            Erased,
+            tree,
+            ty,
+            mctx,
+            mstate,
+            cctx,
+            cstate,
+            Erased,
+        )?;
+        let import_buckets = match import_match_out.into_result() {
+            Ok(pair) => {
+                let buckets = pair.borrow().fst().to_owned();
+                let updated_tree = super::env::retain_value(rt, pair.borrow().snd())?;
+                let updated_tree = updated_tree.erase().downcast().map_err(Trap)?;
+                let matches = &mut rt.host.exts.rewrites.as_mut().expect("rewrites index").matches;
+                matches.tree = Some(updated_tree);
+                matches.queries.insert(query_key);
+                matches.inserted.extend(entries);
+                buckets
+            }
+            Err(exc) => return Ok(Obj::<IoResult<Array<RwResultEntry>>>::error(exc)),
+        };
+
+        let mut combined = Vec::new();
+        push_rw_local_matches(&mut combined, local_buckets.borrow())?;
+        push_rw_import_matches(rt, &mut combined, import_buckets.borrow())?;
+        let out = Obj::<Array<RwResultEntry>>::array_of(combined.into_iter());
+        Ok(Obj::<IoResult<Array<RwResultEntry>>>::ok(out))
+    }
+}
+
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig::<lean_rt::overrides::LibrarySearchFindDecls>(lib_search_find_decls::<C>());
     rt.over_sig::<lean_rt::overrides::LibrarySearchGetStarLemmas>(get_star_lemmas::<C>());
+    rt.over_sig::<lean_rt::overrides::RewritesFindDecls>(rw_find_decls::<C>());
 }
 
 #[cfg(test)]
@@ -2590,6 +3187,23 @@ mod tests {
         assert!(!is_blacklisted_native(&names, &wk, priv_n, true, true));
         // Private name with another `_` component: always blacklisted by isInternalNameModuloPrivate
         assert!(is_blacklisted_native(&names, &wk, priv_internal, true, true));
+
+        // Rewrites blacklist: keeps eq_1 / sorryAx / inj / _private, rejects injEq / sizeOf_spec / _inj / _inj' / meta / internal
+        let inj_eq = names.of("Foo.injEq");
+        let size_of_spec = names.of("Foo.sizeOf_spec");
+        let bar_inj = names.of("Foo.bar_inj");
+        let bar_inj_prime = names.of("Foo.bar_inj'");
+        assert!(!is_rewrites_blacklisted_native(&names, eq_1));
+        assert!(!is_rewrites_blacklisted_native(&names, inj));
+        assert!(!is_rewrites_blacklisted_native(&names, priv_n));
+        assert!(!is_rewrites_blacklisted_native(&names, user_thm));
+        assert!(is_rewrites_blacklisted_native(&names, inj_eq));
+        assert!(is_rewrites_blacklisted_native(&names, size_of_spec));
+        assert!(is_rewrites_blacklisted_native(&names, bar_inj));
+        assert!(is_rewrites_blacklisted_native(&names, bar_inj_prime));
+        assert!(is_rewrites_blacklisted_native(&names, lean_foo));
+        assert!(is_rewrites_blacklisted_native(&names, my_tactic));
+        assert!(is_rewrites_blacklisted_native(&names, priv_internal));
     }
 
     #[test]
@@ -2621,16 +3235,16 @@ mod tests {
                 let mut cache = LibrarySearchCache::empty(header.clone(), 1);
                 let typed = BucketEntry::env(0, 4, false);
                 let untyped = BucketEntry::env(0, 5, false);
-                cache.push_eq_unknown_sides(TyKey::Const(nat, 0), typed);
-                cache.push_eq_unknown_sides(TyKey::Star, untyped);
-                let candidates = |ty| collect_entries_for_query(&cache, QueryKey::Eq {
+                cache.buckets.push_eq_unknown_sides(TyKey::Const(nat, 0), typed);
+                cache.buckets.push_eq_unknown_sides(TyKey::Star, untyped);
+                let candidates = |ty| collect_entries_for_query(&cache.buckets, QueryKey::Eq {
                     ty, lhs: QuerySubKey::Other, rhs: QuerySubKey::Other,
                 });
                 assert!(candidates(QuerySubKey::Const(nat, 0)) == [typed, untyped]);
                 assert!(candidates(QuerySubKey::Arrow) == [untyped]);
-                assert!(collect_entries_for_star_lemmas(&cache) == [untyped]);
+                assert!(collect_entries_for_star_lemmas(&cache.buckets) == [untyped]);
 
-                cache.root_star.push(BucketEntry::env(0, 7, false));
+                cache.buckets.root_star.push(BucketEntry::env(0, 7, false));
                 let pre = calls::lazy_discr_pre_empty(rt, Erased).unwrap();
                 let tree = calls::lazy_discr_pre_to_lazy(rt, Erased, pre).unwrap();
                 cache.matches.queries.insert(QueryKey::Other);
@@ -2651,7 +3265,7 @@ mod tests {
                 assert!(cache.header.borrow().same(header.borrow()));
                 assert!(cache.matches.queries.contains(&QueryKey::Other));
                 assert!(cache.matches.tree.is_some());
-                assert_eq!(cache.root_star.len(), 1, "Stage 1 buckets must survive forget_terms");
+                assert_eq!(cache.buckets.root_star.len(), 1, "Stage 1 buckets must survive forget_terms");
                 let stars = cache.stars.entries.as_ref().expect("star lemmas preserved");
                 assert_eq!(stars.borrow().len(), 1);
                 let entry = stars.borrow().get(0).unwrap();
@@ -2659,12 +3273,19 @@ mod tests {
 
                 // Regression: `add_import_closure` must use the boxed consuming entry point (`._boxed`)
                 // so `addConstImportData`'s closure application does not leak `Core.Context`/`Meta.Context`/refs.
-                let act = add_import_closure(rt).expect("addImport closure");
+                let act = add_import_closure(rt, ADD_IMPORT_NAME).expect("addImport closure");
                 let fn_id = act.borrow().closure().expect("closure").fun_id();
                 let fn_name = rt.name_of(fn_id);
                 assert!(
                     fn_name.ends_with("._boxed"),
                     "addImport closure must resolve to boxed wrapper, got {fn_name}"
+                );
+                let rw_act = add_import_closure(rt, ADD_REWRITES_IMPORT_NAME).expect("rewrites addImport closure");
+                let rw_fn_id = rw_act.borrow().closure().expect("closure").fun_id();
+                let rw_fn_name = rt.name_of(rw_fn_id);
+                assert!(
+                    rw_fn_name.ends_with("._boxed"),
+                    "rewrites addImport closure must resolve to boxed wrapper, got {rw_fn_name}"
                 );
             });
         }).unwrap().join().unwrap();
