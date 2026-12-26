@@ -1770,3 +1770,62 @@ theorem useDepPickHCongrThm (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) 
         ("CompPoly", consumer),
     ]);
 }
+
+/// A realization adopted from an imported module's hidden copy keeps that module in `module_of`,
+/// so `core_env_hides` must still inspect the rolled-back `Core.State` environment. When a tactic
+/// realizes and adopts `depPick.congr_simp` inside a failing `try`, rolls back `Core.State.env`,
+/// and then succeeds in a second `simp` within the same Lean frame, the realization must replay
+/// into `Core.State.env` so `finish_environment` does not hold it and drop its `CongrKinds` record.
+#[test]
+fn adopted_realization_replays_after_tactic_rollback() {
+    let base = r#"module
+public section
+def depPick (n : Nat) (_h : n = n) : Prop := n = 0
+"#;
+    let mid = r#"module
+public import CompPoly.Fields.BLS12_377
+public section
+theorem midRealize (n : Nat) (h : n + 0 = n + 0) :
+    depPick (n + 0) h → depPick n rfl := by
+  simp only [Nat.add_zero]
+  intro hp; exact hp
+"#;
+    let inter = r#"module
+public import CompPoly.Fields.BLS12_377
+import CompPoly.Fields.BLS12_381
+public section
+def interDummy : Nat := 0
+"#;
+    let leaf = r#"module
+public import CompPoly.Fields.BLS12_377
+public import CompPoly.Fields.BN254
+public meta import Lean.Elab.Tactic.Basic
+public section
+
+open Lean Elab Tactic in
+elab "try_fail_then_succeed" : tactic => do
+  let s ← saveState
+  try
+    evalTactic (← `(tactic| simp only [Nat.add_zero] at $(mkIdent `h_step):ident))
+    throwError "forced rollback"
+  catch _ =>
+    s.restore
+  evalTactic (← `(tactic| simp only [Nat.add_zero]))
+  let env ← getEnv
+  logInfo m!"after_ok={env.contains `depPick.congr_simp (skipRealize := true)}"
+
+set_option linter.unusedVariables false in
+theorem leafUse (n : Nat) (h : n + 0 = n + 0) (h_step : depPick (n + 0) h) :
+    depPick (n + 0) h → depPick n rfl := by
+  try_fail_then_succeed
+  intro hp; exact hp
+"#;
+    let project = check_project(&[
+        ("CompPoly.Fields.BLS12_377", base),
+        ("CompPoly.Fields.BLS12_381", mid),
+        ("CompPoly.Fields.BN254", inter),
+        ("CompPoly", leaf),
+    ]);
+    let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
+    assert!(messages.contains("after_ok=true"), "{messages}");
+}

@@ -8548,7 +8548,15 @@ impl<C: Core> Elab<C> {
                 && self.command.held_realizations.contains_key(&n)
                 && !self.branch_realized.contains(&n);
         }
-        if self.is_imported_const(n) || !Meta::<C>::loaded() {
+        // A realization adopted from an imported module's hidden copy keeps that module in
+        // `module_of`, so `is_imported_const` stays true even though this module bound it locally.
+        if (self.is_imported_const(n)
+            && !self.command.realized_consts.contains(&n)
+            && !self.branch_realized.contains(&n)
+            && !self.command.async_realized.contains(&n)
+            && self.realizing.is_empty())
+            || !Meta::<C>::loaded()
+        {
             return false;
         }
         let Some(meta) = Meta::enter(self) else { return false };
