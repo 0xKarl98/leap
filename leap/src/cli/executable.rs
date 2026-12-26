@@ -374,7 +374,7 @@ fn propagate_initializers(
 }
 
 /// Workspace modules reachable from `root` at run time (matching `EmitC.emitInitFn`:
-/// `module` files skip `meta` imports in `runtime_initialize`).
+/// a `module` root runs `runtime_initialize`, which skips `meta` imports of `module` files).
 fn runtime_workspace_closure<'a>(plan: &'a Plan, root: &str) -> rustc_hash::FxHashSet<&'a str> {
     let by_name: FxHashMap<&str, &crate::build::plan::Module> = plan
         .modules
@@ -400,33 +400,6 @@ fn runtime_workspace_closure<'a>(plan: &'a Plan, root: &str) -> rustc_hash::FxHa
         }
     }
     seen
-}
-
-/// Whether `try_direct_program` will handle `root` without falling back to Lake's helper.
-/// When Lake's helper runs (`false`), Lake's `recComputeModuleLinkInfo` requests C sources
-/// for every module in `root.transImports` (including `meta` imports).
-fn uses_direct_path(plan: &Plan, root: &str, runtime_needed: &rustc_hash::FxHashSet<&str>) -> bool {
-    let Some(link) = plan
-        .targets
-        .iter()
-        .find_map(|t| t.exe.as_ref().filter(|e| e.root == root).and_then(|e| e.link.as_ref()))
-    else {
-        return false;
-    };
-    if link.has_extern_libs || link.root_native.has_link_inputs || link.root_native.pkg_bootstrap {
-        return false;
-    }
-    for m in &plan.modules {
-        if m.name != root && runtime_needed.contains(m.name.as_str()) {
-            let Some(spec) = &m.native else {
-                return false;
-            };
-            if spec.has_link_inputs || spec.pkg_bootstrap {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn base_namespace_bit(name: &str) -> u8 {
@@ -610,8 +583,10 @@ pub(super) struct Programs {
     pub slots: Slots,
     symbols: BTreeMap<String, String>,
     // The CLI releases the plan's modules while its build worker runs.
-    // Stored in Lake link order: exe root first, then transitive workspace imports in topological order.
+    // Link set in Lake link order: exe root first, then all transitive workspace imports in topological order.
     closures: FxHashMap<String, Vec<String>>,
+    // Modules whose code can run at run time (non-`meta` closure for a `module` root, full link set for a legacy root).
+    checked: FxHashMap<String, rustc_hash::FxHashSet<String>>,
     core_masks: FxHashMap<String, u8>,
     native_specs: FxHashMap<String, Option<NativeCompileSpec>>,
     sources: FxHashMap<String, (PathBuf, blake3::Hash, Option<FileStamp>)>,
@@ -644,6 +619,7 @@ impl Programs {
             slots: Slots::default(),
             symbols: BTreeMap::new(),
             closures: FxHashMap::default(),
+            checked: FxHashMap::default(),
             core_masks: FxHashMap::default(),
             native_specs: FxHashMap::default(),
             sources: FxHashMap::default(),
@@ -743,16 +719,19 @@ impl Programs {
                 this.refused.insert(root.clone(), reason.clone());
                 continue;
             }
-            let rt_needed = runtime_workspace_closure(plan, root);
-            let needed = if uses_direct_path(plan, root, &rt_needed) {
-                rt_needed
-            } else {
-                transitive_module_closure(plan, std::slice::from_ref(root))
-            };
+            let needed = transitive_module_closure(plan, std::slice::from_ref(root));
             if needed.is_empty() {
                 this.refused.insert(root.clone(), "no current native build plan".into());
                 continue;
             }
+            let checked_mods: rustc_hash::FxHashSet<String> = if runtime_only {
+                runtime_workspace_closure(plan, root)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                needed.iter().map(|&n| n.to_owned()).collect()
+            };
             selected.extend(needed.iter().copied());
             // Match Lake's `recComputeModuleLinkInfo` order: root first, then transitive imports
             // in topological order.
@@ -764,6 +743,7 @@ impl Programs {
                 }
             }
             this.core_masks.insert(root.clone(), core_mask.get(root).copied().unwrap_or(0));
+            this.checked.insert(root.clone(), checked_mods);
             this.closures.insert(root.clone(), ordered);
         }
         let settings = plan.settings_for(&selected);
@@ -821,6 +801,7 @@ impl Programs {
         exe: &Exe,
         kit: &Path,
         needed: &[String],
+        checked: &rustc_hash::FxHashSet<String>,
         files: &[(&str, PathBuf, Hash)],
         cfg: BuildCfg,
         check: bool,
@@ -896,6 +877,7 @@ impl Programs {
         h.update(&(files.len() as u64).to_le_bytes());
         for ((name, _, c_hash), (_, spec)) in files.iter().zip(&specs) {
             h.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes());
+            h.update(&[u8::from(checked.contains(*name))]);
             h.update(c_hash);
             h.update(&(spec.weak_leanc_args.len() as u64).to_le_bytes());
             for a in &spec.weak_leanc_args {
@@ -957,7 +939,7 @@ impl Programs {
                     oh.update(&(a.len() as u64).to_le_bytes()).update(a.as_bytes());
                 }
                 let o_inputs_hash: Hash = oh.finalize().into();
-                (c_path, o_path, meta_path, cflags, o_inputs_hash)
+                (checked.contains(*name), c_path, o_path, meta_path, cflags, o_inputs_hash)
             })
             .collect();
 
@@ -982,7 +964,7 @@ impl Programs {
                         if idx >= tasks.len() {
                             break;
                         }
-                        let (c_path, o_path, meta_path, cflags, o_inputs_hash) = &tasks[idx];
+                        let (is_checked, c_path, o_path, meta_path, cflags, o_inputs_hash) = &tasks[idx];
                         if let Ok(bytes) = std::fs::read(meta_path)
                             && let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&bytes)
                             && meta.inputs_hash == *o_inputs_hash
@@ -990,7 +972,7 @@ impl Programs {
                         {
                             local.push((
                                 idx,
-                                match meta.refused {
+                                match meta.refused.filter(|_| *is_checked) {
                                     Some(reason) => CompileOutcome::Refused(reason),
                                     None => CompileOutcome::Ok(String::new()),
                                 },
@@ -1056,7 +1038,7 @@ impl Programs {
                         }
                         local.push((
                             idx,
-                            match refused {
+                            match refused.filter(|_| *is_checked) {
                                 Some(reason) => CompileOutcome::Refused(reason),
                                 None => CompileOutcome::Ok(diag),
                             },
@@ -1099,7 +1081,7 @@ impl Programs {
         // Link `dir/program` directly via `cc -o <tmp> @program.rsp`.
         let kit_str = kit.to_string_lossy();
         let mut rsp_args = Vec::with_capacity(tasks.len() + user_link_args.len() + 64);
-        for (_, o_path, _, _, _) in &tasks {
+        for (_, _, o_path, _, _, _) in &tasks {
             rsp_args.push(o_path.to_string_lossy().into_owned());
         }
         rsp_args.extend(user_link_args);
@@ -1161,6 +1143,7 @@ impl Programs {
         }
         let kit = self.kit.as_ref().ok_or("no native kit")?;
         let needed = &self.closures[&exe.root];
+        let checked = &self.checked[&exe.root];
         let manifest = crate::build::deps::SetManifest::load(&ws.set());
         let installed: FxHashMap<_, _> = manifest.modules.iter().map(|(n, h)| (n.as_str(), h)).collect();
         let mut files: Vec<(&str, PathBuf, Hash)> = Vec::with_capacity(needed.len());
@@ -1181,16 +1164,18 @@ impl Programs {
             let Some(refs) = record.references else {
                 return Err(format!("{name} has declarations deferred by compiler.postponeCompile"));
             };
-            for symbol in refs {
-                if let Some(reason) = self.symbols.get(&symbol) {
-                    return Err(format!("{name} references {reason}"));
+            if checked.contains(name) {
+                for symbol in refs {
+                    if let Some(reason) = self.symbols.get(&symbol) {
+                        return Err(format!("{name} references {reason}"));
+                    }
                 }
             }
             files.push((name.as_str(), slot.path(), record.source_hash));
         }
         drop(manifest);
 
-        if let Some(direct) = self.try_direct_program(ws, exe, kit, needed, &files, cfg, check) {
+        if let Some(direct) = self.try_direct_program(ws, exe, kit, needed, checked, &files, cfg, check) {
             return direct;
         }
 

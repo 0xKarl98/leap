@@ -247,7 +247,9 @@ LEAN
 )
 
 # A module root with a workspace meta import (even one calling Lean.importModules)
-# compiles natively via the direct path because runtime_initialize skips meta imports.
+# compiles and links natively even with -rdynamic (which retains comptime/legacy
+# initializers as GC roots, requiring MetaHelper.o to be linked while skipping its
+# runtime-loader refusal because runtime_initialize skips meta imports).
 mkdir "$work/meta_ws"
 cp lean-toolchain "$work/meta_ws/"
 (
@@ -259,6 +261,7 @@ name = "MetaHelper"
 [[lean_exe]]
 name = "meta_ws_exe"
 root = "Main"
+moreLinkArgs = ["-rdynamic"]
 TOML
   file=.lake/build/bin/meta_ws_exe
   cat >MetaHelper.lean <<'LEAN'
@@ -276,6 +279,58 @@ LEAN
   build meta_ws_exe
   if launcher; then echo 'expected native code for module root with workspace meta import' >&2; exit 1; fi
   test "$("$file")" = meta-ws-ok
+)
+
+# A legacy (non-module) root importing a workspace module file with a workspace meta import
+# initializes that meta import via emitLegacyInitFn at run time: link it when plain, and
+# refuse it when the meta import reaches a runtime loader.
+mkdir "$work/legacy_to_module"
+cp lean-toolchain "$work/legacy_to_module/"
+(
+  cd "$work/legacy_to_module"
+  cat >lakefile.toml <<'TOML'
+name = "legacy_to_module"
+[[lean_lib]]
+name = "MetaLeaf"
+[[lean_lib]]
+name = "Mid"
+[[lean_exe]]
+name = "legacy_exe"
+root = "Main"
+TOML
+  file=.lake/build/bin/legacy_exe
+  cat >MetaLeaf.lean <<'LEAN'
+module
+public meta def leafVal : Nat := 1
+LEAN
+  cat >Mid.lean <<'LEAN'
+module
+public meta import MetaLeaf
+public def midMsg : String := "legacy-ok"
+LEAN
+  cat >Main.lean <<'LEAN'
+import Mid
+def main : IO Unit := IO.println midMsg
+LEAN
+  build legacy_exe
+  if launcher; then echo 'expected native code for legacy root importing module with plain meta import' >&2; exit 1; fi
+  test "$("$file")" = legacy-ok
+
+  cat >MetaLeaf.lean <<'LEAN'
+module
+public meta import Lean.Environment
+public meta def loadNothing : IO Unit := do
+  let _ ← Lean.importModules #[] {}
+LEAN
+  cat >Mid.lean <<'LEAN'
+module
+public meta import MetaLeaf
+public def midMsg : String := "legacy-loader"
+LEAN
+  build legacy_exe >legacy_loader.log 2>&1 || { cat legacy_loader.log; exit 1; }
+  grep -F 'may load modules at run time' legacy_loader.log
+  launcher
+  test "$("$file")" = legacy-loader
 )
 
 # A module file with `meta import Lean` compiles natively without runtime Lean imports.
