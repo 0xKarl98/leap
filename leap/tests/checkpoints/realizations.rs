@@ -1722,8 +1722,10 @@ def foo : Nat := 1
 }
 
 /// A `module` file that publicly imports `f` and privately imports a module that already realized
-/// `f.congr_simp` does not re-declare `f.congr_simp` when `simp` runs in an exporting context
-/// (matching stock Lean's `realizeConst`, whose `importRealizationCtx?` sees private imports).
+/// `f.congr_simp` / `f.hcongr_2` does not re-declare them when `simp` or `grind` runs in an exporting
+/// context (matching stock Lean's `realizeConst`, whose `importRealizationCtx?` sees private imports),
+/// and a subsequent theorem proof (outside the exporting scope) still resolves and uses the private
+/// import's realized theorems.
 #[test]
 fn private_import_realization_not_redeclared_in_exporting_context() {
     let base = r#"module
@@ -1736,6 +1738,10 @@ public section
 @[expose] def realizeDepPick (n : Nat) (h : n + 0 = n + 0) :
     { k : Nat // depPick (n + 0) h = k } :=
   ⟨depPick n rfl, by simp [Nat.add_zero]⟩
+
+@[expose] def realizeDepPickHCongr (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) :
+    { _u : Unit // depPick a ha = depPick b hb } :=
+  ⟨(), by grind⟩
 "#;
     let consumer = r#"module
 public import CompPoly.Fields.BLS12_377
@@ -1744,6 +1750,18 @@ public section
 @[expose] def useDepPick (n : Nat) (h : n + 0 = n + 0) :
     { k : Nat // depPick (n + 0) h = k } :=
   ⟨depPick n rfl, by simp [Nat.add_zero]⟩
+
+theorem useDepPickThm (n : Nat) (h : n + 0 = n + 0) :
+    depPick (n + 0) h = depPick n rfl := by
+  simp [Nat.add_zero]
+
+@[expose] def useDepPickHCongr (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) :
+    { _u : Unit // depPick a ha = depPick b hb } :=
+  ⟨(), by grind⟩
+
+theorem useDepPickHCongrThm (a b : Nat) (ha : a = a) (hb : b = b) (hab : a = b) :
+    depPick a ha = depPick b hb := by
+  grind
 "#;
     check_project(&[
         ("CompPoly.Fields.BLS12_377", base),
