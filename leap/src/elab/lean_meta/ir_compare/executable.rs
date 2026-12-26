@@ -626,14 +626,17 @@ mod tests {
         let pa = mk_call_decl(pub_a, "Lean.registerBuiltinDSimproc", "x");
         let pb = mk_call_decl(pub_b, "Lean.registerBuiltinDSimproc", "x");
 
-        let make_checker = |hb_ref: Ref<'_>, stock_meta_extra: Option<&str>| {
+        let make_checker = |use_diff: bool, stock_meta_extra: Option<&str>| {
             let mut ours_decls = FxHashMap::default();
             ours_decls.insert(OwnedSym::of(mk_name(priv_a).borrow()), da.borrow());
             ours_decls.insert(OwnedSym::of(mk_name(helper_a).borrow()), ha.borrow());
             ours_decls.insert(OwnedSym::of(mk_name(pub_a).borrow()), pa.borrow());
             let mut stock_decls = FxHashMap::default();
             stock_decls.insert(OwnedSym::of(mk_name(priv_b).borrow()), db.borrow());
-            stock_decls.insert(OwnedSym::of(mk_name(helper_b).borrow()), hb_ref);
+            stock_decls.insert(
+                OwnedSym::of(mk_name(helper_b).borrow()),
+                if use_diff { hb_diff.borrow() } else { hb.borrow() },
+            );
             stock_decls.insert(OwnedSym::of(mk_name(pub_b).borrow()), pb.borrow());
             let mut stock_meta = FxHashSet::default();
             if let Some(m) = stock_meta_extra {
@@ -658,15 +661,15 @@ mod tests {
         let mut id = |d: Ref<'_>| d.to_owned();
 
         // 1. Isomorphic private IO Unit initializers with renamed private helper match.
-        let checker = make_checker(hb.borrow(), None);
+        let checker = make_checker(false, None);
         assert!(checker.same_io_unit_entry(entry_a.borrow(), entry_b.borrow(), &mut id));
 
         // 2. Different literal inside reachable helper is rejected.
-        let checker_diff = make_checker(hb_diff.borrow(), None);
+        let checker_diff = make_checker(true, None);
         assert!(!checker_diff.same_io_unit_entry(entry_a.borrow(), entry_b.borrow(), &mut id));
 
         // 3. Phase mismatch (meta vs runtime) is rejected.
-        let checker_meta = make_checker(hb.borrow(), Some(priv_b));
+        let checker_meta = make_checker(false, Some(priv_b));
         assert!(!checker_meta.same_io_unit_entry(entry_a.borrow(), entry_b.borrow(), &mut id));
 
         // 4. Value-initializing global (initFn != Name.anonymous) is rejected.
