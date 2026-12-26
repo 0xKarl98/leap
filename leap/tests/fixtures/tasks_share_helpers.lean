@@ -137,10 +137,13 @@ macro "from_macro" : term => return Syntax.mkNatLit (working (match (115 : Nat) 
 /-- info: 16 -/
 #guard_msgs in
 #eval from_macro
-set_option Elab.async true in
+/-! The same in a proof with an environment branch of its own. Only a theorem that is a command by itself can be
+elaborated by a proof reader. -/
+set_option Elab.async true
 @[simp] theorem inProof (k : Nat) : k + 0 = k := by
   have _x : Nat := working (match k with | 116 => 17 | n => n)
   rfl
+set_option Elab.async false
 /-- info: 'inProof' does not depend on any axioms -/
 #guard_msgs in
 #print axioms inProof
