@@ -271,7 +271,8 @@ fn wide_let_bindings_keep_the_ordinary_depth_threshold() {
             let limits = crate::limits::with_limits(10000, 9, &RUN, crate::limits::Limits::declaring);
             let (store, result) = check_retry_axiom(t, root, limits);
             assert_eq!(store.first_pass > 0, wrappers == 16, "subterm={subterm}, wrappers={wrappers}");
-            assert_eq!(store.support.peak, 0);
+            assert_eq!(store.speculative, wrappers == 15);
+            assert!(store.support.peak <= std::mem::size_of::<WideReads>());
             if wrappers == 15 {
                 result.unwrap();
             } else {
@@ -308,4 +309,20 @@ fn wide_frame_index_requires_exact_substitution_and_retained_values() {
     assert_eq!(en.wide_key(env, term), Ok(env));
     en.s.frame_values[last] = one;
     assert_eq!(en.wide_key(env, term), Ok(key));
+}
+
+#[test]
+fn a_declined_wide_key_also_marks_an_ordinary_error_for_retry() {
+    let mut t = Terms::new();
+    let one = t.succ(0);
+    let prop = t.node(Node::Sort(0));
+    let ty = t.node(Node::Sort(one));
+    let far = t.node(Node::Bound(129));
+    // The value has type Sort 1, but the let requires a proof of Prop.
+    let bad = t.node(Node::Let(prop, prop, far));
+    let root = (0..129).fold(bad, |body, _| t.node(Node::Let(ty, prop, body)));
+    let (store, result) = check_retry_axiom(t, root, crate::limits::Limits::none());
+    assert!(store.first_pass > 0);
+    assert!(!store.speculative);
+    assert!(result.unwrap_err().to_string().contains("let value type mismatch"));
 }

@@ -3625,7 +3625,7 @@ impl<'a> Engine<'a> {
         if !complete && self.wide_inference && node.len > 128 && !self.in_region()
             && self.first_trial_env == NONE && self.probe.is_none() {
             let frame = if node.is_cons() { node.base_env() } else { env };
-            if self.is_wide_frame(frame) {
+            if self.s.wide.is_some() && self.wide_step()? && self.is_wide_frame(frame) {
                 return Ok(env);
             }
         }
@@ -6072,6 +6072,12 @@ impl<'a> Engine<'a> {
     /// The rest of the environment stays in the inference key.
     #[inline(never)]
     fn wide_key(&mut self, env: EnvId, e: Expr) -> Result<EnvId> {
+        // Even a declined projection can affect later reduction decisions
+        // through live storage, or intern a suffix before a missing cell.
+        self.s.speculative = true;
+        let usage = &mut self.s.support;
+        self.s.wide.get_or_insert_with(|| WideReads::new(usage));
+        if !self.wide_step()? { return Ok(env); }
         let node = self.s.envs[env.0 as usize];
         let mut run = 0;
         while run < 64 {
@@ -6083,9 +6089,6 @@ impl<'a> Engine<'a> {
             run += 1;
         }
         if run == 0 { return Ok(env); }
-        let usage = &mut self.s.support;
-        self.s.wide.get_or_insert_with(|| WideReads::new(usage));
-        if !self.wide_step()? { return Ok(env); }
         let Some(bits) = self.read_word(e, 0)? else { return Ok(env) };
         let mask = bits | u64::MAX.checked_shl(run).unwrap_or(0);
         if mask == node.presence { return Ok(env); }

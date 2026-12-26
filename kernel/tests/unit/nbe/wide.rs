@@ -148,7 +148,8 @@ mod tests {
         let b = en.extend(env, x);
         en.d = 1;
         assert_eq!(en.infer(true, a, term), Ok(tv));
-        en.s.wide = Some(WideReads::new(&mut en.s.support));
+        assert!(en.s.speculative);
+        assert_eq!(en.s.wide.as_ref().unwrap().steps, 1);
         en.s.wide.as_mut().unwrap().steps = STEPS - 2;
         assert_eq!(en.infer(true, b, term), Ok(tv));
         let wide = en.s.wide.as_ref().unwrap();
