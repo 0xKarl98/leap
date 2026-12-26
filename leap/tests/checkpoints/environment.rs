@@ -1727,23 +1727,25 @@ fn lean_runs_over_the_builds_that_are_there() {
     // A script that imports nothing of the workspace's and loads a module by name as it runs, and one that imports another module too.
     for import in ["", "import B\n"] {
         write("p/Load.lean", &format!("import Lean\n{import}open Lean\ndef main (names : List String) : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
-            let env ← importModules (names.toArray.map fun name => {{ module := name.toName }}) {{}}\n  IO.println s!\"{{env.contains `a}} {{env.contains `b}}\"\n"));
-        assert_eq!(run(&leap, &["env", "lean", "--run", "Load.lean", "A"]), (Some(0), "true false\n".to_owned(), String::new()), "{import:?}");
+            let env ← importModules #[{{ module := names.head!.toName }}] {{}}\n  IO.println (names.tail.map fun name => env.contains name.toName)\n"));
+        assert_eq!(run(&leap, &["env", "lean", "--run", "Load.lean", "A", "a", "b"]), (Some(0), "[true, false]\n".to_owned(), String::new()), "{import:?}");
     }
     // A build over a module of Lean's own does not count while a directory of the package hides that module's root from `lean`: loaded by
     // name, it is missing with stock and with leap, and so is one that imports it.
     write("p/lakefile.toml", &format!("{package}[[lean_lib]]\nname = \"OfLake\"\n[[lean_lib]]\nname = \"Above\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n"));
-    write("p/OfLake.lean", "import Lake.Util.Name\ndef a := 5\n");
-    write("p/Above.lean", "import OfLake\ndef b := a\n");
-    write("p/Static.lean", "import Above\ndef main : IO Unit := IO.println b\n");
+    write("p/OfLake.lean", "import Lake.Util.Name\ndef ofLake := 5\n");
+    write("p/Above.lean", "import OfLake\ndef above := ofLake\n");
+    write("p/Static.lean", "import Above\ndef main : IO Unit := IO.println above\n");
     for bin in [&stock, &leap] { builds(bin, "Above"); }
-    for (name, both) in [("OfLake", "true false\n"), ("Above", "true true\n")] {
-        for bin in [&stock, &leap] { assert_eq!(run(bin, &["env", "lean", "--run", "Load.lean", name]), (Some(0), both.to_owned(), String::new()), "{bin:?} {name}"); }
+    for (name, has) in [("OfLake", "[true, false]\n"), ("Above", "[true, true]\n")] {
+        for bin in [&stock, &leap] {
+            assert_eq!(run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]), (Some(0), has.to_owned(), String::new()), "{bin:?} {name}");
+        }
     }
     fs::create_dir_all(dir.join(".lake/build/lib/lean/Lake")).unwrap();
     for bin in [&stock, &leap] {
         for name in ["OfLake", "Above"] {
-            let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name]);
+            let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]);
             assert!(code == Some(1) && out.is_empty(), "{bin:?} {name}: {code:?}\n{out}\n{err}");
         }
         let (code, out, err) = run(bin, &["env", "lean", "--run", "Static.lean"]);
