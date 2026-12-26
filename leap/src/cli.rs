@@ -6597,11 +6597,12 @@ impl Workspace {
         let earlier = crate::build::deps::DependencySet::load(&set);
         let before: rustc_hash::FxHashMap<&str, crate::artifact::Hash> =
             earlier.modules.iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
-        let in_base: rustc_hash::FxHashSet<&str> = base.modules.iter().map(|m| m.header.module.as_str()).collect();
+        let in_base: rustc_hash::FxHashMap<&str, bool> =
+            base.modules.iter().map(|m| (m.header.module.as_str(), before.get(m.header.module.as_str()) == Some(&m.hash))).collect();
         let earlier_ws: Vec<(&crate::artifact::Header, crate::artifact::Hash)> =
-            earlier.modules.iter().filter(|m| !in_base.contains(m.header.module.as_str())).map(|m| (&m.header, m.hash)).collect();
+            earlier.modules.iter().filter(|m| !in_base.contains_key(m.header.module.as_str())).map(|m| (&m.header, m.hash)).collect();
         crate::build::deps::DependencySet::carry_forward_workspace_modules(
-            base.modules.iter().map(|m| (m.header.module.as_str(), before.get(m.header.module.as_str()) == Some(&m.hash))),
+            |module| in_base.get(module).copied(),
             base.toolchain_key(),
             &earlier_ws,
             built,
