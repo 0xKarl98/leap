@@ -238,36 +238,6 @@ fn propagate_initializers(
     }
 }
 
-/// Workspace modules reachable from `root` at runtime: for a `module` root, follow only
-/// non-`meta` imports (matching `EmitC.lean`'s runtime initialization phase); for a legacy
-/// non-`module` root, follow all imports. Unlike Lake's `Module.recComputeModuleLinkInfo`
-/// (which links every `transImports` module and its library's `moreLinkObjs`), omitting
-/// `meta`-only project imports from a `module` root's linked closure is deliberate so
-/// compile-time-only modules do not inflate the binary or trigger runtime-loader fallbacks.
-fn runtime_workspace_closure<'a>(plan: &'a Plan, root: &str, runtime_only: bool) -> rustc_hash::FxHashSet<&'a str> {
-    let by_name: FxHashMap<&str, &crate::build::plan::Module> =
-        plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
-    let mut needed = rustc_hash::FxHashSet::default();
-    let Some(&root_mod) = by_name.get(root) else {
-        return needed;
-    };
-    let mut stack = vec![root_mod];
-    needed.insert(root_mod.name.as_str());
-    while let Some(m) = stack.pop() {
-        for imp in &m.imports {
-            if runtime_only && imp.is_meta {
-                continue;
-            }
-            if let Some(&dep) = by_name.get(imp.module.as_str())
-                && needed.insert(dep.name.as_str())
-            {
-                stack.push(dep);
-            }
-        }
-    }
-    needed
-}
-
 pub(super) struct Programs {
     _lock: std::fs::File,
     kit: Option<PathBuf>,
@@ -337,7 +307,6 @@ impl Programs {
             .map(|m| (m.name.as_str(), m.module))
             .collect();
         let mut selected = rustc_hash::FxHashSet::default();
-        let mut eligible_roots = Vec::new();
         for root in roots {
             let runtime_only = is_module_root.get(root.as_str()).copied().unwrap_or(false);
             let initializers = if runtime_only {
@@ -349,25 +318,21 @@ impl Programs {
                 this.refused.insert(root.clone(), reason.clone());
                 continue;
             }
-            let needed = runtime_workspace_closure(plan, root, runtime_only);
+            let needed = transitive_module_closure(plan, std::slice::from_ref(root));
             if needed.is_empty() {
                 this.refused.insert(root.clone(), "no current native build plan".into());
                 continue;
             }
             selected.extend(needed.iter().copied());
-            eligible_roots.push(root.clone());
             let mut names: Vec<_> = needed.into_iter().map(str::to_owned).collect();
             names.sort_unstable();
             this.closures.insert(root.clone(), names);
         }
-        // Compute compile-input hashes over the full transitive closure (including `meta` imports)
-        // so edits to compile-time macro dependencies invalidate C slots for runtime modules.
-        let full_closure = transitive_module_closure(plan, &eligible_roots);
-        let settings = plan.settings_for(&full_closure);
-        let mut all_inputs: FxHashMap<String, Hash> = FxHashMap::default();
-        for m in plan.modules.iter().filter(|m| full_closure.contains(m.name.as_str())) {
+        let settings = plan.settings_for(&selected);
+        for m in plan.modules.iter().filter(|m| selected.contains(m.name.as_str())) {
             let path = ws.dir.join(&m.file);
             let source = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+            this.sources.insert(m.name.clone(), (path, blake3::hash(&source)));
             let key = UserCache::module_key_with_natives(
                 &base,
                 &m.name,
@@ -378,15 +343,11 @@ impl Programs {
             let imports: Vec<_> = m
                 .imports
                 .iter()
-                .filter_map(|i| all_inputs.get(&i.module).copied())
+                .filter_map(|i| this.slots.get(&i.module).map(|s| s.inputs))
                 .collect();
             let inputs = UserCache::key(&key, &imports);
-            all_inputs.insert(m.name.clone(), inputs);
-            if selected.contains(m.name.as_str()) {
-                this.sources.insert(m.name.clone(), (path, blake3::hash(&source)));
-                this.slots
-                    .insert(m.name.clone(), Slot::new(&dir.join("sources"), &m.name, inputs));
-            }
+            this.slots
+                .insert(m.name.clone(), Slot::new(&dir.join("sources"), &m.name, inputs));
         }
         this.kit = Some(kit);
         this

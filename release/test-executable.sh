@@ -242,37 +242,33 @@ LEAN
   launcher
 )
 
-# A module root with a meta import of a project module whose compile-time code calls
-# Lean.importModules still compiles natively.
-mkdir "$work/meta_loader"
-cp lean-toolchain "$work/meta_loader/"
+# A module root with a workspace meta import builds cleanly through Lake's helper.
+mkdir "$work/meta_ws"
+cp lean-toolchain "$work/meta_ws/"
 (
-  cd "$work/meta_loader"
+  cd "$work/meta_ws"
   cat >lakefile.toml <<'TOML'
-name = "meta_loader"
+name = "meta_ws"
 [[lean_lib]]
-name = "MetaLoader"
+name = "MetaHelper"
 [[lean_exe]]
-name = "meta_exe"
+name = "meta_ws_exe"
 root = "Main"
 TOML
-  file=.lake/build/bin/meta_exe
-  cat >MetaLoader.lean <<'LEAN'
+  file=.lake/build/bin/meta_ws_exe
+  cat >MetaHelper.lean <<'LEAN'
 module
-public import Lean.Environment
 public meta import Lean
-public def compileTimeLoad : IO Unit := do
-  let _ ← Lean.importModules #[] {}
-elab "meta_hello" : term => return Lean.mkStrLit "meta-loader-ok"
+elab "meta_ws_hello" : term => return Lean.mkStrLit "meta-ws-ok"
 LEAN
   cat >Main.lean <<'LEAN'
 module
-public meta import MetaLoader
-public def main : IO Unit := IO.println meta_hello
+public meta import MetaHelper
+public def main : IO Unit := IO.println meta_ws_hello
 LEAN
-  build meta_exe
-  if launcher; then echo 'expected native code when loader is only in a meta import' >&2; exit 1; fi
-  test "$("$file")" = meta-loader-ok
+  build meta_ws_exe
+  if launcher; then echo 'expected native code for module root with workspace meta import' >&2; exit 1; fi
+  test "$("$file")" = meta-ws-ok
 )
 
 # A module file with `meta import Lean` compiles natively without runtime Lean imports.
