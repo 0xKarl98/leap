@@ -1620,7 +1620,7 @@ fn build_with(
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages, None);
-                if let Some(kernel) = &mut cx.e.m.kernel { kernel.set_waiting_root(None); }
+                if cx.artifacts.waiting[k] { set_waiting_root(&mut cx, None); }
                 let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 let s = match s {
                     Status::Waiting { .. } if reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || reads.untracked || reads.dynamic_imports || reads.resolved_paths) => Status::Waiting { source: None },
@@ -4002,6 +4002,12 @@ pub(super) fn enter_module_lean_meta(cx: &Cx) {
     crate::elab::lean_meta::enter_module(&cx.e, &view, &order);
 }
 
+/// The module being built waits for the kernel, as long as it does without it: `root`, and the digest of its source.
+fn set_waiting_root(cx: &mut Cx, root: Option<(String, crate::artifact::Hash)>) {
+    if let Some(kernel) = &mut cx.e.m.kernel { kernel.set_waiting_root(root.clone()); }
+    crate::elab::lean_meta::set_waiting_root(&mut cx.e, root);
+}
+
 /// Build module `m` of the project: its header, then each command parsed with the parser state the commands
 /// before it left, elaborated, and its constants checked; then its output written and compared with stock's.
 /// With `stop_after`, it stops after that top-level command and its linters, as [`Status::Probed`], its declarations
@@ -4035,7 +4041,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     };
     if let Some(source) = source {
         if !super::plan::only_imports(&text) { super::commit_root(m, &source); }
-        if let Some(kernel) = &mut cx.e.m.kernel { kernel.set_waiting_root(Some((m.to_owned(), source))); }
+        set_waiting_root(cx, Some((m.to_owned(), source)));
     }
     let boot = cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
     let i0 = crate::instr::raw();

@@ -210,25 +210,33 @@ assert rows["Proj"].get("waiting"), (rows["Proj"], out)
 print("a root that changes during the build is built as it was read")
 
 # A linter that asks the kernel at the end of the root about what an edit just made. The kernel answers over all of the
-# root's imports, once: after the first such build the root does not wait.
-write("M11", """import Lean
+# root's imports. After the first such build the root does not wait. With an effect before the question, that effect is
+# there once, in the first build too.
+source["M5"] += "def flag : Bool := true\n"
+for effect in ("", """
+    IO.println "asked"
+    if ← System.FilePath.pathExists "asked" then throwError "asked twice"
+    IO.FS.writeFile "asked" "" """):
+    write("M11", """import Lean
 open Lean Elab Command
 initialize addLinter { run := fun stx => do
-  if stx.isOfKind ``Parser.Command.eoi && (← getMainModule) == `Proj then
-    IO.FS.withFile "asked" .append fun h => h.putStrLn "asked"
+  if stx.isOfKind ``Parser.Command.eoi && (← getMainModule) == `Proj then""" + effect + """
     unless (Kernel.isDefEq (← getEnv) {} (mkConst `flag) (mkConst ``Bool.true)).toOption == some true do
       logError "the kernel says otherwise" }
 """)
-write("M5", source["M5"] + "def flag : Bool := true\n")
-rows, out = build()
-assert "artifact" in rows["Proj"] and "says otherwise" not in out, (rows["Proj"], out)
-(proj / "asked").unlink()
-edit("M6", "asks")
-rows, out = build()
-assert "artifact" in rows["Proj"] and (proj / "asked").read_text() == "asked\n", (rows["Proj"], out, (proj / "asked").read_text())
+    write("M5", source["M5"])
+    # Another text of the root, of which no build knows that it asks.
+    root += "-- Asks.\n"
+    (proj / "Proj.lean").write_text(root)
+    for name in ("first", "second"):
+        rows, out = build()
+        assert "artifact" in rows["Proj"] and "says otherwise" not in out and (proj / "asked").exists() == bool(effect), (rows["Proj"], out)
+        (proj / "asked").unlink(missing_ok=True)
+        edit("M6", f"{name}{len(effect)}")
 write("M5", source["M5"].replace("flag : Bool := true", "flag : Bool := false"))
 rows, out = build(1)
 assert "says otherwise" in out, out
+(proj / "asked").unlink()
 write("M5", source["M5"].replace("flag : Bool := false", "flag : Bool := true"))
 write("M11", plain)
 rows, _ = build()

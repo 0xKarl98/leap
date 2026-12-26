@@ -201,6 +201,8 @@ pub struct MetaHost<C: Core> {
     /// dynamic imports can read private/server/IR or privately-imported data outside `import_trace`,
     /// so the module cannot be reused through an interface cache key.
     dynamic_imports: bool,
+    /// The module, if it waits for the kernel ([`set_waiting_root`]), and the digest of its source.
+    waiting_root: Option<(String, crate::artifact::Hash)>,
     proofs: proof_worker::Owners,
     /// While the reference cells Lean code sets are recorded to be set back ([`begin_prefix_refs`]), the cell invocation
     /// before.
@@ -713,6 +715,10 @@ fn trap_message<C: Core>(rt: &mut Rt<MetaHost<C>>, trap: Trap) -> String {
 }
 
 impl<C: Core> Host for MetaHost<C> {
+    fn before_effect(&self) {
+        if let Some((root, source)) = &self.waiting_root { crate::build::commit_root(root, source); }
+    }
+
     fn readers_interrupted(rt: &mut Rt<Self>) -> lean_rt::interp::R<()> {
         proof_worker::Owners::resume(rt)
     }
@@ -2944,6 +2950,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         file_name_log: FileNameLog::default(),
         paths_not_named: false,
         dynamic_imports: false,
+        waiting_root: None,
         proofs: proof_worker::Owners::default(),
         prefix_refs: None,
         diagnostic_file: None,
@@ -5651,6 +5658,13 @@ pub fn begin_stand_in_module<C: Core>(
         })
         .and_then(|out| io_value(rt, out, "the frontend's linter state").map(drop))
         .map_err(|Trap(t)| format!("meta layer: {t}"))
+}
+
+/// While the module being built waits for the kernel, `root` is it and the digest of its source. Its elaboration can end at
+/// a question to the kernel, and the module is then built again ([`crate::build::commit_root`]). So that nothing it does
+/// is done twice, it ends as well before Lean code writes, prints, opens a file, or starts or ends a process.
+pub fn set_waiting_root<C: Core>(e: &mut Elab<C>, root: Option<(String, crate::artifact::Hash)>) {
+    if let Some(mut meta) = Meta::enter(e) { meta.rt.host.waiting_root = root; }
 }
 
 /// Record the files the module's Lean code opens for reading from here on (`IO.FS.Handle.mk`), on which a cached

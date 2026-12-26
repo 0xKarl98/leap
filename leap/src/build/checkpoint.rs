@@ -4523,15 +4523,10 @@ impl<'a> Zygote<'a> {
     }
 
     /// Whether `k`, whose imports are all published, waits for the kernel after all: not if their names could make the kernel
-    /// refuse them, or if its elaboration in this build needed the kernel ([`commit_root`]). The kernel then takes it now, over
-    /// the sections that waited.
+    /// refuse them. The kernel then takes it now, over the sections that waited.
     fn settle_waiting(&mut self, k: usize) {
         if !self.cx.artifacts.waiting[k] { return; }
         let dir = PathBuf::from(std::env::var_os(DEFER_ROOTS).expect("the indexes of names"));
-        if of_root(&dir, &self.layout.names[k], "commits").exists() {
-            eprintln!("{}: built again and committed now, as it needs the kernel", self.layout.names[k]);
-            return self.commit_waiting(k);
-        }
         let index = of_root(&dir, &self.layout.names[k], "names");
         let (artifacts, stores) = (&self.cx.artifacts, self.cx.artifacts.stores());
         let may_wait = fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
@@ -4543,6 +4538,14 @@ impl<'a> Zygote<'a> {
             Err(why) => eprintln!("{}: committed now: {why}", self.layout.names[k]),
         }
         self.commit_waiting(k);
+    }
+
+    /// Whether `k`, whose lane ended for the kernel ([`commit_root`]), waits. The kernel takes it when it is built again.
+    pub(super) fn needs_kernel_after_all(&mut self, k: usize) -> bool {
+        if !self.cx.artifacts.waiting[k] { return false; }
+        eprintln!("{}: built again and committed now, as it needs the kernel", self.layout.names[k]);
+        self.commit_waiting(k);
+        true
     }
 
     /// Have the kernel take `k` in this build, over the sections that waited.
@@ -6694,13 +6697,14 @@ impl Waits {
 }
 
 /// End this lane, in which the root `module` waits, though it needs the kernel: Lean code at the end of the file asks the
-/// kernel, which lacks the root's imports, or declares something, or the file changed since [`waiting_roots`] read it. The
-/// build has the root built again, alone, over a kernel that takes it ([`super::recovery::COMMIT_ROOT`]). In later builds
-/// it does not wait while its file is `source`, the digest of what this lane read.
+/// kernel, which lacks the root's imports, or declares something, or the file changed since [`waiting_roots`] read it. Or
+/// Lean code is about to do what cannot be done twice, after which it could still need the kernel. The build has the root
+/// built again, alone, over a kernel that takes it ([`super::recovery::end_for_kernel`]). In later builds it does not wait
+/// while its file is `source`, the digest of what this lane read.
 pub(crate) fn commit_root(module: &str, source: &crate::artifact::Hash) -> ! {
     let mark = of_root(Path::new(&std::env::var_os(DEFER_ROOTS).expect("the directory of the roots")), module, "commits");
     fs::create_dir_all(mark.parent().expect("a directory")).and_then(|()| fs::write(&mark, source)).required("write", || mark);
-    super::recovery::end_lane(super::recovery::COMMIT_ROOT)
+    super::recovery::end_for_kernel()
 }
 
 /// Whether the root `module` with the text `text` may wait as far as earlier builds know ([`commit_root`]). What they know
