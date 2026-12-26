@@ -101,3 +101,28 @@ example : 1 = 1 := by my_tactic rfl
 my_command hello
 my_many a b
 #check a + b
+
+/-! The name of a `_` binder comes after the types of the binders before it. -/
+def second : Nat → Nat → Nat := fun a _ => a
+def first : Nat → Nat → Nat := fun _ a => a
+def both : Nat → Nat → Nat := fun (_ : Nat) _ => 1
+def named : Nat → Nat → Nat → Nat := fun (a b : Nat) _ => a + b
+def all : Prop := ∀ (_ : Nat) (_ _ : Nat), True
+def bound := fun (_ _ : Nat) => ∃ _ _ : Nat, True
+/--
+info: second: #[(x, [12])]
+---
+info: first: #[(x, [11])]
+---
+info: both: #[(x, [11]), (x, [13])]
+---
+info: named: #[(x, [15])]
+---
+info: all: #[(x, [7]), (x, [9]), (x, [10])]
+---
+info: bound: #[(x, [7]), (x, [9]), (x, [18]), (x, [25])]
+-/
+#guard_msgs in
+run_cmd do
+  for n in [``second, ``first, ``both, ``named, ``all, ``bound] do
+    logInfo s!"{n}: {scopes ((← getEnv).find? n |>.get!.value!)}"

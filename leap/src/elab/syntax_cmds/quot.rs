@@ -189,7 +189,7 @@ impl<'a, H: Host> Q<'a, H> {
         self.h.st().names.strip_prefix(base, dummy).unwrap_or(Name::ANON)
     }
 
-    fn paren_curr(&mut self, term: Syntax) -> Syntax {
+    pub(super) fn paren_curr(&mut self, term: Syntax) -> Syntax {
         let scope = self.current_hygiene_scope();
         self.paren(term, scope)
     }

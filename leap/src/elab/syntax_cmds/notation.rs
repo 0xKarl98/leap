@@ -177,12 +177,13 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
     let deprecated = h.is_deprecated_syntax(k);
     let r = h.with_deprecation_context(deprecated, |h| super::rules::made_command(h, 2, |h| {
         let name = super::rules::rules_name(h, kind, k);
-        // Its ``($qrhs)`` is prechecked as it elaborates (`elabPrecheckedQuot`).
+        // Elaborating its ``($qrhs)`` prechecks it (`elabPrecheckedQuot`).
         let r = h.precheck_notation(&qrhs, matches!(kind, Kind::Local));
         out.log(r);
-        let rhs = term_quot(h, qrhs.clone()).to_syntax();
+        let rhs = term_quot(h, qrhs.clone());
+        let rhs = node(h, "Lean.Parser.Term.precheckedQuot", vec![atom("`"), rhs]).to_syntax();
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
-        super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out)?;
+        h.with_prechecked_quotation(|h| super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out))?;
         super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out);
         Ok(())
     }));
@@ -567,6 +568,7 @@ pub fn macro_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         let raw = q.explicit("Lean.TSyntax.raw");
         let cat = q.q_name(cat);
         let raw = q.app(raw, vec![cat]);
+        let raw = q.paren_curr(raw);
         let content = q.is_quot(&rhs).then(|| q.quot_content_pub(&rhs));
         let rhs = q.capp("Functor.map", vec![raw, rhs.to_syntax()]);
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
