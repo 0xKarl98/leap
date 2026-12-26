@@ -2986,7 +2986,7 @@ fn run_leap_lean(
             if !has_manifest(&ws_abs) { ws.make_manifest(cfg); }
         }
         // The file over the builds of its imports that `lean` finds, whatever their sources are, else its error: when one of these is gone.
-        let over_builds = |is_module: bool, imports: &[crate::build::plan::Import]| match ws.over_builds(imports, cfg) {
+        let over_builds = |is_module: bool, imports: &[crate::build::plan::Import]| match ws.over_builds(imports, false, cfg) {
             Ok(set) => build_standalone_file(&set, &file_in_ws, &ws.dir, lean_file, is_module, imports, cfg, defines, mode, None, &[]),
             Err(error) => ws.report(&error, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg),
         };
@@ -8436,12 +8436,13 @@ impl Workspace {
     }
 
     /// A set of the builds that `lean` finds of `imports`, which a file imports, and of all they import ([`Workspace::choose_builds`]). It is
-    /// this command's own, and the workspace's is left as it is, which another command may replace meanwhile.
-    fn over_builds(&self, imports: &[crate::build::plan::Import], cfg: BuildCfg) -> Result<PathBuf, NoBuilds> {
+    /// this command's own, and the workspace's is left as it is, which another command may replace meanwhile. With `is_run`, for a script,
+    /// it has every build of leap's that `lean` finds: the script can load a module by name.
+    fn over_builds(&self, imports: &[crate::build::plan::Import], is_run: bool, cfg: BuildCfg) -> Result<PathBuf, NoBuilds> {
         let toolchain = load_set(&self.base);
         let below: rustc_hash::FxHashSet<&str> = toolchain.names().collect();
         let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str())).collect();
-        if imports.is_empty() { return Ok(self.base.clone()); }
+        if imports.is_empty() && !is_run { return Ok(self.base.clone()); }
         self.headers.set(crate::build::plan::Headers::Builds);
         let packages = self.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
         let (found, set) = {
@@ -8451,7 +8452,7 @@ impl Workspace {
             (found, set)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
-        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, &packages, set.as_ref(), &found, cfg)?;
+        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, cfg)?;
         // The part of the workspace's set, over which the others are.
         self.own_set();
         let part = self.own_set.borrow().as_ref().expect("a set of its own").dir.path().join("part");
@@ -8479,8 +8480,9 @@ impl Workspace {
 
     /// Which build `lean` finds of each of `imports` and of all they import, as it comes to them, whatever the sources are by now: leap's in
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
-    /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again.
-    fn choose_builds(&self, imports: &[String], packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
+    /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again. With `is_run`, also every other of
+    /// leap's that is over none but such ones.
+    fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
         cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
@@ -8557,6 +8559,7 @@ impl Workspace {
             others.insert(name, module);
         }
         if let Some(module) = apart { return Err(NoBuilds::Apart(module)); }
+        if is_run { taken.extend(whole.iter().map(|m| (*m).to_owned())); }
         // What the taken ones import, which comes after them in this order.
         for m in set.iter().flat_map(|set| set.modules.iter().rev()) {
             if taken.contains(&m.header.module) { taken.extend(m.header.direct.iter().map(|i| i.module.clone()).filter(|i| !toolchain.contains(i.as_str()))); }
@@ -12835,15 +12838,17 @@ fn run_lean_script(workspace: Option<&Path>, file: &str, rest: &[String]) -> i32
     let workspace = workspace.filter(|_| crate::elab::lean_meta::cache_base_dir().is_none());
     let base_names = load_manifest(&toolchain);
     let base_names: rustc_hash::FxHashSet<&str> = base_names.names().collect();
-    let base = match imports.iter().find(|i| !base_names.contains(i.module.as_str())) {
-        None => toolchain,
-        Some(import) => {
-            let Some(dir) = workspace else {
-                let message = crate::build::lsp_env::format_unknown_import(&import.module, &plan_olean_search_path(None, None), None);
-                return error_at(crate::parse::module::raw_header_start_pos(&source), &message);
-            };
-            let ws = opened.get_or_insert_with(|| open(dir));
-            match ws.over_builds(&imports, cfg) {
+    // A script can load the workspace's modules as it runs, also when it imports none.
+    let is_built = |dir: &Path| crate::build::deps::DependencySet::is_complete(&dir.join(".lake/leap/set"));
+    let base = match (imports.iter().find(|i| !base_names.contains(i.module.as_str())), workspace) {
+        (None, workspace) if !workspace.is_some_and(is_built) => toolchain,
+        (Some(import), None) => {
+            let message = crate::build::lsp_env::format_unknown_import(&import.module, &plan_olean_search_path(None, None), None);
+            return error_at(crate::parse::module::raw_header_start_pos(&source), &message);
+        }
+        (_, workspace) => {
+            let ws = opened.get_or_insert_with(|| open(workspace.expect("the workspace")));
+            match ws.over_builds(&imports, true, cfg) {
                 Ok(set) => set,
                 Err(error) => return ws.report(&error, file, &source, "Hint: `leap build` builds the workspace's modules.", cfg),
             }

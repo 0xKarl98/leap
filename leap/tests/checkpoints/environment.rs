@@ -1724,6 +1724,12 @@ fn lean_runs_over_the_builds_that_are_there() {
         assert!(set() == before, "the script changed the workspace's builds");
     }
     assert_eq!(run(&leap, &["env", "lean", "Both.lean"]), (Some(0), "(2, 10)\n".to_owned(), String::new()));
+    // A script that imports nothing of the workspace's and loads a module by name as it runs, and one that imports another module too.
+    for import in ["", "import B\n"] {
+        write("p/Load.lean", &format!("import Lean\n{import}open Lean\ndef main (names : List String) : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
+            let env ← importModules (names.toArray.map fun name => {{ module := name.toName }}) {{}}\n  IO.println s!\"{{env.contains `a}} {{env.contains `b}}\"\n"));
+        assert_eq!(run(&leap, &["env", "lean", "--run", "Load.lean", "A"]), (Some(0), "true false\n".to_owned(), String::new()), "{import:?}");
+    }
     // What a build imports is what it was built over, though its source has another import by now and the package is gone.
     builds(&leap, "C");
     write("p/C.lean", "def c := 99\n");
