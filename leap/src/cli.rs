@@ -10009,6 +10009,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
         return Vec::new();
     }
     let key = base.toolchain_key();
+    cache.over(base.dir());
 
     let canon_ws = crate::build::user_cache::canonical_path(workspace);
 
@@ -13390,6 +13391,7 @@ fn has_any_cached_artifact(
     workspace: &Path,
 ) -> bool {
     let key = base.toolchain_key();
+    cache.over(base.dir());
     let mut hashes: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = base.hashes_map();
     for m in modules {
         let Ok(source) = std::fs::read(&m.file) else { continue };
