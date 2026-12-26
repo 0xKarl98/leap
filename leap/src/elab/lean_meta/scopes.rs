@@ -238,6 +238,19 @@ pub(super) fn leave_state<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, StRef<lean:
     follow_environment(rt, now.borrow().env(), Innermost::Own);
 }
 
+/// Run `f` once the command has ended (its linters): the scopes of the file are as before it then, whatever commands it ran.
+pub(super) fn after_command<C: Core, T>(rt: &mut Rt<H<C>>, f: impl FnOnce(&mut Rt<H<C>>) -> T) -> T {
+    let (stack, lists, mark) = (stack(rt.elab()), rt.host.outer_scopes.clone(), rt.elab().environment_scopes.mark());
+    let result = f(rt);
+    let e = rt.elab();
+    e.environment_scopes.truncate(mark);
+    install(e, stack);
+    e.command.scope.sync(&mut e.m);
+    rt.host.outer_scopes = lists;
+    end_command(rt);
+    result
+}
+
 /// Forget the scopes of a top-level command that ended.
 pub(super) fn end_command<C: Core>(rt: &mut Rt<H<C>>) {
     if rt.host.scope_frame.is_none() { rt.host.opened = Opened::default(); }
