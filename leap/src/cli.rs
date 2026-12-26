@@ -8437,8 +8437,7 @@ impl Workspace {
     fn over_builds(&self, imports: &[crate::build::plan::Import], is_run: bool, cfg: BuildCfg) -> Result<PathBuf, NoBuilds> {
         let toolchain = load_set(&self.base);
         let below: rustc_hash::FxHashSet<&str> = toolchain.names().collect();
-        let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str())).collect();
-        if imports.is_empty() && !is_run { return Ok(self.base.clone()); }
+        if !is_run && imports.iter().all(|i| below.contains(i.module.as_str())) { return Ok(self.base.clone()); }
         self.headers.set(crate::build::plan::Headers::Builds);
         let packages = self.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
         let (found, set) = {
@@ -8448,7 +8447,9 @@ impl Workspace {
             (found, set)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
-        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, cfg)?;
+        let hidden = found.hidden_of_toolchain(&toolchain);
+        let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.contains(m.as_str())).collect();
+        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
         // The part of the workspace's set, over which the others are.
         self.own_set();
         let part = self.own_set.borrow().as_ref().expect("a set of its own").dir.path().join("part");
@@ -8477,15 +8478,15 @@ impl Workspace {
     /// Which build `lean` finds of each of `imports` and of all they import, as it comes to them, whatever the sources are by now: leap's in
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
     /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again. With `is_run`, also every other of
-    /// leap's that is over none but such ones.
+    /// leap's that is over none but such ones. The toolchain's modules `hidden` are not found.
     fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
-        cfg: BuildCfg) -> Result<Chosen, NoBuilds>
+        hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
         type Map<K, V> = rustc_hash::FxHashMap<K, V>;
         type Set<T> = rustc_hash::FxHashSet<T>;
         let toolchain = load_manifest(&self.base);
-        let toolchain: Set<&str> = toolchain.names().collect();
+        let toolchain: Set<&str> = toolchain.names().filter(|m| !hidden.contains(m)).collect();
         // Leap's builds, and those of them over none but such ones, which are taken as they are.
         let mut of_leap: Map<&str, &crate::artifact::Header> = Default::default();
         let mut whole: Set<&str> = Default::default();
@@ -8525,6 +8526,10 @@ impl Workspace {
             if is_after { order.push(name); continue; }
             if toolchain.contains(name.as_str()) || taken.contains(&name) || others.contains_key(&name) { continue; }
             if whole.contains(name.as_str()) { taken.insert(name); continue; }
+            // `lean` looks for this one of Lean's own modules where it is not, and the set would have Lean's.
+            if hidden.contains(name.as_str()) {
+                return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: name, plan: packages.clone() })));
+            }
             let has_leap = of_leap.contains_key(name.as_str());
             let olean = (!has_leap).then(|| found.stock(&name)).flatten().filter(|olean| is_stock_build(olean));
             if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean)) { return Err(NoBuilds::Lost(name)); }

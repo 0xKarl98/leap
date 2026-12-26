@@ -397,6 +397,27 @@ impl FoundBuilds {
         self.superseded.iter().any(|(m, lib)| m == module && olean.starts_with(lib))
     }
 
+    /// The toolchain's modules, of its set `toolchain`, that `lean` does not find: it looks for a root in one directory, and one before the
+    /// toolchain's has something of theirs, or of what they import.
+    pub fn hidden_of_toolchain<'a>(&self, toolchain: &'a super::deps::DependencySet) -> rustc_hash::FxHashSet<&'a str> {
+        let mut is_hidden: FxHashMap<&str, bool> = FxHashMap::default();
+        for module in toolchain.names() {
+            is_hidden.entry(root_of(module)).or_insert_with_key(|root| {
+                let dir = super::lsp_env::find_root(root, &self.search_path, self.dirs_with_root_of(root));
+                dir.is_some_and(|dir| !Path::new(dir).join("Init.olean").exists())
+            });
+        }
+        let mut hidden = rustc_hash::FxHashSet::default();
+        if is_hidden.values().any(|hidden| *hidden) {
+            // Each comes after what it imports.
+            for m in &toolchain.modules {
+                let name = m.header.module.as_str();
+                if is_hidden[root_of(name)] || m.header.direct.iter().any(|i| hidden.contains(i.module.as_str())) { hidden.insert(name); }
+            }
+        }
+        hidden
+    }
+
     /// The directories of the search path that have builds of the set of the root of `module`.
     pub fn dirs_with_root_of(&self, module: &str) -> &[String] {
         self.roots.get(root_of(module)).map_or(&[], Vec::as_slice)

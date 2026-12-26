@@ -1730,6 +1730,27 @@ fn lean_runs_over_the_builds_that_are_there() {
             let env ← importModules (names.toArray.map fun name => {{ module := name.toName }}) {{}}\n  IO.println s!\"{{env.contains `a}} {{env.contains `b}}\"\n"));
         assert_eq!(run(&leap, &["env", "lean", "--run", "Load.lean", "A"]), (Some(0), "true false\n".to_owned(), String::new()), "{import:?}");
     }
+    // A build over a module of Lean's own does not count while a directory of the package hides that module's root from `lean`: loaded by
+    // name, it is missing with stock and with leap, and so is one that imports it.
+    write("p/lakefile.toml", &format!("{package}[[lean_lib]]\nname = \"OfLake\"\n[[lean_lib]]\nname = \"Above\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n"));
+    write("p/OfLake.lean", "import Lake.Util.Name\ndef a := 5\n");
+    write("p/Above.lean", "import OfLake\ndef b := a\n");
+    write("p/Static.lean", "import Above\ndef main : IO Unit := IO.println b\n");
+    for bin in [&stock, &leap] { builds(bin, "Above"); }
+    for (name, both) in [("OfLake", "true false\n"), ("Above", "true true\n")] {
+        for bin in [&stock, &leap] { assert_eq!(run(bin, &["env", "lean", "--run", "Load.lean", name]), (Some(0), both.to_owned(), String::new()), "{bin:?} {name}"); }
+    }
+    fs::create_dir_all(dir.join(".lake/build/lib/lean/Lake")).unwrap();
+    for bin in [&stock, &leap] {
+        for name in ["OfLake", "Above"] {
+            let (code, out, err) = run(bin, &["env", "lean", "--run", "Load.lean", name]);
+            assert!(code == Some(1) && out.is_empty(), "{bin:?} {name}: {code:?}\n{out}\n{err}");
+        }
+        let (code, out, err) = run(bin, &["env", "lean", "--run", "Static.lean"]);
+        assert!(code == Some(1) && !out.contains('5'), "{bin:?}: {code:?}\n{out}\n{err}");
+    }
+    fs::remove_dir(dir.join(".lake/build/lib/lean/Lake")).unwrap();
+    write("p/lakefile.toml", &format!("{package}[[require]]\nname = \"dep\"\npath = \"../dep\"\n"));
     // What a build imports is what it was built over, though its source has another import by now and the package is gone.
     builds(&leap, "C");
     write("p/C.lean", "def c := 99\n");
