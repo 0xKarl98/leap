@@ -414,11 +414,13 @@ fn build_with(
             (rows.settings_for(&buildable), plan_precompiled, rows.leap_only, rows.olean_only, resolved.unverified_modules, resolved.fingerprints)
         }
     };
+    super::executable::configure(&mut layout);
     let mut settings = share_settings(settings);
     // `leap build`'s cache of module artifacts across builds, from which a plan's build takes the modules it has; a
     // program's run builds its one module afresh.
     let cache = (matches!(inputs, super::Inputs::Plan { .. }) && run_main.is_none())
         .then(|| super::user_cache::UserCache::open().for_lean_file(*lean_file));
+    if let Some(cache) = &cache { cache.over(&set.dir); }
     let preferred_stand_ins = if cache.is_some() {
         load_preferred_stand_ins(leap_only)
     } else {
@@ -1435,6 +1437,7 @@ fn build_with(
                     let entry = cache.lookup_in_prefer(lookup_key, &layout.files[k], &workspace, leap_only, pref)?;
                     // Under `--olean-only`, never serve a cached stock `.olean` stand-in for a module with unverified
                     // native libraries once stock Lake no longer considers that `.olean` up to date (e.g. after a C edit).
+                    if !super::executable::accepts(m, &entry.artifact) { return None; }
                     if reject_stand_in && super::user_cache::stand_in(cache, &entry) {
                         return None;
                     }
@@ -1456,6 +1459,7 @@ fn build_with(
             if hit.is_none()
                 && !olean_only
                 && let (Some(cache), Some(module), Some(key)) = (&cache, &module_key, &key)
+                && super::executable::slot(m).is_none()
                 && let Some(unverified) = cache.lookup_unverified(key, &layout.files[k], &workspace, leap_only)
                 && !(on_baseline && unverified.entry.no_interface)
                 && let Some((last, digest)) = unverified.prefix
@@ -1633,6 +1637,14 @@ fn build_with(
                         file_name, &cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, m,
                     )
                 {
+                    // A module it imported dynamically outside its imports is one of the set's: no other is loaded. The
+                    // toolchain's are in every key.
+                    let toolchain_end = set.layers.map_or(set_hashes.len(), |l| l.toolchain).min(layout.deps);
+                    let imported: Option<Vec<(String, crate::artifact::Hash)>> = reads.dynamic_imports.as_ref().map(|names| {
+                        let names: rustc_hash::FxHashSet<&str> = names.iter().map(String::as_str).collect();
+                        layout.names[..layout.deps].iter().zip(&set_hashes).skip(toolchain_end).filter(|(n, _)| names.contains(n.as_str()))
+                            .map(|(n, &hash)| (n.clone(), hash)).collect()
+                    });
                     cache.record_module(
                         module,
                         key,
@@ -1642,7 +1654,7 @@ fn build_with(
                         &messages,
                         &reads.files,
                         reads.untracked,
-                        reads.dynamic_imports,
+                        imported.as_deref(),
                         &layout.files[k],
                         &workspace,
                         Some(m),
@@ -4891,7 +4903,18 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         Err(reason) => return Status::Failed { stage: "write", command: None, line: None, kind: None, reason },
     };
     let parser = crate::parse::state::Module { imports, entries: parser_entries };
+    let emitted = if let Some(slot) = super::executable::slot(m) {
+        match crate::elab::lean_meta::emit_c::emit_c(&mut cx.e) {
+            Ok(code) => Some((slot, code)),
+            Err(reason) => return Status::Failed { stage: "emit C", command: None, line: None, kind: None, reason },
+        }
+    } else { None };
     let s = finish(cx, m, k, stock, start, &refs, &entries, &parser, region, drop_export_after_start, stages);
+    if let Some((slot, code)) = emitted && matches!(s, Status::Built { .. })
+        && let Err(reason) = slot.save(cx.artifacts.hash(k), code)
+    {
+        return Status::Failed { stage: "write", command: None, line: None, kind: None, reason };
+    }
     startup_phase("module finish", &mut mod_phase);
     if !drop_export_after_start && !forget_lane_state && !matches!(s, Status::Incompatible { .. }) {
         cx.export.add(m.to_string(), parser);

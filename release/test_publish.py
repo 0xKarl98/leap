@@ -13,6 +13,8 @@ import tempfile
 from typing import Any
 import unittest
 
+from test_licenses import IM, PINNED, license_files
+
 HERE = Path(__file__).resolve().parent
 
 # GitHub: its releases {tag: {draft, target, latest, files}} and calls in $STATE; `gh release edit` fails while
@@ -78,13 +80,17 @@ class Publish(unittest.TestCase):
         (self.t / "bin/gh").chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", STATE=str(self.state), OUT=str(self.out), ORIGIN=str(self.t / "origin.git"),
                         T3CODE_THREAD_ID="the-thread", **{f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@t"))})
-        for name in ("publish.py", "check-pgo.py", "index.sh"):
+        for name in ("publish.py", "licenses.py", "check-pgo.py", "index.sh"):
             shutil.copy(HERE / name, self.repo / "release")
         self.write("release/old-branches.txt", "lean-4.36\n")
         self.write("release/tags.txt", "4.36-0.14 4.36.0\n4.37-0.14 4.37.0\n")
         self.write("release/versions.txt", "4.36.0 4.36-0.14 maintenance\n4.37.0 4.37-0.14 active\n")
         self.write("leap/lean-meta/lean-toolchain", "leanprover/lean4:v4.37.0\n")
+        self.write("leap/lean-meta/lean-patches.tsv", "4.37.0\t" + "a" * 40 + "\t0x40100000\n")
         self.write("CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n## 4.37-0.15, 4.36-0.15\n\n- Fast.\n\n## 4.37-0.14\n\n- Old.\n")
+        for f in PINNED:
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            self.write(f, f"the text of {f}\n")
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.t / "origin.git"], check=True)
         self.git("init", "-q", "-b", "main")
         self.git("remote", "add", "origin", str(self.t / "origin.git"))
@@ -92,6 +98,8 @@ class Publish(unittest.TestCase):
         self.git("commit", "-qm", "main")
         self.git("switch", "-qc", "lean-4.36")
         self.write("leap/lean-meta/lean-toolchain", "leanprover/lean4:v4.36.0\n")
+        (self.repo / "leap/lean-meta/lean-patches.tsv").unlink()
+        self.git("rm", "-q", "leap/lean-meta/lean-patches.tsv")
         self.git("commit", "-qam", "older")
         self.old = self.trained("lean-4.36")
         self.git("switch", "-q", "main")
@@ -115,18 +123,31 @@ class Publish(unittest.TestCase):
         self.git("push", "-q", "origin", branch)
         return self.git("rev-parse", "HEAD")
 
-    def build(self, revision: str, lean: str, platform: str = "linux-x86_64") -> Path:
+    def build(self, revision: str, lean: str, platform: str = "linux-x86_64", patches: list[str] | None = None) -> Path:
         """release/build.sh's directory of REVISION."""
         d = self.t / f"build-{lean}-{platform}"
+        shutil.rmtree(d, ignore_errors=True)
         name = f"leap-{revision[:10]}-{platform}"
         (d / name / "bin").mkdir(parents=True)
-        meta = json.dumps({"revision": revision, "toolchain": f"leanprover/lean4:v{lean}", "platform": platform})
+        kits = {}
+        names = []
+        for patch in patches or [lean]:
+            kit = d / f"leap-kit-{revision[:10]}-{patch}-{platform}.tar.zst"
+            names.append(kit.name)
+            kit.write_text(f"{revision} {patch} {platform}")
+            kits[patch] = {"sha256": hashlib.sha256(kit.read_bytes()).hexdigest(), "abi": "a" * 64}
+        meta_obj: dict[str, Any] = {"revision": revision, "toolchain": f"leanprover/lean4:v{lean}",
+                                    "platform": platform, "executableKits": kits}
+        if patches is not None:
+            meta_obj["patches"] = patches
+        meta = json.dumps(meta_obj)
         for f in (d / "metadata.json", d / name / "metadata.json"):
             f.write_text(meta)
         binaries = {b: f"{b} {lean} {platform}".encode() for b in ("leap-elab", "leap-launch")}
         for binary, content in binaries.items():
             (d / name / "bin" / binary).write_bytes(content)
-        record: dict[str, Any] = {"environment": {"SOURCE_DATE_EPOCH": "1797989055"}, "target": "x86", "rustc": {"version": "rustc 1"},
+        (d / name / "bin/leantar").write_bytes(IM)
+        record: dict[str, Any] = {"licenses": license_files(d / name), "environment": {"SOURCE_DATE_EPOCH": "1797989055"}, "target": "x86", "rustc": {"version": "rustc 1"},
                                   "binaries": {b: {"sha256": hashlib.sha256(content).hexdigest()} for b, content in binaries.items()}}
         debug = f"debug {lean} {platform}".encode()
         (d / f"{name}.debug").write_bytes(debug)
@@ -138,8 +159,16 @@ class Publish(unittest.TestCase):
         (d / "build.json").write_text(json.dumps(record))
         subprocess.run(["tar", "-C", d, "-czf", d / f"{name}.tar.gz", name], check=True)
         shutil.rmtree(d / name)
-        (d / "SHA256SUMS").write_text(subprocess.run(["sha256sum", f"{name}.tar.gz", f"{name}.debug"], cwd=d, check=True, capture_output=True, text=True).stdout)
+        (d / "SHA256SUMS").write_text(subprocess.run(["sha256sum", f"{name}.tar.gz", f"{name}.debug", *names], cwd=d, check=True, capture_output=True, text=True).stdout)
         return d
+
+    def test_swapped_kit(self) -> None:
+        kit = next(self.b37.glob("*.tar.zst"))
+        kit.write_bytes(next(self.b36.glob("*.tar.zst")).read_bytes())
+        self.refused("SHA256SUMS is not of its", self.b36, self.b37)
+        archive = next(self.b37.glob("*.tar.gz"))
+        (self.b37 / "SHA256SUMS").write_text(subprocess.check_output(["sha256sum", archive.name, next(self.b37.glob("*.debug")).name, kit.name], cwd=self.b37, text=True))
+        self.refused("metadata.json does not match", self.b36, self.b37)
 
     def publish(self, *builds: Path) -> tuple[int, str]:
         r = subprocess.run([sys.executable, "-B", str(self.repo / "release/publish.py"), "0.15", str(self.out), *map(str, builds)],
@@ -169,6 +198,28 @@ class Publish(unittest.TestCase):
         self.git("commit", "-qam", message)
         self.git("push", "-q", "origin", "main")
 
+    def test_a_build_without_a_license_text_is_refused(self) -> None:
+        name = f"leap-{self.main[:10]}-linux-x86_64"
+        archive = self.b37 / f"{name}.tar.gz"
+        for gone, recorded in (("LICENSES", True), ("third-party/crates/im-15.1.0/LICENCE.md", True), ("third-party/leap-kernel/NOTICE", False),
+                               ("third-party/libuv/LICENSE-tree.h", False), ("third-party/musl/COPYRIGHT", False)):
+            with self.subTest(gone):
+                self.b37 = self.build(self.main, "4.37.0")
+                with tempfile.TemporaryDirectory() as d:
+                    subprocess.run(["tar", "-C", d, "-xzf", archive], check=True)
+                    (Path(d) / name / gone).unlink()
+                    subprocess.run(["tar", "-C", d, "-czf", archive, name], check=True)
+                if not recorded:  # the build never had it: its commit does
+                    record = json.loads((self.b37 / "build.json").read_text())
+                    del record["licenses"][gone]
+                    (self.b37 / "build.json").write_text(json.dumps(record))
+                (self.b37 / "SHA256SUMS").write_text(subprocess.run(["sha256sum", archive.name, f"{name}.debug", next(self.b37.glob("leap-kit-*.tar.zst")).name], cwd=self.b37, check=True, capture_output=True, text=True).stdout)
+                status, err = self.publish(self.b36, self.b37)
+                self.assertEqual(status, 1)
+                self.assertIn("lacks license texts", err)
+                self.assertIn(gone, err)
+        self.assertEqual(self.releases(), {})
+
     def test_every_lean_version_becomes_public_and_listed_together(self) -> None:
         arm = self.build(self.main, "4.37.0", "linux-aarch64")
         self.assertEqual(self.publish(self.b36, arm, self.b37), (0, "release/publish.py: waiting for pull request #9 to merge the lists of releases\n"))
@@ -178,10 +229,11 @@ class Publish(unittest.TestCase):
         self.assertEqual(new["files"], ["SHA256SUMS", "build-linux-aarch64.json", "build.json",
                                         "leap-4.37-0.15-linux-aarch64.debug", "leap-4.37-0.15-linux-aarch64.tar.gz",
                                         "leap-4.37-0.15-linux-x86_64.debug", "leap-4.37-0.15-linux-x86_64.tar.gz",
+                                        "leap-kit-4.37-0.15-4.37.0-linux-aarch64.tar.zst", "leap-kit-4.37-0.15-4.37.0-linux-x86_64.tar.zst",
                                         "metadata-linux-aarch64.json", "metadata.json"])
         for tag in ("4.36-0.15", "4.37-0.15"):
             folder = self.state / "assets" / tag
-            self.assertEqual(len((folder / "SHA256SUMS").read_text().splitlines()), 2 if tag.startswith("4.36") else 4)
+            self.assertEqual(len((folder / "SHA256SUMS").read_text().splitlines()), 3 if tag.startswith("4.36") else 6)
             subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=folder, check=True)
         self.assertTrue(new["notes"].startswith("- Fast.\n") and "sh -s -- 4.37-0.15" in new["notes"])
         self.assertTrue(old["notes"].startswith("- Fast.\n") and "sh -s -- 4.36-0.15" in old["notes"])
@@ -380,7 +432,8 @@ class Publish(unittest.TestCase):
         """The files uploaded one by one, as `TAG NAME`."""
         return (self.state / "uploads").read_text().splitlines() if (self.state / "uploads").exists() else []
 
-    ARM = ["metadata-linux-aarch64.json", "build-linux-aarch64.json", "leap-4.37-0.15-linux-aarch64.tar.gz", "leap-4.37-0.15-linux-aarch64.debug"]
+    ARM = ["metadata-linux-aarch64.json", "build-linux-aarch64.json", "leap-4.37-0.15-linux-aarch64.tar.gz", "leap-4.37-0.15-linux-aarch64.debug",
+           "leap-kit-4.37-0.15-4.37.0-linux-aarch64.tar.zst"]
 
     def test_a_platform_that_came_later_is_added(self) -> None:
         self.assertEqual(self.publish(self.b36, self.b37)[0], 0)
@@ -419,13 +472,14 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.again(self.b36, self.b37, arm), (0, ""))
         self.assertEqual(self.uploads(), ["4.37-0.15 SHA256SUMS"])
         self.assertEqual(subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=store).returncode, 0)
-        self.assertEqual(len((store / "SHA256SUMS").read_text().splitlines()), 4)
+        self.assertEqual(len((store / "SHA256SUMS").read_text().splitlines()), 6)
 
     def test_a_public_release_that_lost_a_file_is_refused_and_not_filled_again(self) -> None:
         self.assertEqual(self.publish(self.b36, self.b37)[0], 0)
         arm, store = self.build(self.main, "4.37.0", "linux-aarch64"), self.state / "assets/4.37-0.15"
         kept = {f.name: f.read_bytes() for f in store.iterdir()}
-        for gone in (["metadata.json"], ["build.json"], ["leap-4.37-0.15-linux-x86_64.debug"], ["leap-4.37-0.15-linux-x86_64.tar.gz"], list(kept), ["leap-4.37-0.15-linux-x86_64.tar.gz", "SHA256SUMS"]):
+        for gone in (["metadata.json"], ["build.json"], ["leap-kit-4.37-0.15-4.37.0-linux-x86_64.tar.zst"],
+                     ["leap-4.37-0.15-linux-x86_64.debug"], ["leap-4.37-0.15-linux-x86_64.tar.gz"], list(kept), ["leap-4.37-0.15-linux-x86_64.tar.gz", "SHA256SUMS"]):
             for name in gone:
                 (store / name).unlink()
             for builds in ((self.b36, self.b37), (self.b36, self.b37, arm)):
@@ -470,6 +524,48 @@ class Publish(unittest.TestCase):
         self.git("reset", "-q", "--hard", "origin/main")
         self.assertEqual(self.publish(self.b36, self.b37)[0], 0)
         self.assertIn("4.37-0.15 active", self.listed())
+
+    def test_multi_patch_release_lists_all_patches_and_marks_newest_active(self) -> None:
+        self.write("leap/lean-meta/lean-patches.tsv", "4.37.0\t" + "a" * 40 + "\t0x40100000\n4.37.1\t" + "b" * 40 + "\t0x40100010\n")
+        self.git("commit", "-qam", "add 4.37.1 patch")
+        # Retrain profile for new commit.
+        shutil.rmtree(self.repo / "leap/pgo")
+        rev = self.trained("main")
+        wrong = self.build(rev, "4.37.0", patches=["4.37.0"])
+        self.refused("lists patches ['4.37.0', '4.37.1'], not ['4.37.0']", self.b36, wrong)
+        good = self.build(rev, "4.37.0", patches=["4.37.0", "4.37.1"])
+        metadata = good / "metadata.json"
+        data = json.loads(metadata.read_text())
+        kits = data["executableKits"]
+        second = kits.pop("4.37.1")
+        metadata.write_text(json.dumps(data))
+        self.refused("compiler kits do not match", self.b36, good)
+        kits["4.37.1"] = kits["4.37.0"]
+        metadata.write_text(json.dumps(data))
+        self.refused("metadata.json does not match", self.b36, good)
+        kits["4.37.1"] = second
+        metadata.write_text(json.dumps(data))
+        self.assertEqual(self.publish(self.b36, good)[0], 0)
+        store = self.state / "assets/4.37-0.15"
+        for patch, entry in data["executableKits"].items():
+            kit = store / f"leap-kit-4.37-0.15-{patch}-linux-x86_64.tar.zst"
+            self.assertEqual(hashlib.sha256(kit.read_bytes()).hexdigest(), entry["sha256"])
+        self.assertEqual(subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=store).returncode, 0)
+        self.assertEqual(
+            self.listed(),
+            "4.36.0 4.36-0.15 maintenance\n4.37.0 4.37-0.15 maintenance\n4.37.1 4.37-0.15 active\n",
+        )
+        tags = subprocess.run(["git", "-C", str(self.t / "origin.git"), "show", "main:release/tags.txt"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("4.37-0.15 4.37.0\n", tags)
+        self.assertIn("4.37-0.15 4.37.1\n", tags)
+        self.assertIn("Leap for Lean 4.37.0, 4.37.1.", self.releases()["4.37-0.15"]["notes"])
+        arm = self.build(rev, "4.37.0", "linux-aarch64", patches=["4.37.0", "4.37.1"])
+        self.assertEqual(self.again(self.b36, good, arm), (0, ""))
+        for patch, entry in json.loads((arm / "metadata.json").read_text())["executableKits"].items():
+            kit = store / f"leap-kit-4.37-0.15-{patch}-linux-aarch64.tar.zst"
+            self.assertEqual(hashlib.sha256(kit.read_bytes()).hexdigest(), entry["sha256"])
+        self.assertEqual(subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=store).returncode, 0)
+        self.assertEqual(len((store / "SHA256SUMS").read_text().splitlines()), 8)
 
 
 if __name__ == "__main__":
