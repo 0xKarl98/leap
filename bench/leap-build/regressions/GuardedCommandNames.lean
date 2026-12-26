@@ -530,6 +530,31 @@ info: 4
 #guard_msgs in
 scopes_in (by wrapped (have := zero%; exact this) : Nat)
 
+-- The scopes that leap's own elaborators take in between.
+/--
+info: 5
+-/
+#guard_msgs in
+scopes_in let x := 1; zero%
+
+/--
+info: 11
+-/
+#guard_msgs in
+scopes_in let x := 1; let y := 2; let z := 3; zero%
+
+/--
+info: 17
+-/
+#guard_msgs in
+scopes_in (zero% + zero%, fun (a, b) => (a + b + zero% : Nat))
+
+/--
+info: 39
+-/
+#guard_msgs in
+scopes_in (Id.run do { let mut x := zero%; for y in [1, 2] do { x := x + y + zero% }; return x } : Nat)
+
 -- Lean code that simp calls.
 simproc_decl takesScopes (_ + 0) := fun _ => do
   let next ← withFreshMacroScope getCurrMacroScope
