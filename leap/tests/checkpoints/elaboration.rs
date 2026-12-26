@@ -847,6 +847,13 @@ fn forwarded_syntax_and_verso_section_var_docs() {
     check_project(&[("Aeneas", include_str!("../fixtures/forwarded_syntax_and_verso_doc.lean"))]);
 }
 
+/// Native scope operations (`section`, `end`, `open`, `… in`) running inside forwarded Lean commands
+/// (including Verso doc blocks) update scoped extensions already present in `forwarded_exts`.
+#[test]
+fn forwarded_scope_ops() {
+    check_project(&[("Aeneas", include_str!("../fixtures/forwarded_scope_ops.lean"))]);
+}
+
 /// Direct `maxRecDepth` reporting in `decide`, pointer-identity preservation in `instantiateMVars`,
 /// mutual-clique smart unfolding, and caller message scope in `mkAuxTheorem`.
 #[test]
