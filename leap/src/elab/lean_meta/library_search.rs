@@ -3067,23 +3067,26 @@ mod tests {
 
                 // A local handle is retired while immutable imported entries survive.
                 let _local_expr = super::super::handles::term(&mut rt.host, app_e);
-                let mut cache = LibrarySearchCache::empty(header.clone(), 1);
+                let mut cache = LibrarySearchCache {
+                    index: SearchIndex::empty(header.clone(), 1),
+                    stars: Stars::default(),
+                };
                 let typed = BucketEntry::env(0, 4, false);
                 let untyped = BucketEntry::env(0, 5, false);
-                cache.buckets.push_eq_unknown_sides(TyKey::Const(nat, 0), typed);
-                cache.buckets.push_eq_unknown_sides(TyKey::Star, untyped);
-                let candidates = |ty| collect_entries_for_query(&cache.buckets, QueryKey::Eq {
+                cache.index.buckets.push_eq_unknown_sides(TyKey::Const(nat, 0), typed);
+                cache.index.buckets.push_eq_unknown_sides(TyKey::Star, untyped);
+                let candidates = |ty| collect_entries_for_query(&cache.index.buckets, QueryKey::Eq {
                     ty, lhs: QuerySubKey::Other, rhs: QuerySubKey::Other,
                 });
                 assert!(candidates(QuerySubKey::Const(nat, 0)) == [typed, untyped]);
                 assert!(candidates(QuerySubKey::Arrow) == [untyped]);
-                assert!(collect_entries_for_star_lemmas(&cache.buckets) == [untyped]);
+                assert!(collect_entries_for_star_lemmas(&cache.index.buckets) == [untyped]);
 
-                cache.buckets.root_star.push(BucketEntry::env(0, 7, false));
+                cache.index.buckets.root_star.push(BucketEntry::env(0, 7, false));
                 let pre = calls::lazy_discr_pre_empty(rt, Erased).unwrap();
                 let tree = calls::lazy_discr_pre_to_lazy(rt, Erased, pre).unwrap();
-                cache.matches.queries.insert(QueryKey::Other);
-                cache.matches.tree = Some(tree.erase().downcast().unwrap());
+                cache.index.matches.queries.insert(QueryKey::Other);
+                cache.index.matches.tree = Some(tree.erase().downcast().unwrap());
                 let star_name = super::super::syntax::lean_name_owned(&mut rt.host, nat);
                 let star_entry: Obj<DeclModEntry> = Obj::pair(star_name.clone(), Obj::scalar(0));
                 let stars: Obj<Array<DeclModEntry>> = Obj::array_of([star_entry].into_iter());
@@ -3097,10 +3100,10 @@ mod tests {
                 rt.host.hs.collect_lasting();
 
                 let cache = rt.host.exts.library_search.as_ref().expect("header cache preserved");
-                assert!(cache.header.borrow().same(header.borrow()));
-                assert!(cache.matches.queries.contains(&QueryKey::Other));
-                assert!(cache.matches.tree.is_some());
-                assert_eq!(cache.buckets.root_star.len(), 1, "Stage 1 buckets must survive forget_terms");
+                assert!(cache.index.header.borrow().same(header.borrow()));
+                assert!(cache.index.matches.queries.contains(&QueryKey::Other));
+                assert!(cache.index.matches.tree.is_some());
+                assert_eq!(cache.index.buckets.root_star.len(), 1, "Stage 1 buckets must survive forget_terms");
                 let stars = cache.stars.entries.as_ref().expect("star lemmas preserved");
                 assert_eq!(stars.borrow().len(), 1);
                 let entry = stars.borrow().get(0).unwrap();
