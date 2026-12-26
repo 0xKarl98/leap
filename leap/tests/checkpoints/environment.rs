@@ -108,6 +108,15 @@ fn import_modules_has_the_constants_of_its_own_imports() {
     let expected = loads(&stock);
     assert!(expected.0 == Some(0) && expected.1.contains("B a: true false"), "{expected:?}");
     assert_eq!(loads(&leap), expected);
+    // Two of them at once are an error that the program can catch and go on from.
+    fs::write(dir.join("Both.lean"), "import Lean\nopen Lean\ndef main : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
+        for modules in [[`A], [`A, `B], [`B, `A], [`OfB, `B], [`A, `OfB], [`C, `A], [`A]] do\n    try\n      \
+        let env ← importModules (modules.map fun m => { module := m }).toArray {}\n      \
+        IO.println s!\"{modules}: {(env.find? `a).map (·.value?.map toString)}\"\n    catch e => IO.println s!\"{modules}: {e}\"\n").unwrap();
+    let both = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Both.lean"]);
+    let expected = both(&stock);
+    assert!(expected.0 == Some(0) && expected.1.contains("[A, B]: import B failed, environment already contains 'a' from A"), "{expected:?}");
+    assert_eq!(both(&leap), expected);
 }
 
 /// An attribute's handler that adds a declaration under `Elab.async := false` gets the kernel's refusal as an exception

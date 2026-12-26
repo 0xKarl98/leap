@@ -1382,10 +1382,13 @@ impl Meta {
     /// closure's modules in import order and keeps a copy that subsumes the one before it; the message names the
     /// module whose copy was refused and the module that first declared the name.
     pub fn import_conflict(&self) -> Option<String> {
+        let m = self.modules.as_ref().and_then(|modules| modules.current).expect("import_conflict before enter_module");
+        self.import_conflict_of(m, self.visible.as_ref().expect("import_conflict before enter_module"), &self.import_rank)
+    }
+
+    /// [`Meta::import_conflict`] of module `m`, which sees `visible`, its imports in the order `rank`.
+    pub fn import_conflict_of(&self, m: u32, visible: &ModuleSet, rank: &[u32]) -> Option<String> {
         let modules = self.modules.as_ref().expect("import_conflict without the snapshot's modules");
-        let m = modules.current.expect("import_conflict before enter_module");
-        let visible = self.visible.as_ref().expect("import_conflict before enter_module");
-        let rank = &self.import_rank;
         let mut conflicts = Vec::new();
         let mut check_slots = |name: Name, is: &[u32]| {
             let mut copies: Vec<(u32, u32, &Const, bool, Expr, u32)> = Vec::new();
