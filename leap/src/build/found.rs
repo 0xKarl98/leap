@@ -338,6 +338,15 @@ pub(crate) fn record(set: &Path, earlier: &Earlier, made: &Made<'_>) -> Result<(
     Part::new(key, &packages, own, lost).write(set, PLACES)
 }
 
+/// Whether what `dir` has of the module root `root` is Lean's own: the files in the toolchain's `lib`, or `dir` is where another installation of
+/// the same Lean has its modules.
+fn has_root_of_lean(dir: &Path, root: &str, lib: &Path) -> bool {
+    let real = |path: PathBuf| path.canonicalize().ok();
+    let is_same = |file: &str| real(dir.join(file)) == real(lib.join(file));
+    is_same(root) && is_same(&format!("{root}.olean"))
+        || real(dir.to_path_buf()).is_some_and(|dir| dir.ends_with("lib/lean") && dir.join("../../bin/lean").is_file()) && crate::cli::is_stock_build(&dir.join("Init.olean"))
+}
+
 /// The builds of a workspace's set as `lean` finds them, on the search path of a plan.
 pub(crate) struct FoundBuilds {
     /// The directory of the search path that has the build, of each module whose build counts by itself.
@@ -398,13 +407,13 @@ impl FoundBuilds {
     }
 
     /// The toolchain's modules, of its set `toolchain`, that `lean` does not find: it looks for a root in one directory, and one before the
-    /// toolchain's has something of theirs, or of what they import.
-    pub fn hidden_of_toolchain<'a>(&self, toolchain: &'a super::deps::DependencySet) -> rustc_hash::FxHashSet<&'a str> {
+    /// toolchain's, `lib`, has something else of theirs, or of what they import.
+    pub fn hidden_of_toolchain<'a>(&self, toolchain: &'a super::deps::DependencySet, lib: &Path) -> rustc_hash::FxHashSet<&'a str> {
         let mut is_hidden: FxHashMap<&str, bool> = FxHashMap::default();
         for module in toolchain.names() {
             is_hidden.entry(root_of(module)).or_insert_with_key(|root| {
                 let dir = super::lsp_env::find_root(root, &self.search_path, self.dirs_with_root_of(root));
-                dir.is_some_and(|dir| !Path::new(dir).join("Init.olean").exists())
+                dir.is_some_and(|dir| !has_root_of_lean(Path::new(dir), root, lib))
             });
         }
         let mut hidden = rustc_hash::FxHashSet::default();
