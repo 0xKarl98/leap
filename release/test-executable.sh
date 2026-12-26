@@ -81,6 +81,10 @@ launcher
 "$leap" -j 2 build
 if launcher; then echo 'expected a native executable' >&2; exit 1; fi
 test "$("$file" two words)" = 'hello two words'
+# Pure-Lean executable must take the direct compile/link/stamp path, not the Lake helper.
+test -f .lake/leap/executables/"$LEAP_TEST_PATCH"/*/stamp.json
+test -f .lake/leap/executables/"$LEAP_TEST_PATCH"/*/program.rsp
+test ! -e .lake/leap/executables/"$LEAP_TEST_PATCH"/*/request.json
 id=$(stat -c%i "$file")
 build hello
 run three | grep -Fx 'hello three'
@@ -242,7 +246,8 @@ LEAN
   launcher
 )
 
-# A module root with a workspace meta import builds cleanly through Lake's helper.
+# A module root with a workspace meta import (even one calling Lean.importModules)
+# compiles natively via the direct path because runtime_initialize skips meta imports.
 mkdir "$work/meta_ws"
 cp lean-toolchain "$work/meta_ws/"
 (
@@ -259,6 +264,8 @@ TOML
   cat >MetaHelper.lean <<'LEAN'
 module
 public meta import Lean
+public meta def loadNothing : IO Unit := do
+  let _ ← Lean.importModules #[] {}
 elab "meta_ws_hello" : term => return Lean.mkStrLit "meta-ws-ok"
 LEAN
   cat >Main.lean <<'LEAN'
@@ -345,6 +352,67 @@ import Greetings
 def main (args : List String) : IO Unit := do
   IO.println (greeting ++ " " ++ String.intercalate " " args)
 LEAN
+
+# A target with `moreLinkObjs` must fall back to the Lake helper path (request.json, no stamp.json).
+mkdir "$work/helper_link"
+cp lean-toolchain "$work/helper_link/"
+(
+  cd "$work/helper_link"
+  cat >lakefile.lean <<'LEAN'
+import Lake
+open Lake DSL
+
+package helper_link
+
+target extra_o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "extra.o"
+  let srcJob ← inputTextFile <| pkg.dir / "extra.c"
+  buildO oFile srcJob #["-O2"]
+
+lean_lib Helper where
+  moreLinkObjs := #[extra_o]
+
+@[default_target]
+lean_exe helper_exe where
+  root := `Main
+LEAN
+  echo 'unsigned long long helper_add(unsigned long long x) { return x + 100; }' > extra.c
+  cat >Helper.lean <<'LEAN'
+@[extern "helper_add"] opaque helperAdd (x : UInt64) : UInt64
+def runHelper (x : UInt64) : UInt64 := helperAdd x
+LEAN
+  cat >Main.lean <<'LEAN'
+import Helper
+def main : IO Unit := IO.println (runHelper 23)
+LEAN
+  build helper_exe
+  file=.lake/build/bin/helper_exe
+  if launcher; then echo 'expected native code via Lake helper for moreLinkObjs' >&2; exit 1; fi
+  test "$(PATH=/nonexistent "$file")" = 123
+  test -f .lake/leap/executables/"$LEAP_TEST_PATCH"/*/request.json
+  test ! -e .lake/leap/executables/"$LEAP_TEST_PATCH"/*/stamp.json
+)
+
+# Direct path surfaces C compiler warnings on success (e.g. from user moreLeancArgs).
+mkdir "$work/warn_test"
+cp lean-toolchain "$work/warn_test/"
+(
+  cd "$work/warn_test"
+  cat >lakefile.toml <<'TOML'
+name = "warn_test"
+defaultTargets = ["warn_exe"]
+[[lean_exe]]
+name = "warn_exe"
+root = "Main"
+moreLeancArgs = ["-Wleap-test-unknown-warning"]
+TOML
+  echo 'def main : IO Unit := IO.println "warn-ok"' > Main.lean
+  build warn_exe >warn.log 2>&1 || { cat warn.log; exit 1; }
+  file=.lake/build/bin/warn_exe
+  if launcher; then echo 'expected native code for warn_exe' >&2; exit 1; fi
+  test "$("$file")" = warn-ok
+  grep -F 'Wleap-test-unknown-warning' warn.log
+)
 
 # Simulate a release in which one reference has the wrong borrow convention.
 # Change the private fixture's metadata and kit together, leaving the release alone.
