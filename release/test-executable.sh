@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Run with a release directory and its exact, unpublished native kit.
+# Run with a release directory, an unpublished native kit and its Lean patch.
 set -euo pipefail
 root=$(realpath "$1")
 archive=$(realpath "$2")
+export LEAP_TEST_PATCH=$3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export HOME=$work/home
@@ -17,11 +18,15 @@ for component in toolchain sysroot elan programs src; do
 done
 cp -a "$root/bin/." "$work/release/bin/"
 leap=$work/release/bin/leap
-python3 - "$root/metadata.json" "$work/release/metadata.json" <<'PY'
+python3 - "$root/metadata.json" "$work/release/metadata.json" "$LEAP_TEST_PATCH" <<'PY'
 import json, sys
 from pathlib import Path
 meta=json.loads(Path(sys.argv[1]).read_text())
-Path("lean-toolchain").write_text(meta["toolchain"] + "\n")
+Path("lean-toolchain").write_text(f"leanprover/lean4:v{sys.argv[3]}\n")
+for other in meta["patches"]:
+    if other != sys.argv[3]:
+        Path("other-patch").write_text(other)
+        break
 series=meta["toolchain"].split(":v")[1].rsplit(".", 1)[0]
 meta["tag"]=series + "-999.0"
 Path(sys.argv[2]).write_text(json.dumps(meta))
@@ -33,7 +38,7 @@ while [ "$#" -gt 0 ] && [ "$1" != --output ]; do shift; done
 test "$#" = 3
 case "$3" in
   */manifests/*.json.zst) echo "$3" >>"$HOME/requests"; printf 404; exit 0 ;;
-  https://github.com/zksecurity/leap/releases/download/*-999.0/leap-kit-*-999.0-linux-*.tar.zst) ;;
+  https://github.com/zksecurity/leap/releases/download/*-999.0/leap-kit-*-999.0-"$LEAP_TEST_PATCH"-linux-*.tar.zst) ;;
   *) exit 1 ;;
 esac
 cp "$LEAP_TEST_KIT" "$2"
@@ -67,29 +72,6 @@ test ! -e .lake/leap/executables
 run one | grep -Fx 'hello one'
 launcher
 test ! -e "$HOME/.cache/leap/executable-kits"
-# No kit or C output for a root importing a module compiled by leanir.
-mkdir "$work/postponed"
-cp lean-toolchain "$work/postponed/"
-(
-  cd "$work/postponed"
-  cat >lakefile.toml <<'TOML'
-name = "postponed"
-[[lean_lib]]
-name = "Deferred"
-leanOptions = { compiler.postponeCompile = true }
-[[lean_exe]]
-name = "delayed"
-root = "Main"
-TOML
-  printf '%s\n' 'module' 'public def deferred : Nat := 37' >Deferred.lean
-  printf '%s\n' 'import Deferred' 'def main : IO Unit := IO.println 37' >Main.lean
-  "$leap" -j 2 build delayed >postponed.log 2>&1 || { cat postponed.log; exit 1; }
-  grep -F 'Deferred requests compiler.postponeCompile' postponed.log
-  file=.lake/build/bin/delayed
-  launcher
-  test ! -e .lake/leap/executables/sources
-  test ! -e "$HOME/.cache/leap/executable-kits"
-)
 if LEAP_TEST_KIT=Main.lean "$leap" -j 2 build >bad.log 2>&1; then
   echo 'damaged kit accepted' >&2
   exit 1
@@ -114,33 +96,49 @@ echo 'def greeting := syntaxError' > Greetings.lean
 if build; then echo 'invalid input succeeded' >&2; exit 1; fi
 test "$("$file" seven)" = 'hi seven'
 
-# A declaration postponed inside the file is absent from the local C input.
-# The same module can also resume compilation before the end of the file.
+# Both package options and scoped options can postpone compilation. The
+# emitter needs the resumed declarations, including the private helper.
+mkdir "$work/postponed"
+cp lean-toolchain "$work/postponed/"
 (
   cd "$work/postponed"
-  sed -i '/^leanOptions =/d' lakefile.toml
+  cat >lakefile.toml <<'TOML'
+name = "postponed"
+[[lean_lib]]
+name = "Deferred"
+leanOptions = { compiler.postponeCompile = true }
+[[lean_exe]]
+name = "delayed"
+root = "Main"
+TOML
   file=.lake/build/bin/delayed
+  cat > Main.lean <<'LEAN'
+import Deferred
+def main : IO Unit := IO.println (deferred 5)
+LEAN
+  cat > Deferred.lean <<'LEAN'
+module
+private def helper (n : Nat) := n + 32
+@[noinline] public def deferred (n : Nat) := helper n
+LEAN
+  check_resumed() {
+    build delayed
+    if launcher; then echo 'expected native code after resuming compilation' >&2; exit 1; fi
+    test "$("$file")" = "$1"
+  }
+  check_resumed 37
+  id=$(stat -c%i "$file")
+  check_resumed 37
+  test "$(stat -c%i "$file")" = "$id"
+  sed -i '/^leanOptions =/d' lakefile.toml
   cat > Deferred.lean <<'LEAN'
 module
 set_option compiler.postponeCompile true in
-public def deferred : Nat := 37
+@[noinline] public def deferred (n : Nat) := n + 33
 LEAN
-  check_deferred() {
-    build delayed >scoped.log 2>&1 || { cat scoped.log; exit 1; }
-    grep -F 'Deferred has declarations deferred by compiler.postponeCompile' scoped.log
-    launcher
-    test "$("$file")" = 37
-    test "$(find .lake/leap/executables/sources -name module.c | wc -l)" = 1
-  }
-  check_deferred
-  check_deferred
-  grep -F '2 modules cached' scoped.log
-  echo 'public def forceCompile : Nat := deferred + 1' >>Deferred.lean
-  build delayed
-  if launcher; then echo 'expected native code after resuming compilation' >&2; exit 1; fi
-  test "$("$file")" = 37
-  sed -i '/forceCompile/d' Deferred.lean
-  check_deferred
+  check_resumed 38
+  echo 'public def forceCompile : Nat := deferred 1' >>Deferred.lean
+  check_resumed 38
 )
 
 # A library in a mixed build still requests its pinned dependency archive.
@@ -168,13 +166,22 @@ name = "hello"
 root = "Main"
 TOML
   printf '%s\n' 'import Dep' 'example : other = 1 := rfl' >Other.lean
-  echo 'def main : IO Unit := IO.println "mixed"' >Main.lean
+  # Read the linked runtime's patch. Identical C can link against different versions.
+  echo 'def main : IO Unit := IO.println Lean.versionStringCore' >Main.lean
   "$work/release/bin/lake" update
   rm -f "$HOME/requests"
   "$leap" -j 2 build Other hello
   grep -q '/manifests/' "$HOME/requests"
   if launcher; then echo 'expected native code in mixed build' >&2; exit 1; fi
-  test "$("$file")" = mixed
+  test "$("$file")" = "$LEAP_TEST_PATCH"
+  # The other patch has no kit here. A run must not keep the linked program
+  # from this patch, even though no source file changed.
+  if [[ -f "$work/project/other-patch" ]]; then
+    other=$(cat "$work/project/other-patch")
+    echo "leanprover/lean4:v$other" >lean-toolchain
+    run | grep -Fx "$other"
+    launcher
+  fi
 )
 
 # An external archive, a raw object and a stripped link. Check that the kit
@@ -238,13 +245,15 @@ import hashlib, json, os, sys
 from pathlib import Path
 root, fixture = map(Path, sys.argv[1:3])
 meta = json.loads((root / "metadata.json").read_bytes())
-kit = Path(os.environ["HOME"]) / ".cache/leap/executable-kits" / meta["executableKit"]
+entry = meta["executableKits"][os.environ["LEAP_TEST_PATCH"]]
+kit = Path(os.environ["HOME"]) / ".cache/leap/executable-kits" / entry["sha256"]
 table = kit / "abi.tsv"
 with table.open("a") as out:
     print(*sys.argv[3:], sep="\t", file=out)
-meta["executableAbi"] = hashlib.sha256(table.read_bytes()).hexdigest()
-for file in [kit / "identity.json", fixture / "metadata.json"]:
-    file.write_text(json.dumps(meta))
+entry["abi"] = hashlib.sha256(table.read_bytes()).hexdigest()
+identity = kit / "identity.json"
+identity.write_text(json.dumps({**json.loads(identity.read_bytes()), "abi":entry["abi"]}))
+(fixture / "metadata.json").write_text(json.dumps(meta))
 PYTHON
 }
 inject Init.System.IO l_IO_getStdout signature
