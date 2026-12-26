@@ -31,6 +31,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
 
+use wide::WideReads;
+
 /// Zero-sized error marker returned on the hot path; the payload lives in `Engine::failure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fail;
@@ -59,6 +61,7 @@ mod diagnostic;
 mod env_index;
 mod reduction;
 mod region;
+mod wide;
 use diagnostic::{DiagnosticExpr, DiagnosticKind};
 use env_index::{EnvIndex, NeuIndex};
 
@@ -566,6 +569,10 @@ pub(crate) struct Store {
     pub(crate) speculative: bool,
     /// Capacity of the discarded first pass, charged at job completion.
     first_pass: usize,
+    /// Support belongs to one declaration, including its native retries.
+    wide: Option<Box<WideReads>>,
+    /// Live allocation and the high-water mark over this job.
+    support: wide::Usage,
     lists: Vec<Box<[Level]>>,
     /// Heap payload bytes owned by `lists` and `list_ids` boxed slices.
     lists_bytes: usize,
@@ -658,6 +665,8 @@ impl Default for Store {
             sparse_bytes: 0,
             speculative: false,
             first_pass: 0,
+            wide: None,
+            support: wide::Usage::default(),
             lists: Default::default(),
             lists_bytes: 0,
             list1: Default::default(),
@@ -713,6 +722,7 @@ impl Store {
     pub(crate) fn finish_job_size(&mut self) -> usize {
         let bytes = self.size().max(self.first_pass);
         self.first_pass = 0;
+        self.support = wide::Usage::default();
         bytes
     }
 
@@ -739,6 +749,8 @@ impl Store {
             sparse_bytes,
             speculative: _,
             first_pass,
+            wide,
+            support,
             lists,
             lists_bytes,
             list1,
@@ -801,6 +813,8 @@ impl Store {
         complete_envs.clear();
         *sparse_bytes = 0;
         *first_pass = 0;
+        *wide = None;
+        *support = wide::Usage::default();
         lists.clear();
         *lists_bytes = 0;
         list1.clear();
@@ -1009,6 +1023,8 @@ impl Store {
             sparse_bytes,
             speculative: _,
             first_pass: _,
+            wide: _,
+            support,
             lists,
             lists_bytes,
             list1,
@@ -1075,6 +1091,7 @@ impl Store {
             + table(sparse_keys)
             + table(complete_envs)
             + *sparse_bytes
+            + support.peak
             + vec(lists)
             + *lists_bytes
             + table(list1)
@@ -1151,6 +1168,8 @@ impl Store {
             sparse_bytes,
             speculative: _,
             first_pass: _,
+            wide: _,
+            support,
             lists,
             lists_bytes,
             list1,
@@ -1213,6 +1232,7 @@ impl Store {
             + table(sparse_keys)
             + table(complete_envs)
             + *sparse_bytes
+            + support.live
             + vec(lists)
             + *lists_bytes
             + table(list1)
@@ -1429,6 +1449,9 @@ pub(crate) struct Engine<'a> {
     eager: bool,
     /// When binary Nat operations compute natively.
     native: Native,
+    /// Only the first pass of a declaration can project wide keys.
+    wide_inference: bool,
+    wide_remaining: u32,
     /// The operation whose missing verdict stopped this check ([`Native::OnDemand`]).
     wanted: Option<Name>,
     /// Binder depth: every variable in scope has a smaller level.
@@ -2041,6 +2064,8 @@ impl<'a> Engine<'a> {
             string_expansion_supported: None,
             eager: false,
             native: Native::Recorded,
+            wide_inference: false,
+            wide_remaining: 1 << 25,
             wanted: None,
             d: 0,
             depth: 0,
@@ -2098,6 +2123,13 @@ impl<'a> Engine<'a> {
         if self.wanted.is_some() && self.budget.frames_exhausted() { None } else { self.wanted }
     }
 
+    pub(crate) fn enable_wide_inference(&mut self) {
+        self.wide_inference = true;
+        if self.s.wide.is_some() {
+            self.wide_remaining = 0;
+        }
+    }
+
     pub(crate) fn limit_recursion(&mut self, max_rec_depth: u32) {
         self.depth_limit = crate::limits::recursion_limit(max_rec_depth, DEPTH_LIMIT);
     }
@@ -2118,8 +2150,16 @@ impl<'a> Engine<'a> {
         index
     }
 
+    /// Only for retrying the same declaration after authorizing a native operation.
+    /// The verifier runs with its own store and rewinds only its private suffix.
+    pub(crate) fn into_native_retry(self) -> (Terms, Store) {
+        (self.t, self.s)
+    }
+
     /// The term storage and the store, handed back to their owner.
-    pub(crate) fn into_parts(self) -> (Terms, Store) {
+    pub(crate) fn into_parts(mut self) -> (Terms, Store) {
+        self.s.wide = None;
+        self.s.support.live = 0;
         (self.t, self.s)
     }
 
@@ -3582,6 +3622,19 @@ impl<'a> Engine<'a> {
             // Project when its exact support is cached or cheap to compute.
             self.exact_vars(e, true);
             if !self.s.exact_vars.contains_key(&e) {
+                return Ok(env);
+            }
+        }
+        // A projected prefix already has genuine holes. Saturated
+        // children may use this key directly, preserving its suffix.
+        if !complete && self.wide_inference && node.len > 128 && !self.in_region()
+            && self.first_trial_env == NONE && self.probe.is_none() {
+            let frame = if node.is_cons() { node.base_env() } else { env };
+            // One bounded frame hash and lookup. Charge the work without
+            // introducing a cancellation poll in the shared key selector.
+            if let Some(wide) = &mut self.s.wide
+                && wide.debit(&self.s.support) && self.is_wide_frame(frame)
+            {
                 return Ok(env);
             }
         }
@@ -5966,11 +6019,202 @@ impl<'a> Engine<'a> {
                 {
                     return Ok(t);
                 }
+                if check && meta.short_bound() > u64::BITS as u16 && self.wide_inference {
+                    return self.infer_wide(key, e, p, scope);
+                }
                 let t = self.guarded(|en| en.infer_compound(check, key, e, p))?;
                 self.insert_infer(pack(key.0, e), (t, scope));
                 Ok(t)
             }
         }
+    }
+
+    #[cold]
+    fn infer_wide(&mut self, env: EnvId, e: Expr, p: PackedNode, scope: u32) -> Result<V> {
+        let key = if !self.in_region() && self.first_trial_env == NONE && self.probe.is_none()
+            && (e as usize) < self.t.base_node_len() && self.project_wide(env)
+        {
+            self.wide_key(env, e)?
+        } else {
+            env
+        };
+        if key != env && let Some((t, stamp)) = self.lookup_infer(pack(key.0, e)) && stamp == scope {
+            return Ok(t);
+        }
+        let t = self.guarded(|en| en.infer_compound(true, key, e, p))?;
+        self.insert_infer(pack(key.0, e), (t, scope));
+        Ok(t)
+    }
+
+    // A checked let adds a binding without raising the rigid depth.
+    // Count that excess on wide memo misses to defer the scan on cheap
+    // declarations. Short chains can still build up enough repeated work.
+    fn project_wide(&mut self, env: EnvId) -> bool {
+        let len = self.s.envs[env.0 as usize].len;
+        if len <= 64 { return false; }
+        self.wide_remaining = self.wide_remaining.saturating_sub(len.saturating_sub(self.d));
+        self.wide_remaining == 0
+    }
+
+    fn is_wide_frame(&self, id: EnvId) -> bool {
+        let Some(wide) = &self.s.wide else { return false };
+        let node = self.s.envs[id.0 as usize];
+        if node.is_cons() || node.is_dense() { return false; }
+        let hash = env_frame_hash(&self.s.envs, &self.s.frame_values, id);
+        wide.frame(node.parent, hash) == Some(id)
+    }
+
+    /// Drop exactly 64 recent bindings. A dense frame restored from a
+    /// region need not retain its extension chain, so check the index.
+    #[inline(never)]
+    fn wide_suffix(&mut self, mut env: EnvId) -> Option<EnvId> {
+        for k in 0..64 {
+            let node = self.s.envs[env.0 as usize];
+            if node.is_cons() || node.is_dense() {
+                let hash = binding_hash(node.parent, node.value);
+                self.s.extended.get(hash, |id| id == env)?;
+                env = node.parent;
+            } else {
+                if !self.is_wide_frame(env) { return None; }
+                let mut tail = node.parent;
+                for i in ((64 - k)..64).rev() {
+                    let v = self.view().lookup(env, i).ok()?;
+                    tail = self.extend(tail, v);
+                }
+                return Some(tail);
+            }
+        }
+        Some(env)
+    }
+
+    /// Remove only unread cells from the leading run of rigid binders.
+    /// The rest of the environment stays in the inference key.
+    #[inline(never)]
+    fn wide_key(&mut self, env: EnvId, e: Expr) -> Result<EnvId> {
+        // Even a declined projection can affect later reduction decisions
+        // through live storage, or intern a suffix before a missing cell.
+        self.s.speculative = true;
+        let usage = &mut self.s.support;
+        self.s.wide.get_or_insert_with(|| WideReads::new(usage));
+        if !self.wide_step()? { return Ok(env); }
+        let node = self.s.envs[env.0 as usize];
+        let mut run = 0;
+        while run < 64 {
+            if let Ok(v) = self.view().lookup(env, run)
+                && !matches!(self.view().val(v), Val::Neutral(Head::Var(..), 0))
+            {
+                break;
+            }
+            run += 1;
+        }
+        if run == 0 { return Ok(env); }
+        let Some(bits) = self.read_word(e)? else { return Ok(env) };
+        let mask = bits | u64::MAX.checked_shl(run).unwrap_or(0);
+        if mask == node.presence { return Ok(env); }
+        let mut saved = [UNUSED; 64];
+        let Ok(n) = self.collect_values_slice(env, mask, &mut saved) else { return Ok(env) };
+        let Some(parent) = self.wide_suffix(env) else { return Ok(env) };
+        let values = &saved[..n];
+        let hash = frame_hash(node.subst, mask, values);
+        if let Some(id) = self.s.wide.as_ref().unwrap().frame(parent, hash) {
+            let old = self.s.envs[id.0 as usize];
+            if old.parent == parent && old.len == node.len && old.subst == node.subst && old.presence == mask {
+                let same = if n == 1 {
+                    old.value == values[0]
+                } else {
+                    let start = old.frame_start() as usize;
+                    self.s.frame_values[start..start + n] == *values
+                };
+                if same { return Ok(id); }
+            }
+            // A hash collision declines the projection, without eviction.
+            return Ok(env);
+        }
+        if !self.wide_step()? { return Ok(env); }
+        let (start, inline) = if n == 1 {
+            (0, values[0])
+        } else {
+            let start = self.frame_start()?;
+            self.s.frame_values.extend_from_slice(values);
+            (start, UNUSED)
+        };
+        let id = self.sparse_frame(parent, node.len, node.subst, mask, start, inline);
+        let stored = self.s.wide.as_mut().unwrap()
+            .remember_frame(parent, hash, id, &mut self.s.support, &mut self.budget)
+            .map_err(|error| self.fail(error))?;
+        Ok(if stored { id } else { env })
+    }
+
+    fn wide_step(&mut self) -> Result<bool> {
+        self.s.wide.as_mut().unwrap().step(&self.s.support, &mut self.budget)
+            .map_err(|error| self.fail(error))
+    }
+
+    /// One conservative word per expression. Only a clear bit licenses
+    /// dropping a binding. A partial traversal never supplies a word.
+    fn read_word(&mut self, root: Expr) -> Result<Option<u64>> {
+        if let Some(mask) = self.s.wide.as_ref().unwrap().get(root) {
+            return Ok(Some(mask));
+        }
+        let mut stack = wide::Pending::default();
+        let result = self.scan_word(root, &mut stack);
+        stack.release(&mut self.s.support);
+        result
+    }
+
+    fn scan_word(&mut self, root: Expr, stack: &mut wide::Pending) -> Result<Option<u64>> {
+        use wide::Step::{Finish, Shift, Visit};
+        let mut bits = 0;
+        stack.push(Visit(root), &mut self.s.support);
+        while let Some(step) = stack.pop(&mut self.s.support) {
+            if !self.wide_step()? { return Ok(None); }
+            let e = match step {
+                Finish(e, siblings) => {
+                    if !self.s.wide.as_mut().unwrap().insert(e, bits, &mut self.s.support, &mut self.budget)
+                        .map_err(|error| self.fail(error))? { return Ok(None); }
+                    bits |= siblings;
+                    continue;
+                }
+                Shift(body) => {
+                    // The body runs first, in isolation. Its index 64
+                    // becomes 63 and is outside the cached word.
+                    let loose = self.t.scope.loose_from_packed(&self.view().packed(body));
+                    bits = (bits >> 1) | (u64::from(loose > 64) << 63);
+                    continue;
+                }
+                Visit(e) => e,
+            };
+            let p = self.view().packed(e);
+            let mask = self.t.scope.mask_from_packed(&p);
+            if mask != ALL_VARIABLES {
+                bits |= mask;
+                continue;
+            }
+            if p.kind() == PackedKind::Bound {
+                bits |= 1u64.checked_shl(p.unary()).unwrap_or(0);
+                continue;
+            }
+            if let Some(word) = self.s.wide.as_ref().unwrap().get(e) {
+                bits |= word;
+                continue;
+            }
+            stack.push(Finish(e, bits), &mut self.s.support);
+            bits = 0;
+            let node = self.view().view_node(e);
+            let mut push = |step| stack.push(step, &mut self.s.support);
+            match node {
+                NodeView::App(a, b) => { push(Visit(a)); push(Visit(b)); }
+                NodeView::Pi(a, b) | NodeView::Lam(a, b) => {
+                    push(Visit(a)); push(Shift(b)); push(Visit(b));
+                }
+                NodeView::Let(a, v, b) => {
+                    push(Visit(a)); push(Visit(v)); push(Shift(b)); push(Visit(b));
+                }
+                NodeView::Proj(_, _, a) => push(Visit(a)),
+                _ => {}
+            }
+        }
+        Ok(Some(bits))
     }
 
     fn infer_compound(&mut self, check: bool, env: EnvId, e: Expr, p: PackedNode) -> Result<V> {
