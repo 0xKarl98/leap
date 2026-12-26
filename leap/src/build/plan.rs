@@ -2038,6 +2038,18 @@ impl WorkspaceLayout {
         })
     }
 
+    /// The `leanLibDir`s of the packages that have a module with the top-level name of `module`, by which Lean's search
+    /// takes a directory (`SearchPath.findRootWithExt`), whether or not they have `module` itself.
+    pub fn lean_lib_dirs_with_root<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s str> + use<'s, 'm> {
+        let root = split_lean_name(module)[0];
+        self.packages.iter().filter(move |pkg| {
+            self.libraries.iter().filter(|l| l.pkg_key_name == pkg.key_name)
+                .flat_map(|l| l.roots.iter().chain(l.globs.iter().map(|g| &g.name)))
+                .chain(self.exe_roots.iter().filter(|e| e.pkg_key_name == pkg.key_name).map(|e| &e.root))
+                .any(|name| split_lean_name(name)[0] == root)
+        }).map(|pkg| pkg.lean_lib_dir.as_str())
+    }
+
     /// The `leanLibDir`s of the packages that have a place for `module`.
     pub fn lean_lib_dirs_of<'s, 'm>(&'s self, module: &'m str) -> impl Iterator<Item = &'s str> + use<'s, 'm> {
         self.module_pkgs(module).map(|pkg| pkg.lean_lib_dir.as_str())

@@ -12833,7 +12833,7 @@ fn lsp_project(
 }
 
 /// The project among `layouts` in which Lake finds each of `imports` where Lean's search does: in the project `own`, or
-/// else in the first directory of `listed` (`LEAN_PATH`) that has it. None when the search finds none of them.
+/// else in the first directory of `listed` (`LEAN_PATH`) with its top-level name. None when the search finds none of them.
 fn project_of_imports<'a>(
     imports: &[&str], own: Option<&Path>, listed: &[PathBuf], layouts: &'a [(PathBuf, crate::build::plan::WorkspaceLayout)],
 ) -> Result<Option<&'a Path>, String> {
@@ -12841,19 +12841,24 @@ fn project_of_imports<'a>(
     let own = own.and_then(|own| layouts.iter().find(|(dir, _)| dir == own));
     let found: Vec<(&str, PathBuf)> = imports.iter().filter_map(|&import| {
         let dir = own.and_then(|(_, layout)| layout.module_lean_lib_dir(import)).map(canonical).or_else(|| {
-            listed.iter().find(|dir| layouts.iter().any(|(_, layout)| layout.lean_lib_dirs_of(import).any(|d| canonical(d) == **dir))).cloned()
+            listed.iter().find(|dir| layouts.iter().any(|(_, layout)| layout.lean_lib_dirs_with_root(import).any(|d| canonical(d) == **dir))).cloned()
         });
         Some((import, dir?))
     }).collect();
     if found.is_empty() { return Ok(None); }
+    // Where the directory's package lacks the module, the search ends there all the same, and the import fails.
     let has = |layout: &crate::build::plan::WorkspaceLayout, import: &str, dir: &Path| {
-        layout.module_lean_lib_dir(import).is_some_and(|d| canonical(d) == dir)
+        if layout.lean_lib_dirs_of(import).any(|d| canonical(d) == dir) {
+            layout.module_lean_lib_dir(import).is_some_and(|d| canonical(d) == dir)
+        } else {
+            layout.lean_lib_dirs_with_root(import).any(|d| canonical(d) == dir)
+        }
     };
     if let Some((dir, _)) = layouts.iter().find(|(_, layout)| found.iter().all(|(import, dir)| has(layout, import, dir))) {
         return Ok(Some(dir));
     }
     let places: Vec<String> = found.iter().map(|(import, dir)| format!("`{import}` from {}", dir.display())).collect();
-    Err(format!("the imports of this file come from several Lake projects, which leap's language server can't combine:\n  {}", places.join("\n  ")))
+    Err(format!("the imports of this file come from several Lake projects, and leap's language server takes them from one:\n  {}", places.join("\n  ")))
 }
 
 /// The workspace `dir` for the language server, which goes on without it when it can't be opened.
@@ -14471,6 +14476,7 @@ mod tests {
         let layouts = [
             (PathBuf::from("/a"), layout(&[("/a", &["Lib", "OnlyA"]), ("/a/dep", &["Dep"])])),
             (PathBuf::from("/b"), layout(&[("/b", &["Lib", "OnlyB"])])),
+            (PathBuf::from("/c"), layout(&[("/c", &["Lib.Other"])])),
         ];
         let search = |own: Option<&str>, listed: &[&str], imports: &[&str]| {
             let listed: Vec<PathBuf> = listed.iter().map(|dir| Path::new(dir).join("lib")).collect();
@@ -14488,7 +14494,10 @@ mod tests {
         // The server's own project comes first, and `LEAN_PATH` has what it lacks.
         assert_eq!(search(Some("/a"), &["/b"], &["Lib"]), found("/a"));
         assert_eq!(search(Some("/a"), &["/b"], &["OnlyB"]), found("/b"));
-        assert_eq!(search(None, &["/c"], &["Lib"]), Ok(None));
+        assert_eq!(search(None, &["/d"], &["Lib"]), Ok(None));
+        // The first directory with the top-level name ends the search, though it lacks the module.
+        assert_eq!(search(None, &["/c", "/a"], &["Lib.Basic"]), found("/c"));
+        assert_eq!(search(None, &["/a/dep", "/a", "/c"], &["Dep", "Lib.Other"]), found("/a"));
     }
 
     #[test]

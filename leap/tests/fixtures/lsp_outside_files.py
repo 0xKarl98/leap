@@ -1,7 +1,7 @@
 """LSP test: `lean --server` on a file outside any Lake project (#1053). Lean's server runs `lake setup-file` for it in its
 own directory, whose project configures the file, and finds the other imports by `LEAN_PATH`, for each top-level module in
 the first directory that has it. `lsp_outside_files.py LEAN DIRECTORY` prints the messages of each case as JSON; the
-directory has the projects `a`, `b` and `custom` and the empty directory `outside`."""
+directory has the projects `a`, `b`, `custom` and `app`, which has a package, and the empty directory `outside`."""
 import json
 import os
 import sys
@@ -29,6 +29,10 @@ CASES = {
     "a module of the second": ("outside", f"{A}:{B}", ONLY_B),
     "the project's own before LEAN_PATH": ("a", B, VALUE),
     "beside the project": ("a", B, ONLY_B),
+    # `b` has the module, and `a` only others below the same name.
+    "a module that the first lacks": ("outside", f"{A}:{B}", "import Lib.Extra\n#eval extra\n"),
+    "a module of the second alone": ("outside", f"{B}:{A}", "import Lib.Extra\n#eval extra\n"),
+    "a project with a package": ("outside", f"{root}/app/.lake/packages/dep/{OUT}:{root}/app/{OUT}", "import Dep\nimport Lib.Basic\n#eval value + dep\n"),
     "modules of two projects": ("outside", f"{A}:{B}", "import OnlyA\nimport OnlyB\n#eval valA + valB\n"),
     "the project's options": ("b", None, VALUE + IMPLICIT),
     "no options by LEAN_PATH": ("outside", B, VALUE + IMPLICIT),
