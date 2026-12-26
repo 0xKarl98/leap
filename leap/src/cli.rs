@@ -12739,11 +12739,16 @@ fn normalize_lake_env_for_leap(
 fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<String>)> {
     let exe = std::env::current_exe().ok();
     let root = exe_root();
-    let patch = init_lean_patch_for_dir(workspace).unwrap_or_else(|e| fail(&e));
+    let in_workspace = has_lakefile(workspace);
+    let patch = if in_workspace {
+        init_lean_patch_for_dir(workspace).unwrap_or_else(|e| fail(&e))
+    } else {
+        resolve_lean_patch_for_dir(workspace).unwrap_or_else(|e| fail(&e))
+    };
     let caller_githash = caller_lean_githash(patch);
     let patch_toolchain = format!("leanprover/lean4:v{}", patch.version);
     let caller_toolchain = std::env::var("ELAN_TOOLCHAIN").unwrap_or_else(|_| patch_toolchain.clone());
-    let (mut vars, prefix) = if has_lakefile(workspace) {
+    let (mut vars, prefix) = if in_workspace {
         let ws = Workspace::new(workspace.to_path_buf());
         ws.allow(ProjectWork::None);
         let mut cfg = BuildCfg::new(LogStream::Other, opts);
@@ -12751,7 +12756,7 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
         let plan = ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
         (plan.env, ws.prefix)
     } else {
-        let prefix = try_toolchain_prefix()
+        let prefix = try_toolchain_prefix_for(patch.version)
             .unwrap_or_else(|_| root.clone().unwrap_or_else(|| workspace.to_path_buf()));
         let no_cache_override = opts.no_cache.then_some(true);
         let vars = crate::build::toml_workspace::base_lake_env(
@@ -12925,7 +12930,11 @@ fn plan_olean_search_path(plan: Option<&Plan>, prefix: Option<&Path>) -> Vec<Str
 }
 
 pub(crate) fn try_toolchain_prefix() -> Result<PathBuf, String> {
-    let active_name = toolchain_name();
+    try_toolchain_prefix_for(lean_rt::patches::active().version)
+}
+
+fn try_toolchain_prefix_for(version: &str) -> Result<PathBuf, String> {
+    let active_name = toolchain_name_for(version);
     if let Some(root) = exe_root() {
         let bundled = root.join("elan/toolchains").join(&active_name);
         if bundled.is_dir() {
@@ -12939,8 +12948,7 @@ pub(crate) fn try_toolchain_prefix() -> Result<PathBuf, String> {
         return Ok(prefix);
     }
     Err(format!(
-        "toolchain leanprover/lean4:v{} is not installed at {}",
-        lean_rt::patches::active().version,
+        "toolchain leanprover/lean4:v{version} is not installed at {}",
         prefix.display()
     ))
 }
@@ -15574,6 +15582,8 @@ mod tests {
 
     #[test]
     fn lean_shim_help_and_lake_env_dispatch() {
+        // Latch `active()` first so `lake env` outside a Lake workspace is tested even when `base() != newest()`.
+        let _ = lean_rt::patches::active();
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert_eq!(super::lean_main(&s(&["--help"])), 0);
         assert_eq!(super::lean_main(&s(&["-h"])), 0);
