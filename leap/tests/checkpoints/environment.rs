@@ -72,6 +72,44 @@ fn import_modules_is_the_environment_of_its_imports() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/import_modules_env.lean"))]);
 }
 
+/// A program that loads one of several modules that declare the same names has that one's constants, as with stock, whichever of the
+/// others the project has built, and those of each when it loads one after the other.
+#[test]
+fn import_modules_has_the_constants_of_its_own_imports() {
+    use std::fs;
+    let fixture = Project::temporary("import-modules-copies");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let dir = root.join("p");
+    fs::create_dir(&dir).unwrap();
+    let libs: String = ["A", "B", "C", "OfB"].map(|lib| format!("[[lean_lib]]\nname = \"{lib}\"\n")).concat();
+    for (file, text) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("lakefile.toml", &format!("name = \"p\"\n{libs}")),
+        ("A.lean", "def a := 1\ntheorem t : a = 1 := rfl\n"),
+        ("B.lean", "def a := 5\ntheorem t : a = 5 := rfl\n"),
+        ("C.lean", "theorem a : 2 = 2 := rfl\n"),
+        ("OfB.lean", "import B\ndef ofB := a\n"),
+        ("Load.lean", "import Lean\nopen Lean\ndef main (names : List String) : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
+            for name in names do\n    let env ← importModules #[{ module := name.toName }] {}\n    \
+            for c in [`a, `t, `ofB] do\n      let some info := env.find? c | IO.println s!\"{name} {c}: {env.contains c}\"\n      \
+            IO.println s!\"{name} {c}: {env.contains c} {info.isTheorem} {info.type} {info.value?.map toString}\"\n"),
+    ] { fs::write(dir.join(file), text).unwrap(); }
+    let run = |bin: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(bin);
+        command.env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache()).current_dir(&dir).args(args)
+            .env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_BUILD_LANES", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        let output = run_fixture_command(&mut command);
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    for bin in [&stock, &leap] { let built = run(bin, &["build", "A", "B", "C", "OfB"]); assert_eq!(built.0, Some(0), "{built:?}"); }
+    let loads = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Load.lean", "A", "B", "C", "OfB", "A"]);
+    let expected = loads(&stock);
+    assert!(expected.0 == Some(0) && expected.1.contains("B a: true false"), "{expected:?}");
+    assert_eq!(loads(&leap), expected);
+}
+
 /// An attribute's handler that adds a declaration under `Elab.async := false` gets the kernel's refusal as an exception
 /// at once, and the corrected declaration it adds next under the same name is the constant of the name, for importers
 /// too.
