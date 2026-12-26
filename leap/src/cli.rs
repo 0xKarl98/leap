@@ -14461,7 +14461,7 @@ fn format_setup_file_failures(
 mod tests {
     #[test]
     fn imports_choose_the_project_that_leans_search_finds() {
-        use crate::build::plan::{WorkspaceLayout, WorkspaceLib, WorkspacePkg};
+        use crate::build::plan::{GlobMeta, WorkspaceLayout, WorkspaceLib, WorkspacePkg};
         use std::path::{Path, PathBuf};
         // The workspace of the packages, each with its directory for `.olean` files and its libraries.
         let layout = |packages: &[(&str, &[&str])]| WorkspaceLayout {
@@ -14469,7 +14469,8 @@ mod tests {
                 key_name: (*dir).to_owned(), dir: PathBuf::from(dir), lean_lib_dir: format!("{dir}/lib"), ir_dir: format!("{dir}/ir"),
             }).collect(),
             libraries: packages.iter().flat_map(|(dir, libs)| libs.iter().map(move |lib| WorkspaceLib {
-                pkg_key_name: (*dir).to_owned(), src_dir: PathBuf::from(dir), roots: vec![(*lib).to_owned()], globs: Vec::new(), should_precompile_imports: false,
+                pkg_key_name: (*dir).to_owned(), src_dir: PathBuf::from(dir), roots: vec![(*lib).to_owned()], should_precompile_imports: false,
+                globs: vec![GlobMeta { kind: "one".to_owned(), name: (*lib).to_owned() }],
             })).collect(),
             exe_roots: Vec::new(),
         };
