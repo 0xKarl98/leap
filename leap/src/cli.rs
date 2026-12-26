@@ -7210,30 +7210,32 @@ impl Workspace {
     /// user's cache had one, `Missing` when none was there. An archive with an artifact of another module, or an entry
     /// under another key, is refused, with a warning.
     fn admit_archives(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>,
-        downloads: impl IntoIterator<Item = (String, crate::build::dependency_cache::Fetched)>, cfg: BuildCfg) -> crate::build::dependency_cache::Got
+        downloads: Downloads, cfg: BuildCfg) -> crate::build::dependency_cache::Got
     {
         use crate::build::dependency_cache::{Fetched, Got};
         let cache = crate::elab::lean_meta::cache_dir();
         let mut got = Got::Missing;
-        for (package, fetched) in downloads {
+        // The packages' default targets' plan, with their native libraries built, when the workspace's plan lacks modules
+        // that an archive holds: one of all packages but the top one, as Lake takes a while to make each, and the top one's.
+        let (mut whole_others, mut whole_top) = (None, None);
+        for (package, fetched) in downloads.threads.into_iter().map(|d| d.join().expect("a download")) {
             match fetched {
                 Fetched::Staged(mut staged) => {
-                    // The package's default targets' plan, with its native libraries built, when the workspace's plan
-                    // lacks modules the archive holds.
-                    let mut whole = None;
+                    let alone = std::slice::from_ref(&package);
+                    let (packages, whole) = if downloads.others.contains(&package) { (downloads.others.as_slice(), &mut whole_others) } else { (alone, &mut whole_top) };
                     let admitted = (|| -> Result<Got, String> {
                         let own_modules = |plan: &Plan| -> std::collections::HashSet<String> {
                             plan.dependencies().iter().filter(|m| m.package.as_deref() == Some(package.as_str())).map(|m| m.name.clone()).collect()
                         };
                         let mut own = own_modules(plan);
                         if staged.modules().any(|m| !own.contains(m)) {
-                            let (all, _) = whole.get_or_insert_with(|| self.package_plan(&package, cfg));
+                            let (all, _) = whole.get_or_insert_with(|| self.packages_plan(packages, cfg));
                             own.extend(own_modules(all));
                         }
                         staged.admit_artifacts(&cache, |m| own.contains(m))?;
                         // A staging of the derived pack alone holds no entries to compute keys for.
                         let keys = if staged.index_keys().is_empty() { Default::default() } else {
-                            self.package_index_keys(plan, native_keys, &package, &staged, &mut whole, cfg)
+                            self.package_index_keys(plan, native_keys, &package, &staged, || whole.get_or_insert_with(|| self.packages_plan(packages, cfg)))
                         };
                         let got = staged.admit(&cache, &keys)?;
                         // What the build derived from the dependency set, of the top package, once the package is admitted:
@@ -7352,11 +7354,10 @@ impl Workspace {
     /// this workspace computes for the package's own modules, from their sources, settings and imports, the imports of
     /// other packages as the user's cache has them and the package's own as the archive's entries resolve them. The
     /// modules are the workspace's of the package, and when the archive holds more of them, those of its default
-    /// targets (`@PACKAGE`): `whole`, their plan and native fingerprints ([`Workspace::package_plan`]), made when first
-    /// needed.
-    fn package_index_keys(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, package: &str,
-        staged: &crate::build::dependency_cache::Staged, whole: &mut Option<(Plan, std::collections::HashMap<String, String>)>,
-        cfg: BuildCfg) -> std::collections::HashSet<crate::artifact::Hash>
+    /// targets (`@PACKAGE`): `whole` gives a plan that has them, and its native fingerprints ([`Workspace::packages_plan`]).
+    fn package_index_keys<'a>(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, package: &str,
+        staged: &crate::build::dependency_cache::Staged, whole: impl FnOnce() -> &'a mut (Plan, std::collections::HashMap<String, String>))
+        -> std::collections::HashSet<crate::artifact::Hash>
     {
         let keys_of = |plan: &Plan, native_keys: &std::collections::HashMap<String, String>| -> std::collections::HashSet<crate::artifact::Hash> {
             let closure = self.package_closure(plan, package);
@@ -7372,16 +7373,16 @@ impl Workspace {
         };
         let mut keys = keys_of(plan, native_keys);
         if staged.index_keys().iter().any(|key| !keys.contains(key)) {
-            let (all, all_native_keys) = whole.get_or_insert_with(|| self.package_plan(package, cfg));
+            let (all, all_native_keys) = whole();
             keys.extend(keys_of(all, all_native_keys));
         }
         keys
     }
 
-    /// The plan of the dependency package `package`'s default targets (`@PACKAGE`), with the native libraries its
-    /// modules take built, and its native fingerprints, which its modules' keys take.
-    fn package_plan(&self, package: &str, cfg: BuildCfg) -> (Plan, std::collections::HashMap<String, String>) {
-        let mut all = self.plan(&[format!("@{package}")], cfg);
+    /// The plan of the dependency packages' (`packages`) default targets (`@PACKAGE`), with the native libraries their
+    /// modules take built, and its native fingerprints, which the modules' keys take.
+    fn packages_plan(&self, packages: &[String], cfg: BuildCfg) -> (Plan, std::collections::HashMap<String, String>) {
+        let mut all = self.plan(&packages.iter().map(|p| format!("@{p}")).collect::<Vec<_>>(), cfg);
         let modules: rustc_hash::FxHashSet<String> = all.dependencies().into_iter().map(|m| m.name.clone()).collect();
         all.natives.retain(|n| n.modules.iter().any(|m| modules.contains(m)));
         self.natives(&all, cfg);
@@ -8391,6 +8392,12 @@ impl Workspace {
     }
 }
 
+/// Archives while they download ([`download_archives`]): each package's on a thread of its own, in order, and the packages besides the top one.
+struct Downloads {
+    others: Vec<String>,
+    threads: Vec<std::thread::JoinHandle<(String, crate::build::dependency_cache::Fetched)>>,
+}
+
 /// The archives of the workspace's dependency packages (`keys`, [`Workspace::archive_keys`]) downloaded and checked, not
 /// yet in the user's cache ([`Workspace::admit_archives`]): a package whose download fails, with a warning, as missing.
 /// The other packages' archives, small beside the top package's, download first, at once, with the top package's
@@ -8400,17 +8407,16 @@ impl Workspace {
 /// `keys`, each as it ends, so that the archives that came first are admitted while the others still download.
 /// The top package's download also brings what its build derived from the dependency set, for a workspace of the
 /// dependency modules `graph`.
-fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, cfg: BuildCfg)
-    -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)>
-{
+fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, cfg: BuildCfg) -> Downloads {
     use crate::build::dependency_cache::Fetched;
     // A run that caches apart from the read-only home cache takes cached modules from the home cache alone: an archive
     // unpacked into its own cache would never be read.
     let home = crate::elab::lean_meta::cache_base_dir();
-    let others = keys.iter().filter(|(_, _, top)| !top).count();
+    let other_packages: Vec<String> = keys.iter().filter(|(_, _, top)| !top).map(|(p, ..)| p.clone()).collect();
+    let others = other_packages.len();
     let (ended, others_ended) = std::sync::mpsc::channel::<()>();
     let mut others_ended = Some(others_ended);
-    let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = keys.into_iter().map(|(package, key, top)| {
+    let threads = keys.into_iter().map(|(package, key, top)| {
         let home = home.clone();
         let ended = (!top).then(|| ended.clone());
         let others_ended = top.then(|| others_ended.take().expect("one top package"));
@@ -8436,7 +8442,7 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
         })
     }).collect();
     drop(ended);
-    downloads.into_iter().map(|d| d.join().expect("a download"))
+    Downloads { others: other_packages, threads }
 }
 
 /// The workspace's dependency modules, of its plan `plan`, in order, each with its imports among them.
