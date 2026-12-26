@@ -48,11 +48,15 @@ impl WideReads {
 
     pub(super) fn step(&mut self, usage: &Usage, budget: &mut Budget) -> Result<bool, Error> {
         budget.check_cancel()?;
+        Ok(self.debit(usage))
+    }
+
+    pub(super) fn debit(&mut self, usage: &Usage) -> bool {
         if !self.available(usage) {
-            return Ok(false);
+            return false;
         }
         self.steps += 1;
-        Ok(true)
+        true
     }
 
     pub(super) fn get(&self, e: Expr) -> Option<u64> {

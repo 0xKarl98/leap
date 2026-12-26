@@ -3630,7 +3630,11 @@ impl<'a> Engine<'a> {
         if !complete && self.wide_inference && node.len > 128 && !self.in_region()
             && self.first_trial_env == NONE && self.probe.is_none() {
             let frame = if node.is_cons() { node.base_env() } else { env };
-            if self.s.wide.is_some() && self.wide_step()? && self.is_wide_frame(frame) {
+            // One bounded frame hash and lookup. Charge the work without
+            // introducing a cancellation poll in the shared key selector.
+            if let Some(wide) = &mut self.s.wide
+                && wide.debit(&self.s.support) && self.is_wide_frame(frame)
+            {
                 return Ok(env);
             }
         }

@@ -112,6 +112,39 @@ mod tests {
     }
 
     #[test]
+    fn identity_key_spends_one_step_without_polling() {
+        use crate::env::Environment;
+        use crate::nbe::{Engine, Store, ROOT};
+        use crate::term::{Node, Terms};
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let environment = Environment::new();
+        let mut t = Terms::new();
+        let prop = t.node(Node::Sort(0));
+        let far = t.node(Node::Bound(128));
+        let e = t.node(Node::App(far, far));
+        t.freeze();
+        let mut en = Engine::new(
+            crate::limits::Config::DEFAULT, t, None, &environment,
+            &crate::synthetic::Context::LIVE, Store::default(), vec![], false, false,
+        );
+        en.enable_wide_inference();
+        let v = en.eval(ROOT, prop).unwrap();
+        let x = en.fresh(0, v);
+        let env = (0..128).fold(ROOT, |env, _| en.extend(env, v));
+        let env = en.extend(env, x);
+        let frame = en.wide_key(env, e).unwrap();
+        assert_ne!(frame, env);
+        en.s.wide.as_mut().unwrap().steps = STEPS - 1;
+        en.start_attempt(Budget::from(with_limits(0, 0, &STOP, Limits::declaring)));
+        assert_eq!(en.fast_key_env(frame, e), Ok(frame));
+        assert_eq!(en.s.wide.as_ref().unwrap().steps, STEPS);
+        assert_ne!(en.fast_key_env(frame, e).unwrap(), frame);
+        assert!(!en.budget.spent());
+        assert!(en.wide_step().is_err());
+        assert!(en.budget.spent());
+    }
+
+    #[test]
     fn exhausted_scan_allowance_falls_through_to_guarded_inference() {
         use crate::env::Environment;
         use crate::nbe::{Engine, Store, ROOT};

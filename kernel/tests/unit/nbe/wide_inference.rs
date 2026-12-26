@@ -78,6 +78,8 @@ fn wide_support_is_charged_through_retry_and_dropped_at_the_job_boundary() {
         false,
         false,
     );
+    retry.enable_wide_inference();
+    assert_eq!(retry.wide_remaining, 0);
     retry.start_attempt(crate::limits::Budget::fixed(1));
     assert_eq!(retry.region_at, usize::MAX);
     assert_eq!(retry.s.wide.as_ref().unwrap().get(e), Some(0));
