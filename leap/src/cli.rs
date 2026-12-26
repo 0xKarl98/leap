@@ -12791,13 +12791,12 @@ struct LspProject {
 fn lsp_project(
     file: &Path, client_dir: &Path, lake_mode: bool, imports: &[String], base: &Path, on_progress: &mut dyn FnMut(&str),
 ) -> Result<Option<LspProject>, String> {
-    let canonical = |dir: PathBuf| std::fs::canonicalize(&dir).unwrap_or(dir);
     let own = find_lake_workspace(file)
         .or_else(|| if lake_mode { find_lake_workspace(client_dir) } else { None })
         .or_else(|| std::env::current_dir().ok().filter(|dir| has_lakefile(dir)));
     let lean_path = std::env::var("LEAN_PATH").unwrap_or_default();
-    let listed: Vec<PathBuf> = lean_path.split(':').filter(|dir| !dir.is_empty()).map(|dir| canonical(clean_lexical_path(Path::new(dir)))).collect();
-    let root = own.clone().map(|dir| canonical(clean_lexical_path(&dir)));
+    let listed: Vec<PathBuf> = lean_path.split(':').filter(|dir| !dir.is_empty()).map(|dir| real_path(Path::new(dir))).collect();
+    let root = own.clone().map(|dir| real_path(&dir));
     if own.is_some() && listed.iter().all(|dir| root.as_ref().is_some_and(|root| dir.starts_with(root))) {
         return Ok(own.map(|dir| LspProject { imports: dir.clone(), configures: Some(dir) }));
     }
@@ -12816,7 +12815,7 @@ fn lsp_project(
     // them or beside it.
     for dir in listed.iter().rev() {
         let mut around: Vec<&Path> = dir.ancestors().filter(|dir| has_lakefile(dir)).collect();
-        while !layouts.iter().any(|(_, layout)| layout.packages.iter().any(|p| canonical(PathBuf::from(&p.lean_lib_dir)) == *dir))
+        while !layouts.iter().any(|(_, layout)| layout.packages.iter().any(|p| real_path(Path::new(&p.lean_lib_dir)) == *dir))
             && let Some(project) = around.pop()
         {
             open(project, &mut layouts);
@@ -12832,12 +12831,27 @@ fn lsp_project(
     })
 }
 
+/// `path` without symbolic links and `..`, also when only its first directories exist: a project that leap alone built has
+/// none for `.olean` files.
+fn real_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    for dir in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        let Some(name) = dir.file_name() else { break };
+        rest.push(name.to_owned());
+    }
+    path
+}
+
 /// The project among `layouts` in which Lake finds each of `imports` where Lean's search does: in the project `own`, or
 /// else in the first directory of `listed` (`LEAN_PATH`) with its top-level name. None when the search finds none of them.
 fn project_of_imports<'a>(
     imports: &[&str], own: Option<&Path>, listed: &[PathBuf], layouts: &'a [(PathBuf, crate::build::plan::WorkspaceLayout)],
 ) -> Result<Option<&'a Path>, String> {
-    let canonical = |dir: &str| std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+    let canonical = |dir: &str| real_path(Path::new(dir));
     let own = own.and_then(|own| layouts.iter().find(|(dir, _)| dir == own));
     let found: Vec<(&str, PathBuf)> = imports.iter().filter_map(|&import| {
         let dir = own.and_then(|(_, layout)| layout.module_lean_lib_dir(import)).map(canonical).or_else(|| {
@@ -14459,6 +14473,17 @@ fn format_setup_file_failures(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_real_path_can_end_in_directories_that_are_not_there() {
+        let root = super::TempDir::new("leap-real-path");
+        let at = std::fs::canonicalize(root.path()).unwrap();
+        for dir in ["a", "b"] { std::fs::create_dir(at.join(dir)).unwrap(); }
+        std::os::unix::fs::symlink(at.join("a"), at.join("link")).unwrap();
+        assert_eq!(super::real_path(&at.join("b/../a/lib/lean")), at.join("a/lib/lean"));
+        assert_eq!(super::real_path(&at.join("link/./lib")), at.join("a/lib"));
+        assert_eq!(super::real_path(&at.join("a")), at.join("a"));
+    }
+
     #[test]
     fn imports_choose_the_project_that_leans_search_finds() {
         use crate::build::plan::{GlobMeta, WorkspaceLayout, WorkspaceLib, WorkspacePkg};

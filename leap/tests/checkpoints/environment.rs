@@ -8480,5 +8480,7 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
     assert_eq!(stock.remove(two).unwrap(), ["49"]);
     let refused = leap.remove(two).unwrap();
     assert!(refused.len() == 1 && refused[0].contains("several Lake projects") && refused[0].contains("`OnlyB` from ROOT/b/"), "{refused:?}");
-    assert_eq!(leap, stock);
+    assert_eq!(leap.len(), stock.len());
+    let differ: Vec<_> = stock.iter().filter(|(case, messages)| leap.get(*case) != Some(messages)).map(|(case, messages)| (case, messages, leap.get(case))).collect();
+    assert!(differ.is_empty(), "the case, stock's messages and leap's: {differ:#?}");
 }
