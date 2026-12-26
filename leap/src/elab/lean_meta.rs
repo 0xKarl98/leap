@@ -8553,9 +8553,12 @@ impl<C: Core> Elab<C> {
         }
         // A realization adopted from an imported module's hidden copy keeps that module in
         // `module_of`, so `is_imported_const` stays true even though this module bound it locally.
-        let adopted = self.m.installed_modules().is_some_and(|ms| {
-            self.m.env().index_of(n).is_some_and(|i| ms.has_adopted(i))
-        });
+        // Read the active engine's `modules` (not `installed_modules()`), since forked engines
+        // (`isolated_scope`, `with_command_context`) record adoptions in their own clone.
+        let adopted = {
+            let m = &*self.m.engine();
+            m.modules.as_ref().is_some_and(|ms| m.loaded_copy(n).is_some_and(|i| ms.has_adopted(i)))
+        };
         if (self.is_imported_const(n) && !adopted) || !Meta::<C>::loaded() {
             return false;
         }

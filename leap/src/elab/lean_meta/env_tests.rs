@@ -1424,6 +1424,77 @@ fn adopted_realization_replays_after_core_state_rollback() {
 
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn adopted_realization_replays_in_forked_engine() {
+    use crate::modules::{Exported, Modules};
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        super::super::set_imports(&["Init".into()]);
+        let mut meta_env = crate::meta::Meta::new(Store::empty(), Env::new(vec![]), Info::default());
+        let prop = meta_env.st.prop();
+        let dep_mod = meta_env.st.names.of("AdoptedForkRollback.Dep");
+        let cur_mod = meta_env.st.names.of("AdoptedForkRollback.Cur");
+        let owner = meta_env.st.names.of("AdoptedForkRollback.f");
+        let key = meta_env.st.names.of("AdoptedForkRollback.f.congr_simp");
+
+        let mut modules = Modules::empty();
+        let dep_id = modules.add_module(dep_mod, &[], true);
+        let _cur_id = modules.add_module(cur_mod, &[(dep_id, true, false, false)], true);
+        meta_env.modules = Some(modules);
+
+        meta_env.enter_module(dep_mod);
+        meta_env.add_const(Const { name: owner, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false }, Exported::AsIs);
+        meta_env.add_const(
+            Const { name: key, lparams: vec![], ty: prop, kind: Kind::Thm { value: prop.into(), all: crate::env::Block::Alone }, unsafe_: false },
+            Exported::Absent,
+        );
+
+        meta_env.enter_module(cur_mod);
+        // Fork into an isolated realization engine: `installed_modules()` stays the parent's `Modules`,
+        // while `adopt_const` writes the fork's cloned `self.modules`.
+        let saved = meta_env.realization_environment(false);
+        let inner_core = meta_env.fork_realization(&saved);
+        let mut inner = Elab::new(inner_core);
+        inner.module = cur_mod;
+        inner.module_file = true;
+        inner.in_file = true;
+        inner.aux_name_idx = 1;
+        let slot = inner.m.loaded_copy(key).expect("dep slot loaded");
+        assert!(inner.m.find(key).is_none());
+        assert!(inner.is_imported_const(key));
+
+        let mut meta = super::super::Meta::enter(&mut inner).expect("meta layer");
+        let rt = &mut meta.rt;
+        let env0 = environment(rt, cur_mod).unwrap().ref_handle().to_owned();
+        let core_ref = super::super::metam::testing::core_state(rt, env0.clone());
+        let saved_core = rt.host.replace_core_state(Some(core_ref.clone()));
+
+        // Realizing `key` inside the fork sets `has_adopted` on the fork's `modules`, NOT `installed_modules()`.
+        rt.elab().realize_const(owner, key, |me| {
+            let ty = me.m.st().prop();
+            let c = Const { name: key, lparams: vec![], ty, kind: Kind::Thm { value: ty.into(), all: crate::env::Block::Alone }, unsafe_: false };
+            me.add_realized_const(owner, c)
+        }).unwrap();
+        assert!(!rt.elab().m.installed_modules().unwrap().has_adopted(slot));
+        assert!(rt.elab().m.modules.as_ref().unwrap().has_adopted(slot));
+        assert!(rt.elab().contains_on_branch(key));
+
+        // Rolling back `Core.State.env` must still hide the adopted realization inside the fork.
+        update_state_environment(rt, core_ref.borrow(), |_, _| env0.clone()).unwrap();
+        assert!(core_ref.borrow().with_value(rt, |st| hidden(rt, super::Env::lean(st.env()), key)));
+        assert!(!rt.elab().contains_on_branch(key));
+
+        // Second realization replays `key` into `core_ref` without re-running the closure.
+        rt.elab().realize_const(owner, key, |_| panic!("forked adopted rollback replay must not re-run closure")).unwrap();
+        assert!(!core_ref.borrow().with_value(rt, |st| hidden(rt, super::Env::lean(st.env()), key)));
+        assert!(rt.elab().contains_on_branch(key));
+
+        rt.host.replace_core_state(saved_core);
+        drop(meta);
+        meta_env.restore_realization(inner.m);
+    }).unwrap().join().unwrap();
+}
+
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn ignored_and_spec_cache_extension_names_are_registered() {
     std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
         type Native = crate::meta::Meta;
