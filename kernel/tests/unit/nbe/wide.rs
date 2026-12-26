@@ -2,6 +2,35 @@ mod tests {
     use super::*;
     use crate::limits::{Budget, Limits, with_limits};
 
+    // Check the allocation model whenever the toolchain or hashbrown changes.
+    // The global entry budget is shared across leaves, none larger than 512.
+    #[test]
+    fn support_charges_cover_growth_and_replacement() {
+        let block = Vec::<Step>::with_capacity(BLOCK);
+        assert_eq!(block.capacity(), BLOCK);
+        let links = 2 * size_of::<usize>();
+        assert_eq!(Pending::bytes(), size_of_val(&block) + links + BLOCK * size_of::<Step>());
+        let per_key = (1..=512).map(|n| bytes(n).div_ceil(n)).max().unwrap();
+        let split = size_of::<[Words; 16]>() + 512 * per_key + bytes(512);
+        assert!(ADMIT + split <= 512 << 20);
+        assert!(ADMIT + Pending::bytes() <= 512 << 20);
+        for replace in [false, true] {
+            let mut map = FxHashMap::default();
+            let mut usage = Usage::default();
+            for key in 0..512 {
+                put(&mut map, key, key, &mut usage);
+                if replace {
+                    put(&mut map, key, !key, &mut usage);
+                }
+                let cap = map.capacity();
+                let buckets = (cap + cap / 7).next_power_of_two();
+                assert_eq!(cap, buckets - (buckets / 8).max(1));
+                assert_eq!(usage.live, bytes(map.len()));
+                assert!(usage.live >= buckets * (size_of::<(u64, u64)>() + 1) + 16);
+            }
+        }
+    }
+
     #[test]
     fn frame_and_mask_routes_are_separate_and_charged() {
         let mut usage = Usage::default();
@@ -55,7 +84,7 @@ mod tests {
                 Words::Branch(children) => {
                     size_of::<[Words; 16]>() + children.iter().map(allocated).sum::<usize>()
                 }
-                Words::Leaf(m) => bytes(m.capacity()),
+                Words::Leaf(m) => bytes(m.len()),
             }
         }
         assert_eq!(usage.live, size_of::<WideReads>() + allocated(&wide.words));

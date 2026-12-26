@@ -147,7 +147,7 @@ impl Words {
                     };
                     put(dest, k, v, usage);
                 }
-                usage.live -= bytes(map.capacity());
+                usage.live -= bytes(map.len());
                 *node = Words::Branch(children);
             }
             let Words::Branch(children) = node else { unreachable!() };
@@ -174,21 +174,24 @@ fn route(key: u64) -> u64 {
     key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-fn bytes(cap: usize) -> usize {
-    if cap == 0 {
+// A leaf starts empty, never removes a key and splits at 512 entries.
+// Reserve for one more key: hashbrown can grow a full table even on a
+// replacement. Four buckets hold three entries, then the load is 7/8.
+// Include the control byte per bucket and the trailing control group.
+fn bytes(len: usize) -> usize {
+    if len == 0 {
         0
     } else {
-        (cap + cap / 7).next_power_of_two() * (size_of::<(u64, u64)>() + 1) + 16
+        (len + len / 7 + 2).next_power_of_two() * (size_of::<(u64, u64)>() + 1) + 16
     }
 }
 
 fn put(map: &mut FxHashMap<u64, u64>, key: u64, value: u64, usage: &mut Usage) {
-    let before = map.capacity();
+    let before = map.len();
     map.insert(key, value);
-    if map.capacity() != before {
-        usage.add(bytes(map.capacity()));
-        usage.live -= bytes(before);
-    }
+    // Count both allocations at the peak even when the length is unchanged.
+    usage.add(bytes(map.len()));
+    usage.live -= bytes(before);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -207,7 +210,7 @@ impl Pending {
     pub(super) fn push(&mut self, step: Step, usage: &mut Usage) {
         if self.0.back().is_none_or(|v| v.len() == BLOCK) {
             let v = Vec::with_capacity(BLOCK);
-            usage.add(Self::bytes(&v));
+            usage.add(Self::bytes());
             self.0.push_back(v);
         }
         self.0.back_mut().unwrap().push(step);
@@ -215,7 +218,8 @@ impl Pending {
 
     pub(super) fn pop(&mut self, usage: &mut Usage) -> Option<Step> {
         if self.0.back()?.is_empty() {
-            usage.live -= Self::bytes(&self.0.pop_back().unwrap());
+            self.0.pop_back().unwrap();
+            usage.live -= Self::bytes();
         }
         match self.0.back_mut() {
             Some(block) => block.pop(),
@@ -224,13 +228,13 @@ impl Pending {
     }
 
     pub(super) fn release(self, usage: &mut Usage) {
-        for block in self.0 {
-            usage.live -= Self::bytes(&block);
+        for _ in self.0 {
+            usage.live -= Self::bytes();
         }
     }
 
-    fn bytes(v: &Vec<Step>) -> usize {
-        size_of::<Vec<Step>>() + 2 * size_of::<usize>() + v.capacity() * size_of::<Step>()
+    fn bytes() -> usize {
+        size_of::<Vec<Step>>() + 2 * size_of::<usize>() + BLOCK * size_of::<Step>()
     }
 }
 
