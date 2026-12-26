@@ -11,7 +11,7 @@ def main (args : List String) : IO UInt32 := do
   if args == ["killed"] then
     let _ ← IO.Process.output { cmd := "sh", args := #["-c", "kill -KILL $PPID"] }
   if args == ["descriptors"] then
-    let child ← IO.Process.output { cmd := "sh", args := #["-c", "ls -l /proc/$$/fd | sed -n 's/.* \\([0-9]*\\) -> .*/\\1/p'"] }
+    let child ← IO.Process.output { cmd := "sh", args := #["-c", r#"for f in /proc/$$/fd/*; do if test -L "$f"; then echo "${f##*/}"; fi; done"#] }
     IO.print child.stdout
   answer (← IO.getStdin) (← IO.getStdout)
   if args.isEmpty then
