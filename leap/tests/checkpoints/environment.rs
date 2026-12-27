@@ -9409,3 +9409,41 @@ fn lsp_files_opened_together_each_open_over_their_own_imports() {
     let leap_manifest = fs::read_to_string(root.join("leap/lake-manifest.json")).expect("leap wrote lake-manifest.json");
     assert!(serde_json::from_str::<serde_json::Value>(&leap_manifest).is_ok(), "invalid leap manifest: {leap_manifest}");
 }
+
+/// `leap build` takes Lake's builds from the directory that each package configures (#1131): the project's here, and that of a
+/// package beside it.
+#[test]
+fn lake_builds_are_taken_from_each_packages_directory() {
+    use std::fs;
+    let fixture = Project::temporary("lake_builds_custom_directories");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lake = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let run = |command: &mut Command| -> String {
+        let out = run_fixture_command(command.current_dir(root.join("app")).arg("build").env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1")
+            .env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{command:?}:\n{text}");
+        text
+    };
+    for (package, options, library, text) in [
+        ("app", "buildDir = \"artifacts\"\nleanLibDir = \"oleans\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n", "App", "import Dep\ndef app := dep + 1\n"),
+        ("dep", "buildDir = \"out\"\n", "Dep", "def dep := 1\n"),
+    ] {
+        let dir = root.join(package);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+        fs::write(dir.join("lakefile.toml"), format!("name = \"{package}\"\ndefaultTargets = [\"{library}\"]\n{options}[[lean_lib]]\nname = \"{library}\"\n")).unwrap();
+        fs::write(dir.join(format!("{library}.lean")), text).unwrap();
+    }
+    run(&mut Command::new(&lake));
+    assert!(root.join("app/artifacts/oleans/App.olean").is_file() && root.join("dep/out/lib/lean/Dep.olean").is_file());
+    let leap_build = || run(Command::new(&leap).env("HOME", &leap_home).env("LEAP_BUILD_CACHE", root.join("cache")));
+    let taken = |text: &str, modules: &str| text.contains(&format!("{modules} from stock .olean files"));
+    let first = leap_build();
+    assert!(taken(&first, "2 modules"), "{first}");
+    // A source that changed since is built.
+    fs::write(root.join("app/App.lean"), "import Dep\ndef app := dep + 2\n").unwrap();
+    let edited = leap_build();
+    assert!(edited.contains("Built App") && !edited.contains("from stock .olean files"), "{edited}");
+}
