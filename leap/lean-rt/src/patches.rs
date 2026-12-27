@@ -19,6 +19,32 @@ pub struct LeanPatch {
     pub openssl_version: u64,
 }
 
+impl LeanPatch {
+    /// `Lean.versionString` for this patch (`Init/Meta/Defs.lean`).
+    pub fn version_string(&self) -> String {
+        if !self.special_desc.is_empty() || self.is_release {
+            self.version.to_owned()
+        } else {
+            format!("{}, commit {}", self.version, self.githash)
+        }
+    }
+
+    /// `Lean.toolchain` for this patch (`Init/Meta/Defs.lean`).
+    pub fn toolchain(&self) -> String {
+        if !self.special_desc.is_empty() {
+            if self.is_release {
+                format!("leanprover/lean4:v{}", self.version)
+            } else {
+                format!("leanprover/lean4:{}", self.special_desc)
+            }
+        } else if self.is_release {
+            format!("leanprover/lean4:v{}", self.version)
+        } else {
+            String::new()
+        }
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/lean_patches.rs"));
 
 /// Sentinel meaning [`ACTIVE`] has not been read or set yet.
@@ -126,5 +152,25 @@ mod tests {
             assert_eq!(latch_version(&read_first, base().version).unwrap(), base());
             assert!(latch_version(&read_first, newest().version).is_err());
         }
+    }
+
+    #[test]
+    fn patch_version_string_and_toolchain_match_lean_defs() {
+        let gh = "0123456789abcdef0123456789abcdef01234567";
+        let rel = LeanPatch { version: "4.37.0", patch: 0, is_release: true, special_desc: "", githash: gh, openssl_version: 0 };
+        assert_eq!(rel.version_string(), "4.37.0");
+        assert_eq!(rel.toolchain(), "leanprover/lean4:v4.37.0");
+
+        let rc = LeanPatch { version: "4.38.0-rc2", patch: 0, is_release: true, special_desc: "rc2", githash: gh, openssl_version: 0 };
+        assert_eq!(rc.version_string(), "4.38.0-rc2");
+        assert_eq!(rc.toolchain(), "leanprover/lean4:v4.38.0-rc2");
+
+        let nightly = LeanPatch { version: "4.38.0-nightly-2026-01-01", patch: 0, is_release: false, special_desc: "nightly-2026-01-01", githash: gh, openssl_version: 0 };
+        assert_eq!(nightly.version_string(), "4.38.0-nightly-2026-01-01");
+        assert_eq!(nightly.toolchain(), "leanprover/lean4:nightly-2026-01-01");
+
+        let dev = LeanPatch { version: "4.37.0", patch: 0, is_release: false, special_desc: "", githash: gh, openssl_version: 0 };
+        assert_eq!(dev.version_string(), format!("4.37.0, commit {gh}"));
+        assert_eq!(dev.toolchain(), "");
     }
 }

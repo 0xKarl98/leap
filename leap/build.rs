@@ -197,6 +197,7 @@ fn lean_version(file: &std::path::Path) -> String {
     let parts: Vec<&str> = numeric.split('.').collect();
     assert!(parts.len() == 3 && parts.iter().all(|p| p.parse::<u64>().is_ok()), "{}: not a Lean release X.Y.Z[-special]: {version}", file.display());
     let elan = format!("leanprover--lean4---v{version}");
+    println!("cargo:rerun-if-env-changed=ELAN_HOME");
     let elan_home = std::env::var_os("ELAN_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join(".elan"));

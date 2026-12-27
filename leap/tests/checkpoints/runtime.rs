@@ -1645,23 +1645,7 @@ def main : IO Unit :=
     assert!(combined.contains(base.version) && combined.contains(newest.version), "error should list supported patches: {combined}");
 
     let expected_identity = |patch: &lean_rt::patches::LeanPatch| -> (String, String) {
-        let ver_str = if !patch.special_desc.is_empty() || patch.is_release {
-            patch.version.to_owned()
-        } else {
-            format!("{}, commit {}", patch.version, patch.githash)
-        };
-        let tc = if !patch.special_desc.is_empty() {
-            if patch.is_release {
-                format!("leanprover/lean4:v{}", patch.version)
-            } else {
-                format!("leanprover/lean4:{}", patch.special_desc)
-            }
-        } else if patch.is_release {
-            format!("leanprover/lean4:v{}", patch.version)
-        } else {
-            String::new()
-        };
-        (ver_str, tc)
+        (patch.version_string(), patch.toolchain())
     };
 
     // Build base, then newest, then default in the SAME shared HOME user cache: each gets its own identity.
