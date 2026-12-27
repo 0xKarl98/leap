@@ -5734,23 +5734,35 @@ fn requests(
                     None
                 };
                 tentative.layer(kernel, |kernel| {
-                    if let Some(budget) = uniform_budget
-                        && let DirectOutcome::Accepted = try_check_wire_direct(kernel, &bytes, budget, endpoint.id.slot, module.name(), true)?
-                    {
-                        return Ok(Vec::new());
-                    }
+                    let initial_refusal = if let Some(budget) = uniform_budget {
+                        let expected_decls = (!budgets.is_empty()).then_some(budgets.len());
+                        match try_check_wire_direct(kernel, &bytes, budget, expected_decls, endpoint.id.slot, module.name(), true)? {
+                            DirectOutcome::Accepted => return Ok(Vec::new()),
+                            DirectOutcome::Fallback => None,
+                            DirectOutcome::Refused { decl_count, message, report } => {
+                                Some((decl_count == 1).then_some((message, report)))
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let cs = decode(&mut store, &bytes);
                     drop(bytes);
                     let st = store.as_mut().unwrap();
                     let _running = super::running::begin(endpoint.id.slot, module.name(), cs.iter(), &st.names);
-                    check_recovering(kernel, st, &cs.iter().collect::<Vec<_>>(), &budgets)
+                    check_recovering_with(kernel, st, &cs.iter().collect::<Vec<_>>(), &budgets, initial_refusal)
                         .map(|refused| if refused.is_empty() { Vec::new() } else { bincode::serialize(&refused).expect("serialize refusals") })
                 })
             }
             Request::CheckStrict(bytes, budget) => {
                 tentative.layer(kernel, |kernel| {
-                    if let DirectOutcome::Accepted = try_check_wire_direct(kernel, &bytes, budget, endpoint.id.slot, module.name(), true)? {
-                        return Ok(Vec::new());
+                    match try_check_wire_direct(kernel, &bytes, budget, None, endpoint.id.slot, module.name(), true)? {
+                        DirectOutcome::Accepted => return Ok(Vec::new()),
+                        DirectOutcome::Refused { message, report, .. } => {
+                            kernel.to.diagnostic = report.map(Diagnostic::Refused);
+                            return Err(message);
+                        }
+                        DirectOutcome::Fallback => {}
                     }
                     let cs = decode(&mut store, &bytes);
                     drop(bytes);
@@ -5762,10 +5774,15 @@ fn requests(
             }
             Request::Tentative(bytes, mutual, budget) => {
                 tentative.layer(kernel, |kernel| {
-                    if mutual.is_none() && budget.prefix.is_empty()
-                        && let DirectOutcome::Accepted = try_check_wire_direct(kernel, &bytes, budget.candidates, endpoint.id.slot, module.name(), true)?
-                    {
-                        return Ok(Vec::new());
+                    if mutual.is_none() && budget.prefix.is_empty() {
+                        match try_check_wire_direct(kernel, &bytes, budget.candidates, None, endpoint.id.slot, module.name(), true)? {
+                            DirectOutcome::Accepted => return Ok(Vec::new()),
+                            DirectOutcome::Refused { message, report, .. } => {
+                                kernel.to.diagnostic = report.map(Diagnostic::Refused);
+                                return Err(message);
+                            }
+                            DirectOutcome::Fallback => {}
+                        }
                     }
                     let cs = decode(&mut store, &bytes);
                     drop(bytes);
@@ -5777,12 +5794,16 @@ fn requests(
             }
             Request::Probe(bytes, budget, mutual) => {
                 let direct = if !mutual && budget.prefix.is_empty() {
-                    try_check_wire_direct(kernel, &bytes, budget.candidates, endpoint.id.slot, module.name(), false)
+                    try_check_wire_direct(kernel, &bytes, budget.candidates, None, endpoint.id.slot, module.name(), false)
                 } else {
                     Ok(DirectOutcome::Fallback)
                 };
                 match direct {
                     Ok(DirectOutcome::Accepted) => Ok(Vec::new()),
+                    Ok(DirectOutcome::Refused { message, report, .. }) => {
+                        kernel.to.diagnostic = report.map(Diagnostic::Refused);
+                        Err(message)
+                    }
                     Err(e) => Err(e),
                     Ok(DirectOutcome::Fallback) => {
                         let cs = decode(&mut store, &bytes);
@@ -6109,16 +6130,32 @@ impl Fallback {
 /// does while the rest of the batch is checked against the environment with the replacement. A refused block
 /// refuses the request.
 fn check_recovering(kernel: &mut Kernel, st: &mut Store, cs: &[&Const], budgets: &[CheckLimit]) -> Result<Vec<Refusal>, String> {
+    check_recovering_with(kernel, st, cs, budgets, None)
+}
+
+fn check_recovering_with(
+    kernel: &mut Kernel,
+    st: &mut Store,
+    cs: &[&Const],
+    budgets: &[CheckLimit],
+    initial_refusal: Option<Option<(String, Option<super::report::Report>)>>,
+) -> Result<Vec<Refusal>, String> {
     assert!(budgets.is_empty() || budgets.len() == cs.len());
     // The refusal of a batch of one is its own: with the same limits it would be checked, and refused, as before.
-    let mut verdict = None;
-    if budgets.is_empty() || budgets.iter().all(|&budget| budget == budgets[0]) {
-        let budget = budgets.first().copied().unwrap_or_default();
-        match attempt(kernel, st, cs, budget)? {
-            Ok(()) => return Ok(Vec::new()),
-            Err(refusal) => verdict = Some(refusal).filter(|_| cs.len() == 1),
+    let mut verdict = match initial_refusal {
+        Some(already_refused) => already_refused,
+        None => {
+            let mut v = None;
+            if budgets.is_empty() || budgets.iter().all(|&budget| budget == budgets[0]) {
+                let budget = budgets.first().copied().unwrap_or_default();
+                match attempt(kernel, st, cs, budget)? {
+                    Ok(()) => return Ok(Vec::new()),
+                    Err(refusal) => v = Some(refusal).filter(|_| cs.len() == 1),
+                }
+            }
+            v
         }
-    }
+    };
     let mut refused = Vec::new();
     for unit in units(st, cs) {
         let budget = CheckLimit::unit(&unit, budgets);
@@ -6661,6 +6698,13 @@ pub(crate) fn allocator_after_fork() { leap_sys::allocator::after_fork(); }
 
 enum DirectOutcome {
     Accepted,
+    /// Real kernel refusal on a valid direct-eligible packet: checkpoint rolled back and first verdict preserved.
+    Refused {
+        decl_count: usize,
+        message: String,
+        report: Option<super::report::Report>,
+    },
+    /// Packet is not eligible for direct checking (detected before touching `kernel.input`).
     Fallback,
 }
 
@@ -6671,86 +6715,94 @@ struct WireCursor<'a> {
 
 impl<'a> WireCursor<'a> {
     #[inline(always)]
-    fn byte(&mut self) -> u8 {
-        let x = self.b[self.at];
+    fn byte(&mut self) -> Option<u8> {
+        let &x = self.b.get(self.at)?;
         self.at += 1;
-        x
+        Some(x)
     }
     #[inline(always)]
-    fn u(&mut self) -> u64 {
+    fn u(&mut self) -> Option<u64> {
         let (mut x, mut shift) = (0u64, 0);
         loop {
-            let b = self.byte();
-            x |= ((b & 0x7f) as u64) << shift;
+            let b = self.byte()?;
+            x |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
-                return x;
+                return Some(x);
             }
             shift += 7;
-            assert!(shift < 64, "a number beyond 64 bits");
+            if shift >= 64 {
+                return None;
+            }
         }
     }
     #[inline(always)]
-    fn u32(&mut self) -> u32 {
-        u32::try_from(self.u()).expect("a number beyond 32 bits")
+    fn u32(&mut self) -> Option<u32> {
+        u32::try_from(self.u()?).ok()
     }
     #[inline(always)]
-    fn bool(&mut self) -> bool {
-        self.byte() != 0
+    fn idx(&mut self, len: usize) -> Option<usize> {
+        let i = usize::try_from(self.u()?).ok()?;
+        (i < len).then_some(i)
+    }
+    #[inline(always)]
+    fn bool(&mut self) -> Option<bool> {
+        Some(self.byte()? != 0)
     }
     #[inline]
-    fn big(&mut self) -> num_bigint::BigUint {
+    fn big(&mut self) -> Option<num_bigint::BigUint> {
         let start = self.at;
         let mut x = 0u64;
         let mut shift = 0u32;
         loop {
-            let b = self.byte();
+            let b = self.byte()?;
             if shift < 63 {
                 x |= u64::from(b & 0x7f) << shift;
                 if b < 0x80 {
-                    return num_bigint::BigUint::from(x);
+                    return Some(num_bigint::BigUint::from(x));
                 }
                 shift += 7;
             } else {
                 self.at = start;
                 let mut digits = Vec::new();
                 loop {
-                    let b = self.byte();
+                    let b = self.byte()?;
                     digits.push(b & 0x7f);
                     if b < 0x80 {
-                        return num_bigint::BigUint::from_radix_le(&digits, 128).unwrap();
+                        return Some(num_bigint::BigUint::from_radix_le(&digits, 128).unwrap());
                     }
                 }
             }
         }
     }
     #[inline]
-    fn skip_big(&mut self) {
-        while self.byte() >= 0x80 {}
+    fn skip_big(&mut self) -> Option<()> {
+        loop {
+            if self.byte()? < 0x80 {
+                return Some(());
+            }
+        }
     }
-    fn projection_index(&mut self) -> Result<u32, ()> {
+    fn projection_index(&mut self) -> Option<u32> {
         let mut index = 0u32;
         for shift in (0..32).step_by(7) {
-            let byte = self.byte();
+            let byte = self.byte()?;
             if shift == 28 && byte > 15 {
-                return Err(());
+                return None;
             }
             index |= u32::from(byte & 0x7f) << shift;
             if byte < 0x80 {
-                return Ok(index);
+                return Some(index);
             }
         }
-        Err(())
+        None
     }
     #[inline]
-    fn skip_bytes(&mut self) {
-        let n = self.u() as usize;
-        self.at += n;
-    }
-    #[inline]
-    fn str(&mut self) -> &'a str {
-        let n = self.u() as usize;
-        self.at += n;
-        std::str::from_utf8(&self.b[self.at - n..self.at]).expect("a string in UTF-8")
+    fn str(&mut self) -> Option<&'a str> {
+        let n = usize::try_from(self.u()?).ok()?;
+        let end = self.at.checked_add(n)?;
+        let slice = self.b.get(self.at..end)?;
+        self.at = end;
+        std::str::from_utf8(slice).ok()
     }
 }
 
@@ -6773,13 +6825,298 @@ fn kernel_name_string(k: &leap_kernel::parse::Input, mut n: leap_kernel::term::N
     parts.join(".")
 }
 
-/// Decode transport wire bytes straight into `kernel.input` and check single declarations without round-tripping
-/// through `Store::Exprs` and `ToKernel`. Falls back cleanly (rolling back its checkpoint) on inductives,
-/// unsafe/partial definitions, wide projections, repeated-name views, duplicate batch names, or any kernel refusal.
+struct PrescanInfo {
+    decl_count: usize,
+    first_decl_names: smallvec::SmallVec<[String; 3]>,
+}
+
+/// Zero-mutation pre-scan of transport wire bytes: validates every byte bound, UTF-8 string, table index
+/// (including erased binder names and `all` lists), and eligibility constraint so ineligible or malformed packets
+/// fall back to `Store` without touching `kernel.input` or calling `Input::rollback`.
+fn prescan_wire_direct(bytes: &[u8]) -> Option<PrescanInfo> {
+    if crate::build::const_section::is_const_section(bytes) {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum NameDef<'a> {
+        Root,
+        Str(usize, &'a str),
+        Num(usize, u64),
+    }
+    let mut r = WireCursor { b: bytes, at: 0 };
+    let mut name_defs: Vec<NameDef<'_>> = vec![NameDef::Root];
+    let mut n_levels: usize = 1;
+    let mut n_exprs: usize = 0;
+    let mut decl_count: usize = 0;
+    let mut first_decl_names: smallvec::SmallVec<[String; 3]> = smallvec::SmallVec::new();
+    let mut seen_names: FxHashSet<NameDef<'_>> = FxHashSet::default();
+    let mut seen_decls: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    let mut referenced_names: FxHashSet<usize> = FxHashSet::default();
+
+    while r.at < bytes.len() {
+        let n_names = name_defs.len();
+        match r.byte()? {
+            1 => {
+                let pre = r.idx(n_names)?;
+                let s = r.str()?;
+                let def = NameDef::Str(pre, s);
+                if !seen_names.insert(def) {
+                    return None;
+                }
+                name_defs.push(def);
+            }
+            2 => {
+                let pre = r.idx(n_names)?;
+                let i = r.u()?;
+                let def = NameDef::Num(pre, i);
+                if !seen_names.insert(def) {
+                    return None;
+                }
+                name_defs.push(def);
+            }
+            3 => {
+                r.idx(n_levels)?;
+                n_levels += 1;
+            }
+            4 | 5 => {
+                r.idx(n_levels)?;
+                r.idx(n_levels)?;
+                n_levels += 1;
+            }
+            6 => {
+                r.idx(n_names)?;
+                n_levels += 1;
+            }
+            10 => {
+                r.idx(n_exprs)?;
+                n_exprs += 1;
+            }
+            11 => {
+                r.u32()?;
+                n_exprs += 1;
+            }
+            12 => {
+                r.skip_big()?;
+                n_exprs += 1;
+            }
+            13 => {
+                r.str()?;
+                n_exprs += 1;
+            }
+            14 => {
+                r.idx(n_levels)?;
+                n_exprs += 1;
+            }
+            15 => {
+                let n = r.idx(n_names)?;
+                referenced_names.insert(n);
+                for _ in 0..r.u()? {
+                    r.idx(n_levels)?;
+                }
+                n_exprs += 1;
+            }
+            16 => {
+                r.idx(n_exprs)?;
+                r.idx(n_exprs)?;
+                n_exprs += 1;
+            }
+            17 | 18 => {
+                r.idx(n_names)?;
+                r.idx(n_exprs)?;
+                r.idx(n_exprs)?;
+                r.byte()?;
+                n_exprs += 1;
+            }
+            19 => {
+                r.idx(n_names)?;
+                r.idx(n_exprs)?;
+                r.idx(n_exprs)?;
+                r.idx(n_exprs)?;
+                r.bool()?;
+                n_exprs += 1;
+            }
+            20 => {
+                let s = r.idx(n_names)?;
+                referenced_names.insert(s);
+                r.projection_index()?;
+                r.idx(n_exprs)?;
+                n_exprs += 1;
+            }
+            tag @ 30..=34 => {
+                let name = r.idx(n_names)?;
+                if referenced_names.contains(&name) || seen_decls.contains(&name) {
+                    return None;
+                }
+                seen_decls.push(name);
+                for _ in 0..r.u()? {
+                    r.idx(n_names)?;
+                }
+                r.idx(n_exprs)?;
+                match tag {
+                    30 => { r.bool()?; }
+                    31 => {
+                        r.idx(n_exprs)?;
+                        match r.byte()? {
+                            0 | 1 => {}
+                            _ => { r.u32()?; }
+                        }
+                        let safety = r.byte()?;
+                        for _ in 0..r.u()? {
+                            r.idx(n_names)?;
+                        }
+                        if safety != 1 {
+                            return None;
+                        }
+                    }
+                    32 => {
+                        r.idx(n_exprs)?;
+                        for _ in 0..r.u()? {
+                            r.idx(n_names)?;
+                        }
+                        r.bool()?;
+                    }
+                    33 => {
+                        r.idx(n_exprs)?;
+                        for _ in 0..r.u()? {
+                            r.idx(n_names)?;
+                        }
+                    }
+                    34 => {
+                        if r.byte()? >= 4 {
+                            return None;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                if first_decl_names.len() < 3 {
+                    let mut parts = Vec::new();
+                    let mut cur = name;
+                    loop {
+                        match name_defs[cur] {
+                            NameDef::Root => break,
+                            NameDef::Str(p, s) => { parts.push(s.to_owned()); cur = p; }
+                            NameDef::Num(p, i) => { parts.push(i.to_string()); cur = p; }
+                        }
+                    }
+                    parts.reverse();
+                    first_decl_names.push(parts.join("."));
+                }
+                decl_count += 1;
+            }
+            _ => return None,
+        }
+    }
+    (r.at == bytes.len()).then_some(PrescanInfo { decl_count, first_decl_names })
+}
+
+/// Build the structured refusal report from a validated direct wire packet before rolling back `kernel.input`,
+/// recovering binder names and kinds for every `Lam`/`Pi`/`Let` node mapped into `exprs`.
+fn wire_report_of(
+    k: &leap_kernel::parse::Input,
+    bytes: &[u8],
+    exprs: &[leap_kernel::term::Expr],
+    e: &leap_kernel::error::Error,
+) -> super::report::Report {
+    use super::report::Part;
+    let mut r = WireCursor { b: bytes, at: 0 };
+    let mut name_parts: Vec<Vec<Part>> = vec![Vec::new()];
+    let mut binders_map: FxHashMap<leap_kernel::term::Expr, (usize, u8)> = FxHashMap::default();
+    let mut expr_idx = 0usize;
+    while r.at < bytes.len() && expr_idx < exprs.len() {
+        let Some(tag) = r.byte() else { break };
+        match tag {
+            1 => {
+                let pre = r.u().unwrap() as usize;
+                let s = r.str().unwrap();
+                let mut parts = name_parts[pre].clone();
+                parts.push(Part::Str(s.into()));
+                name_parts.push(parts);
+            }
+            2 => {
+                let pre = r.u().unwrap() as usize;
+                let i = r.u().unwrap();
+                let mut parts = name_parts[pre].clone();
+                parts.push(Part::Num(i));
+                name_parts.push(parts);
+            }
+            3 | 6 => { let _ = r.u(); }
+            4 | 5 => { let _ = r.u(); let _ = r.u(); }
+            10 | 11 | 14 => { let _ = r.u(); expr_idx += 1; }
+            12 => { let _ = r.skip_big(); expr_idx += 1; }
+            13 => { let _ = r.str(); expr_idx += 1; }
+            15 => {
+                let _ = r.u();
+                for _ in 0..r.u().unwrap() { let _ = r.u(); }
+                expr_idx += 1;
+            }
+            16 => { let _ = r.u(); let _ = r.u(); expr_idx += 1; }
+            17 | 18 => {
+                let x = r.u().unwrap() as usize;
+                let _ = r.u();
+                let _ = r.u();
+                let bi = r.byte().unwrap();
+                let info = match bi { 0 => 0, 1 => 1, 2 => 2, _ => 3 };
+                binders_map.entry(exprs[expr_idx]).or_insert((x, info));
+                expr_idx += 1;
+            }
+            19 => {
+                let x = r.u().unwrap() as usize;
+                let _ = r.u();
+                let _ = r.u();
+                let _ = r.u();
+                let _ = r.byte();
+                binders_map.entry(exprs[expr_idx]).or_insert((x, 0));
+                expr_idx += 1;
+            }
+            20 => {
+                let _ = r.u();
+                let _ = r.projection_index();
+                let _ = r.u();
+                expr_idx += 1;
+            }
+            tag @ 30..=34 => {
+                let _ = r.u();
+                for _ in 0..r.u().unwrap() { let _ = r.u(); }
+                let _ = r.u();
+                match tag {
+                    30 | 34 => { let _ = r.byte(); }
+                    31 => {
+                        let _ = r.u();
+                        if !matches!(r.byte().unwrap(), 0 | 1) { let _ = r.u(); }
+                        let _ = r.byte();
+                        for _ in 0..r.u().unwrap() { let _ = r.u(); }
+                    }
+                    32 => {
+                        let _ = r.u();
+                        for _ in 0..r.u().unwrap() { let _ = r.u(); }
+                        let _ = r.byte();
+                    }
+                    33 => {
+                        let _ = r.u();
+                        for _ in 0..r.u().unwrap() { let _ = r.u(); }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => break,
+        }
+    }
+    let binders = |h: leap_kernel::term::Expr| {
+        binders_map.get(&h).map(|&(nid, info)| (name_parts[nid].clone(), info))
+    };
+    super::report::of_error(k, e, &binders)
+}
+
+/// Decode transport wire bytes straight into `kernel.input` and check batches of non-mutual declarations
+/// (safe definitions, theorems, axioms, opaques, and quotients) without round-tripping through `Store::Exprs`
+/// and `ToKernel`. Runs a zero-mutation pre-scan first so ineligible or malformed packets fall back to `Store`
+/// before touching `kernel.input`; any real kernel refusal preserves its first verdict and binder-named report
+/// without re-checking.
 fn try_check_wire_direct(
     kernel: &mut Kernel,
     bytes: &[u8],
     budget: CheckLimit,
+    expected_decls: Option<usize>,
     slot: u32,
     module: &str,
     keep: bool,
@@ -6787,11 +7124,19 @@ fn try_check_wire_direct(
     use leap_kernel::declaration::{Declaration, QuotientKind, Safety, Signature};
     use leap_kernel::term::{self as kt, Node, Univ};
 
-    if crate::build::const_section::is_const_section(bytes) || !kernel.to.rename.is_empty() {
+    if !kernel.to.rename.is_empty() {
         return Ok(DirectOutcome::Fallback);
     }
+    let Some(PrescanInfo { decl_count, first_decl_names }) = prescan_wire_direct(bytes) else {
+        return Ok(DirectOutcome::Fallback);
+    };
+    if expected_decls.is_some_and(|n| n != decl_count) {
+        return Ok(DirectOutcome::Fallback);
+    }
+    let _running = super::running::begin_names(slot, module, decl_count, first_decl_names.into_iter());
     let cp = kernel.input.checkpoint().map_err(|e| kernel.to.input_error(e))?;
-    let outcome: Result<bool, leap_kernel::error::Error> = leap_kernel::limits::with_limits(
+    let mut exprs: Vec<kt::Expr> = Vec::new();
+    let outcome: Result<(), (Option<kt::Name>, leap_kernel::error::Error)> = leap_kernel::limits::with_limits(
         budget.heartbeats,
         budget.max_rec_depth,
         cancel_flag(),
@@ -6800,73 +7145,67 @@ fn try_check_wire_direct(
             let mut r = WireCursor { b: bytes, at: 0 };
             let mut names: Vec<kt::Name> = vec![0];
             let mut levels: Vec<kt::Level> = vec![k.level(Univ::Zero)];
-            let mut exprs: Vec<kt::Expr> = Vec::new();
-            let mut seen_decls: smallvec::SmallVec<[kt::Name; 8]> = smallvec::SmallVec::new();
-            let mut running_guard: Option<super::running::Guard> = None;
 
             while r.at < bytes.len() {
-                match r.byte() {
+                match r.byte().unwrap() {
                     1 => {
-                        let pre = names[r.u() as usize];
-                        let s = r.str();
+                        let pre = names[r.u().unwrap() as usize];
+                        let s = r.str().unwrap();
                         names.push(k.str_name(pre, s));
                     }
                     2 => {
-                        let pre = names[r.u() as usize];
-                        let i = r.u();
+                        let pre = names[r.u().unwrap() as usize];
+                        let i = r.u().unwrap();
                         names.push(k.num_name(pre, i.into()));
                     }
                     3 => {
-                        let a = levels[r.u() as usize];
+                        let a = levels[r.u().unwrap() as usize];
                         levels.push(k.level(Univ::Succ(a)));
                     }
                     4 => {
-                        let a = levels[r.u() as usize];
-                        let b = levels[r.u() as usize];
+                        let a = levels[r.u().unwrap() as usize];
+                        let b = levels[r.u().unwrap() as usize];
                         levels.push(k.level(Univ::Max(a, b)));
                     }
                     5 => {
-                        let a = levels[r.u() as usize];
-                        let b = levels[r.u() as usize];
+                        let a = levels[r.u().unwrap() as usize];
+                        let b = levels[r.u().unwrap() as usize];
                         levels.push(k.level(Univ::IMax(a, b)));
                     }
                     6 => {
-                        let n = names[r.u() as usize];
+                        let n = names[r.u().unwrap() as usize];
                         levels.push(k.level(Univ::Param(n)));
                     }
                     10 => {
-                        let y = exprs[r.u() as usize];
+                        let y = exprs[r.u().unwrap() as usize];
                         exprs.push(y);
                     }
                     11 => {
-                        let i = r.u32();
+                        let i = r.u32().unwrap();
                         exprs.push(k.node(Node::Bound(i)));
                     }
                     12 => {
-                        let n = r.big();
+                        let n = r.big().unwrap();
                         exprs.push(k.node(Node::Nat(std::sync::Arc::new(n))));
                     }
                     13 => {
-                        let s = r.str().to_owned();
+                        let s = r.str().unwrap().to_owned();
                         exprs.push(k.node(Node::Str(std::sync::Arc::new(s))));
                     }
                     14 => {
-                        let l = levels[r.u() as usize];
+                        let l = levels[r.u().unwrap() as usize];
                         exprs.push(k.node(Node::Sort(l)));
                     }
                     15 => {
-                        let n = names[r.u() as usize];
-                        if k.repeated(n) || k.visible_constant(n) != n {
-                            return Ok(false);
-                        }
-                        let argc = r.u() as usize;
+                        let n = k.visible_constant(names[r.u().unwrap() as usize]);
+                        let argc = r.u().unwrap() as usize;
                         let us = match argc {
                             0 => kt::universe_args(&[]),
-                            1 => kt::universe_args(&[levels[r.u() as usize]]),
+                            1 => kt::universe_args(&[levels[r.u().unwrap() as usize]]),
                             _ => {
                                 let mut v: smallvec::SmallVec<[kt::Level; 8]> = smallvec::SmallVec::with_capacity(argc);
                                 for _ in 0..argc {
-                                    v.push(levels[r.u() as usize]);
+                                    v.push(levels[r.u().unwrap() as usize]);
                                 }
                                 kt::universe_args(&v)
                             }
@@ -6874,138 +7213,109 @@ fn try_check_wire_direct(
                         exprs.push(k.node(Node::Const(n, us)));
                     }
                     16 => {
-                        let f = exprs[r.u() as usize];
-                        let a = exprs[r.u() as usize];
+                        let f = exprs[r.u().unwrap() as usize];
+                        let a = exprs[r.u().unwrap() as usize];
                         exprs.push(k.node(Node::App(f, a)));
                     }
                     17 => {
-                        let _x = r.u();
-                        let t = exprs[r.u() as usize];
-                        let b = exprs[r.u() as usize];
-                        let _bi = r.byte();
+                        let _x = r.u().unwrap();
+                        let t = exprs[r.u().unwrap() as usize];
+                        let b = exprs[r.u().unwrap() as usize];
+                        let _bi = r.byte().unwrap();
                         exprs.push(k.node(Node::Lam(t, b)));
                     }
                     18 => {
-                        let _x = r.u();
-                        let t = exprs[r.u() as usize];
-                        let b = exprs[r.u() as usize];
-                        let _bi = r.byte();
+                        let _x = r.u().unwrap();
+                        let t = exprs[r.u().unwrap() as usize];
+                        let b = exprs[r.u().unwrap() as usize];
+                        let _bi = r.byte().unwrap();
                         exprs.push(k.node(Node::Pi(t, b)));
                     }
                     19 => {
-                        let _x = r.u();
-                        let t = exprs[r.u() as usize];
-                        let v = exprs[r.u() as usize];
-                        let b = exprs[r.u() as usize];
-                        let _nd = r.bool();
+                        let _x = r.u().unwrap();
+                        let t = exprs[r.u().unwrap() as usize];
+                        let v = exprs[r.u().unwrap() as usize];
+                        let b = exprs[r.u().unwrap() as usize];
+                        let _nd = r.bool().unwrap();
                         exprs.push(k.node(Node::Let(t, v, b)));
                     }
                     20 => {
-                        let s = names[r.u() as usize];
-                        if k.repeated(s) || k.visible_constant(s) != s {
-                            return Ok(false);
-                        }
-                        let Ok(idx) = r.projection_index() else {
-                            return Ok(false);
-                        };
-                        let y = exprs[r.u() as usize];
+                        let s = k.visible_constant(names[r.u().unwrap() as usize]);
+                        let idx = r.projection_index().unwrap();
+                        let y = exprs[r.u().unwrap() as usize];
                         exprs.push(k.node(Node::Proj(s, idx, y)));
                     }
-                    21 => {
-                        let y = exprs[r.u() as usize];
-                        for _ in 0..r.u() {
-                            let _key = r.u();
-                            match r.byte() {
-                                0 | 5 => r.skip_bytes(),
-                                1 => { r.byte(); }
-                                2 => { r.u(); }
-                                3 => r.skip_big(),
-                                4 => { r.byte(); r.skip_big(); }
-                                _ => return Ok(false),
-                            }
-                        }
-                        exprs.push(y);
-                    }
                     tag @ 30..=34 => {
-                        let name = names[r.u() as usize];
-                        if k.repeated(name) || k.declaration_name(name) != name || seen_decls.contains(&name) {
-                            return Ok(false);
-                        }
-                        seen_decls.push(name);
-                        let lparams: Vec<kt::Name> = (0..r.u()).map(|_| names[r.u() as usize]).collect();
-                        let ty = exprs[r.u() as usize];
+                        let raw_name = names[r.u().unwrap() as usize];
+                        let name = k.declaration_name(raw_name);
+                        let lparams: Vec<kt::Name> = (0..r.u().unwrap()).map(|_| names[r.u().unwrap() as usize]).collect();
+                        let ty = exprs[r.u().unwrap() as usize];
                         let signature = Signature { name, params: lparams, ty };
                         let decl = match tag {
-                            30 => Declaration::Axiom { signature, unsafe_: r.bool() },
+                            30 => Declaration::Axiom { signature, unsafe_: r.bool().unwrap() },
                             31 => {
-                                let value = exprs[r.u() as usize];
-                                let hints = match r.byte() {
+                                let value = exprs[r.u().unwrap() as usize];
+                                let hints = match r.byte().unwrap() {
                                     0 => leap_kernel::env::Hints::Opaque,
                                     1 => leap_kernel::env::Hints::Abbrev,
-                                    _ => leap_kernel::env::Hints::Regular(r.u32()),
+                                    _ => leap_kernel::env::Hints::Regular(r.u32().unwrap()),
                                 };
-                                let safety = r.byte();
-                                for _ in 0..r.u() { r.u(); }
-                                if safety != 1 {
-                                    return Ok(false);
-                                }
+                                let _safety = r.byte().unwrap();
+                                for _ in 0..r.u().unwrap() { let _ = r.u().unwrap(); }
                                 Declaration::Definition { signature, value, hints, safety: Safety::Safe }
                             }
                             32 => {
-                                let value = exprs[r.u() as usize];
-                                for _ in 0..r.u() { r.u(); }
-                                Declaration::Opaque { signature, value, unsafe_: r.bool() }
+                                let value = exprs[r.u().unwrap() as usize];
+                                for _ in 0..r.u().unwrap() { let _ = r.u().unwrap(); }
+                                Declaration::Opaque { signature, value, unsafe_: r.bool().unwrap() }
                             }
                             33 => {
-                                let value = exprs[r.u() as usize];
-                                for _ in 0..r.u() { r.u(); }
+                                let value = exprs[r.u().unwrap() as usize];
+                                for _ in 0..r.u().unwrap() { let _ = r.u().unwrap(); }
                                 Declaration::Theorem { signature, value }
                             }
                             34 => {
-                                let q = r.byte() as usize;
-                                let Some(&kind) = [QuotientKind::Type, QuotientKind::Constructor, QuotientKind::Lift, QuotientKind::Induction].get(q) else {
-                                    return Ok(false);
-                                };
+                                let q = r.byte().unwrap() as usize;
+                                let kind = [QuotientKind::Type, QuotientKind::Constructor, QuotientKind::Lift, QuotientKind::Induction][q];
                                 Declaration::Quotient { signature, kind }
                             }
                             _ => unreachable!(),
                         };
-                        if running_guard.is_none() {
-                            running_guard = Some(super::running::begin_names(slot, module, 1, std::iter::once(kernel_name_string(k, name))));
-                        }
-                        k.declare(decl)?;
+                        k.declare(decl).map_err(|e| (Some(raw_name), e))?;
                     }
-                    _ => return Ok(false),
+                    _ => unreachable!("validated by prescan_wire_direct"),
                 }
             }
             if keep {
-                k.commit_checkpoint(&cp)?;
+                k.commit_checkpoint(&cp).map_err(|e| (None, e))?;
             } else {
-                k.flush()?;
+                k.flush().map_err(|e| (None, e))?;
             }
-            Ok(true)
+            Ok(())
         },
     );
     match outcome {
-        Ok(true) => {
+        Ok(()) => {
             if !keep {
                 kernel.input.rollback(cp).map_err(|e| e.to_string())?;
                 kernel.invalidate_handles();
             }
             Ok(DirectOutcome::Accepted)
         }
-        Ok(false) => {
-            kernel.input.rollback(cp).map_err(|e| e.to_string())?;
-            kernel.invalidate_handles();
-            Ok(DirectOutcome::Fallback)
-        }
-        Err(e) => {
-            kernel.input.rollback(cp).map_err(|e| e.to_string())?;
-            kernel.invalidate_handles();
+        Err((decl_name, e)) => {
             if matches!(e, leap_kernel::error::Error::Internal(_)) {
+                kernel.input.rollback(cp).map_err(|e| e.to_string())?;
+                kernel.invalidate_handles();
                 return Err(kernel.to.input_error(e));
             }
-            Ok(DirectOutcome::Fallback)
+            let report = wire_report_of(&kernel.input, bytes, &exprs, &e);
+            let message = match decl_name {
+                Some(raw_name) => format!("{}: {e}", kernel_name_string(&kernel.input, raw_name)),
+                None => e.to_string(),
+            };
+            kernel.input.rollback(cp).map_err(|e| e.to_string())?;
+            kernel.invalidate_handles();
+            Ok(DirectOutcome::Refused { decl_count, message, report: Some(report) })
         }
     }
 }
@@ -12452,9 +12762,7 @@ mod tests {
         let id_ty = st.pi(x, crate::expr::BI::Default, sort_u, id_ty_inner);
         let id_val_inner = st.lam(x, crate::expr::BI::Default, b0, b0);
         let id_val = st.lam(x, crate::expr::BI::Default, sort_u, id_val_inner);
-        let kv = st.kv(&[(x, crate::expr::KVal::Bool(true))]);
-        let annotated_val = st.mdata(kv, id_val);
-        let borrowed_val = st.mark_borrowed(annotated_val);
+        let borrowed_val = st.mark_borrowed(id_val);
         let id_def = Const {
             name: st.names.of("Direct.id"),
             lparams: vec![u],
@@ -12486,14 +12794,14 @@ mod tests {
         let packet = Writer::transport(&st, &[&id_def, &p_ax, &p_thm, &p_opaque]);
         // Probe accepts without mutating the kernel environment.
         assert!(matches!(
-            try_check_wire_direct(&mut kernel, &packet, CheckLimit::default(), 0, "Direct", false).unwrap(),
+            try_check_wire_direct(&mut kernel, &packet, CheckLimit::default(), None, 0, "Direct", false).unwrap(),
             DirectOutcome::Accepted
         ));
         assert!(!kernel.declared(&st, id_def.name));
 
         // Keep installs all declarations cleanly.
         assert!(matches!(
-            try_check_wire_direct(&mut kernel, &packet, CheckLimit::default(), 0, "Direct", true).unwrap(),
+            try_check_wire_direct(&mut kernel, &packet, CheckLimit::default(), None, 0, "Direct", true).unwrap(),
             DirectOutcome::Accepted
         ));
         assert!(kernel.declared(&st, id_def.name));
@@ -12501,22 +12809,38 @@ mod tests {
         assert!(kernel.declared(&st, p_thm.name));
         assert!(kernel.declared(&st, p_opaque.name));
 
-        // Refusal falls back cleanly without mutating the kernel environment.
+        // Refusal preserves the first verdict and binder-named report without mutating the environment.
         let bad = Const {
             name: st.names.of("Direct.bad"),
             lparams: vec![],
-            ty: prop,
+            ty: p_to_p,
             kind: Kind::Thm { value: prop.into(), all: Block::Alone },
             unsafe_: false,
         };
         let bad_packet = Writer::transport(&st, &[&bad]);
-        assert!(matches!(
-            try_check_wire_direct(&mut kernel, &bad_packet, CheckLimit::default(), 0, "Direct", true).unwrap(),
-            DirectOutcome::Fallback
-        ));
+        let DirectOutcome::Refused { decl_count, message, report } =
+            try_check_wire_direct(&mut kernel, &bad_packet, CheckLimit::default(), None, 0, "Direct", true).unwrap()
+        else { panic!("expected DirectOutcome::Refused") };
+        assert_eq!(decl_count, 1);
+        assert!(!message.is_empty());
+        assert!(report.is_some());
         assert!(!kernel.declared(&st, bad.name));
 
-        // Unsafe definition falls back to Store path cleanly.
+        // General MData (tag 21) falls back cleanly in zero-mutation Pass 1.
+        let kv = st.kv(&[(x, crate::expr::KVal::Bool(true))]);
+        let mdata_def = Const {
+            name: st.names.of("Direct.mdata"),
+            lparams: vec![],
+            ty: st.mdata(kv, prop),
+            kind: Kind::Axiom,
+            unsafe_: false,
+        };
+        assert!(matches!(
+            try_check_wire_direct(&mut kernel, &Writer::transport(&st, &[&mdata_def]), CheckLimit::default(), None, 0, "Direct", true).unwrap(),
+            DirectOutcome::Fallback
+        ));
+
+        // Unsafe definition falls back to Store path in Pass 1 without mutating kernel.input.
         let unsafe_def = Const {
             name: st.names.of("Direct.unsafeDef"),
             lparams: vec![],
@@ -12524,21 +12848,85 @@ mod tests {
             kind: Kind::Def { value: p_proof, hints: Hints::Opaque, all: Block::Alone, partial: false },
             unsafe_: true,
         };
-        let unsafe_packet = Writer::transport(&st, &[&unsafe_def]);
         assert!(matches!(
-            try_check_wire_direct(&mut kernel, &unsafe_packet, CheckLimit::default(), 0, "Direct", true).unwrap(),
+            try_check_wire_direct(&mut kernel, &Writer::transport(&st, &[&unsafe_def]), CheckLimit::default(), None, 0, "Direct", true).unwrap(),
             DirectOutcome::Fallback
         ));
         assert!(!kernel.declared(&st, unsafe_def.name));
 
-        // Wide projection falls back cleanly.
+        // Wide projection falls back cleanly in Pass 1.
         let wide_idx = st.ex.proj_index(num_bigint::BigUint::from(1u8) << 80usize);
         let wide_proj = st.mk(crate::expr::E::Proj(p_ax.name, wide_idx, p_const));
         let wide_ax = Const { name: st.names.of("Direct.wide"), lparams: vec![], ty: wide_proj, kind: Kind::Axiom, unsafe_: false };
-        let wide_packet = Writer::transport(&st, &[&wide_ax]);
         assert!(matches!(
-            try_check_wire_direct(&mut kernel, &wide_packet, CheckLimit::default(), 0, "Direct", true).unwrap(),
+            try_check_wire_direct(&mut kernel, &Writer::transport(&st, &[&wide_ax]), CheckLimit::default(), None, 0, "Direct", true).unwrap(),
             DirectOutcome::Fallback
         ));
+
+        // Mismatched expected_decls falls back cleanly.
+        assert!(matches!(
+            try_check_wire_direct(&mut kernel, &bad_packet, CheckLimit::default(), Some(2), 0, "Direct", true).unwrap(),
+            DirectOutcome::Fallback
+        ));
+
+        // Malformed transport packets (truncated metadata string and out-of-bounds binder name id) are rejected in Pass 1.
+        let mut truncated_meta = Writer::transport(&st, &[&Const { name: st.names.of("Direct.Q"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false }]);
+        truncated_meta.extend_from_slice(&[21, 0, 1, 1, 0, 1]);
+        assert!(prescan_wire_direct(&truncated_meta).is_none());
+        let bad_binder_packet = [1, 0, 1, 80, 14, 0, 18, 9, 0, 0, 0, 30, 1, 0, 1, 0];
+        assert!(prescan_wire_direct(&bad_binder_packet).is_none());
+    }
+
+    #[test]
+    fn direct_wire_fallback_preserves_pooled_checking_caches_under_finite_heartbeats() {
+        let mut st = Store::empty();
+        let l1 = st.lv.succ(crate::level::LevelStore::ZERO);
+        let l2 = st.lv.succ(l1);
+        let type0 = st.sort(l1);
+        let type1 = st.sort(l2);
+        let u_name = st.names.of("U");
+        let v_name = st.names.of("V");
+        let p_name = st.names.of("P");
+        let q_name = st.names.of("q");
+        let skip_name = st.names.of("skip");
+        let r_name = st.names.of("r");
+        let bad_name = st.names.of("bad");
+        let u_def = Const { name: u_name, lparams: vec![], ty: type1, kind: Kind::Def { value: type0, hints: Hints::Regular(1), all: Block::Alone, partial: false }, unsafe_: false };
+        let u_const = st.cnst(u_name, &[]);
+        let v_def = Const { name: v_name, lparams: vec![], ty: type1, kind: Kind::Def { value: u_const, hints: Hints::Regular(1), all: Block::Alone, partial: false }, unsafe_: false };
+        let v_const = st.cnst(v_name, &[]);
+        let p_ax = Const { name: p_name, lparams: vec![], ty: v_const, kind: Kind::Axiom, unsafe_: false };
+        let p_const = st.cnst(p_name, &[]);
+        let q_ax = Const { name: q_name, lparams: vec![], ty: p_const, kind: Kind::Axiom, unsafe_: false };
+        let q_const = st.cnst(q_name, &[]);
+        let skip_def = Const { name: skip_name, lparams: vec![], ty: type1, kind: Kind::Def { value: type0, hints: Hints::Opaque, all: Block::Alone, partial: false }, unsafe_: true };
+        let r_ax = Const { name: r_name, lparams: vec![], ty: p_const, kind: Kind::Axiom, unsafe_: false };
+        let bad_thm = Const { name: bad_name, lparams: vec![], ty: p_const, kind: Kind::Thm { value: q_const.into(), all: Block::Alone }, unsafe_: false };
+
+        let first = Writer::transport(&st, &[&u_def, &v_def, &p_ax, &q_ax]);
+        let second = Writer::transport(&st, &[&skip_def, &r_ax]);
+        let third = Writer::transport(&st, &[&bad_thm]);
+        let mut reqs = Vec::new();
+        for req in [
+            Request::CheckStrict(first, CheckLimit::default()),
+            Request::CheckStrict(second, CheckLimit { heartbeats: 1, max_rec_depth: 0 }),
+            Request::CheckStrict(third, CheckLimit { heartbeats: 1, max_rec_depth: 0 }),
+            Request::CheckDetails,
+            Request::Quit,
+        ] {
+            send(&mut reqs, &req).unwrap();
+        }
+        let mut out = Vec::new();
+        requests(&mut test_kernel(), &mut reqs.as_slice(), &mut out, &mut Endpoint::local(), &mut None, &std::sync::Mutex::new(TrustState::new())).unwrap();
+        let mut cur = out.as_slice();
+        assert!(receive::<Response>(&mut cur).unwrap().result.is_ok());
+        assert!(receive::<Response>(&mut cur).unwrap().result.is_ok(), "fallback must not roll back and evict cached WHNF/types under 1-heartbeat budget");
+        // Receipt for CheckDetails, then the actual first verdict (must be ThmTypeIsNotProp, not a heartbeat timeout).
+        assert_eq!(receive::<Response>(&mut cur).unwrap().result.unwrap(), CHECK_DETAILS);
+        let bad_resp = receive::<Response>(&mut cur).unwrap();
+        let RequestError::Refused(msg) = bad_resp.result.unwrap_err() else { panic!("expected refusal") };
+        assert!(!msg.contains("heartbeat"), "first verdict must reach type-is-not-Prop rather than timing out on a cold retry: {msg}");
+        let Some(Diagnostic::Refused(report)) = bad_resp.diagnostic else { panic!("expected structured report") };
+        assert!(!report.exhausted(), "first verdict must not report heartbeat exhaustion");
     }
 }
