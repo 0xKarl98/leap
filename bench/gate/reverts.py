@@ -29,14 +29,9 @@ def excused(commit, path, named):
     if any(commit.startswith(n) for n in named):
         return True
     parents = git('rev-list', '--parents', '-n1', commit).split()[1:]
-    if len(parents) < 2:
-        return False
-    brought = git('rev-list', f'{parents[0]}..{commit}', '--', path).split()
-    if any(b.startswith(n) for b in brought for n in named):
-        return True
-    # rev-list leaves out a merge that has the path as one of its parents has it.
-    merges = git('rev-list', '--merges', f'{parents[0]}..{commit}').split()
-    return any(blob(f'{m}^1', path) != blob(m, path) for m in merges if any(m.startswith(n) for n in named))
+    # --show-pulls: also the merges that brought a change of path into their first parent, a landing on another branch.
+    brought = git('rev-list', '--show-pulls', f'{parents[0]}..{commit}', '--', path).split() if len(parents) > 1 else []
+    return any(b.startswith(n) for b in brought for n in named)
 
 
 def renamed_paths(main_rev, cand):

@@ -130,6 +130,31 @@ class RevertsTests(unittest.TestCase):
                 res = self.run_guard(next_rev, "cand")
                 self.assertEqual(res.returncode, code, res.stderr)
 
+    def test_a_landing_whose_change_the_merge_discarded_names_nothing(self):
+        """The branch has its own version of a file that main's landing changed, and changes it once more in the pull request
+        that merges main and keeps it: going back loses the branch's edit, not main's."""
+        self.git("checkout", "-q", "-b", "next")
+        self.write("base.txt", "next\n")
+        self.commit("next's own")
+        self.git("checkout", "-q", "-b", "feat", "main")
+        self.write("base.txt", "feature\n")
+        self.commit("feat")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "feat", "-m", "land feat")
+        landing = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "sync", "next")
+        self.write("base.txt", "next only\n")
+        self.commit("next's edit")
+        self.git("merge", "-q", "--no-ff", "-Xours", "main", "-m", "merge main into sync")
+        self.git("checkout", "-q", "next")
+        self.git("merge", "-q", "--no-ff", "sync", "-m", "land sync")
+        next_rev = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "cand")
+        self.write("base.txt", "next\n")
+        cand = self.commit(f"go back\n\nReverts: {landing[:12]}")
+        res = self.run_guard(next_rev, cand)
+        self.assertEqual(res.returncode, 1, res.stderr)
+
     def test_merge_commit_rename_passes_and_deletion_caught(self):
         self.git("checkout", "-q", "-b", "feat")
         self.write("ideas/merged.md", "merged content\n")
