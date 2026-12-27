@@ -95,23 +95,35 @@ impl Template {
     }
 }
 
+fn failure_file_in(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    dir.join(format!("{name}.cache-failure"))
+}
+
+fn evict_file_in(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    dir.join(format!("{name}.cache-evict"))
+}
+
+fn cache_failure_in(dir: &std::path::Path, name: &str) -> Option<String> {
+    let message = std::fs::read_to_string(failure_file_in(dir, name)).ok()?;
+    Some(message.trim().strip_prefix("error: ").unwrap_or(message.trim()).to_owned())
+}
+
 /// Where the template at socket `name`, or a worker it forked before the worker took its session, leaves the message
 /// of the cache failure it ended on (`build::partial::fatal`): a failure that the watchdog's readers of the template
 /// find by its socket.
 pub(crate) fn failure_file(name: &str) -> std::path::PathBuf {
-    state_dir().join(format!("{name}.cache-failure"))
+    failure_file_in(&state_dir(), name)
 }
 
 /// Where the template at socket `name` records the artifact of the cache failure it ended on, which the watchdog
 /// evicts before it starts the file's worker again (`build::partial::EVICT_VAR`).
 pub(crate) fn evict_file(name: &str) -> std::path::PathBuf {
-    state_dir().join(format!("{name}.cache-evict"))
+    evict_file_in(&state_dir(), name)
 }
 
 /// The message of the cache failure the template at socket `name` ended on, if it did ([`failure_file`]).
 pub(crate) fn cache_failure(name: &str) -> Option<String> {
-    let message = std::fs::read_to_string(failure_file(name)).ok()?;
-    Some(message.trim().strip_prefix("error: ").unwrap_or(message.trim()).to_owned())
+    cache_failure_in(&state_dir(), name)
 }
 
 pub(crate) fn address(name: &str) -> SocketAddr {
@@ -152,8 +164,8 @@ pub(crate) fn ensure(
     on_start();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
-    let fail_path = state_dir.join(format!("{name}.cache-failure"));
-    let evict_path = state_dir.join(format!("{name}.cache-evict"));
+    let fail_path = failure_file_in(&state_dir, &name);
+    let evict_path = evict_file_in(&state_dir, &name);
     // The template's cache failure is its own, not the failure file of the worker that starts it.
     let _ = std::fs::remove_file(&fail_path);
     let _ = std::fs::remove_file(&evict_path);
@@ -193,10 +205,8 @@ pub(crate) fn ensure(
                 if crate::build::partial::forward_failures(&evict_path) {
                     leap_sys::process::exit_now(crate::build::partial::EXIT);
                 }
-                let msg = std::fs::read_to_string(&fail_path).ok().map(|m| {
-                    m.trim().strip_prefix("error: ").unwrap_or(m.trim()).to_owned()
-                });
-                return Err(msg.unwrap_or_else(|| "the leap cache: the language server's template ended on a cache failure".into()));
+                return Err(cache_failure_in(&state_dir, &name)
+                    .unwrap_or_else(|| "the leap cache: the language server's template ended on a cache failure".into()));
             }
             return Err(format!("the language server's template ended ({status}) before it listened"));
         }
@@ -227,15 +237,12 @@ pub fn serve() -> i32 {
         return 1;
     }
     let name = template.socket();
-    let evict_path = match std::env::var_os(crate::build::partial::EVICT_VAR) {
-        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
-        _ => match try_state_dir() {
-            Ok(dir) => dir.join(format!("{name}.cache-evict")),
-            Err(e) => {
-                eprintln!("leap-lsp-template: {e}");
-                return 1;
-            }
-        },
+    let evict_path = match std::env::var_os(crate::build::partial::EVICT_VAR).filter(|p| !p.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            eprintln!("leap-lsp-template: {} is not set", crate::build::partial::EVICT_VAR);
+            return 1;
+        }
     };
     // Before it listens: the `lsp-worker` that waits for it holds a lease on the set until then.
     let lease = acquire_reader_lease(&template.spec.set_dir);
