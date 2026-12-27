@@ -61,7 +61,7 @@ stop() { [ -z "$server" ] || { kill "$server"; wait "$server" 2> /dev/null || tr
 
 # The dependency's own dependency, a git package with a definition.
 mkdir -p "$work/base"
-printf 'import Lake\nopen Lake DSL\n\npackage base\n\nlean_lib Base\n' > "$work/base/lakefile.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage base\n\n@[default_target]\nlean_lib Base\n' > "$work/base/lakefile.lean"
 printf 'def Base.one : Nat := 1\n' > "$work/base/Base.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/base/"
 git -C "$work/base" init -q -b main
@@ -79,7 +79,7 @@ git -C "$work/extra" -c user.name=t -c user.email=t@t commit -qm extra
 # The dependency, a git package on Base: a theorem whose proof only reading its value needs, and a definition.
 mkdir -p "$work/dep/Dep"
 # Dep's modules take a native library, an empty archive as a stub extern_lib makes: their keys take its fingerprint.
-printf 'import Lake\nopen Lake DSL\n\npackage dep\n\nrequire base from git "%s" @ "main"\nrequire extra from git "%s" @ "main"\n\nlean_lib Dep\n\nextern_lib depnative pkg :=\n  buildStaticLib (pkg.staticLibDir / nameToStaticLib "depnative") #[]\n' "$work/base" "$work/extra" > "$work/dep/lakefile.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage dep\n\nrequire base from git "%s" @ "main"\nrequire extra from git "%s" @ "main"\n\n@[default_target]\nlean_lib Dep\n\nextern_lib depnative pkg :=\n  buildStaticLib (pkg.staticLibDir / nameToStaticLib "depnative") #[]\n' "$work/base" "$work/extra" > "$work/dep/lakefile.lean"
 printf 'import Base\n\ndef Dep.val : Nat := 40 + Base.one\n\ntheorem Dep.val_pos : 0 < Dep.val := by decide\n' > "$work/dep/Dep/Basic.lean"
 printf 'import Dep.Basic\n\ntheorem Dep.thm : Dep.val + 1 = 42 := by decide\n' > "$work/dep/Dep.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/dep/"
@@ -243,6 +243,34 @@ rm -rf "$HOME/.cache/leap/snapshots"
 leap cache get > "$work/image-evicted-get.log" 2>&1 || { cat "$work/image-evicted-get.log" >&2; fail "image: leap cache get after the snapshots went failed"; }
 grep -q "^downloaded what a build derived from dep's dependency set" "$work/image-evicted-get.log" \
   || { cat "$work/image-evicted-get.log" >&2; fail "image: a get did not bring the derived files the cache let go"; }
+
+# 1c'. A get leaves ready what the workspace has by then, whatever it had to download: the set of the one module it imports; once it
+# imports none, that of the derived files, which come only now, the packages being there; and its own again.
+ends_in() { tail -qn 1 "$HOME"/.cache/leap/sets/*/modules.txt | grep -q "^$1 "; }
+startups() { find "$HOME/.cache/leap/startup" -name olean-entries.bin | wc -l; }
+printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
+consumer changing
+cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+ends_in Base || fail "changing: the get left no set of Base"
+! ends_in Dep || fail "changing: the get made a set of Dep, which the workspace does not import"
+before=$(startups)
+printf 'def root := 1\n' > Root.lean
+leap cache get > "$work/changing-none-get.log" 2>&1 || { cat "$work/changing-none-get.log" >&2; fail "changing: leap cache get without an import failed"; }
+grep -q "^downloaded what a build derived from dep's dependency set" "$work/changing-none-get.log" && ! grep -q "^downloaded dep \|^downloaded base " "$work/changing-none-get.log" \
+  || { cat "$work/changing-none-get.log" >&2; fail "changing: the get without an import did not bring the derived files alone"; }
+ends_in Dep || fail "changing: the get left no set for the derived files it brought"
+[ "$(startups)" -gt "$before" ] || fail "changing: the get made no startup caches for the derived files it brought"
+# With everything downloaded before, a get makes again what the cache has let go of, for the workspace without an import and with its own.
+for has in none all; do
+  rm -rf "$HOME/.cache/leap/sets"/* "$HOME/.cache/leap/startup"/*
+  [ $has = none ] || cp "$work/ws/Root.lean" Root.lean
+  leap cache get > "$work/changing-again-$has-get.log" 2>&1 || { cat "$work/changing-again-$has-get.log" >&2; fail "changing: leap cache get with everything cached failed ($has)"; }
+  ! grep -q "^downloaded \|^Downloading \|warning:" "$work/changing-again-$has-get.log" || { cat "$work/changing-again-$has-get.log" >&2; fail "changing: a get with everything cached downloaded or warned ($has)"; }
+  ends_in Dep && [ "$(startups)" -gt 0 ] || fail "changing: a get with everything cached left no set ready ($has)"
+done
+stop
+leap build Root > "$work/changing.log" 2>&1 || { cat "$work/changing.log" >&2; fail "changing: the build failed with the server down"; }
+no_cache_failure "$work/changing.log"
 
 # 1d. A snapshot that is not the one a build writes, the rest of the derived files good: a snapshot without nodes.bin,
 # its seal listing it no more, and one with a module-visibility.bin (the visibility cache a process adds to its snapshot
@@ -412,7 +440,7 @@ leap build --offline Proof > "$work/fresh-full-build.log" 2>&1 || { cat "$work/f
 no_cache_failure "$work/fresh-full-build.log"
 
 # 3c. `get --full` after a get that admitted the archive and ended before its marker: the cache's hits are completed,
-# and a build reading the proof then needs no server.
+# and a build reading the proof then needs no server, though the set that the first get left links the prefixes.
 consumer interrupted
 markers=$(find "$HOME/.cache/leap/downloads" -mindepth 2 -type f -regextype egrep -regex '.*/[0-9.]+/[0-9a-f]{64}')
 [ -n "$markers" ] || fail "interrupted: the get left no marker"

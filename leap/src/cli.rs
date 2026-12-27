@@ -3007,7 +3007,9 @@ fn run_leap_lean(
             Ok(set) => build_standalone_file(&set, &file_in_ws, &ws.dir, lean_file, is_module, imports, cfg, defines, mode, None, &[]),
             Err(error) => ws.report(&error, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg),
         };
-        let has_gone_source = |plan: &Plan| mode == LeanInvocationMode::RawLean && plan.modules.iter().any(|m| m.file.extension().is_some_and(|e| e == "olean"));
+        // Whether only the builds have what the file imports: a source is gone, or the workspace has a package or library no more.
+        let has_gap = |plan: &Plan| mode == LeanInvocationMode::RawLean && (plan.modules.iter().any(|m| m.file.extension().is_some_and(|e| e == "olean"))
+            || raw_header.as_ref().is_some_and(|(_, header)| ws.dropped_import(plan, &header.iter().map(|i| i.module.clone()).collect::<Vec<_>>()).is_some()));
         let mut announced_resolving = false;
         let mut cached_default_plan: Option<Plan> = None;
         if file_in_ws.starts_with(&ws_abs) || file_canon.starts_with(&ws_abs) {
@@ -3019,6 +3021,7 @@ fn run_leap_lean(
                 && Workspace::check_git_checkouts(&plan.git_checkouts, cfg)
             {
                 if let Some(status) = refused(&ws, &plan) { return status; }
+                if has_gap(&plan) && let Some((is_module, header)) = &raw_header { return over_builds(*is_module, header); }
                 let modules = plan_modules(&plan);
                 if mode == LeanInvocationMode::LakeSetup {
                     for m in &modules { plan.strip_target_weak_lean_args(m); }
@@ -3057,6 +3060,7 @@ fn run_leap_lean(
                 && Workspace::check_git_checkouts(&plan.git_checkouts, cfg)
             {
                 if let Some(status) = refused(&ws, &plan) { return status; }
+                if has_gap(&plan) && let Some((is_module, header)) = &raw_header { return over_builds(*is_module, header); }
                 let stripped_weak = if mode == LeanInvocationMode::LakeSetup {
                     plan.strip_target_weak_lean_args(&target_name)
                 } else {
@@ -3075,7 +3079,7 @@ fn run_leap_lean(
             match ws.try_plan_inner(std::slice::from_ref(&file_spec), cfg, &mut announced_resolving) {
                 Ok(mut plan) => {
                     if let Some(status) = refused(&ws, &plan) { return status; }
-                    if has_gone_source(&plan) && let Some((is_module, header)) = &raw_header { return over_builds(*is_module, header); }
+                    if has_gap(&plan) && let Some((is_module, header)) = &raw_header { return over_builds(*is_module, header); }
                     let modules = plan_modules(&plan);
                     if mode == LeanInvocationMode::LakeSetup {
                         for m in &modules { plan.strip_target_weak_lean_args(m); }
@@ -3140,7 +3144,7 @@ fn run_leap_lean(
             Err(_) if mode == LeanInvocationMode::RawLean => return over_builds(is_module, &imports),
             Err(missing) => return ws.unknown_import(&missing, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg),
         };
-        if has_gone_source(&plan) { return over_builds(is_module, &imports); }
+        if has_gap(&plan) { return over_builds(is_module, &imports); }
         ws.allow(work);
         let base_set = load_manifest(&ws.base);
         let baseline = ws.baseline_modules();
@@ -4999,7 +5003,7 @@ impl Workspace {
                 let dep_mods = plan.dependencies();
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
-                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg).got {
+                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg) {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -7384,13 +7388,21 @@ impl Workspace {
     }
 
     /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set or, when it imports none, the one
-    /// that the download brought a snapshot of (`derived`), with what a start over it makes once.
-    fn ready_dependencies(&self, got: &GotDependencies, cfg: BuildCfg) {
-        let GotDependencies { plan, native_keys, derived } = got;
+    /// that the top package's build has derived files of, which a get took, with what a start over it makes once.
+    fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, cfg: BuildCfg) {
         let dir = if plan.dependencies_unordered().is_empty() {
-            if derived.is_empty() { return; }
-            write_dependency_set(&crate::elab::lean_meta::cache_dir().join("sets"), &load_set(&self.base), &self.base.join("head.jsonl"),
-                crate::build::user_cache::UserCache::open().store(), derived)
+            let cache = crate::elab::lean_meta::cache_dir();
+            let Some((package, refs)) = self.archive_keys(plan).into_iter().find(|(_, _, top)| *top)
+                .and_then(|(package, key, _)| Some((package, crate::build::dependency_cache::derived_refs(&key, &cache)?))) else { return };
+            let set = self.reconstruct_set(plan, native_keys, &package, &refs, cfg).and_then(|set| {
+                if crate::artifact::hex(&set.key) == refs.set { Ok(set) } else { Err("the dependency set of the derived files is not the one its packages' artifacts make here".into()) }
+            });
+            let set = match set {
+                Ok(set) => set,
+                Err(e) => return log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
+            };
+            let modules: Vec<_> = set.modules[set.toolchain..].iter().map(|m| (m.name.clone(), m.artifact)).collect();
+            write_dependency_set(&cache.join("sets"), &load_set(&self.base), &self.base.join("head.jsonl"), crate::build::user_cache::UserCache::open().store(), &modules)
         } else {
             match self.dependency_set(plan, native_keys, cfg.no_olean, true) {
                 Some(packed) => packed.dir,
@@ -7408,12 +7420,11 @@ impl Workspace {
     /// user's cache had one, `Missing` when none was there. An archive with an artifact of another module, or an entry
     /// under another key, is refused, with a warning.
     fn admit_archives(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>,
-        downloads: impl IntoIterator<Item = (String, crate::build::dependency_cache::Fetched)>, cfg: BuildCfg) -> Admitted
+        downloads: impl IntoIterator<Item = (String, crate::build::dependency_cache::Fetched)>, cfg: BuildCfg) -> crate::build::dependency_cache::Got
     {
         use crate::build::dependency_cache::{Fetched, Got};
         let cache = crate::elab::lean_meta::cache_dir();
         let mut got = Got::Missing;
-        let derived = std::cell::RefCell::new(Vec::new());
         for (package, fetched) in downloads {
             match fetched {
                 Fetched::Staged(mut staged) => {
@@ -7440,12 +7451,7 @@ impl Workspace {
                         // The derived image is slim over this binary's toolchain image: a release bundles it, and a
                         // home of another binary makes it when it has none.
                         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-                        let reconstruct = |refs: &crate::build::dependency_cache::DerivedRefs| {
-                            let set = self.reconstruct_set(plan, native_keys, &package, refs, cfg)?;
-                            derived.replace(set.modules[set.toolchain..].iter().map(|m| (m.name.clone(), m.artifact)).collect());
-                            Ok(set)
-                        };
-                        match staged.admit_derived(&cache, reconstruct,
+                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg),
                             || toolchain_startup_snapshots(&self.base, &home)) {
                             Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
                             Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
@@ -7480,7 +7486,7 @@ impl Workspace {
                 log_warn(cfg, &format!("warning: {}: {e}", pending.display()));
             }
         }
-        Admitted { got, derived: derived.into_inner() }
+        got
     }
 
     /// The dependency set that `refs`, what the top package `top`'s manifest names its build derived from, is over, made
@@ -7892,7 +7898,7 @@ impl Workspace {
             std::fs::remove_file(&selection).unwrap_or_else(|e| fail(&format!("{}: {e}", selection.display())));
             log_line(cfg, "the workspace's baseline is deselected: its builds use their own dependencies again");
         }
-        let got = match self.get_dependencies(cfg) {
+        let (plan, native_keys) = match self.get_dependencies(cfg) {
             Ok(got) => got,
             Err(status) => return status,
         };
@@ -7901,7 +7907,7 @@ impl Workspace {
             let status = self.complete_dependencies(cfg);
             if status != 0 { return status; }
         }
-        if let Some(got) = got { self.ready_dependencies(&got, cfg); }
+        self.ready_dependencies(&plan, &native_keys, cfg);
         0
     }
 
@@ -8319,8 +8325,9 @@ impl Workspace {
         (hits.into_iter().map(|(_, _, entry, _)| entry.artifact).collect(), dependencies.len())
     }
 
-    /// `leap cache get`'s download: what it brought, if it had to bring something, or the exit status of a failure.
-    fn get_dependencies(&self, cfg: BuildCfg) -> Result<Option<GotDependencies>, i32> {
+    /// `leap cache get`'s download, of what the user's cache lacks of the workspace's dependencies: the workspace's plan, with the keys of its
+    /// native libraries, or the exit status of a failure.
+    fn get_dependencies(&self, cfg: BuildCfg) -> Result<(Plan, std::collections::HashMap<String, String>), i32> {
         let mut plan = self.plan(&[], cfg);
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
@@ -8333,11 +8340,8 @@ impl Workspace {
             let graph = dependency_graph(&plan);
             let top: Vec<_> = self.archive_keys(&plan).into_iter()
                 .filter(|(_, key, top)| *top && crate::build::dependency_cache::derived_missing(key, &cache, &graph)).collect();
-            if !top.is_empty() {
-                let Admitted { derived, .. } = self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg);
-                return Ok(Some(GotDependencies { plan, native_keys, derived }));
-            }
-            return Ok(None);
+            if !top.is_empty() { self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg); }
+            return Ok((plan, native_keys));
         }
         let keys = self.archive_keys(&plan);
         let pinned = !keys.is_empty();
@@ -8351,18 +8355,16 @@ impl Workspace {
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
-        let admitted = self.admit_archives(&plan, &native_keys, downloads, cfg);
-        match admitted.got {
-            crate::build::dependency_cache::Got::Unpacked { .. } => Ok(Some(GotDependencies { plan, native_keys, derived: admitted.derived })),
-            crate::build::dependency_cache::Got::Had => {
-                log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before");
-                Ok(None)
-            }
+        match self.admit_archives(&plan, &native_keys, downloads, cfg) {
+            crate::build::dependency_cache::Got::Unpacked { .. } => {}
+            crate::build::dependency_cache::Got::Had =>
+                log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before"),
             crate::build::dependency_cache::Got::Missing => {
                 log_line(cfg, "the workspace's dependencies are not in the leap cache: `leap build` builds them from source");
-                Err(1)
+                return Err(1);
             }
         }
+        Ok((plan, native_keys))
     }
 
     /// The manifest of the dependency package `package` for the release server's cache, with its packs, in `out`
@@ -8697,6 +8699,22 @@ impl Workspace {
         })
     }
 
+    /// The first module that `lean` does not find below the imports `imports` of a file, though it finds these: what a module of `plan`
+    /// imports that neither the plan nor the toolchain has, as when the workspace has dropped its package.
+    fn dropped_import(&self, plan: &Plan, imports: &[String]) -> Option<String> {
+        let toolchain = load_manifest(&self.base);
+        let toolchain: rustc_hash::FxHashSet<&str> = toolchain.names().collect();
+        let modules: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> = plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
+        let mut seen: rustc_hash::FxHashSet<&str> = Default::default();
+        let mut todo: Vec<&str> = imports.iter().rev().map(String::as_str).collect();
+        while let Some(name) = todo.pop() {
+            if toolchain.contains(name) || !seen.insert(name) { continue; }
+            let Some(module) = modules.get(name) else { return Some(name.to_owned()) };
+            todo.extend(module.imports.iter().rev().map(|i| i.module.as_str()));
+        }
+        None
+    }
+
     /// Whether the dependency modules of `plan` are built for this workspace: the user's cache has each one, of its source as it is,
     /// over the native parts that the workspace linked last ([`Workspace::natives_as_linked`]).
     fn is_dependency_built(&self, plan: &Plan, cfg: BuildCfg) -> bool {
@@ -8723,9 +8741,13 @@ impl Workspace {
             }
             planned => {
                 let plan = self.planned(planned, imports);
-                match built_only.then(|| self.unbuilt_import(&plan, imports, cfg)).flatten() {
+                if !built_only { return Ok(plan); }
+                match self.unbuilt_import(&plan, imports, cfg) {
                     Some(k) => Err(missing(k, true, plan)),
-                    None => Ok(plan),
+                    None => match self.dropped_import(&plan, imports) {
+                        Some(import) => Err(Box::new(MissingImport { import, built: imports.to_vec(), known: false, plan })),
+                        None => Ok(plan),
+                    },
                 }
             }
         }
@@ -8789,21 +8811,6 @@ impl Workspace {
             lean_version: lean_rt::patches::active().version.to_owned(),
         });
     }
-}
-
-/// What a download brought into the user's cache ([`Workspace::admit_archives`]), and the modules, with their artifacts, of the dependency set
-/// that its snapshot and kernel image are of, past the toolchain's.
-struct Admitted {
-    got: crate::build::dependency_cache::Got,
-    derived: Vec<(String, crate::artifact::Hash)>,
-}
-
-/// What `leap cache get` brought ([`Workspace::get_dependencies`]): the workspace's plan, with the keys of its native libraries, and what
-/// [`Admitted::derived`] says.
-struct GotDependencies {
-    plan: Plan,
-    native_keys: std::collections::HashMap<String, String>,
-    derived: Vec<(String, crate::artifact::Hash)>,
 }
 
 /// The archives of the workspace's dependency packages (`keys`, [`Workspace::archive_keys`]) downloaded and checked, not

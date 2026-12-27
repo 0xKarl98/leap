@@ -629,6 +629,12 @@ pub(crate) fn derived_missing(key: &Hash, cache: &Path, graph: &DependencyGraph)
     had(key, cache) && !derived_had(key, cache, graph)
 }
 
+/// What the manifest of `key` names its build derived from the dependency set, once `cache` has taken it
+/// (`downloads/VERSION/KEY.derived`): none when it has not, or the manifest names none.
+pub(crate) fn derived_refs(key: &Hash, cache: &Path) -> Option<DerivedRefs> {
+    serde_json::from_slice(&std::fs::read(download_marker(cache, key).with_extension("derived")).ok()?).ok()?
+}
+
 /// Whether `cache` has what the manifest of `key` names its build derived from the dependency set, as far as a workspace
 /// of dependency modules `graph` takes it: the manifest's names of it, which its admission recorded
 /// (`downloads/VERSION/KEY.derived`), each in the user's snapshot cache, the snapshot when it is of the workspace's set.
