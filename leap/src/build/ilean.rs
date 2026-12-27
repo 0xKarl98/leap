@@ -16,6 +16,7 @@ use crate::lsp::protocol::Position;
 use crate::meta::Meta;
 use crate::parse::stx::Stx;
 use crate::record::Record;
+use lean_rt::name::Comp;
 use lean_rt::obj::{Any, Ref};
 use lean_rt::views::{self as lean, InfoTreeView, InfoView, PartialContextInfoView, PersistentArrayNodeView, SourceInfoView, SyntaxView};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -96,7 +97,7 @@ pub(crate) fn collect_header_imports(names: &crate::name::Names, header: &Stx) -
             let present = |index: usize| i.args().get(index).is_some_and(|p: &Stx| !p.args().is_empty());
             let is_exported = !is_module || present(0);
             out.push(DirectImport {
-                module: names.display(m),
+                module: native_name_to_string(names, m),
                 is_private: !is_exported,
                 is_all: present(3),
                 is_meta: present(1),
@@ -289,7 +290,7 @@ impl IleanCollector {
     }
 
     fn const_ident_from_native_name(&self, elab: &Elab<Meta>, name: crate::name::Name) -> RawIdent {
-        let name_str = elab.m.st.names.display(name);
+        let name_str = native_name_to_string(&elab.m.st.names, name);
         let module = lookup_native_decl_module(elab, name)
             .unwrap_or_else(|| self.module_name.clone());
         RawIdent::Const { module, name: name_str }
@@ -302,7 +303,7 @@ impl IleanCollector {
         for rec in entries {
             if let Record::DeclRanges { name, range: r, selection: s } = rec {
                 decl_ranges.insert(
-                    names.display(*name),
+                    native_name_to_string(names, *name),
                     [
                         r[0].saturating_sub(1),
                         r[2],
@@ -332,7 +333,7 @@ fn lookup_native_decl_module(elab: &Elab<Meta>, name: crate::name::Name) -> Opti
     let owner = modules
         .holders(loaded.as_ref(), idx)
         .find(|&m| m != crate::info::ALWAYS && Some(m) != modules.current)?;
-    Some(elab.m.st.names.display(modules.name(owner)))
+    Some(native_name_to_string(&elab.m.st.names, modules.name(owner)))
 }
 
 fn lookup_lean_decl_module(elab: &Elab<Meta>, name: Ref<'_, lean::Name>) -> Option<String> {
@@ -368,9 +369,30 @@ fn lookup_native_name(names: &crate::name::Names, name: Ref<'_, lean::Name>) -> 
     Some(acc)
 }
 
-/// Format a Lean `Name` identically to Lean's `Name.toString` (matching `lean_rt::name::to_string`).
+/// Lean's `Name.toString` of the name with these components.
+fn name_text(parts: &[Comp<'_>]) -> String {
+    if parts.is_empty() { return "[anonymous]".into(); }
+    // An inaccessible name, one with macro scopes and the delaborator's pseudo-syntax are never escaped.
+    let last = parts.iter().rev().find_map(|p| if let Comp::Str(s) = p { Some(*s) } else { None });
+    let plain = last.is_some_and(|s| s.contains('✝') || s == "_inaccessible" || s == "_hyg")
+        || matches!(parts, [Comp::Str("_")]) || matches!(parts[0], Comp::Str(s) if s.starts_with(['#', '?']));
+    let parts: Vec<String> = parts.iter().map(|p| match p {
+        Comp::Num(n) => n.to_string(),
+        Comp::Str(s) => if plain { None } else { crate::elab::syntax_cmds::quot::escape_part(s) }.unwrap_or_else(|| (*s).to_owned()),
+    }).collect();
+    parts.join(".")
+}
+
 fn lean_name_to_string(name: Ref<'_, lean::Name>) -> String {
-    lean_rt::name::to_string(name)
+    name_text(&lean_rt::name::name_components(name))
+}
+
+fn native_name_to_string(names: &crate::name::Names, name: crate::name::Name) -> String {
+    let parts: Vec<Comp<'_>> = names.parts(name).into_iter().map(|p| match p {
+        crate::name::Part::Str(s) => Comp::Str(names.sym_str(s)),
+        crate::name::Part::Num(n) => Comp::Num(n),
+    }).collect();
+    name_text(&parts)
 }
 
 /// Return `(start_byte, end_byte)` iff `stx.getHeadInfo` is `.original` and `stx.getTailPos? (canonicalOnly := true)`
@@ -654,6 +676,16 @@ fn write_u32_array8(out: &mut Vec<u8>, a: [u32; 8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_written_as_lean_writes_them() {
+        for (parts, text) in [
+            (&[Comp::Str("Lean"), Comp::Str("tactic_<;>_")][..], "Lean.«tactic_<;>_»"), (&[Comp::Str("a"), Comp::Str("b'"), Comp::Num(1)], "a.b'.1"),
+            (&[Comp::Str("x y"), Comp::Str("_hyg"), Comp::Num(3)], "x y._hyg.3"), (&[Comp::Str("n✝")], "n✝"), (&[], "[anonymous]"), (&[Comp::Str("a»")], "a»"),
+        ] {
+            assert_eq!(super::name_text(parts), text);
+        }
+    }
 
     #[test]
     fn ilean_v6_combines_fvar_aliases_drops_locals_and_round_trips() {
