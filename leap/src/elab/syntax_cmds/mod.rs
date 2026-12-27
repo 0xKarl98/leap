@@ -123,8 +123,8 @@ pub trait Host {
     /// `declId`, `decl`'s last component): the scopes taken in it are its own.
     fn enter_decl_context(&mut self, decl: Name) -> Self::DeclContext;
     /// Take the quotation context of the definition written as `name` that the command declares without elaborating it
-    /// (`withInitQuotContext`). `expandDeclNamespace?` leaves the last component of `name` in the `declId`, whose hash is
-    /// the context's hint, except in a name that starts with `_root_`.
+    /// (`withInitQuotContext`). The context's hint is the hash of the `declId`, which `expandDeclNamespace?` has left without
+    /// its namespace (`Elab::decl_namespace`).
     fn take_decl_context(&mut self, name: Name);
     fn leave_decl_context(&mut self, outer: Self::DeclContext);
     /// The `hygiene` option: off, a quotation's identifiers are quoted as they are.

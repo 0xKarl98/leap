@@ -67,3 +67,12 @@ def A.bar : Nat → Nat := hygienic
 /-- info: [some (1890706516), some (1890706517), some (3403126475), some (3403126476)] -/
 #guard_msgs in
 run_meta logInfo m!"{← [`A.foo, `B.foo, `bar, `A.bar].mapM contextOf}"
+
+/-! A name that ends in a number is hashed as a whole. -/
+run_cmd elabCommand (← `(syntax (name := $(mkIdent (.num `Demo 7))) "demo7" : term))
+namespace N
+run_cmd elabCommand (← `(def $(mkIdent (.num `Demo 7)) : Nat → Nat := hygienic))
+end N
+/-- info: some (1920373259) -/
+#guard_msgs in
+run_meta logInfo m!"{← contextOf (.num `N.Demo 7)}"
