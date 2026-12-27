@@ -25,6 +25,7 @@
 //! toolchain's directory name under elan's: every build and program runs on it ([`use_toolchain`]), and the runtime
 //! refuses a set whose LeapMeta is not the binary's.
 pub(crate) mod executable;
+mod setup_file;
 use crate::build::plan::Plan;
 use crate::build::plan_cache;
 use std::path::{Path, PathBuf};
@@ -366,6 +367,7 @@ struct BuildCfg {
     fail_level: LogLevel,
     jobs: Option<usize>,
     reconfigure: bool,
+    no_build: bool,
     no_cache: bool,
     use_ansi: bool,
     /// Leap's own builds alone: stock's `.olean` files are not converted, and the user's cache's stand-ins of them, and
@@ -440,6 +442,7 @@ struct CliOptions {
     fail_level: LogLevel,
     jobs: Option<usize>,
     reconfigure: bool,
+    no_build: bool,
     no_cache: bool,
     offline: bool,
     ansi: AnsiMode,
@@ -458,6 +461,7 @@ impl Default for CliOptions {
             fail_level: LogLevel::Error,
             jobs: None,
             reconfigure: false,
+            no_build: false,
             no_cache: false,
             offline: false,
             ansi: AnsiMode::Auto,
@@ -570,6 +574,10 @@ impl CliOptions {
                 "--reconfigure" => {
                     no_val(i)?;
                     self.reconfigure = true;
+                }
+                "--no-build" => {
+                    no_val(i)?;
+                    self.no_build = true;
                 }
                 "--no-cache" => {
                     no_val(i)?;
@@ -1127,12 +1135,12 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
         running_release()
     };
 
-    if as_lake && !matches!(cmd, "build" | "update" | "exe" | "exec" | "test" | "check-test" | "lint" | "check-lint" | "lean" | "serve" | "clean" | "env" | "help") {
+    if as_lake && !matches!(cmd, "build" | "update" | "exe" | "exec" | "test" | "check-test" | "lint" | "check-lint" | "lean" | "serve" | "setup-file" | "clean" | "env" | "help") {
         // Matches vscode-lean4's `lake.ts` SubCommandNotFound check.
         eprintln!("error: unknown command '{cmd}'");
         return 1;
     }
-    if matches!(cmd, "build" | "exe" | "exec" | "test" | "lint" | "lean") && !opts.wants_help
+    if matches!(cmd, "build" | "exe" | "exec" | "test" | "lint" | "lean" | "setup-file") && !opts.wants_help
         && std::env::var_os(crate::build::partial::EVICT_VAR).is_none()
     {
         return rerun_past_cache_misses();
@@ -1381,6 +1389,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let cfg = BuildCfg::new(LogStream::Other, &opts);
             run_leap_lean(&workspace, workspace_explicit, file, cfg, &defines, LeanInvocationMode::LakeSetup)
         }
+        "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
             let (positionals, after_dd) = match opts.parse_all(args, &mut i) {
                 Ok(parsed) => parsed,
@@ -1457,10 +1466,20 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                 if is_shim_flag || prog_args.is_empty() {
                     return lean_main_in(prog_args, &workspace);
                 }
-                match parse_lean_shim_file_args(prog_args) {
-                    Ok(Some((defines, file))) => {
+                match setup_file::parse_lean_shim_args(prog_args) {
+                    Ok(Some(parsed)) => {
+                        if parsed.setup.is_some() || !parsed.dynlibs.is_empty() || !parsed.plugins.is_empty() {
+                            return setup_file::run_lean_with_setup(&parsed, &workspace);
+                        }
                         let cfg = BuildCfg::new(LogStream::Other, &opts);
-                        return run_leap_lean(&workspace, workspace_explicit, &file, cfg, &defines, LeanInvocationMode::RawLean);
+                        return run_leap_lean(
+                            &workspace,
+                            workspace_explicit,
+                            &parsed.file,
+                            cfg,
+                            &parsed.defines,
+                            LeanInvocationMode::RawLean,
+                        );
                     }
                     Ok(None) => {}
                     Err(e) => fail_usage(&e),
@@ -13078,17 +13097,20 @@ fn lean_main_in(args: &[String], dir: &Path) -> i32 {
         println!("{}", prefix.join("lib/lean").display());
         return 0;
     }
-    match parse_lean_shim_file_args(args) {
-        Ok(Some((defines, file))) => {
+    match setup_file::parse_lean_shim_args(args) {
+        Ok(Some(parsed)) => {
+            if parsed.setup.is_some() || !parsed.dynlibs.is_empty() || !parsed.plugins.is_empty() {
+                return setup_file::run_lean_with_setup(&parsed, dir);
+            }
             let workspace = std::env::current_dir().expect("cwd");
             let opts = CliOptions::default();
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            return run_leap_lean(&workspace, false, &file, cfg, &defines, LeanInvocationMode::RawLean);
+            return run_leap_lean(&workspace, false, &parsed.file, cfg, &parsed.defines, LeanInvocationMode::RawLean);
         }
         Ok(None) => {}
         Err(e) => fail_usage(&e),
     }
-    fail("expected `--server`, `--version`, `--githash`, `--help`, `--print-prefix`, `--print-libdir`, `--run FILE [ARG…]`, or `[-D name=value]... FILE`")
+    fail("expected `--server`, `--version`, `--githash`, `--help`, `--print-prefix`, `--print-libdir`, `--run FILE [ARG…]`, or `[-D name=value]... [--setup FILE] FILE`")
 }
 
 fn caller_lean_githash(patch: &lean_rt::patches::LeanPatch) -> String {
