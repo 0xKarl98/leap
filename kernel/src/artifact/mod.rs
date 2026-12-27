@@ -296,32 +296,6 @@ impl Input {
         Ok(section)
     }
 
-    /// Validate and flush an entered native module without encoding or installing an artifact.
-    /// Runs the same checkpoint, toolchain, import, and flush checks as `commit_hashed_artifact`,
-    /// then rolls back the publication checkpoint so the module earns no installed artifact,
-    /// digest, or importer rights.
-    pub(super) fn verify_artifact(
-        &mut self,
-        checkpoint: ModuleCheckpoint,
-        module: &Module<'_>,
-    ) -> Result<()> {
-        self.owns_checkpoint(&checkpoint.module)?;
-        if module.toolchain != checkpoint.toolchain {
-            self.rollback_module_artifact(checkpoint)?;
-            return Err("kernel artifact toolchain differs from the entered module".into());
-        }
-        if let Err(error) = self.artifact_commit_imports(module) {
-            self.rollback_module_artifact(checkpoint)?;
-            return Err(error);
-        }
-        let _blocks = std::mem::take(&mut self.views.installed_blocks);
-        if let Err(error) = self.commit_artifact_checkpoint(checkpoint.module) {
-            self.rollback(checkpoint.publication)?;
-            return Err(error);
-        }
-        self.rollback(checkpoint.publication)
-    }
-
     fn artifact_commit_imports(&self, module: &Module<'_>) -> Result<ResolvedImports> {
         if !self.current_module_is(module.index)
             || self.native_module_name(module.index) != Some(module.name)

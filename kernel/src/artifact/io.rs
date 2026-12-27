@@ -34,16 +34,6 @@ impl Input {
         self.commit_hashed_artifact(checkpoint, module, provenance, &Blake3)
     }
 
-    /// Validate and flush an entered native module without encoding or installing an artifact.
-    pub fn verify_module_artifact(
-        &mut self,
-        checkpoint: ModuleCheckpoint,
-        module: &Module<'_>,
-    ) -> Result<()> {
-        self.ensure_publishes()?;
-        self.verify_artifact(checkpoint, module)
-    }
-
     /// Validate and replay one section from the build's kernel artifact store.
     pub fn import_module_artifact(
         &mut self,

@@ -6298,12 +6298,17 @@ impl ModuleTransaction {
     /// Validate and flush the module without encoding or installing a kernel section.
     fn verify(&mut self, kernel: &mut Kernel, axioms: &mut AxiomNames<'_>) -> Result<(), String> {
         let (module, checkpoint, memo) = self.0.take().expect("active module");
-        let seen = axioms.seen(kernel, &module)?;
-        let result = module.with_kernel_axioms(&mut kernel.input, &seen, |input, m| input.verify_module_artifact(checkpoint, m));
+        let seen = axioms.seen(kernel, &module);
+        let flush = match seen {
+            Ok(_) => kernel.input.flush().map_err(|e| kernel.to.input_error(e)),
+            Err(e) => Err(e),
+        };
+        let rollback = kernel.input.rollback_module_artifact(checkpoint).map_err(|e| e.to_string());
         kernel.to.rollback(memo);
         kernel.invalidate_handles();
         release_checking_memory(kernel)?;
-        result.map_err(|e| kernel.to.input_error(e))
+        flush?;
+        rollback
     }
     /// A refused commit already discarded the module. An installed module cannot reach rollback on failure.
     fn rollback(&mut self, kernel: &mut Kernel) -> Result<(), String> {
