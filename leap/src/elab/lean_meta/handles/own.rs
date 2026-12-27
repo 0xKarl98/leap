@@ -109,6 +109,10 @@ pub(crate) struct Objects {
     /// Escaped `ST.Ref` (and ref-reaching `Thunk`) addresses reachable from roots in `escaped_with_refs`.
     escaped_ref_cells: FxHashSet<usize>,
     escaped_with_refs_live_after_sweep: usize,
+    /// While a cell's next value is walked: its [`LARGE`] parts that were indexed.
+    parts: Option<Vec<ObjId>>,
+    /// By cell, the parts indexed for its values. The index is the last owner of those of a value that is gone.
+    cell_parts: FxHashMap<usize, Vec<ObjId>>,
     /// Reusable `values` table for `copy_graph` to avoid per-call hash map allocation.
     scratch_values: FxHashMap<usize, Out>,
     /// Indexed immutable subgraphs whose values contain no runtime-specific handle or closure, by address.
@@ -895,8 +899,9 @@ struct Node<'s> {
     large: Vec<Ref<'s>>,
 }
 
-/// An immutable part of this many objects is indexed although it has one owner, when what holds it is not immutable
-/// itself. A map of tasks has an unfinished one whenever it is written, and its finished entries are visited once.
+/// An immutable part of this many objects of a cell's value is indexed although it has one owner, when what holds it is
+/// not immutable itself. A map of tasks has an unfinished one whenever it is written, and its finished entries are
+/// visited once.
 const LARGE: usize = 64;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1044,6 +1049,7 @@ impl Objects {
     /// After a module, whose extension states the next one no longer reads: release what only the index keeps.
     pub(crate) fn end_module(&mut self) {
         self.end_declaration();
+        self.cell_parts.clear();
         self.handoff_pure.clear();
         self.escaped.clear();
         self.escaped_cells.clear();
@@ -1057,6 +1063,7 @@ impl Objects {
     /// Reclaim unreferenced conversion-cache entries on LSP rollback, where `end_module` never runs.
     pub(crate) fn collect_rollback(&mut self) {
         self.published.declarations = None;
+        self.cell_parts.clear();
         self.handoff_pure.clear();
         self.escaped.clear();
         self.escaped_cells.clear();
@@ -1382,13 +1389,18 @@ impl Objects {
     /// have been freed unless certified). A value the cell kept without converting it (written before the cell escaped)
     /// can hold local handles, so the previous value is a predecessor only with a certificate.
     pub(crate) fn copy_cell<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, target: usize, root: Ref, previous: usize) -> R<Obj> {
+        let replaces = ObjId::from_addr(previous).is_some();
         let previous = self.published.get(previous)
             .or_else(|| ObjId::from_addr(previous).and_then(|id| {
                 self.escaped.get(&id)
                     .or_else(|| self.escaped_with_refs.get(&id))
                     .map(|r| r.clone().into_obj())
             }));
-        let (value, _, escaped_kind) = self.copy_graph::<_, true, false>(rt, root, previous.as_ref().map_or_else(|| Ref::scalar(0), Obj::borrow))?;
+        // A task or a thunk is written once, and nothing would release the parts of its value.
+        self.parts = (target != 0 && replaces).then(Vec::new);
+        let copied = self.copy_graph::<_, true, false>(rt, root, previous.as_ref().map_or_else(|| Ref::scalar(0), Obj::borrow));
+        if let Some(parts) = self.parts.take() { self.keep_parts(target, parts); }
+        let (value, _, escaped_kind) = copied?;
         if target != 0 {
             if escaped_kind != EscapedKind::ThunksOnly && self.escaped_cells.contains(&target) {
                 // A `Thunk` reachable from `escaped` now holds an `ST.Ref`, incomplete task, promise,
@@ -1410,6 +1422,21 @@ impl Objects {
             }
         }
         Ok(value)
+    }
+
+    /// Note the `parts` indexed for the next value of the cell `target`, and release those of its values that are gone.
+    fn keep_parts(&mut self, target: usize, parts: Vec<ObjId>) {
+        if parts.is_empty() && !self.cell_parts.contains_key(&target) { return; }
+        let kept = self.cell_parts.entry(target).or_default();
+        let mut dead = Vec::new();
+        kept.retain(|id| match self.published.nodes.get(id) {
+            Some(part) if part.ref_handle().is_sole_reference() => { dead.push(*id); false }
+            Some(_) => true,
+            None => false,
+        });
+        kept.extend(parts);
+        if kept.is_empty() { self.cell_parts.remove(&target); }
+        self.published.release(dead);
     }
 
     /// Zero-allocation recursive diff over an already-certified `escaped` (`ALLOW_REFS = false`) or
@@ -2047,8 +2074,9 @@ impl Objects {
                         }
                     }
                 }
-                if PUBLISH && !stable {
+                if !stable && let Some(parts) = &mut self.parts {
                     for &part in &node.large {
+                        parts.push(part.id());
                         if defer_mutations { deferred.push(Deferred::Published(part.to_owned())); } else { self.published.retain(part); }
                     }
                 }
@@ -2630,14 +2658,30 @@ mod tests {
                 let mut objects = Objects::default();
                 let list = |n: usize| (0..n).fold(Obj::scalar(0), |tail, i| Obj::ctor(1, [Obj::scalar(i), tail], 0));
                 let task = Obj::pending_task(Obj::scalar(0), rt.tasks.owner_id());
-                let map = Obj::ctor(0, [list(4 * LARGE), list(LARGE / 2), task], 0);
-                let kept = objects.copy_cell(rt, 0, map.borrow(), 0).unwrap();
-                assert!(kept.borrow().same(map.borrow()));
-                let indexed = |o: Ref<'_>| objects.published.nodes.contains(&o.id());
-                assert!(!indexed(map.borrow()), "its task is not finished");
-                let (large, small) = (map.borrow().field(0), map.borrow().field(1));
-                assert!(indexed(large) && !indexed(large.field(1)), "the large part is indexed as a whole");
-                assert!(!indexed(small));
+                let map = || Obj::ctor(0, [list(4 * LARGE), list(LARGE / 2), task.clone()], 0);
+                let indexed = |objects: &Objects, o: Ref<'_>| objects.published.nodes.contains(&o.id());
+                let cell = Obj::new_cell(Obj::ctor(0, [Obj::scalar(0)], 0));
+                let write = |objects: &mut Objects, rt: &mut _, value: Obj| {
+                    let c = cell.borrow();
+                    let kept = objects.copy_cell(rt, c.addr(), value.borrow(), c.cell_value_addr()).unwrap();
+                    assert!(kept.borrow().same(value.borrow()));
+                    c.set_cell(kept);
+                };
+                let value = map();
+                write(&mut objects, rt, value.clone());
+                assert!(!indexed(&objects, value.borrow()), "its task is not finished");
+                let (large, small) = (value.borrow().field(0), value.borrow().field(1));
+                assert!(indexed(&objects, large) && !indexed(&objects, large.field(1)), "the large part is indexed as a whole");
+                assert!(!indexed(&objects, small));
+                // The index keeps no values that the cell no longer has, but for the last one.
+                drop(value);
+                let before = objects.published.nodes.len();
+                for _ in 0..10 { write(&mut objects, rt, map()); }
+                assert!(objects.published.nodes.len() <= before + 1);
+                // What is written once has no later write that could release its parts.
+                let once = map();
+                drop(objects.copy_cell(rt, 8, once.borrow(), 0).unwrap());
+                assert!(!indexed(&objects, once.borrow().field(0)));
             });
         }).unwrap().join().unwrap();
     }
