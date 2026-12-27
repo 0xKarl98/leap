@@ -9214,6 +9214,9 @@ fn verbose_builds_tell_lakes_lean_commands() {
                     let row = &row.replace("Converted ", "Replayed ").replace("Converting ", "Replaying ");
                     module = ["Built ", "Replayed ", "Building ", "Replaying "].iter().any(|verb| row.starts_with(verb)) && !row.contains(':');
                     if module { jobs.push(format!("{icon} {row}")); }
+                } else if line.starts_with("Some ") {
+                    // The targets that failed, after the last job.
+                    module = false;
                 } else if module && ["trace: ", "info: ", "warning: ", "error: "].iter().any(|level| line.starts_with(level)) {
                     let job = jobs.last_mut().unwrap();
                     *job = format!("{job}\n{line}");
