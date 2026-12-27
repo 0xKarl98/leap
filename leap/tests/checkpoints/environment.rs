@@ -2263,7 +2263,7 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         ("Low.lean", format!("import Dep.Low\n#eval LOW\n#check top\n#eval TOP\n#eval (default : Fin 7)\nexample : low = 1 := by simp\ndef top := 5\n#eval top\n#print top\n{name}")),
         ("Again.lean", "import Dep.Low\nimport Dep.Simp\nexample : low = 1 := by simp\ntheorem low_eq : low = 1 := rfl\ndef own := 3\n#eval own\n".into()),
         ("Loads.lean", "import Dep.Low\nopen Lean\n#eval show CoreM Unit from do IO.println (← getEnv).header.moduleNames.back?\n".into()),
-        ("Dep/Top.lean", format!("import Dep.Low\n#check top\n#eval nope\n{name}")),
+        ("Dep/Top.lean", format!("import Dep.Low\nexample : False := True.intro\n#check top\n{name}")),
         ("Dep/Simp.lean", format!("import Dep.Low\nexample : low = 1 := by simp\n{name}")),
     ] {
         let path = root.join("p").join(path);
@@ -2285,11 +2285,15 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         sets
     };
     let before = sets();
+    // The project imports less from here on, without a build: a file's plan has no more than the file imports.
+    fs::write(root.join("p/P.lean"), "import Dep.Low\n").unwrap();
+    let is_wider = || fs::read_dir(root.join("p/.lake/leap/dep-memos")).is_ok_and(|mut memos| memos.any(|memo| memo.unwrap().file_name().to_string_lossy().ends_with("-wider.json")));
     for (dir, file) in [("", "Low.lean"), ("", "Again.lean"), ("", "Loads.lean"), ("", "dep/Dep/Top.lean"), ("", "dep/Dep/Low.lean"), ("scripts", "../dep/Dep/Top.lean")] {
         fs::create_dir_all(root.join("p").join(dir)).unwrap();
         let of = |bin: &std::path::Path| if dir.is_empty() { run(bin, dir, &["env", "lean", file]) } else { run(bin, dir, &["-d", "..", "env", "lean", file]) };
         assert_eq!(of(&leap), of(&stock), "{dir} {file}");
         assert_eq!(sets(), before, "{file} made a set of its own");
+        assert!(is_wider(), "{file} was not checked over a wider set");
     }
     // Files whose name is that of a module of the set, each after one with the same imports that is checked over the set: scratch files with an
     // error, and the dependency's own as `lean` names it from the package's directory.
@@ -2298,7 +2302,7 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         for set in sets().into_iter().filter(|set| !before.contains(set)) { fs::remove_dir_all(leap_home.join(".cache/leap/sets").join(set)).unwrap(); }
         fs::remove_dir_all(root.join("p/.lake/leap/dep-memos")).unwrap();
         assert_eq!(run(&leap, "", &["env", "lean", "Low.lean"]), run(&stock, "", &["env", "lean", "Low.lean"]));
-        assert_eq!(sets(), before, "the file before {module} made a set of its own");
+        assert!(sets() == before && is_wider(), "the file before {module} was not checked over the wider set");
         let expected = run(&stock, dir, &args);
         assert!(expected.1.contains(&format!("{module}\n")), "{expected:?}");
         for _ in 0..2 { assert_eq!(run(&leap, dir, &args), expected, "{dir} {args:?}"); }
