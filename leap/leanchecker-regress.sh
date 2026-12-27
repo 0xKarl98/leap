@@ -113,31 +113,16 @@ check "fresh-multi-rejects" bash -lc '
   ! HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$LP"'" "'"$LEAP_LC"'" --fresh Pkg >/dev/null 2>&1
 '
 
-# 3. Import record reuse and tamper invalidation in default mode.
+# 3. Default mode checks both imports and targets from scratch every run without writing cache records.
 rm -rf "$LEAP_HOME/.cache/leap/leanchecker"
 run1_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r1.err")
 check "default-first-run-rechecks-import" grep -q "rechecking import Pkg.Base" <<< "$run1_out"
 check "default-first-run-replays-target" grep -q "replaying Pkg.Use" <<< "$run1_out"
+check "default-writes-no-cache-records" test ! -e "$LEAP_HOME/.cache/leap/leanchecker"
 
 run2_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r2.err")
-check "default-second-run-reuses-import-record" bash -lc '! grep -q "rechecking import Pkg.Base" <<< "'"$run2_out"'"'
+check "default-second-run-still-rechecks-import" grep -q "rechecking import Pkg.Base" <<< "$run2_out"
 check "default-second-run-still-replays-target" grep -q "replaying Pkg.Use" <<< "$run2_out"
-
-# Corrupt the cached import record for Pkg.Base (flip bytes in the record file): must recheck and still pass.
-python3 -c '
-import glob, os
-d = "'"$LEAP_HOME"'/.cache/leap/leanchecker"
-hit = 0
-for p in glob.glob(os.path.join(d, "*.bin")):
-    b = bytearray(open(p, "rb").read())
-    if b"Pkg.Base" in b:
-        b[-17] ^= 0xff
-        open(p, "wb").write(b)
-        hit += 1
-assert hit >= 1, "expected cached record for Pkg.Base"
-'
-run3_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r3.err")
-check "corrupted-record-falls-back-to-recheck" grep -q "rechecking import Pkg.Base" <<< "$run3_out"
 
 # 4. Craft tampered `.olean` files with stock Lean's `saveModuleDataParts` (bypassing the kernel).
 TAMPER="$TMP/tamper"
@@ -331,9 +316,9 @@ check "ill-typed-unsafe-both-accept" bash -lc '
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" Tamper.IllTypedUnsafe >/dev/null 2>&1
 '
 
-# Tampered import `.olean` after a cached import record was written: leap MUST recheck & reject!
+# Tampered import `.olean`: leap checks imports in default mode and MUST reject!
 cp "$TAMPER/lib/TamperBase/Pkg/Base.olean"* "$PROJ/.lake/build/lib/lean/Pkg/"
-check "tampered-import-invalidates-record" bash -lc '
+check "tampered-import-rejected-in-default" bash -lc '
   ! (cd "'"$PROJ"'" && HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$LP"'" "'"$LEAP_LC"'" -v Pkg.Use >"'"$TMP/ti.out"'" 2>"'"$TMP/ti.err"'")
 '
 

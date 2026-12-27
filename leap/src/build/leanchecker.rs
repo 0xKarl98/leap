@@ -6,14 +6,10 @@
 //! Leap's kernel performed the check.
 //!
 //! Verification rules:
-//! - `--fresh` and `--from-export` never reuse any prior kernel check, bootstrap image, or cached section.
-//! - Default mode (`leanchecker [mods...]`) always decodes and checks every target module from its `.olean` files on
-//!   disk in this run. Non-target imports are checked in this run too, except when a `leanchecker` record in the user's
-//!   home cache (`~/.cache/leap/leanchecker`, never `LEAP_RUN_CACHE_DIR`) from an earlier run of this exact build
-//!   (`LEAP_BUILD_ID` and kernel ABI fingerprint) matches the exact bytes and presence of all `.olean` parts
-//!   (`.olean`, `.olean.server`, `.olean.private`) on disk and their import records, AND every declaration in its
-//!   imported kernel section matches the declarations decoded from those `.olean` bytes 1-to-1 with no extra or
-//!   altered entries. Kernel sections produced by `leap build` never qualify for import reuse.
+//! - Every mode (`leanchecker [mods...]`, `--fresh`, and `--from-export`) checks every declaration from scratch in
+//!   this run using Leap's kernel; no prior check, bootstrap image, or cached record is reused.
+//! - Default mode (`leanchecker [mods...]`) checks every target module and its transitive imports from their `.olean`
+//!   files on disk in this run using per-module kernel views.
 //! - Every `.olean` module's exported and server parts are checked for consistency against its most private part.
 //! - Every inductive type's metadata and every constructor and recursor are verified bidirectionally against what
 //!   `leap_kernel` generated, after `input.flush()` succeeds. Expression comparison erases binder names, binder info,
@@ -44,16 +40,15 @@ use leap_kernel::parse::artifact::{Import as KImport, Module as KModule, Provena
 use leap_kernel::term::{self as kt, Node as KNode, Univ as KUniv};
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const STOCK_TOOLCHAIN: Toolchain<'static> = Toolchain { version: env!("LEAN_VERSION"), githash: env!("LEAN_GITHASH") };
 const CORE_ROOTS: &[&str] = &["Init", "Std", "Lean", "Lake"];
-const RECORD_VERSION: u32 = 1;
 
 const HELP: &str = "\
 leanchecker (Leap) — verify Lean .olean files and NDJSON exports using Leap's kernel.
@@ -66,16 +61,13 @@ Usage:
 Options:
   --fresh          Replay the module and all transitive imports into a fresh kernel environment
   --from-export    Verify a Lean 4 NDJSON export file
-  -v, --verbose    Print each module replayed and whether imports were rechecked or cached
+  -v, --verbose    Print each module replayed and each import checked
   --silent         Suppress informational stdout messages
   -h, --help       Show this help text
 
-Note: checking is performed by Leap's kernel, not Lean's C++ kernel. In default mode,
-non-target imports may rest on an earlier `leanchecker` run's record in the user's cache
-(`~/.cache/leap/leanchecker`) from this exact build over the exact same .olean files;
-targets, `--fresh`, and `--from-export` ignore all records and check everything from scratch.
-Use `--fresh` when checking a project you do not trust, since project code running during a
-build can also write to the user's home cache.";
+Note: checking is performed by Leap's kernel, not Lean's C++ kernel. Every run checks
+targets and their transitive imports from their .olean files from scratch; no prior check,
+bootstrap image, or cache record is reused.";
 
 /// Entry point when invoked as `leanchecker`.
 pub fn main(args: &[String]) -> i32 {
@@ -636,16 +628,7 @@ impl<'a> OleanDecoder<'a> {
 // Module loading, `.olean` part-consistency checks, and all-or-nothing core fallback
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum ModuleSourceHash {
-    /// Explicit 3-slot presence/hash record for (`.olean`, `.olean.server`, `.olean.private`).
-    Olean([Option<Hash>; 3]),
-    /// Core module decoded from Leap's release toolchain `Section::Constants` (hash of the `.oleap` artifact).
-    ReleaseCore(Hash),
-}
-
 struct LoadedModule {
-    name: String,
     is_module: bool,
     /// Imports recorded in the exported part (`parts[0].imports`), used by stock default mode.
     exported_imports: Vec<PlanImport>,
@@ -655,7 +638,6 @@ struct LoadedModule {
     consts: Vec<Const>,
     /// Non-partial definitions owned by this module that are exported as axioms in its exported part.
     unexposed_defs: Vec<Name>,
-    source_hash: ModuleSourceHash,
 }
 
 fn expr_alpha_eq(st: &Store, a: Expr, b: Expr) -> bool {
@@ -892,12 +874,6 @@ impl ModuleLoader {
         }
         let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
         let image = Image::read_unhashed(&refs, &STOCK_TOOLCHAIN).map_err(|r| r.0)?;
-        let hashes = image.hashes();
-        let part_hashes = [
-            Some(hashes[0]),
-            has_server.then(|| hashes[1]),
-            has_private.then(|| hashes[2]),
-        ];
 
         let n = files.len();
         let mut part_datas = Vec::with_capacity(n);
@@ -979,13 +955,11 @@ impl ModuleLoader {
         }
 
         Ok(LoadedModule {
-            name: module.to_string(),
             is_module,
             exported_imports,
             all_imports,
             consts: private_consts,
             unexposed_defs,
-            source_hash: ModuleSourceHash::Olean(part_hashes),
         })
     }
 
@@ -1042,13 +1016,11 @@ impl ModuleLoader {
         }
 
         Ok(LoadedModule {
-            name: module.to_string(),
             is_module,
             exported_imports: imports.clone(),
             all_imports: imports,
             consts,
             unexposed_defs,
-            source_hash: ModuleSourceHash::ReleaseCore(art_entry.hash),
         })
     }
 
@@ -2082,305 +2054,8 @@ fn subsumes_info(st: &Store, env_map: &FxHashMap<Name, Const>, c1: &Const, c2: &
 }
 
 // ---------------------------------------------------------------------------
-// Mode 1 (`--fresh`) and Mode 2 (default with content-addressed import records)
+// Mode 1 (`--fresh`) and Mode 2 (default: full in-run check of targets and imports)
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize, Deserialize)]
-struct ImportRecord {
-    version: u32,
-    build_id: String,
-    kernel_abi: Hash,
-    module_name: String,
-    source_hash: ModuleSourceHash,
-    is_module: bool,
-    exported_imports: Vec<(String, bool, bool, bool)>,
-    import_record_hashes: Vec<Hash>,
-    section_hash: Hash,
-    section_bytes: Vec<u8>,
-}
-
-fn leanchecker_cache_dir() -> PathBuf {
-    crate::elab::lean_meta::home_cache_dir().join("leanchecker")
-}
-
-fn kernel_hints_eq(a: &Hints, b: KHints) -> bool {
-    match (a, b) {
-        (Hints::Opaque, KHints::Opaque) | (Hints::Abbrev, KHints::Abbrev) => true,
-        (Hints::Regular(x), KHints::Regular(y)) => *x == y,
-        _ => false,
-    }
-}
-
-const BUILTIN_SPECIAL_NAMES: &[&[&str]] = &[
-    &["Nat"],
-    &["Nat", "zero"],
-    &["Nat", "succ"],
-    &["Nat", "add"],
-    &["Nat", "sub"],
-    &["Nat", "mul"],
-    &["Nat", "pow"],
-    &["Nat", "gcd"],
-    &["Nat", "mod"],
-    &["Nat", "div"],
-    &["Nat", "beq"],
-    &["Nat", "ble"],
-    &["Nat", "land"],
-    &["Nat", "lor"],
-    &["Nat", "xor"],
-    &["Nat", "shiftLeft"],
-    &["Nat", "shiftRight"],
-    &["String"],
-    &["String", "ofList"],
-    &["Char"],
-    &["Char", "ofNat"],
-    &["List"],
-    &["List", "nil"],
-    &["List", "cons"],
-    &["ByteArray"],
-    &["UInt8"],
-    &["Eq"],
-    &["Bool"],
-    &["Bool", "true"],
-    &["Bool", "false"],
-    &["Quot"],
-    &["Quot", "mk"],
-    &["Quot", "lift"],
-    &["Quot", "ind"],
-];
-
-fn lookup_name_parts(st: &Store, parts: &[&str]) -> Option<Name> {
-    let mut cur = Name::ANON;
-    for &p in parts {
-        cur = st.names.find_str(cur, p)?;
-    }
-    Some(cur)
-}
-
-/// Verify that the kernel section just installed by `import_module_artifact` contains every safe,
-/// non-partial declaration decoded from the `.olean` bytes on disk (`consts`) with identical signatures,
-/// bodies, hints, inductives, constructors, recursor rules, and quotients, and no extra newly-interned
-/// or special-builtin declarations. Paired with `replay_one`'s closed-world `.olean` reference check,
-/// this guarantees that even an untrusted cache record cannot make `leanchecker` check a target against
-/// anything other than what the `.olean` files contain.
-fn verify_imported_record(
-    st: &Store,
-    input: &mut Input,
-    to: &mut ToKernel,
-    consts: &[Const],
-    visible_imports: &ImportLookup<'_>,
-    names_before: usize,
-    names_after: usize,
-) -> bool {
-    let mut seen: FxHashSet<Name> = FxHashSet::default();
-    let mut expected_new_knames: FxHashSet<kt::Name> = FxHashSet::default();
-
-    for c in consts {
-        if c.unsafe_ || matches!(c.kind, Kind::Def { partial: true, .. }) {
-            continue;
-        }
-        if !seen.insert(c.name) {
-            return false;
-        }
-        let kn = to.name(st, input, c.name);
-        if !input.declared(kn) {
-            return false;
-        }
-        let vis = input.visible_constant(kn);
-        let Ok(kdecl) = input.get_decl(vis).cloned() else {
-            return false;
-        };
-        if kdecl.unsafe_ || kdecl.partial {
-            return false;
-        }
-        if !kparams_eq(st, input, &c.lparams, &kdecl.params) || !kexpr_eq(st, input, c.ty, kdecl.ty) {
-            return false;
-        }
-
-        if let Some(imp_entry) = visible_imports.lookup(c.name) {
-            // Already declared in a transitive import: only a matching safe duplicate theorem is skipped by
-            // `replay_consts` (and therefore adds 0 declarations to this module).
-            let Kind::Thm { all, .. } = &c.kind else {
-                return false;
-            };
-            if imp_entry != Some(all) || !matches!(kdecl.kind, KKind::Opaque) {
-                return false;
-            }
-            continue;
-        }
-
-        expected_new_knames.insert(kn);
-        let kind_ok = match (&c.kind, &kdecl.kind) {
-            (Kind::Axiom, KKind::Axiom) => true,
-            (Kind::Def { value, hints, partial: false, .. }, KKind::Definition { value: kv, hints: kh }) => {
-                kernel_hints_eq(hints, *kh) && kexpr_eq(st, input, *value, *kv)
-            }
-            (Kind::Thm { .. }, KKind::Opaque) | (Kind::Opaque { .. }, KKind::Opaque) => true,
-            (
-                Kind::Induct { nparams, nindices, all, ctors, is_rec, reflexive, nnested },
-                KKind::Inductive { params, indices, ctors: kctors, recursive, reflexive: kref, nested, all: kall, .. },
-            ) => {
-                all.contains(&c.name)
-                    && *params == *nparams as usize
-                    && *indices == *nindices as usize
-                    && *recursive == *is_rec
-                    && *kref == *reflexive
-                    && *nested == *nnested as usize
-                    && kctors.len() == ctors.len()
-                    && kctors.iter().zip(ctors).all(|(&kn, &sn)| kdisplay_eq(st, input, sn, kn))
-                    && kall.len() == all.len()
-                    && kall.iter().zip(all).all(|(&kn, &sn)| kdisplay_eq(st, input, sn, kn))
-            }
-            (
-                Kind::Ctor { induct, cidx, nparams, nfields },
-                KKind::Constructor { induct: kinduct, params, fields },
-            ) => {
-                let kth_ctor = input.get_decl(*kinduct).ok().and_then(|id| match &id.kind {
-                    KKind::Inductive { ctors: kctors, .. } => kctors.get(*cidx as usize).copied(),
-                    _ => None,
-                });
-                kth_ctor.is_some_and(|kn| kdisplay_eq(st, input, c.name, kn))
-                    && kdisplay_eq(st, input, *induct, *kinduct)
-                    && *params == *nparams as usize
-                    && *fields == *nfields as usize
-            }
-            (
-                Kind::Rec { nparams, nindices, nmotives, nminors, rules, k, .. },
-                KKind::Recursor { params, indices, motives, minors, rules: krules, k: kk, .. },
-            ) => {
-                *params == *nparams as usize
-                    && *indices == *nindices as usize
-                    && *motives == *nmotives as usize
-                    && *minors == *nminors as usize
-                    && *kk == *k
-                    && rules.len() == krules.len()
-                    && rules.iter().zip(krules.iter()).all(|(r, kr)| {
-                        kdisplay_eq(st, input, r.ctor, kr.ctor)
-                            && kr.nfields == r.nfields as usize
-                            && kexpr_eq(st, input, r.rhs, kr.rhs)
-                    })
-            }
-            (Kind::Quot(qkind), KKind::Quot(ks)) => matches!(
-                (*qkind, ks.as_str()),
-                (0, "type") | (1, "ctor") | (2, "lift") | (3, "ind")
-            ),
-            _ => false,
-        };
-        if !kind_ok {
-            return false;
-        }
-    }
-
-    // Reject any extra declaration added under a newly interned kernel name during `import_module_artifact`.
-    for raw in names_before..names_after {
-        let kn = raw as kt::Name;
-        if input.get_decl(kn).is_ok() {
-            let disp = input.display_name(kn);
-            if !expected_new_knames.contains(&disp) {
-                return false;
-            }
-        }
-    }
-
-    // Reject any phantom special/builtin declaration not present in this `.olean` or its transitive `.olean` imports.
-    for parts in BUILTIN_SPECIAL_NAMES {
-        let allowed = lookup_name_parts(st, parts)
-            .is_some_and(|n| seen.contains(&n) || visible_imports.contains(n));
-        if !allowed {
-            let mut kn = 0 as kt::Name;
-            for &p in *parts {
-                kn = input.str_name(kn, p);
-            }
-            if input.declared(kn) {
-                return false;
-            }
-        }
-    }
-
-    true
-}
-
-fn compute_record_key(
-    module: &LoadedModule,
-    import_record_hashes: &[Hash],
-) -> Hash {
-    let mut h = blake3::Hasher::new();
-    h.update(&RECORD_VERSION.to_le_bytes());
-    h.update(env!("LEAP_BUILD_ID").as_bytes());
-    h.update(b"\0");
-    h.update(&crate::artifact::toolchain());
-    h.update(module.name.as_bytes());
-    h.update(b"\0");
-    h.update(&[u8::from(module.is_module)]);
-    match &module.source_hash {
-        ModuleSourceHash::Olean(slots) => {
-            h.update(b"olean");
-            for slot in slots {
-                match slot {
-                    Some(dh) => {
-                        h.update(&[1]);
-                        h.update(dh);
-                    }
-                    None => {
-                        h.update(&[0]);
-                    }
-                }
-            }
-        }
-        ModuleSourceHash::ReleaseCore(dh) => {
-            h.update(b"core");
-            h.update(dh);
-        }
-    }
-    for imp in &module.exported_imports {
-        h.update(imp.module.as_bytes());
-        h.update(&[u8::from(imp.import_all), u8::from(imp.is_exported), u8::from(imp.is_meta)]);
-    }
-    for rh in import_record_hashes {
-        h.update(rh);
-    }
-    *h.finalize().as_bytes()
-}
-
-fn load_valid_record(key: &Hash, module: &LoadedModule, import_record_hashes: &[Hash]) -> Option<ImportRecord> {
-    let path = leanchecker_cache_dir().join(format!("{}.bin", crate::artifact::hex(key)));
-    let bytes = fs::read(&path).ok()?;
-    let rec: ImportRecord = bincode::deserialize(&bytes).ok()?;
-    if rec.version != RECORD_VERSION
-        || rec.build_id != env!("LEAP_BUILD_ID")
-        || rec.kernel_abi != crate::artifact::toolchain()
-        || rec.module_name != module.name
-        || rec.source_hash != module.source_hash
-        || rec.is_module != module.is_module
-        || rec.import_record_hashes != import_record_hashes
-    {
-        return None;
-    }
-    let exp_imps: Vec<(String, bool, bool, bool)> =
-        module.exported_imports.iter().map(|i| (i.module.clone(), i.import_all, i.is_exported, i.is_meta)).collect();
-    if rec.exported_imports != exp_imps {
-        return None;
-    }
-    if *blake3::hash(&rec.section_bytes).as_bytes() != rec.section_hash {
-        return None;
-    }
-    Some(rec)
-}
-
-fn save_record(key: &Hash, rec: &ImportRecord) {
-    if super::output::skip_cache_writes() {
-        return;
-    }
-    let dir = leanchecker_cache_dir();
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let Ok(bytes) = bincode::serialize(rec) else { return };
-    let final_path = dir.join(format!("{}.bin", crate::artifact::hex(key)));
-    let tmp_path = dir.join(format!("{}.{}.tmp", crate::artifact::hex(key), std::process::id()));
-    if fs::write(&tmp_path, &bytes).is_ok() {
-        let _ = fs::rename(&tmp_path, &final_path);
-    }
-}
 
 fn check_olean(opts: &CliOpts) -> Result<i32, String> {
     let sp = search_path();
@@ -2530,8 +2205,8 @@ fn replay_from_fresh(loader: &mut ModuleLoader, root_mod: &str) -> Result<(), St
     replay_consts(&mut st, &mut input, &mut to, &consts, &extra_thm_proofs, None, true)
 }
 
-/// Mode 2: default `[mods...]` — check transitive import DAG once in a fresh `Input` using per-module views and
-/// `leanchecker`'s own content-addressed import records; always decode and check every target from disk.
+/// Mode 2: default `[mods...]` — check targets and their transitive import DAG from scratch in a fresh `Input` using
+/// per-module kernel views.
 fn replay_default_targets(
     loader: &mut ModuleLoader,
     targets: &[String],
@@ -2583,14 +2258,11 @@ fn replay_default_targets(
     for (i, name) in topo.iter().enumerate() {
         input.name_native_module(i as u32, name).map_err(|e| e.to_string())?;
     }
-    let verify_idx = topo.len() as u32;
-    input.name_native_module(verify_idx, "__leanchecker_verify").map_err(|e| e.to_string())?;
 
-    // Track committed kernel section hashes, record hashes, import-all closures, and constant-owner metadata
+    // Track committed kernel section hashes, import-all closures, and constant-owner metadata
     // (for O(1) `Replay.lean:88-96` duplicate-theorem matching and closed-world `.olean` reference checks).
     let n_mods = topo.len();
     let mut section_hashes: Vec<Option<Hash>> = vec![None; n_mods];
-    let mut record_hashes: Vec<Option<Hash>> = vec![None; n_mods];
     let mut mod_import_all_closure: Vec<ModBitSet> = vec![ModBitSet::new(n_mods); n_mods];
     let mut mod_trans_imports: Vec<ModBitSet> = vec![ModBitSet::new(n_mods); n_mods];
     // For each safe non-partial constant name: list of `(module_idx, Some(all) for Thm / None otherwise)`.
@@ -2621,13 +2293,15 @@ fn replay_default_targets(
     }
 
     let toolchain = crate::artifact::toolchain();
+    let total_imports = topo.iter().filter(|m| !target_set.contains(m.as_str())).count();
+    let mut checked_imports = 0usize;
+    let mut last_progress = Instant::now();
 
     for (idx, name) in topo.iter().enumerate() {
         let is_target = target_set.contains(name.as_str());
         let m = loaded.remove(name).expect("loaded module");
 
         let mut direct_k_imports: Vec<KImport> = Vec::with_capacity(m.exported_imports.len());
-        let mut import_rec_hashes: Vec<Hash> = Vec::with_capacity(m.exported_imports.len());
         let mut expose_private = ModBitSet::new(n_mods);
         let mut trans_imps = ModBitSet::new(n_mods);
         for imp in &m.exported_imports {
@@ -2635,9 +2309,6 @@ fn replay_default_targets(
             let sh = section_hashes[j as usize]
                 .ok_or_else(|| format!("{name}: import {} was not committed", imp.module))?;
             direct_k_imports.push(KImport { module: j, hash: sh });
-            if let Some(rh) = record_hashes[j as usize] {
-                import_rec_hashes.push(rh);
-            }
             trans_imps.insert(j);
             trans_imps.union_with(&mod_trans_imports[j as usize]);
             if imp.import_all {
@@ -2661,65 +2332,6 @@ fn replay_default_targets(
             expose_private_of: &expose_private_vec,
         };
 
-        // Non-target imports may reuse a validated `leanchecker` record from an earlier run of this exact build,
-        // provided every declaration in its kernel section matches the `.olean` bytes decoded in this run 1-to-1.
-        if !is_target && import_rec_hashes.len() == m.exported_imports.len() {
-            let rec_key = compute_record_key(&m, &import_rec_hashes);
-            if let Some(rec) = load_valid_record(&rec_key, &m, &import_rec_hashes) {
-                let outer_cp = input.checkpoint().map_err(|e| format!("{name}: {e}"))?;
-                let outer_memo = to.checkpoint();
-                let names_before = input.name_count();
-                let mut accepted = false;
-                if input.import_module_artifact(&k_mod, &rec.section_bytes, rec.section_hash).is_ok() {
-                    let names_after = input.name_count();
-                    let verify_imports = [KImport { module: idx as u32, hash: rec.section_hash }];
-                    let verify_mod = KModule {
-                        index: verify_idx,
-                        name: "__leanchecker_verify",
-                        toolchain,
-                        imports: &verify_imports,
-                        partial_axioms: &[],
-                        expose_all: true,
-                        expose_private_of: &[],
-                    };
-                    if let Ok(verify_cp) = input.begin_module_artifact(&verify_mod) {
-                        let verify_memo = to.checkpoint();
-                        let matches = verify_imported_record(
-                            &st,
-                            &mut input,
-                            &mut to,
-                            &m.consts,
-                            &visible_imports,
-                            names_before,
-                            names_after,
-                        );
-                        let rb_verify = input.rollback_module_artifact(verify_cp);
-                        to.rollback(verify_memo);
-                        rb_verify.map_err(|e| format!("{name}: rollback after record verification: {e}"))?;
-                        if matches {
-                            let unexp_k: Vec<kt::Name> =
-                                m.unexposed_defs.iter().map(|&n| to.name(&st, &mut input, n)).collect();
-                            if unexp_k.is_empty()
-                                || input.register_unexposed_defs(idx as u32, &unexp_k).is_ok()
-                            {
-                                input.commit_checkpoint(&outer_cp).map_err(|e| format!("{name}: {e}"))?;
-                                section_hashes[idx] = Some(rec.section_hash);
-                                record_hashes[idx] = Some(rec_key);
-                                accepted = true;
-                            }
-                        }
-                    }
-                }
-                if accepted {
-                    continue;
-                }
-                input
-                    .rollback(outer_cp)
-                    .map_err(|e| format!("{name}: rollback after record mismatch: {e}"))?;
-                to.rollback(outer_memo);
-            }
-        }
-
         if is_target {
             if verbose {
                 println_unless_silent(&format!("replaying {name}"), silent);
@@ -2728,7 +2340,7 @@ fn replay_default_targets(
             println_unless_silent(&format!("rechecking import {name}"), silent);
         }
 
-        // Check the module in this run (targets are NEVER taken from records).
+        // Check every module from its decoded `.olean` bytes in this run; no cached record is reused.
         let cp = input.begin_module_artifact(&k_mod).map_err(|e| {
             if is_target {
                 eprintln!("leanchecker found a problem in {name}");
@@ -2762,34 +2374,18 @@ fn replay_default_targets(
                 input.register_unexposed_defs(idx as u32, &unexp_k).map_err(|e| format!("{name}: {e}"))?;
             }
             section_hashes[idx] = Some(section.hash);
-
-            // Persist a `leanchecker` record only for non-target imports (targets are never cached as records, though
-            // if a non-target import's imports all have records we can save it for later runs).
-            if !is_target && import_rec_hashes.len() == m.exported_imports.len() {
-                let rec_key = compute_record_key(&m, &import_rec_hashes);
-                let rec = ImportRecord {
-                    version: RECORD_VERSION,
-                    build_id: env!("LEAP_BUILD_ID").to_string(),
-                    kernel_abi: toolchain,
-                    module_name: name.clone(),
-                    source_hash: m.source_hash.clone(),
-                    is_module: m.is_module,
-                    exported_imports: m
-                        .exported_imports
-                        .iter()
-                        .map(|i| (i.module.clone(), i.import_all, i.is_exported, i.is_meta))
-                        .collect(),
-                    import_record_hashes: import_rec_hashes,
-                    section_hash: section.hash,
-                    section_bytes: section.bytes,
-                };
-                save_record(&rec_key, &rec);
-                record_hashes[idx] = Some(rec_key);
-            }
         } else {
             // Leaf target not needed downstream: roll back its view cleanly.
             input.rollback_module_artifact(cp).map_err(|e| format!("{name}: {e}"))?;
             to.rollback(memo_cp);
+        }
+
+        if !is_target {
+            checked_imports += 1;
+            if total_imports > 10 && last_progress.elapsed() >= Duration::from_secs(5) {
+                eprintln!("leanchecker: checking imports ({checked_imports}/{total_imports})...");
+                last_progress = Instant::now();
+            }
         }
     }
     Ok(())
@@ -3397,148 +2993,6 @@ mod tests {
 
         assert!(verify_part_constant(&st, "M", "exported", &exp_stub, &priv_map).is_ok());
         assert!(verify_part_constant(&st, "M", "exported", &exp_mismatch, &priv_map).is_err());
-    }
-
-    #[test]
-    fn corrupted_section_record_with_recomputed_hash_is_refused_by_kernel() {
-        let mut st = Store::empty();
-        let a_n = st.names.str(Name::ANON, "A");
-        let prop = st.sort(crate::level::LevelStore::ZERO);
-        let consts = vec![Const { name: a_n, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false }];
-
-        let mut input = Input::new(NonZeroUsize::MIN);
-        let mut to = ToKernel::new();
-        input.name_native_module(0, "M").unwrap();
-        let toolchain = crate::artifact::toolchain();
-        let k_mod = KModule {
-            index: 0,
-            name: "M",
-            toolchain,
-            imports: &[],
-            partial_axioms: &[],
-            expose_all: true,
-            expose_private_of: &[],
-        };
-        let cp = input.begin_module_artifact(&k_mod).unwrap();
-        replay_consts(&mut st, &mut input, &mut to, &consts, &[], None, true).unwrap();
-        let section = input.commit_module_artifact(cp, &k_mod, Provenance::StandIn).unwrap();
-
-        // Corrupt a byte of the serialized kernel section and recompute `section_hash` so `load_valid_record`'s own
-        // hash check passes, verifying that `input.import_module_artifact` refuses the tampered section and leaves the
-        // input able to fall through to a fresh check.
-        let mut bad_bytes = section.bytes.clone();
-        let mid = bad_bytes.len() / 2;
-        bad_bytes[mid] ^= 0xff;
-        let recomputed_hash = *blake3::hash(&bad_bytes).as_bytes();
-
-        let mut input2 = Input::new(NonZeroUsize::MIN);
-        let mut to2 = ToKernel::new();
-        input2.name_native_module(0, "M").unwrap();
-        assert!(input2.import_module_artifact(&k_mod, &bad_bytes, recomputed_hash).is_err());
-
-        // Fallback fresh check on the same input succeeds cleanly.
-        let cp2 = input2.begin_module_artifact(&k_mod).unwrap();
-        replay_consts(&mut st, &mut input2, &mut to2, &consts, &[], None, true).unwrap();
-        let section2 = input2.commit_module_artifact(cp2, &k_mod, Provenance::StandIn).unwrap();
-        assert_eq!(section2.hash, section.hash);
-    }
-
-    #[test]
-    fn forged_record_with_extra_or_altered_decl_is_rejected_against_olean_consts() {
-        let mut st = Store::empty();
-        let a_n = st.names.str(Name::ANON, "A");
-        let b_n = st.names.str(Name::ANON, "B");
-        let d_n = st.names.str(Name::ANON, "d");
-        let prop = st.sort(crate::level::LevelStore::ZERO);
-        let lv1 = st.lv.succ(crate::level::LevelStore::ZERO);
-        let type0 = st.sort(lv1);
-        let real_consts = vec![
-            Const { name: a_n, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false },
-            Const {
-                name: d_n,
-                lparams: vec![],
-                ty: type0,
-                kind: Kind::Def { value: prop, hints: Hints::Regular(1), all: Block::Alone, partial: false },
-                unsafe_: false,
-            },
-        ];
-        // Forged section 1: valid kernel section with an extra phantom axiom `B : Prop`.
-        let mut forged_extra = real_consts.clone();
-        forged_extra.push(Const { name: b_n, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false });
-        // Forged section 2: same count and names, but altered `d` hints (Opaque instead of Regular(1)).
-        let forged_altered = vec![
-            Const { name: a_n, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false },
-            Const {
-                name: d_n,
-                lparams: vec![],
-                ty: type0,
-                kind: Kind::Def { value: prop, hints: Hints::Opaque, all: Block::Alone, partial: false },
-                unsafe_: false,
-            },
-        ];
-
-        let toolchain = crate::artifact::toolchain();
-        let k_mod = KModule {
-            index: 0,
-            name: "M",
-            toolchain,
-            imports: &[],
-            partial_axioms: &[],
-            expose_all: true,
-            expose_private_of: &[],
-        };
-        let build_section = |st: &mut Store, cs: &[Const]| {
-            let mut inp = Input::new(NonZeroUsize::MIN);
-            let mut to = ToKernel::new();
-            inp.name_native_module(0, "M").unwrap();
-            let cp = inp.begin_module_artifact(&k_mod).unwrap();
-            replay_consts(st, &mut inp, &mut to, cs, &[], None, true).unwrap();
-            inp.commit_module_artifact(cp, &k_mod, Provenance::StandIn).unwrap()
-        };
-        let real_sec = build_section(&mut st, &real_consts);
-        let extra_sec = build_section(&mut st, &forged_extra);
-        let altered_sec = build_section(&mut st, &forged_altered);
-
-        let check_sec = |st: &Store, sec: &leap_kernel::parse::artifact::Section| {
-            let mut inp = Input::new(NonZeroUsize::MIN);
-            let mut to = ToKernel::new();
-            inp.name_native_module(0, "M").unwrap();
-            inp.name_native_module(1, "__leanchecker_verify").unwrap();
-            let outer_cp = inp.checkpoint().unwrap();
-            let names_before = inp.name_count();
-            inp.import_module_artifact(&k_mod, &sec.bytes, sec.hash).unwrap();
-            let names_after = inp.name_count();
-            let verify_imports = [KImport { module: 0, hash: sec.hash }];
-            let vmod = KModule {
-                index: 1,
-                name: "__leanchecker_verify",
-                toolchain,
-                imports: &verify_imports,
-                partial_axioms: &[],
-                expose_all: true,
-                expose_private_of: &[],
-            };
-            let vcp = inp.begin_module_artifact(&vmod).unwrap();
-            let empty_owners = FxHashMap::default();
-            let empty_trans = ModBitSet::new(1);
-            let empty_vis = ImportLookup { owners: &empty_owners, trans: &empty_trans };
-            let ok = verify_imported_record(
-                st,
-                &mut inp,
-                &mut to,
-                &real_consts,
-                &empty_vis,
-                names_before,
-                names_after,
-            );
-            inp.rollback_module_artifact(vcp).unwrap();
-            inp.rollback(outer_cp).unwrap();
-            ok
-        };
-
-        assert!(check_sec(&st, &real_sec), "exact matching section must pass");
-        assert!(!check_sec(&st, &extra_sec), "forged section with extra axiom must be refused");
-        assert!(!check_sec(&st, &altered_sec), "forged section with altered def hints must be refused");
     }
 
     #[test]
