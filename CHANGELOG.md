@@ -9,6 +9,8 @@
 - `leap build` names a declaration that the kernel has been checking for over a minute, with the time and the kernel's memory. An interrupted build keeps its log in `.lake/leap/build.log`, with the checks that were running (#931).
 - Releases include `leantar`, as stock Lean's toolchain does, so that Mathlib's `lake exe cache get` works with leap. Before, it ended with "leantar not found in Lean sysroot" (#1052).
 - Releases include the license texts of all software they contain: `LICENSE`, `NOTICE`, stock Lean's `LICENSES`, and `third-party/`. The kits for native executables have theirs too, and `leap-kit-sources-TAG-PLATFORM.tar` has the source code of their GNU libraries.
+- The kernel can check proofs with long chains of `let` bindings that used to exhaust memory by checking the same subterms over and over (#827).
+- The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
 
 ## 4.37-0.15, 4.36-0.15
 
