@@ -155,6 +155,7 @@ syntax "wrap_nested " myNestedCat : term
 @[category_parenthesizer myNestedCat]
 def myNestedCat.parenthesizer : CategoryParenthesizer := fun _ => do
   Syntax.MonadTraverser.setCur (← `(myNestedCat| nest 42))
+  Syntax.MonadTraverser.goLeft
 
 #eval show Elab.Command.CommandElabM Unit from do
   let stx : TSyntax `term ← `(wrap_nested nest (1 + 2))
