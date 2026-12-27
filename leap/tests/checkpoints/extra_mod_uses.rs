@@ -421,3 +421,9 @@ fn each_proofs_lean_code_records_its_mod_uses() {
     assert_eq!(statuses(&out, &log), ["AeneasMeta"], "{log}");
     assert!(!std::fs::exists(out.join("AeneasMeta.messages")).unwrap(), "{log}");
 }
+
+/// A proof search goes back and forth between saved states (as `aesop` does), whose environments hold different uses.
+#[test]
+fn a_proof_searchs_states_have_their_own_mod_uses() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/module_uses_in_a_proof_search.lean"))]);
+}
