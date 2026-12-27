@@ -2496,9 +2496,21 @@ fn run_term_aliased_fvar_in_context_matches_stock() {
     ]);
 }
 
-/// Formatting messages logged inside rolled-back Verso docstring blocks (`LiveEnvironment::with`)
-/// must not re-select the rolled-back record layers (`DeclRanges`, `SimpThm`, etc.) onto the
-/// module's native record stores.
+/// Native `TermElabM` entries (`elabTerm`, `elabDo`, `runFixedTerm`, `synthesizeSyntheticMVars`)
+/// mirror newly registered and still-postponed typeclass metavariables into Lean's
+/// `Term.State.pendingMVars` and `syntheticMVars` so Lean term elaborators (such as Iris's
+/// `fillStepIndex`) observe them as in stock Lean (#1169).
+#[test]
+fn pending_typeclass_mvars_sync_across_elab_term_matches_stock() {
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/pending_typeclass_mvars_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/pending_typeclass_mvars_user.lean")),
+    ]);
+}
+
+/// Formatting messages logged inside rolled-back Verso docstring blocks, `withoutModifyingEnv`
+/// commands, or backtracking tactics (`LiveEnvironment::with`) must not re-select the rolled-back
+/// record layers (`DeclRanges`, `SimpThm`, etc.) onto the module's native record stores (#1204).
 #[test]
 fn verso_doc_rollback_records_match_stock() {
     check_project(&[

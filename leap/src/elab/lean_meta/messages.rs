@@ -646,9 +646,6 @@ fn reporting_frame<C: Core, T>(
     let before = rt.host.exts.newest_epoch();
     let result = super::layers::in_lean_frame(rt, run);
     forget_unseen(rt, before, caller.ref_handle()).map_err(Trap)?;
-    let caller_env = env::Env::of(caller.ref_handle())?;
-    super::layers::select_environment(rt, caller_env.epoch(), super::layers::Selection::After(0)).map_err(Trap)?;
-    env::select_constants_epoch(rt, caller_env);
     result
 }
 

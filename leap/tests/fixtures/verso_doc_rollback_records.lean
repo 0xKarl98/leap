@@ -1,5 +1,5 @@
 module
-import Lean
+public meta import Lean
 
 set_option doc.verso true
 
@@ -34,10 +34,37 @@ public theorem noLeakedSimp : True := by
   fail_if_success (have : False := by simp)
   trivial
 
+-- Non-Verso `LiveEnvironment::with` cases:
+-- 1. `withoutModifyingEnv` capturing a `MessageData.withContext` from a rolled-back branch
+--    and logging it after the rollback (exercises the `LiveEnvironment::with` fast path).
+open Lean Elab Command in
+elab "#rolled_back_msg" : command => do
+  let saved ← withoutModifyingEnv do
+    elabCommand (← `(command| @[simp] axiom cmdRollbackSimp : False))
+    liftTermElabM <| addMessageContext m!"from rolled-back env: {mkConst `cmdRollbackSimp}"
+  logInfo saved
+
+/-- info: from rolled-back env: cmdRollbackSimp -/
+#guard_msgs in
+#rolled_back_msg
+
+-- 2. Tactic `first | tac1 | tac2` / `try` where a failing branch logs a `withContext` message
+--    before backtracking.
+open Lean Elab Tactic in
+elab "log_then_fail" : tactic => do
+  let g ← getMainGoal
+  logInfo m!"goal was {← g.getType}"
+  throwError "intentional failure"
+
+public def tacticRollbackMsg : Nat := by
+  first
+  | log_then_fail
+  | exact 42
+
 open Lean Meta in
 #eval show MetaM Unit from do
   let env ← getEnv
-  for n in [`who, `fakeSimp, `what, `docWhat, `hiddenWho, `hiddenWhat] do
+  for n in [`who, `fakeSimp, `what, `docWhat, `hiddenWho, `hiddenWhat, `cmdRollbackSimp] do
     if env.contains n then
       throwError "rolled-back constant leaked: {n}"
     if (← findDeclarationRanges? n).isSome then
@@ -45,5 +72,6 @@ open Lean Meta in
   if (← findDeclarationRanges? ``documented).isNone then
     throwError "missing declRanges for documented"
   let thms ← getSimpTheorems
-  if thms.isLemma (.decl `fakeSimp) then
-    throwError "rolled-back simp theorem leaked"
+  for n in [`fakeSimp, `cmdRollbackSimp] do
+    if thms.isLemma (.decl n) then
+      throwError "rolled-back simp theorem leaked: {n}"
