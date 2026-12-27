@@ -895,8 +895,8 @@ struct Node<'s> {
     had_escaped_ref_child: bool,
     /// How many objects the walk had opened before this one.
     opened: usize,
-    /// The immutable children with one owner that took [`LARGE`] objects or more to visit.
-    large: Vec<Ref<'s>>,
+    /// Where its children begin in the walk's list of large parts.
+    large: usize,
 }
 
 /// An immutable part of this many objects of a cell's value is indexed although it has one owner, when what holds it is
@@ -1389,7 +1389,8 @@ impl Objects {
     /// have been freed unless certified). A value the cell kept without converting it (written before the cell escaped)
     /// can hold local handles, so the previous value is a predecessor only with a certificate.
     pub(crate) fn copy_cell<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, target: usize, root: Ref, previous: usize) -> R<Obj> {
-        let replaces = ObjId::from_addr(previous).is_some();
+        // An object's address is even, and a scalar is odd.
+        let replaces = previous != 0 && previous % 2 == 0;
         let previous = self.published.get(previous)
             .or_else(|| ObjId::from_addr(previous).and_then(|id| {
                 self.escaped.get(&id)
@@ -1762,6 +1763,8 @@ impl Objects {
             // (or on a retry pass) so an aborted pass leaves cells, tasks, extensions, and publication tables intact.
             let mut defer_mutations = !force_shell.is_empty();
             let mut opened = 0;
+            // Of each open object, the immutable children with one owner that took `LARGE` objects or more to visit.
+            let mut large: Vec<Ref<'_>> = Vec::new();
             stack.push((root, previous));
             while let Some((first, second)) = stack.pop() {
                 if !first.is_scalar() {
@@ -1987,7 +1990,7 @@ impl Objects {
                         }
                         stack.push((child, old));
                     }
-                    pending.push((key, Node { shape, children, tracked, had_escaped_child, had_escaped_ref_child, opened, large: Vec::new() }));
+                    pending.push((key, Node { shape, children, tracked, had_escaped_child, had_escaped_ref_child, opened, large: large.len() }));
                     opened += 1;
                     continue;
                 }
@@ -2075,11 +2078,12 @@ impl Objects {
                     }
                 }
                 if !stable && let Some(parts) = &mut self.parts {
-                    for &part in &node.large {
+                    for &part in &large[node.large..] {
                         parts.push(part.id());
                         if defer_mutations { deferred.push(Deferred::Published(part.to_owned())); } else { self.published.retain(part); }
                     }
                 }
+                large.truncate(node.large);
                 // Immutable nodes need a shell only when a child changes or a cycle needs its address.
                 let compound = matches!(node.shape, Shape::Compound);
                 if was_pending_cycle && !unchanged {
@@ -2110,7 +2114,7 @@ impl Objects {
                                     if node.tracked { values.remove(&key); }
                                 }
                             } else {
-                                if opened - node.opened >= LARGE && let Some((_, holder)) = pending.last_mut() { holder.large.push(o); }
+                                if self.parts.is_some() && opened - node.opened >= LARGE { large.push(o); }
                                 if defer_mutations && node.tracked { values.insert(key, Out::DoneStable(o.to_owned())); }
                             }
                         } else if defer_mutations {
@@ -2676,11 +2680,12 @@ mod tests {
                 // The index keeps no values that the cell no longer has, but for the last one.
                 drop(value);
                 let before = objects.published.nodes.len();
-                for _ in 0..10 { write(&mut objects, rt, map()); }
+                for _ in 0..100 { write(&mut objects, rt, map()); }
                 assert!(objects.published.nodes.len() <= before + 1);
+                assert!(objects.cell_parts[&cell.borrow().addr()].len() <= 2);
                 // What is written once has no later write that could release its parts.
                 let once = map();
-                drop(objects.copy_cell(rt, 8, once.borrow(), 0).unwrap());
+                drop(objects.copy_cell(rt, 8, once.borrow(), Obj::scalar(0).borrow().addr()).unwrap());
                 assert!(!indexed(&objects, once.borrow().field(0)));
             });
         }).unwrap().join().unwrap();
