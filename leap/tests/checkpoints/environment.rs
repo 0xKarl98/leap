@@ -4673,6 +4673,10 @@ def main : IO Unit := do\n\
     assert!(find_image(65).is_some(), "expected 65-module superset dependency kernel image");
     assert!(find_image(64).is_none(), "unexpected 64-module dependency kernel image before subset build");
 
+    // Start the executable project with a fresh `.lake` over the cached 65-module dependency image so
+    // `Lib.A` from `+App.Full` is not carried into the executable's workspace set.
+    fs::remove_dir_all(dir.join(".lake")).unwrap();
+
     run_leap(&["build", "--offline", "--no-olean", "app"]);
     let build_log = fs::read_to_string(dir.join(".lake/leap/build.log")).unwrap();
     assert!(build_log.contains("kernel.image: projected 64/65"), "{build_log}");
