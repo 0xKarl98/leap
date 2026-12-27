@@ -260,11 +260,14 @@ grep -q "^downloaded what a build derived from dep's dependency set" "$work/chan
   || { cat "$work/changing-none-get.log" >&2; fail "changing: the get without an import did not bring the derived files alone"; }
 ends_in Dep || fail "changing: the get left no set for the derived files it brought"
 [ "$(startups)" -gt "$before" ] || fail "changing: the get made no startup caches for the derived files it brought"
-rm -rf "$HOME/.cache/leap/sets"/* "$HOME/.cache/leap/startup"/*
-cp "$work/ws/Root.lean" Root.lean
-leap cache get > "$work/changing-all-get.log" 2>&1 || { cat "$work/changing-all-get.log" >&2; fail "changing: leap cache get with every module cached failed"; }
-! grep -q "^downloaded" "$work/changing-all-get.log" || { cat "$work/changing-all-get.log" >&2; fail "changing: a get with everything cached downloaded"; }
-ends_in Dep && [ "$(startups)" -gt 0 ] || fail "changing: a get with everything cached left no set ready"
+# With everything downloaded before, a get makes again what the cache has let go of, for the workspace without an import and with its own.
+for has in none all; do
+  rm -rf "$HOME/.cache/leap/sets"/* "$HOME/.cache/leap/startup"/*
+  [ $has = none ] || cp "$work/ws/Root.lean" Root.lean
+  leap cache get > "$work/changing-again-$has-get.log" 2>&1 || { cat "$work/changing-again-$has-get.log" >&2; fail "changing: leap cache get with everything cached failed ($has)"; }
+  ! grep -q "^downloaded \|^Downloading \|warning:" "$work/changing-again-$has-get.log" || { cat "$work/changing-again-$has-get.log" >&2; fail "changing: a get with everything cached downloaded or warned ($has)"; }
+  ends_in Dep && [ "$(startups)" -gt 0 ] || fail "changing: a get with everything cached left no set ready ($has)"
+done
 stop
 leap build Root > "$work/changing.log" 2>&1 || { cat "$work/changing.log" >&2; fail "changing: the build failed with the server down"; }
 no_cache_failure "$work/changing.log"

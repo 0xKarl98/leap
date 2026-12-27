@@ -419,9 +419,9 @@ impl Staged {
     /// ([`Staged::admit`]) and those it depends on: only for the set `reconstruct` makes itself of the roots the manifest
     /// names ([`VerifiedSet`]) when that set's key is the one the manifest names, its kernel image sealed under the name
     /// this binary computes for that set and loaded once against the set's modules, its snapshot only under that set's
-    /// name and when it loads over the set, the set recorded first as the top package's ([`DownloadedSet`]) and shown to `matched`. The size of what came, or why it did not, which leaves the package's admission as it is; none when it was not
+    /// name and when it loads over the set, the set recorded first as the top package's ([`DownloadedSet`]). The size of what came, or why it did not, which leaves the package's admission as it is; none when it was not
     /// asked for or the manifest names none. Once each part is in the cache, `downloads/VERSION/KEY.derived` names them.
-    pub(crate) fn admit_derived(&mut self, cache: &Path, reconstruct: impl FnOnce(&DerivedRefs) -> Result<VerifiedSet, String>, matched: impl FnOnce(&VerifiedSet),
+    pub(crate) fn admit_derived(&mut self, cache: &Path, reconstruct: impl FnOnce(&DerivedRefs) -> Result<VerifiedSet, String>,
         make_toolchain_image: impl FnOnce() -> Result<(), String>) -> Option<Result<u64, String>>
     {
         let (refs, mut fetch, marker) = match std::mem::replace(&mut self.derived, DerivedDownload::NotAsked) {
@@ -438,7 +438,6 @@ impl Staged {
             return Some(Err(format!("{}: the dependency set it names is not the one its packages' artifacts make here", self.url)));
         }
         if let Err(e) = record_downloaded_set(cache, &self.staging, &set) { return Some(Err(format!("{}: {e}", self.url))); }
-        matched(&set);
         let root = cache.join("snapshots");
         let mut bytes = 0;
         let mut failed = Vec::new();
@@ -628,6 +627,12 @@ pub(crate) fn had(key: &Hash, cache: &Path) -> bool {
 /// let the derived files go since, or the workspace's set is the one whose snapshot a get skipped.
 pub(crate) fn derived_missing(key: &Hash, cache: &Path, graph: &DependencyGraph) -> bool {
     had(key, cache) && !derived_had(key, cache, graph)
+}
+
+/// What the manifest of `key` names its build derived from the dependency set, once `cache` has taken it
+/// (`downloads/VERSION/KEY.derived`): none when it has not, or the manifest names none.
+pub(crate) fn derived_refs(key: &Hash, cache: &Path) -> Option<DerivedRefs> {
+    serde_json::from_slice(&std::fs::read(download_marker(cache, key).with_extension("derived")).ok()?).ok()?
 }
 
 /// Whether `cache` has what the manifest of `key` names its build derived from the dependency set, as far as a workspace
@@ -1451,7 +1456,7 @@ pub(super) mod tests {
                 staged.admit_artifacts(cache, |_| true)?;
                 let keys = staged.index_keys().into_iter().collect();
                 let got = staged.admit(cache, &keys)?;
-                if let Some(derived) = staged.admit_derived(cache, reconstruct, |_| (), make_toolchain_image) { derived?; }
+                if let Some(derived) = staged.admit_derived(cache, reconstruct, make_toolchain_image) { derived?; }
                 Ok(got)
             }
             Fetched::Had => Ok(Got::Had),
@@ -1936,7 +1941,7 @@ pub(super) mod tests {
         let admitting = std::thread::spawn(move || {
             admitted.admit_artifacts(&into, |_| true).unwrap();
             assert!(matches!(admitted.admit(&into, &[index_key].into()), Ok(Got::Unpacked { .. })));
-            let derived = admitted.admit_derived(&into, |_| Err("no set".into()), |_| panic!("a set matched"), || panic!("a toolchain image made"));
+            let derived = admitted.admit_derived(&into, |_| Err("no set".into()), || panic!("a toolchain image made"));
             assert!(matches!(derived, Some(Err(e)) if e.contains("no set")));
             assert!(admitted.staging.is_dir());
         });
