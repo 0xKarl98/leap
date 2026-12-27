@@ -198,7 +198,7 @@ impl Realized {
             {
                 continue;
             }
-            names.push((name(*n), e.command.branch_only_realized.contains(n), e.command.private_realizations.contains(n)));
+            names.push((name(*n), e.command.branch_only_realized.contains(n), e.is_private_realization(*n)));
             if let Some(owner) = e.realization_owner(*n, e.m.env.index_of(*n)) {
                 owners.push((name(*n), name(owner.name)));
             }
@@ -292,6 +292,7 @@ impl Realized {
         use crate::elab::{Realization, RealizationRecord};
         for (i, branch, private) in self.names {
             let n = terms.names[i];
+            let (installation, env_len) = (e.installation(n), e.m.env.len());
             if let Some(lint) = &mut lint {
                 lint.frame.linter_realized.insert(n);
             } else {
@@ -309,7 +310,7 @@ impl Realized {
                 if on_main { continue; }
                 command.async_realized.insert(n);
                 if branch { command.branch_only_realized.insert(n); }
-                if private { command.private_realizations.insert(n); }
+                command.mark_private_realization(n, installation, env_len, private);
             }
         }
         for memo in self.memos {
