@@ -8057,8 +8057,7 @@ fn kernel_query<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean::Lo
     let result = with_kernel_environment(rt, env, |rt| {
         let ctx = super::state::to_ctx_typed(rt, lctx)?;
         rt.elab().m.set_lctx(ctx);
-        let terms = args[..op.arity()].iter().map(|&t| super::handles::to_expr(&mut rt.host, t)).collect::<R<Vec<_>>>()?;
-        let mut terms: Vec<_> = terms.into_iter().map(|e| super::boundary::in_context(rt, e)).collect();
+        let mut terms: Vec<_> = args[..op.arity()].iter().map(|&t| super::handles::to_expr(&mut rt.host, ctx, t)).collect::<R<Vec<_>>>()?;
         if let Some(result) = query_projection(&mut rt.elab().m, &mut terms, op) {
             return Ok(result);
         }
@@ -8087,9 +8086,7 @@ fn kernel_check_in<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean:
     let result = with_kernel_environment(rt, env, |rt| {
         let ctx = super::state::to_ctx_typed(rt, lctx)?;
         rt.elab().m.set_lctx(ctx);
-        let e = super::handles::to_expr(&mut rt.host, term)?;
-        // The term's free variable names, as the local context's declarations (`boundary::in_context`).
-        let e = super::boundary::in_context(rt, e);
+        let e = super::handles::to_expr(&mut rt.host, ctx, term)?;
         let mut roots = vec![e];
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(x) = roots.pop() {
@@ -17864,11 +17861,11 @@ fn decode_inductive<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<InductDecl> {
     let mut types = Vec::new();
     for t in list_elems(d.field(2)) {
         let name = super::syntax::native_name_ref(&mut rt.host, t.field(0));
-        let ty = super::handles::to_expr(&mut rt.host, t.field(1))?;
+        let ty = super::handles::to_expr_closed(&mut rt.host, t.field(1))?;
         let mut ctors = Vec::new();
         for k in list_elems(t.field(2)) {
             let cn = super::syntax::native_name_ref(&mut rt.host, k.field(0));
-            ctors.push((cn, super::handles::to_expr(&mut rt.host, k.field(1))?));
+            ctors.push((cn, super::handles::to_expr_closed(&mut rt.host, k.field(1))?));
         }
         types.push((name, ty, ctors));
     }
@@ -18215,12 +18212,12 @@ fn decode_decls<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Vec<crate::elab::de
         let name = super::syntax::native_name_ref(&mut rt.host, cv.field(0));
         // SAFETY: a `ConstantVal`'s universe parameters, a `List Name`.
         let lparams = super::scopes::names_of(&mut rt.host, cv.field(1).downcast().map_err(Trap)?);
-        let ty = super::handles::to_expr(&mut rt.host, cv.field(2))?;
+        let ty = super::handles::to_expr_closed(&mut rt.host, cv.field(2))?;
         // `AxiomVal`: object toConstantVal, scalar isUnsafe; an axiom has no value.
         let value = if t == 0 {
             ty
         } else {
-            super::handles::to_expr(&mut rt.host, v.field(1))?
+            super::handles::to_expr_closed(&mut rt.host, v.field(1))?
         };
         let mut unsafe_ = false;
         let mut partial = false;
@@ -19878,7 +19875,7 @@ mod import_tests {
                 let replacement = constant_info(&mut rt.host, name).unwrap();
                 assert_eq!(replacement.ref_handle().obj_tag(), 0);
                 let replacement_ty = replacement.ref_handle().field(0).field(0).field(2);
-                let actual = super::super::handles::to_expr(&mut rt.host, replacement_ty).unwrap();
+                let actual = super::super::handles::to_expr_closed(&mut rt.host, replacement_ty).unwrap();
                 assert_eq!(actual, rt.elab().m.st.persist(prop).unwrap());
             });
         }).unwrap().join().unwrap();
