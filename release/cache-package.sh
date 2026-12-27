@@ -17,7 +17,7 @@
 # network and, for Mathlib, the room and cores of a large machine.
 set -euo pipefail
 tag=$1 lean=$2 name=$3
-out=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$4")
+out=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$4")
 here=$(cd "$(dirname "$0")" && pwd)
 awk -v t="$tag" -v l="$lean" '$1 == t && $2 == l {found=1} END {exit !found}' "$here/tags.txt" ||
   { echo "release/cache-package.sh: $tag for Lean $lean is not in release/tags.txt" >&2; exit 1; }

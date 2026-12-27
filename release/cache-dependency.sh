@@ -12,7 +12,7 @@
 # the archive already, nothing is built.
 set -euo pipefail
 tag=$1 lean=$2 name=$3 url=$4 rev=$5 subdir=$6
-out=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$7")
+out=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$7")
 here=$(cd "$(dirname "$0")" && pwd)
 awk -v t="$tag" -v l="$lean" '$1 == t && $2 == l {found=1} END {exit !found}' "$here/tags.txt" ||
   { echo "release/cache-dependency.sh: $tag for Lean $lean is not in release/tags.txt" >&2; exit 1; }

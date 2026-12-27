@@ -141,4 +141,4 @@ jobs:
           pattern: cache-*
           path: ${{ runner.temp }}/caches
       - run: command -v zstd > /dev/null || brew install zstd
-      - run: bash release/macos/unprivileged.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/caches" "$RUNNER_TEMP/user" macos/user.sh /opt/leap/input
+      - run: bash release/macos/unprivileged.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/caches" "$RUNNER_TEMP/user" aarch64/user.sh /opt/leap/input
