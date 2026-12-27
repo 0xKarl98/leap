@@ -16,18 +16,7 @@ work=$(mktemp -d)
 server=
 # leap goes on completing the archives' deferred parts after a build (`leap cache complete`), in the project too.
 trap 'kill "${server:-}" 2> /dev/null || true; rm -rf -- "$work" 2> /dev/null || true' EXIT
-mkdir -p "$out" "$work/bin"
-# leap takes the kit for native executables from the release's page on GitHub, which the site stands for.
-cat > "$work/bin/curl" <<'CURL'
-#!/usr/bin/env bash
-page=https://github.com/zksecurity/leap/releases/download/ url=${!#}
-[[ $url = "$page"* ]] || exec /usr/bin/curl "$@"
-[ "${*: -3:1}" = --output ] && exec cp "${LEAP_DOWNLOAD_URL#file://}/${url#"$page"}" "${*: -2:1}"
-echo "curl: not a download of leap's kit: $*" >&2
-exit 2
-CURL
-chmod +x "$work/bin/curl"
-export PATH=$work/bin:$PATH
+mkdir -p "$out"
 
 for lean in "${leans[@]}"; do
   pdir=$work/$lean/project

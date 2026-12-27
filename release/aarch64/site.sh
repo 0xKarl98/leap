@@ -2,7 +2,8 @@
 # release/aarch64/site.sh RELEASE SITE: the release build RELEASE (release/build.sh's output) as a release site at SITE,
 # laid out as install.sh reads it (SITE/release/tags.txt, SITE/download/TAG/), so that the binary cache's scripts
 # (release/cache-package.sh, release/cache-dependency.sh) install it before it is published, with the kits for native
-# executables beside it and the tag in its metadata.json, as release/publish.py puts them. Prints the TAG it has there,
+# executables beside it and the tag in its metadata.json, as release/publish.py puts them. SITE/bin/curl, first on the PATH of
+# what uses the site, stands for GitHub's page of the release, from which leap takes a kit. Prints the TAG it has there,
 # X.Y-999.0, which no release has and those scripts take for one newer than all; the checkout's release/tags.txt lists it
 # too, for them.
 set -euo pipefail
@@ -37,4 +38,14 @@ for patch in "${patches[@]}"; do
   echo "$tag $patch" >> "$site/release/tags.txt"
   echo "$tag $patch" >> "$here/../tags.txt"
 done
+mkdir "$site/bin"
+cat > "$site/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+page=https://github.com/zksecurity/leap/releases/download/ url=${!#}
+[[ $url = "$page"* ]] || exec /usr/bin/curl "$@"
+[ "${*: -3:1}" = --output ] && exec cp "$(dirname "$0")/../download/${url#"$page"}" "${*: -2:1}"
+echo "curl: not a download of leap's kit: $*" >&2
+exit 2
+CURL
+chmod +x "$site/bin/curl"
 echo "$tag"
