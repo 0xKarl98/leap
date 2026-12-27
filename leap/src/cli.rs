@@ -12661,7 +12661,7 @@ impl ProgramError {
     fn message(self) -> String {
         match self {
             Self::Cache(message) | Self::Other(message) => message,
-            Self::Rejected { module, work, messages } =>
+            Self::Rejected { module, work, messages, .. } =>
                 format!("leap's build of {module} failed (log: {}):\n{}", work.join("build.log").display(), messages.trim()),
         }
     }
