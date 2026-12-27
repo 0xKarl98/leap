@@ -35,6 +35,7 @@
   - An import of a package that the workspace no longer has is Lean's error (#934), and so is an `importModules` call whose modules declare the same name (#1127).
 - `leap build` names a declaration that the kernel has been checking for over a minute, with the time and the kernel's memory. An interrupted build keeps its log in `.lake/leap/build.log`, with the checks that were running (#931).
 - leap's processes check which process they are connected to before they use the kernel (#1180).
+- Temporary directories are always newly created and only accessible to their owner (#1255).
 - Compatibility fixes, each to stock Lean's behaviour:
   - Generated names, macro scopes and the names in compiled code are those of stock Lean, so that code from leap links with stock's (#817, #912, #925).
   - Elaborators that a project registers for the end of the file run (#1039). `@[expose]` and `@[no_expose]` are accepted on `syntax`, `notation`, `macro` and `elab` commands (#1158, #1201).
