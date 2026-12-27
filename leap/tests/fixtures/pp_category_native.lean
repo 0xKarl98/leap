@@ -58,7 +58,17 @@ private def ppWithOpts (opts : Options) (e : Expr) (width : Nat := 80) : MetaM S
   let rawKept := (par.reprint.getD "").contains '«'
   IO.println s!"par_fmt={fmt.pretty}|rawKept={rawKept}"
 
--- Source syntax with leading and trailing comments formatted via `formatTerm` / `ppTerm`.
+-- Source syntax with leading and trailing comments formatted via `formatTerm` / `ppTerm`:
+-- 1. Parsed from this file directly (original `SourceInfo` over the active file's source string,
+--    exercising native `push_token` comment handling).
+-- 2. Parsed via `Parser.runParserCategory` over a fresh string (exercises fallback path).
+elab "#pp_src " t:term : command => do
+  let f1 ← Elab.Command.liftCoreM <| PrettyPrinter.formatTerm t
+  let f2 ← Elab.Command.liftCoreM <| PrettyPrinter.ppTerm t
+  logInfo m!"file_comments|fmt={repr f1.pretty}|pp={repr f2.pretty}"
+
+#pp_src /- lead -/ (1 + /- mid -/ 2) -- trail
+
 #eval show Elab.Command.CommandElabM Unit from do
   let env ← getEnv
   let src := "( /- lead -/ 1 + /- mid -/ 2 -- trail\n)"

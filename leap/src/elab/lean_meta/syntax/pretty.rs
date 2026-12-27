@@ -190,8 +190,9 @@ fn first_active_entry<'a>(
     None
 }
 
-/// Whether `decl` is declared in a real toolchain module (not the current module or a project module,
-/// even one nested inside `namespace Lean`).
+/// Whether `decl` is declared in a toolchain module (not the current module or a project module,
+/// even one nested inside `namespace Lean`). When no toolchain set is known, `in_toolchain` falls
+/// back to the module-name prefix check.
 fn decl_in_toolchain<C: Core>(h: &mut MetaHost<C>, decl: Ref<'_, lean::Name>) -> bool {
     let native = native_name_ref(h, decl);
     let e = h.elab_held();
