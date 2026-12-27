@@ -13891,6 +13891,7 @@ fn run_lean_deps(
             }
         }
         if let Ok(pref) = try_toolchain_prefix() {
+            let pref = std::fs::canonicalize(&pref).unwrap_or(pref);
             let src_path = pref.join("src/lean");
             search_path.push(src_path.join("lake"));
             search_path.push(src_path);
@@ -13902,6 +13903,7 @@ fn run_lean_deps(
             }
         }
         if let Ok(pref) = try_toolchain_prefix() {
+            let pref = std::fs::canonicalize(&pref).unwrap_or(pref);
             search_path.push(pref.join("lib/lean"));
         }
     }

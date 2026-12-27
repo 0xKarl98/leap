@@ -2769,6 +2769,7 @@ fn lean_cli_options_match_stock() {
     let other_root = root.join("other");
     fs::create_dir_all(src_root.join("Foo")).unwrap();
     fs::create_dir_all(&other_root).unwrap();
+    fs::write(root.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
 
     let bar_lean = src_root.join("Foo/Bar.lean");
     fs::write(
