@@ -103,6 +103,7 @@ CASES = {
     "a value that changed since the build": ("outside", ["new-value"], VALUE),
     "a value that changed since Lake restored the build": ("outside", ["restored-value"], VALUE),
     "an option that changed since the build": ("outside", ["new-option"], VALUE),
+    "a package's option that changed with its revision": ("outside", ["pinned/.lake/packages/package", "pinned"], "import Package\n#eval value\n"),
     "another module that is broken now": ("outside", ["broken-elsewhere"], VALUE),
     "a directory before Lean's own modules": ("outside", ["with-lean"], "import Lean.Data.Json\n#eval 1\n"),
     "a directory before Lean's own modules, with an import of the project": ("outside", ["with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),

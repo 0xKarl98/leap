@@ -13740,8 +13740,8 @@ fn run_lsp_dep_build(
 /// Whether the builds that Lean finds of the modules `visited` of a project on `LEAN_PATH` are of its sources as they are, by
 /// their contents: leap has the modules from the project's sources and its cache, and Lean from the builds alone, the `.olean`
 /// files first. They are when Lake finds each `.olean` up to date and leap's set has what leap builds of the sources for the
-/// others. A fetched `.olean` of a package pinned to a Git revision is taken for one of the sources there as elsewhere
-/// ([`crate::build::plan::is_pinned_build`]). Nothing here changes the project.
+/// others. Only Lake tells it of an `.olean`: one can be of the source there, but of other options, or of a revision of its
+/// package that differs in these alone. Nothing here changes the project.
 fn builds_are_of_sources(
     ws: &Workspace, plan: &Plan, visited: &rustc_hash::FxHashSet<String>,
     verified_natives: &rustc_hash::FxHashSet<(String, String)>, native_keys: &std::collections::HashMap<String, String>,
@@ -13749,20 +13749,9 @@ fn builds_are_of_sources(
     let modules: Vec<&crate::build::plan::Module> = plan.modules.iter().filter(|m| visited.contains(&m.name)).collect();
     if modules.len() != visited.len() { return false; }
     let search_path = plan_olean_search_path(Some(plan), None);
-    let pinned = crate::build::plan::pinned_dirs(&plan.git_checkouts, &ws.dir);
-    // Whether Lean reads leap's build of each, or an `.olean` that Lake has to check.
-    let (mut is_leaps, mut checked) = (false, Vec::new());
-    let found = crate::build::par::map(&modules, |m| stock_built_olean(m, &search_path).map(|olean| {
-        crate::build::plan::names_no_source(&m.name, &olean) && crate::build::plan::is_pinned_build(&m.file, &olean, &pinned)
-    }));
-    for (m, is_fetched) in modules.iter().zip(found) {
-        match is_fetched {
-            None => is_leaps = true,
-            Some(true) => {}
-            Some(false) => checked.push(*m),
-        }
-    }
-    if is_leaps && !ws_imports_up_to_date(ws, plan, visited, verified_natives, native_keys, false, true) { return false; }
+    let has_olean = crate::build::par::map(&modules, |m| stock_built_olean(m, &search_path).is_some());
+    let checked: Vec<_> = modules.iter().zip(has_olean).filter(|(_, has_olean)| *has_olean).map(|(m, _)| *m).collect();
+    if checked.len() < modules.len() && !ws_imports_up_to_date(ws, plan, visited, verified_natives, native_keys, false, true) { return false; }
     if checked.is_empty() { return true; }
     // The check goes without a resolver that isn't there yet.
     resolver(&ws.base);

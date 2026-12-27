@@ -9154,12 +9154,34 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
                 let build = if built_by_leap { leap.clone() } else { stock.join("lake") };
                 run(built_by_leap, Command::new(build).current_dir(projects.join(project)).arg("build"));
             }
+            // A package at a Git revision, and one after it that differs in an option alone: the pin moves from the one to the other.
+            let (package, pinned) = (projects.join("package"), projects.join("pinned"));
+            let write = |file: std::path::PathBuf, text: &str| { fs::create_dir_all(file.parent().unwrap()).unwrap(); fs::write(file, text).unwrap(); };
+            let git = |args: &[&str]| run(false, Command::new("git").current_dir(&package).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args));
+            let basic = fs::read_to_string(projects.join("new-option/Lib/Basic.lean")).unwrap();
+            write(package.join("Package.lean"), &basic);
+            for dir in [&package, &pinned] { write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")); }
+            git(&["init", "-q"]);
+            for revision in ["1000", "2000"] {
+                write(package.join("lakefile.toml"), &format!("name = \"package\"\nleanOptions = {{maxRecDepth = {revision}}}\n[[lean_lib]]\nname = \"Package\"\n"));
+                git(&["add", "."]);
+                git(&["commit", "-qm", revision]);
+                git(&["tag", revision]);
+            }
+            write(pinned.join("App.lean"), "import Package\n");
+            let pin = |revision: &str| write(pinned.join("lakefile.toml"), &format!("name = \"pinned\"\ndefaultTargets = [\"App\"]\n\
+                [[require]]\nname = \"package\"\ngit = \"{}\"\nrev = \"{revision}\"\n[[lean_lib]]\nname = \"App\"\n", package.display()));
+            pin("1000");
             let lake = |project: &str, args: &[&str]| run(false, Command::new(stock.join("lake")).current_dir(projects.join(project)).args(args)
                 .env("LAKE_NO_CACHE", "").env("LAKE_CACHE_DIR", root.join("lake-cache")).env("LAKE_ARTIFACT_CACHE", "true").env("LAKE_RESTORE_ARTIFACTS", "true"));
             lake("new-option", &["build"]);
-            for args in [["build"], ["clean"], ["build"]] { lake("restored-value", &args); }
-            let trace = fs::read_to_string(projects.join("restored-value/.lake/build/lib/lean/Lib/Basic.trace")).unwrap();
-            assert!(trace.contains("\"inputs\": []"), "{trace}");
+            for (project, olean) in [("restored-value", ".lake/build/lib/lean/Lib/Basic"), ("pinned", ".lake/packages/package/.lake/build/lib/lean/Package")] {
+                for args in [["build"], ["clean"], ["build"]] { lake(project, &args); }
+                let trace = fs::read_to_string(projects.join(project).join(olean).with_extension("trace")).unwrap();
+                assert!(trace.contains("\"inputs\": []"), "{trace}");
+            }
+            pin("2000");
+            lake("pinned", &["update"]);
             // leap has built the value that this one changes to before, and has it in its cache. The changed source looks
             // older than its build.
             let built = fs::read(&source).unwrap();
@@ -9172,7 +9194,7 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
             fs::File::options().append(true).open(&source).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
             // leap has built the present sources of these too, whose `.olean` files are older: what Lake's trace says of one does
             // not tell, since the source is the same, or none is named after Lake has restored the build from its artifact cache.
-            for changed in ["restored-value", "new-option"] { run(true, Command::new(&leap).current_dir(projects.join(changed)).arg("build")); }
+            for changed in ["restored-value", "new-option", "pinned"] { run(true, Command::new(&leap).current_dir(projects.join(changed)).arg("build")); }
         }
         let set = || fs::read_to_string(project.join(".lake/leap/set/modules.txt")).unwrap();
         let before = set();
@@ -9191,6 +9213,7 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
             ("a value that changed since the build", "7", ["ROOT/new-value, ", "has changed since it was built"]),
             ("a value that changed since Lake restored the build", "7", ["ROOT/restored-value, ", "has changed since it was built"]),
             ("an option that changed since the build", "1000", ["ROOT/new-option, ", "has changed since it was built"]),
+            ("a package's option that changed with its revision", "1000", ["ROOT/pinned, ", "has changed since it was built"]),
         ] {
             assert_eq!(expected[case], [value]);
             let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
