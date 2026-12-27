@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Repeatable check for native Lean executables against stock Lake.
+"""Strict repeatable check for native Lean executables against stock Lake.
 
-Builds and runs executables from Lean's `tests/compile`, `tests/compile_bench`, and
-`lean-bench` (`kind = "lake-exe"`), verifying that each runnable program builds into a
-native executable (no `LEAPEXE1` launcher trailer) and matches stock Lean's exit status
-and output.
+Builds and runs executables from Lean's `tests/compile`, `tests/compile_bench`,
+`lean-bench` (`kind = "lake-exe"`), and project manifests (`--project-manifest`),
+verifying that each runnable program builds into a native executable (no
+`LEAPEXE1` launcher trailer) and matches stock Lean across every round on:
+- exact termination (exit code or terminating signal; timeouts always fail),
+- raw `stdout` bytes (with optional, narrow masking of `measurement:` timing lines),
+- raw `stderr` bytes, and
+- workspace file effects (created, modified, and deleted paths with SHA-256 digests).
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
@@ -24,6 +30,18 @@ from typing import Any
 
 LAUNCHER_MAGIC = b"LEAPEXE1"
 WARN_RE = re.compile(r"warning:.*using the launcher because (.+)")
+MEASUREMENT_LINE_RE = re.compile(
+    rb"^(measurement: \S+ )(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)( [^\r\n]+)?(\r?\n)?$"
+)
+
+
+@dataclass(frozen=True)
+class CmdResult:
+    rc: int | None
+    timed_out: bool
+    stdout: bytes
+    stderr: bytes
+    elapsed_s: float
 
 
 def is_launcher(exe: Path) -> bool:
@@ -37,16 +55,26 @@ def is_launcher(exe: Path) -> bool:
         return f.read(len(LAUNCHER_MAGIC)) == LAUNCHER_MAGIC
 
 
-def normalize_output(text: str) -> str:
-    """Normalize wall-clock measurement lines printed by compile_bench programs."""
-    out = []
-    for line in text.splitlines():
-        if line.startswith("measurement: "):
-            parts = line.split()
-            out.append(" ".join(parts[:2]))
+def normalize_stdout_bytes(data: bytes, allow_measurement_lines: bool) -> tuple[bytes, int]:
+    """Compare raw stdout bytes, masking only `measurement: <name> <number>[ <unit>]` lines when enabled."""
+    if not allow_measurement_lines:
+        return data, 0
+    out: list[bytes] = []
+    masked = 0
+    for line in data.splitlines(keepends=True):
+        m = MEASUREMENT_LINE_RE.match(line)
+        if m:
+            prefix, suffix, eol = m.group(1), m.group(2) or b"", m.group(3) or b""
+            out.append(prefix + b"<TIME>" + suffix + eol)
+            masked += 1
         else:
             out.append(line)
-    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+    return b"".join(out), masked
+
+
+def preview_bytes(data: bytes, limit: int = 200) -> str:
+    head = data[:limit]
+    return head.decode("utf-8", errors="backslashreplace")
 
 
 def extract_fallback_reason(log: str) -> str | None:
@@ -54,16 +82,101 @@ def extract_fallback_reason(log: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def check_exit(stock: CmdResult, leap: CmdResult, expected_exit: str) -> tuple[bool, str | None]:
+    """Verify exact termination parity; timeouts and differing nonzero exits never match."""
+    if stock.timed_out and leap.timed_out:
+        return False, "both_timed_out"
+    if stock.timed_out:
+        return False, "stock_timed_out"
+    if leap.timed_out:
+        return False, "leap_timed_out"
+    if stock.rc is None or leap.rc is None:
+        return False, "missing_exit_code"
+    if stock.rc != leap.rc:
+        return False, f"exit_mismatch(stock={stock.rc},leap={leap.rc})"
+    if expected_exit == "0":
+        if stock.rc != 0:
+            return False, f"unexpected_nonzero_exit({stock.rc})"
+        return True, None
+    if expected_exit == "nonzero":
+        if stock.rc == 0:
+            return False, "unexpected_zero_exit"
+        return True, None
+    try:
+        want = int(expected_exit)
+    except ValueError:
+        return False, f"invalid_expected_exit({expected_exit})"
+    if stock.rc != want:
+        return False, f"unexpected_exit(got={stock.rc},expected={want})"
+    return True, None
+
+
+def snapshot_tree(root: Path, exclude_top: frozenset[str] = frozenset({".lake"})) -> dict[str, tuple[str, str]]:
+    """Capture a deterministic map of relative path -> (kind, digest_or_target) under `root`."""
+    snap: dict[str, tuple[str, str]] = {}
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root)
+        if rel_dir == Path("."):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in exclude_top]
+        else:
+            dirnames.sort()
+        filenames.sort()
+        for d in dirnames:
+            p = Path(dirpath) / d
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                snap[rel] = ("symlink", os.readlink(p))
+            else:
+                snap[rel] = ("dir", "")
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                snap[rel] = ("symlink", os.readlink(p))
+            elif p.is_file():
+                h = hashlib.sha256()
+                with p.open("rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                snap[rel] = ("file", h.hexdigest())
+            else:
+                snap[rel] = ("other", "")
+    return snap
+
+
+def diff_snapshots(
+    before: dict[str, tuple[str, str]],
+    after: dict[str, tuple[str, str]],
+) -> dict[str, Any]:
+    created = {k: list(after[k]) for k in sorted(after) if k not in before}
+    deleted = [k for k in sorted(before) if k not in after]
+    modified = {k: list(after[k]) for k in sorted(after) if k in before and after[k] != before[k]}
+    return {"created": created, "deleted": deleted, "modified": modified}
+
+
 def row_passed(row: dict[str, Any], require_native: bool = True) -> bool:
     if row.get("skipped"):
         return True
+    if row.get("parse_err"):
+        return False
+    if row.get("stock_build_timed_out") or row.get("leap_build_timed_out"):
+        return False
     if row.get("stock_build_rc") != 0 or row.get("leap_build_rc") != 0:
         return False
     if not row.get("stock_exists") or not row.get("leap_exists"):
         return False
     if require_native and not row.get("leap_native"):
         return False
-    return bool(row.get("exit_match")) and bool(row.get("output_match"))
+    if row.get("stock_timed_out") or row.get("leap_timed_out"):
+        return False
+    return (
+        bool(row.get("exit_match"))
+        and bool(row.get("stdout_match"))
+        and bool(row.get("stderr_match"))
+        and bool(row.get("files_match", True))
+        and bool(row.get("deterministic", True))
+        and bool(row.get("oracle_match", True))
+    )
 
 
 def run_cmd(
@@ -71,7 +184,7 @@ def run_cmd(
     cwd: Path,
     env: dict[str, str],
     timeout: int = 300,
-) -> tuple[int, str, str, float]:
+) -> CmdResult:
     t0 = time.monotonic()
     try:
         p = subprocess.run(
@@ -80,14 +193,25 @@ def run_cmd(
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
             timeout=timeout,
         )
-        return p.returncode, p.stdout, p.stderr, time.monotonic() - t0
+        return CmdResult(
+            rc=p.returncode,
+            timed_out=False,
+            stdout=p.stdout,
+            stderr=p.stderr,
+            elapsed_s=time.monotonic() - t0,
+        )
     except subprocess.TimeoutExpired as e:
-        out = e.stdout if isinstance(e.stdout, str) else ""
-        return 124, out, f"TIMEOUT after {timeout}s", time.monotonic() - t0
+        out = e.stdout if isinstance(e.stdout, bytes) else (e.stdout.encode("utf-8", "replace") if isinstance(e.stdout, str) else b"")
+        err = e.stderr if isinstance(e.stderr, bytes) else (e.stderr.encode("utf-8", "replace") if isinstance(e.stderr, str) else b"")
+        return CmdResult(
+            rc=None,
+            timed_out=True,
+            stdout=out,
+            stderr=err,
+            elapsed_s=time.monotonic() - t0,
+        )
 
 
 def base_env(home: Path, elan_home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -109,6 +233,7 @@ def parse_init_sh(init_sh: Path, bench_mode: bool = False) -> dict[str, Any]:
     if not init_sh.is_file():
         return {"args": [], "exit": "0", "env": {}, "lean_args": [], "leanc_args": []}
     script = f"""
+set -euo pipefail
 set_stack_size_to_maximum() {{ :; }}
 TEST_ARGS=()
 TEST_LEAN_ARGS=()
@@ -124,7 +249,7 @@ sep2 = sys.argv.index("--SEP2--")
 args = sys.argv[1:sep1]
 lean_args = sys.argv[sep1+1:sep2]
 leanc_args = sys.argv[sep2+1:]
-env_keys = ["LEAN_STACK_SIZE_KB", "LEAN_ABORT_ON_NONLINEAR", "LEAN_BACKTRACE"]
+env_keys = ["LEAN_STACK_SIZE_KB", "LEAN_ABORT_ON_NONLINEAR", "LEAN_BACKTRACE", "LEAN_ABORT_ON_PANIC"]
 print(json.dumps({{
     "args": args,
     "lean_args": lean_args,
@@ -136,8 +261,104 @@ print(json.dumps({{
 """
     p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     if p.returncode != 0:
-        return {"args": [], "exit": "0", "env": {}, "lean_args": [], "leanc_args": [], "parse_err": p.stderr.strip()}
+        return {"args": [], "exit": "0", "env": {}, "lean_args": [], "leanc_args": [], "parse_err": p.stderr.strip() or f"exit {p.returncode}"}
     return json.loads(p.stdout.strip())
+
+
+def evaluate_rounds(
+    stock_rounds: list[tuple[CmdResult, dict[str, Any], dict[str, Any]]],
+    leap_rounds: list[tuple[CmdResult, dict[str, Any], dict[str, Any]]],
+    expected_exit: str,
+    allow_measurement_lines: bool,
+    check_file_effects: bool,
+) -> dict[str, Any]:
+    """Check every round on exit/signal, raw stdout, raw stderr, file effects, and cross-round determinism."""
+    assert len(stock_rounds) == len(leap_rounds) and len(stock_rounds) > 0
+    exit_match = True
+    stdout_match = True
+    stderr_match = True
+    files_match = True
+    deterministic = True
+    stock_timed_out = False
+    leap_timed_out = False
+    masked_total = 0
+    round_reports: list[dict[str, Any]] = []
+    first_stock_sig: tuple[int | None, bytes, bytes, str] | None = None
+    first_leap_sig: tuple[int | None, bytes, bytes, str] | None = None
+
+    for idx, ((sr, s_delta, s_cum), (lr, l_delta, l_cum)) in enumerate(zip(stock_rounds, leap_rounds)):
+        stock_timed_out = stock_timed_out or sr.timed_out
+        leap_timed_out = leap_timed_out or lr.timed_out
+        e_ok, e_reason = check_exit(sr, lr, expected_exit)
+        s_norm, s_masked = normalize_stdout_bytes(sr.stdout, allow_measurement_lines)
+        l_norm, l_masked = normalize_stdout_bytes(lr.stdout, allow_measurement_lines)
+        masked_total += s_masked + l_masked
+        out_ok = s_norm == l_norm
+        err_ok = sr.stderr == lr.stderr
+        f_ok = (s_delta == l_delta and s_cum == l_cum) if check_file_effects else True
+
+        s_sig = (sr.rc, s_norm, sr.stderr, json.dumps(s_cum, sort_keys=True) if check_file_effects else "")
+        l_sig = (lr.rc, l_norm, lr.stderr, json.dumps(l_cum, sort_keys=True) if check_file_effects else "")
+        if first_stock_sig is None:
+            first_stock_sig = s_sig
+            first_leap_sig = l_sig
+        else:
+            if s_sig != first_stock_sig or l_sig != first_leap_sig:
+                deterministic = False
+
+        exit_match = exit_match and e_ok
+        stdout_match = stdout_match and out_ok
+        stderr_match = stderr_match and err_ok
+        files_match = files_match and f_ok
+
+        rep: dict[str, Any] = {
+            "round": idx,
+            "stock_rc": sr.rc,
+            "leap_rc": lr.rc,
+            "stock_timed_out": sr.timed_out,
+            "leap_timed_out": lr.timed_out,
+            "stock_s": round(sr.elapsed_s, 4),
+            "leap_s": round(lr.elapsed_s, 4),
+            "exit_match": e_ok,
+            "stdout_match": out_ok,
+            "stderr_match": err_ok,
+            "files_match": f_ok,
+        }
+        if e_reason:
+            rep["exit_reason"] = e_reason
+        if not out_ok:
+            rep["stock_out_head"] = preview_bytes(sr.stdout)
+            rep["leap_out_head"] = preview_bytes(lr.stdout)
+            rep["stock_out_sha256"] = hashlib.sha256(sr.stdout).hexdigest()
+            rep["leap_out_sha256"] = hashlib.sha256(lr.stdout).hexdigest()
+        if not err_ok:
+            rep["stock_err_head"] = preview_bytes(sr.stderr)
+            rep["leap_err_head"] = preview_bytes(lr.stderr)
+            rep["stock_err_sha256"] = hashlib.sha256(sr.stderr).hexdigest()
+            rep["leap_err_sha256"] = hashlib.sha256(lr.stderr).hexdigest()
+        if not f_ok:
+            rep["stock_files"] = s_delta
+            rep["leap_files"] = l_delta
+            rep["stock_files_cumulative"] = s_cum
+            rep["leap_files_cumulative"] = l_cum
+        round_reports.append(rep)
+
+    return {
+        "stock_run_rc": stock_rounds[-1][0].rc,
+        "leap_run_rc": leap_rounds[-1][0].rc,
+        "stock_timed_out": stock_timed_out,
+        "leap_timed_out": leap_timed_out,
+        "stock_run_s": round(statistics.median(sr.elapsed_s for sr, _, _ in stock_rounds), 4),
+        "leap_run_s": round(statistics.median(lr.elapsed_s for lr, _, _ in leap_rounds), 4),
+        "exit_match": exit_match,
+        "stdout_match": stdout_match,
+        "stderr_match": stderr_match,
+        "files_match": files_match,
+        "deterministic": deterministic,
+        "output_match": stdout_match and stderr_match and files_match and deterministic,
+        "measurement_lines_masked": masked_total,
+        "round_results": round_reports,
+    }
 
 
 def eval_lake_exe(
@@ -156,6 +377,9 @@ def eval_lake_exe(
     toolchain: str,
     timeout: int = 300,
     rounds: int = 1,
+    allow_measurement_lines: bool = False,
+    check_file_effects: bool = True,
+    oracle_cmd: list[str] | None = None,
 ) -> dict[str, Any]:
     res: dict[str, Any] = {"name": name, "exe": exe_name}
     stock_dir = work_root / f"{name}.stock"
@@ -168,17 +392,19 @@ def eval_lake_exe(
     s_env = base_env(stock_home, elan_home)
     l_env = base_env(leap_home, elan_home)
 
-    sc, so, se, st = run_cmd([str(stock_lake), "build", exe_name], stock_dir, s_env, timeout=timeout)
-    res["stock_build_rc"] = sc
-    res["stock_build_s"] = round(st, 3)
-    if sc != 0:
-        res["stock_build_err"] = (se or so).strip()[-500:]
+    sb = run_cmd([str(stock_lake), "build", exe_name], stock_dir, s_env, timeout=timeout)
+    res["stock_build_rc"] = sb.rc
+    res["stock_build_timed_out"] = sb.timed_out
+    res["stock_build_s"] = round(sb.elapsed_s, 3)
+    if sb.timed_out or sb.rc != 0:
+        res["stock_build_err"] = preview_bytes((sb.stderr or sb.stdout).strip()[-500:], 500)
 
-    lc, lo, le, lt = run_cmd([str(leap_bin), "build", exe_name], leap_dir, l_env, timeout=timeout)
-    res["leap_build_rc"] = lc
-    res["leap_build_s"] = round(lt, 3)
-    leap_log = (lo + "\n" + le).strip()
-    if lc != 0:
+    lb = run_cmd([str(leap_bin), "build", exe_name], leap_dir, l_env, timeout=timeout)
+    res["leap_build_rc"] = lb.rc
+    res["leap_build_timed_out"] = lb.timed_out
+    res["leap_build_s"] = round(lb.elapsed_s, 3)
+    leap_log = (lb.stdout + b"\n" + lb.stderr).decode("utf-8", errors="replace").strip()
+    if lb.timed_out or lb.rc != 0:
         res["leap_build_err"] = leap_log[-500:]
     fallback = extract_fallback_reason(leap_log)
     if fallback:
@@ -189,39 +415,81 @@ def eval_lake_exe(
     res["stock_exists"] = stock_exe.is_file()
     res["leap_exists"] = leap_exe.is_file()
     res["leap_native"] = leap_exe.is_file() and not is_launcher(leap_exe)
+    if res["leap_exists"] and not res["leap_native"] and "fallback_reason" not in res:
+        res["fallback_reason"] = "unknown (no fallback warning captured)"
 
-    if sc != 0 or lc != 0 or not stock_exe.is_file() or not leap_exe.is_file():
+    if sb.timed_out or lb.timed_out or sb.rc != 0 or lb.rc != 0 or not stock_exe.is_file() or not leap_exe.is_file():
         shutil.rmtree(stock_dir, ignore_errors=True)
         shutil.rmtree(leap_dir, ignore_errors=True)
         return res
 
     s_run_env = base_env(stock_home, elan_home, run_env)
     l_run_env = base_env(leap_home, elan_home, run_env)
-    s_times, l_times = [], []
-    s_rc = l_rc = 0
-    s_out = l_out = l_err = ""
+    stock_initial = snapshot_tree(stock_dir) if check_file_effects else {}
+    leap_initial = snapshot_tree(leap_dir) if check_file_effects else {}
+    stock_rounds: list[tuple[CmdResult, dict[str, Any], dict[str, Any]]] = []
+    leap_rounds: list[tuple[CmdResult, dict[str, Any], dict[str, Any]]] = []
+
     for r in range(rounds):
         order = ("stock", "leap") if r % 2 == 0 else ("leap", "stock")
         for arm in order:
             if arm == "stock":
-                s_rc, s_out, _, dt = run_cmd([str(stock_exe), *args], stock_dir, s_run_env, timeout=timeout)
-                s_times.append(dt)
+                s_args = [a.replace("{project}", str(stock_dir)) for a in args]
+                before = snapshot_tree(stock_dir) if check_file_effects else {}
+                sr = run_cmd([str(stock_exe), *s_args], stock_dir, s_run_env, timeout=timeout)
+                after = snapshot_tree(stock_dir) if check_file_effects else {}
+                delta = diff_snapshots(before, after) if check_file_effects else {}
+                cum = diff_snapshots(stock_initial, after) if check_file_effects else {}
+                stock_rounds.append((sr, delta, cum))
             else:
-                l_rc, l_out, l_err, dt = run_cmd([str(leap_exe), *args], leap_dir, l_run_env, timeout=timeout)
-                l_times.append(dt)
+                l_args = [a.replace("{project}", str(leap_dir)) for a in args]
+                before = snapshot_tree(leap_dir) if check_file_effects else {}
+                lr = run_cmd([str(leap_exe), *l_args], leap_dir, l_run_env, timeout=timeout)
+                after = snapshot_tree(leap_dir) if check_file_effects else {}
+                delta = diff_snapshots(before, after) if check_file_effects else {}
+                cum = diff_snapshots(leap_initial, after) if check_file_effects else {}
+                leap_rounds.append((lr, delta, cum))
 
-    res["stock_run_rc"] = s_rc
-    res["leap_run_rc"] = l_rc
-    res["stock_run_s"] = round(statistics.median(s_times), 4)
-    res["leap_run_s"] = round(statistics.median(l_times), 4)
-    exit_ok = (l_rc == s_rc) if expected_exit != "nonzero" else (l_rc != 0 and s_rc != 0)
-    out_ok = normalize_output(l_out) == normalize_output(s_out)
-    res["exit_match"] = exit_ok
-    res["output_match"] = out_ok
-    if not out_ok:
-        res["stock_out_head"] = s_out[:200]
-        res["leap_out_head"] = l_out[:200]
-        res["leap_err_head"] = l_err[:200]
+    res.update(
+        evaluate_rounds(
+            stock_rounds,
+            leap_rounds,
+            expected_exit=expected_exit,
+            allow_measurement_lines=allow_measurement_lines,
+            check_file_effects=check_file_effects,
+        )
+    )
+
+    if oracle_cmd:
+        oracle_ok = True
+        oracle_errors: list[str] = []
+        for idx, ((sr, _, _), (lr, _, _)) in enumerate(zip(stock_rounds, leap_rounds)):
+            for label, rr, run_dir in (("stock", sr, stock_dir), ("leap", lr, leap_dir)):
+                out_file = work_root / f"{name}.{label}.r{idx}.stdout"
+                err_file = work_root / f"{name}.{label}.r{idx}.stderr"
+                out_file.write_bytes(rr.stdout)
+                err_file.write_bytes(rr.stderr)
+                cmd = [
+                    c.replace("{stdout}", str(out_file))
+                    .replace("{stderr}", str(err_file))
+                    .replace("{project}", str(run_dir))
+                    .replace("{arm}", label)
+                    .replace("{rc}", "" if rr.rc is None else str(rr.rc))
+                    for c in oracle_cmd
+                ]
+                oc = run_cmd(cmd, run_dir, base_env(stock_home, elan_home), timeout=timeout)
+                out_file.unlink(missing_ok=True)
+                err_file.unlink(missing_ok=True)
+                if oc.timed_out or oc.rc != 0:
+                    oracle_ok = False
+                    oracle_errors.append(
+                        f"r{idx}/{label}: rc={oc.rc} timed_out={oc.timed_out} {preview_bytes(oc.stderr or oc.stdout)}"
+                    )
+        res["oracle_match"] = oracle_ok
+        if oracle_errors:
+            res["oracle_errors"] = oracle_errors
+    else:
+        res["oracle_match"] = True
 
     shutil.rmtree(stock_dir, ignore_errors=True)
     shutil.rmtree(leap_dir, ignore_errors=True)
@@ -261,12 +529,14 @@ def run_lean_bench_suite(
             toolchain=args.toolchain,
             timeout=args.timeout,
             rounds=args.rounds,
+            allow_measurement_lines=True,
         )
         r["suite"] = "lean-bench"
         print(
             f"  -> build(s={r['stock_build_rc']},l={r['leap_build_rc']}) "
-            f"native={r['leap_native']} match={r.get('output_match')} "
-            f"fallback={r.get('fallback_reason', '-')}",
+            f"native={r['leap_native']} exit={r.get('exit_match')} "
+            f"stdout={r.get('stdout_match')} stderr={r.get('stderr_match')} "
+            f"files={r.get('files_match')} fallback={r.get('fallback_reason', '-')}",
             flush=True,
         )
         results.append(r)
@@ -281,6 +551,7 @@ def run_lean_compile_dir(
     filt: re.Pattern[str] | None,
 ) -> list[dict[str, Any]]:
     results = []
+    allow_measurements = suite_name == "compile_bench"
     for lean_file in sorted(src_dir.glob("*.lean")):
         stem = lean_file.stem
         if filt and not filt.search(lean_file.name):
@@ -295,6 +566,14 @@ def run_lean_compile_dir(
             results.append({"suite": suite_name, "name": lean_file.name, "skipped": "has_before_sh"})
             continue
         meta = parse_init_sh(src_dir / f"{lean_file.name}.init.sh")
+        if meta.get("parse_err"):
+            results.append({
+                "suite": suite_name,
+                "name": f"{suite_name}_{stem}",
+                "source_file": lean_file.name,
+                "parse_err": meta["parse_err"],
+            })
+            continue
         proj = work_root / f"stage_{suite_name}_{stem}"
         if proj.exists():
             shutil.rmtree(proj)
@@ -331,18 +610,122 @@ def run_lean_compile_dir(
             toolchain=args.toolchain,
             timeout=args.timeout,
             rounds=args.rounds,
+            allow_measurement_lines=allow_measurements,
         )
         r["suite"] = suite_name
         r["source_file"] = lean_file.name
         shutil.rmtree(proj, ignore_errors=True)
         print(
             f"  -> build(s={r['stock_build_rc']},l={r['leap_build_rc']}) "
-            f"native={r['leap_native']} match={r.get('output_match')} exit={r.get('exit_match')} "
+            f"native={r['leap_native']} exit={r.get('exit_match')} "
+            f"stdout={r.get('stdout_match')} stderr={r.get('stderr_match')} "
+            f"files={r.get('files_match')} fallback={r.get('fallback_reason', '-')}",
+            flush=True,
+        )
+        results.append(r)
+    return results
+
+
+def load_project_manifest(manifest_path: Path, project_root: Path | None = None) -> list[dict[str, Any]]:
+    cfg = tomllib.loads(manifest_path.read_text())
+    entries = cfg.get("program", [])
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{manifest_path}: expected non-empty [[program]] array")
+    base = project_root if project_root is not None else manifest_path.parent
+    out = []
+    for item in entries:
+        for req in ("name", "project", "exe"):
+            if req not in item:
+                raise ValueError(f"{manifest_path}: [[program]] entry missing {req!r}")
+        proj_path = Path(item["project"])
+        if not proj_path.is_absolute():
+            proj_path = (base / proj_path).resolve()
+        out.append({
+            "name": str(item["name"]),
+            "project": proj_path,
+            "exe": str(item["exe"]),
+            "args": [str(a) for a in item.get("args", [])],
+            "env": {str(k): str(v) for k, v in item.get("env", {}).items()},
+            "expected_exit": str(item.get("expected_exit", "0")),
+            "allow_measurement_lines": bool(item.get("allow_measurement_lines", False)),
+            "check_file_effects": bool(item.get("check_file_effects", True)),
+            "oracle": [str(c) for c in item["oracle"]] if "oracle" in item else None,
+        })
+    return out
+
+
+def run_project_suite(
+    args: argparse.Namespace,
+    work_root: Path,
+    filt: re.Pattern[str] | None,
+) -> list[dict[str, Any]]:
+    manifest = Path(args.project_manifest)
+    project_root = Path(args.project_root) if args.project_root else None
+    entries = load_project_manifest(manifest, project_root=project_root)
+    results = []
+    for entry in entries:
+        if filt and not filt.search(entry["name"]):
+            continue
+        print(f"[project] {entry['name']} ({entry['exe']}) ...", flush=True)
+        r = eval_lake_exe(
+            name=entry["name"],
+            src_dir=entry["project"],
+            exe_name=entry["exe"],
+            args=entry["args"],
+            run_env=entry["env"],
+            expected_exit=entry["expected_exit"],
+            stock_lake=Path(args.stock_lake),
+            leap_bin=Path(args.leap),
+            stock_home=Path(args.stock_home),
+            leap_home=Path(args.leap_home),
+            elan_home=Path(args.elan_home),
+            work_root=work_root,
+            toolchain=args.toolchain,
+            timeout=args.timeout,
+            rounds=args.rounds,
+            allow_measurement_lines=entry["allow_measurement_lines"],
+            check_file_effects=entry["check_file_effects"],
+            oracle_cmd=entry["oracle"],
+        )
+        r["suite"] = "project"
+        print(
+            f"  -> build(s={r['stock_build_rc']},l={r['leap_build_rc']}) "
+            f"native={r['leap_native']} exit={r.get('exit_match')} "
+            f"stdout={r.get('stdout_match')} stderr={r.get('stderr_match')} "
+            f"files={r.get('files_match')} oracle={r.get('oracle_match')} "
             f"fallback={r.get('fallback_reason', '-')}",
             flush=True,
         )
         results.append(r)
     return results
+
+
+def summarize_rows(rows: list[dict[str, Any]], require_native: bool) -> dict[str, Any]:
+    runnable = [r for r in rows if not r.get("skipped")]
+    skipped_by_reason: dict[str, list[str]] = {}
+    for r in rows:
+        reason = r.get("skipped")
+        if reason:
+            skipped_by_reason.setdefault(str(reason), []).append(str(r.get("name")))
+    launchers_by_reason: dict[str, list[str]] = {}
+    for r in runnable:
+        if r.get("leap_exists") and not r.get("leap_native"):
+            reason = str(r.get("fallback_reason") or "unknown")
+            launchers_by_reason.setdefault(reason, []).append(str(r.get("name")))
+    native = sum(1 for r in runnable if r.get("leap_native"))
+    matched = sum(1 for r in runnable if row_passed(r, require_native=False))
+    failed = [r for r in runnable if not row_passed(r, require_native=require_native)]
+    return {
+        "total": len(rows),
+        "runnable": len(runnable),
+        "native": native,
+        "matched": matched,
+        "skipped": len(rows) - len(runnable),
+        "skipped_by_reason": skipped_by_reason,
+        "launchers": sum(len(v) for v in launchers_by_reason.values()),
+        "launchers_by_reason": launchers_by_reason,
+        "failed": [str(r.get("name")) for r in failed],
+    }
 
 
 def default_toolchain() -> str:
@@ -352,7 +735,7 @@ def default_toolchain() -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--suite", choices=["lean-bench", "compile-bench", "compile", "all"], default="all")
+    ap.add_argument("--suite", choices=["lean-bench", "compile-bench", "compile", "project", "all"], default="all")
     ap.add_argument("--leap", required=True, help="Path to leap binary")
     ap.add_argument("--stock-lake", required=True, help="Path to stock lake binary")
     ap.add_argument("--leap-home", required=True, help="HOME for leap (with compiler kit installed or reachable)")
@@ -361,6 +744,8 @@ def main() -> int:
     ap.add_argument("--toolchain", default=default_toolchain())
     ap.add_argument("--lean-bench", help="Path to lean-bench checkout (required for lean-bench/all)")
     ap.add_argument("--lean4-src", help="Path to lean4 source checkout (required for compile/compile-bench/all)")
+    ap.add_argument("--project-manifest", help="Path to TOML manifest of [[program]] targets (for project/all)")
+    ap.add_argument("--project-root", help="Optional base directory for relative project paths in --project-manifest")
     ap.add_argument("--filter", default="", help="Regular expression matching program names")
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--rounds", type=int, default=1)
@@ -368,11 +753,17 @@ def main() -> int:
     ap.add_argument("--out", help="Optional JSON output path")
     args = ap.parse_args()
 
+    if args.rounds < 1:
+        ap.error("--rounds must be >= 1")
     suites = ["lean-bench", "compile-bench", "compile"] if args.suite == "all" else [args.suite]
+    if args.suite == "all" and args.project_manifest:
+        suites.append("project")
     if "lean-bench" in suites and not args.lean_bench:
         ap.error("--lean-bench is required for suite lean-bench/all")
     if ("compile" in suites or "compile-bench" in suites) and not args.lean4_src:
         ap.error("--lean4-src is required for suite compile/compile-bench/all")
+    if "project" in suites and not args.project_manifest:
+        ap.error("--project-manifest is required for suite project")
 
     filt = re.compile(args.filter) if args.filter else None
     work_root = Path(tempfile.mkdtemp(prefix="leap-compiled-programs-"))
@@ -383,31 +774,39 @@ def main() -> int:
                 rows.extend(run_lean_bench_suite(args, work_root, filt))
             elif suite == "compile-bench":
                 rows.extend(run_lean_compile_dir("compile_bench", Path(args.lean4_src) / "tests/compile_bench", args, work_root, filt))
-            else:
+            elif suite == "compile":
                 rows.extend(run_lean_compile_dir("compile", Path(args.lean4_src) / "tests/compile", args, work_root, filt))
+            else:
+                rows.extend(run_project_suite(args, work_root, filt))
     finally:
         shutil.rmtree(work_root, ignore_errors=True)
 
-    if args.out:
-        Path(args.out).write_text(json.dumps(rows, indent=2) + "\n")
-
     require_native = not args.allow_launcher
-    runnable = [r for r in rows if not r.get("skipped")]
-    skipped = len(rows) - len(runnable)
-    native = sum(1 for r in runnable if r.get("leap_native"))
-    matched = sum(1 for r in runnable if r.get("exit_match") and r.get("output_match"))
-    failed = [r for r in runnable if not row_passed(r, require_native=require_native)]
+    summary = summarize_rows(rows, require_native=require_native)
+    if args.out:
+        Path(args.out).write_text(json.dumps({"summary": summary, "rows": rows}, indent=2) + "\n")
+
     print(
-        f"compiled-programs: {native}/{len(runnable)} native, {matched}/{len(runnable)} matched, "
-        f"{skipped} skipped, {len(failed)} failed"
+        f"compiled-programs: {summary['native']}/{summary['runnable']} native, "
+        f"{summary['matched']}/{summary['runnable']} matched, "
+        f"{summary['skipped']} skipped, {summary['launchers']} launchers, "
+        f"{len(summary['failed'])} failed"
     )
-    for r in failed:
-        print(
-            f"  FAIL {r['name']}: build=({r.get('stock_build_rc')},{r.get('leap_build_rc')}) "
-            f"native={r.get('leap_native')} match={r.get('output_match')} exit={r.get('exit_match')} "
-            f"reason={r.get('fallback_reason', '-')}"
-        )
-    return 1 if failed else 0
+    for reason, names in sorted(summary["skipped_by_reason"].items()):
+        print(f"  SKIP ({reason}, {len(names)}): {', '.join(names)}")
+    for reason, names in sorted(summary["launchers_by_reason"].items()):
+        print(f"  LAUNCHER ({reason}, {len(names)}): {', '.join(names)}")
+    for r in rows:
+        if not r.get("skipped") and not row_passed(r, require_native=require_native):
+            print(
+                f"  FAIL {r['name']}: build=({r.get('stock_build_rc')},{r.get('leap_build_rc')}) "
+                f"native={r.get('leap_native')} exit={r.get('exit_match')} "
+                f"stdout={r.get('stdout_match')} stderr={r.get('stderr_match')} "
+                f"files={r.get('files_match')} det={r.get('deterministic')} "
+                f"oracle={r.get('oracle_match')} parse_err={r.get('parse_err', '-')} "
+                f"reason={r.get('fallback_reason', '-')}"
+            )
+    return 1 if summary["failed"] else 0
 
 
 if __name__ == "__main__":
