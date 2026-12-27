@@ -6128,7 +6128,7 @@ impl Workspace {
         &self,
         modules: &[&crate::build::plan::Module],
     ) -> Option<rustc_hash::FxHashMap<String, PathBuf>> {
-        if !self.has_lake_build() || modules.is_empty() {
+        if modules.is_empty() {
             return Some(Default::default());
         }
         if !program_set_cached(&self.base, "resolver", "LakeOptions", LAKE_OPTIONS) {
@@ -13738,24 +13738,35 @@ fn run_lsp_dep_build(
 }
 
 /// Whether the builds that Lean finds of the modules `visited` of a project on `LEAN_PATH` are of its sources as they are, by
-/// their contents: leap has the modules from the project's sources and its cache, and Lean from the builds alone. They are when
-/// leap's set has what leap builds of the sources and no `.olean` beside it is of others, or when Lake finds each `.olean` up to
-/// date. Neither changes the project.
+/// their contents: leap has the modules from the project's sources and its cache, and Lean from the builds alone, the `.olean`
+/// files first. They are when Lake finds each `.olean` up to date and leap's set has what leap builds of the sources for the
+/// others. A fetched `.olean` of a package pinned to a Git revision is taken for one of the sources there as elsewhere
+/// ([`crate::build::plan::is_pinned_build`]). Nothing here changes the project.
 fn builds_are_of_sources(
     ws: &Workspace, plan: &Plan, visited: &rustc_hash::FxHashSet<String>,
     verified_natives: &rustc_hash::FxHashSet<(String, String)>, native_keys: &std::collections::HashMap<String, String>,
 ) -> bool {
     let modules: Vec<&crate::build::plan::Module> = plan.modules.iter().filter(|m| visited.contains(&m.name)).collect();
     if modules.len() != visited.len() { return false; }
-    if ws_imports_up_to_date(ws, plan, visited, verified_natives, native_keys, false, true) {
-        let search_path = plan_olean_search_path(Some(plan), None);
-        return crate::build::par::map(&modules, |m| {
-            stock_built_olean(m, &search_path).is_none_or(|olean| crate::build::plan::source_traced(&m.name, &m.file, &olean))
-        }).into_iter().all(|current| current);
+    let search_path = plan_olean_search_path(Some(plan), None);
+    let pinned = crate::build::plan::pinned_dirs(&plan.git_checkouts, &ws.dir);
+    // Whether Lean reads leap's build of each, or an `.olean` that Lake has to check.
+    let (mut is_leaps, mut checked) = (false, Vec::new());
+    let found = crate::build::par::map(&modules, |m| stock_built_olean(m, &search_path).map(|olean| {
+        crate::build::plan::names_no_source(&m.name, &olean) && crate::build::plan::is_pinned_build(&m.file, &olean, &pinned)
+    }));
+    for (m, is_fetched) in modules.iter().zip(found) {
+        match is_fetched {
+            None => is_leaps = true,
+            Some(true) => {}
+            Some(false) => checked.push(*m),
+        }
     }
-    // Its check goes without a resolver that isn't there yet.
+    if is_leaps && !ws_imports_up_to_date(ws, plan, visited, verified_natives, native_keys, false, true) { return false; }
+    if checked.is_empty() { return true; }
+    // The check goes without a resolver that isn't there yet.
     resolver(&ws.base);
-    ws.check_stock_oleans_cached(&modules).is_some_and(|fresh| modules.iter().all(|m| fresh.contains_key(&m.name)))
+    ws.check_stock_oleans_cached(&checked).is_some_and(|fresh| checked.iter().all(|m| fresh.contains_key(&m.name)))
 }
 
 /// Return `true` when `.lake/leap/set` already holds up-to-date artifacts for every module in
@@ -13900,6 +13911,7 @@ fn ws_imports_up_to_date(
             .iter()
             .filter(|m| unverified_stand_in_names.contains(m.name.as_str()))
             .collect();
+        if !ws.has_lake_build() { return false; }
         let Some(fresh_stock) = ws.check_stock_oleans_cached(&to_check) else {
             return false;
         };
@@ -14336,9 +14348,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         let up_to_date = ws_imports_up_to_date(&ws, &plan, &visited, &verified_natives, &native_keys, !never, false);
         crate::build::lsp_env::lsp_phase("setup: ws_imports_up_to_date");
         if !project.configured && !builds_are_of_sources(&ws, &plan, &visited, &verified_natives, &native_keys) {
-            let is_elsewhere = plan.workspace.packages.iter().any(|p| !Path::new(&p.lean_lib_dir).ends_with(".lake/build/lib/lean"));
-            let say = if is_elsewhere { crate::build::lean_path::built_elsewhere } else { crate::build::lean_path::changed_since_built };
-            dep_build_error = Some(say(&ws.dir));
+            dep_build_error = Some(crate::build::lean_path::changed_since_built(&ws.dir));
         } else if !up_to_date {
             let run_olean_only = never
                 && (ws.has_lake_build() || ws_has_any_cached_import(&ws, &plan, &visited, &native_keys));
@@ -14394,6 +14404,11 @@ pub(crate) fn resolve_lsp_document_with_progress(
                     "Dependencies are out of date or not built (`dependencyBuildMode = never`); run `leap build` or enable dependency building.".into(),
                 );
             }
+        }
+        if !project.configured && dep_out_of_date_never
+            && plan.workspace.packages.iter().any(|p| !Path::new(&p.lean_lib_dir).ends_with(".lake/build/lib/lean"))
+        {
+            dep_build_error = Some(crate::build::lean_path::built_elsewhere(&ws.dir));
         }
         if ran_dep_build && !never {
             (native_rows, verified_natives) = ws.available_natives(&plan);

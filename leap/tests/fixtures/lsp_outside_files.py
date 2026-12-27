@@ -46,16 +46,22 @@ PROJECTS = {
     "app/nested": {"lakefile.toml": config("nested", ["Nested"], Nested="Nested"), "Nested.lean": "def nested := 42\n"},
     "other": {"lakefile.toml": config("other", ["Dep"], Dep="Dep"), "Dep.lean": "def dep := 40\n"},
 }
-# Projects like the first, and what changes in them once they are built: None is a directory.
+OPTION = {number: config("new-option", ["Lib"], f"leanOptions = {{maxRecDepth = {number}}}\n", Lib="Lib") for number in [1000, 2000]}
+# What changes in projects once they are built: None is a directory. They are like the first else.
 CHANGES = {
     "new-import": {"Lib/Basic.lean": "import Absent\ndef value := 89\n"},
     "new-value": {"Lib/Basic.lean": "def value := 88\n"},
+    "restored-value": {"Lib/Basic.lean": "def value := 88\n"},
+    "new-option": {"lakefile.toml": OPTION[2000]},
     "broken-elsewhere": {"OnlyA.lean": "import OnlyA\n"},
     "with-lean": {f"{OUT}/Lean": None},
     "with-std": {f"{OUT}/Std": None},
     "with-lake": {f"{OUT}/Lake": None},
 }
 PROJECTS |= {name: PROJECTS["a"] for name in CHANGES}
+PROJECTS["new-option"] = {"lakefile.toml": OPTION[1000], "Lib.lean": "import Lib.Basic\n", "Lib/Basic.lean": (
+    "import Lean\nopen Lean Elab Term\nelab \"max_rec_depth\" : term => return mkNatLit ((← getOptions).get `maxRecDepth 0)\n"
+    "def value : Nat := max_rec_depth\n")}
 VALUE, ONLY_B, EXTRA = "import Lib.Basic\n#eval value\n", "import OnlyB\n#eval valB\n", "import Lib.Extra\n#eval extra\n"
 SECOND, ONLY_APP = "import Shared.Second\n#eval second\n", "import OnlyApp\n#eval valApp + dep\n"
 # Only `b` turns `autoImplicit` off.
@@ -95,6 +101,8 @@ CASES = {
     "a name that the package has too, the other way": ("outside", ["app", DEP], SECOND),
     "imports that changed since the build": ("outside", ["new-import"], VALUE),
     "a value that changed since the build": ("outside", ["new-value"], VALUE),
+    "a value that changed since Lake restored the build": ("outside", ["restored-value"], VALUE),
+    "an option that changed since the build": ("outside", ["new-option"], VALUE),
     "another module that is broken now": ("outside", ["broken-elsewhere"], VALUE),
     "a directory before Lean's own modules": ("outside", ["with-lean"], "import Lean.Data.Json\n#eval 1\n"),
     "a directory before Lean's own modules, with an import of the project": ("outside", ["with-lean"], "import Lean.Data.Json\nimport Lib.Basic\n#eval value\n"),

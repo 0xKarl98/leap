@@ -9137,7 +9137,8 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
     std::os::unix::fs::symlink(&leap, shims.join("lean")).unwrap();
     let run = |own: bool, command: &mut Command| {
         if own { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
-        let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
+        if !command.get_envs().any(|(name, _)| name == "LAKE_NO_CACHE") { command.env("LAKE_NO_CACHE", "1"); }
+        let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LEAP_NATIVE", "off")
             .env("LEAP_NO_INSTR", "1").env("TOOLCHAIN", env!("LEAN_TOOLCHAIN")).env("SYSROOT", stock.parent().unwrap()).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
         assert!(out.status.success(), "{command:?}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
@@ -9153,6 +9154,12 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
                 let build = if built_by_leap { leap.clone() } else { stock.join("lake") };
                 run(built_by_leap, Command::new(build).current_dir(projects.join(project)).arg("build"));
             }
+            let lake = |project: &str, args: &[&str]| run(false, Command::new(stock.join("lake")).current_dir(projects.join(project)).args(args)
+                .env("LAKE_NO_CACHE", "").env("LAKE_CACHE_DIR", root.join("lake-cache")).env("LAKE_ARTIFACT_CACHE", "true").env("LAKE_RESTORE_ARTIFACTS", "true"));
+            lake("new-option", &["build"]);
+            for args in [["build"], ["clean"], ["build"]] { lake("restored-value", &args); }
+            let trace = fs::read_to_string(projects.join("restored-value/.lake/build/lib/lean/Lib/Basic.trace")).unwrap();
+            assert!(trace.contains("\"inputs\": []"), "{trace}");
             // leap has built the value that this one changes to before, and has it in its cache. The changed source looks
             // older than its build.
             let built = fs::read(&source).unwrap();
@@ -9163,6 +9170,9 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
             run(true, Command::new(&leap).current_dir(&project).arg("build"));
             run(false, &mut python(&["change".as_ref(), projects.as_ref()]));
             fs::File::options().append(true).open(&source).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            // leap has built the present sources of these too, whose `.olean` files are older: what Lake's trace says of one does
+            // not tell, since the source is the same, or none is named after Lake has restored the build from its artifact cache.
+            for changed in ["restored-value", "new-option"] { run(true, Command::new(&leap).current_dir(projects.join(changed)).arg("build")); }
         }
         let set = || fs::read_to_string(project.join(".lake/leap/set/modules.txt")).unwrap();
         let before = set();
@@ -9179,16 +9189,12 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
             ("another project for the package", "51", ["several Lake projects", "`Dep` from ROOT/other/"]),
             ("imports that changed since the build", "7", ["ROOT/new-import, ", "has changed since it was built"]),
             ("a value that changed since the build", "7", ["ROOT/new-value, ", "has changed since it was built"]),
+            ("a value that changed since Lake restored the build", "7", ["ROOT/restored-value, ", "has changed since it was built"]),
+            ("an option that changed since the build", "1000", ["ROOT/new-option, ", "has changed since it was built"]),
         ] {
             assert_eq!(expected[case], [value]);
             let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
             assert!(refused.len() == 1 && refusal.iter().all(|text| refused[0].contains(text)), "{case}: {refused:?}");
-        }
-        // leap takes Lake's builds from `.lake/build` alone, and has its own of any project.
-        if !built_by_leap {
-            let case = "a directory that the project names";
-            let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
-            assert!(refused.len() == 1 && refused[0].contains("ROOT/custom, ") && refused[0].contains("has a build directory of its own"), "{refused:?}");
         }
         assert_eq!(told.len(), expected.len());
         let differ: Vec<_> = expected.iter().filter(|(case, messages)| told.get(*case) != Some(messages))
