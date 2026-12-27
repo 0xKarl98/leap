@@ -2752,15 +2752,15 @@ fn snapshot_pending<C: Core>(rt: &Rt<H<C>>) -> rustc_hash::FxHashSet<u32> {
 }
 
 /// Unassigned, declared native `SynthKind::TypeClass` metavariables in `elab.pending` (oldest first),
-/// optionally excluding IDs present before the call.
+/// excluding IDs in `excluded`.
 fn pending_typeclasses<C: Core>(
     rt: &mut Rt<H<C>>,
-    before: Option<&rustc_hash::FxHashSet<u32>>,
+    excluded: &rustc_hash::FxHashSet<u32>,
 ) -> Vec<(u32, crate::syntax::Syntax, Option<Obj>)> {
     let e = rt.elab();
     let mut out = Vec::new();
     for &id in &e.pending {
-        if before.is_some_and(|b| b.contains(&id)) {
+        if excluded.contains(&id) {
             continue;
         }
         if e.m.is_assigned(id) || !e.m.mdecl(id).declared() {
@@ -3563,7 +3563,7 @@ fn elab_term_of<C: Core>(rt: &mut Rt<H<C>>, stx: Ref<'_, lean::Syntax>, expected
         roots.extend([l.ty, l.val, mvar]);
         state::local_roots(&rt.elab().m, l.lctx, |term| roots.push(term));
     }
-    let pending_tc = pending_typeclasses(rt, Some(&pending0));
+    let pending_tc = pending_typeclasses(rt, &pending0);
     for &(id, _, _) in &pending_tc {
         roots.push(rt.elab().m.st().mvar(id));
     }
@@ -3648,7 +3648,7 @@ fn term_callback_body<C: Core>(rt: &mut Rt<H<C>>, expected: Ref<'_, Opt<lean::Ex
     rt.elab().may_postpone = outer;
     rt.elab().auto_bound = outer_auto;
     let r = entered_try!(rt, old, r);
-    let pending_tc = pending_typeclasses(rt, Some(&pending0));
+    let pending_tc = pending_typeclasses(rt, &pending0);
     let mut roots: Vec<Expr> = r.as_ref().ok().copied().into_iter().collect();
     for &(id, _, _) in &pending_tc {
         roots.push(rt.elab().m.st().mvar(id));
@@ -3682,7 +3682,12 @@ fn synthesize_of<C: Core>(
     };
     let old = t.enter(rt)?;
     let outer_ignore = enter_ignore_tc_failures(rt, t.tctx);
-    let r = super::register_pending(rt, pending);
+    let mut pending0 = snapshot_pending(rt);
+    let r = super::register_pending(rt, pending).map(|taken| {
+        for id in taken {
+            pending0.remove(&id);
+        }
+    });
     drop(out);
     let trees0 = info_mark(rt);
     let r = r.and_then(|()| super::term_reader::with_caller(rt, t.tctx, t.m.cctx, |rt| with_error_recovery(rt, t.tctx, |rt|
@@ -3690,7 +3695,7 @@ fn synthesize_of<C: Core>(
     let r = r.and_then(|r| commit_command_aux(rt, t.m.cctx, t.m.csref).map(|k| r.and_then(|x| k.map(|()| x))));
     rt.elab().ignore_tc_failures = outer_ignore;
     let r = entered_try!(rt, old, r);
-    let pending_tc = pending_typeclasses(rt, None);
+    let pending_tc = pending_typeclasses(rt, &pending0);
     let roots: Vec<Expr> = pending_tc.iter().map(|&(id, _, _)| rt.elab().m.st().mvar(id)).collect();
     let caller = leave(rt, old, &roots)?;
     hand_info_trees(rt, trees0, t.m)?;

@@ -4199,9 +4199,11 @@ impl<C: Core> Meta<C> {
     }
 }
 
-/// Register the synthetic metavariables `pending` as the engine's, those still unassigned.
-pub(super) fn register_pending<C: Core>(rt: &mut Rt<MetaHost<C>>, pending: Ref<'_, lean_rt::view::Array<lean_rt::views::PendingOut>>) -> lean_rt::interp::R<()> {
+/// Register the synthetic metavariables `pending` as the engine's, those still unassigned,
+/// returning the native metavariable IDs that were taken from `pending`.
+pub(super) fn register_pending<C: Core>(rt: &mut Rt<MetaHost<C>>, pending: Ref<'_, lean_rt::view::Array<lean_rt::views::PendingOut>>) -> lean_rt::interp::R<Vec<u32>> {
     use lean_rt::views::{PendingOutView, TacticMVarKindView};
+    let mut taken = Vec::with_capacity(pending.len());
     for p in pending.iter() {
         let view = p.view();
         let mvar = match view {
@@ -4213,6 +4215,7 @@ pub(super) fn register_pending<C: Core>(rt: &mut Rt<MetaHost<C>>, pending: Ref<'
         let mv = handles::to_expr(&mut rt.host, mvar.erase())?;
         let e = rt.elab();
         let crate::expr::E::MVar(id) = e.m.st_ref().get(mv) else { continue };
+        taken.push(id);
         if e.m.is_assigned(id) && !matches!(view, PendingOutView::TypeClass(_)) {
             continue;
         }
@@ -4269,7 +4272,7 @@ pub(super) fn register_pending<C: Core>(rt: &mut Rt<MetaHost<C>>, pending: Ref<'
             }
         }
     }
-    Ok(())
+    Ok(taken)
 }
 
 /// The trace classes `LEAP_TRACE_META_CLASSES` names (`Meta.Tactic.simp.rewrite,...`), to enable in a Lean run.

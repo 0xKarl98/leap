@@ -14,7 +14,13 @@ def checkElabPending := check_pending_after_elab% (needValid (α := Nat))
 #guard_msgs in
 def checkSynthPending := check_pending_after_synth%
 
--- 3. End-to-end Iris `HeapView.lean:650` pattern: nested parent projection `.toHom` on `RFunctor.map f g`
+-- 3. `synthesizeSyntheticMVars (postpone := .yes)` inside `withSynthesize` does not leak outer
+--    postponed typeclass mvars back into the inner `pendingMVars`.
+/-- info: with_synth: outerBefore=2 innerAfter=0 outerAfter=2 -/
+#guard_msgs in
+def checkWithSynthIsolation := check_with_synth_isolation% (needValid (α := Nat))
+
+-- 4. End-to-end Iris `HeapView.lean:650` pattern: nested parent projection `.toHom` on `RFunctor.map f g`
 --    inside `mapO H ...` with `ScopedSI` filling `{SI := Nat}` from `(← get).pendingMVars`.
 section HeapViewPattern
 open scoped ScopedSI

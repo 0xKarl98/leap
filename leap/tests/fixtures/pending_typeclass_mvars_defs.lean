@@ -120,4 +120,15 @@ elab "check_pending_after_synth%" : term => do
   let _ := validInst
   return mkNatLit 0
 
+elab "check_with_synth_isolation% " t:term : term => do
+  let _ ← elabTerm t none
+  let outerBefore := (← get).pendingMVars.length
+  let innerAfter ← withSynthesize (postpone := .yes) do
+    synthesizeSyntheticMVars (postpone := .yes)
+    return (← get).pendingMVars.length
+  let outerAfter := (← get).pendingMVars.length
+  logInfo m!"with_synth: outerBefore={outerBefore} innerAfter={innerAfter} outerAfter={outerAfter}"
+  fillStepIndexNat
+  return mkNatLit 0
+
 end PendingTCSync
