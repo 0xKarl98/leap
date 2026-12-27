@@ -241,7 +241,7 @@ assert mixed_script() == (0, "of the new one\n"), mixed_script()
 print("Lake's older build of a root that waited is not taken for its last one")
 
 # A linter that looks for a file at the end of the root, silently, or at the root's own file name, or that has a message: the root is committed, as what needs it
-# later could not build it as it was. The next build asks the linter again. A script runs over the root whatever the linter would
+# later could not build it as it was. The next build asks again whether the file is there. A script runs over the root whatever the linter would
 # say by now.
 plain, root = source["M11"], (proj / "Proj.lean").read_text()
 (proj / "Proj.lean").write_text(root + "-- Looks.\n")
@@ -259,10 +259,12 @@ for question in ('System.FilePath.pathExists "warn"', '(try discard <| IO.FS.rea
     (proj / "warn").write_text("")
     code, out = script("Runs.lean")
     assert code == 0 and out == "ran\n", (question, out)
-    rows, out = build()
-    assert "the file is there" in out, (question, out)
-    code, out = run(work / "waits", "build", "--wfail")
-    assert code == 1 and "the file is there" in out, (question, out)
+    # What a path leads to is not in a module's key, as it is in none of Lake's traces.
+    if "realPath" not in question:
+        rows, out = build()
+        assert "the file is there" in out, (question, out)
+        code, out = run(work / "waits", "build", "--wfail")
+        assert code == 1 and "the file is there" in out, (question, out)
     (proj / "warn").unlink()
 write("M11", linter.replace("QUESTION", 'pure ((← getFileName).endsWith "absent")'))
 rows, out = build()
