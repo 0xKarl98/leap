@@ -258,6 +258,27 @@ pub(super) fn base_parsers(
     Ok((e.m, ps, false))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn lookup_check_only_hit(
+    cache: &super::user_cache::UserCache,
+    key: &crate::artifact::Hash,
+    m: &str,
+    source: &Path,
+    workspace: &Path,
+    leap_only: bool,
+    inputs: Option<&str>,
+    reject_stand_in: bool,
+    pref: Option<&crate::artifact::Hash>,
+) -> Option<String> {
+    if let Some(messages) = cache.lookup_check_only(key, source, workspace, inputs) {
+        return Some(messages);
+    }
+    let entry = cache.lookup_in_prefer(key, source, workspace, leap_only, pref, inputs)?;
+    if !super::executable::accepts(m, &entry.artifact) { return None; }
+    if reject_stand_in && super::user_cache::stand_in(cache, &entry) { return None; }
+    Some(entry.messages)
+}
+
 /// A build; with `lanes`, the shared dependency load of lanes forked from this process, whose exit code it returns,
 /// and in each lane, its share of the modules.
 #[allow(clippy::type_complexity)]
@@ -443,6 +464,11 @@ fn build_with(
     // dependency set holds.
     let base = set.toolchain_key();
     let selected_build_count = selected[full_deps..].iter().filter(|&&build| build).count();
+    let check_only = check_only
+        && selected_build_count == 1
+        && (full_deps..layout.names.len())
+            .find(|&k| selected[k])
+            .is_some_and(|k| layout.imports[k].iter().all(|&(j, _)| j < layout.deps));
     // The bundled working set also applies to a program split off its toolchain above.
     let mut started_list = super::startup_files::prefetch(inputs, &set, &base, selected_build_count);
     if check_only
@@ -465,14 +491,17 @@ fn build_with(
             let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
             let reject_stand_in = native_keys.get(m).is_some_and(|n| n.is_unverified()) && layout.oleans[k].is_none();
             let pref = (!reject_stand_in).then(|| preferred_stand_ins.get(m)).flatten();
-            let hit_messages = cache_ref
-                .lookup_check_only(&key, &layout.files[k], &workspace, inputs)
-                .or_else(|| {
-                    let entry = cache_ref.lookup_in_prefer(&key, &layout.files[k], &workspace, leap_only, pref, inputs)?;
-                    if !super::executable::accepts(m, &entry.artifact) { return None; }
-                    if reject_stand_in && super::user_cache::stand_in(cache_ref, &entry) { return None; }
-                    Some(entry.messages)
-                });
+            let hit_messages = lookup_check_only_hit(
+                cache_ref,
+                &key,
+                m,
+                &layout.files[k],
+                &workspace,
+                leap_only,
+                inputs,
+                reject_stand_in,
+                pref,
+            );
             if let Some(messages) = hit_messages {
                 let line = json!({
                     "module": m,
@@ -1517,6 +1546,7 @@ fn build_with(
             let key = module_key.as_ref().and_then(|module| cache_key(&layout, module, &set_hashes, k, |j| cx.artifacts.artifact(j)));
             let iface_key = module_key.as_ref().and_then(|module| cx.artifacts.interface_cache_key(k, module, layout.module[k]));
             let module_check_only = check_only
+                && !on_baseline
                 && cx.reference.is_none()
                 && super::executable::slot(m).is_none()
                 && only.iter().any(|t| t == m)
@@ -1525,7 +1555,9 @@ fn build_with(
                 && let (Some(cache), Some(key)) = (&cache, &key)
             {
                 let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
-                cache.lookup_check_only(key, &layout.files[k], &workspace, inputs)
+                let reject_stand_in = native_keys.get(m).is_some_and(|n| n.is_unverified()) && layout.oleans[k].is_none();
+                let pref = (!reject_stand_in).then(|| preferred_stand_ins.get(m)).flatten();
+                lookup_check_only_hit(cache, key, m, &layout.files[k], &workspace, leap_only, inputs, reject_stand_in, pref)
             } else {
                 None
             };

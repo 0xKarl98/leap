@@ -1256,8 +1256,11 @@ impl UserCache {
             entry["observed_path"] = serde_json::json!([norm_src.to_string_lossy(), real_src.to_string_lossy()]);
         }
         if let Some(inputs) = observed.inputs { entry["inputs"] = inputs.into(); }
-        if let Some(imported) = observed.imported && !imported.is_empty() {
-            entry["imported"] = imported.iter().map(|(m, hash)| serde_json::json!([m, crate::artifact::hex(hash)])).collect();
+        if let Some(imported) = observed.imported {
+            entry["no_interface"] = true.into();
+            if !imported.is_empty() {
+                entry["imported"] = imported.iter().map(|(m, hash)| serde_json::json!([m, crate::artifact::hex(hash)])).collect();
+            }
         }
         self.write_index(&check_only_key(key, &canon_ws, &norm_src, &real_src), &entry);
         !output::skip_cache_writes()
@@ -3673,8 +3676,8 @@ mod tests {
 
     #[test]
     fn check_only_cache_isolates_from_builds_and_validates_all_strict_inputs() {
-        let root = std::env::temp_dir().join(format!("leap-check-only-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let temp = crate::cli::TempDir::new("leap-check-only-cache");
+        let root = temp.path();
         let cache_dir = root.join("cache");
         let build = root.join("build");
         let ws = root.join("ws");
@@ -3789,7 +3792,5 @@ mod tests {
         let still_there = build_cache.lookup_in(&key, &link_src, &ws, false).expect("prior build entry preserved");
         assert_eq!(still_there.artifact, art);
         assert_eq!(still_there.messages, "build-msg\n");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

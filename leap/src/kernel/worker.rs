@@ -5500,6 +5500,7 @@ fn requests(
             request,
             Request::BeginModule(_)
                 | Request::CommitModule(_)
+                | Request::VerifyModule
                 | Request::RollbackModule
                 | Request::LoadBootstrapImage(..)
                 | Request::LoadAndReplayBootstrap(..)
@@ -5750,7 +5751,7 @@ fn requests(
             Request::VerifyModule => if endpoint.root_only || is_root {
                 Err("cannot verify a module in an import-root session".into())
             } else {
-                module.verify(kernel, &mut endpoint.wire_axioms).map(|()| Vec::new())
+                module.verify(kernel, &mut endpoint.wire_axioms)?.map(|()| Vec::new())
             },
             Request::RollbackModule => module.rollback(kernel).map(|()| Vec::new()),
             Request::CheckDetails => {
@@ -6296,19 +6297,18 @@ impl ModuleTransaction {
         Ok((module.index, section.hash, section.bytes))
     }
     /// Validate and flush the module without encoding or installing a kernel section.
-    fn verify(&mut self, kernel: &mut Kernel, axioms: &mut AxiomNames<'_>) -> Result<(), String> {
+    /// Outer `Err` is terminal (failed rollback or memory-release failure); inner `Err` is a recoverable refusal.
+    fn verify(&mut self, kernel: &mut Kernel, axioms: &mut AxiomNames<'_>) -> Result<Result<(), String>, String> {
         let (module, checkpoint, memo) = self.0.take().expect("active module");
-        let seen = axioms.seen(kernel, &module);
-        let flush = match seen {
+        let flush = match axioms.seen(kernel, &module) {
             Ok(_) => kernel.input.flush().map_err(|e| kernel.to.input_error(e)),
             Err(e) => Err(e),
         };
-        let rollback = kernel.input.rollback_module_artifact(checkpoint).map_err(|e| e.to_string());
+        kernel.input.rollback_module_artifact(checkpoint).map_err(|e| e.to_string())?;
         kernel.to.rollback(memo);
         kernel.invalidate_handles();
         release_checking_memory(kernel)?;
-        flush?;
-        rollback
+        Ok(flush)
     }
     /// A refused commit already discarded the module. An installed module cannot reach rollback on failure.
     fn rollback(&mut self, kernel: &mut Kernel) -> Result<(), String> {
@@ -12099,11 +12099,17 @@ mod tests {
         let mut st = Store::empty();
         let prop = st.prop();
         let good = Const { name: st.names.of("Verify.ok"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
+        let pkt = Writer::transport(&st, &[&good]);
         let mut reqs = Vec::new();
         for r in [
             register(1),
             Request::BeginModule(wire_mod(native(1))),
-            check(Writer::transport(&st, &[&good])),
+            check(pkt.clone()),
+            Request::VerifyModule,
+            Request::Declared(name(&st, good.name)),
+            // Re-entering the same module and checking the same declaration name must succeed cleanly.
+            Request::BeginModule(wire_mod(native(1))),
+            check(pkt),
             Request::VerifyModule,
             Request::Declared(name(&st, good.name)),
             Request::Quit,
@@ -12119,6 +12125,13 @@ mod tests {
         }
         let declared = receive::<Response>(&mut cur).unwrap().result.unwrap();
         assert_eq!(declared, vec![0], "VerifyModule must roll back module declarations and earn no Installed::Commit");
-        assert!(trust.lock().unwrap().committed.is_empty(), "VerifyModule must not mark the module committed in TrustState");
+        for _ in 0..3 {
+            assert!(receive::<Response>(&mut cur).unwrap().result.is_ok(), "second BeginModule/check/VerifyModule must succeed after rollback");
+        }
+        let declared2 = receive::<Response>(&mut cur).unwrap().result.unwrap();
+        assert_eq!(declared2, vec![0]);
+        let t = trust.lock().unwrap();
+        assert!(t.begun.contains(&1), "BeginModule must retain index 1 in TrustState::begun across VerifyModule rollback");
+        assert!(t.committed.is_empty(), "VerifyModule must earn no committed digest in TrustState");
     }
 }
