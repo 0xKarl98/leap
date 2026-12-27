@@ -18212,6 +18212,7 @@ fn decode_decls<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Vec<crate::elab::de
         vec![d]
     };
     let mut aux = Vec::new();
+    let mut expr_memo = FxHashMap::default();
     for x in decls {
         // A `mutualDefnDecl` lists `DefinitionVal`s, the others hold their value in field 0.
         let (t, v) = if mutual { (1, x.field(0)) } else { (d.obj_tag(), d.field(0)) };
@@ -18221,10 +18222,11 @@ fn decode_decls<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Vec<crate::elab::de
         let lparams = super::scopes::names_of(&mut rt.host, cv.field(1).downcast().map_err(Trap)?);
         let ty = super::handles::to_expr_closed(&mut rt.host, cv.field(2))?;
         // `AxiomVal`: object toConstantVal, scalar isUnsafe; an axiom has no value.
-        let value = if t == 0 {
-            ty
-        } else {
-            super::handles::to_expr_closed(&mut rt.host, v.field(1))?
+        // Theorem proofs are never converted back to Lean objects, so decode them ephemerally.
+        let value = match t {
+            0 => ty,
+            2 => super::handles::to_expr_ephemeral(&mut rt.host, v.field(1), &mut expr_memo)?,
+            _ => super::handles::to_expr_closed(&mut rt.host, v.field(1))?,
         };
         let mut unsafe_ = false;
         let mut partial = false;
