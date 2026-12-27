@@ -63,7 +63,9 @@ for lean in "${leans[@]}"; do
         echo "release/aarch64/user.sh ($lean): building the program $program made modules of the dependencies again" >&2
         exit 1
       fi
-      [ "$(timeout 60 ".lake/build/bin/$program")" = 1/2 ] ||
+      timeout 60 ".lake/build/bin/$program" > "$pout/$program.out" ||
+        { echo "release/aarch64/user.sh ($lean): the program $program ended with exit $?" >&2; exit 1; }
+      diff <(echo 1/2) "$pout/$program.out" ||
         { echo "release/aarch64/user.sh ($lean): the program $program does not print 1/2" >&2; exit 1; }
     done
     # Mathlib's own cache tool works with the release too: it unpacks with the toolchain's leantar.
