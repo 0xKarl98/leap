@@ -1,15 +1,17 @@
 //! Stock images read from files leap does not trust ([the `.olean` format](../../../refs/olean.md)): the parts of a
 //! module (`.olean`, `.olean.server`, `.olean.private`; `.ir.sig`, `.ir`), each read once into memory leap owns and
-//! checked before any of its objects is used, and never mapped. A part is refused, with the reason, unless its bytes are
-//! those the build's trace recorded (Lake's hash, [`lake_hash`]), its header names the exact toolchain, and its objects
-//! form a well-formed heap: each of a kind an image holds, of a size within the part, every pointer the start of an
-//! object before its holder, in the part or an earlier one (which also rules out cycles), every string terminated
-//! UTF-8 of its recorded length, every big number's limbs its own. A verified image's pointers are then relocated to
-//! where its parts are, so that its objects are usable as they are: persistent (reference count 0), which reference
-//! counting never touches.
+//! checked before any of its objects is used, and never mapped. A part is refused, with the reason, unless its header
+//! names the exact toolchain, its objects form a well-formed heap (each of a kind an image holds, of a size within the
+//! part, every pointer the start of an object before its holder, in the part or an earlier one, which also rules out
+//! cycles, every string terminated UTF-8 of its recorded length, every big number's limbs its own), and—for
+//! [`Image::read`]—its bytes match the build's trace (Lake's hash, [`lake_hash`]). A verified image's pointers are then
+//! relocated to where its parts are, so that its objects are usable as they are: persistent (reference count 0), which
+//! reference counting never touches.
 //!
-//! Well-formed is not well-typed: whether an object is the Lean value its reader takes it for rests on the trace, that
-//! stock Lean of this toolchain wrote these bytes.
+//! Well-formed is not well-typed: for [`Image::read`], that an object is the Lean value its reader takes it for rests
+//! on the trace (that stock Lean of this toolchain wrote these bytes) plus typed decoding; for [`Image::read_unhashed`]
+//! (used by `leanchecker` on untrusted standalone `.olean` files), it rests solely on the structural verification in
+//! `verify` and the typed shape checks in [`Image::module_data`] and `Ref` accessors.
 use crate::obj::{ARRAY, MAX_CTOR_TAG, MPZ, Ref, SCALAR_ARRAY, STRING, THUNK};
 use std::path::Path;
 

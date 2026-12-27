@@ -65,6 +65,7 @@ public inductive MyNat where
 public def unexp : Nat := 1
 @[expose] public def exp : Nat := 2
 private def priv : Nat := 3
+public opaque opqProp : True := trivial
 public theorem baseOk : exp = 2 := rfl
 EOF
 
@@ -121,6 +122,22 @@ check "default-first-run-replays-target" grep -q "replaying Pkg.Use" <<< "$run1_
 run2_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r2.err")
 check "default-second-run-reuses-import-record" bash -lc '! grep -q "rechecking import Pkg.Base" <<< "'"$run2_out"'"'
 check "default-second-run-still-replays-target" grep -q "replaying Pkg.Use" <<< "$run2_out"
+
+# Corrupt the cached import record for Pkg.Base (flip bytes in the record file): must recheck and still pass.
+python3 -c '
+import glob, os
+d = "'"$LEAP_HOME"'/.cache/leap/leanchecker"
+hit = 0
+for p in glob.glob(os.path.join(d, "*.bin")):
+    b = bytearray(open(p, "rb").read())
+    if b"Pkg.Base" in b:
+        b[-17] ^= 0xff
+        open(p, "wb").write(b)
+        hit += 1
+assert hit >= 1, "expected cached record for Pkg.Base"
+'
+run3_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r3.err")
+check "corrupted-record-falls-back-to-recheck" grep -q "rechecking import Pkg.Base" <<< "$run3_out"
 
 # 4. Craft tampered `.olean` files with stock Lean's `saveModuleDataParts` (bypassing the kernel).
 TAMPER="$TMP/tamper"
@@ -242,6 +259,14 @@ def main (args : List String) : IO Unit := do
   }
   let mdBadQuot := mkBase false #[{ module := `Init.Prelude, importAll := true }] #[badQuot]
   saveModuleDataParts `Tamper.BadQuot #[(System.FilePath.mk (outDir ++ "/Tamper/BadQuot.olean"), mdBadQuot)]
+
+  -- (i) Target theorem colliding with an imported `opaque` of the same name and type (must be rejected like stock)
+  let dupOpqThm : ConstantInfo := .thmInfo {
+    name := `opqProp, levelParams := [], type := .const ``True [],
+    value := .const ``True.intro [], all := [`opqProp]
+  }
+  let mdDupOpq := mkBase false #[{ module := `Pkg.Base, importAll := true }] #[dupOpqThm]
+  saveModuleDataParts `Tamper.DupOpaqueThm #[(System.FilePath.mk (outDir ++ "/Tamper/DupOpaqueThm.olean"), mdDupOpq)]
 EOF
 
 LEAN_PATH="$LP" "$STOCK_BIN/lean" --run "$TAMPER/craft.lean" "$TAMPER/lib" "$PROJ/.lake/build/lib/lean/Pkg/Base.olean"
@@ -261,6 +286,7 @@ check_both_reject() {
 }
 
 check "tamper-wrong-proof" check_both_reject "wrong-proof" Tamper.WrongProof "leanchecker found a problem in Tamper.WrongProof"
+check "tamper-dup-opaque-thm" check_both_reject "dup-opaque-thm" Tamper.DupOpaqueThm "environment already contains"
 check "tamper-bad-ctor-fields" check_both_reject "bad-ctor-fields" Tamper.BadCtor "constructor metadata mismatch"
 check "tamper-bad-ctor-cidx" check_both_reject "bad-ctor-cidx" Tamper.BadCtorIdx "Invalid constructor MyNat.s"
 check "tamper-bad-rec" check_both_reject "bad-rec" Tamper.BadRec "Invalid recursor MyNat.rec"
@@ -442,7 +468,7 @@ if [ -n "${LEAP_TOOLCHAIN:-}" ] && [ -f "$LEAP_TOOLCHAIN/modules.txt" ]; then
   check "release-core-fallback-when-no-core-olean" bash -lc '
     HOME="'"$LEAP_HOME"'" LEAN_SYSROOT="'"$TMP/empty-sysroot"'" LEAN_PATH="'"$PROJ/.lake/build/lib/lean"'" \
       LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP_LC"'" Pkg.Use >"'"$TMP/rc1.out"'" 2>"'"$TMP/rc1.err"'" &&
-    grep -q "loaded .* Lean core module(s) from Leap'\''s release toolchain" "'"$TMP/rc1.err"'"
+    grep -q "checked .* module(s) from Leap'\''s own core, not stock Lean'\''s core" "'"$TMP/rc1.err"'"
   '
 
   # (b) Partial core `.olean` on LEAN_PATH (only Init.Prelude): all-or-nothing refuses fallback and fails.
