@@ -1174,8 +1174,11 @@ fn extract_message_kind(mut data: Ref<'_, lean::MessageData>) -> Option<String> 
                 return (!n.is_scalar()).then(|| lean_rt::name::to_string(n));
             }
             D::Trace(d) => {
-                let n = d.cls();
-                return (!n.is_scalar()).then(|| lean_rt::name::to_string(n));
+                return d.data().ctor_fields()
+                    .and_then(|fs| fs.first().copied())
+                    .and_then(|cls| cls.downcast::<lean::Name>().ok())
+                    .filter(|n| !n.is_scalar())
+                    .map(lean_rt::name::to_string);
             }
             _ => return None,
         }
