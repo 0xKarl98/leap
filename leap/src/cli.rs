@@ -2738,7 +2738,8 @@ fn parse_raw_lean_file_header(
         let set = crate::build::deps::DependencySet::load(&base);
         let temp = TempDir::new("leap-raw-header");
         let snap = temp.path().join("snap");
-        let _lease = crate::build::driver::deps_snapshot(&set, &snap, &base).ok()?;
+        let _lease = crate::build::driver::deps_snapshot(&set, &snap, &base)
+            .unwrap_or_else(|e| fail(&format!("prepare dependency snapshot: {e}")));
         let mut m = crate::load_with_artifacts(snap.to_str()?, &set.dir.join("artifacts"));
         let pexport = crate::parse::state::Export::load(
             set.dir.join(crate::build::deps::BUILTIN_PARSER).to_str()?,

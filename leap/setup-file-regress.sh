@@ -475,5 +475,25 @@ else
   fail "refuse-bad-dynlib-clean-error-without-setup (rc=$RC err='$DYN_ERR')"
 fi
 
+# 3h. Built target module in `.lake/leap/set`: after full `leap build`, an error introduced in `Pkg/B.lean`
+#     must still be elaborated and reported by `lean --setup` (not skipped because `Pkg.B` is in the set).
+run_cmd "$L_PROJ" "$SHIM_BIN/leap" build
+if [ "$RC" != 0 ]; then
+  fail "lean-setup-elaborates-built-module-with-error (full leap build failed: rc=$RC err='$(cat "$TMP/err")')"
+else
+  run_cmd "$L_PROJ" "$LEAP_LAKE" setup-file Pkg/B.lean
+  cp "$TMP/out" "$TMP/leap-B-built.json"
+  cp "$L_PROJ/Pkg/B.lean" "$TMP/B.lean.orig"
+  printf '\ndef broken : Nat := "not a nat"\n' >> "$L_PROJ/Pkg/B.lean"
+  run_cmd "$L_PROJ" "$LEAP_LEAN" --setup "$TMP/leap-B-built.json" Pkg/B.lean
+  BUILT_RC=$RC; BUILT_OUT="$(cat "$TMP/out")$(cat "$TMP/err")"
+  mv "$TMP/B.lean.orig" "$L_PROJ/Pkg/B.lean"
+  if [ "$BUILT_RC" != 0 ] && [[ "$BUILT_OUT" == *"Type mismatch"* ]]; then
+    ok "lean-setup-elaborates-built-module-with-error"
+  else
+    fail "lean-setup-elaborates-built-module-with-error (rc=$BUILT_RC out='$BUILT_OUT')"
+  fi
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

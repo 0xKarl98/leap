@@ -10,16 +10,17 @@
 //! - `lean --setup <setup.json>` matches stock `Lean/Setup.lean` and `Lean/Elab/Frontend.lean:295-307`
 //!   (`setup.options` overrides CLI `-D`, `isModule = setup.isModule || header.is_module`,
 //!   `imports = setup.imports.unwrap_or(header.imports)`). Every `importArts` path must resolve to a member
-//!   of one verified [`DependencySet`] with matching hash, complete import closure, and chaining manifest
-//!   digests; loose files and entries spanning multiple sets are refused. The child runs with
-//!   `--no-user-cache` directly over the verified set (preserving `lossy-modules.txt` without copying
-//!   toolchain artifacts), writing no built modules, artifacts, or workspace set updates (loading a set
-//!   only takes a reader lease and may update its cached set index).
+//!   of one verified [`DependencySet`] over the active toolchain with matching hash, complete import closure,
+//!   and chaining manifest digests; loose files and entries spanning multiple sets are refused. The child runs
+//!   with `--no-user-cache` over an ephemeral `write_part` view (symlinked artifact store containing only the
+//!   active toolchain plus the verified `importArts`), so built target modules are still elaborated and no
+//!   built modules, artifacts, or workspace set updates are written (loading a set only takes a reader lease
+//!   and may update its cached set index).
 #![forbid(unsafe_code)]
 
 use super::{
     BuildCfg, CliOptions, LeanFile, LogStream, NO_TARGETS_SPEC, OutputMode, PlanError, ProjectWork,
-    Workspace, clean_lexical_path, fail, fail_usage, file_module, file_plan,
+    TempDir, Workspace, clean_lexical_path, fail, fail_usage, file_module, file_plan,
     format_resolver_output, init_lean_patch_for_dir, load_manifest,
     parse_one_define, print_leap_help, resolve_lean_file, toolchain_set,
     use_toolchain, ws_imports_up_to_date,
@@ -584,13 +585,13 @@ struct VerifiedImportArt {
     manifest: crate::artifact::Manifest,
 }
 
-/// Validate every `importArts` entry against a complete [`DependencySet`], verify every artifact's
-/// content/section hashes and import-closure chaining, and return the verified selected module names
-/// plus the single verified non-base set (if any; its reader lease stays live until elaboration finishes).
+/// Validate every `importArts` entry against one complete [`DependencySet`] over `base_set`, verify every
+/// artifact's content/section hashes and import-closure chaining, and return the selected modules in the set's
+/// order plus the verified source set (if any; its reader lease stays live until elaboration finishes).
 fn verify_setup_import_arts(
     base_set: &DependencySet,
     import_arts: &BTreeMap<String, Vec<Vec<PathBuf>>>,
-) -> Result<(FxHashSet<String>, Option<(PathBuf, DependencySet)>), String> {
+) -> Result<(Vec<(String, Hash)>, Option<DependencySet>), String> {
     let base_hashes: FxHashMap<&str, Hash> = base_set
         .modules
         .iter()
@@ -674,6 +675,18 @@ fn verify_setup_import_arts(
             }
             None => {
                 let ds = DependencySet::load(&set_dir_buf);
+                let over_base = ds.modules.len() >= base_set.modules.len()
+                    && ds
+                        .modules
+                        .iter()
+                        .zip(&base_set.modules)
+                        .all(|(a, b)| a.header.module == b.header.module && a.hash == b.hash);
+                if !over_base {
+                    return Err(format!(
+                        "importArts `{mod_name}` ({}): dependency set is not built over the active toolchain",
+                        set_dir_buf.display()
+                    ));
+                }
                 source_set = Some((set_dir_buf.clone(), ds));
                 &mut source_set.as_mut().unwrap().1
             }
@@ -738,8 +751,16 @@ fn verify_setup_import_arts(
         }
     }
 
-    let selected_names: FxHashSet<String> = selected.into_keys().collect();
-    Ok((selected_names, source_set))
+    // Preserve the verified source set's build order for `DependencySet::write_part`.
+    let ordered: Vec<(String, Hash)> = match &source_set {
+        Some((_, ds)) => ds
+            .modules
+            .iter()
+            .filter_map(|m| selected.get(&m.header.module).map(|item| (item.module.clone(), item.hash)))
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok((ordered, source_set.map(|(_, ds)| ds)))
 }
 
 /// `bin/lean --setup <setup.json> [--load-dynlib ...] [--plugin ...] [-D ...] <file>`.
@@ -834,7 +855,7 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     use_toolchain(&base_dir);
     let base_set = DependencySet::load(&base_dir);
 
-    let (selected_names, verified_source_set) = match verify_setup_import_arts(&base_set, &setup.import_arts) {
+    let (ordered_extra, verified_source_set) = match verify_setup_import_arts(&base_set, &setup.import_arts) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -842,10 +863,10 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         }
     };
 
-    // Every direct import of the file must exist in `base_set ∪ selected_names`.
+    // Every direct import of the file must exist in `base_set ∪ ordered_extra`.
     let available: FxHashSet<&str> = base_set
         .names()
-        .chain(selected_names.iter().map(String::as_str))
+        .chain(ordered_extra.iter().map(|(n, _)| n.as_str()))
         .collect();
     for imp in &imports {
         if !available.contains(imp.module.as_str()) {
@@ -864,10 +885,18 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         setup.name
     };
 
-    let effective_set_dir = verified_source_set
-        .as_ref()
-        .map(|(dir, _)| dir.as_path())
-        .unwrap_or(base_dir.as_path());
+    let part_temp = TempDir::new("leap-setup-part");
+    let effective_set_dir = match verified_source_set.as_ref() {
+        Some(ds) if !ordered_extra.is_empty() => {
+            let part = part_temp.path().join("set");
+            if let Err(e) = ds.write_part(&part, &base_set, &ordered_extra) {
+                eprintln!("error: failed to prepare verified setup dependency set: {e}");
+                return 1;
+            }
+            part
+        }
+        _ => base_dir.clone(),
+    };
 
     let mut module = file_module(&module_name, &file_lex, is_module, imports);
     module.package = setup.package;
@@ -891,7 +920,7 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     cfg.output = OutputMode::RawLean;
     let lean_file = Some(LeanFile { name: &args.file, include_end_pos });
     super::run_standalone_plan_build(
-        effective_set_dir,
+        &effective_set_dir,
         &plan,
         &file_lex,
         cwd,
