@@ -69,6 +69,60 @@ pub(super) fn smap_find_name<'a>(
     }
 }
 
+/// Visit every `(key, value)` entry stored in a `Name`-keyed `SMap` (both stage-1 `HashMapRaw` and
+/// stage-2 `PersistentHashMap`), stopping early and returning `false` if `f` returns `false`.
+pub(super) fn smap_for_each_name<'a>(
+    smap: Ref<'a, lean_rt::views::SMap<Name, Any>>,
+    f: &mut impl FnMut(Ref<'a, Name>, Ref<'a, Any>) -> bool,
+) -> bool {
+    fn visit_phm<'a>(
+        node: Ref<'a, lean_rt::views::PhmNode<Name, Any>>,
+        f: &mut impl FnMut(Ref<'a, Name>, Ref<'a, Any>) -> bool,
+    ) -> bool {
+        match node.view() {
+            PhmNodeView::Entries(n) => {
+                for entry in n.es().iter() {
+                    match entry.view() {
+                        PhmEntryView::Null => {}
+                        PhmEntryView::Entry(e) => {
+                            if !f(e.key(), e.val()) {
+                                return false;
+                            }
+                        }
+                        PhmEntryView::Ref(r) => {
+                            if !visit_phm(r.node(), f) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            PhmNodeView::Collision(n) => {
+                for (k, v) in n.ks().iter().zip(n.vs().iter()) {
+                    if !f(k, v) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+    if !smap.field0() && !visit_phm(smap.field2(), f) {
+        return false;
+    }
+    let buckets = smap.field1().buckets();
+    for mut bucket in buckets.iter() {
+        while let AssocListView::Cons(entry) = bucket.view() {
+            if !f(entry.key(), entry.value()) {
+                return false;
+            }
+            bucket = entry.tail();
+        }
+    }
+    true
+}
+
 /// `PHashSet.contains` on a `Name`-keyed `PHashSet` (`PersistentHashMap Name Unit`).
 pub(super) fn phset_contains_name(
     set: Ref<'_, lean_rt::views::PersistentHashMap<Name, Any>>,

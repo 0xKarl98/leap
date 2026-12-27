@@ -6612,11 +6612,11 @@ impl crate::elab::ParserFrontend<crate::meta::Meta> for CommandParser {
         let boot = self.boot.as_deref().map(|(ex, env)| (ex, env));
         let mut src = crate::parse::parsers::Src::new(e, boot);
         let tokens = &self.fe.scope().tokens;
-        let fmt_opts = crate::pretty::formatter::Opts { unicode: opts.unicode, indent: opts.indent };
+        let fmt_opts = crate::pretty::formatter::Opts { unicode: opts.pp_unicode, indent: opts.indent };
         let res = match mode {
             PrettyMode::All => {
                 let sanitized = if opts.sanitize_names {
-                    Some(crate::pretty::sanitize::Sanitizer::new(opts.unicode).sanitize_syntax(src.names_mut(), stx))
+                    Some(crate::pretty::sanitize::Sanitizer::new(opts.format_unicode).sanitize_syntax(src.names_mut(), stx))
                 } else {
                     None
                 };

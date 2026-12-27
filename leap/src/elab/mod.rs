@@ -163,29 +163,6 @@ pub struct Scope {
 
 /// The pending synthetic metavariables, oldest first, and their kinds: persistent, so that saving
 /// the elaboration state is cheap (Lean's `pendingMVars` and `syntheticMVars`).
-/// Options for native category pretty-printing (`ppCategory` / `parenthesizeCategory` / `formatCategory`).
-#[derive(Clone, Copy)]
-pub struct PrettyOpts {
-    pub sanitize_names: bool,
-    pub force_parens: bool,
-    pub unicode: bool,
-    pub indent: i64,
-}
-
-/// Which pretty-printer stages [`ParserFrontend::pretty_print_category`] runs.
-#[derive(Clone, Copy)]
-pub enum PrettyMode {
-    All,
-    Parenthesize,
-    Format,
-}
-
-/// Result of [`ParserFrontend::pretty_print_category`].
-pub enum PrettyOut {
-    Stx(crate::parse::stx::Stx),
-    Format(crate::pretty::format::Format),
-}
-
 /// The file build's parser state while a command runs (`Elab::parser_frontend`). It is given the elaborator, whose
 /// parser view it refreshes.
 pub trait ParserFrontend<C: crate::core::Core> {
@@ -217,6 +194,32 @@ pub trait ParserFrontend<C: crate::core::Core> {
     }
     /// Recover the concrete frontend after the command finishes.
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
+}
+
+/// Options for native category pretty-printing (`ppCategory` / `parenthesizeCategory` / `formatCategory`).
+#[derive(Clone, Copy)]
+pub struct PrettyOpts {
+    pub sanitize_names: bool,
+    pub force_parens: bool,
+    /// `format.unicode`, used by name sanitization (`Lean/Hygiene.lean`, `Lean/Data/Format.lean`).
+    pub format_unicode: bool,
+    /// `pp.unicode`, used by the formatter (`Lean/PrettyPrinter/Formatter.lean`).
+    pub pp_unicode: bool,
+    pub indent: i64,
+}
+
+/// Which pretty-printer stages [`ParserFrontend::pretty_print_category`] runs.
+#[derive(Clone, Copy)]
+pub enum PrettyMode {
+    All,
+    Parenthesize,
+    Format,
+}
+
+/// Result of [`ParserFrontend::pretty_print_category`].
+pub enum PrettyOut {
+    Stx(crate::parse::stx::Stx),
+    Format(crate::pretty::format::Format),
 }
 
 /// The local attribute entries of a scope (Lean's local entries of scoped environment extensions).

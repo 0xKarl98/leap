@@ -15827,7 +15827,7 @@ pub(super) fn parser_state_matches_frontend<C: Core>(rt: &mut Rt<H<C>>, env: Env
     if v == 0 {
         return Ok(true);
     }
-    if v & (1 << 63) != 0 {
+    if v & realize::FROZEN != 0 {
         return Ok(false);
     }
     let idx = if let Some(idx) = rt.host.exts.parser_ext_idx {

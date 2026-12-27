@@ -2,8 +2,10 @@
 //! delegating to `crate::pretty::{sanitize, parenthesizer, formatter}` via the live `ParserFrontend`,
 //! falling back to Lean whenever custom attributes, tracing, `pp.oneline`, or non-standard parser states apply.
 #![forbid(unsafe_code)]
-use super::super::{MetaHost, env, keyed_decls, lend::Lend, options};
-use super::{info_of, lean_name_ref, native_name_ref, synth_pos_to_lean, to_lean_owned};
+use super::super::{MetaHost, env, in_toolchain, keyed_decls, lend::Lend, options};
+use super::{
+    LARGE_POSITIONS, decode_ident_raw, lean_name_ref, native_name_ref, to_lean_with_positions,
+};
 use crate::core::Core;
 use crate::elab::{PrettyMode, PrettyOpts, PrettyOut};
 use crate::name::Name;
@@ -13,8 +15,11 @@ use crate::syntax::Pre;
 use lean_rt::containers::Int;
 use lean_rt::interp::{R, Rt, Trap};
 use lean_rt::obj::{Any, Obj, Ref};
-use lean_rt::view::{List, Nat, StRef, Str};
-use lean_rt::views::{self as lean, KeyedAttributeEntry, KeyedDeclsAttribute, PreresolvedView, ScopedStateStack, SourceInfoView, SyntaxView};
+use lean_rt::view::{List, Nat, StRef};
+use lean_rt::views::{
+    self as lean, KeyedAttributeEntry, KeyedDeclsAttribute, PreresolvedView, ScopedStateStack,
+    SourceInfoView, SyntaxView,
+};
 use rustc_hash::FxHashMap;
 
 type H<C> = MetaHost<C>;
@@ -24,6 +29,7 @@ struct PpOptionKeys {
     pp_parens: Obj<lean::Name>,
     pp_unicode: Obj<lean::Name>,
     pp_oneline: Obj<lean::Name>,
+    format_unicode: Obj<lean::Name>,
     format_indent: Obj<lean::Name>,
     trace_pp: Obj<lean::Name>,
     trace_par: Obj<lean::Name>,
@@ -48,6 +54,7 @@ thread_local! {
         pp_parens: opt_name(&["pp", "parens"]),
         pp_unicode: opt_name(&["pp", "unicode"]),
         pp_oneline: opt_name(&["pp", "oneline"]),
+        format_unicode: opt_name(&["format", "unicode"]),
         format_indent: opt_name(&["format", "indent"]),
         trace_pp: opt_name(&["trace", "PrettyPrinter"]),
         trace_par: opt_name(&["trace", "PrettyPrinter", "parenthesize"]),
@@ -59,15 +66,19 @@ thread_local! {
     };
 }
 
-/// Cached `KeyedDeclsAttribute` persistent-extension handles and per-state-address allow-list decisions.
+/// Cached `KeyedDeclsAttribute` persistent-extension handles and per-state allow-list decisions.
+/// Holds live `Obj` references to each cached `ExtensionState` so pointer identity stays sound
+/// against allocator reuse.
 #[derive(Default)]
 pub(in crate::elab::lean_meta) struct PrettyAttrCache {
     cat_par_pext: Option<Obj>,
     par_pext: Option<Obj>,
     fmt_pext: Option<Obj>,
-    par_state_addr: usize,
+    cat_par_state: Option<Obj>,
+    cat_par_all_standard: bool,
+    par_state: Option<Obj>,
     par_allowed: FxHashMap<Name, bool>,
-    fmt_state_addr: usize,
+    fmt_state: Option<Obj>,
     fmt_allowed: FxHashMap<Name, bool>,
 }
 
@@ -76,10 +87,49 @@ impl PrettyAttrCache {
         self.cat_par_pext = None;
         self.par_pext = None;
         self.fmt_pext = None;
-        self.par_state_addr = 0;
+        self.cat_par_state = None;
+        self.cat_par_all_standard = false;
+        self.par_state = None;
         self.par_allowed.clear();
-        self.fmt_state_addr = 0;
+        self.fmt_state = None;
         self.fmt_allowed.clear();
+    }
+}
+
+/// Per-call table for synthetic `SubExpr.Pos` values >= `LARGE_POSITIONS` so pretty-printing
+/// never feeds the never-cleared thread-local `LARGE` table in long-lived LSP sessions.
+#[derive(Default)]
+struct PpLargePositions {
+    values: Vec<Obj>,
+    scalars: FxHashMap<usize, u32>,
+}
+
+impl PpLargePositions {
+    fn of_lean(&mut self, p: Ref<'_>) -> Option<u32> {
+        if p.is_scalar() && p.unbox() < LARGE_POSITIONS as usize {
+            return Some(p.unbox() as u32);
+        }
+        if p.is_scalar()
+            && let Some(&i) = self.scalars.get(&p.unbox())
+        {
+            return Some(LARGE_POSITIONS + i);
+        }
+        let i = u32::try_from(self.values.len())
+            .ok()
+            .filter(|&i| i < u32::MAX - LARGE_POSITIONS)?;
+        self.values.push(p.to_owned());
+        if p.is_scalar() {
+            self.scalars.insert(p.unbox(), i);
+        }
+        Some(LARGE_POSITIONS + i)
+    }
+
+    fn to_lean(&self, p: u32) -> Obj {
+        if p < LARGE_POSITIONS {
+            Obj::scalar(p as usize)
+        } else {
+            self.values[(p - LARGE_POSITIONS) as usize].clone()
+        }
     }
 }
 
@@ -92,21 +142,31 @@ fn resolve_keyed_pext<C: Core>(rt: &mut Rt<H<C>>, slot_name: &str) -> R<Option<O
 
 fn ensure_attr_pexts<C: Core>(rt: &mut Rt<H<C>>) -> R<bool> {
     if rt.host.parsing.pp_attrs.cat_par_pext.is_none() {
-        let Some(p) = resolve_keyed_pext(rt, "Lean.PrettyPrinter.categoryParenthesizerAttribute")? else { return Ok(false) };
+        let Some(p) = resolve_keyed_pext(rt, "Lean.PrettyPrinter.categoryParenthesizerAttribute")? else {
+            return Ok(false);
+        };
         rt.host.parsing.pp_attrs.cat_par_pext = Some(p);
     }
     if rt.host.parsing.pp_attrs.par_pext.is_none() {
-        let Some(p) = resolve_keyed_pext(rt, "Lean.PrettyPrinter.parenthesizerAttribute")? else { return Ok(false) };
+        let Some(p) = resolve_keyed_pext(rt, "Lean.PrettyPrinter.parenthesizerAttribute")? else {
+            return Ok(false);
+        };
         rt.host.parsing.pp_attrs.par_pext = Some(p);
     }
     if rt.host.parsing.pp_attrs.fmt_pext.is_none() {
-        let Some(p) = resolve_keyed_pext(rt, "Lean.PrettyPrinter.formatterAttribute")? else { return Ok(false) };
+        let Some(p) = resolve_keyed_pext(rt, "Lean.PrettyPrinter.formatterAttribute")? else {
+            return Ok(false);
+        };
         rt.host.parsing.pp_attrs.fmt_pext = Some(p);
     }
     Ok(true)
 }
 
-fn keyed_ext_state<C: Core>(rt: &mut Rt<H<C>>, pext: Ref<'_>, checked_env: env::Env<'_>) -> R<Option<Obj>> {
+fn keyed_ext_state<C: Core>(
+    rt: &mut Rt<H<C>>,
+    pext: Ref<'_>,
+    checked_env: env::Env<'_>,
+) -> R<Option<Obj>> {
     let stack = env::persistent_state_default_in(rt, pext, checked_env)?;
     let stack = stack.borrow().downcast::<ScopedStateStack<Any, Any, Any>>().map_err(Trap)?;
     Ok(stack.state_stack().uncons().map(|(top, _)| top.state().to_owned()))
@@ -130,34 +190,34 @@ fn first_active_entry<'a>(
     None
 }
 
-fn name_root_str(mut n: Ref<'_, lean::Name>) -> Option<&[u8]> {
-    let mut root = None;
-    loop {
-        match n.view() {
-            lean::NameView::Str(s) => {
-                root = Some(s.str().bytes());
-                n = s.pre();
-            }
-            lean::NameView::Num(num) => {
-                root = None;
-                n = num.pre();
-            }
-            lean::NameView::Anonymous => return root,
-        }
-    }
+/// Whether `decl` is declared in a real toolchain module (not the current module or a project module,
+/// even one nested inside `namespace Lean`).
+fn decl_in_toolchain<C: Core>(h: &mut MetaHost<C>, decl: Ref<'_, lean::Name>) -> bool {
+    let native = native_name_ref(h, decl);
+    let e = h.elab_held();
+    let Some(mod_name) = e.m.module_of(native) else {
+        return false;
+    };
+    in_toolchain(&e.m.st_ref().names.display(mod_name))
 }
 
-fn is_core_decl(n: Ref<'_, lean::Name>) -> bool {
-    matches!(name_root_str(n), Some(b"Init" | b"Std" | b"Lean"))
-}
-
-/// Whether `entry`'s `declName` is the standard auto-synthesized or builtin literal parenthesizer/formatter for `key`.
-fn is_standard_kind_entry(
+/// Whether `entry`'s `declName` is the standard auto-synthesized or builtin literal
+/// parenthesizer/formatter for `key` from a toolchain module.
+///
+/// Audited against Lean 4.37.0 non-combinator `@[builtin_parenthesizer]` / `@[builtin_formatter]`
+/// declarations: the 5 literal aliases (`ident`, `num`, `scientific`, `char`, `str`) in
+/// `Lean/Parser.lean` are handled natively; `Lean.Doc.Parser.document`'s hand-written formatter in
+/// `Lean/DocString/Formatter.lean` is explicitly excluded so it falls back to Lean.
+fn is_standard_kind_entry<C: Core>(
+    h: &mut MetaHost<C>,
     key: Ref<'_, lean::Name>,
     entry: Ref<'_, KeyedAttributeEntry<Any>>,
     suffix: &[u8],
 ) -> bool {
     let decl = entry.to_o_lean_entry().decl_name();
+    if !decl_in_toolchain(h, decl) {
+        return false;
+    }
     // Standard builtin literal aliases in `Lean/Parser.lean`.
     if let lean::NameView::Str(ks) = key.view()
         && ks.pre().is_scalar()
@@ -183,122 +243,182 @@ fn is_standard_kind_entry(
     if suffix == b"formatter" && super::is_name_path(key, &[b"Lean", b"Doc", b"Parser", b"document"]) {
         return false;
     }
-    // Auto-synthesized `k.parenthesizer` / `k.formatter` in core (`Init`/`Std`/`Lean`).
+    // Auto-synthesized `k.parenthesizer` / `k.formatter` owned by a toolchain module.
     let lean::NameView::Str(ds) = decl.view() else { return false };
-    ds.str().bytes() == suffix && lean_rt::name::eq(ds.pre(), key) && is_core_decl(key)
+    ds.str().bytes() == suffix && lean_rt::name::eq(ds.pre(), key)
 }
 
-fn category_parenthesizer_is_standard(cat: Ref<'_, lean::Name>, ext_state: Ref<'_>) -> bool {
-    let Some(entry) = first_active_entry(ext_state, cat) else {
-        // No category parenthesizer: `parenthesizeCategoryCore cat` (handled natively unless `cat` is unknown builtin).
-        return !super::is_name_path(cat, &[b"term"])
-            && !super::is_name_path(cat, &[b"tactic"])
-            && !super::is_name_path(cat, &[b"level"])
-            && !super::is_name_path(cat, &[b"rawStx"]);
-    };
+fn is_standard_category_parenthesizer_entry<C: Core>(
+    h: &mut MetaHost<C>,
+    cat: Ref<'_, lean::Name>,
+    entry: Ref<'_, KeyedAttributeEntry<Any>>,
+) -> bool {
     let decl = entry.to_o_lean_entry().decl_name();
-    if super::is_name_path(cat, &[b"term"]) {
-        return super::is_name_path(decl, &[b"Lean", b"PrettyPrinter", b"Parenthesizer", b"term", b"parenthesizer"]);
+    if !decl_in_toolchain(h, decl) {
+        return false;
     }
-    if super::is_name_path(cat, &[b"tactic"]) {
-        return super::is_name_path(decl, &[b"Lean", b"PrettyPrinter", b"Parenthesizer", b"tactic", b"parenthesizer"]);
-    }
-    if super::is_name_path(cat, &[b"level"]) {
-        return super::is_name_path(decl, &[b"Lean", b"PrettyPrinter", b"Parenthesizer", b"level", b"parenthesizer"]);
-    }
-    if super::is_name_path(cat, &[b"rawStx"]) {
-        return super::is_name_path(decl, &[b"Lean", b"PrettyPrinter", b"Parenthesizer", b"rawStx", b"parenthesizer"]);
+    for name in [b"term".as_slice(), b"tactic", b"level", b"rawStx"] {
+        if super::is_name_path(cat, &[name]) {
+            return super::is_name_path(decl, &[b"Lean", b"PrettyPrinter", b"Parenthesizer", name, b"parenthesizer"]);
+        }
     }
     false
 }
 
-/// Parse pretty-printer options from `Core.Context.options`. Returns `None` if tracing or `pp.oneline` is enabled,
-/// or `format.indent` overflows `i64`.
+/// Verify that the ENTIRE `categoryParenthesizerAttribute` state has only the four standard builtin
+/// category parenthesizers (`term`, `tactic`, `level`, `rawStx`) active and no custom entry on any
+/// category (including nested categories visited via `category(cat2, prec)`).
+fn category_parenthesizers_all_standard<C: Core>(h: &mut MetaHost<C>, ext_state: Ref<'_>) -> bool {
+    let Ok(table) = ext_state.field(1).downcast::<lean::SMap<lean::Name, Any>>() else {
+        return false;
+    };
+    let mut seen_builtins = [false; 4];
+    let ok = keyed_decls::smap_for_each_name(table, &mut |cat, _| {
+        let Some(entry) = first_active_entry(ext_state, cat) else {
+            // An erased entry on one of the 4 builtin categories changes stock's behavior.
+            return !super::is_name_path(cat, &[b"term"])
+                && !super::is_name_path(cat, &[b"tactic"])
+                && !super::is_name_path(cat, &[b"level"])
+                && !super::is_name_path(cat, &[b"rawStx"]);
+        };
+        if !is_standard_category_parenthesizer_entry(h, cat, entry) {
+            return false;
+        }
+        for (slot, name) in seen_builtins
+            .iter_mut()
+            .zip([b"term".as_slice(), b"tactic", b"level", b"rawStx"])
+        {
+            if super::is_name_path(cat, &[name]) {
+                *slot = true;
+            }
+        }
+        true
+    });
+    ok && seen_builtins.into_iter().all(|b| b)
+}
+
+/// Parse pretty-printer options from `Core.Context.options`. Returns `None` if tracing or `pp.oneline`
+/// is enabled, or `format.indent` overflows `i64`.
 fn read_pp_opts(opts: Ref<'_, lean::Options>, need_fmt: bool) -> Option<PrettyOpts> {
     PP_OPT_KEYS.with(|k| {
         if options::bool_in(opts, k.trace_pp.borrow(), false)
             || options::bool_in(opts, k.trace_par.borrow(), false)
             || options::bool_in(opts, k.trace_par_bt.borrow(), false)
             || options::bool_in(opts, k.trace_par_in.borrow(), false)
-            || (need_fmt && (
-                options::bool_in(opts, k.trace_fmt.borrow(), false)
-                || options::bool_in(opts, k.trace_fmt_bt.borrow(), false)
-                || options::bool_in(opts, k.trace_fmt_in.borrow(), false)
-                || options::bool_in(opts, k.pp_oneline.borrow(), false)
-            ))
+            || (need_fmt
+                && (options::bool_in(opts, k.trace_fmt.borrow(), false)
+                    || options::bool_in(opts, k.trace_fmt_bt.borrow(), false)
+                    || options::bool_in(opts, k.trace_fmt_in.borrow(), false)
+                    || options::bool_in(opts, k.pp_oneline.borrow(), false)))
         {
             return None;
         }
         let sanitize_names = options::bool_in(opts, k.pp_sanitize_names.borrow(), true);
         let force_parens = options::bool_in(opts, k.pp_parens.borrow(), false);
-        let unicode = options::bool_in(opts, k.pp_unicode.borrow(), true);
+        let format_unicode = options::bool_in(opts, k.format_unicode.borrow(), true);
+        let pp_unicode = options::bool_in(opts, k.pp_unicode.borrow(), true);
         let indent_u = options::nat_in_small(opts, k.format_indent.borrow(), DEF_INDENT as usize)?;
         let indent = i64::try_from(indent_u).ok()?;
-        Some(PrettyOpts { sanitize_names, force_parens, unicode, indent })
+        Some(PrettyOpts { sanitize_names, force_parens, format_unicode, pp_unicode, indent })
     })
 }
 
-/// Convert Lean `Syntax` to `crate::parse::stx::Stx` for pretty-printing.
-/// Returns `Ok(None)` when `SourceInfo.original` references a string other than `text_addr`.
+fn pp_info_of(i: Ref<'_, lean::SourceInfo>, text_addr: usize, large: &mut PpLargePositions) -> Option<Info> {
+    match i.view() {
+        SourceInfoView::None => Some(Info::None),
+        SourceInfoView::Original(x) => {
+            if x.leading().str().addr() != text_addr || x.trailing().str().addr() != text_addr {
+                return None;
+            }
+            Some(Info::Orig {
+                lead: x.leading().start_pos().to_machine()?,
+                pos: x.pos().to_machine()?,
+                trail: x.trailing().stop_pos().to_machine()?,
+                end: x.end_pos().to_machine()?,
+            })
+        }
+        SourceInfoView::Synthetic(x) => Some(Info::Synth {
+            pos: large.of_lean(x.pos().erase())?,
+            end: large.of_lean(x.end_pos().erase())?,
+            canonical: x.canonical() != 0,
+        }),
+    }
+}
+
+/// Convert Lean `Syntax` to `crate::parse::stx::Stx` for pretty-printing, storing large synthetic
+/// positions in `large` and preserving identifiers' `rawVal`.
+/// Returns `Ok(None)` when `SourceInfo.original` references a string other than `text_addr` or when
+/// a position overflows.
 fn stx_of_lean_for_pp<C: Core>(
     h: &mut MetaHost<C>,
     s: Ref<'_, lean::Syntax>,
     text_addr: usize,
+    large: &mut PpLargePositions,
 ) -> R<Option<Stx>> {
-    let info_checked = |i: Ref<'_, lean::SourceInfo>| -> R<Option<Info>> {
-        if let SourceInfoView::Original(x) = i.view() {
-            if x.leading().str().addr() != text_addr || x.trailing().str().addr() != text_addr {
-                return Ok(None);
-            }
-        }
-        Ok(Some(info_of(i)?))
-    };
     Ok(Some(match s.view() {
         SyntaxView::Missing => Stx::Missing,
         SyntaxView::Node(x) => {
-            let Some(info) = info_checked(x.info())? else { return Ok(None) };
+            let Some(info) = pp_info_of(x.info(), text_addr, large) else { return Ok(None) };
             let k = native_name_ref(h, x.kind());
             let mut args = Vec::with_capacity(x.args().len());
             for a in x.args().iter() {
-                let Some(child) = stx_of_lean_for_pp(h, a, text_addr)? else { return Ok(None) };
+                let Some(child) = stx_of_lean_for_pp(h, a, text_addr, large)? else { return Ok(None) };
                 args.push(child);
             }
             Stx::Node(info, k, args.into())
         }
         SyntaxView::Atom(x) => {
-            let Some(info) = info_checked(x.info())? else { return Ok(None) };
+            let Some(info) = pp_info_of(x.info(), text_addr, large) else { return Ok(None) };
             Stx::Atom(info, x.val().as_str().into())
         }
         SyntaxView::Ident(x) => {
-            let Some(info) = info_checked(x.info())? else { return Ok(None) };
+            let Some(info) = pp_info_of(x.info(), text_addr, large) else { return Ok(None) };
             let n = native_name_ref(h, x.val());
-            let pre = x.preresolved().iter().map(|p| match p.view() {
-                PreresolvedView::Namespace(ns) => Pre::Namespace(native_name_ref(h, ns.ns())),
-                PreresolvedView::Decl(d) => Pre::Decl(
-                    native_name_ref(h, d.n()),
-                    d.fields().iter().map(|f| f.as_str().into()).collect(),
-                ),
-            }).collect();
-            Stx::Ident(info, IdentRaw::EMPTY, n, pre)
+            let raw = match decode_ident_raw(h, info, x.raw_val(), n, text_addr)? {
+                Some(text) => IdentRaw::Text(text),
+                None => match info {
+                    Info::Orig { pos, end, .. } => IdentRaw::Span(pos, end),
+                    _ => IdentRaw::EMPTY,
+                },
+            };
+            let pre = x
+                .preresolved()
+                .iter()
+                .map(|p| match p.view() {
+                    PreresolvedView::Namespace(ns) => Pre::Namespace(native_name_ref(h, ns.ns())),
+                    PreresolvedView::Decl(d) => Pre::Decl(
+                        native_name_ref(h, d.n()),
+                        d.fields().iter().map(|f| f.as_str().into()).collect(),
+                    ),
+                })
+                .collect();
+            Stx::Ident(info, raw, n, pre)
         }
     }))
 }
 
-fn format_to_lean(f: &Format) -> Obj<lean::Format> {
+fn format_to_lean(f: &Format, large: &PpLargePositions) -> Obj<lean::Format> {
     match f {
         Format::Nil => Obj::<lean::Format>::nil(),
         Format::Line => Obj::<lean::Format>::line(),
         Format::Align(force) => Obj::<lean::Format>::align(*force),
         Format::Text(s) => Obj::<lean::Format>::text(Obj::string_of(s)),
-        Format::Nest(n, inner) => Obj::<lean::Format>::nest(Obj::<Int>::of_i64(*n).erase(), format_to_lean(inner)),
-        Format::Append(a, b) => Obj::<lean::Format>::append(format_to_lean(a), format_to_lean(b)),
+        Format::Nest(n, inner) => {
+            Obj::<lean::Format>::nest(Obj::<Int>::of_i64(*n).erase(), format_to_lean(inner, large))
+        }
+        Format::Append(a, b) => {
+            Obj::<lean::Format>::append(format_to_lean(a, large), format_to_lean(b, large))
+        }
         Format::Group(inner, beh) => Obj::<lean::Format>::group(
-            format_to_lean(inner),
-            match beh { Flatten::AllOrNone => 0, Flatten::Fill => 1 },
+            format_to_lean(inner, large),
+            match beh {
+                Flatten::AllOrNone => 0,
+                Flatten::Fill => 1,
+            },
         ),
         Format::Tag(t, inner) => {
-            let tag = synth_pos_to_lean(*t as u32).downcast::<Nat>().expect("Nat tag");
-            Obj::<lean::Format>::tag_(tag, format_to_lean(inner))
+            let tag = large.to_lean(*t as u32).downcast::<Nat>().expect("Nat tag");
+            Obj::<lean::Format>::tag_(tag, format_to_lean(inner, large))
         }
     }
 }
@@ -310,7 +430,7 @@ fn run_native_pp<C: Core>(
     core_ctx: Ref<'_, lean::CoreContext>,
     core_st: Ref<'_, StRef<lean::CoreState>>,
     mode: PrettyMode,
-) -> R<Option<PrettyOut>> {
+) -> R<Option<(PrettyOut, PpLargePositions)>> {
     let need_par = matches!(mode, PrettyMode::All | PrettyMode::Parenthesize);
     let need_fmt = matches!(mode, PrettyMode::All | PrettyMode::Format);
     let Some(pp_opts) = read_pp_opts(core_ctx.to_cold().options(), need_fmt) else {
@@ -329,16 +449,37 @@ fn run_native_pp<C: Core>(
     }
     if need_par {
         let cat_par_pext = rt.host.parsing.pp_attrs.cat_par_pext.as_ref().unwrap().clone();
-        let Some(cat_state) = keyed_ext_state(rt, cat_par_pext.borrow(), checked_env)? else { return Ok(None) };
-        if !category_parenthesizer_is_standard(cat, cat_state.borrow()) {
+        let Some(cat_state) = keyed_ext_state(rt, cat_par_pext.borrow(), checked_env)? else {
+            return Ok(None);
+        };
+        let same_cat_state = rt
+            .host
+            .parsing
+            .pp_attrs
+            .cat_par_state
+            .as_ref()
+            .is_some_and(|prev| prev.borrow().same(cat_state.borrow()));
+        if !same_cat_state {
+            let all_std = category_parenthesizers_all_standard(&mut rt.host, cat_state.borrow());
+            rt.host.parsing.pp_attrs.cat_par_state = Some(cat_state);
+            rt.host.parsing.pp_attrs.cat_par_all_standard = all_std;
+        }
+        if !rt.host.parsing.pp_attrs.cat_par_all_standard {
             return Ok(None);
         }
     }
     let par_state = if need_par {
         let pext = rt.host.parsing.pp_attrs.par_pext.as_ref().unwrap().clone();
         let Some(st) = keyed_ext_state(rt, pext.borrow(), checked_env)? else { return Ok(None) };
-        if rt.host.parsing.pp_attrs.par_state_addr != st.borrow().addr() {
-            rt.host.parsing.pp_attrs.par_state_addr = st.borrow().addr();
+        let same = rt
+            .host
+            .parsing
+            .pp_attrs
+            .par_state
+            .as_ref()
+            .is_some_and(|prev| prev.borrow().same(st.borrow()));
+        if !same {
+            rt.host.parsing.pp_attrs.par_state = Some(st.clone());
             rt.host.parsing.pp_attrs.par_allowed.clear();
         }
         Some(st)
@@ -348,8 +489,15 @@ fn run_native_pp<C: Core>(
     let fmt_state = if need_fmt {
         let pext = rt.host.parsing.pp_attrs.fmt_pext.as_ref().unwrap().clone();
         let Some(st) = keyed_ext_state(rt, pext.borrow(), checked_env)? else { return Ok(None) };
-        if rt.host.parsing.pp_attrs.fmt_state_addr != st.borrow().addr() {
-            rt.host.parsing.pp_attrs.fmt_state_addr = st.borrow().addr();
+        let same = rt
+            .host
+            .parsing
+            .pp_attrs
+            .fmt_state
+            .as_ref()
+            .is_some_and(|prev| prev.borrow().same(st.borrow()));
+        if !same {
+            rt.host.parsing.pp_attrs.fmt_state = Some(st.clone());
             rt.host.parsing.pp_attrs.fmt_allowed.clear();
         }
         Some(st)
@@ -363,7 +511,8 @@ fn run_native_pp<C: Core>(
     } else {
         file_source.borrow().addr()
     };
-    let Some(native_stx) = stx_of_lean_for_pp(&mut rt.host, stx, orig_addr)? else {
+    let mut large = PpLargePositions::default();
+    let Some(native_stx) = stx_of_lean_for_pp(&mut rt.host, stx, orig_addr, &mut large)? else {
         return Ok(None);
     };
     let cat_name = native_name_ref(&mut rt.host, cat);
@@ -377,26 +526,26 @@ fn run_native_pp<C: Core>(
         if let Some(st) = &par_state
             && !par_cache.contains_key(&k)
         {
-            let lk = lean_name_ref(h, k);
-            let ok = match first_active_entry(st.borrow(), lk) {
+            let lk = lean_name_ref(h, k).to_owned();
+            let ok = match first_active_entry(st.borrow(), lk.borrow()) {
                 None => true,
-                Some(entry) => is_standard_kind_entry(lk, entry, b"parenthesizer"),
+                Some(entry) => is_standard_kind_entry(h, lk.borrow(), entry, b"parenthesizer"),
             };
             par_cache.insert(k, ok);
         }
         if let Some(st) = &fmt_state
             && !fmt_cache.contains_key(&k)
         {
-            let lk = lean_name_ref(h, k);
-            let ok = match first_active_entry(st.borrow(), lk) {
+            let lk = lean_name_ref(h, k).to_owned();
+            let ok = match first_active_entry(st.borrow(), lk.borrow()) {
                 None => true,
-                Some(entry) => is_standard_kind_entry(lk, entry, b"formatter"),
+                Some(entry) => is_standard_kind_entry(h, lk.borrow(), entry, b"formatter"),
             };
             fmt_cache.insert(k, ok);
         }
     };
 
-    // Walk `native_stx` once to verify every node kind (and `ident`/`atom` leaves) against `par_state`/`fmt_state`.
+    // Walk `native_stx` once to verify every node kind (and `ident` leaves) against `par_state`/`fmt_state`.
     let mut stack = vec![&native_stx];
     let ident_k = rt.elab().m.st().names.of("ident");
     while let Some(node) = stack.pop() {
@@ -411,8 +560,7 @@ fn run_native_pp<C: Core>(
             Stx::Atom(..) | Stx::Missing => {}
         }
     }
-    // Also pre-check `Lean.Parser.Term.paren` / `Tactic.paren` / `Level.paren` / `hygienicLParen` / `hygieneInfo`
-    // which the parenthesizer may synthesize when wrapping terms in parentheses before formatting.
+    // Also pre-check kinds the parenthesizer may synthesize when wrapping terms in parentheses before formatting.
     if need_fmt {
         for synth_k in [
             "Lean.Parser.Term.paren",
@@ -452,15 +600,15 @@ fn run_native_pp<C: Core>(
     rt.host.parsing.pp_attrs.par_allowed = par_cache;
     rt.host.parsing.pp_attrs.fmt_allowed = fmt_cache;
     match out {
-        Some(Ok(res)) => Ok(Some(res)),
+        Some(Ok(res)) => Ok(Some((res, large))),
         Some(Err(_)) | None => Ok(None),
     }
 }
 
 lean_rt::prim! {
     fn pp_category[C: Core](rt: MetaHost<C>) for lean_rt::overrides::PrettyPrinterPpCategory => (cat, stx, core_ctx, core_st, w) -> Obj<lean::EstOut<Any, Any, lean::Format>> {
-        if let Some(PrettyOut::Format(fmt)) = run_native_pp(rt, cat.borrow(), stx.borrow(), core_ctx, core_st, PrettyMode::All)? {
-            return Ok(Obj::<lean::EstOut<Any, Any, lean::Format>>::ok(format_to_lean(&fmt)));
+        if let Some((PrettyOut::Format(fmt), large)) = run_native_pp(rt, cat.borrow(), stx.borrow(), core_ctx, core_st, PrettyMode::All)? {
+            return Ok(Obj::<lean::EstOut<Any, Any, lean::Format>>::ok(format_to_lean(&fmt, &large)));
         }
         rt.fallback_fn((cat, stx, core_ctx, core_st, w))
     }
@@ -468,9 +616,9 @@ lean_rt::prim! {
 
 lean_rt::prim! {
     fn parenthesize_category[C: Core](rt: MetaHost<C>) for lean_rt::overrides::PrettyPrinterParenthesizeCategory => (cat, stx, core_ctx, core_st, w) -> Obj<lean::EstOut<Any, Any, lean::Syntax>> {
-        if let Some(PrettyOut::Stx(out_stx)) = run_native_pp(rt, cat.borrow(), stx.borrow(), core_ctx, core_st, PrettyMode::Parenthesize)? {
+        if let Some((PrettyOut::Stx(out_stx), large)) = run_native_pp(rt, cat.borrow(), stx.borrow(), core_ctx, core_st, PrettyMode::Parenthesize)? {
             let s = out_stx.to_syntax();
-            let lean_stx = to_lean_owned(&mut rt.host, &s);
+            let lean_stx = to_lean_with_positions(&mut rt.host, &s, &|p| large.to_lean(p));
             return Ok(Obj::<lean::EstOut<Any, Any, lean::Syntax>>::ok(lean_stx));
         }
         rt.fallback_fn((cat, stx, core_ctx, core_st, w))
@@ -479,8 +627,8 @@ lean_rt::prim! {
 
 lean_rt::prim! {
     fn format_category[C: Core](rt: MetaHost<C>) for lean_rt::overrides::PrettyPrinterFormatCategory => (cat, stx, core_ctx, core_st, w) -> Obj<lean::EstOut<Any, Any, lean::Format>> {
-        if let Some(PrettyOut::Format(fmt)) = run_native_pp(rt, cat.borrow(), stx.borrow(), core_ctx, core_st, PrettyMode::Format)? {
-            return Ok(Obj::<lean::EstOut<Any, Any, lean::Format>>::ok(format_to_lean(&fmt)));
+        if let Some((PrettyOut::Format(fmt), large)) = run_native_pp(rt, cat.borrow(), stx.borrow(), core_ctx, core_st, PrettyMode::Format)? {
+            return Ok(Obj::<lean::EstOut<Any, Any, lean::Format>>::ok(format_to_lean(&fmt, &large)));
         }
         rt.fallback_fn((cat, stx, core_ctx, core_st, w))
     }
