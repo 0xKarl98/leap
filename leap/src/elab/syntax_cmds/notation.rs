@@ -177,14 +177,12 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
     let deprecated = h.is_deprecated_syntax(k);
     let r = h.with_deprecation_context(deprecated, |h| super::rules::made_command(h, 2, |h| {
         let name = super::rules::rules_name(h, kind, k);
-        // Elaborating its ``($qrhs)`` prechecks it (`elabPrecheckedQuot`).
-        let r = h.precheck_notation(&qrhs, matches!(kind, Kind::Local));
-        out.log(r);
         let rhs = term_quot(h, qrhs.clone());
         let rhs = node(h, "Lean.Parser.Term.precheckedQuot", vec![atom("`"), rhs]).to_syntax();
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
-        h.with_prechecked_quotation(|h| super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out))?;
-        super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out);
+        let rules = |h: &mut H| super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out);
+        let elaborated = if matches!(kind, Kind::Local) { h.with_section_variables_in_quotations(rules)? } else { rules(h)? };
+        if elaborated { super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out); }
         Ok(())
     }));
     out.log(r);
@@ -572,8 +570,8 @@ pub fn macro_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         let content = q.is_quot(&rhs).then(|| q.quot_content_pub(&rhs));
         let rhs = q.capp("Functor.map", vec![raw, rhs.to_syntax()]);
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
-        super::rules::rules(h, rules_kind, k, name, vec![alt], &Stx::Missing, out)?;
-        if let Some(content) = content {
+        let elaborated = super::rules::rules(h, rules_kind, k, name, vec![alt], &Stx::Missing, out)?;
+        if let Some(content) = content.filter(|_| elaborated) {
             super::rules::native(h, rules_kind, k, name, &[(Pat::Quot(pat), content)], out);
         }
         let no_attrs = null(h, vec![]);

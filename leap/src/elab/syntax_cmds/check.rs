@@ -132,7 +132,7 @@ impl Host for Checker<'_> {
     fn elab_value(&mut self, v: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.e.syntax_value(v, ty, decl, attrs)
     }
-    fn decl_export(&self, c: &Const, attrs: &Stx) -> crate::modules::Exported {
+    fn decl_export(&mut self, c: &Const, attrs: &Stx) -> crate::modules::Exported {
         self.e.syntax_export(c, attrs)
     }
     fn regular_hints(&self, value: crate::expr::Expr) -> crate::env::Hints {
@@ -153,13 +153,9 @@ impl Host for Checker<'_> {
     fn expand_cdot(&mut self, e: &Stx, info: Option<Name>) -> R<Option<Stx>> {
         Ok(self.e.expand_cdot(&e.to_syntax(), info)?.map(|s| s.to_stx()))
     }
-    fn precheck_notation(&mut self, qrhs: &Stx, local: bool) -> R<()> {
-        let decl = if local { "Leap.precheckLocalNotationCommand" } else { "Leap.precheckNotationCommand" };
-        self.e.lean_builtin_command(decl, "notation", false, qrhs).map_err(|e| format!("{e:?}").into())
-    }
-    fn with_prechecked_quotation<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    fn with_section_variables_in_quotations<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let opts = self.e.m.opts;
-        self.e.command.scope.options.push(("quotPrecheck".into(), "false".into()));
+        self.e.command.scope.options.push(("quotPrecheck.allowSectionVars".into(), "true".into()));
         let r = f(self);
         self.e.command.scope.options.pop();
         self.e.m.opts = opts;
