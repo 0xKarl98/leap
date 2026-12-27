@@ -2264,6 +2264,7 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         ("Again.lean", "import Dep.Low\nimport Dep.Simp\nexample : low = 1 := by simp\ntheorem low_eq : low = 1 := rfl\ndef own := 3\n#eval own\n".into()),
         ("Loads.lean", "import Dep.Low\nopen Lean\n#eval show CoreM Unit from do IO.println (← getEnv).header.moduleNames.back?\n".into()),
         ("Dep/Top.lean", format!("import Dep.Low\n#check top\n#eval nope\n{name}")),
+        ("Dep/Simp.lean", format!("import Dep.Low\nexample : low = 1 := by simp\n{name}")),
     ] {
         let path = root.join("p").join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2290,13 +2291,17 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         assert_eq!(of(&leap), of(&stock), "{dir} {file}");
         assert_eq!(sets(), before, "{file} made a set of its own");
     }
-    // Files whose name is that of a module of the set, after one with the same imports: a scratch file with errors, and the dependency's own as
-    // `lean` names it from the package's directory.
+    // Files whose name is that of a module of the set, each after one with the same imports that is checked over the set: scratch files with an
+    // error, and the dependency's own as `lean` names it from the package's directory.
     let own = root.join("p/dep/Dep/Top.lean").display().to_string();
-    for (dir, args) in [("", vec!["env", "lean", "Dep/Top.lean"]), ("dep", vec!["-d", "..", "env", "lean", own.as_str()]), ("", vec!["env", "lean", "Dep/Top.lean"])] {
+    for (module, dir, args) in [("Dep.Top", "", vec!["env", "lean", "Dep/Top.lean"]), ("Dep.Simp", "", vec!["env", "lean", "Dep/Simp.lean"]), ("Dep.Top", "dep", vec!["-d", "..", "env", "lean", own.as_str()])] {
+        for set in sets().into_iter().filter(|set| !before.contains(set)) { fs::remove_dir_all(leap_home.join(".cache/leap/sets").join(set)).unwrap(); }
+        fs::remove_dir_all(root.join("p/.lake/leap/dep-memos")).unwrap();
+        assert_eq!(run(&leap, "", &["env", "lean", "Low.lean"]), run(&stock, "", &["env", "lean", "Low.lean"]));
+        assert_eq!(sets(), before, "the file before {module} made a set of its own");
         let expected = run(&stock, dir, &args);
-        assert!(expected.1.contains("Dep.Top\n"), "{expected:?}");
-        assert_eq!(run(&leap, dir, &args), expected, "{dir} {args:?}");
+        assert!(expected.1.contains(&format!("{module}\n")), "{expected:?}");
+        for _ in 0..2 { assert_eq!(run(&leap, dir, &args), expected, "{dir} {args:?}"); }
     }
 }
 

@@ -7254,10 +7254,9 @@ impl Workspace {
         }
         let wider_memo = keyed_dir.join(format!("{}-wider.json", &inputs[..32]));
         // It is remembered for the imports alone, and one of the plan's own modules can have the name of another module of the set.
-        if for_file.is_some() && let Some(packed) = load_memo(&wider_memo, None)
-            && !load_manifest(&packed.dir).names().any(|name| plan.modules.iter().any(|m| m.package == plan.root && m.name == name))
-        {
-            return DependencySetMatch::Complete(packed);
+        if for_file.is_some() && let Some(packed) = load_memo(&wider_memo, None) {
+            let own: rustc_hash::FxHashSet<&str> = plan.modules.iter().filter(|m| m.package == plan.root).map(|m| m.name.as_str()).collect();
+            if !load_manifest(&packed.dir).names().any(|name| own.contains(name)) { return DependencySetMatch::Complete(packed); }
         }
         let dependencies = plan.dependencies();
         let settings = plan.settings();
@@ -7369,10 +7368,10 @@ impl Workspace {
         entries: &[(String, crate::artifact::Hash, crate::build::user_cache::Entry)], cfg: BuildCfg) -> Option<PackedDeps>
     {
         let needed: Vec<String> = entries.iter().map(|(module, _, entry)| set_line(module, &entry.artifact)).collect();
-        let own: Vec<String> = plan.modules.iter().filter(|m| m.package == plan.root).map(|m| format!("{} ", m.name)).collect();
+        let own: rustc_hash::FxHashSet<&str> = plan.modules.iter().filter(|m| m.package == plan.root).map(|m| m.name.as_str()).collect();
         let holds = |modules: &str| {
             let modules: rustc_hash::FxHashSet<&str> = modules.split_inclusive('\n').collect();
-            needed.iter().all(|line| modules.contains(line.as_str())) && !modules.iter().any(|line| own.iter().any(|module| line.starts_with(module.as_str())))
+            needed.iter().all(|line| modules.contains(line.as_str())) && !modules.iter().any(|line| line.rsplit_once(' ').is_some_and(|(module, _)| own.contains(module)))
         };
         let mut sets: Vec<(usize, PathBuf)> = sets_over(base).filter(|(_, modules)| holds(modules)).map(|(set, modules)| (modules.lines().count(), set)).collect();
         sets.sort();
