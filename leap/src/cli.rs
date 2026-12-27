@@ -9605,10 +9605,10 @@ fn emit_status_row_ref_to_writers(
         let file = file_of(m);
         lines.extend(lake_messages(messages, &file));
     }
-    // The log of a module's job has the `lean` command that made its files, also when it is replayed. A stock build that
-    // leap converts is none of its own jobs.
+    // The log of a module's job has the `lean` command that made its files, also when it is replayed, and also when leap
+    // converts Lake's build of it.
     let command = || compile_trace.and_then(|c| abs_file.and_then(|f| c.format_for(m, f)));
-    let told_command = (cfg.tells_traces() && !row.olean).then(command).flatten();
+    let told_command = cfg.tells_traces().then(command).flatten();
     let max_lv = lines
         .iter()
         .map(|(severity, _)| LogLevel::of_severity(severity))
@@ -19399,8 +19399,8 @@ package dep
         let t_pos = out_s.find("trace: .> LEAN_PATH=").expect(&out_s);
         assert!(w_pos < t_pos, "expected warning < trace on --wfail, got:\n{out_s}");
 
-        // 4. A module that succeeds, built or replayed: its command with `-v` and `--log-level=trace`, and it fails with
-        // `--fail-level=trace`; nothing about the command of a converted stock build.
+        // 4. A module that succeeds, built, replayed or converted: its command with `-v` and `--log-level=trace`, and it
+        // fails with `--fail-level=trace`.
         let empty_warnings: rustc_hash::FxHashMap<&str, &[String]> = Default::default();
         let told = |change: &dyn Fn(&mut super::CliOptions), row: serde_json::Value| {
             let mut opts = super::CliOptions::default();
@@ -19422,7 +19422,7 @@ package dep
         let verbose = |opts: &mut super::CliOptions| opts.verbosity = super::Verbosity::Verbose;
         assert_eq!(told(&verbose, built()).0, ["ℹ [1/1] Built App.Bad", "trace", info, "✔ [1/1] Ran App.Bad:irArts"]);
         assert_eq!(told(&verbose, replayed()).0, ["ℹ [1/1] Replayed App.Bad", "trace", info, "✔ [1/1] Ran App.Bad:irArts"]);
-        assert_eq!(told(&verbose, converted).0, ["ℹ [1/1] Converted App.Bad", info, "✔ [1/1] Ran App.Bad:irArts"]);
+        assert_eq!(told(&verbose, converted).0, ["ℹ [1/1] Converted App.Bad", "trace", info, "✔ [1/1] Ran App.Bad:irArts"]);
         let trace_level = |opts: &mut super::CliOptions| opts.out_level = Some(super::LogLevel::Trace);
         assert_eq!(told(&trace_level, replayed()).0, ["ℹ [1/1] Replayed App.Bad", "trace", info]);
         let (lines, failed) = told(&|opts: &mut super::CliOptions| opts.fail_level = super::LogLevel::Trace, built());
