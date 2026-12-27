@@ -1319,6 +1319,20 @@ pub fn parse_imports(input: &str) -> Result<(bool, Vec<Import>), (usize, String)
     })
 }
 
+/// Only the explicit `import` statements of a module header (without implicit `Init`), matching
+/// `Lean.Server.collectImports` (`headerToImports headerStx (includeInit := false)`).
+pub fn parse_explicit_imports(input: &str) -> Result<Vec<Import>, (usize, String)> {
+    parse_header_with_init(input, false, |parts, import_all, is_exported, is_meta| {
+        let module = module_name(parts).expect("an identifier's part has no closing quote");
+        Import { module, import_all, is_exported, is_meta }
+    })
+    .map(|(_, imports, _)| imports)
+    .map_err(|(pos, msg)| {
+        let msg = if msg == HEADER_EOI { "unexpected end of input; expected identifier" } else { msg };
+        (pos, msg.to_owned())
+    })
+}
+
 /// The module name of the parts `parts` as a plan writes it: a part that is no identifier is quoted (`«a-b»`). None when a
 /// part has the closing quote, which no name can be written with.
 pub(crate) fn module_name(parts: &[&str]) -> Option<String> {
@@ -1356,12 +1370,18 @@ pub(crate) fn same_header_input(a: &[u8], b: &[u8], examined: usize) -> bool {
 pub(crate) fn parse_header<'a, I>(
     input: &'a str, import: impl FnMut(&[&'a str], bool, bool, bool) -> I,
 ) -> Result<(bool, Vec<I>, usize), (usize, &'static str)> {
+    parse_header_with_init(input, true, import)
+}
+
+fn parse_header_with_init<'a, I>(
+    input: &'a str, include_init: bool, import: impl FnMut(&[&'a str], bool, bool, bool) -> I,
+) -> Result<(bool, Vec<I>, usize), (usize, &'static str)> {
     let mut s = HeaderState {
         input, import, pos: 0, examined: 0, imports: Vec::new(), prefix: "", parts: smallvec::SmallVec::new(),
         bad_modifier: false, error: None, is_module: false, is_meta: false, is_exported: false, import_all: false,
     };
     s.whitespace();
-    if s.error.is_none() { s.header(); }
+    if s.error.is_none() { s.header(include_init); }
     let bytes = s.examined.max(s.pos.saturating_add(1)).min(input.len());
     crate::units::blocks(crate::units::Path::Scan, bytes);
     match s.error {
@@ -1544,13 +1564,13 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
     }
 
     /// `ParseImports.main`.
-    fn header(&mut self) {
+    fn header(&mut self, include_init: bool) {
         self.is_module = self.keyword("module");
         self.is_exported = !self.is_module;
         if self.error.is_some() { return; }
         let prelude = self.keyword("prelude");
         if self.error.is_some() { return; }
-        if !prelude {
+        if !prelude && include_init {
             for meta in [false, true] {
                 self.imports.push((self.import)(&["Init"], false, true, meta));
             }

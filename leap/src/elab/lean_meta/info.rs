@@ -2054,6 +2054,7 @@ type Bodies = Obj<Array<Prod<lean::Name, lean::InfoTree>>>;
 /// A command's info, frozen before its scratch storage can be reused. Only
 /// commands with lazy assignments need a shared cache for the completed trees.
 #[derive(Clone)]
+#[derive(Clone)]
 pub(crate) struct CommandInfo {
     pub(super) stx: Obj<lean::Syntax>,
     trees: Trees,

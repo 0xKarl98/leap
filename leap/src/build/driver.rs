@@ -86,6 +86,28 @@ fn publish_json_messages(out: &std::path::Path, top: &std::path::Path, module: &
     if top != out { write_messages(&top.join(file), messages); }
 }
 
+/// Write `bytes` to `path` atomically via a sibling temp file, matching `Lean/Shell.lean`'s
+/// `writeFileAtomically`.
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write as _;
+        f.write_all(bytes)?;
+        f.flush()
+    });
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// The stages of a module's build, with their user instructions.
 #[derive(Default)]
 pub(super) struct Stages {
@@ -280,9 +302,9 @@ fn build_with(
         Option<(super::plan::Plan, super::plan::RunPlanMeta)>,
     )>,
 ) -> Option<i32> {
-    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, file_name, json_messages } = targets;
-    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, file_name, json_messages) =
-        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *file_name, *json_messages);
+    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, file_name, json_messages, emit_c_path, emit_ilean_path } = targets;
+    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, file_name, json_messages, emit_c_path, emit_ilean_path) =
+        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *file_name, *json_messages, *emit_c_path, *emit_ilean_path);
     // `--run-main`'s program's executable: `--app-path`'s, or one that runs this build again up to its OUT argument,
     // with the arguments after it but the program's (run_module_main).
     let app = match app_path { Some(file) => App::File(file.to_path_buf()), None => App::Rerun({
@@ -1438,7 +1460,9 @@ fn build_with(
             let is_only_target = only.first().is_some_and(|t| t == m);
             let display_name = file_name.filter(|_| is_only_target);
             let json_file = json_messages.filter(|_| is_only_target);
-            let mod_cache = if display_name.is_some() || json_file.is_some() { None } else { cache.as_ref() };
+            let target_emit_c = emit_c_path.filter(|_| is_only_target);
+            let target_emit_ilean = emit_ilean_path.filter(|_| is_only_target);
+            let mod_cache = if display_name.is_some() || json_file.is_some() || target_emit_c.is_some() || target_emit_ilean.is_some() { None } else { cache.as_ref() };
             // The module's module key and key in the user's cache, and the cache's artifact of it.
             let module_key = mod_cache.map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(String::as_str)));
             // When any direct import is restored on a kernel-equivalent baseline substitute (`V_0` for `V_1`), `key`
@@ -1640,7 +1664,7 @@ fn build_with(
                     && run_main.is_none()
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
-                let s = module(&mut cx, &layout.files[k], display_name, m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages, None);
+                let s = module(&mut cx, &layout.files[k], display_name, m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, target_emit_c, target_emit_ilean, &mut stages, None);
                 let mut reads = if mod_cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 // Built in place of stock's file, which was not usable: another there may be.
                 if settings.as_deref().is_some_and(super::plan::is_as_is) { reads = None; }
@@ -4051,7 +4075,7 @@ pub(super) fn enter_module_lean_meta(cx: &Cx) {
 /// With `stop_after`, it stops after that top-level command and its linters, as [`Status::Probed`], its declarations
 /// not submitted to the kernel.
 #[allow(clippy::too_many_arguments)]
-fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, stages: &mut Stages, stop_after: Option<usize>) -> Status {
+fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, emit_c_path: Option<&Path>, emit_ilean_path: Option<&Path>, stages: &mut Stages, stop_after: Option<usize>) -> Status {
     use crate::parse::module::Frontend;
     use crate::parse::parsers::Src;
     let mut mod_phase = crate::instr::raw();
@@ -4238,6 +4262,7 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
     };
     pipeline.lints.trace = reader_available;
     let mut last_prepared = None;
+    let mut ilean_infos: Option<Vec<crate::elab::lean_meta::CommandInfo>> = emit_ilean_path.map(|_| Vec::new());
     let mut line_pos: usize = 0;
     let mut line_num: usize = 1;
     macro_rules! flush_pending_lint {
@@ -4320,7 +4345,7 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
         }
         // An ordinary linter can update an imported IO.Ref. Commands
         // that can observe linter effects wait for the checked reports.
-        let candidate = !pipeline.proofs.unavailable && !reader_available && !profiling && stop_after.is_none()
+        let candidate = ilean_infos.is_none() && !pipeline.proofs.unavailable && !reader_available && !profiling && stop_after.is_none()
             && e.m.kernel.is_some() && !crate::tactic_dump::enabled() && !e.lints_in_place()
             && e.proof_candidate(&stx);
         let proof_command = candidate && pipeline.proofs.admit(start, text.len());
@@ -4333,7 +4358,7 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
                 || !proof_command && !e.is_overlap_safe_command(&stx));
         if let Some(work) = last_prepared.take() && !barrier { pipeline.lints.admission.observe(work); }
         if pipeline.lints.lane.as_ref().is_some_and(|lane| lane.retired()) { pipeline.lints.unavailable = true; }
-        let concurrent = reader_available && !pipeline.lints.unavailable && (pipeline.lints.trace || pipeline.lints.admission.admit(start, text.len()));
+        let concurrent = ilean_infos.is_none() && reader_available && !pipeline.lints.unavailable && (pipeline.lints.trace || pipeline.lints.admission.admit(start, text.len()));
         if outstanding {
             if !barrier && !matches!(lint_mode.as_deref(), Ok("defer")) && let Some(kernel) = &mut e.m.kernel {
                 // A failed check is reported by the command that submitted it.
@@ -4564,7 +4589,19 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
                         || e.m.kernel.as_ref().is_some_and(|kernel| kernel.has_pending_batch() || kernel.has_parked()));
                 stages.elaborated(i0, meta0, workers0);
                 let mut input = crate::elab::lean_meta::LintInput::Recorded(&top_ref);
-                if async_lint {
+                if let Some(ref mut infos) = ilean_infos {
+                    match e.command_info(&top_ref) {
+                        Ok(Some(prepared)) => {
+                            infos.push(prepared.clone());
+                            input = crate::elab::lean_meta::LintInput::Frozen(prepared);
+                        }
+                        Ok(None) => {}
+                        Err(x) => {
+                            flush_pending_lint!();
+                            return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason: message(e, x) });
+                        }
+                    }
+                } else if async_lint {
                     if scheduled.is_none() && !pipeline.proofs.pending.is_empty() { flush_pending_lint!(); }
                     // Let the kernel work during info conversion. When it wins the race,
                     // consume the prepared trees directly without freezing a command.
@@ -4954,11 +4991,36 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
             Err(reason) => return Status::Failed { stage: "emit C", command: None, line: None, kind: None, reason },
         }
     } else { None };
+    let emitted_c_file = if let Some(c_path) = emit_c_path {
+        match crate::elab::lean_meta::emit_c::emit_c_source(&mut cx.e) {
+            Ok(source) => Some((c_path, source)),
+            Err(reason) => return Status::Failed { stage: "emit C", command: None, line: None, kind: None, reason },
+        }
+    } else { None };
+    let emitted_ilean_file = if let (Some(ilean_path), Some(infos)) = (emit_ilean_path, ilean_infos.as_deref()) {
+        let explicit_imports = super::plan::parse_explicit_imports(&text).unwrap_or_default();
+        match crate::elab::lean_meta::emit_ilean::emit_ilean(&mut cx.e, &text, &explicit_imports, infos) {
+            Ok(json) => Some((ilean_path, json)),
+            Err(reason) => return Status::Failed { stage: "emit ilean", command: None, line: None, kind: None, reason },
+        }
+    } else { None };
     let s = finish(cx, m, k, stock, start, &refs, &entries, &parser, region, drop_export_after_start, stages);
-    if let Some((slot, code)) = emitted && matches!(s, Status::Built { .. })
-        && let Err(reason) = slot.save(cx.artifacts.hash(k), code)
-    {
-        return Status::Failed { stage: "write", command: None, line: None, kind: None, reason };
+    if matches!(s, Status::Built { .. }) {
+        if let Some((slot, code)) = emitted
+            && let Err(reason) = slot.save(cx.artifacts.hash(k), code)
+        {
+            return Status::Failed { stage: "write", command: None, line: None, kind: None, reason };
+        }
+        if let Some((c_path, source)) = emitted_c_file
+            && let Err(reason) = write_file_atomically(c_path, source.as_bytes())
+        {
+            return Status::Failed { stage: "write", command: None, line: None, kind: None, reason };
+        }
+        if let Some((ilean_path, json)) = emitted_ilean_file
+            && let Err(reason) = write_file_atomically(ilean_path, json.as_bytes())
+        {
+            return Status::Failed { stage: "write", command: None, line: None, kind: None, reason };
+        }
     }
     startup_phase("module finish", &mut mod_phase);
     if !drop_export_after_start && !forget_lane_state && !matches!(s, Status::Incompatible { .. }) {
@@ -5553,7 +5615,7 @@ fn verify_prefix(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, star
     // holds; a command that asks the kernel for a check or query fails the verification.
     let kernel = cx.e.m.kernel.take();
     cx.e.m.kernel_missed = false;
-    let s = module(cx, file, None, m, k, stock, start, settings, false, false, false, stages, Some(last));
+    let s = module(cx, file, None, m, k, stock, start, settings, false, false, false, None, None, stages, Some(last));
     cx.e.m.kernel = kernel;
     let kernel_missed = std::mem::take(&mut cx.e.m.kernel_missed);
     let reads = crate::elab::lean_meta::take_file_reads(&mut cx.e);
