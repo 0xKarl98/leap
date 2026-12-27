@@ -543,6 +543,7 @@ impl<C: Core> Elab<C> {
     pub fn push_aux_decl(&mut self, d: AuxDecl, matcher: Option<crate::info::MatcherInfo>, red: Option<Red>) {
         let name = d.name;
         self.queue_aux_decl(d);
+        self.register_name_prefixes(name).expect("register auxiliary declaration namespace prefixes");
         self.lean_code_aux(name);
         if let Some(mi) = matcher {
             let prev = self.m.info_mut().matchers.insert(name, mi);
@@ -642,11 +643,18 @@ impl<C: Core> Elab<C> {
     }
 
     /// Run `f` as a realization for `owner` (`realizeConst`'s action): in the environment `owner`'s context holds
-    /// ([`Elab::can_realize_for`]).
+    /// ([`Elab::can_realize_for`]). Branch-local extensions (`asyncMode := .local`) and `Core.State.env` writes stay
+    /// scoped to the realization and are reconciled on exit.
     pub(in crate::elab) fn as_realization_of<T>(&mut self, owner: Name, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_namespaces = self.command.file_namespaces.clone();
+        let saved_exts = self.realization_exts_mark();
         self.realizing.push(owner);
         let r = f(self);
         self.realizing.pop();
+        self.command.file_namespaces = saved_namespaces;
+        if let Some(mark) = saved_exts {
+            self.restore_realization_exts(mark);
+        }
         r
     }
 
@@ -737,7 +745,9 @@ impl<C: Core> Elab<C> {
         self.suppress_tactic_hygiene = suppressed;
         self.m.leave_view(view);
         self.set_exporting(exporting);
-        self.merge_realized(key, fresh_made.as_deref().unwrap_or_default());
+        if let Some(made) = fresh_made {
+            self.merge_realized(key, &made);
+        }
         self.aux_name_idx += 1;
         r
     }
@@ -999,7 +1009,6 @@ impl<C: Core> Elab<C> {
             if self.m.sees_name_in_view(name) { return Ok(None) }
             self.install_const_with_limit(c, export, limits.check_limit())?;
             self.m.kernel_omit(name);
-            self.register_name_prefixes(name)?;
             return Ok(Some(name));
         };
         let name = axiom.name;
@@ -1032,7 +1041,7 @@ impl<C: Core> Elab<C> {
         &mut self, kind: DeclKind, ty: Expr, modifiers: &mut super::predef::Modifiers,
     ) -> R<bool> {
         let default = self.default_decl_exposure(kind, ty, modifiers)?;
-        self.warn_expose_attributes(modifiers, default)?;
+        self.warn_expose_attributes(&modifiers.attrs, default)?;
         let mut expose = false;
         let mut no_expose = false;
         modifiers.attrs.retain(|attr| {
@@ -1049,12 +1058,12 @@ impl<C: Core> Elab<C> {
         Ok(!no_expose && (expose || default))
     }
 
-    pub(super) fn warn_expose_attributes(&mut self, modifiers: &super::predef::Modifiers, exposed: bool) -> R<()> {
-        if modifiers.attrs.is_empty() { return Ok(()); }
+    pub(super) fn warn_expose_attributes(&mut self, attrs: &[Syntax], exposed: bool) -> R<()> {
+        if attrs.is_empty() { return Ok(()); }
         let warn_private = self.scope_option("warn.exposeOnPrivate").as_deref() != Some("false");
         let warn_redundant = self.scope_option("warn.redundantExpose").as_deref() != Some("false");
-        let has_expose = modifiers.attrs.iter().any(|a| self.attr_named(a, "expose"));
-        for attr in &modifiers.attrs {
+        let has_expose = attrs.iter().any(|a| self.attr_named(a, "expose"));
+        for attr in attrs {
             let reference = attr.arg(1);
             if !matches!(reference.head_info(), Some(crate::syntax::Info::Orig { .. })) {
                 continue;
@@ -1412,7 +1421,14 @@ impl<C: Core> Elab<C> {
                     }
                 }
             }
-            EraseAttr::Instance => self.scope_instance_event(crate::info::InstanceScopeAction::Erase(decl)),
+            EraseAttr::Instance => {
+                if self.in_file {
+                    let instance = self.m.n("instance");
+                    self.with_ref(ident, |me| me.lean_meta_erase_attribute(decl, instance, ident))?;
+                } else {
+                    self.scope_instance_event(crate::info::InstanceScopeAction::Erase(decl));
+                }
+            }
             EraseAttr::Ext => self.with_ref(ident, |me| me.erase_ext(decl, ident))?,
             EraseAttr::Lean(name) => self.with_ref(ident, |me| me.lean_meta_erase_attribute(decl, name, ident))?,
         }
@@ -1553,7 +1569,7 @@ impl<C: Core> Elab<C> {
                                 let saved = self.save_elab();
                                 let before = self.aux_decls.len();
                                 let lctx = self.m.lctx();
-                                let r = self.with_command_aux_names(|me| me.elab_section_vars(&vars, vars.len()));
+                                let r = self.with_command_aux_names(|me| me.elab_section_vars(&vars, vars.len(), None));
                                 self.m.set_lctx(lctx);
                                 if let Err(e) = r {
                                     self.restore_elab(&saved);
@@ -1598,7 +1614,7 @@ impl<C: Core> Elab<C> {
     /// Publish the auxiliary declarations queued since `before` (`aux_decls[before..]`) into the command's
     /// environment, as `runTermElabM` does for `variable`, `example`, and `replaceBinderAnnotation`.
     pub(super) fn publish_aux_decls_from(&mut self, before: usize) -> R<()> {
-        let made: Vec<AuxDecl> = self.aux_decls.drain_from(before).collect();
+        let made = self.drain_aux_decls(before);
         for a in made {
             let kind = a.const_kind(a.value);
             let c = crate::env::Const { name: a.name, lparams: a.lparams, ty: a.ty, kind, unsafe_: a.unsafe_ };
@@ -1656,7 +1672,7 @@ impl<C: Core> Elab<C> {
     /// `expandOptIdent`, then its type), under `withAutoBoundImplicit`; the locals and the auto-bound implicits.
     /// `runTermElabM`'s section variables `vars`: the messages elaborating `vars[..kept]` logs are dropped
     /// (`Core.resetMessageLog`), the `variable` commands that declared them having logged them.
-    pub(super) fn elab_section_vars(&mut self, vars: &[Var], kept: usize) -> R<(Vec<Expr>, Vec<Expr>)> {
+    pub(super) fn elab_section_vars(&mut self, vars: &[Var], kept: usize, inlay_hint_pos: Option<u32>) -> R<(Vec<Expr>, Vec<Expr>)> {
         let var_tys = self.section_var_types(vars)?;
         let messages = self.messages.clone();
         let (existing, added) = vars.split_at(kept);
@@ -1684,6 +1700,9 @@ impl<C: Core> Elab<C> {
             let (more, more_autos) = self.with_synthesize(|me| {
                 me.with_auto_bound(|me| push(me, added, added_types))
             })?;
+            if let Some(pos) = inlay_hint_pos {
+                self.push_auto_bound_inlay_hint(&more_autos, pos);
+            }
             xs.extend(more);
             autos.extend(more_autos);
         }
@@ -2006,7 +2025,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn with_section_vars<T>(&mut self, vars: &[Var], f: impl FnOnce(&mut Self, Vec<Expr>) -> R<T>) -> R<T> {
         let auto_implicit = self.m.opts().auto_implicit;
         // Under `elabDeclaration`'s `withExporting (isExporting := scope.isPublic)`, before the declaration's own view.
-        let (var_fvars, var_autos) = self.with_exporting(self.command.scope.public, |me| me.elab_section_vars(vars, vars.len()))?;
+        let (var_fvars, var_autos) = self.with_exporting(self.command.scope.public, |me| me.elab_section_vars(vars, vars.len(), None))?;
         let depth = if auto_implicit { var_autos.len() + 1 } else { 0 };
         self.with_section_depth(depth, |me| {
             let var_fvars = me.add_auto_bound_inferring_names(var_autos, var_fvars, &mut [])?;
@@ -2055,7 +2074,8 @@ impl<C: Core> Elab<C> {
         if kind == DeclKind::Instance {
             ty = self.cleanup_of_nat(ty);
         }
-        let bound = self.collect_auto_bound(autos, bfvars)?;
+        let inlay_pos = Self::decl_auto_implicit_inlay_hint_pos(kind, decl, decl_id);
+        let bound = self.collect_auto_bound(autos, bfvars, inlay_pos)?;
         let header = self.mk_forall_bound(&bound, ty, true)?;
         let mut header = self.m.instantiate_mvars(header);
         let is_prop = self.m.is_prop(header)?;
@@ -2380,7 +2400,11 @@ impl<C: Core> Elab<C> {
         // The body under `withDeclName`: a fresh name generator, whose child the branch takes (`mkChild` of index 1).
         let aux_lemmas = self.module_aux_lemmas.len();
         let matchers = self.module_matchers.len();
-        let lean_aux_lemmas = if fork { self.aux_lemma_cache_mark() } else { None };
+        let saved_namespaces = fork.then(|| self.command.file_namespaces.clone());
+        let saved_scope = fork.then(|| self.command.scope.clone());
+        let (parser, syntax) = (self.effects.parser.len(), self.syntax_mark());
+        let lean_scopes = if fork { self.lean_scopes_mark() } else { 0 };
+        let lean_branch_exts = if fork { self.proof_branch_exts_mark() } else { None };
         if fork {
             self.proof_branch_starts.insert(decl_name, self.effects.consts.len());
         }
@@ -2441,6 +2465,9 @@ impl<C: Core> Elab<C> {
             let main = super::let_rec::MainDef { ref_: self.pre_def_ref(&decl), declaration: decl.clone(), name: self.decl_name, kind, example: self.in_example, header, value, fun_local, var_ids: var_ids.clone(), used: used_for_thm, user_univs, modifiers, termination };
             return self.add_on_branch(branch, |me| me.let_rec_closure(vec![main]));
         }
+        // `elabMutualDef` instantiates elaborated values again after `elabFunValues` (`MutualDef.lean:1404`)
+        // before `withUsed` and `MutualClosure.main` (`MutualDef.lean:1125`), matching the four passes in stock.
+        let value = self.m.instantiate_mvars(value);
         let used: Vec<u32> = match used_for_thm {
             Some(u) => u,
             None => self.used_vars(&var_ids, &[header, value]),
@@ -2486,9 +2513,20 @@ impl<C: Core> Elab<C> {
         })();
         if fork {
             self.truncate_module_lists(self.aux_decls.len(), aux_lemmas, matchers);
-            if let Some(mark) = lean_aux_lemmas {
-                self.restore_aux_lemma_cache(mark);
+            if let Some(ns) = saved_namespaces {
+                self.command.file_namespaces = ns;
             }
+            if let Some(mark) = lean_branch_exts {
+                self.restore_proof_branch_exts(mark);
+            }
+            if let Some(scope) = saved_scope {
+                self.command.scope = scope;
+                self.command.scope.sync(&mut self.m);
+            }
+            self.effects.parser.truncate(parser);
+            self.restore_syntax(syntax);
+            let ended = self.end_lean_scopes(lean_scopes);
+            return result.and_then(|value| ended.map(|()| value));
         }
         result
     }
@@ -2644,7 +2682,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `markMeta`: `n` is a `meta` declaration from now on (the compiler sees it), recorded for its importers.
     pub(in crate::elab) fn mark_meta(&mut self, n: Name) {
-        if self.command.marked_meta.insert(n) {
+        if self.command.marked_meta.insert_at(n, self.m.local_entry_layer()) {
             let rec = crate::record::Record::Tag(crate::record::Tag::Meta, n);
             self.m.add_entry(&rec);
             self.effects.entries.push(rec);
@@ -2761,24 +2799,51 @@ impl<C: Core> Elab<C> {
         Ok((r?, autos))
     }
 
+    /// Position where stock Lean places the auto-bound implicit inlay hint for a definition-like
+    /// declaration (`def`/`theorem`/`abbrev`/`opaque`/`instance`/`example`): the canonical tail of
+    /// `decl_id`, or for an anonymous `instance` (where stock synthesizes `declId` via
+    /// `mkIdentFrom stx[1] id (canonical := true)`), the tail of the `instance` keyword token.
+    pub(super) fn decl_auto_implicit_inlay_hint_pos(kind: DeclKind, decl: &Syntax, decl_id: &Syntax) -> Option<u32> {
+        if kind == DeclKind::Instance && decl_id.is_missing() {
+            decl.arg(1).tail_end()
+        } else {
+            decl_id.tail_end_canonical()
+        }
+    }
+
+    /// Record a `Lean.Elab.InlayHint` leaf for auto-bound implicit parameters (`Term.addAutoBoundImplicitsInlayHint`).
+    pub(super) fn push_auto_bound_inlay_hint(&mut self, autos: &[Expr], pos: u32) {
+        if !self.info.enabled || autos.is_empty() {
+            return;
+        }
+        self.push_info_leaf(super::info_tree::Info::AutoBoundImplicitsInlayHint {
+            autos: autos.to_vec(),
+            position: pos,
+            lctx: self.m.lctx(),
+        });
+    }
+
     /// Lean's `addAutoBoundImplicits`: the auto-bound variables, each after the unassigned metavariables of its type
     /// (those of their types first), then `xs`, with `terms` (elaborated over them) substituted (`rebind`), the
     /// metavariables abstracted as `mkForallFVars` does.
-    pub(super) fn add_auto_bound(&mut self, autos: Vec<Expr>, xs: Vec<Expr>, terms: &mut [Expr]) -> R<Vec<Expr>> {
-        self.add_auto_bound_with(autos, xs, terms, false)
+    pub(super) fn add_auto_bound(&mut self, autos: Vec<Expr>, xs: Vec<Expr>, terms: &mut [Expr], inlay_hint_pos: Option<u32>) -> R<Vec<Expr>> {
+        self.add_auto_bound_with(autos, xs, terms, false, inlay_hint_pos)
     }
 
     /// `add_auto_bound` with the metavariables abstracted as `mkForallFVars'` does (definition headers and the
     /// section variables of `runTermElabM`): one without a name takes that of the parameter it is an argument of.
     pub(super) fn add_auto_bound_inferring_names(&mut self, autos: Vec<Expr>, xs: Vec<Expr>, terms: &mut [Expr]) -> R<Vec<Expr>> {
-        self.add_auto_bound_with(autos, xs, terms, true)
+        self.add_auto_bound_with(autos, xs, terms, true, None)
     }
 
     /// Lean's `addAutoBoundImplicits`: `autos` (each preceded by the unassigned metavariables of its type)
     /// followed by `xs`, keeping the original free variables so `mk_forall_bound` (`mkBinding`) reverts
     /// metavariables whose local contexts depend on them.
-    pub(super) fn collect_auto_bound(&mut self, autos: Vec<Expr>, xs: Vec<Expr>) -> R<Vec<crate::meta::binding::Bound>> {
+    pub(super) fn collect_auto_bound(&mut self, autos: Vec<Expr>, xs: Vec<Expr>, inlay_hint_pos: Option<u32>) -> R<Vec<crate::meta::binding::Bound>> {
         use crate::meta::binding::Bound;
+        if let Some(pos) = inlay_hint_pos {
+            self.push_auto_bound_inlay_hint(&autos, pos);
+        }
         let ids: Vec<u32> = xs.iter().map(|&x| self.m.fvar_id(x)).collect();
         let mut order = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
@@ -2846,8 +2911,8 @@ impl<C: Core> Elab<C> {
         }
     }
 
-    fn add_auto_bound_with(&mut self, autos: Vec<Expr>, xs: Vec<Expr>, terms: &mut [Expr], infer_names: bool) -> R<Vec<Expr>> {
-        let bounds = self.collect_auto_bound(autos, xs)?;
+    fn add_auto_bound_with(&mut self, autos: Vec<Expr>, xs: Vec<Expr>, terms: &mut [Expr], infer_names: bool, inlay_hint_pos: Option<u32>) -> R<Vec<Expr>> {
+        let bounds = self.collect_auto_bound(autos, xs, inlay_hint_pos)?;
         let order = bounds.into_iter().map(|b| match b {
             crate::meta::binding::Bound::FVar(id) => Binder::FVar(self.m.st().fvar(id)),
             crate::meta::binding::Bound::MVar(m) => Binder::MVar(m),
@@ -3294,7 +3359,7 @@ mod tests {
         let h = el.m.push_local(h_name, h_ty, None, BI::Implicit, false);
         let ret_ty = el.m.new_type_mvar();
 
-        let bounds = el.collect_auto_bound(vec![h], Vec::new()).unwrap();
+        let bounds = el.collect_auto_bound(vec![h], Vec::new(), None).unwrap();
         assert_eq!(bounds.len(), 2, "expected m_auto followed by h");
         let header = el.mk_forall_bound(&bounds, ret_ty, true).unwrap();
         let header = el.m.instantiate_mvars(header);

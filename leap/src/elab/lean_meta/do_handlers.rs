@@ -54,8 +54,6 @@ impl<C: Core> Elab<C> {
         let depth = self.m.mctx_depth();
         let mut meta = Meta::enter(self).ok_or_else(|| Ex::error("do element handler requires the Lean runtime"))?;
         let rt = &mut meta.rt;
-        let core_state = rt.host.core_state();
-        if let Some(cell) = &core_state { frame::take_macro_scope(cell.borrow()).map_err(|Trap(s)| Ex::error(s))?; }
         let versions = rt.host.sync.suspend();
         let trap = |Trap(s)| Ex::error(s);
         let result = (|| {
@@ -81,9 +79,7 @@ impl<C: Core> Elab<C> {
         el.m.set_level_floor(floor);
         el.m.set_lctx(ctx);
         el.m.set_transparency(transparency);
-        let scope = core_state.as_ref().map_or(Ok(()), |cell| frame::give_macro_scope(rt, cell.borrow()));
         super::state::resume(rt, versions);
-        scope.map_err(trap)?;
         result
     }
 }
@@ -187,7 +183,8 @@ impl<C: Core> Elab<C> {
         let e = handles::term(&mut rt.host, e);
         let result = calls::do_is_pure(rt, ops.borrow(), e).map_err(|Trap(s)| Ex::error(s))?;
         let Some(value) = result.borrow().get() else { return Ok(None) };
-        handles::to_expr(&mut rt.host, value.erase()).map(Some).map_err(|Trap(s)| Ex::error(s))
+        let e = handles::to_expr(&mut rt.host, value.erase()).map_err(|Trap(s)| Ex::error(s))?;
+        Ok(Some(boundary::in_context(rt, e)))
     }
 
     fn run_do_frame<T, U>(&mut self, ctx: &DoCtx<C>, reference: &Syntax, roots: &[Expr],
@@ -213,7 +210,7 @@ fn do_elem_overrides_builtin<C: Core>(rt: &mut Rt<MetaHost<C>>, kind: Name) -> R
 }
 
 fn decode_expr<C: Core>(rt: &mut Rt<MetaHost<C>>, value: Ref<'_, lean_rt::views::Expr>) -> RuntimeResult<Expr> {
-    handles::to_expr(&mut rt.host, value.erase())
+    boundary::to_expr_here(rt, value)
 }
 
 /// A monad operation of a Lean-defined `do` monad, on the terms it takes.

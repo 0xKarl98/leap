@@ -11,10 +11,10 @@ use crate::lsp::protocol::*;
 use crate::lsp::refs::{
     CallHierarchyIncomingCallsParams, CallHierarchyOutgoingCallsParams,
     CallHierarchyPrepareParams, IleanModule, LeanModuleHierarchyImportedByParams,
-    LeanModuleHierarchyImportsParams, LeanPrepareModuleHierarchyParams,
+    Build, BuildUpdate, LeanModuleHierarchyImportsParams, LeanPrepareModuleHierarchyParams,
     ModuleRefsNotification, PrepareRenameParams, ReferenceIndex, ReferenceParams,
     RenameParams, WaitForILeansParams, WorkspaceSymbolParams,
-    collect_ilean_and_src_dirs, load_ileans_from_dirs, parse_ilean_file,
+    build_set, collect_ilean_and_src_dirs, load_ileans_from_dirs, parse_ilean_file,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
@@ -70,7 +70,6 @@ enum Event {
         id: RequestId,
         uri: String,
         generation: u64,
-        version: i64,
         cancel: Arc<QueryCancel>,
         finish_method: String,
         finish_params: Value,
@@ -82,9 +81,13 @@ enum Event {
         modules: Vec<crate::lsp::refs::WorkspaceModuleInfo>,
         ilean_dirs: Vec<std::path::PathBuf>,
         src_dirs: Vec<std::path::PathBuf>,
+        /// The directory of leap's build of the workspace.
+        set: Option<std::path::PathBuf>,
     },
-    /// Unopened modules' `.ilean` references loaded asynchronously at startup.
-    IleansLoaded(Vec<IleanModule>),
+    /// Unopened modules' references loaded asynchronously at startup: from `.ilean` files, and from leap's builds.
+    IleansLoaded(Vec<IleanModule>, Vec<BuildUpdate>),
+    /// The references of leap's build of a newly discovered workspace.
+    BuildLoaded(BuildUpdate),
     /// Additional `.ilean` references loaded from newly discovered Lake `Plan` directories.
     IleansAdded(Vec<IleanModule>),
 }
@@ -218,6 +221,7 @@ struct Watchdog {
     query_cancels: FxHashMap<RequestId, (String, Arc<QueryCancel>)>,
     pending_wait_for_ileans: Vec<(RequestId, Option<String>, Option<i64>)>,
     next_gen: u64,
+    next_server_req_id: u64,
     incremental_diagnostic_support: bool,
     silent_diagnostic_support: bool,
     has_widgets: bool,
@@ -433,6 +437,17 @@ impl Watchdog {
         self.pending_wait_for_ileans = keep;
     }
 
+    /// Take the references of the modules that leap has built since the last request that needs them. The first read of a
+    /// build is the background's.
+    fn read_changed_builds(&mut self) {
+        if !self.refs.read().unwrap().ileans_loaded() { return; }
+        let changed = self.refs.read().unwrap().changed_builds();
+        for build in changed {
+            let update = build.read();
+            self.refs.write().unwrap().update_build(update);
+        }
+    }
+
     fn flush_wait_for_ileans(&mut self) -> io::Result<()> {
         let refs = self.refs.read().unwrap();
         if !refs.ileans_loaded() {
@@ -467,6 +482,11 @@ impl Watchdog {
         let (version, text, mode) = (w.latest_version, w.doc.text().to_owned(), w.requested_build_mode);
         if let Err(e) = self.spawn_worker(uri.to_string(), version, text, mode, true) {
             eprintln!("leap-lsp: failed to restart the worker for {uri}: {e}");
+            self.fail_pending_for_uri(
+                uri,
+                ErrorCode::WorkerCrashed,
+                &format!("Failed to restart file worker for {uri}: {e}"),
+            );
         }
     }
 
@@ -515,16 +535,6 @@ impl Watchdog {
             "textDocument/didChange" => {
                 if let Ok(change) = serde_json::from_value::<DidChangeTextDocumentParams>(params.clone()) {
                     let uri = change.text_document.uri.clone();
-                    // Cancel any background `query_module` scan computed for an older document version
-                    // so stale codeAction edits are never paired against the new document.
-                    for id in self.cancel_query_modules_for_uri(&uri) {
-                        self.pending_requests.remove(&id);
-                        self.write_client(&Message::error(
-                            id,
-                            ErrorCode::ContentModified,
-                            "Document changed while computing unknown identifier code actions",
-                        ))?;
-                    }
                     let mut restart = None;
                     if let Some(worker) = self.workers.get_mut(&uri) {
                         worker.doc.apply_changes(&change.content_changes);
@@ -596,9 +606,12 @@ impl Watchdog {
                     if let Some(pos) = self.pending_wait_for_ileans.iter().position(|(id, _, _)| *id == cancel.id) {
                         let (id, _, _) = self.pending_wait_for_ileans.remove(pos);
                         let _ = self.write_client(&Message::error(id, ErrorCode::RequestCancelled, ""));
-                    } else if let Some((_, qcancel)) = self.query_cancels.remove(&cancel.id) {
+                    } else if let Some((uri, qcancel)) = self.query_cancels.remove(&cancel.id) {
                         qcancel.cancel();
                         self.pending_requests.remove(&cancel.id);
+                        if let Some(worker) = self.workers.get_mut(&uri) {
+                            let _ = worker.send(&Message::notification(method, params));
+                        }
                         let _ = self.write_client(&Message::error(cancel.id, ErrorCode::RequestCancelled, ""));
                     } else if let Some(req) = self.pending_requests.get_mut(&cancel.id) {
                         req.cancelled = true;
@@ -649,6 +662,12 @@ impl Watchdog {
             self.close_all_workers();
             self.write_client(&Message::response(id, Value::Null))?;
             return Ok(true);
+        }
+        if matches!(method.as_str(), "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" | "workspace/symbol"
+            | "textDocument/prepareCallHierarchy" | "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls"
+            | "$/lean/prepareModuleHierarchy" | "$/lean/moduleHierarchy/imports" | "$/lean/moduleHierarchy/importedBy")
+        {
+            self.read_changed_builds();
         }
         match method.as_str() {
             "textDocument/references" => {
@@ -853,14 +872,11 @@ impl Watchdog {
         if crashed {
             return Ok(false);
         }
-        if let Err(e) = worker.send(&Message::request(id.clone(), method, params)) {
-            self.pending_requests.remove(&id);
-            self.write_client(&Message::error(
-                id,
-                ErrorCode::WorkerCrashed,
-                format!("Failed to forward request to file worker: {e}"),
-            ))?;
-        }
+        // Ignore send errors (e.g. `BrokenPipe` when the worker just exited for `$/leap/headerChanged`
+        // or crashed before `Event::WorkerEof` arrived): the request remains in `pending_requests`,
+        // so `spawn_worker(..., preserve_waiters = true)` replays it on restart and `Event::WorkerEof`
+        // fails it on a real crash.
+        let _ = worker.send(&Message::request(id, method, params));
         Ok(false)
     }
 }
@@ -980,6 +996,15 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         });
+    let patch_dir = if !workspace_dir.is_empty() {
+        std::path::PathBuf::from(&workspace_dir)
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    if let Err(e) = crate::cli::init_lean_patch_for_dir(&patch_dir) {
+        eprintln!("leap-lsp: {e}");
+        return 1;
+    }
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     let client_tx = tx.clone();
@@ -997,15 +1022,13 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
     let mut initial_refs = ReferenceIndex::default();
     initial_refs.add_src_search_dirs(initial_src_dirs);
     initial_refs.add_ilean_dirs(ilean_dirs.clone());
-    if ilean_dirs.is_empty() {
-        initial_refs.mark_ileans_loaded();
-    } else {
-        let ilean_tx = tx.clone();
-        thread::spawn(move || {
-            let loaded = load_ileans_from_dirs(&ilean_dirs);
-            let _ = ilean_tx.send(Event::IleansLoaded(loaded));
-        });
-    }
+    initial_refs.add_build(build_set(std::path::Path::new(&workspace_dir)));
+    let builds = initial_refs.changed_builds();
+    let ilean_tx = tx.clone();
+    thread::spawn(move || {
+        let loaded = load_ileans_from_dirs(&ilean_dirs);
+        let _ = ilean_tx.send(Event::IleansLoaded(loaded, builds.into_iter().map(Build::read).collect()));
+    });
 
     let mut wd = Watchdog {
         out: stdout,
@@ -1017,6 +1040,7 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
         query_cancels: FxHashMap::default(),
         pending_wait_for_ileans: Vec::new(),
         next_gen: 1,
+        next_server_req_id: 1,
         incremental_diagnostic_support: lean_caps.incremental_diagnostic_support,
         silent_diagnostic_support: lean_caps.silent_diagnostic_support,
         has_widgets,
@@ -1119,6 +1143,7 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                             cache_evict: cache_evict_file(&uri, generation, new_reader_id),
                             init: ready.init,
                             config: ready.config,
+                            modules: ready.modules,
                             module_name: ready.module_name,
                             src_search_path: ready.src_search_path,
                             workspace_module_names: ready.workspace_module_names,
@@ -1204,12 +1229,12 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                             wd.workspace_modules_requested = true;
                             let (tx, dir, lake_mode) = (wd.tx.clone(), std::path::PathBuf::from(&wd.workspace_dir), wd.lake_mode);
                             thread::spawn(move || {
-                                let (modules, ilean_dirs, src_dirs) =
+                                let (modules, ilean_dirs, src_dirs, set) =
                                     crate::cli::lsp_workspace_modules(&file, &dir, lake_mode);
                                 // The workspace's plan was parsed whole to list its modules; the watchdog then mostly
                                 // waits, so its freed pages go back now.
                                 crate::elab::return_freed_memory();
-                                let _ = tx.send(Event::WorkspaceModules { modules, ilean_dirs, src_dirs });
+                                let _ = tx.send(Event::WorkspaceModules { modules, ilean_dirs, src_dirs, set });
                             });
                         }
                     }
@@ -1219,12 +1244,14 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                     && method == "$/leap/headerChanged"
                 {
                     if let Ok(hc) = serde_json::from_value::<HeaderChangedParams>(params.clone()) {
-                        let build_mode = wd
-                            .workers
-                            .get(&uri)
-                            .map_or(DependencyBuildMode::Never, |w| w.dependency_build_mode);
-                        if let Err(e) = wd.spawn_worker(hc.uri, hc.version, hc.text, build_mode, true) {
+                        let (version, text, build_mode) = header_change_restart_target(wd.workers.get(&uri), hc);
+                        if let Err(e) = wd.spawn_worker(uri.clone(), version, text, build_mode, true) {
                             eprintln!("leap-lsp: failed to restart worker on header change for {uri}: {e}");
+                            wd.fail_pending_for_uri(
+                                &uri,
+                                ErrorCode::WorkerCrashed,
+                                &format!("Failed to restart file worker on header change for {uri}: {e}"),
+                            );
                         }
                     }
                     continue;
@@ -1290,6 +1317,11 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                                 Ok(v) => v,
                                 Err(err) => {
                                     wd.pending_requests.remove(&req_id);
+                                    if let Some(w) = wd.workers.get_mut(&req_uri)
+                                        && w.generation == generation
+                                    {
+                                        let _ = w.send(&Message::notification("$/cancelRequest", json!({ "id": req_id })));
+                                    }
                                     if wd.write_client(&Message::error(req_id, ErrorCode::InternalError, err)).is_err() {
                                         wd.close_all_workers();
                                         return 1;
@@ -1297,21 +1329,10 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                                     continue;
                                 }
                             };
-                            let latest_version = wd.workers.get(&req_uri).map(|w| w.latest_version);
-                            if latest_version != Some(version) {
-                                wd.pending_requests.remove(&req_id);
-                                if wd.write_client(&Message::error(
-                                    req_id,
-                                    ErrorCode::ContentModified,
-                                    "Document changed while computing unknown identifier code actions",
-                                )).is_err() {
-                                    wd.close_all_workers();
-                                    return 1;
-                                }
-                                continue;
-                            }
                             // Keep the original client request in `pending_requests` so a header-change
-                            // restart replays it cleanly into the fresh worker.
+                            // restart replays it cleanly into the fresh worker. Stock `checkCancelled`
+                            // ignores `didChange` (`Lean/Server/Requests.lean:179-182`), so a non-header
+                            // edit lets the query finish against the pre-edit document snapshot.
                             let cancel = Arc::new(QueryCancel::default());
                             if let Some((_, old)) =
                                 wd.query_cancels.insert(req_id.clone(), (req_uri.clone(), cancel.clone()))
@@ -1335,7 +1356,6 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                                         id: req_id,
                                         uri: req_uri,
                                         generation,
-                                        version,
                                         cancel,
                                         finish_method: String::new(),
                                         finish_params: Value::Null,
@@ -1350,7 +1370,6 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                                         id: req_id,
                                         uri: req_uri,
                                         generation,
-                                        version,
                                         cancel,
                                         finish_method: String::new(),
                                         finish_params: Value::Null,
@@ -1382,7 +1401,6 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                                     id: req_id,
                                     uri: req_uri,
                                     generation,
-                                    version,
                                     cancel,
                                     finish_method,
                                     finish_params,
@@ -1414,6 +1432,10 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                     Message::ResponseError { id, .. } => {
                         wd.pending_requests.remove(id);
                     }
+                    Message::Request { id, .. } => {
+                        *id = RequestId::Str(format!("leap_srv_{}", wd.next_server_req_id));
+                        wd.next_server_req_id += 1;
+                    }
                     _ => {}
                 }
                 if wd.write_client(&msg).is_err() {
@@ -1421,7 +1443,7 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                     return 1;
                 }
             }
-            Event::QueryModuleDone { id, uri, generation, version, cancel, finish_method, finish_params, cancelled } => {
+            Event::QueryModuleDone { id, uri, generation, cancel, finish_method, finish_params, cancelled } => {
                 remove_query_cancel_if_same(&mut wd.query_cancels, &id, &cancel);
                 if cancelled || !wd.pending_requests.contains_key(&id) {
                     continue;
@@ -1432,31 +1454,16 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                 if w.generation != generation {
                     continue;
                 }
-                if w.latest_version != version {
-                    wd.pending_requests.remove(&id);
-                    if wd.write_client(&Message::error(
-                        id,
-                        ErrorCode::ContentModified,
-                        "Document changed while computing unknown identifier code actions",
-                    )).is_err() {
-                        wd.close_all_workers();
-                        return 1;
-                    }
-                    continue;
-                }
-                if let Err(e) = w.send(&Message::request(id.clone(), finish_method, finish_params)) {
-                    wd.pending_requests.remove(&id);
-                    if wd.write_client(&Message::error(
-                        id,
-                        ErrorCode::WorkerCrashed,
-                        format!("Failed to forward codeAction query result: {e}"),
-                    )).is_err() {
-                        wd.close_all_workers();
-                        return 1;
-                    }
-                }
+                // Ignore send errors (e.g. `BrokenPipe` from a racing `$/leap/headerChanged` exit):
+                // the original client request stays in `pending_requests`, so the restart replays
+                // it cleanly or `Event::WorkerEof` fails it if the worker crashed.
+                let _ = w.send(&Message::request(id, finish_method, finish_params));
             }
-            Event::WorkspaceModules { modules, ilean_dirs, src_dirs } => {
+            Event::WorkspaceModules { modules, ilean_dirs, src_dirs, set } => {
+                if let Some(set) = set && wd.refs.write().unwrap().add_build(set.clone()) {
+                    let tx = wd.tx.clone();
+                    thread::spawn(move || { let _ = tx.send(Event::BuildLoaded(Build::new(set).read())); });
+                }
                 let new_dirs = {
                     let mut refs = wd.refs.write().unwrap();
                     refs.add_workspace_modules(&modules);
@@ -1473,10 +1480,12 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                     });
                 }
             }
-            Event::IleansLoaded(modules) => {
+            Event::BuildLoaded(update) => wd.refs.write().unwrap().update_build(update),
+            Event::IleansLoaded(modules, builds) => {
                 {
                     let mut refs = wd.refs.write().unwrap();
                     refs.add_ileans(modules);
+                    for update in builds { refs.update_build(update); }
                     refs.mark_ileans_loaded();
                 }
                 crate::elab::return_freed_memory();
@@ -1518,7 +1527,7 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                 if let Some(w) = wd.workers.get_mut(&uri).filter(|w| w.generation == generation && w.reader_id == reader_id) {
                     w.sink = WorkerSink::Closed;
                     w.crashed = true;
-                    let diag = crate::build::lsp_env::fatal_header_diagnostic(&w.doc, 0, message);
+                    let diag = crate::build::lsp_env::fatal_header_diagnostic(&w.doc, 0, message.clone());
                     let diag_params = PublishDiagnosticsParams {
                         uri: uri.clone(),
                         version: Some(version),
@@ -1541,6 +1550,7 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                         decls: Default::default(),
                     });
                     let _ = wd.flush_wait_for_ileans();
+                    wd.fail_pending_for_uri(&uri, ErrorCode::WorkerExited, &message);
                     if wd.write_client(&Message::notification(
                         "textDocument/publishDiagnostics",
                         serde_json::to_value(diag_params).expect("serialize PublishDiagnosticsParams"),
@@ -1664,6 +1674,22 @@ fn cache_failure_file(uri: &str, generation: u64, reader_id: u64) -> std::path::
     std::env::temp_dir().join(format!("leap-lsp-{}-{uri}-{generation}-{reader_id}.cache-failure", std::process::id()))
 }
 
+/// Choose the document version, text, and build mode for a `$/leap/headerChanged` restart:
+/// if a newer `didChange` arrived at the watchdog while the old worker was exiting, start the
+/// replacement on the watchdog's newer document instead of reverting to `hc`.
+fn header_change_restart_target(
+    worker: Option<&WorkerHandle>,
+    hc: HeaderChangedParams,
+) -> (i64, String, DependencyBuildMode) {
+    match worker {
+        Some(w) if w.latest_version > hc.version => {
+            (w.latest_version, w.doc.text().to_owned(), w.dependency_build_mode)
+        }
+        Some(w) => (hc.version, hc.text, w.dependency_build_mode),
+        None => (hc.version, hc.text, DependencyBuildMode::Never),
+    }
+}
+
 /// Remove `id` from `cancels` only if the entry still points to the same `QueryCancel`
 /// handle, so a late `QueryModuleDone` from an older cancelled scan cannot clear the
 /// handle of a replayed successor scan with the same request id.
@@ -1747,5 +1773,114 @@ mod tests {
         cancel.cancel();
         assert!(t.join().unwrap(), "sleep_cancellable must report cancellation");
         assert!(started.elapsed() < std::time::Duration::from_secs(30), "cancel must wake sleep before full timeout");
+    }
+
+    #[test]
+    fn request_to_exiting_worker_with_broken_pipe_stays_pending_for_restart() {
+        use super::{
+            DependencyBuildMode, FileMap, HeaderChangedParams, ReferenceIndex, Watchdog,
+            WorkerHandle, WorkerSink, header_change_restart_target,
+        };
+        use serde_json::json;
+        use std::io::{BufWriter, Read, Seek, SeekFrom};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{RwLock, mpsc};
+
+        let out_path = std::env::temp_dir().join(format!(
+            "leap-watchdog-epipe-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let out_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&out_path)
+            .expect("temp client output");
+        let _ = std::fs::remove_file(&out_path);
+        let mut reader = out_file.try_clone().expect("clone output");
+        let (tx, _rx) = mpsc::channel();
+        let uri = "file:///ws/Main.lean".to_owned();
+        let (sink_end, peer_end) = UnixStream::pair().expect("unix stream pair");
+        // Drop the peer so any write to the worker fails with BrokenPipe / EPIPE.
+        drop(peer_end);
+
+        let mut workers = FxHashMap::default();
+        workers.insert(
+            uri.clone(),
+            WorkerHandle {
+                uri: uri.clone(),
+                generation: 1,
+                reader_id: 0,
+                child: None,
+                sink: WorkerSink::Stream(BufWriter::new(sink_end)),
+                pending_handoff: None,
+                latest_version: 2,
+                dependency_build_mode: DependencyBuildMode::Always,
+                requested_build_mode: DependencyBuildMode::Always,
+                doc: FileMap::new("import Init\ndef v2 := 2\n"),
+                crashed: false,
+            },
+        );
+
+        let mut wd = Watchdog {
+            out: BufWriter::new(out_file),
+            tx,
+            workers,
+            import_data: ImportData::default(),
+            refs: Arc::new(RwLock::new(ReferenceIndex::default())),
+            pending_requests: FxHashMap::default(),
+            query_cancels: FxHashMap::default(),
+            pending_wait_for_ileans: Vec::new(),
+            next_gen: 2,
+            next_server_req_id: 1,
+            incremental_diagnostic_support: true,
+            silent_diagnostic_support: false,
+            has_widgets: false,
+            init_params_json: "{}".into(),
+            workspace_dir: "/tmp".into(),
+            lake_mode: false,
+            workspace_modules_requested: false,
+            cache_retried: FxHashMap::default(),
+        };
+
+        let id = RequestId::Int(7);
+        let shutdown = wd
+            .handle_client_request(
+                id.clone(),
+                "textDocument/waitForDiagnostics".into(),
+                json!({ "uri": uri, "version": 2 }),
+            )
+            .expect("handle_client_request must succeed on broken worker pipe");
+        assert!(!shutdown);
+        assert!(
+            wd.pending_requests.contains_key(&id),
+            "request must remain in pending_requests so header-change restart replays it"
+        );
+        let mut client_bytes = Vec::new();
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_to_end(&mut client_bytes).unwrap();
+        assert!(
+            client_bytes.is_empty(),
+            "watchdog must not emit premature -32902 on broken worker pipe, got: {}",
+            String::from_utf8_lossy(&client_bytes)
+        );
+
+        // Verify a racing newer didChange is not overwritten by an older headerChanged payload.
+        let w = wd.workers.get_mut(&uri).unwrap();
+        w.doc = FileMap::new("import Init\ndef v3 := 3\n");
+        w.latest_version = 3;
+        let (ver, text, mode) = header_change_restart_target(
+            Some(w),
+            HeaderChangedParams {
+                uri: uri.clone(),
+                version: 2,
+                text: "import Init\ndef v2 := 2\n".into(),
+            },
+        );
+        assert_eq!(ver, 3);
+        assert_eq!(text, "import Init\ndef v3 := 3\n");
+        assert_eq!(mode, DependencyBuildMode::Always);
     }
 }

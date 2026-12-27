@@ -59,8 +59,7 @@ source "$(dirname "$0")/validate-builds.sh"
 # guard_build P DIR [MODULE...]: the file build of project P (of MODULEs and the project modules they import) into DIR,
 # its log in DIR.log, over the same artifact toolchain set and dependency set as file_build's, but unmeasured: the page
 # cache as it is, in this process's cgroup, on every CPU, with no counters of its own window, and the native code its
-# home's cache holds kept (the guards run three at once under one home). Its setup is file_build's, repeated here:
-# validate-builds.sh is the measurement validate.sh's performance-suite hash covers.
+# home's cache holds kept (the guards run three at once under one home). Its setup is file_build's, repeated here.
 guard_build() {
   local p=$1 d=$2 src name deps
   shift 2
@@ -102,6 +101,7 @@ case $part in
     fi
     rm -rf "$warm/$p"
     file_build "$bin" "$p" "$dest"
+    conditions "$dest"
     grep -q '^file build: ' "$dest.log"
     ! grep -q '^build failed: ' "$dest.log"
     [ "$(wc -l < "$dest/status.jsonl")" = "$(wc -l < "$s/baseline-run/out/$p/files.txt")" ]
@@ -213,9 +213,10 @@ case $part in
       (cd "$tree/leap" && cargo test --release -q --test checkpoints --lib --bins --target-dir target/fixtures -- --list &&
         cargo test --release -q --manifest-path lean-rt/Cargo.toml --target-dir target/fixtures -- --list) 2> /dev/null |
         sed -n 's/: test$//p' | sort -u > "$d/tests.txt"
-      tmp=/tmp/leap-fixtures-part
+      # In the home, where the tests' workspaces can link the shared data's toolchain set (bench/gate/checkpoints.sh).
+      tmp=$HOME/scratch/fx-part
       rm -rf "$tmp"
-      mkdir "$tmp"
+      mkdir -p "$tmp"
       # The part's process tree ends with it: a test that hung, or a child a test forked and left behind, would outlive
       # its runner, keep the VM busy (vm-busy.sh) and hold its memory. Every process running one of the suite's binaries
       # (target/fixtures, by its real path, as /proc has it: a tree's target is a link on a validation VM) goes when the
@@ -275,14 +276,15 @@ case $part in
       CARGO_TARGET_DIR=target/fixtures bash "$tree/bench/ignored-tests.sh" "$tree" "$d" "$@"
       cat "$d"/ignored/*.log >> "$out/fixtures.log" 2> /dev/null || true
       python3 - "$out/fixtures.log" "$d" <<'EOF'
-# libtest's output: each test's line (`test NAME ... ok` or FAILED), then a failed test's captured output under
+# libtest's output: each test's line (`test NAME ... ok` or FAILED; what a test's child process prints of its own, `test
+# NAME ... `, can stand before it), then a failed test's captured output under
 # `---- NAME stdout ----`, up to the next such header or the list of failures.
 import json, re, sys
 from pathlib import Path
 log, d = Path(sys.argv[1]).read_text(errors='replace').splitlines(), Path(sys.argv[2])
 results, output, current = {}, {}, None
 for line in log:
-    if m := re.fullmatch(r'test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)', line):
+    if m := re.search(r'(?:^|\.\.\. )test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$', line):
         results[m.group(1)] = m.group(2) == 'ok'
     elif m := re.fullmatch(r'---- (\S+) stdout ----', line):
         current = output.setdefault(m.group(1), [])
@@ -315,7 +317,7 @@ import json, os, sys
 a, b = sys.argv[1:]
 lines = lambda p, drop: [json.dumps({k: v for k, v in json.loads(l).items() if k not in drop}, sort_keys=True) for l in open(p)]
 measured = {
-    'status.jsonl': ('countersSound', 'instructions', 'instructionParts', 'coreTactics', 'metaRuns', 'compileRuns', 'elaborationRuns', 'memory'),
+    'status.jsonl': ('countersSound', 'instructions', 'instructionParts', 'coreTactics', 'metaRuns', 'compileRuns', 'elaborationRuns', 'memory', 'elapsedMs'),
 }
 files = lambda d: {os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) if not os.path.relpath(r, d).startswith('deps')
                    for f in fs if f not in ('memory.json', 'memory-samples.jsonl', 'trace.jsonl', 'externs.json') and not f.endswith('.log')}

@@ -75,9 +75,10 @@ expect hit "nothing changed after a miss"
 # for a target that does not import the package. The diff is not a plan input.
 checkout=$PWD/.lake/packages/gdep
 check_warning() {
-  local want=$1
+  local want=$1 ctx
+  ctx=$(grep -FxA1 "warning: gdep: repository has local changes:" "$work/build.log" || true)
   if [ "$(grep -cF 'repository has local changes:' "$work/build.log" || true)" != "$want" ] ||
-     { [ "$want" = 1 ] && ! grep -FxA1 "warning: gdep: repository has local changes:" "$work/build.log" | grep -Fxq "  $checkout"; }; then
+     { [ "$want" = 1 ] && ! grep -Fxq "  $checkout" <<< "$ctx"; }; then
     cat "$work/build.log" >&2
     exit 1
   fi
@@ -111,6 +112,18 @@ PY
 git -C "$checkout" restore --staged --worktree README
 expect hit "a restored checkout"
 check_warning 0
+# The index as a checkout leaves it, no newer than HEAD, is refreshed, once.
+touch -r "$checkout/.git/HEAD" "$checkout/.git/index"
+for want in "status diff" diff; do
+  rm -f "$work/git.json"
+  GIT_TRACE2_EVENT="$work/git.json" run Extra
+  check_warning 0
+  python3 - "$work/git.json" $want <<'PY'
+import json, sys
+queries = [r["argv"][1] for r in map(json.loads, open(sys.argv[1])) if r["event"] == "start"]
+assert queries == sys.argv[2:], queries
+PY
+done
 git -C "$checkout" remote set-url origin "$work/wrong"
 expect miss "a changed remote"
 [ "$(git -C "$checkout" remote get-url origin)" = "$work/gdep" ]
@@ -139,6 +152,53 @@ expect miss "the kept dependencies" -- Extra
 grep -q '"Dep"' .lake/leap/plan.json || { echo "plan-cache: the plan of Extra lacks the kept Dep" >&2; fails=$((fails + 1)); }
 expect hit "the earlier targets' entry" -- Extra Root
 expect hit "these targets' entry" -- Extra
+# A TOML root with two pinned siblings. Only the reached packages are checked
+# out. A plan cached after the checkouts must describe the materialized tree.
+mkdir "$work/pinned"
+cp lean-toolchain "$work/pinned/"
+cd "$work/pinned"
+printf 'name = "pinned"\n[[lean_lib]]\nname = "Pinned"\n' >lakefile.toml
+for pkg in left right; do
+  dir="$work/$pkg"
+  git init -q -b main "$dir"
+  printf 'name = "%s"\n[[lean_lib]]\nname = "%s"\n' "$pkg" "$pkg" > "$dir/lakefile.toml"
+  echo "def ${pkg}Value := 1" > "$dir/$pkg.lean"
+  git -C "$dir" add .
+  git -C "$dir" -c user.name=t -c user.email=t@t commit -qm "$pkg"
+  printf '[[require]]\nname = "%s"\ngit = "%s"\nrev = "main"\n' "$pkg" "$dir" >>lakefile.toml
+done
+printf 'import left\nimport right\nexample : leftValue = rightValue := rfl\n' > Pinned.lean
+lake update
+rm -rf .lake
+python3 - <<'PY'
+import json
+path = "lake-manifest.json"
+manifest = json.load(open(path))
+manifest["packages"].append(dict(manifest["packages"][0], name="unused", url="/missing"))
+with open(path, "w") as out:
+    json.dump(manifest, out)
+PY
+for format in toml lean; do
+  if [ "$format" = lean ]; then
+    rm -rf .lake
+    printf 'import Lake\nopen Lake DSL\npackage pinned\nlean_lib Pinned\n' >lakefile.lean
+    for pkg in left right; do
+      printf 'require %s from git "%s" @ "main"\n' "$pkg" "$work/$pkg" >>lakefile.lean
+    done
+  fi
+  python3 "$here/checkout-lock.py" "$leap"
+  expect miss "pinned siblings ($format)" -- --offline Pinned
+  for pkg in left right; do
+    test "$(git -C ".lake/packages/$pkg" rev-parse HEAD)" = "$(git -C "$work/$pkg" rev-parse HEAD)"
+  done
+  test ! -e .lake/packages/unused
+  expect hit "after pinned checkouts ($format)" -- --offline Pinned
+  # Fetching a missing sibling still reports local changes in the existing one.
+  echo '-- local edit' >> .lake/packages/left/left.lean
+  rm -rf .lake/packages/right
+  run --offline Pinned
+  test "$(grep -cFx 'warning: left: repository has local changes:' "$work/build.log")" = 1 || { cat "$work/build.log" >&2; exit 1; }
+done
 # A TOML workspace with a package below the repository root. Lake checks
 # the whole checkout, including tracked files outside the package.
 mkdir -p "$work/sub/lean" "$work/toml"
@@ -216,5 +276,62 @@ check_warning 1
 git -C "$checkout" restore lean/Gdep.lean
 run
 check_warning 0
+# A `lakefile.lean` workspace with a local path dependency and a default custom target,
+# built without a prior `lake-manifest.json`: cold build creates the manifest, runs the
+# custom target inline once, and caches the plan immediately; no-op hits the plan cache
+# and still runs the custom target; editing the manifest invalidates the plan.
+mkdir -p "$work/custom/util"
+cp "$work/toml/lean-toolchain" "$work/custom/"
+cat >"$work/custom/util/lakefile.lean" <<'EOF_UTIL'
+import Lake
+open Lake DSL
+
+package util
+
+@[default_target]
+lean_lib Util where
+  roots := #[`Util]
+EOF_UTIL
+echo 'def Util.val : Nat := 7' >"$work/custom/util/Util.lean"
+cat >"$work/custom/lakefile.lean" <<'EOF_APP'
+import Lake
+open Lake DSL
+
+package app
+
+require util from "util"
+
+@[default_target]
+target stamp pkg : System.FilePath := Job.async do
+  let out := pkg.buildDir / "stamp.txt"
+  IO.FS.createDirAll pkg.buildDir
+  let leanVer ← IO.Process.output { cmd := "lean", args := #["--version"] }
+  let noCache := (← IO.getEnv "LAKE_NO_CACHE").getD "<unset>"
+  let prev ← if ← out.pathExists then IO.FS.readFile out else pure ""
+  IO.FS.writeFile out (prev ++ s!"run {Lean.versionString} | {leanVer.stdout.trimAscii.toString} | noCache={noCache}\n")
+  return out
+
+@[default_target]
+lean_lib App where
+  roots := #[`App]
+EOF_APP
+printf 'import Util\ntheorem app_ok : Util.val = 7 := rfl\n' >"$work/custom/App.lean"
+cd "$work/custom"
+expect miss "cold lakefile.lean custom target (no manifest)" --
+test -f lake-manifest.json || { echo "plan-cache: cold custom build wrote no lake-manifest.json" >&2; exit 1; }
+test "$(wc -l < .lake/build/stamp.txt)" = 1 || { cat .lake/build/stamp.txt >&2; echo "plan-cache: cold build must run inline custom target once" >&2; exit 1; }
+expect hit "noop lakefile.lean custom target after manifest creation" --
+test "$(wc -l < .lake/build/stamp.txt)" = 2 || { cat .lake/build/stamp.txt >&2; echo "plan-cache: noop build must run custom target" >&2; exit 1; }
+line1=$(sed -n '1p' .lake/build/stamp.txt)
+line2=$(sed -n '2p' .lake/build/stamp.txt)
+[ "$line1" = "$line2" ] || { printf 'plan-cache: inline vs standalone custom target env differed:\n  1: %s\n  2: %s\n' "$line1" "$line2" >&2; exit 1; }
+want_ver=$( (exec -a lean "$leap" --version) )
+case "$line1" in
+  *" | $want_ver | noCache=<unset>") ;;
+  *) echo "plan-cache: unexpected custom target stamp: $line1 (want lean --version '$want_ver')" >&2; exit 1 ;;
+esac
+printf '\n' >> lake-manifest.json
+expect miss "edited lake-manifest.json invalidates cached plan" --
+test "$(wc -l < .lake/build/stamp.txt)" = 3 || { cat .lake/build/stamp.txt >&2; echo "plan-cache: rebuild after manifest edit must run inline custom target once" >&2; exit 1; }
 [ "$fails" = 0 ] || { echo "plan-cache: $fails failed" >&2; exit 1; }
 echo "plan-cache: pass"

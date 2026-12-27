@@ -57,10 +57,9 @@ enum LRes {
 pub(crate) struct CommandElabSnapshot {
     command: super::CommandState,
     env: EnvSaved,
-    parser_scopes: usize,
+    environment_scopes: super::environment_scopes::EnvironmentScopes,
     command_aux_name_idx: usize,
     module_records_len: usize,
-    new_namespaces: Vec<Name>,
     refused_consts: Vec<Name>,
 }
 
@@ -102,11 +101,14 @@ pub(super) struct EnvSaved {
     implemented_by: usize,
     marked_meta: usize,
     effects: (usize, usize, usize, usize),
+    syntax: super::local_entries::SyntaxMark,
     realized: usize,
     replayed: usize,
     eqn_thm_owner: super::PersistentMap<Name, Name>,
     main_projections: super::PersistentSet<Name>,
     mod_uses: super::command_state::ModUses,
+    file_namespaces: super::command_state::LayeredNameSet,
+    extern_decls: super::command_state::LayeredNameSet,
 }
 
 /// An overloaded alternative's state (Lean's `observing`): its metavariable assignments, pending problems, level
@@ -167,6 +169,66 @@ pub(crate) struct TaskTerm {
     /// The command's asynchronous realizations its frontend linters find (`Elab::linter_realized`): a linter's snapshot
     /// task, which runs after the command, keeps the set of the linters' run that forked it.
     linter_realized: rustc_hash::FxHashSet<Name>,
+    /// The auxiliary declarations, lemmas and matchers of the running declaration as the task has them: those there
+    /// were when it was created, and its own.
+    module_marks: super::ModuleMarks,
+    aux_decls: super::ModuleList<super::decl::AuxDecl>,
+    module_aux_lemmas: super::ModuleCache<super::AuxLemma>,
+    module_matchers: super::ModuleCache<super::matcher::ModuleMatcher>,
+    command_aux_commits: Vec<super::CommandAuxCommit>,
+    /// The names that a declaration in the task and what it makes get.
+    decl_name: Name,
+    decl_short: Name,
+    aux_name_base: Name,
+    aux_name_idx: usize,
+    aux_name_parents: Vec<usize>,
+    scope_level_names: Vec<Name>,
+    extra_level_names: Vec<Name>,
+    section_fvars: Vec<(Name, Expr)>,
+    aux_rec_decls: std::rc::Rc<Vec<(u32, Name)>>,
+    /// The namespace and `open`s that names resolve in, and whether the section is noncomputable.
+    names: (Name, std::sync::Arc<Vec<super::OpenDecl>>, bool),
+}
+
+/// The auxiliary declarations, lemmas and matchers that tasks of the running declaration made and an environment of
+/// Lean's has. Any number of tasks can go on in such an environment, so each takes a copy (`Elab::take_task_made`), and
+/// the first one to publish a declaration does it for all (`Elab::drain_aux_decls`).
+#[derive(Default)]
+pub(crate) struct TaskMade {
+    decls: Vec<super::decl::AuxDecl>,
+    lemmas: Vec<super::AuxLemma>,
+    matchers: Vec<super::matcher::ModuleMatcher>,
+    /// Which installation of its name each of their constants is, none for a realization that no environment of Lean's
+    /// has. A name can be declared again once an environment that had it is gone.
+    installations: rustc_hash::FxHashMap<Name, Option<Installation>>,
+    /// Those of the declarations that are the module's constants now.
+    published: rustc_hash::FxHashSet<Name>,
+}
+
+/// The identity of a constant's installation (`env::installation`).
+pub(crate) type Installation = std::sync::Arc<()>;
+
+impl TaskMade {
+    pub(crate) fn is_empty(&self) -> bool { self.decls.is_empty() && self.lemmas.is_empty() && self.matchers.is_empty() }
+
+    pub(crate) fn clear(&mut self) { *self = Self::default(); }
+
+    pub(crate) fn installations(&self) -> impl Iterator<Item = (Name, &Option<Installation>)> { self.installations.iter().map(|(&n, i)| (n, i)) }
+
+    /// The constants `names` left the module's environment: one of them that comes back is published again.
+    pub(crate) fn unpublish(&mut self, names: &[Name]) {
+        if self.published.is_empty() { return; }
+        for n in names { self.published.remove(n); }
+    }
+
+    /// Drop what the constant `n` is, which left the module.
+    pub(crate) fn forget(&mut self, n: Name) {
+        self.decls.retain(|d| d.name != n);
+        self.lemmas.retain(|l| l.name != n);
+        self.matchers.retain(|m| m.name != n);
+        self.installations.remove(&n);
+        self.published.remove(&n);
+    }
 }
 
 /// What an elaboration added to the environment since a saved state: the state after it and the logs' entries since,
@@ -183,13 +245,16 @@ pub(super) struct EnvForward {
     compile_queue: Vec<super::CompileGroup>,
     inline_marks: Vec<(Name, u8, bool)>,
     implemented_by: Vec<(Name, Name)>,
-    marked_meta: Vec<Name>,
+    marked_meta: super::local_entries::LocalEntries<Name>,
     effects: (Vec<crate::env::Const>, super::command::TaggedEntries, Vec<super::command::ParserEffect>, Vec<(super::command::HandlerCommand, super::command::HandlerScope)>),
+    syntax: (Vec<super::command::ParserEffect>, super::environment_scopes::ScopeChanges),
     realized: Vec<super::RealizationUndo>,
     realized_now: Vec<(Name, bool, bool)>,
     replayed: Vec<Name>,
     branch_decls: Vec<Name>,
     registrations: Vec<super::decl::AuxRestore>,
+    /// The constants of the effects that ended tasks made ([`TaskMade::published`]).
+    published: Vec<Name>,
 }
 
 struct AppState {
@@ -298,11 +363,14 @@ impl<C: Core> Elab<C> {
             implemented_by: self.implemented_by.len(),
             marked_meta: self.command.marked_meta.len(),
             effects: (self.effects.consts.len(), self.effects.entries.len(), self.effects.parser.len(), self.effects.commands.len()),
+            syntax: self.syntax_mark(),
             realized: self.realized_undo.len(),
             replayed: self.replayed.len(),
             eqn_thm_owner: self.command.eqn_thm_owner.clone(),
             main_projections: self.command.main_projections.clone(),
             mod_uses: self.command.mod_uses.clone(),
+            file_namespaces: self.command.file_namespaces.clone(),
+            extern_decls: self.command.extern_decls.clone(),
         }
     }
     /// What was added to the environment since `base`, to replay with [`Self::replay_env`].
@@ -346,11 +414,13 @@ impl<C: Core> Elab<C> {
                 self.effects.parser[base.effects.2.min(self.effects.parser.len())..].to_vec(),
                 self.effects.commands[base.effects.3..].to_vec(),
             ),
+            syntax: self.syntax_since(base.syntax),
             realized,
             realized_now,
             replayed: self.replayed[base.replayed.min(self.replayed.len())..].to_vec(),
             branch_decls,
             registrations: self.aux_registrations(base.aux_restore),
+            published: self.effects.consts[base.effects.0..].iter().map(|c| c.name).filter(|n| self.task_made.published.contains(n)).collect(),
         }
     }
     /// Replay `f` onto the state it was taken from (Lean's `SavedState.restore` of an observed alternative).
@@ -374,6 +444,7 @@ impl<C: Core> Elab<C> {
         self.new_entries.extend_tagged(&f.entries);
         self.command.marked_meta.extend(&f.marked_meta);
         self.effects.consts.extend(f.effects.0.iter().cloned());
+        self.task_made.published.extend(f.published.iter().copied());
         self.effects.entries.extend_tagged(&f.effects.1);
         self.effects.parser.extend(f.effects.2.iter().cloned());
         self.effects.commands.extend(f.effects.3.iter().cloned());
@@ -388,6 +459,8 @@ impl<C: Core> Elab<C> {
         self.command.eqn_thm_owner = f.after.eqn_thm_owner.clone();
         self.command.main_projections = f.after.main_projections.clone();
         self.command.mod_uses = f.after.mod_uses.clone();
+        self.command.file_namespaces = f.after.file_namespaces.clone();
+        self.command.extern_decls = f.after.extern_decls.clone();
         self.restore_hint_scopes(&f.after);
         self.new_entries.restore_visibility(&f.after.layers.0);
         self.effects.entries.restore_visibility(&f.after.layers.1);
@@ -401,6 +474,8 @@ impl<C: Core> Elab<C> {
         self.restore_aux_registrations(f.registrations.clone());
         super::lean_meta::restore_environment::<C>(&f.after.lean_environment, true);
         debug_assert_eq!(aux, self.m.aux_len(), "the replayed auxiliary declarations are the state's");
+        // The parsers are made of the constants restored.
+        self.resume_syntax(&f.syntax);
     }
 
     fn restore_hint_scopes(&mut self, saved: &EnvSaved) {
@@ -443,6 +518,8 @@ impl<C: Core> Elab<C> {
         self.command.eqn_thm_owner = s.eqn_thm_owner.clone();
         self.command.main_projections = s.main_projections.clone();
         self.command.mod_uses = s.mod_uses.clone();
+        self.command.file_namespaces = s.file_namespaces.clone();
+        self.command.extern_decls = s.extern_decls.clone();
         self.command.marked_meta.truncate(s.marked_meta);
         let mut undone = Vec::new();
         while self.realized_undo.len() > s.realized {
@@ -472,6 +549,10 @@ impl<C: Core> Elab<C> {
         for &name in &dropped_aux {
             self.branch_decls.remove(&name);
         }
+        let left = self.effects.consts.get(s.effects.0..).unwrap_or_default().iter().map(|c| c.name);
+        let left: Vec<Name> = left.chain(dropped_aux.iter().copied()).collect();
+        self.note_code_left(&left);
+        self.task_made.unpublish(&left);
         self.truncate_module_lists(s.aux_decls, s.aux_lemmas, s.matchers);
         if !dropped_aux.is_empty() {
             self.m.retract_pending_decide(&dropped_aux);
@@ -489,6 +570,7 @@ impl<C: Core> Elab<C> {
         self.effects.consts.truncate(s.effects.0);
         self.effects.entries.truncate(s.effects.1);
         self.effects.parser.truncate(s.effects.2);
+        self.restore_syntax(s.syntax);
         self.effects.commands.truncate(s.effects.3);
         self.replayed.truncate(s.replayed);
         let aux = self.m.aux_len();
@@ -507,19 +589,18 @@ impl<C: Core> Elab<C> {
         CommandElabSnapshot {
             command: self.command.clone(),
             env: self.save_env(),
-            parser_scopes: self.parser_scopes,
+            environment_scopes: self.environment_scopes.clone(),
             command_aux_name_idx: self.command_aux_name_idx,
             module_records_len: self.module_records.len(),
-            new_namespaces: self.new_namespaces.clone(),
             refused_consts: self.refused_consts.clone(),
         }
     }
 
     pub(crate) fn restore_command_snapshot(&mut self, s: &CommandElabSnapshot) {
-        self.parser_scopes = s.parser_scopes;
+        self.environment_scopes.clone_from(&s.environment_scopes);
+        self.note_command_left();
         self.command_aux_name_idx = s.command_aux_name_idx;
         self.module_records.truncate(s.module_records_len);
-        self.new_namespaces = s.new_namespaces.clone();
         self.clear_command_tasks();
         self.refused_consts = s.refused_consts.clone();
 
@@ -538,8 +619,7 @@ impl<C: Core> Elab<C> {
 
         // Clear caches that depend on command-local declarations or macros.
         self.deprecated_syntax = None;
-        self.lean_handlers.clear();
-        self.macro_candidates_of.clear();
+        self.invalidate_tactic_handlers();
         self.extra_mod_uses_of.clear();
         self.simp_const_thms.clear();
         self.simp_const_thms_decl.clear();
@@ -800,7 +880,23 @@ impl<C: Core> Elab<C> {
 
     /// The term state of a task that starts now: the running task's, without the messages its calls logged.
     pub(crate) fn new_task_term(&self) -> TaskTerm {
+        let module_marks = super::ModuleMarks::default();
         TaskTerm {
+            aux_decls: self.aux_decls.fork(&module_marks),
+            module_aux_lemmas: self.module_aux_lemmas.fork(&module_marks),
+            module_matchers: self.module_matchers.fork(&module_marks),
+            module_marks,
+            command_aux_commits: Vec::new(),
+            decl_name: self.decl_name,
+            decl_short: self.decl_short,
+            aux_name_base: self.aux_name_base,
+            aux_name_idx: self.aux_name_idx,
+            aux_name_parents: self.aux_name_parents.clone(),
+            scope_level_names: self.scope_level_names.clone(),
+            extra_level_names: self.extra_level_names.clone(),
+            section_fvars: self.section_fvars.clone(),
+            aux_rec_decls: self.aux_rec_decls.clone(),
+            names: (self.command.scope.ns, self.command.scope.opens.clone(), self.command.scope.noncomputable),
             reference: self.reference.clone(),
             messages: Default::default(),
             info: super::info_tree::State { enabled: self.info.enabled, ..Default::default() },
@@ -834,6 +930,78 @@ impl<C: Core> Elab<C> {
         }
     }
 
+    /// The mark of a task that goes on with the lists of `t`, for one that a task of an earlier declaration holds.
+    pub(in crate::elab) fn mark_in_task(t: &TaskTerm) -> super::TaskEntryMark {
+        t.module_marks.mark([t.aux_decls.len(), t.module_aux_lemmas.len(), t.module_matchers.len()])
+    }
+
+    /// Put what a task made since its mark `mark`, now that an environment of Lean's has all of it, where the native work
+    /// that goes on in such an environment finds it, on whichever fibers that is. `made` are their constants.
+    pub(crate) fn leave_task_made(&mut self, mark: [usize; 3], made: Vec<(Name, Option<Installation>)>) {
+        let [decls, lemmas, matchers] = mark;
+        let mut known = rustc_hash::FxHashSet::default();
+        for (n, installation) in made {
+            let same = self.task_made.installations.get(&n).is_some_and(|i| match (i, &installation) {
+                (Some(i), Some(j)) => std::sync::Arc::ptr_eq(i, j),
+                (i, j) => i.is_none() && j.is_none(),
+            });
+            if same { known.insert(n); continue; }
+            self.task_made.forget(n);
+            self.task_made.installations.insert(n, installation);
+        }
+        self.task_made.decls.extend(self.aux_decls.drain_from(decls).filter(|d| !known.contains(&d.name)));
+        self.task_made.lemmas.extend(self.module_aux_lemmas.extract_from(lemmas, |_| true).filter(|l| !known.contains(&l.name)));
+        self.task_made.matchers.extend(self.module_matchers.extract_from(matchers, |_| true).filter(|m| !known.contains(&m.name)));
+    }
+
+    /// Take a copy of those of the entries that tasks left whose constants `sees` holds for, unless the running task has
+    /// it, or the module.
+    pub(crate) fn take_task_made(&mut self, sees: rustc_hash::FxHashSet<Name>) {
+        let made = &self.task_made;
+        let new = |d: &&super::decl::AuxDecl| sees.contains(&d.name) && !made.published.contains(&d.name)
+            && !self.aux_decls.iter().any(|own| own.name == d.name);
+        let decls: Vec<_> = made.decls.iter().filter(new).cloned().collect();
+        self.aux_decls.extend(decls);
+        // The caches are long. What is new of them is at the end.
+        let made = &self.task_made;
+        let mut lemmas: rustc_hash::FxHashSet<Name> = made.lemmas.iter().map(|l| l.name).filter(|n| sees.contains(n)).collect();
+        for own in self.module_aux_lemmas.iter().rev() {
+            if lemmas.is_empty() { break; }
+            lemmas.remove(&own.name);
+        }
+        let mut matchers: rustc_hash::FxHashSet<Name> = made.matchers.iter().map(|m| m.name).filter(|n| sees.contains(n)).collect();
+        for own in self.module_matchers.iter().rev() {
+            if matchers.is_empty() { break; }
+            matchers.remove(&own.name);
+        }
+        self.module_aux_lemmas.extend(made.lemmas.iter().filter(|l| lemmas.contains(&l.name)).copied());
+        self.module_matchers.extend(made.matchers.iter().filter(|m| matchers.contains(&m.name)).copied());
+    }
+
+    /// The auxiliary declarations from position `from` on, to be made the module's constants, without those of an ended
+    /// task that another one has published.
+    pub(super) fn drain_aux_decls(&mut self, from: usize) -> Vec<super::decl::AuxDecl> {
+        let made = &mut self.task_made;
+        self.aux_decls.drain_from(from)
+            .filter(|d| !made.decls.iter().any(|m| m.name == d.name) || made.published.insert(d.name))
+            .collect()
+    }
+
+    /// All auxiliary declarations, to be made the module's constants with a declaration that comes after the first
+    /// `before` of them: those before it and those after it (`Elab::drain_aux_decls`).
+    pub(super) fn drain_aux_decls_around(&mut self, before: usize) -> [Vec<super::decl::AuxDecl>; 2] {
+        let after = self.drain_aux_decls(before.min(self.aux_decls.len()));
+        [self.drain_aux_decls(0), after]
+    }
+
+    /// Name what a task that starts now adds from a child of the running code's name generator
+    /// (`DeclNameGenerator.mkChild`), which goes on past it: tasks made one after the other have different children.
+    pub(crate) fn name_as_child(&mut self, t: &mut TaskTerm) {
+        t.aux_name_parents.push(t.aux_name_idx);
+        t.aux_name_idx = 1;
+        self.aux_name_idx += 1;
+    }
+
     /// Exchange the running task's term state with `t`.
     pub(crate) fn swap_task_term(&mut self, t: &mut TaskTerm) {
         use std::mem::swap;
@@ -841,8 +1009,16 @@ impl<C: Core> Elab<C> {
         fields!(reference, messages, info, traces, pending, level_errors, synth, synth_refs, stuck_tc_mvars, level_names, next_param_idx, mvar_errors,
             may_postpone, err_to_sorry, check_deprecated, tactic_recover, heed_elab_as_elim, depth, discarding_errors,
             term_reader, auto_bound, auto_bound_forbidden, in_pattern, holes_as_synthetic_opaque, ignore_tc_failures,
-            save_rec_app_syntax, suppress_elab_errors, pattern_refinement, linter_realized);
+            save_rec_app_syntax, suppress_elab_errors, pattern_refinement, linter_realized,
+            module_marks, aux_decls, module_aux_lemmas, module_matchers, command_aux_commits,
+            decl_name, decl_short, aux_name_base, aux_name_idx, aux_name_parents, scope_level_names, extra_level_names,
+            section_fvars, aux_rec_decls);
         swap(&mut self.let_recs_to_lift, &mut t.let_recs);
+        // A scope that others share is copied when it is written.
+        let scope = &self.command.scope;
+        if scope.ns != t.names.0 { swap(&mut self.command.scope.ns, &mut t.names.0); }
+        if !std::sync::Arc::ptr_eq(&self.command.scope.opens, &t.names.1) { swap(&mut self.command.scope.opens, &mut t.names.1); }
+        if self.command.scope.noncomputable != t.names.2 { swap(&mut self.command.scope.noncomputable, &mut t.names.2); }
     }
 
     pub(super) fn elab_branch(&self, base: &ElabSaved<C>) -> ElabBranch<C::Snap> {
@@ -1314,7 +1490,7 @@ impl<C: Core> Elab<C> {
         let sub_lead = if off_s == 0 { lead } else { sub_pos };
         let sub_trail = if off_e == raw.len() { trail } else { sub_end };
         let info = crate::syntax::Info::Orig { lead: sub_lead, pos: sub_pos, end: sub_end, trail: sub_trail };
-        Syntax::with_info(crate::syntax::Node::Ident(sub_name, Vec::new()), info)
+        Syntax::with_info(crate::syntax::Node::Ident(sub_name, crate::syntax::IdentMeta::EMPTY), info)
     }
 
     /// `addProjTermInfo`: the projection's field `stx`, as an `identProj` node, elaborated to `e`.
@@ -2566,5 +2742,43 @@ mod replay_tests {
         assert_eq!(el.aux_decls.iter().map(|d| d.name).collect::<Vec<_>>(), vec![after]);
         assert_eq!(el.compile_queue.iter().map(|g| g.names[0]).collect::<Vec<_>>(), vec![after]);
         assert_eq!(el.command_aux_commits.len(), 1);
+    }
+
+    #[test]
+    fn a_replayed_helper_of_a_task_is_still_published() {
+        let mut el = Elab::new(Meta::new(Store::empty(), Env::new(Vec::new()), Default::default()));
+        let prop = el.m.st.prop();
+        let name = el.m.n("task_aux");
+        let initial = el.save_elab();
+        el.push_aux_decl(AuxDecl {
+            name, lparams: vec![], ty: prop, value: prop, kind: AuxKind::Axiom,
+            exported: Exported::AsIs, unsafe_: false, partial: false,
+            check_limit: None, kernel_replacement: None, all: crate::env::Block::Alone,
+        }, None, None);
+        el.leave_task_made([0; 3], vec![(name, None)]);
+        let sees = || std::iter::once(name).collect();
+        let constants = |el: &Elab<Meta>| el.effects.consts.iter().filter(|c| c.name == name).count();
+        el.take_task_made(sees());
+        el.commit_aux_since(0).unwrap();
+        assert_eq!((constants(&el), el.aux_decls.len()), (1, 0));
+
+        // The restore takes the constant back, so that another branch can publish it. The replay has it again.
+        let inside = el.with_saved_tactic_state(&initial, |el| {
+            let left = constants(el);
+            el.take_task_made(sees());
+            (left, el.aux_decls.len())
+        });
+        assert_eq!(inside, (0, 1));
+        assert_eq!((constants(&el), el.aux_decls.len()), (1, 0));
+        el.take_task_made(sees());
+        assert_eq!(el.aux_decls.len(), 0);
+
+        // Without a replay, it is published again, once.
+        el.restore_elab(&initial);
+        el.take_task_made(sees());
+        assert_eq!((constants(&el), el.aux_decls.len()), (0, 1));
+        el.commit_aux_since(0).unwrap();
+        el.take_task_made(sees());
+        assert_eq!((constants(&el), el.aux_decls.len()), (1, 0));
     }
 }

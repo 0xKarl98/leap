@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 use crate::artifact::{Artifact, Hash, Section};
-use crate::build::user_cache::{UserCache, write_ilean_atomic};
 use crate::elab::Elab;
 use crate::elab::lean_meta::{CommandInfo, expr_handle_with_tag, expr_tags};
 use crate::expr::E;
@@ -615,139 +614,19 @@ fn build_ilean_json(
     buf
 }
 
-/// Encode uncompressed `.ilean` v6 JSON bytes into a `Section::Ilean` payload:
-/// `[32-byte BLAKE3 of uncompressed JSON][zstd level-3 frame]`.
-/// Storing the raw-JSON digest in the first 32 bytes lets warm builds check `FileStampStore`
-/// against the on-disk `.ilean` without decompressing.
-pub(crate) fn encode_section(json_bytes: &[u8]) -> (Hash, Vec<u8>) {
-    let raw_hash: Hash = *blake3::hash(json_bytes).as_bytes();
-    let compressed = zstd::encode_all(json_bytes, 3).expect("zstd-compress .ilean section");
-    let mut out = Vec::with_capacity(32 + compressed.len());
-    out.extend_from_slice(&raw_hash);
-    out.extend_from_slice(&compressed);
-    (raw_hash, out)
+/// The `Section::Ilean` of the `.ilean` JSON `json`: a zstd frame of it.
+pub(crate) fn encode_section(json: &[u8]) -> Vec<u8> {
+    zstd::encode_all(json, 3).expect("compress a module's references")
 }
 
-/// The 32-byte BLAKE3 digest of the uncompressed `.ilean` JSON stored at the front of `Section::Ilean`.
-pub(crate) fn section_raw_hash(section: &[u8]) -> Option<Hash> {
-    let head = section.get(..32)?;
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(head);
-    Some(hash)
-}
-
-/// Decode a `Section::Ilean` payload back into `(raw_hash, uncompressed_json)`, checking the raw digest.
-pub(crate) fn decode_section(section: &[u8]) -> Result<(Hash, Vec<u8>), String> {
-    let raw_hash = section_raw_hash(section).ok_or_else(|| "truncated Ilean section".to_string())?;
-    let json = zstd::decode_all(&section[32..]).map_err(|e| format!("corrupt Ilean section: {e}"))?;
-    if blake3::hash(&json).as_bytes() != &raw_hash {
-        return Err("Ilean section raw digest mismatch".into());
-    }
-    Ok((raw_hash, json))
-}
-
-/// Materialize `artifact`'s `Section::Ilean` into `target` if missing or stale on disk, returning the
-/// uncompressed `.ilean` BLAKE3 digest when `Section::Ilean` is present. Skips decompression and disk
-/// writes when `FileStampStore` confirms `target` already matches the 32-byte raw digest. When a
-/// non-stand-in artifact has no `Section::Ilean`, removes any stale `target` on disk.
-pub(crate) fn materialize_from_artifact(
-    artifact: &Artifact,
-    target: &Path,
-    cache: Option<&UserCache>,
-    canon_ws: Option<&Path>,
-) -> Option<Hash> {
-    let Ok(sec) = artifact.section(Section::Ilean) else {
-        if artifact.header.origin != crate::artifact::Origin::StandIn {
-            let _ = std::fs::remove_file(target);
-        }
-        return None;
-    };
-    let Some(raw_hash) = section_raw_hash(sec) else {
-        if artifact.header.origin != crate::artifact::Origin::StandIn {
-            let _ = std::fs::remove_file(target);
-        }
-        return None;
-    };
-    if cache.is_some_and(|c| c.verify_blake3_hash(target, &raw_hash, canon_ws)) {
-        return Some(raw_hash);
-    }
-    let (_, json) = decode_section(sec).ok()?;
-    if write_ilean_atomic(target, &json)
-        && let Some(c) = cache
-    {
-        let _ = c.verify_blake3_hash(target, &raw_hash, canon_ws);
-    }
-    Some(raw_hash)
-}
-
-/// Materialize an `.ilean` directly from uncompressed `json_bytes` (`raw_hash` already computed) into
-/// `target` unless `FileStampStore` confirms `target` already holds `raw_hash`.
-pub(crate) fn materialize_raw(
-    json_bytes: &[u8],
-    raw_hash: &Hash,
-    target: &Path,
-    cache: Option<&UserCache>,
-    canon_ws: Option<&Path>,
-) {
-    if cache.is_some_and(|c| c.verify_blake3_hash(target, raw_hash, canon_ws)) {
-        return;
-    }
-    if write_ilean_atomic(target, json_bytes)
-        && let Some(c) = cache
-    {
-        let _ = c.verify_blake3_hash(target, raw_hash, canon_ws);
-    }
-}
-
-/// Materialize `artifact_hash`'s `Section::Ilean` from `store` into `target` if missing or stale on disk.
-/// When `known_raw_hash` is provided (e.g. from a dependency-set memo), warm files are verified via
-/// `FileStampStore` without opening the `.oleap` artifact; otherwise reads only the header and `Section::Ilean`
-/// via `read_exact_at` (no `mmap`/`munmap` TLB shootdowns across parallel materialization).
-pub(crate) fn materialize_from_store(
-    store: &Path,
-    artifact_hash: &Hash,
-    known_raw_hash: Option<&Hash>,
-    target: &Path,
-    cache: Option<&UserCache>,
-    canon_ws: Option<&Path>,
-) -> Option<Hash> {
-    use std::os::unix::fs::FileExt;
-    if let (Some(raw_hash), Some(c)) = (known_raw_hash, cache)
-        && c.verify_blake3_hash(target, raw_hash, canon_ws)
-    {
-        return Some(*raw_hash);
-    }
-    let path = crate::artifact::path(store, artifact_hash);
-    let (header, directory, file) = Artifact::header_file(&path, artifact_hash).ok()?;
-    let Ok((offset, len, _)) = directory.place(Section::Ilean) else {
-        if header.origin != crate::artifact::Origin::StandIn {
-            let _ = std::fs::remove_file(target);
-        }
-        return None;
-    };
-    if len < 32 {
-        if header.origin != crate::artifact::Origin::StandIn {
-            let _ = std::fs::remove_file(target);
-        }
-        return None;
-    }
-    let mut raw_hash = [0u8; 32];
-    file.read_exact_at(&mut raw_hash, offset as u64).ok()?;
-    if cache.is_some_and(|c| c.verify_blake3_hash(target, &raw_hash, canon_ws)) {
-        return Some(raw_hash);
-    }
-    let mut sec = vec![0u8; len];
-    sec[..32].copy_from_slice(&raw_hash);
-    if len > 32 {
-        file.read_exact_at(&mut sec[32..], (offset + 32) as u64).ok()?;
-    }
-    let (_, json) = decode_section(&sec).ok()?;
-    if write_ilean_atomic(target, &json)
-        && let Some(c) = cache
-    {
-        let _ = c.verify_blake3_hash(target, &raw_hash, canon_ws);
-    }
-    Some(raw_hash)
+/// The `.ilean` JSON of the artifact `hash` in the store `store`: none when the artifact has no such section.
+pub(crate) fn read_section(store: &Path, hash: &Hash) -> Option<Vec<u8>> {
+    let path = crate::artifact::path(store, hash);
+    let (_, directory, file) = Artifact::header_file(&path, hash).ok()?;
+    let (offset, len, _) = directory.place(Section::Ilean).ok()?;
+    let mut section = vec![0; len];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut section, offset as u64).ok()?;
+    zstd::decode_all(&section[..]).ok()
 }
 
 fn write_json_str(out: &mut Vec<u8>, s: &str) {
@@ -847,11 +726,7 @@ mod tests {
         assert!(parsed["decls"].get("App.Dep.unreferenced").is_none());
 
         // Round-trip through the zstd-compressed `Section::Ilean` codec.
-        let (raw_hash, encoded) = encode_section(&bytes);
-        assert_eq!(section_raw_hash(&encoded), Some(raw_hash));
-        let (decoded_hash, decoded_bytes) = decode_section(&encoded).expect("decode Ilean section");
-        assert_eq!(decoded_hash, raw_hash);
-        assert_eq!(decoded_bytes, bytes);
+        assert_eq!(zstd::decode_all(&encode_section(&bytes)[..]).unwrap(), bytes);
 
         // Round-trip through the watchdog's `.ilean` v6 parser.
         let tmp = std::env::temp_dir().join(format!("leap-ilean-test-{}.ilean", std::process::id()));
@@ -859,41 +734,5 @@ mod tests {
         let loaded = crate::lsp::refs::parse_ilean_file(&tmp).expect("watchdog parses emitted ilean");
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded.module, "App.Dep");
-    }
-
-    #[test]
-    fn materialize_removes_stale_ilean_when_built_artifact_lacks_section() {
-        use crate::artifact::{Artifact, Header, Origin, Section};
-        let root = std::env::temp_dir().join(format!("leap-ilean-missing-sec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let store = root.join("store");
-        std::fs::create_dir_all(&store).unwrap();
-        let target = root.join("Mod.ilean");
-
-        let mk_art = |origin: Origin| {
-            let header = Header { module: "Mod".into(), origin, base: [0; 32], direct: Vec::new() };
-            let h = crate::artifact::store(&store, &header, &[], &[(Section::Module, b"m")]).unwrap();
-            let a = Artifact::open(&store, &h).unwrap();
-            (h, a)
-        };
-
-        // Built artifact without `Section::Ilean` removes stale `.ilean` on both materialize paths.
-        let (built_h, built_a) = mk_art(Origin::Built);
-        std::fs::write(&target, b"stale").unwrap();
-        assert!(materialize_from_store(&store, &built_h, None, &target, None, None).is_none());
-        assert!(!target.exists(), "stale .ilean must be removed on Built hit without Section::Ilean");
-        std::fs::write(&target, b"stale").unwrap();
-        assert!(materialize_from_artifact(&built_a, &target, None, None).is_none());
-        assert!(!target.exists(), "stale .ilean must be removed on Built artifact without Section::Ilean");
-
-        // StandIn artifact without `Section::Ilean` leaves stock's `.ilean` untouched.
-        let (standin_h, standin_a) = mk_art(Origin::StandIn);
-        std::fs::write(&target, b"stock").unwrap();
-        assert!(materialize_from_store(&store, &standin_h, None, &target, None, None).is_none());
-        assert_eq!(std::fs::read(&target).unwrap(), b"stock");
-        assert!(materialize_from_artifact(&standin_a, &target, None, None).is_none());
-        assert_eq!(std::fs::read(&target).unwrap(), b"stock");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

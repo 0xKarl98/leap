@@ -704,8 +704,7 @@ fn install_prefetched_artifact_timed(
             // recorded on the worker and is returned by begin_module.
             let _ = meta.with_live_kernel(|kernel| kernel.flush_imports());
         }
-        let (mut added, unsafe_defs): (Vec<_>, Vec<_>) = meta.env.since(&meta.st, first_env).partition(|c| !c.unsafe_);
-        added.extend(unsafe_defs);
+        let added = kernel_order(meta.env.since(&meta.st, first_env), artifact.header.origin);
         let native = cx.artifacts.native(k, meta.modules.as_ref().expect("the build's modules"));
         let provenance = if is_stand_in {
             crate::kernel::worker::Provenance::StandIn
@@ -763,7 +762,7 @@ fn install_prefetched_artifact_timed(
             (Section::Module, artifact.section(Section::Module).unwrap_or_else(|e| panic!("{module}: {e}"))),
             (Section::Kernel, &new_kernel_bytes),
         ];
-        for sec_kind in [Section::Entries, Section::ColdEntries, Section::Ir, Section::Ilean] {
+        for sec_kind in [Section::Entries, Section::ColdEntries, Section::Ir] {
             if let Ok(bytes) = artifact.section(sec_kind) {
                 sections.push((sec_kind, bytes));
             }
@@ -2175,6 +2174,9 @@ impl<'a> Zygote<'a> {
                     for (k, k_hash, art_hash, from_user_cache) in preinstalled {
                         self.cx.artifacts.set_kernel(k, k_hash);
                         self.cx.e.m.ws_kernel_preinstalled.insert(k as u32);
+                        if self.baseline_overrides[k].is_some() {
+                            self.cx.e.m.root_kernels.sources.baseline_overridden.insert(k as u32);
+                        }
                         preinstalled_order.push((k, art_hash, from_user_cache));
                     }
                     let mods: Vec<(u32, String)> = (self.layout.deps..self.layout.names.len())
@@ -2891,6 +2893,7 @@ impl<'a> Zygote<'a> {
                         .flatten();
                     let try_read = |key: &crate::artifact::Hash| -> Option<super::user_cache::CandidateEntry> {
                         let cand = c.cache.read_candidate(key, norm_src, real_src, canon_ws, c.leap_only, pref)?;
+                        if !super::executable::accepts(&layout.names[k], &cand.artifact) { return None; }
                         if reject_stand_in && (cand.from_stand_in || super::user_cache::stand_in_artifact(c.cache, &cand.artifact)) {
                             return None;
                         }
@@ -3029,6 +3032,7 @@ impl<'a> Zygote<'a> {
                     .flatten();
                 let try_lookup = |key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
                     c.cache.lookup_in_precomputed(key, norm_src, real_src, canon_ws, c.leap_only, pref)
+                        .filter(|entry| super::executable::accepts(&layout.names[k], &entry.artifact))
                         .filter(|entry| !(reject_stand_in && super::user_cache::stand_in(c.cache, entry)))
                 };
                 let trans_info = layout.imports[k].iter().map(|(j, flags)| {
@@ -3172,7 +3176,7 @@ impl<'a> Zygote<'a> {
         let mut sections: Vec<(Section, &[u8])> = [Section::Constants, Section::Records, Section::Module]
             .map(|kind| (kind, old.section(kind).unwrap_or_else(|e| panic!("{m}: {e}")))).to_vec();
         sections.push((Section::Kernel, kernel));
-        sections.extend([Section::Entries, Section::ColdEntries, Section::Ir, Section::Ilean].into_iter().filter_map(|kind| Some((kind, old.section(kind).ok()?))));
+        sections.extend([Section::Entries, Section::ColdEntries, Section::Ir].into_iter().filter_map(|kind| Some((kind, old.section(kind).ok()?))));
         let hash = crate::artifact::store_refs(&artifacts.dir, &artifacts.header(k, old.header.origin), &artifacts.manifest_refs(k), &sections)
             .unwrap_or_else(|e| output::fatal(format_args!("store repacked artifact for {m} in {}", artifacts.dir.display()), e));
         Artifact::open(&artifacts.dir, &hash).unwrap_or_else(|e| panic!("{m}: opening repacked artifact: {e}"))
@@ -3287,6 +3291,7 @@ impl<'a> Zygote<'a> {
 
         struct Prepared {
             sock_name: String,
+            worker_pid: u32,
             extra_imports: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
             native: crate::kernel::worker::NativeModule,
             provenance: crate::kernel::worker::Provenance,
@@ -3307,19 +3312,20 @@ impl<'a> Zygote<'a> {
             };
             self.kernels += 1;
             let sock_name = format!("leap-repack-{}-{k}-{}", std::process::id(), self.kernels);
-            let (_ep, frozen_count) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&sock_name, threads))
+            let (ep, frozen_count) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&sock_name, threads))
                 .expect("repack uses live kernel")
                 .unwrap_or_else(|e| panic!("{module}: open kernel repack session: {e}"));
             let extra_imports = self.extra_imports_for(&[k], frozen_count);
-            prepared.push(Prepared { sock_name, extra_imports, native, provenance, skip_indices });
+            prepared.push(Prepared { sock_name, worker_pid: ep.pid(), extra_imports, native, provenance, skip_indices });
         }
 
         let results: Vec<Result<crate::kernel::worker::RepackSession, String>> = if wave.len() == 1 {
             let p = prepared.into_iter().next().unwrap();
-            let bytes = wave[0].prefetched.artifact().section_lazy(Section::Constants)
+            let artifact = wave[0].prefetched.artifact();
+            let bytes = artifact.section_lazy(Section::Constants)
                 .unwrap_or_else(|e| panic!("{}: {e}", self.layout.names[wave[0].k]));
-            let packet = encode_repack_packet(bytes, &p.skip_indices);
-            vec![crate::kernel::worker::BuildKernel::start_repack_session(&p.sock_name, &p.extra_imports, p.native, packet, p.provenance)]
+            let packet = encode_repack_packet(bytes, artifact.header.origin, &p.skip_indices);
+            vec![crate::kernel::worker::BuildKernel::start_repack_session(&p.sock_name, p.worker_pid, &p.extra_imports, p.native, packet, p.provenance)]
         } else {
             let workers = cores.min(8).min(wave.len());
             let mut out: Vec<Option<Result<crate::kernel::worker::RepackSession, String>>> = (0..wave.len()).map(|_| None).collect();
@@ -3339,11 +3345,12 @@ impl<'a> Zygote<'a> {
                             return;
                         }
                         let p = &prep_ref[i];
-                        let bytes = wave_ref[i].prefetched.artifact().section_lazy(Section::Constants)
+                        let artifact = wave_ref[i].prefetched.artifact();
+                        let bytes = artifact.section_lazy(Section::Constants)
                             .unwrap_or_else(|e| panic!("{}: {e}", names_ref[wave_ref[i].k]));
-                        let packet = encode_repack_packet(bytes, &p.skip_indices);
+                        let packet = encode_repack_packet(bytes, artifact.header.origin, &p.skip_indices);
                         let res = crate::kernel::worker::BuildKernel::start_repack_session(
-                            &p.sock_name, &p.extra_imports, p.native.clone(), packet, p.provenance,
+                            &p.sock_name, p.worker_pid, &p.extra_imports, p.native.clone(), packet, p.provenance,
                         );
                         out_mutex.lock().unwrap()[i] = Some(res);
                     }));
@@ -3763,6 +3770,7 @@ impl<'a> Zygote<'a> {
                 }
                 if install == Install::Installed && self.baseline_overrides[k].is_some() {
                     self.cx.artifacts.set_baseline_override(k);
+                    self.cx.e.m.root_kernels.sources.baseline_overridden.insert(k as u32);
                 }
                 if let (Some(old_hash), Some(new_hash)) = (item.hash, repacked) {
                     let _ = self.on_repacked(k, old_hash, new_hash, &item.row);
@@ -5550,7 +5558,17 @@ fn find_adopted_const_indices(
     skip
 }
 
-fn encode_repack_packet(const_bytes: &[u8], skip_indices: &rustc_hash::FxHashSet<u32>) -> Option<Vec<u8>> {
+/// The order in which the kernel gets the declarations of a module, from the order in which its artifact stores them:
+/// the one in which the module's build, or its conversion, submitted them, so that a module that is checked again gets
+/// the same kernel section. A built module's are stored as they were submitted. Stock can export a safe declaration that
+/// a recursive unsafe block refers to between the block's members, so a stand-in's unsafe ones come last.
+pub(super) fn kernel_order<C: std::borrow::Borrow<crate::env::Const>>(stored: impl Iterator<Item = C>, origin: crate::artifact::Origin) -> Vec<C> {
+    let mut consts: Vec<C> = stored.collect();
+    if origin != crate::artifact::Origin::Built { consts.sort_by_key(|c| c.borrow().unsafe_); }
+    consts
+}
+
+fn encode_repack_packet(const_bytes: &[u8], origin: crate::artifact::Origin, skip_indices: &rustc_hash::FxHashSet<u32>) -> Option<Vec<u8>> {
     let sec = super::const_section::ConstSection::parse(const_bytes).expect("parse constants for repack");
     let count = sec.const_count();
     if count == 0 || skip_indices.len() == count {
@@ -5559,27 +5577,20 @@ fn encode_repack_packet(const_bytes: &[u8], skip_indices: &rustc_hash::FxHashSet
     let mut local_st = crate::env::Store::empty();
     let mut memo = super::const_section::DecodeMemo::default();
     let empty_renamed = FxHashMap::default();
-    let mut safe = Vec::with_capacity(count.saturating_sub(skip_indices.len()));
-    let mut unsafe_defs = Vec::new();
+    let mut consts = Vec::with_capacity(count.saturating_sub(skip_indices.len()));
     {
         let mut sink = super::const_section::MutStoreSink { st: &mut local_st, persist: false, renamed: &empty_renamed };
         for i in 0..count {
             if skip_indices.contains(&(i as u32)) {
                 continue;
             }
-            let c = sec.decode_const(i, None, &mut sink, &mut memo);
-            if c.unsafe_ {
-                unsafe_defs.push(c);
-            } else {
-                safe.push(c);
-            }
+            consts.push(sec.decode_const(i, None, &mut sink, &mut memo));
         }
     }
-    safe.extend(unsafe_defs);
-    if safe.is_empty() {
+    if consts.is_empty() {
         return None;
     }
-    let refs: Vec<&crate::env::Const> = safe.iter().collect();
+    let refs = kernel_order(consts.iter(), origin);
     let empty_env = crate::env::Env::new(Vec::new());
     let (packet, _) = super::write::Writer::transport_ordered_in(&local_st, &empty_env, &refs);
     Some(packet)
@@ -5758,38 +5769,20 @@ pub(super) struct Lane {
     starved: Option<std::time::Instant>,
 }
 
-/// An inotify watch on the checkpoint directory for created claims and published modules.
-struct Watch(fs::File);
+/// A directory watch on the checkpoint directory for created claims and published modules.
+struct Watch(leap_sys::fs::DirWatch);
 
 impl Watch {
     fn new(dir: &Path) -> Self {
-        let file = leap_sys::fs::watch_dir_created(dir)
+        let watch = leap_sys::fs::watch_dir_created(dir)
             .unwrap_or_else(|e| panic!("watch {}: {e}", dir.display()));
-        Watch(file)
+        Watch(watch)
     }
 
     /// Take the events so far, passing `seen` the name of each entry created or moved into the directory; false when
-    /// the kernel dropped some (its queue overflowed), so that only a scan of the directory sees them all.
-    fn drain(&self, mut seen: impl FnMut(&[u8])) -> bool {
-        use std::io::Read;
-        let mut buf = [0u8; 4096];
-        let mut complete = true;
-        loop {
-            let n = match (&self.0).read(&mut buf) {
-                Ok(n) if n > 0 => n,
-                _ => return complete,
-            };
-            let mut at = 0;
-            while at < n {
-                // `struct inotify_event`: wd, mask, cookie, len, then `len` bytes of NUL-padded name.
-                let mask = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap());
-                let len = u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap()) as usize;
-                let name = &buf[at + 16..at + 16 + len];
-                if mask & libc::IN_Q_OVERFLOW != 0 { complete = false; }
-                seen(&name[..name.iter().position(|&b| b == 0).unwrap_or(len)]);
-                at += 16 + len;
-            }
-        }
+    /// names were dropped or unavailable, so that only a scan of the directory sees them all.
+    fn drain(&self, seen: impl FnMut(&[u8])) -> bool {
+        self.0.drain(seen)
     }
 
     /// Block until an event arrives after the last drain, or `timeout` passes.
@@ -6348,6 +6341,7 @@ pub(super) fn precompute_user_cache(
             .flatten();
         let try_read = |key: &crate::artifact::Hash| -> Option<super::user_cache::CandidateEntry> {
             let cand = c.cache.read_candidate(key, norm_src, real_src, &canon_ws, c.leap_only, pref)?;
+            if !super::executable::accepts(&layout.names[k], &cand.artifact) { return None; }
             if reject_stand_in && (cand.from_stand_in || super::user_cache::stand_in_artifact(c.cache, &cand.artifact)) {
                 return None;
             }
@@ -6486,6 +6480,7 @@ pub(super) fn precompute_user_cache(
                     .flatten();
                 let try_lookup = |key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
                     c.cache.lookup_in_precomputed(key, norm_src, real_src, &canon_ws, c.leap_only, pref)
+                        .filter(|entry| super::executable::accepts(&layout.names[k], &entry.artifact))
                         .filter(|entry| !(reject_stand_in && super::user_cache::stand_in(c.cache, entry)))
                 };
                 let trans_info = layout.imports[k].iter().map(|(j, flags)| {
@@ -7150,7 +7145,7 @@ mod tests {
             names: ["Public", "Private", "Client", "Other"].map(String::from).to_vec(),
             imports: vec![vec![], vec![], vec![(1, "a"), (0, "")], vec![]],
             stock: vec![0; 4], files: vec![PathBuf::new(); 4], module: vec![true; 4],
-            unbuildable: Default::default(), sourceless: vec![false; 4], oleans: vec![None; 4], ileans: vec![None; 4],
+            unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; 4], oleans: vec![None; 4],
         };
         let set = super::super::deps::DependencySet { dir: PathBuf::new(), modules: vec![], layers: None, lossy_modules: vec![], reader_lease: None };
         let mut modules = crate::modules::Modules::empty();
@@ -7188,9 +7183,9 @@ mod tests {
             stock: vec![0; 5],
             files: vec![PathBuf::new(); 5],
             module: vec![false; 5],
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; 5],
-            oleans: vec![None; 5], ileans: vec![None; 5],
+            oleans: vec![None; 5],
         };
         let selected = vec![true; 5];
         let held = vec![true, false, false, false, false];
@@ -7477,7 +7472,7 @@ mod tests {
         let stripe = Stripe::lane(dir.clone(), 0, 1);
         let n = 3;
         let layout = Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![Vec::new(); n], stock: vec![usize::MAX; n],
-            files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0, dep_end: 0, unbuildable: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], ileans: vec![None; n] };
+            files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n] };
         let mut lane = Lane::new(&stripe, &layout, &[true; 3], &[false; 3]);
         lane.publish(&stripe, 1, &serde_json::json!({"module": "M1"}));
         assert!(lane.is_published(1));
@@ -7502,7 +7497,7 @@ mod tests {
         let n = 4;
         let layout = Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![vec![], vec![(0, "")], vec![(1, "")], vec![(2, "")]],
             stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0,
-            unbuildable: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], ileans: vec![None; n], dep_end: 0 };
+            unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], dep_end: 0 };
         let row = |m: &str| serde_json::json!({"module": m});
         let writer = Stripe::lane(dir.clone(), 0, 1);
         let reader = Stripe::lane(dir.clone(), 0, 1);
@@ -7596,7 +7591,7 @@ mod tests {
         let n = 2;
         let layout = Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![Vec::new(), vec![(0, "")]],
             stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0,
-            unbuildable: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], ileans: vec![None; n], dep_end: 0 };
+            unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], dep_end: 0 };
         let builder = Stripe::lane(dir.clone(), 0, 2);
         assert!(builder.claim(0));
         builder.publish(0, &serde_json::json!({"module": "M0"}));
@@ -7638,9 +7633,9 @@ mod tests {
             module: vec![false; n],
             deps: 0,
             dep_end: 0,
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; n],
-            oleans: vec![None; n], ileans: vec![None; n],
+            oleans: vec![None; n],
         };
         let empty_set = super::super::deps::DependencySet { dir: dir.clone(), modules: Vec::new(), layers: None, lossy_modules: Vec::new(), reader_lease: None };
         let artifacts = super::super::artifacts::Artifacts::new(store_dir.clone(), &empty_set, &layout, Vec::new(), Default::default());
@@ -7821,9 +7816,9 @@ mod tests {
             module: vec![false; n],
             deps: 1,
             dep_end: 1,
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; n],
-            oleans: vec![None; n], ileans: vec![None; n],
+            oleans: vec![None; n],
         };
         let selected = vec![true; n];
 
@@ -7867,8 +7862,8 @@ mod tests {
         let layout = |module: &[bool], imports: &[&[(usize, &'static str)]]| {
             let n = module.len();
             Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: imports.iter().map(|is| is.to_vec()).collect(), stock: vec![usize::MAX; n],
-                files: vec![PathBuf::new(); n], module: module.to_vec(), deps: 0, dep_end: 0, unbuildable: Default::default(),
-                sourceless: vec![false; n], oleans: vec![None; n], ileans: vec![None; n] }
+                files: vec![PathBuf::new(); n], module: module.to_vec(), deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(),
+                sourceless: vec![false; n], oleans: vec![None; n] }
         };
         let check = |module: &[bool], imports: &[&[(usize, &'static str)]], unpublished: &[usize], expected: &[usize]| {
             let layout = layout(module, imports);
@@ -7920,7 +7915,7 @@ mod tests {
         };
         let hit = |artifact: Hash, from_iface: bool, self_d: SelfDigests| Some(Some(PrecomputedHit {
             entry: super::super::user_cache::Entry { artifact, messages: String::new(), reads: Vec::new(), missing_reads: Vec::new(), stock_files: Vec::new(),
-                path_dependent: false, has_external_abs: false, stand_in: None, self_digests: Some(self_d) },
+                path_dependent: false, has_external_abs: false, stand_in: None, no_interface: false, self_digests: Some(self_d) },
             from_iface, iface_key: None,
             digests: ModuleDigests { self_d, trans_d: TransDigests { pub_hash: [0; 32], meta_hash: [0; 32], all_hash: [0; 32], legacy_hash: [0; 32] } },
         }));
@@ -7933,7 +7928,7 @@ mod tests {
         let resolve = |names: &[&str], imports: Vec<Vec<(usize, &'static str)>>, hits: Vec<Option<Option<PrecomputedHit>>>| {
             let n = names.len();
             let layout = Layout { names: names.iter().map(|m| m.to_string()).collect(), imports, stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n],
-                module: vec![true; n], deps: 0, dep_end: 0, unbuildable: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], ileans: vec![None; n] };
+                module: vec![true; n], deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n] };
             resolve_kernel_baseline_with(&layout, &vec![true; n], &ci, &hits, false, vec![false; n])
         };
         for private in [false, true] {
@@ -8011,9 +8006,9 @@ mod tests {
             module: vec![true; n],
             deps: 0,
             dep_end: 0,
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; n],
-            oleans: vec![None; n], ileans: vec![None; n],
+            oleans: vec![None; n],
         };
         let empty_set = super::super::deps::DependencySet {
             dir: dir.clone(),
@@ -8092,6 +8087,7 @@ mod tests {
                     path_dependent: false,
                     has_external_abs: false,
                     stand_in: None,
+                    no_interface: false,
                     self_digests: Some(self_d),
                 },
                 from_iface,
@@ -8271,9 +8267,9 @@ mod tests {
             stock: vec![usize::MAX; n],
             files: vec![PathBuf::new(); n],
             module: vec![false; n],
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; n],
-            oleans: vec![None; n], ileans: vec![None; n],
+            oleans: vec![None; n],
         };
         let selected = layout.closure(&["SiblingTarget".into()]);
         let mk_entry = |h: crate::artifact::Hash| super::super::user_cache::Entry {
@@ -8285,6 +8281,7 @@ mod tests {
             path_dependent: false,
             has_external_abs: false,
             stand_in: None,
+            no_interface: false,
             self_digests: None,
         };
         let mk_hit = |art| PrecomputedHit {
@@ -8385,9 +8382,9 @@ mod tests {
             module: vec![false; n],
             deps: 0,
             dep_end: 0,
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; n],
-            oleans: vec![None; n], ileans: vec![None; n],
+            oleans: vec![None; n],
         };
         let stripe = Stripe::lane(dir.clone(), 0, 1);
         let mut lane = Lane::new(&stripe, &layout, &[true; 2], &[false; 2]);
@@ -8787,6 +8784,32 @@ mod stand_in_validation_tests {
     }
 
     #[test]
+    fn a_module_checked_again_submits_its_declarations_in_the_order_of_its_first_check() {
+        use crate::artifact::Origin;
+        use crate::env::{Const, Env, Kind, Store};
+        // Unsafe declarations between safe ones, as a structure's `ctorIdx` implementation is, and the order in which
+        // stock exports the independent definitions `u` (unsafe), `a`, `v` (unsafe), `b`.
+        let interleaved = ([("a", false), ("a._impl", true), ("b", false), ("u", true)], [0, 2, 1, 3]);
+        let exported = ([("v", true), ("u", true), ("b", false), ("a", false)], [2, 3, 0, 1]);
+        for ((declarations, safe_first), origin) in [interleaved, exported].into_iter().flat_map(|c| [(c, Origin::Built), (c, Origin::StandIn)]) {
+            let mut st = Store::empty();
+            let ty = st.prop();
+            let consts = declarations.map(|(name, unsafe_)| Const { name: st.names.of(name), lparams: vec![], ty, kind: Kind::Axiom, unsafe_ });
+            let bytes = super::super::const_section::write(&st, &consts.iter().collect::<Vec<_>>(), &Env::new(Vec::new()));
+            let order = if origin == Origin::Built { [0, 1, 2, 3] } else { safe_first };
+            let expected: Vec<&Const> = order.iter().map(|&i| &consts[i]).collect();
+            let names = |cs: &[&Const]| cs.iter().map(|c| st.names.display(c.name)).collect::<Vec<_>>();
+            assert_eq!(names(&kernel_order(consts.iter(), origin)), names(&expected), "{origin:?}");
+            for skipped in [None, Some(2)] {
+                let kept: Vec<&Const> = order.iter().filter(|&&i| Some(i) != skipped).map(|&i| &consts[i]).collect();
+                let skip = skipped.iter().map(|&i| i as u32).collect();
+                let packet = encode_repack_packet(&bytes, origin, &skip).unwrap();
+                assert_eq!(packet, super::super::write::Writer::transport_ordered_in(&st, &Env::new(Vec::new()), &kept).0, "{origin:?} without {skipped:?}");
+            }
+        }
+    }
+
+    #[test]
     fn is_dependency_chain_recognizes_linear_chains_only() {
         // Empty set is not a chain.
         let imports: Vec<Vec<usize>> = vec![vec![], vec![0], vec![1]];
@@ -9041,9 +9064,9 @@ mod stand_in_validation_tests {
             stock: vec![0; 3],
             files: vec![file_a.clone(), file_b.clone(), file_c.clone()],
             module: vec![true; 3],
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; 3],
-            oleans: vec![None; 3], ileans: vec![None; 3],
+            oleans: vec![None; 3],
         };
         let base = [7u8; 32];
         let settings = std::collections::HashMap::new();
@@ -9167,9 +9190,9 @@ mod stand_in_validation_tests {
             stock: vec![0; 2],
             files: vec![file_a.clone(), file_b.clone()],
             module: vec![false; 2],
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; 2],
-            oleans: vec![None; 2], ileans: vec![None; 2],
+            oleans: vec![None; 2],
         };
         let base = [7u8; 32];
         let settings = std::collections::HashMap::new();
@@ -9267,9 +9290,9 @@ mod stand_in_validation_tests {
             stock: vec![0; 8],
             files: vec![PathBuf::new(); 8],
             module: vec![true; 8],
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; 8],
-            oleans: vec![None; 8], ileans: vec![None; 8],
+            oleans: vec![None; 8],
         };
         let set = super::super::deps::DependencySet {
             dir: PathBuf::new(),
@@ -9591,9 +9614,9 @@ mod stand_in_validation_tests {
             module: vec![false; 4],
             deps: 0,
             dep_end: 0,
-            unbuildable: Default::default(),
+            unbuildable: Default::default(), missing: Default::default(),
             sourceless: vec![false; 4],
-            oleans: vec![None; 4], ileans: vec![None; 4],
+            oleans: vec![None; 4],
         };
         let empty_set = super::super::deps::DependencySet { dir: dir.clone(), modules: Vec::new(), layers: None, lossy_modules: Vec::new(), reader_lease: None };
         let mut artifacts = super::super::artifacts::Artifacts::new(dir.clone(), &empty_set, &layout, Vec::new(), Default::default());

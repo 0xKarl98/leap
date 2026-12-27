@@ -70,6 +70,10 @@ fn command() {
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "lean") {
         std::process::exit(cli::lean_main(&args[1..]));
     }
+    // Run as `leanchecker`, verifying `.olean` files and NDJSON exports with Leap's kernel (`build::leanchecker`).
+    if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leanchecker") {
+        std::process::exit(build::leanchecker::main(&args[1..]));
+    }
     let command = args.get(1).map(String::as_str);
     if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker" | "lsp-template")) {
         leap_sys::allocator::configure_build_allocator();
@@ -80,6 +84,14 @@ fn command() {
         Some("lsp-template") => std::process::exit(lsp::template::serve()),
         Some("kernel-worker") => kernel::worker::serve(),
         Some("native-env") => elab::lean_meta::native_env(&args[2..]),
+        Some("executable-abi") => {
+            lean_rt::patches::set_active_version(&args[2]).unwrap_or_else(|e| cli::fail(&e));
+            elab::lean_meta::compare_executable_abi(
+                std::path::Path::new(&args[3]),
+                std::path::Path::new(&args[4]),
+            );
+        }
+        Some("executable-inputs") => cli::executable::check_inputs(std::path::Path::new(&args[2])),
         Some("tactic-dump") => {
             // tactic-dump PROJECT DEPS EXPORT META PARSE OUT MODULE START END [--parser-bootstrap SET] [TRACE…]:
             // MODULE's tactic trace in a build of MODULE and the project modules it imports over the dependency set DEPS.
@@ -91,7 +103,7 @@ fn command() {
             };
             tactic_dump::init(&build::layout::source(p(2), &args[8]), p(7), args[9].parse().expect("START"), args[10].parse().expect("END"), traces);
             let targets = build::Targets { only: args[8..9].to_vec(), parser_bootstrap: bootstrap, lake_workspace: None, toolchain: false,
-                header_references: false, startup_only: false, run_main: None, app_path: None };
+                header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None };
             let (inputs, _) = build::Inputs::parse(&args[2..]);
             build::driver::build(&inputs, p(7), &targets);
         }

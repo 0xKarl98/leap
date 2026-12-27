@@ -32,7 +32,7 @@ fn cmp_copy_rank(names: &crate::name::Names, modules: &Modules, rank: &[u32], a:
 
 /// Among repeated copies of a constant, pick the visible one that stands in `visible`: whole beats axiom,
 /// breaking ties by [`cmp_copy_rank`].
-fn select_visible_copy(
+pub(super) fn select_visible_copy(
     names: &crate::name::Names,
     modules: &Modules,
     visible: &ModuleSet,
@@ -222,23 +222,33 @@ impl Meta {
         Some((i, axiom))
     }
 
+    /// Non-exporting visibility of `n` (Lean's `isExporting == false` and `Kernel.Environment.constants`),
+    /// independent of any enclosing native `View::Public` or `View::Exported` scope.
+    #[inline]
+    pub(crate) fn seen_form_non_exporting<const KERNEL: bool>(&self, n: Name) -> Option<(usize, bool)> {
+        if !KERNEL && !self.exported_lookup && self.view == super::View::Declaration {
+            return self.seen_form::<false>(n);
+        }
+        self.seen_form_non_exporting_slow::<KERNEL>(n)
+    }
+
+    #[inline(never)]
+    fn seen_form_non_exporting_slow<const KERNEL: bool>(&self, n: Name) -> Option<(usize, bool)> {
+        let i = self.env.index_of(n)?;
+        if self.is_kernel_only(i) {
+            return KERNEL.then_some((i, false));
+        }
+        let axiom = match &self.visible_constants {
+            None => false,
+            Some(v) => self.modules.as_ref().expect("modules").seen_as(v, i, || self.env.kind_tag(&self.st, i) == Kind::AXIOM)?,
+        };
+        Some((i, axiom))
+    }
+
     /// Whether constant `n` is visible in the non-exporting environment (`Environment.find?` at import time).
     pub(crate) fn contains_non_exporting(&self, n: Name) -> bool {
-        if self.is_hidden(n) {
-            return false;
-        }
-        if let Some(i) = self.env.index_of(n) {
-            if self.is_kernel_only(i) {
-                return false;
-            }
-            let Some(v) = &self.visible_constants else {
-                return true;
-            };
-            if self.modules.as_ref().expect("modules").seen_as(v, i, || self.env.kind_tag(&self.st, i) == Kind::AXIOM).is_some() {
-                return true;
-            }
-        }
-        self.pending_nested(n, false).is_some()
+        !self.is_hidden(n)
+            && (self.seen_form_non_exporting::<false>(n).is_some() || self.pending_nested(n, false).is_some())
     }
     /// The `i`-th constant, or its axiom form.
     #[inline]
@@ -294,8 +304,7 @@ impl Meta {
     /// Lean's `hasExposedBody`: whether `n` has its value in the current environment's public view.
     pub fn has_exposed_body(&self, n: Name) -> bool {
         if let Some(entry) = self.aux.entry(n) {
-            self.find_aux(entry);
-            return entry.get(self.is_export_module()).is_some_and(|c| c.has_value());
+            return self.find_aux(entry, self.is_export_module()).is_some_and(|c| c.has_value());
         }
         if self.modules.as_ref().is_some_and(|ms| ms.current.is_some_and(|c| !ms.is_module(c))) {
             return self.find(n).is_some_and(|c| c.has_value());
@@ -802,7 +811,7 @@ impl Meta {
         let (names, modules) = (&self.st.names, self.modules.as_ref());
         crate::elab::lean_meta::log_record(|| {
             let modules = modules.expect("log_entry outside a module");
-            names.display(modules.name(modules.current.expect("log_entry outside a module"))).to_string()
+            names.module_text(modules.name(modules.current.expect("log_entry outside a module")))
         }, r, self.record_layer);
         if self.record_layer != crate::record::MODULE_LAYER {
             self.layer_used = true;
@@ -1102,7 +1111,7 @@ impl Meta {
         self.root_kernels.close();
         self.entries_changed();
         let modules = self.modules.as_mut().expect("enter_module without the snapshot's modules");
-        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.display(module)));
+        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.module_text(module)));
         modules.current = Some(m);
         self.kernel_pending.clear();
         let rank = modules.import_rank(m);
@@ -1162,7 +1171,7 @@ impl Meta {
         self.root_kernels.close();
         self.entries_changed();
         let modules = self.modules.as_mut().expect("enter_module_for_stand_in without the snapshot's modules");
-        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.display(module)));
+        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.module_text(module)));
         modules.current = Some(m);
         self.kernel_pending.clear();
         let rank = modules.import_rank(m);
@@ -1231,7 +1240,7 @@ impl Meta {
         self.root_kernels.close();
         self.entries_changed();
         let modules = self.modules.as_mut().expect("enter_module_for_restore without the snapshot's modules");
-        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.display(module)));
+        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.module_text(module)));
         modules.current = Some(m);
         self.import_rank = Default::default();
         self.kernel_pending.clear();
@@ -1373,10 +1382,15 @@ impl Meta {
     /// closure's modules in import order and keeps a copy that subsumes the one before it; the message names the
     /// module whose copy was refused and the module that first declared the name.
     pub fn import_conflict(&self) -> Option<String> {
+        let m = self.modules.as_ref().and_then(|modules| modules.current).expect("import_conflict before enter_module");
+        let (Some(loaded), Some(visible)) = (&self.loaded, &self.visible) else { panic!("import_conflict before enter_module") };
+        self.import_conflict_of(m, loaded, visible, &self.import_rank)
+    }
+
+    /// [`Meta::import_conflict`] of module `m`, which loads `loaded` and sees `visible`, its imports in the order `rank`.
+    pub fn import_conflict_of(&self, m: u32, loaded: &ModuleSet, visible: &ModuleSet, rank: &[u32]) -> Option<String> {
         let modules = self.modules.as_ref().expect("import_conflict without the snapshot's modules");
-        let m = modules.current.expect("import_conflict before enter_module");
-        let visible = self.visible.as_ref().expect("import_conflict before enter_module");
-        let rank = &self.import_rank;
+        let is_prop = |ty: Expr| self.is_prop_cheap_in(m, loaded, visible, ty);
         let mut conflicts = Vec::new();
         let mut check_slots = |name: Name, is: &[u32]| {
             let mut copies: Vec<(u32, u32, &Const, bool, Expr, u32)> = Vec::new();
@@ -1411,11 +1425,11 @@ impl Meta {
                         exact_ty = Some(ty);
                     }
                 }
-                if self.subsumes_typed(c, lossy, ty, kept, kept_lossy, kept_ty) {
+                if self.subsumes_typed(c, lossy, ty, kept, kept_lossy, kept_ty, is_prop) {
                     kept = c;
                     kept_lossy = lossy;
                     kept_ty = ty;
-                } else if !self.subsumes_typed(kept, kept_lossy, kept_ty, c, lossy, ty) {
+                } else if !self.subsumes_typed(kept, kept_lossy, kept_ty, c, lossy, ty, is_prop) {
                     conflicts.push((r, owner, name, first));
                     break;
                 }
@@ -1436,7 +1450,7 @@ impl Meta {
         let (_, owner, name, first) = conflicts.into_iter().min_by_key(|&(r, _, n, _)| (r, self.st.names.display(n)))?;
         let names = &self.st.names;
         Some(format!("import {} failed, environment already contains '{}' from {}",
-            names.display(modules.name(owner)), names.display(name), names.display(modules.name(first))))
+            names.module_text(modules.name(owner)), names.display(name), names.module_text(modules.name(first))))
     }
 
     /// Lean's `subsumesInfo`: whether importing `a` over `b`, of one name, keeps `a` without a conflict. The types
@@ -1446,10 +1460,12 @@ impl Meta {
     fn subsumes(&self, a: &Const, a_owner: Option<u32>, b: &Const, b_owner: Option<u32>) -> bool {
         let a_lossy = self.modules.as_ref().is_some_and(|ms| a_owner.is_some_and(|m| ms.is_lossy(m)));
         let b_lossy = self.modules.as_ref().is_some_and(|ms| b_owner.is_some_and(|m| ms.is_lossy(m)));
-        self.subsumes_typed(a, a_lossy, a.ty, b, b_lossy, b.ty)
+        self.subsumes_typed(a, a_lossy, a.ty, b, b_lossy, b.ty, |_| panic!("the tests compare theorems"))
     }
 
-    fn subsumes_typed(&self, a: &Const, a_lossy: bool, a_ty: Expr, b: &Const, b_lossy: bool, b_ty: Expr) -> bool {
+    /// With `is_prop`, `isPropCheap` in the environment of the import.
+    #[allow(clippy::too_many_arguments)]
+    fn subsumes_typed(&self, a: &Const, a_lossy: bool, a_ty: Expr, b: &Const, b_lossy: bool, b_ty: Expr, is_prop: impl Fn(Expr) -> bool) -> bool {
         let ty_eq = if a_lossy || b_lossy {
             alpha_eq(&self.st, a_ty, b_ty, &mut Default::default())
         } else {
@@ -1458,34 +1474,21 @@ impl Meta {
         a.name == b.name && a.lparams == b.lparams && ty_eq && match (&a.kind, &b.kind) {
             (Kind::Thm { .. }, Kind::Thm { .. }) => a.all() == b.all(),
             (Kind::Thm { .. }, Kind::Axiom) => a.all() == [b.name] && !b.unsafe_,
-            (Kind::Axiom, Kind::Axiom) => a.unsafe_ == b.unsafe_ && self.is_prop_cheap(a_ty),
+            (Kind::Axiom, Kind::Axiom) => a.unsafe_ == b.unsafe_ && is_prop(a_ty),
             _ => false,
         }
     }
 
     /// Lean's `isPropCheap`: whether `ty` is `∀ ..., p xs...` where `p`'s type is `∀ args..., Prop` with as many `args`
-    /// as `xs`.
-    fn is_prop_cheap(&self, ty: Expr) -> bool {
-        if let (Some(ms), Some(loaded), Some(visible)) = (&self.modules, &self.loaded, &self.visible)
-            && let Some(m) = ms.current
-        {
-            return self.is_prop_cheap_in(m, loaded, visible, ty);
-        }
-        self.is_prop_cheap_with(ty, |n| self.env.get(&self.st, n))
-    }
-
-    fn is_prop_cheap_in(&self, m: u32, loaded: &ModuleSet, visible: &ModuleSet, ty: Expr) -> bool {
-        self.is_prop_cheap_with(ty, |n| self.loaded_copy_in(m, loaded, visible, n).map(|i| self.env.at(&self.st, i)))
-    }
-
-    fn is_prop_cheap_with<'a>(&'a self, mut ty: Expr, lookup: impl Fn(Name) -> Option<&'a Const>) -> bool {
+    /// as `xs`, for module `m`, which loads `loaded` and sees `visible`.
+    fn is_prop_cheap_in(&self, m: u32, loaded: &ModuleSet, visible: &ModuleSet, mut ty: Expr) -> bool {
         use crate::expr::E;
         while let E::Pi(_, _, _, body) = self.st.get(ty) { ty = body; }
         let mut args = 0;
         while let E::App(f, _) = self.st.get(ty) { ty = f; args += 1; }
         let E::Const(n, _) = self.st.get(ty) else { return false };
-        let Some(decl) = lookup(n) else { return false };
-        let mut p = decl.ty;
+        let Some(i) = self.loaded_copy_in(m, loaded, visible, n) else { return false };
+        let mut p = self.env.at(&self.st, i).ty;
         for _ in 0..args {
             let E::Pi(_, _, _, body) = self.st.get(p) else { return false };
             p = body;

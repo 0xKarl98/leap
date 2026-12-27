@@ -14,21 +14,26 @@ mod completion;
 pub mod driver;
 pub mod equiv;
 pub(crate) mod export;
+pub(crate) mod executable;
+pub(crate) mod found;
 #[cfg(test)]
 mod format_fixtures;
 pub(crate) mod ilean;
 pub(crate) mod interface;
 pub mod layout;
+pub mod leanchecker;
 pub(crate) mod lsp_env;
 pub(crate) mod module_data;
 pub(crate) mod memory;
 mod options;
 pub(crate) mod output;
 pub(crate) mod startup_files;
+pub(crate) mod lean_path;
 pub(crate) mod plan;
 pub(crate) mod par;
 pub(crate) mod partial;
 pub(crate) mod plan_cache;
+pub(crate) mod program_streams;
 pub(crate) mod recovery;
 pub(crate) mod slim_image;
 pub(crate) mod toml_parse;
@@ -111,7 +116,7 @@ impl Inputs {
 }
 
 /// What follows a build's OUT argument: `--parser-bootstrap SET`, `--lake-workspace DIR`, `--toolchain`,
-/// `--header-references`, `--startup-only`, the modules to build, `--app-path FILE`, and last `--run-main ARG…`.
+/// `--header-references`, `--startup-only`, `--lean-file FILE`, the modules to build, `--app-path FILE`, and last `--run-main ARG…`.
 pub struct Targets<'a> {
     pub only: Vec<String>,
     /// The artifact set used to bootstrap the parser for a build of Lean core.
@@ -134,10 +139,12 @@ pub struct Targets<'a> {
     /// `--app-path FILE`: the program `--run-main` runs is the executable FILE (`IO.appPath`), not a script that runs
     /// this build again.
     pub app_path: Option<&'a std::path::Path>,
+    /// `--lean-file FILE`: the source FILE is one that `lean` checks ([`user_cache::UserCache::for_lean_file`]).
+    pub lean_file: Option<&'a std::path::Path>,
 }
 
 pub fn targets(rest: &[String]) -> Targets<'_> {
-    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None };
+    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None };
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -147,6 +154,7 @@ pub fn targets(rest: &[String]) -> Targets<'_> {
             "--header-references" => { t.header_references = true; i += 1; }
             "--startup-only" => { t.startup_only = true; i += 1; }
             "--app-path" => { t.app_path = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
+            "--lean-file" => { t.lean_file = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
             "--targets-file" => {
                 let text = std::fs::read_to_string(&rest[i + 1])
                     .unwrap_or_else(|e| panic!("{}: {e}", rest[i + 1]));

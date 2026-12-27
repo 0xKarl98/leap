@@ -11,8 +11,9 @@
 use std::{io::{self, Write}, path::{Path, PathBuf}};
 
 const MAGIC: &[u8; 8] = b"leapmod\0";
-/// The layout of the container and of every section's encoding.
-const VERSION: u32 = 5;
+/// The version of the container and of every section's encoding. Raised also where an artifact written before must not be
+/// read although its layout is the same, since a reader refuses every file of another version.
+const VERSION: u32 = 7;
 /// The Lean version (`leap/lean-meta/lean-toolchain`), NUL-padded.
 const LEAN: &[u8; 32] = &{
     let (v, mut a, mut i) = (env!("LEAN_VERSION").as_bytes(), [0u8; 32], 0);
@@ -35,7 +36,7 @@ pub type Hash = [u8; 32];
 /// are the artifacts' format: a change that keeps the bytes keeps it, one that changes them makes every dependency set
 /// of the old format unreadable (`bench/artifact-format.py`).
 pub const FORMAT: [(&str, &str); 6] = [
-    ("container", "320db379ad0cca18f3f0610e8f1c49c2fd9f17c0fa2ec2aae3a57c318405eb65"),
+    ("container", "133370b9c7d21e07b2ec79cd415f4696acb10a39b114f90621f9b0a20b0c0fc5"),
     ("entries", "7d1751a009f297ede637ebe0e726325306d0dbe338a5971388d6815ccd03f917"),
     ("constants", "e7308e45322134fd0d0abaa24f05c8ce169a811ac3c9c531e708da1ec3d12542"),
     ("records", "c5bbd43c92d5b90603275ead7d0da0c92c7c900e7c28e3147984fca24d47e837"),
@@ -58,7 +59,7 @@ fn format_digest() -> blake3::Hash {
 
 /// `bench/artifact-format.py` reads this digest to compare revisions without running BLAKE3.
 /// A test checks it against [`format_digest`].
-pub const FORMAT_DIGEST: &str = "bf66e0a5c80e2f85e94806943477b0f09eed9f750556581467fefd6d565533d4";
+pub const FORMAT_DIGEST: &str = "3a3678012fa81aa71ab6d0fdf028e9644c5e72711a069ad0c99cd9f5061491df";
 
 /// The toolchain identity every kernel section of the build names and every dependency set records: its format's
 /// digest, on x86-64; on another architecture that digest with the architecture's name, so that no artifact, set or
@@ -104,18 +105,17 @@ pub enum Section {
     States = 7,
     /// The compacted region of cold compiler and LSP/documentation extension entries (`.olean` parts, page-aligned so it maps lazily).
     ColdEntries = 8,
-    /// The module's `.ilean` v6 index: 32-byte BLAKE3 of the uncompressed JSON followed by zstd-compressed JSON.
-    Ilean = 9,
+    /// The module's references for the language server: the JSON of Lean's `.ilean` file, compressed (`build::ilean`).
+    Ilean = 10,
 }
 
-/// The order of an artifact's sections in its file: what an importing build reads (and the module's `.ilean` index, so
-/// partial-artifact prefix packs carry it on first download), then the Constants section, whose theorem-proof nodes end
-/// it, then the Kernel and ColdEntries sections. A prefix of the file ending at the first proof node thus holds
-/// everything an importing build reads plus `.ilean`, without proofs, the kernel's declarations and cold entries
-/// (`build::dependency_cache`'s deferred tier).
+/// The order of an artifact's sections in its file: what an importing build reads, then the Constants section, whose
+/// theorem-proof nodes end it, then the Kernel, ColdEntries and Ilean sections. A prefix of the file ending at the first
+/// proof node thus holds everything an importing build reads but proofs, the kernel's declarations, cold entries and
+/// references (`build::dependency_cache`'s deferred tier).
 const FILE_ORDER: [Section; 9] = [
-    Section::Records, Section::Module, Section::Entries, Section::Ir, Section::States, Section::Ilean,
-    Section::Constants, Section::Kernel, Section::ColdEntries,
+    Section::Records, Section::Module, Section::Entries, Section::Ir, Section::States,
+    Section::Constants, Section::Kernel, Section::ColdEntries, Section::Ilean,
 ];
 
 /// Where `section` lies in [`FILE_ORDER`].
@@ -135,6 +135,9 @@ const SECTIONS: [Section; 9] = [
     Section::Ir, Section::States, Section::ColdEntries, Section::Ilean,
 ];
 
+/// One more than the largest code of a section.
+const SECTION_CODES: usize = Section::Ilean as usize + 1;
+
 impl Section {
     #[inline]
     fn of(code: u32) -> Option<Section> {
@@ -147,7 +150,7 @@ impl Section {
             6 => Some(Section::Ir),
             7 => Some(Section::States),
             8 => Some(Section::ColdEntries),
-            9 => Some(Section::Ilean),
+            10 => Some(Section::Ilean),
             _ => None,
         }
     }
@@ -470,7 +473,7 @@ pub struct Directory {
     entries: Vec<Entry>,
     /// 1-based index into `entries` by `Section as usize` (`0` = absent), for O(1) section lookup.
     #[serde(skip)]
-    section_idx: [u8; SECTIONS.len() + 1],
+    section_idx: [u8; SECTION_CODES],
 }
 
 impl<'de> serde::Deserialize<'de> for Directory {
@@ -488,7 +491,7 @@ impl<'de> serde::Deserialize<'de> for Directory {
 
 impl Directory {
     fn new(manifest_at: usize, header_len: usize, entries: Vec<Entry>) -> Self {
-        let mut section_idx = [0u8; SECTIONS.len() + 1];
+        let mut section_idx = [0u8; SECTION_CODES];
         for (i, e) in entries.iter().enumerate() {
             let slot = &mut section_idx[e.section as usize];
             if *slot == 0 && i < u8::MAX as usize {
@@ -500,7 +503,7 @@ impl Directory {
 
     pub fn clear(&mut self) {
         self.entries = Vec::new();
-        self.section_idx = [0; SECTIONS.len() + 1];
+        self.section_idx = [0; SECTION_CODES];
     }
 
     pub fn encode_flat(&self, out: &mut Vec<u8>) {
@@ -514,6 +517,14 @@ impl Directory {
             out.extend_from_slice(&(e.len as u64).to_le_bytes());
             out.extend_from_slice(&e.hash);
         }
+    }
+
+    /// `cur` past a directory that [`Directory::encode_flat`] wrote, if [`Directory::decode_flat`] reads it.
+    pub fn skip_flat(cur: &mut &[u8]) -> Option<()> {
+        let (sections, rest) = cur.get(17..)?.split_at_checked(*cur.get(16)? as usize * 49)?;
+        for section in sections.chunks_exact(49) { Section::of(section[0] as u32)?; }
+        *cur = rest;
+        Some(())
     }
 
     pub fn decode_flat(cur: &mut &[u8]) -> Option<Self> {
@@ -1015,20 +1026,9 @@ impl Artifact {
         if needle.is_empty() {
             return Ok(false);
         }
-        Ok(self.directory.entries.iter().any(|e| contains_bytes(&self.map[e.offset..e.offset + e.len], needle)))
+        let finder = memchr::memmem::Finder::new(needle);
+        Ok(self.directory.entries.iter().any(|e| finder.find(&self.map[e.offset..e.offset + e.len]).is_some()))
     }
-}
-
-fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else { return false };
-    while let Some(i) = haystack.iter().position(|&b| b == first) {
-        let after = &haystack[i + 1..];
-        if after.starts_with(rest) {
-            return true;
-        }
-        haystack = after;
-    }
-    false
 }
 
 impl Directory {
@@ -1215,25 +1215,19 @@ mod tests {
         assert_ne!(h, other_import);
     }
 
-    /// A partial artifact's prefix reads back as one only cut within its Constants section, with Ilean before
-    /// Constants (present in the prefix) and the Kernel and ColdEntries sections after.
+    /// A partial artifact's prefix reads back as one only cut within its Constants section, the Kernel, ColdEntries and
+    /// Ilean sections after.
     #[test]
     fn a_prefix_reads_back_cut_in_its_constants_section() {
-        let sections: [(Section, &[u8]); 5] = [
-            (Section::Records, b"records"),
-            (Section::Ilean, b"ilean-prefix-payload"),
-            (Section::Constants, &[5; 300]),
-            (Section::Kernel, b"kernel"),
-            (Section::ColdEntries, &[6; 5000]),
-        ];
+        let sections: [(Section, &[u8]); 5] = [(Section::Ilean, b"references"), (Section::Records, b"records"),
+            (Section::Constants, &[5; 300]), (Section::Kernel, b"kernel"), (Section::ColdEntries, &[6; 5000])];
         let (bytes, _) = encode(&header(), &manifest(), &sections);
         let (_, _, entries, _) = Artifact::read_header(&bytes, &bytes, 0, Extent::Whole(bytes.len())).unwrap();
         let at = |s| entries.iter().find(|e: &&Entry| e.section == s).unwrap().offset;
-        assert!(at(Section::Ilean) < at(Section::Constants), "Ilean must precede Constants in FILE_ORDER");
         let cut = |n: usize| Artifact::read_header(&bytes[..n], &bytes[..n], 0, Extent::Cut(n));
         assert!(cut(at(Section::Constants) + 100).is_ok());
         assert!(cut(at(Section::Constants) + 300).is_ok());
-        for n in [at(Section::Constants), at(Section::Records) + 3, at(Section::Ilean) + 4, at(Section::Kernel) + 2, at(Section::ColdEntries) + 10] {
+        for n in [at(Section::Constants), at(Section::Records) + 3, at(Section::Kernel) + 2, at(Section::ColdEntries) + 10, at(Section::Ilean) + 4] {
             assert!(cut(n).is_err(), "cut at {n}");
         }
         assert!(Artifact::read_header(&bytes[..at(Section::Constants) + 100], &bytes, 0, Extent::Whole(at(Section::Constants) + 100)).is_err());
@@ -1380,12 +1374,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let sections: [(Section, &[u8]); 2] = [
             (Section::Module, b"{\"module\":\"A.B\"}"),
-            (Section::Constants, b"prefix /checkout-a/Src/Foo.lean suffix"),
+            (Section::Constants, b"\xffprefix /checkout-a/Src/Foo.lean suffix\x00"),
         ];
         let hash = store(&dir, &header(), &manifest(), &sections).unwrap();
         let a = Artifact::open(&dir, &hash).unwrap();
         assert!(a.contains_bytes(b"/checkout-a/Src/Foo.lean").unwrap());
         assert!(!a.contains_bytes(b"/checkout-b/Src/Foo.lean").unwrap());
+        assert!(a.contains_bytes(b"\xffprefix").unwrap());
+        assert!(a.contains_bytes(b"suffix\x00").unwrap());
+        assert!(!a.contains_bytes(b"}\xffprefix").unwrap());
         assert!(!a.contains_bytes(b"").unwrap());
         assert!(!a.contains_bytes(b"leapmod\0").unwrap(), "must scan section bodies, not container header");
         std::fs::remove_dir_all(&dir).unwrap();
