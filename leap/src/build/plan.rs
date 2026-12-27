@@ -1322,11 +1322,12 @@ pub fn parse_imports(input: &str) -> Result<(bool, Vec<Import>), (usize, String)
 /// Only the explicit `import` statements of a module header (without implicit `Init`), matching
 /// `Lean.Server.collectImports` (`headerToImports headerStx (includeInit := false)`).
 pub fn parse_explicit_imports(input: &str) -> Result<Vec<Import>, (usize, String)> {
-    parse_header_with_init(input, false, |parts, import_all, is_exported, is_meta| {
+    parse_header_raw(input, false, |parts, import_all, is_exported, is_meta| {
         let module = module_name(parts).expect("an identifier's part has no closing quote");
         Import { module, import_all, is_exported, is_meta }
     })
-    .map(|(_, imports, _)| imports)
+    .0
+    .map(|(_, imports)| imports)
     .map_err(|(pos, msg)| {
         let msg = if msg == HEADER_EOI { "unexpected end of input; expected identifier" } else { msg };
         (pos, msg.to_owned())
@@ -1370,12 +1371,14 @@ pub(crate) fn same_header_input(a: &[u8], b: &[u8], examined: usize) -> bool {
 pub(crate) fn parse_header<'a, I>(
     input: &'a str, import: impl FnMut(&[&'a str], bool, bool, bool) -> I,
 ) -> Result<(bool, Vec<I>, usize), (usize, &'static str)> {
-    parse_header_with_init(input, true, import)
+    let (res, bytes) = parse_header_raw(input, true, import);
+    crate::units::blocks(crate::units::Path::Scan, bytes);
+    res.map(|(is_module, imports)| (is_module, imports, bytes))
 }
 
-fn parse_header_with_init<'a, I>(
+fn parse_header_raw<'a, I>(
     input: &'a str, include_init: bool, import: impl FnMut(&[&'a str], bool, bool, bool) -> I,
-) -> Result<(bool, Vec<I>, usize), (usize, &'static str)> {
+) -> (Result<(bool, Vec<I>), (usize, &'static str)>, usize) {
     let mut s = HeaderState {
         input, import, pos: 0, examined: 0, imports: Vec::new(), prefix: "", parts: smallvec::SmallVec::new(),
         bad_modifier: false, error: None, is_module: false, is_meta: false, is_exported: false, import_all: false,
@@ -1383,11 +1386,11 @@ fn parse_header_with_init<'a, I>(
     s.whitespace();
     if s.error.is_none() { s.header(include_init); }
     let bytes = s.examined.max(s.pos.saturating_add(1)).min(input.len());
-    crate::units::blocks(crate::units::Path::Scan, bytes);
-    match s.error {
+    let res = match s.error {
         Some(e) => Err((s.pos, e)),
-        None => Ok((s.is_module, s.imports, bytes)),
-    }
+        None => Ok((s.is_module, s.imports)),
+    };
+    (res, bytes)
 }
 
 /// `ParseImports.State`.
