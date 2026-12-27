@@ -18,7 +18,13 @@ run_cmd do
 #guard_msgs in
 #synth Mark
 end
-#guard_msgs (drop error) in
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
 #synth Mark
 
 section
@@ -153,7 +159,13 @@ run_cmd do
     elabCommand (← `(attribute [local instance] $(mkIdent `two)))
     modifyScope fun sc => { sc with isNoncomputable := true }
     elabCommand (← `(#synth Mark))
-#guard_msgs (drop error) in
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
 #synth Mark
 end
 
@@ -569,12 +581,83 @@ run_meta liftCommandElabM (elabCommand (← `(section)))
 end
 /-- info: one -/
 #guard_msgs in #synth Mark
+run_cmd Lean.popScope
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in #synth Mark
 
 elab "open_section" : tactic => do liftCommandElabM (elabCommand (← `(section)))
 
+@[instance_reducible] def three : Mark := ⟨3⟩
+
 section
+attribute [local instance] one
 def opensSection : Nat := by open_section; exact 1
+attribute [local instance] two
+/-- info: two -/
+#guard_msgs in #synth Mark
 end
 /-- info: one -/
 #guard_msgs in #synth Mark
-example : Mark := inferInstance
+section
+attribute [local instance] three
+/-- info: three -/
+#guard_msgs in #synth Mark
+end
+/-- info: one -/
+#guard_msgs in #synth Mark
+
+run_cmd Lean.popScope
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in #synth Mark
+
+section A
+attribute [local instance] one
+section B
+def opensNestedSection : Nat := by open_section; exact 1
+attribute [local instance] two
+/-- info: two -/
+#guard_msgs in #synth Mark
+end B
+/-- info: one -/
+#guard_msgs in #synth Mark
+end A
+/-- info: one -/
+#guard_msgs in #synth Mark
+run_cmd Lean.popScope
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in #synth Mark
+
+/-! Scopes that Lean code opens in one command and closes in another. -/
+
+section
+attribute [local instance] one
+run_cmd Lean.pushScope
+attribute [local instance] two
+/-- info: two -/
+#guard_msgs in #synth Mark
+run_cmd Lean.popScope
+/-- info: one -/
+#guard_msgs in #synth Mark
+end
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in #synth Mark

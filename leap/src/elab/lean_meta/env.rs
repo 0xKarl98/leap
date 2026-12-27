@@ -1528,6 +1528,8 @@ pub struct Exts {
     /// The scopes that Lean code opened and closed itself in each version's environment, which a version made of another
     /// has too ([`scope_changes`]).
     version_changes: Vec<ScopeChanges>,
+    /// The same of the module's own states (version 0), which the end of the command takes (`scopes::end_with_environment`).
+    module_changes: ScopeChanges,
     /// The extension whose states tell when Lean code opens a scope ([`note_scope_change`]).
     scope_witness: Option<usize>,
     /// The record-log revisions each version's states hold the module's records through (`sync_version`).
@@ -2173,7 +2175,8 @@ impl Exts {
     }
 
     fn scope_changes(&self, version: usize) -> ScopeChanges {
-        if version == 0 || version & realize::FROZEN != 0 { return None; }
+        if version & realize::FROZEN != 0 { return None; }
+        if version == 0 { return self.module_changes.clone(); }
         self.version_changes[version - 1].clone()
     }
 
@@ -12481,6 +12484,7 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.pinned_catch_ups.clear();
     rt.host.exts.scope_log.clear();
     rt.host.exts.scope_seen.clear();
+    rt.host.exts.module_changes = None;
     rt.host.exts.base.clear();
     rt.host.exts.not_regular_init_key = None;
     rt.host.exts.not_regular_init.clear();
@@ -12526,6 +12530,7 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
         rt.host.exts.clear_envs();
         return Ok(());
     }
+    rt.host.exts.module_changes = rt.host.exts.scope_changes(v);
     for &i in idxs {
         let s = rt.host.exts.versions[v - 1][&i].clone();
         install_state(rt, i, s, "carry")?;
@@ -16571,7 +16576,7 @@ lean_rt::prim! {
 }
 
 /// The scopes that Lean code opened and closed itself in an environment.
-type ScopeChanges = Option<std::rc::Rc<Vec<crate::elab::environment_scopes::LeanChange>>>;
+pub(super) type ScopeChanges = Option<std::rc::Rc<Vec<crate::elab::environment_scopes::LeanChange>>>;
 
 /// The extension whose states tell when Lean code opens or closes a scope: that of the instances, as `pushScope` and
 /// `popScope` change every scoped one.
@@ -16603,13 +16608,24 @@ fn note_scope_change<C: Core>(rt: &mut Rt<H<C>>, exts: Ref<'_>, before: usize, a
     for _ in after..before { list.push(LeanChange::close()); }
     for _ in before..after { list.push(LeanChange::open(rt.elab().alloc_scope_id())); }
     rt.host.exts.version_changes[v - 1] = Some(changes);
+    rt.elab().environment_scopes.lean_changed = true;
     Ok(())
+}
+
+/// The scopes that Lean code opened and closed itself in the environment `env`.
+pub(super) fn lean_scope_changes<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> ScopeChanges {
+    Env::of(env).and_then(|env| exts_version(env.exts())).map_or(None, |v| rt.host.exts.scope_changes(v))
+}
+
+/// A command of the file ended, and its scopes have those of the module's states.
+pub(super) fn forget_module_changes<C: Core>(rt: &mut Rt<H<C>>) {
+    rt.host.exts.module_changes = None;
 }
 
 /// The scopes open in the environment `env`, outermost first (`OuterScope::opening`): that of the file, then those that
 /// commands and Lean code opened.
 pub(super) fn open_scopes<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> Vec<u64> {
-    let lean = Env::of(env).and_then(|env| exts_version(env.exts())).map_or(None, |v| rt.host.exts.scope_changes(v));
+    let lean = lean_scope_changes(rt, env);
     let lean = lean.as_ref().map_or(&[][..], |changes| &changes[..]);
     let seen: FxHashMap<_, _> = if rt.elab().environment_scopes.is_unchanged() { Default::default() } else {
         layers_seen_by(rt, env).into_iter().flatten().collect()

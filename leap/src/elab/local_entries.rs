@@ -188,6 +188,7 @@ impl<C: crate::core::Core> super::Elab<C> {
     pub(super) fn settle_scope_layers(&mut self) {
         self.command.scope.settle_layers();
         for outer in &mut self.command.scopes { outer.saved.settle_layers(); }
+        for scope in self.environment_scopes.beyond.values_mut() { scope.settle_layers(); }
         self.command.module_macros.settle_layers();
     }
 

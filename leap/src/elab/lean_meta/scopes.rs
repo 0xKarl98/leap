@@ -166,10 +166,10 @@ fn follow_environment<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, innermost: Inner
         Innermost::Environments => open.len(),
         Innermost::Own => open.iter().rposition(|&o| o == own).map_or(open.len(), |i| i + 1),
     };
-    let scopes = &rt.host.opened.scopes;
+    let (scopes, beyond) = (&rt.host.opened.scopes, &rt.host.elab_ref().environment_scopes.beyond);
     let entries = |scope: &mut Shared<Scope>, at: usize| {
         // One that no command ran in yet starts with the entries of the scope around it.
-        let Some(kept) = open[..=at].iter().rev().find_map(|opening| scopes.get(opening)) else { return };
+        let Some(kept) = open[..=at].iter().rev().find_map(|opening| scopes.get(opening).or_else(|| beyond.get(opening))) else { return };
         if Shared::ptr_eq(scope, kept) { return; }
         scope.take_local_entries(kept);
         scope.select_layers(&|layer| visibility.get(&layer).copied());
@@ -249,6 +249,32 @@ pub(super) fn after_command<C: Core, T>(rt: &mut Rt<H<C>>, f: impl FnOnce(&mut R
     rt.host.outer_scopes = lists;
     end_command(rt);
     result
+}
+
+/// A command of the file ended. Its scopes are the innermost ones of the environment that it leaves, which can have more:
+/// code of the command, a tactic for example, can open a section on a command state of its own, or in the environment alone.
+pub(super) fn end_with_environment<C: Core>(rt: &mut Rt<H<C>>) {
+    let module = rt.elab().module;
+    let Ok(env) = super::env::environment(rt, module) else { return };
+    let env = env.ref_handle();
+    keep(rt);
+    follow(rt, env);
+    let visibility: rustc_hash::FxHashMap<_, _> = super::env::record_layer_visibility(rt).into_iter().collect();
+    let (_, outer, outermost) = stack(rt.elab());
+    let open = super::env::open_scopes(rt, env);
+    let own = |opening: u64| opening == outermost || outer.iter().any(|o| o.opening == opening);
+    let mut beyond = rustc_hash::FxHashMap::default();
+    for opening in open.into_iter().filter(|&opening| !own(opening)) {
+        let kept = rt.host.opened.scopes.get(&opening).or_else(|| rt.host.elab_ref().environment_scopes.beyond.get(&opening));
+        let Some(mut scope) = kept.cloned() else { continue };
+        scope.select_layers(&|layer| visibility.get(&layer).copied());
+        beyond.insert(opening, scope);
+    }
+    let lean = super::env::lean_scope_changes(rt, env).map_or_else(Vec::new, |changes| changes.to_vec());
+    let scopes = &mut rt.elab().environment_scopes;
+    (scopes.beyond, scopes.lean) = (beyond, lean);
+    super::env::forget_module_changes(rt);
+    end_command(rt);
 }
 
 /// Forget the scopes of a top-level command that ended.

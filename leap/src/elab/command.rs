@@ -3577,6 +3577,7 @@ impl<C: Core> Elab<C> {
         debug_assert_eq!(self.effects.entries.layer, crate::record::MODULE_LAYER, "a file's command ends in the module's layer");
         if std::mem::take(&mut self.read_selected) { self.restore_frame_selection(); }
         self.new_entries.discard_hidden();
+        super::lean_meta::end_scopes(self);
         self.command.mod_uses.settle();
         self.command.file_namespaces.settle();
         self.command.extern_decls.settle();
@@ -3586,7 +3587,7 @@ impl<C: Core> Elab<C> {
             self.settle_scope_layers();
             self.aux_restore.retain(|r| r.suspended.is_none());
         }
-        self.environment_scopes.settle();
+        self.environment_scopes.settle(self.command.scopes.len());
         let mut effects = std::mem::take(&mut self.effects);
         // A name Lean code declared again after going back from the environment of its earlier constant: its last
         // constant is the module's.

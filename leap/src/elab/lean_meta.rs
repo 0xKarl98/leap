@@ -4810,6 +4810,13 @@ fn forget_dropped<C: Core>(rt: &mut Rt<MetaHost<C>>, dropped: Vec<Name>) -> Resu
     Ok(())
 }
 
+/// A command of the file ended: its scopes are those of the environment it leaves (`scopes::end_with_environment`).
+pub(crate) fn end_scopes<C: Core>(elab: &mut Elab<C>) {
+    if !elab.environment_scopes.differs() || !Meta::<C>::loaded() { return; }
+    let Some(mut meta) = Meta::enter(elab) else { return };
+    scopes::end_with_environment(&mut meta.rt);
+}
+
 /// The records of the layers Lean code entered native work in so far are the module's (`Elab::take_effects`).
 pub(crate) fn settle_record_layers<C: Core>() -> bool {
     Meta::<C>::enter_alone().is_some_and(|mut meta| env::settle_record_layers(&mut meta.rt))
