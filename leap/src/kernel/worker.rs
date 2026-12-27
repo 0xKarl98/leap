@@ -4990,7 +4990,13 @@ fn listen_for_forks() -> Result<(), String> {
                     }
                     let mut len_buf = [0u8; 4];
                     if stream.read_exact(&mut len_buf).is_err() { continue; }
-                    let mut name_buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+                    let name_len = u32::from_le_bytes(len_buf) as usize;
+                    if name_len > 108 {
+                        write_ctrl_err(&mut stream, "kernel fork name too long");
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    let mut name_buf = vec![0u8; name_len];
                     if stream.read_exact(&mut name_buf).is_err() { continue; }
                     let mut threads_buf = [0u8; 4];
                     if stream.read_exact(&mut threads_buf).is_err() { continue; }
@@ -5018,7 +5024,13 @@ fn listen_for_forks() -> Result<(), String> {
                 CTRL_OPEN_ROOT => {
                     let mut len_buf = [0u8; 4];
                     if stream.read_exact(&mut len_buf).is_err() { continue; }
-                    let mut name_buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+                    let name_len = u32::from_le_bytes(len_buf) as usize;
+                    if name_len > 108 {
+                        write_ctrl_err(&mut stream, "kernel root name too long");
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    let mut name_buf = vec![0u8; name_len];
                     if stream.read_exact(&mut name_buf).is_err() { continue; }
                     let res = String::from_utf8(name_buf)
                         .map_err(|e| format!("kernel root name: {e}"))
@@ -5569,11 +5581,13 @@ fn requests(
                     Vec::new()
                 })
             }
-            Request::WriteBootstrapImage(path, set, base) => {
+            Request::WriteBootstrapImage(path, set, base) => if in_session() {
+                Err("WriteBootstrapImage is only allowed on the base connection".into())
+            } else {
                 let base = base.as_ref().map(|(p, secs)| (p.as_path(), secs.as_slice()));
                 let reply = write_bootstrap_image(&path, &set, base);
                 Ok(bincode::serialize(&reply).expect("serialize kernel image reply"))
-            }
+            },
             Request::LoadBootstrapImage(path, sections, hidden) => if in_session() {
                 Err("LoadBootstrapImage is only allowed on the base connection".into())
             } else {
@@ -5780,20 +5794,23 @@ fn requests(
                 let _running = super::running::begin(endpoint.id.slot, module.name(), block.iter(), &st.names);
                 tentative.layer(kernel, |kernel| kernel.inductive(st, &block)).map(|out| Writer::transport(st, &out.iter().collect::<Vec<_>>()))
             }
-            Request::Fork(name, threads) => {
-                if module.0.is_some() { return Err("opening a kernel session inside a module".into()); }
-                if let Err(e) = trust.lock().unwrap().mark_started() {
-                    Err(e)
-                } else {
-                    if imports_since_trim > 0 {
-                        // Trim decoded snapshot pages if over budget without forcing a global mimalloc purge on every fork;
-                        // `ImportSection` runs the full `release_checking_memory` (including `mi_collect(true)`) every 32 imports.
-                        kernel.input.release_checking_memory().map_err(|e| e.to_string())?;
-                    }
-                    return Ok(Stop::Fork(name, threads));
+            Request::Fork(name, threads) => if in_session() {
+                Err("Fork is only allowed on the base connection".into())
+            } else if module.0.is_some() {
+                Err("opening a kernel session inside a module".into())
+            } else if let Err(e) = trust.lock().unwrap().mark_started() {
+                Err(e)
+            } else {
+                if imports_since_trim > 0 {
+                    // Trim decoded snapshot pages if over budget without forcing a global mimalloc purge on every fork;
+                    // `ImportSection` runs the full `release_checking_memory` (including `mi_collect(true)`) every 32 imports.
+                    kernel.input.release_checking_memory().map_err(|e| e.to_string())?;
                 }
-            }
-            Request::WriteImage(path, sections) => if module.0.is_some() {
+                return Ok(Stop::Fork(name, threads));
+            },
+            Request::WriteImage(path, sections) => if in_session() {
+                Err("WriteImage is only allowed on the base connection".into())
+            } else if module.0.is_some() {
                 Err("restaging a kernel worker inside a module".into())
             } else {
                 let res = leap_kernel::snapshot::write_bootstrap(&kernel.input, &path, &sections, crate::artifact::toolchain())
@@ -5804,14 +5821,18 @@ fn requests(
                 }
                 res
             },
-            Request::StartWriteImage(path, sections) => {
-                if module.0.is_some() {
-                    Err("restaging a kernel worker inside a module".into())
-                } else {
-                    return Ok(Stop::StartWriteImage(path, sections));
-                }
-            }
-            Request::AwaitWriteImage(path) => await_write_image(&path).map(|()| Vec::new()),
+            Request::StartWriteImage(path, sections) => if in_session() {
+                Err("StartWriteImage is only allowed on the base connection".into())
+            } else if module.0.is_some() {
+                Err("restaging a kernel worker inside a module".into())
+            } else {
+                return Ok(Stop::StartWriteImage(path, sections));
+            },
+            Request::AwaitWriteImage(path) => if in_session() {
+                Err("AwaitWriteImage is only allowed on the base connection".into())
+            } else {
+                await_write_image(&path).map(|()| Vec::new())
+            },
             Request::PublishFrozen => {
                 if !in_session() && !is_root && module.0.is_none() {
                     release_checking_memory(kernel)?;
@@ -5819,7 +5840,12 @@ fn requests(
                 }
                 Ok(Vec::new())
             }
-            Request::Retire => { retiring = true; Ok(Vec::new()) }
+            Request::Retire => if in_session() {
+                Err("Retire is only allowed on the base connection".into())
+            } else {
+                retiring = true;
+                Ok(Vec::new())
+            },
             Request::Quit => return Ok(Stop::Quit),
         };
         // A successful installation closes the transaction. No later error can be
@@ -11924,7 +11950,47 @@ mod tests {
         assert!(root.import_section(m1.clone(), at1.clone()).is_err(), "uncommitted ImportSection must be refused in a session even before build_started");
         assert!(root.import_cached_section(m1.clone(), at1.clone()).is_err(), "outside-cache ImportCachedSection must be refused in a session even before build_started");
         assert!(root.begin_module(m0.clone()).is_err(), "BeginModule must be refused in a CTRL_OPEN_ROOT session");
+        assert!(root.fork(&format!("leap-test-root-fork-{}", std::process::id()), 1).is_err(), "Fork must be refused in a session");
+        let forged_img = dir.join("forged-from-session.image");
+        let forged_boot = dir.join("forged-boot-from-session.image");
+        if let BuildKernel::Background(w) = &mut root {
+            w.request(&Request::WriteImage(forged_img.clone(), vec![(1, h1)]));
+            assert!(w.answer().unwrap().is_err(), "WriteImage must be refused in a session");
+            w.request(&Request::WriteBootstrapImage(
+                forged_boot.clone(),
+                BootstrapSections {
+                    partial_axioms: Vec::new(),
+                    unexposed_defs: Default::default(),
+                    sections: vec![(
+                        NativeModule {
+                            index: 1,
+                            name: "M1".into(),
+                            imports: Vec::new(),
+                            partial_axioms: Vec::new(),
+                            expose_all: true,
+                            expose_private_of: Vec::new(),
+                            unexposed_defs: Default::default(),
+                        },
+                        at1.clone(),
+                    )],
+                },
+                None,
+            ));
+            assert!(w.answer().unwrap().is_err(), "WriteBootstrapImage must be refused in a session");
+            w.request(&Request::StartWriteImage(forged_img.clone(), vec![(1, h1)]));
+            assert!(w.answer().unwrap().is_err(), "StartWriteImage must be refused in a session");
+            w.request(&Request::AwaitWriteImage(forged_img.clone()));
+            assert!(w.answer().unwrap().is_err(), "AwaitWriteImage must be refused in a session");
+            w.request(&Request::Retire);
+            assert!(w.answer().unwrap().is_err(), "Retire must be refused in a session");
+        }
+        assert!(!forged_img.exists(), "refused WriteImage must not create image file");
+        assert!(!forged_boot.exists(), "refused WriteBootstrapImage must not create image file");
         drop(root);
+
+        // `Fork` refused on the session must NOT have flipped `build_started = true`:
+        // `AllowPreexisting` on `base` must still succeed.
+        base.allow_preexisting(vec![(99, [9; 32])]).unwrap();
 
         // Once elaboration starts on `base`, M1 must still be uncommitted and refused.
         base.publish_frozen().unwrap();
