@@ -240,7 +240,7 @@ subprocess.run([lake, "build", "Root"], cwd=mixed / "proj", check=True, stdout=s
 assert mixed_script() == (0, "of the new one\n"), mixed_script()
 print("Lake's older build of a root that waited is not taken for its last one")
 
-# A linter that looks for a file at the end of the root, silently, or that has a message: the root is committed, as what needs it
+# A linter that looks for a file at the end of the root, silently, or at the root's own file name, or that has a message: the root is committed, as what needs it
 # later could not build it as it was. The next build asks the linter again. A script runs over the root whatever the linter would
 # say by now.
 plain, root = source["M11"], (proj / "Proj.lean").read_text()
@@ -264,6 +264,9 @@ for question in ('System.FilePath.pathExists "warn"', '(try discard <| IO.FS.rea
     code, out = run(work / "waits", "build", "--wfail")
     assert code == 1 and "the file is there" in out, (question, out)
     (proj / "warn").unlink()
+write("M11", linter.replace("QUESTION", 'pure ((← getFileName).endsWith "absent")'))
+rows, out = build()
+assert "artifact" in rows["Proj"] and "the file is there" not in out, (rows["Proj"], out)
 write("M11", linter.replace("← QUESTION", "true"))
 rows, out = build()
 assert "artifact" in rows["Proj"] and "the file is there" in out, (rows["Proj"], out)

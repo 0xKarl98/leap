@@ -6704,7 +6704,7 @@ impl Waits {
 /// End this lane, in which the root `module` waits, though it needs the kernel: Lean code at the end of the file asks the
 /// kernel, which lacks the root's imports, or declares something, or the file changed since [`waiting_roots`] read it. Or
 /// Lean code is about to do what cannot be done twice, after which it could still need the kernel. Or the elaboration read
-/// something else than the file and its imports, or has messages: what needs the root later builds it as it was. The build has the root
+/// something else than the file and its imports, or the file's name, or has messages: what needs the root later builds it as it was. The build has the root
 /// built again, alone, over a kernel that takes it ([`super::recovery::end_for_kernel`]). In later builds it does not wait
 /// while its file is `source`, the digest of what this lane read.
 pub(crate) fn commit_root(module: &str, source: &crate::artifact::Hash) -> ! {

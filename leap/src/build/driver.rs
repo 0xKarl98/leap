@@ -1643,8 +1643,8 @@ fn build_with(
                 // The module's messages (`M.messages`, `line:column: severity: text`), as Lean's build prints them.
                 let msgs = cx.e.take_module_messages();
                 let messages = if msgs.is_empty() { String::new() } else { msgs.join("\n") + "\n" };
-                // A root that waits can be built again as it was: from its file and its imports alone, without a word.
-                if let Status::Waiting { source } = &s && (looked_outside || !messages.is_empty()) { super::commit_root(m, &source.expect("a waiting root's source")); }
+                // A root that waits can be built again as it was: from its file and its imports alone, wherever the file is, without a word.
+                if let Status::Waiting { source } = &s && (looked_outside || file_name != Some(crate::elab::lean_meta::FileNameVerdict::Unobserved) || !messages.is_empty()) { super::commit_root(m, &source.expect("a waiting root's source")); }
                 publish_messages(&cx.out, top_out, m, &messages);
                 if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s)
                     && let Some(scope) = cache_scope(
