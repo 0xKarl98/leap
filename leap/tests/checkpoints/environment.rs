@@ -6927,6 +6927,14 @@ import Types
 
 deriving instance Repr, Inhabited for T, U
 
+def D := Nat
+
+def E (α : Type) := List α
+
+deriving instance Inhabited for D
+
+deriving instance BEq for D, E Nat
+
 namespace T
 
 def size (t : T) : Nat :=
@@ -6990,7 +6998,7 @@ def quotedPattern : Syntax → TermElabM Syntax
   | `(tactic| exact $e:term) => return e
   | s => return s
 "#;
-    references_match_stock("names_outside_terms", types, check, 18);
+    references_match_stock("names_outside_terms", types, check, 22);
 }
 
 /// Unnamed `syntax`, `declare_syntax_cat`, `macro`, `notation`, `mixfix`, and `elab` commands
