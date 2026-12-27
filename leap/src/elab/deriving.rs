@@ -82,6 +82,7 @@ impl<C: Core> Elab<C> {
         for t in c.arg(5).args().iter().filter(|a| a.atom_val().is_none()) {
             if !t.is_ident() { return self.delta_derive_command(stx) }
             let n = self.resolve_deriving_ident(t)?;
+            self.add_const_info(t, n)?;
             delta |= matches!(self.m.find(n).map(|c| &c.kind), Some(crate::env::Kind::Def { .. }));
             types.push(n);
         }
@@ -166,6 +167,7 @@ impl<C: Core> Elab<C> {
         // by the callers (`applyDerivingHandlers`' `Command.withoutCheckDeprecated`).
         let r = self.with_ref(&class, |me| {
             let name = me.resolve_deriving_ident(&class)?;
+            me.add_const_info(&class, name)?;
             let e = me.m.st().cnst(name, &[]);
             me.check_term_deprecation(&class, e, None, super::lean_meta::DeprecationHint::Ident)?;
             me.with_deprecation_context(true, |me| me.derive_targets(name, types.to_vec().into_iter()))
