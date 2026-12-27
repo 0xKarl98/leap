@@ -266,11 +266,6 @@ impl MessageLog {
 
     pub fn iter(&self) -> impl Iterator<Item = &Rc<Message>> { self.entries.iter().flat_map(|log| &log.items) }
 
-    /// Whether this log begins with `before`'s messages, the same ones.
-    pub(super) fn extends(&self, before: &MessageLog) -> bool {
-        self.len() >= before.len() && self.iter().zip(before.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
-    }
-
     /// Keep the first `n` messages.
     pub(super) fn truncate(&mut self, n: usize) {
         let Some(log) = &mut self.entries else { return };

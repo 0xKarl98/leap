@@ -785,6 +785,7 @@ import PathSrc.UseDirect
 import PathSrc.UseMarkLinear
 import PathSrc.UsePropMark
 import PathSrc.UseRealPath
+import PathSrc.UsePath
 import PathSrc.Obs
 LEAN
   cat > "$d/PathSrc/Pure.lean" <<'LEAN'
@@ -796,6 +797,7 @@ LEAN
 import Lean
 namespace PathSrc
 open Lean Elab Term
+elab "d_path!" : term => return mkStrLit (← getFileName)
 elab "d_direct!" : term => return mkNatLit (← getFileName).utf8ByteSize
 elab "d_mark!" : term => return mkNatLit (← getFileName).markLinear.utf8ByteSize
 elab "d_prop!" : term => return mkNatLit (String.propagateMark (String.markLinear "seed") (← getFileName)).utf8ByteSize
@@ -826,8 +828,15 @@ namespace PathSrc
 def vReal : Nat := d_real!
 end PathSrc
 LEAN
+  cat > "$d/PathSrc/UsePath.lean" <<'LEAN'
+import PathSrc.Macro
+namespace PathSrc
+def vPath : String := d_path!
+end PathSrc
+LEAN
   cat > "$d/PathSrc/Obs.lean" <<'LEAN'
 import PathSrc.Pure
+import PathSrc.UsePath
 import PathSrc.UseDirect
 import PathSrc.UseMarkLinear
 import PathSrc.UsePropMark
@@ -835,7 +844,7 @@ import PathSrc.UseRealPath
 import Lean
 namespace PathSrc
 open Lean Elab Command
-run_cmd logInfo m!"src.vals={vDirect},{vMark},{vProp},{vReal},{pureVal}"
+run_cmd logInfo m!"src.vals={vDirect},{vMark},{vProp},{vReal},{pureVal},{vPath}"
 end PathSrc
 LEAN
 }
@@ -857,19 +866,15 @@ if any(c != 0 for c in codes):
 sb = {r["module"]: r for r in (json.loads(l) for l in (out / "ps-B.status.jsonl").read_text().splitlines() if l.strip())}
 mods = ["UseDirect", "UseMarkLinear", "UsePropMark", "UseRealPath"]
 la = [len(str(w / f"ps-A/PathSrc/{m}.lean")) for m in mods]
-lb = [len(str(w / f"ps-checkout-B/PathSrc/{m}.lean")) for m in mods]
-assert la != lb
-assert sb["PathSrc.Pure"].get("cached") is True, "PathSrc.Pure must portably hit"
-assert sb["PathSrc.Macro"].get("cached") is True, "PathSrc.Macro must portably hit"
-for m in mods:
-    assert not sb[f"PathSrc.{m}"].get("cached"), f"PathSrc.{m} must miss on first B"
-want_b = f"src.vals={','.join(map(str, lb))},11"
-want_a = f"src.vals={','.join(map(str, la))},11"
+for m in ["Pure", "Macro", *mods]:
+    assert sb[f"PathSrc.{m}"].get("cached") is True, f"PathSrc.{m} must hit in B, as with Lake's artifact cache"
+assert not sb["PathSrc.UsePath"].get("cached"), "PathSrc.UsePath holds A's path and must miss in B"
+want_a, want_b = (f"src.vals={','.join(map(str, la))},11,{w / d / 'PathSrc/UsePath.lean'}" for d in ("ps-A", "ps-checkout-B"))
 assert want_b in (out / "ps-B.log").read_text(), f"ps-B missing {want_b}"
 assert want_b in (out / "ps-B-warm.log").read_text(), f"ps-B-warm missing {want_b}"
 assert want_a in (out / "ps-A-warm.log").read_text(), f"ps-A-warm thrashed (missing {want_a})"
 assert "Workspace modules up to date" in (out / "ps-B-warm.log").read_text() and "Workspace modules up to date" in (out / "ps-A-warm.log").read_text()
-print(f"A={la}, B={lb}, Pure+Macro portable hits, all 4 derived modules isolated without thrash")
+print("the module that holds its checkout's path is each checkout's own without thrash, the others are shared")
 PY
 )
 row path-source $(( $? == 0 )) "$ps_detail"
@@ -896,7 +901,9 @@ import Lean
 namespace SymPkg
 open Lean Elab Term
 elab "sym_len!" : term => return mkNatLit (← getFileName).utf8ByteSize
+elab "sym_path!" : term => return mkStrLit (← getFileName)
 def theLen : Nat := sym_len!
+def thePath : String := sym_path!
 end SymPkg
 LEAN
 cat > "$w/psym-shared/IncludeOnly.lean" <<'LEAN'
@@ -908,8 +915,8 @@ cat > "$w/psym-targets/v1.lean" <<'LEAN'
 import Lean
 namespace SymPkg
 open Lean Elab Term
-elab "sym_real_len!" : term => do return mkNatLit (← IO.FS.realPath (← getFileName)).toString.utf8ByteSize
-def realLen : Nat := sym_real_len!
+elab "sym_real!" : term => do return mkStrLit (← IO.FS.realPath (← getFileName)).toString
+def realLen : Nat := sym_real!.utf8ByteSize
 end SymPkg
 LEAN
 cp "$w/psym-targets/v1.lean" "$w/psym-targets/longer-v2.lean"
@@ -1547,7 +1554,7 @@ assert "CDPOS=sub-v1" in cd1 and "CDABS=missing" in cd1 and "CDABSH=missing2" in
 assert "CDPOS=sub-v2" in cd2, f"psym-cd-2 stale after sub/data.txt edit (decoy ws/data.txt masked?): {cd2}"
 assert "CDABS=created" in cd2, f"psym-cd-2 stale after sub/opt.txt creation (readFile/metadata ENOENT missed?): {cd2}"
 assert "CDABSH=created2" in cd2, f"psym-cd-2 stale after sub/opt2.txt creation (Handle.mk ENOENT missed?): {cd2}"
-assert "LSTAT=dangling-link" in cd2, f"psym-cd-2 stale after dangling symlink replaced absent path (lstat cached?): {cd2}"
+assert "LSTAT=absent" in cd2, f"psym-cd-2: a link's metadata is no input of a module, as in Lake: {cd2}"
 
 print(f"link-ws/ws1/ws2 exact Lake parity, ws3 portable include_str hit, retarget v1({v1_len})->v2({v2_len}) ok, LSP direct+import ok, pack 2+3 omitted ok, symdir cwd A->B ok, non-default srcDir cold+warm+LSP ok, setCurrentDir decoy ok")
 PY
@@ -3617,7 +3624,7 @@ rm -rf "$sfpi_dir" "$sfpi_home"
 
 # metadata-cache-invalidation: `System.FilePath.pathExists`/`metadata` on regular files must invalidate `UserCache`,
 # `dependency_set`, and warm importers on deletion/restoration/creation while preserving warm cache reuse when
-# unchanged; directory `metadata`/`isDir` and `readDir` observations fail closed so mutations never serve stale hits.
+# unchanged; directory `metadata`/`isDir` and `readDir` observations are checked by `leap lean FILE` alone, as in Lake.
 meta_dir="$w/meta-cache-ws"
 meta_home="$w/home-meta-cache"
 mkdir -p "$meta_dir/ws/App" "$meta_dir/ws/.lake/packages/optdep/OptDep" "$meta_dir/ws-absent/Abs" "$meta_home/.cache/leap/toolchains"
@@ -3782,17 +3789,19 @@ LEAN
   want_m "created-warm" "Workspace modules up to date"
   want_m "created-warm" "FLAG=true"
 
-  # 3. Directory `isDir` and `readDir` fail closed (never serve stale hits)
+  # 3. Directory `isDir` and `readDir`: a build keeps the module, `leap lean FILE` elaborates it.
   mkdir -p "$meta_dir/ws/optdir" "$meta_dir/ws/listdir"
   touch "$meta_dir/ws/listdir/a"
   run_m "dir-present" "$meta_dir/ws" "$LEAP" build App.DirProbe; want_m "dir-present" "DIR_OPT=true"
   rmdir "$meta_dir/ws/optdir"
-  run_m "dir-removed" "$meta_dir/ws" "$LEAP" build App.DirProbe; want_m "dir-removed" "DIR_OPT=false"
+  run_m "dir-removed" "$meta_dir/ws" "$LEAP" build App.DirProbe; want_m "dir-removed" "Workspace modules up to date"
+  run_m "dir-removed-lean" "$meta_dir/ws" "$LEAP" lean App/DirProbe.lean; want_m "dir-removed-lean" "DIR_OPT=false"
   run_m "readdir-1" "$meta_dir/ws" "$LEAP" build App.ListProbe; want_m "readdir-1" "LIST_N=1"
   touch "$meta_dir/ws/listdir/b"
-  run_m "readdir-2" "$meta_dir/ws" "$LEAP" build App.ListProbe; want_m "readdir-2" "LIST_N=2"
+  run_m "readdir-2" "$meta_dir/ws" "$LEAP" build App.ListProbe; want_m "readdir-2" "Workspace modules up to date"
+  run_m "readdir-2-lean" "$meta_dir/ws" "$LEAP" lean App/ListProbe.lean; want_m "readdir-2-lean" "LIST_N=2"
 
-  echo "ok (existing->deleted->restored, absent->created, warm importers & reuse controls, dir/readDir fail-closed)"
+  echo "ok (existing->deleted->restored, absent->created, warm importers & reuse controls, dir/readDir for lean FILE)"
 ) 2>&1
 meta_rc=$?
 row metadata-cache-invalidation $(( meta_rc == 0 )) "$meta_detail"

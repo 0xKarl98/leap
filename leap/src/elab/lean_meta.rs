@@ -198,8 +198,6 @@ pub struct MetaHost<C: Core> {
     source_text: Option<(Arc<str>, Obj<lean_rt::view::Str>)>,
     /// Extra reference keeping the current module's `fileName` string object alive and unshared while tracked.
     file_name_obj: Option<Obj<lean_rt::view::Str>>,
-    /// The module could learn a path from something else than its `fileName` ([`take_file_reads`]).
-    paths_not_named: bool,
     /// Whether this module's elaboration called `Lean.importModules` on a non-empty import list:
     /// dynamic imports can read private/server/IR or privately-imported data outside `import_trace`,
     /// so the module cannot be reused through an interface cache key.
@@ -574,6 +572,8 @@ struct TaskCalls<C: Core> {
     formatting_message: bool,
     format_names: reserved::FormatNames,
     unfold_reducible_caches: smallvec::SmallVec<[(usize, terms::transform::UnfoldCache); 2]>,
+    /// Whether it is a linter's (`Io::set_linting`).
+    linting: bool,
 }
 
 impl<C: Core> TaskContext<C> {
@@ -627,6 +627,7 @@ impl<C: Core> TaskContext<C> {
                 formatting_message: false,
                 format_names: Default::default(),
                 unfold_reducible_caches: smallvec::SmallVec::new(),
+                linting: rt.io.is_linting(),
             },
         }
     }
@@ -684,6 +685,7 @@ impl<C: Core> TaskContext<C> {
         fields!(tasks, core_depth, in_diagnostic_run, realize_scope, proof_run_epoch, simp_runs, parsing, info_conv, realizing, command, lean_frames, command_aux, adds_native, eval_envs,
             eval_envs_held, term_states, unfold_failure, fresh_marks, message_scope, forward_depth, formatting_message, format_names,
             unfold_reducible_caches);
+        c.linting = rt.io.set_linting(c.linting);
         // Native code holds the cell; the task's Lean caller is its value.
         c.core_state = h.replace_core_state(c.core_state.take());
         // The engine's view of the module's constants is the running native call's.
@@ -2992,7 +2994,6 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         source: persistent_source(""),
         source_text: None,
         file_name_obj: None,
-        paths_not_named: false,
         dynamic_imports: None,
         proofs: proof_worker::Owners::default(),
         diagnostic_file: None,
@@ -4925,8 +4926,6 @@ fn install_source_file<C: Core>(
     rt.track_file_name(file.borrow().addr());
     rt.host.file_name_obj = Some(file.clone());
     rt.host.source = source.clone();
-    let module = rt.elab().module;
-    let module_name = rt.elab().m.st_ref().names.module_text(module);
     let out = lean_rt::calls::set_file(rt, file, source, lean_rt::typed::Erased)?;
     rt.host.diagnostic_file = Some(io_value(rt, out, "the source file")?);
     Ok(())
@@ -4973,16 +4972,6 @@ fn save_frontend_linter_refs_rt<C: Core>(rt: &mut Rt<MetaHost<C>>) -> FrontendLi
         refs,
         declared_realizations: rt.host.exts.declared_realizations(),
     }
-}
-
-/// How a module's elaboration depends on its `fileName`, the path of its checkout.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FileNameVerdict {
-    /// It never observed it.
-    Unobserved,
-    /// It did: its elaboration at another path is the same when its outputs there are. `named` when `fileName` is all it can have
-    /// learnt a path of its checkout from ([`take_file_reads`]).
-    Observed { named: bool },
 }
 
 /// Save `LeapMeta`'s cross-command frontend linter state at a command boundary.
@@ -5238,37 +5227,26 @@ pub fn record_file_reads<C: Core>(e: &mut Elab<C>) {
     }
 }
 
-/// The files Lean code opened or probed via `metadata` since [`record_file_reads`], preserving raw vs cwd-anchored
-/// lexical paths and builtin static-relative `include_str` provenance, which ends the recording. Returns `None`
-/// (declining cache publication) if the meta runtime or observation state is unavailable, or if elaboration observed
-/// `symlinkMetadata` (`lstat`), `readDir` (`listed`), or a `metadata` (`stat`) call on a non-regular file (such as a
-/// directory) or non-`NotFound` error that `UserCache` cannot content-hash, or an `importModules` that failed
-/// ([`DynamicImports::refused`]). A read of the current directory or a resolved
-/// path, which are the checkout's own path, marks `fileName` observed, so it precedes [`take_file_name_verdict`].
+/// What the module's Lean code read since [`record_file_reads`], which ends the recording. None, declining cache publication,
+/// without the meta runtime, or when an `importModules` failed ([`DynamicImports::refused`]).
 pub fn take_file_reads<C: Core>(e: &mut Elab<C>) -> Option<FileReads> {
     let mut meta = Meta::enter(e)?;
+    meta.rt.host.file_name_obj = None;
+    let file_name = meta.rt.clear_file_name();
     let observed = meta.rt.io.take_observed()?;
-    if !observed.lstat.is_empty() || !observed.listed.is_empty() || observed.stat_untracked {
-        return None;
-    }
     let imports = meta.rt.host.dynamic_imports.take();
     if imports.as_ref().is_some_and(|i| i.refused) { return None; }
-    // The current directory and resolved paths are the checkout's own path, as `fileName` is.
-    if observed.cwd || !observed.real.is_empty() {
-        meta.rt.set_file_name_observed(true);
-    }
-    // They, the environment and other processes can lead to another file elsewhere (the directory a build runs in, a
-    // link's target), which the path of a file read from there does not show.
-    meta.rt.host.paths_not_named = observed.cwd || !observed.real.is_empty() || !observed.env.is_empty() || !observed.spawned.is_empty();
+    let own = |reads: &std::collections::BTreeSet<lean_rt::prims::io::ObservedRead>| {
+        reads.iter().filter(|r| !observed.is_created_temp(&r.abs)).cloned().collect()
+    };
     Some(FileReads {
-        untracked: !observed.env.is_empty() || !observed.spawned.is_empty() || observed.clock || observed.wrote_non_temp,
+        untracked: !observed.env.is_empty() || !observed.spawned.is_empty() || observed.clock || observed.wrote_non_temp
+            || !observed.listed.is_empty() || !observed.lstat.is_empty() || observed.stat_untracked,
+        // The current directory and resolved paths are the checkout's own path, as `fileName` is.
+        path_observed: file_name || observed.cwd || !observed.real.is_empty(),
         dynamic_imports: imports.map(|i| i.outside.into_iter().collect()),
-        files: observed
-            .read_details
-            .iter()
-            .filter(|r| !observed.is_created_temp(&r.abs))
-            .cloned()
-            .collect(),
+        files: own(&observed.read_details),
+        linter_files: own(&observed.linter_reads),
     })
 }
 
@@ -5291,24 +5269,23 @@ impl DynamicImports {
 }
 
 /// What a module's elaboration had to do with the outside of its process ([`take_file_reads`]).
+#[derive(Default)]
 pub struct FileReads {
+    /// The files its commands opened for reading or probed (`IO.FS.Handle.mk`, `System.FilePath.metadata`), by the path as given
+    /// and made absolute.
     pub files: Vec<lean_rt::prims::io::ObservedRead>,
-    /// Whether it read the environment or a clock, started a process or wrote a file, which the cache does not check: a build
-    /// keeps its result all the same, as Lake does, whose traces do not name them; `lean FILE` elaborates its file each time.
+    /// Those that its linters did.
+    pub linter_files: Vec<lean_rt::prims::io::ObservedRead>,
+    /// Whether it read the environment or a clock, listed a directory, read a directory's or a link's metadata, started a process
+    /// or wrote a file, which the cache does not check: a build keeps its result all the same, as Lake does, whose traces do not
+    /// name them; `lean FILE` elaborates its file each time.
     pub untracked: bool,
+    /// Whether it observed its checkout's path: its `fileName`, the current directory or a resolved path.
+    pub path_observed: bool,
     /// Whether elaboration called `Lean.importModules` with at least one module, which can read beyond the module's
     /// header interface level and disables interface-key reuse in [`crate::build::user_cache::UserCache`].
     /// The modules it reached that way outside the module's own import closure.
     pub dynamic_imports: Option<Vec<String>>,
-}
-
-/// How the current module's elaboration depended on its `fileName`, clearing the tracker. Returns `None` if the meta
-/// runtime is unavailable so callers fail closed rather than assuming portability.
-pub fn take_file_name_verdict<C: Core>(e: &mut Elab<C>) -> Option<FileNameVerdict> {
-    let mut meta = Meta::enter(e)?;
-    meta.rt.host.file_name_obj = None;
-    let named = !std::mem::take(&mut meta.rt.host.paths_not_named);
-    Some(if meta.rt.clear_file_name() { FileNameVerdict::Observed { named } } else { FileNameVerdict::Unobserved })
 }
 
 /// Compacted regions exported for a module: its hot `.olean` parts (`Section::Entries`),
@@ -8501,10 +8478,12 @@ impl<C: Core> Elab<C> {
             }
             let outer = (context != LintContext::Deferred).then(|| meta.rt.elab().begin_lint_realized());
             meta.rt.host.in_diagnostic_run += 1;
+            let was_linting = meta.rt.io.set_linting(true);
             let r = meta.run_lean_command(stx.clone(), |rt, spec| {
                 let (trees, lazy) = info.linter_input(in_place);
                 lean_rt::calls::run_frontend_linters(rt, spec, stx.clone(), guarded, trees, lazy, lean_rt::typed::Erased)
             });
+            meta.rt.io.set_linting(was_linting);
             meta.rt.host.in_diagnostic_run -= 1;
             if !matches!(r, Ok(Some(_))) {
                 // A trap can leave the linters' snapshot tasks uncommitted.
