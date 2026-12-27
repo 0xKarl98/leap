@@ -79,19 +79,19 @@ impl Image {
     /// earlier ones), and verify them for `toolchain`.
     pub fn read(files: &[(&Path, u64)], toolchain: &Toolchain) -> Result<Image, Refusal> {
         let with_hash: Vec<(&Path, Option<u64>)> = files.iter().map(|&(p, h)| (p, Some(h))).collect();
-        Self::read_parts(&with_hash, toolchain, true)
+        Self::read_parts(&with_hash, toolchain)
     }
 
     /// Read the parts `files` in order and verify their headers, heap structure and shapes for `toolchain` without
-    /// requiring a Lake `.trace` hash or computing BLAKE3 digests (used by `leanchecker` on standalone `.olean` files).
+    /// requiring a Lake `.trace` hash (used by `leanchecker` on standalone `.olean` files).
     pub fn read_unhashed(files: &[&Path], toolchain: &Toolchain) -> Result<Image, Refusal> {
         let no_hash: Vec<(&Path, Option<u64>)> = files.iter().map(|&p| (p, None)).collect();
-        Self::read_parts(&no_hash, toolchain, false)
+        Self::read_parts(&no_hash, toolchain)
     }
 
-    fn read_parts(files: &[(&Path, Option<u64>)], toolchain: &Toolchain, compute_hashes: bool) -> Result<Image, Refusal> {
+    fn read_parts(files: &[(&Path, Option<u64>)], toolchain: &Toolchain) -> Result<Image, Refusal> {
         let mut parts: Vec<Part> = Vec::with_capacity(files.len());
-        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(if compute_hashes { files.len() } else { 0 });
+        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(files.len());
         for &(path, recorded) in files {
             let bytes = std::fs::read(path).map_err(|e| Refusal(format!("{}: {e}", path.display())))?;
             let at = |what: String| Refusal(format!("{}: {what}", path.display()));
@@ -101,12 +101,10 @@ impl Image {
                     return Err(at(format!("its hash {actual:016x} is not the {recorded:016x} its build recorded")));
                 }
             }
-            let blake = compute_hashes.then(|| *blake3::hash(&bytes).as_bytes());
+            let blake = *blake3::hash(&bytes).as_bytes();
             let part = verify(bytes, toolchain, &parts).map_err(at)?;
             parts.push(part);
-            if let Some(b) = blake {
-                hashes.push(b);
-            }
+            hashes.push(blake);
         }
         for i in 0..parts.len() {
             let (earlier, rest) = parts.split_at_mut(i);

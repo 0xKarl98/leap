@@ -5280,10 +5280,20 @@ fn replay_views_isolated_from(
         trans_imports[idx] = trans;
         import_all_closure[idx] = imp_all;
     }
-    let mut ever_import_alled: Vec<bool> = vec![false; n_mods];
+    let mut ever_hidden: Vec<bool> = vec![false; n_mods];
+    let mut ia_consumers: Vec<ModBitSet> = vec![ModBitSet::new(n_mods); n_mods];
+    let mut ever_exposed_via_ia: Vec<bool> = vec![false; n_mods];
     for idx in 0..n_mods {
-        for j in import_all_closure[idx].to_vec() {
-            ever_import_alled[j as usize] = true;
+        if !header.mods[idx].is_module {
+            continue;
+        }
+        for j in trans_imports[idx].to_vec() {
+            if import_all_closure[idx].contains(j) {
+                ever_exposed_via_ia[j as usize] = true;
+                ia_consumers[j as usize].insert(idx as u32);
+            } else {
+                ever_hidden[j as usize] = true;
+            }
         }
     }
 
@@ -5314,6 +5324,7 @@ fn replay_views_isolated_from(
         unexp_mods: Vec<u32>,
         unexp_knames: Vec<kt::Name>,
         has_import_alled_unexp: bool,
+        exposable_rep: Option<u32>,
         all_leaf_targets: bool,
         first_target_name: Option<String>,
         n_decls: usize,
@@ -5373,8 +5384,8 @@ fn replay_views_isolated_from(
                 input
                     .register_unexposed_defs(batch.leader_idx, &batch.unexp_knames)
                     .map_err(|e| format!("{}: {e}", header.mods[batch.leader_idx as usize].name))?;
-                if batch.has_import_alled_unexp {
-                    exposable_batches.push((batch.leader_idx, batch.unexp_mods[0]));
+                if let Some(rep) = batch.exposable_rep {
+                    exposable_batches.push((batch.leader_idx, rep));
                 }
             }
             section_hashes[batch.leader_idx as usize] = Some(section.hash);
@@ -5386,7 +5397,7 @@ fn replay_views_isolated_from(
         Ok(())
     };
 
-    const MAX_BATCH_DECLS: usize = 6_000;
+    const MAX_BATCH_DECLS: usize = 12_000;
 
     for idx in 0..n_mods {
         let m = &header.mods[idx];
@@ -5437,8 +5448,10 @@ fn replay_views_isolated_from(
             }
         };
 
-        let cur_has_unexp = !pm.unexposed_defs.is_empty();
-        let cur_import_alled = ever_import_alled[idx];
+        // Only modules whose unexposed defs are actually hidden from some later `module` importer need
+        // `register_unexposed_defs`; leaf modules and modules only ever `import all`'d never hide defs.
+        let cur_has_unexp = !pm.unexposed_defs.is_empty() && ever_hidden[idx];
+        let cur_import_alled = cur_has_unexp && ever_exposed_via_ia[idx];
 
         let can_join = if has_non_visible_clash {
             false
@@ -5449,15 +5462,25 @@ fn replay_views_isolated_from(
                 .unexp_mods
                 .iter()
                 .all(|&u| !trans_imports[idx].contains(u) || import_all_closure[idx].contains(u));
+            // Two modules with hidden unexposed defs can share a batch iff every future `module` consumer
+            // either `import all`s both or neither (exact `ia_consumers` equality).
             let unexp_owner_ok = if cur_has_unexp {
-                !b.has_import_alled_unexp && (!cur_import_alled || b.unexp_mods.is_empty())
+                if cur_import_alled {
+                    match b.exposable_rep {
+                        Some(rep) => !b.unexp_mods.is_empty()
+                            && b.has_import_alled_unexp
+                            && ia_consumers[idx].0 == ia_consumers[rep as usize].0,
+                        None => b.unexp_mods.is_empty(),
+                    }
+                } else {
+                    !b.has_import_alled_unexp
+                }
             } else {
                 true
             };
             b.n_decls < MAX_BATCH_DECLS
                 && b.expose_all == expose_all
                 && b.expose_private_vec == exp_priv
-                && b.all_leaf_targets == is_leaf_target
                 && no_name_clash
                 && no_hidden_intra_unexp
                 && unexp_owner_ok
@@ -5532,6 +5555,7 @@ fn replay_views_isolated_from(
                 unexp_mods: Vec::new(),
                 unexp_knames: Vec::new(),
                 has_import_alled_unexp: false,
+                exposable_rep: None,
                 all_leaf_targets: is_leaf_target,
                 first_target_name: m.is_target.then(|| m.name.clone()),
                 n_decls: 0,
@@ -5581,6 +5605,7 @@ fn replay_views_isolated_from(
             return Err(e);
         }
         b.members.push(idx as u32);
+        b.all_leaf_targets &= is_leaf_target;
         b.n_decls += pm.consts.len();
         for c in &pm.consts {
             b.declared_names.insert(c.name);
@@ -5589,6 +5614,9 @@ fn replay_views_isolated_from(
             b.unexp_mods.push(idx as u32);
             if cur_import_alled {
                 b.has_import_alled_unexp = true;
+                if b.exposable_rep.is_none() {
+                    b.exposable_rep = Some(idx as u32);
+                }
             }
             for &gid in &pm.unexposed_defs {
                 b.unexp_knames.push(k_names[gid as usize]);
