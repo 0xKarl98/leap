@@ -15830,8 +15830,17 @@ pub(super) fn parser_state_matches_frontend<C: Core>(rt: &mut Rt<H<C>>, env: Env
     if v & (1 << 63) != 0 {
         return Ok(false);
     }
-    let Some(idx) = rt.host.exts.parser_ext_idx else {
-        return Ok(rt.host.exts.versions[v - 1].is_empty());
+    let idx = if let Some(idx) = rt.host.exts.parser_ext_idx {
+        idx
+    } else {
+        let keys: Vec<usize> = rt.host.exts.versions[v - 1].keys().copied().collect();
+        for k in keys {
+            if persistent_ext_name(rt, k)?.as_deref() == Some("Lean.Parser.parserExtension") {
+                rt.host.exts.parser_ext_idx = Some(k);
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     };
     Ok(!rt.host.exts.versions[v - 1].contains_key(&idx))
 }
