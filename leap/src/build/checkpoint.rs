@@ -6676,18 +6676,28 @@ pub(crate) struct Waits {
     pub imports: Vec<(String, String)>,
     /// The digest of the source it was elaborated from.
     pub source: Option<String>,
-    /// The file of the source, and where it was built.
-    pub file: Option<PathBuf>,
+    /// The plan's row of it, by which it can be built again.
+    pub planned: Option<super::plan::Module>,
+    /// Where it was built.
     pub place: Option<super::found::Place>,
 }
 
 impl Waits {
     /// The roots that wait, of `dir` ([`of_root`]), over the artifacts that `artifact` says the workspace's set has.
     pub fn over(dir: &Path, artifact: impl Fn(&str) -> Option<crate::artifact::Hash>) -> Vec<Waits> {
+        Self::all(dir).into_iter().filter(|root| root.is_over(&artifact)).collect()
+    }
+
+    /// Whether it was built over the artifacts that `artifact` gives.
+    pub fn is_over(&self, artifact: impl Fn(&str) -> Option<crate::artifact::Hash>) -> bool {
+        self.imports.iter().all(|(module, hash)| artifact(module).is_some_and(|a| crate::artifact::hex(&a) == *hash))
+    }
+
+    /// The roots that waited when they were built last, of `dir`.
+    pub fn all(dir: &Path) -> Vec<Waits> {
         let Ok(files) = fs::read_dir(dir) else { return Vec::new() };
         files.filter_map(|file| Some(file.ok()?.path())).filter(|path| path.extension().is_some_and(|e| e == "waits"))
-            .filter_map(|path| serde_json::from_slice::<Waits>(&fs::read(path).ok()?).ok())
-            .filter(|root| root.imports.iter().all(|(module, hash)| artifact(module).is_some_and(|a| crate::artifact::hex(&a) == *hash))).collect()
+            .filter_map(|path| serde_json::from_slice::<Waits>(&fs::read(path).ok()?).ok()).collect()
     }
 }
 

@@ -65,7 +65,7 @@ enum Status {
     Blocked { by: String },
     /// Elaborated, without declarations, and committed to no kernel yet ([`super::checkpoint::waiting_roots`]). `source` is
     /// the digest of the file as it was read, if the elaboration depends on nothing else but the imports and the file's path.
-    Waiting { source: Option<crate::artifact::Hash> },
+    Waiting { source: Option<crate::artifact::Hash>, again: bool },
 }
 
 /// How a built module compares with stock's build of it.
@@ -1634,7 +1634,7 @@ fn build_with(
                 if cx.artifacts.waiting[k] { set_waiting_root(&mut cx, None); }
                 let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 let s = match s {
-                    Status::Waiting { .. } if reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || reads.untracked || reads.dynamic_imports.is_some() || reads.resolved_paths) => Status::Waiting { source: None },
+                    Status::Waiting { source, .. } if reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || reads.untracked || reads.dynamic_imports.is_some() || reads.resolved_paths) => Status::Waiting { source, again: true },
                     s => s,
                 };
                 // Built in place of stock's file, which was not usable: another there may be.
@@ -1748,7 +1748,7 @@ fn build_with(
                 json!({"module": m, "status": "built", "compatible": compatible, "firstDifference": first_difference, "irCompatible": ir_compatible, "irDifference": ir_difference,
                     "artifact": crate::artifact::hex(&cx.artifacts.hash(k))})
             }
-            Status::Waiting { source } => json!({"module": m, "status": "built", "waiting": true, "source": source.map(|s| crate::artifact::hex(&s)),
+            Status::Waiting { source, again } => json!({"module": m, "status": "built", "waiting": true, "source": source.map(|s| crate::artifact::hex(&s)), "again": again,
                 "imports": cx.artifacts.imported(layout.imports[k].iter().map(|&(j, _)| j))}),
             Status::Built { compared: None } => json!({"module": m, "status": "built", "artifact": cx.artifacts.artifact(k).map(|h| crate::artifact::hex(&h))}),
             Status::Incompatible { first_difference } => {
@@ -4948,7 +4948,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         }
     } else { None };
     let s = match finish(cx, m, k, stock, start, &refs, &entries, &parser, region, drop_export_after_start, stages) {
-        Status::Waiting { .. } => Status::Waiting { source },
+        Status::Waiting { again, .. } => Status::Waiting { source, again },
         s => s,
     };
     if let Some((slot, code)) = emitted && matches!(s, Status::Built { .. })
@@ -6814,7 +6814,7 @@ fn finish(cx: &mut Cx, m: &str, k: usize, stock: usize, start: usize, consts: &[
 fn commit_module(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate::env::Const], records: &[crate::record::Record], parser: &crate::parse::state::Module,
     our_parser: &serde_json::Value, our_visibility: &serde_json::Value, region: Option<crate::elab::lean_meta::ExportedRegions>, terminal_single: bool, stages: &mut Stages) -> Result<(), Status> {
     if cx.artifacts.waiting[k] {
-        return Err(Status::Waiting { source: None });
+        return Err(Status::Waiting { source: None, again: false });
     }
     let i0 = crate::instr::count_with_workers();
     let section = match cx.e.m.kernel.as_mut().map(|kernel| kernel.commit_module(crate::kernel::worker::Provenance::Source)) {

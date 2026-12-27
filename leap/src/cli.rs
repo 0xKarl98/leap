@@ -3199,6 +3199,15 @@ struct Over<'a> {
     stock: &'a rustc_hash::FxHashMap<String, PathBuf>,
 }
 
+/// The roots waiting for the kernel whose last build `lean` would find ([`Workspace::found_waiting`]).
+#[derive(Default)]
+struct FoundWaiting {
+    /// Those over the builds that the workspace's set has.
+    roots: Vec<crate::build::Waits>,
+    /// The names of the others: what they were built over is gone. Stock's older build of one is not its last either.
+    gone: rustc_hash::FxHashSet<String>,
+}
+
 /// Why there is no set of the builds that `lean` finds for a file ([`Workspace::over_builds`]).
 enum NoBuilds {
     /// It does not find one.
@@ -3632,6 +3641,8 @@ struct Workspace {
     own_set: std::cell::RefCell<Option<OwnSet>>,
     /// The modules of a plan that a build has let go ([`Workspace::run`]).
     sources: std::cell::RefCell<crate::build::found::Sources>,
+    /// The plan's rows of the roots that the command's builds may leave waiting ([`WaitingRoots`]).
+    may_wait: std::cell::RefCell<Vec<crate::build::plan::Module>>,
     /// Scoped read-only Git query memoization across this command's plan, catalog, and `natives-check` lookups.
     /// Declared after `plan_store` so any background plan store joins before the query scope drops.
     _query_scope: plan_cache::QueryScope,
@@ -3696,7 +3707,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -5192,7 +5203,7 @@ impl Workspace {
             let mut sources = self.sources.take();
             sources.add(plan.modules.iter().map(|m| (m.name.as_str(), m.file.as_path())));
             // A set of the command's own says nothing of the workspace's builds.
-            let waiting = if is_own { Vec::new() } else { self.keep_waiting(&run_out, &built_raw, &plan.workspace, &sources) };
+            let waiting = if is_own { Vec::new() } else { self.keep_waiting(&run_out, &built_raw, &plan.workspace) };
             let earlier = (!is_own).then(|| crate::build::found::Earlier::read(&set_dir));
             let made: rustc_hash::FxHashSet<String> = if is_own { Default::default() } else { built_raw.iter().map(|(m, _)| m.clone()).collect() };
             if is_own || !crate::build::deps::DependencySet::try_update_incremental(
@@ -5552,6 +5563,9 @@ impl Workspace {
                 cache.module_and_source_key(&m.file, &base_view.toolchain_key(), &m.name, settings[&m.name].get(), native_keys.get(&m.name).map(String::as_str), &canon_ws)
             })
         });
+        if let Some(waiting) = &waiting {
+            self.may_wait.borrow_mut().extend(waiting.roots.iter().filter_map(|root| plan.modules.iter().find(|m| m.name == root.module)).cloned());
+        }
         // Whether only roots are left that wait since an earlier build, over the very modules it had.
         let still_waiting = waiting.as_ref().filter(|waiting| hits.len() + waiting.roots.len() == unbuilt.len()).and_then(|waiting| {
             let artifacts = hits.iter().map(|(m, _, entry, _)| (m.as_str(), entry.artifact)).collect();
@@ -8260,7 +8274,7 @@ impl Workspace {
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(ProjectWork::None),
-            headers: Default::default(), own_set: Default::default(), sources: Default::default(),
+            headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         };
         apart.try_plan_inner(&[], quiet, &mut false, false)
@@ -8546,15 +8560,15 @@ impl Workspace {
         crate::build::found::FoundBuilds::read(&set, &manifest, &self.dir, &plan.workspace, plan_olean_search_path(Some(plan), None))
     }
 
-    /// The roots waiting for the kernel ([`crate::build::Waits`]) that `lean` finds built: over the modules `set`, those of the workspace's
-    /// set, and where it looks for them ([`Workspace::found_builds`]).
-    fn found_waiting<'a>(&self, plan: &Plan, found: &crate::build::found::FoundBuilds, set: impl Iterator<Item = (&'a str, crate::artifact::Hash)>) -> Vec<crate::build::Waits> {
-        let dir = waiting_dir(&self.state);
-        if !dir.is_dir() { return Vec::new(); }
-        let artifacts: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = set.collect();
-        let mut waiting = crate::build::Waits::over(&dir, |module| artifacts.get(module).copied());
+    /// The roots waiting for the kernel ([`crate::build::Waits`]) where `lean` looks for them ([`Workspace::found_builds`]). `set` are the
+    /// modules of the workspace's set.
+    fn found_waiting<'a>(&self, plan: &Plan, found: &crate::build::found::FoundBuilds, set: impl Iterator<Item = (&'a str, crate::artifact::Hash)>) -> FoundWaiting {
+        let mut waiting = crate::build::Waits::all(&waiting_dir(&self.state));
         waiting.retain(|root| root.place.as_ref().is_some_and(|place| found.has_at(&root.module, place, &self.dir, &plan.workspace)));
-        waiting
+        if waiting.is_empty() { return FoundWaiting::default(); }
+        let artifacts: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = set.collect();
+        let (roots, gone): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|root| root.is_over(|module| artifacts.get(module).copied()));
+        FoundWaiting { roots, gone: gone.into_iter().map(|root| root.module).collect() }
     }
 
     /// The set that takes in what the command builds: the workspace's, or its own over stock's build.
@@ -8588,7 +8602,7 @@ impl Workspace {
             let _reading = self.read_set();
             let found = self.found_builds(&packages);
             let set = (!found.is_empty()).then(|| crate::build::deps::DependencySet::load(&self.set()));
-            let waiting = set.as_ref().map_or_else(Vec::new, |set| self.found_waiting(&packages, &found, set.modules.iter().map(|m| (m.header.module.as_str(), m.hash))));
+            let waiting = set.as_ref().map_or_else(FoundWaiting::default, |set| self.found_waiting(&packages, &found, set.modules.iter().map(|m| (m.header.module.as_str(), m.hash))));
             (found, set, waiting)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
@@ -8627,7 +8641,7 @@ impl Workspace {
     /// they were elaborated from. The toolchain's modules `hidden` are not found.
     #[allow(clippy::too_many_arguments)]
     fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
-        waiting: &[crate::build::Waits], hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
+        waiting: &FoundWaiting, hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
         type Map<K, V> = rustc_hash::FxHashMap<K, V>;
@@ -8665,19 +8679,18 @@ impl Workspace {
             for m in plan.modules { planned.modules.entry(m.name.clone()).or_insert(m); }
         };
         let is_over_whole = |root: &crate::build::Waits, whole: &Set<&str>| root.imports.iter().all(|(i, _)| toolchain.contains(i.as_str()) || whole.contains(i.as_str()));
-        // The root as it was built, if its source is what it was: the file has nothing but the header.
+        // The root as it was planned when it was built, if its source is what it was.
         let root_module = |root: &crate::build::Waits| {
-            let file = root.file.as_ref()?;
-            let source = std::fs::read_to_string(file).ok()?;
-            if root.source != Some(crate::artifact::hex(blake3::hash(source.as_bytes()).as_bytes())) { return None; }
-            let (is_module, imports) = crate::build::plan::parse_imports(&source).ok()?;
-            Some(Module { package: packages.root.clone(), ..file_module(&root.module, file, is_module, imports) })
+            let planned = root.planned.as_ref()?;
+            let source = std::fs::read(&planned.file).ok()?;
+            // It has no code of its own to compile.
+            (root.source == Some(crate::artifact::hex(blake3::hash(&source).as_bytes()))).then(|| Module { precompile: false, ..planned.clone() })
         };
         // A script can load each of the roots by name too.
-        let by_name: Vec<String> = waiting.iter().filter(|root| is_run && !imports.contains(&root.module) && is_over_whole(root, &whole) && root_module(root).is_some())
+        let by_name: Vec<String> = waiting.roots.iter().filter(|root| is_run && !imports.contains(&root.module) && is_over_whole(root, &whole) && root_module(root).is_some())
             .map(|root| root.module.clone()).collect();
         let imports: &[String] = &[imports, &by_name].concat();
-        let to_plan: Vec<String> = imports.iter().filter(|i| !waiting.iter().any(|root| root.module == **i)).cloned().collect();
+        let to_plan: Vec<String> = imports.iter().filter(|i| !waiting.roots.iter().any(|root| root.module == **i)).cloned().collect();
         if !to_plan.iter().all(|i| whole.contains(i.as_str())) { plan(&to_plan, &mut planned); }
         let (mut taken, mut others, mut stock, mut is_undeclared): (Set<String>, Map<String, Module>, Map<String, PathBuf>, bool) = Default::default();
         let mut apart = None;
@@ -8692,8 +8705,8 @@ impl Workspace {
                 return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: name, plan: packages.clone() })));
             }
             let has_leap = of_leap.contains_key(name.as_str());
-            let waits = waiting.iter().find(|root| root.module == name);
-            if let Some(root) = waits {
+            let waits = waiting.roots.iter().find(|root| root.module == name);
+            if let Some(root) = waits.filter(|_| !has_leap) {
                 // It is over leap's builds of its imports.
                 if !is_over_whole(root, &whole) { return Err(NoBuilds::Apart(name)); }
                 let Some(module) = root_module(root) else { return Err(NoBuilds::Waits(name)) };
@@ -8703,7 +8716,7 @@ impl Workspace {
                 continue;
             }
             let olean = (!has_leap).then(|| found.stock(&name)).flatten().filter(|olean| is_stock_build(olean));
-            if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean)) { return Err(NoBuilds::Lost(name)); }
+            if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean) || waiting.gone.contains(&name)) { return Err(NoBuilds::Lost(name)); }
             if !has_leap && olean.is_none() && !planned.modules.contains_key(&name) { plan(std::slice::from_ref(&name), &mut planned); }
             let module = match (planned.modules.get(&name), &olean) {
                 // To build it again, of whatever source, is no way out: what it is depends on what it imports. `lean` may miss something
@@ -8767,18 +8780,16 @@ impl Workspace {
 
     /// The modules that the build in `out` left waiting for the kernel ([`WaitingRoots`]), whose imports are kept for what
     /// takes the workspace's builds as they are ([`crate::build::Waits`]). Those of the modules `built` go. `workspace` are the
-    /// workspace's packages, and `sources` the modules' sources.
-    fn keep_waiting(&self, out: &Path, built: &[(String, crate::artifact::Hash)], workspace: &crate::build::plan::WorkspaceLayout, sources: &crate::build::found::Sources) -> Vec<String> {
+    /// workspace's packages.
+    fn keep_waiting(&self, out: &Path, built: &[(String, crate::artifact::Hash)], workspace: &crate::build::plan::WorkspaceLayout) -> Vec<String> {
         let dir = waiting_dir(&self.state);
         let of = |module: &str| crate::build::of_root(&dir, module, "waits");
         let status = std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status");
         let mut waiting = Vec::new();
         for row in waiting_rows(&status) {
             let mut root = waiting_row(&row);
-            if let Some((module, file)) = sources.iter().find(|(module, _)| *module == root.module) {
-                root.place = crate::build::found::Place::of(&self.dir, workspace, module, file, *COMMAND_BEGUN);
-                root.file = Some(file.to_path_buf());
-            }
+            root.planned = self.may_wait.borrow().iter().find(|m| m.name == root.module).cloned();
+            root.place = root.planned.as_ref().and_then(|m| crate::build::found::Place::of(&self.dir, workspace, &m.name, &m.file, *COMMAND_BEGUN));
             write_atomic(&of(&root.module), &serde_json::to_vec(&root).expect("a root")).unwrap_or_else(|e| fail(&format!("{}: {e}", of(&root.module).display())));
             waiting.push(root.module);
         }
@@ -8798,13 +8809,13 @@ impl Workspace {
             let _reading = self.read_set();
             let found = self.found_builds(plan);
             let set = crate::build::deps::DependencySet::is_complete(&self.set()).then(|| load_manifest(&self.set()));
-            let waiting = set.map_or_else(Vec::new, |set| self.found_waiting(plan, &found, set.modules.iter().map(|(name, hash)| (name.as_str(), *hash))));
+            let waiting = set.map_or_else(FoundWaiting::default, |set| self.found_waiting(plan, &found, set.modules.iter().map(|(name, hash)| (name.as_str(), *hash))));
             (found, waiting)
         };
         // One of all the plan's dependencies.
         let mut baseline = None;
         imports.iter().position(|import| {
-            if found.has(import) || waiting.iter().any(|root| root.module == *import) || found.stock(import).is_some_and(|olean| olean.is_file()) { return false; }
+            if found.has(import) || waiting.roots.iter().any(|root| root.module == *import) || found.stock(import).is_some_and(|olean| olean.is_file()) { return false; }
             if !plan.modules.iter().any(|m| m.name == *import && m.package != plan.root) { return true; }
             if let Some(set) = baseline.get_or_insert_with(|| self.baseline_set(plan).map(|dir| load_manifest(&dir))) {
                 return !set.names().any(|name| name == import);
@@ -9369,7 +9380,7 @@ impl WaitingRoots {
         let artifacts = rows.iter().filter_map(|row| Some((&*row.module, crate::artifact::of_hex(row.artifact.as_deref()?).ok()?))).collect();
         let waiting = waiting_rows(&status);
         for root in &self.roots {
-            let waits = waiting.iter().find(|row| row["module"] == root.module.as_str() && row["waiting"] == true && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
+            let waits = waiting.iter().find(|row| row["module"] == root.module.as_str() && row["again"] != true && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
             let silent = !std::fs::metadata(out.join(format!("{}.messages", root.module))).is_ok_and(|messages| messages.len() > 0);
             let file = self.file(root);
             // Without a record the next build elaborates it again.
@@ -13737,7 +13748,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -16448,7 +16459,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -19098,7 +19109,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {

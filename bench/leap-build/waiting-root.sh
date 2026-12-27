@@ -12,7 +12,7 @@ name=$(cd "$repo" && python3 -B bench/leapmeta-key.py dir HEAD)
 [[ $name =~ ^[0-9a-f]{64}$ ]] || { echo "leapmeta-key.py dir HEAD: not a set name: $name" >&2; exit 2; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export ELAN_HOME=${ELAN_HOME:-$HOME/.elan}
+export ELAN_HOME=${ELAN_HOME:-$HOME/.elan} LEAN_ELAN
 unset LEAP_BUILD_CACHE LEAN_PATH LEAP_LEAN_PATH
 for arm in waits fresh; do
   base=$work/$arm/home/.cache/leap/toolchains/$LEAN_ELAN
@@ -128,6 +128,8 @@ assert rows["Proj"].get("waiting"), rows["Proj"]
 (proj / "Proj.lean").write_text(text + "-- Changed.\n")
 code, out = script("Imports.lean")
 assert code == 1 and "Imports.lean:1:0: error: Proj has changed since leap's last build" in out and "leap build" in out, out
+code, out = script("Loads.lean")
+assert code == 1 and "Proj" in out and "true" not in out, out
 (proj / "Proj.lean").write_text(text)
 code, out = script("Imports.lean")
 assert code == 0 and out == "ran\n", out
@@ -192,6 +194,39 @@ code, out = run(work / "waits", "build", "Above")
 assert code == 1 and "other" in out, out
 print("an earlier artifact of a root that waits is in no set")
 
+# A root that Lake built once, with something in it, and that leap has built since: Lake's old build is not taken for the last one,
+# also when the root waited and the builds it was over are gone.
+mixed = work / "mixed"
+(mixed / "home/.cache/leap").mkdir(parents=True)
+shutil.copytree(work / "waits/home/.cache/leap/toolchains", mixed / "home/.cache/leap/toolchains", symlinks=True)
+(mixed / "proj/Lib").mkdir(parents=True)
+shutil.copy(proj / "lean-toolchain", mixed / "proj/lean-toolchain")
+(mixed / "proj/lakefile.toml").write_text('name = "mixed"\n[[lean_lib]]\nname = "Lib"\n[[lean_lib]]\nname = "Root"\n')
+(mixed / "proj/Lib.lean").write_text("".join(f"import Lib.M{i}\n" for i in range(6)))
+for i in range(6): (mixed / f"proj/Lib/M{i}.lean").write_text(f"def m{i} := 0\n")
+(mixed / "proj/Root.lean").write_text('import Lib.M0\ndef root := "of Lake"\n')
+lake = Path(os.environ["ELAN_HOME"]) / "toolchains" / os.environ["LEAN_ELAN"] / "bin/lake"
+subprocess.run([lake, "build", "Root"], cwd=mixed / "proj", check=True, stdout=subprocess.DEVNULL, env={**os.environ, "LAKE_NO_CACHE": "1"})
+(mixed / "proj/Script.lean").write_text('import Root\ndef main : IO Unit := IO.println s!"{m0}"\n')
+mixed_script = lambda: run(mixed, "env", "lean", "--run", "Script.lean", options=())
+def mixed_build(*targets):
+    code, out = run(mixed, "build", "--no-olean", *targets)
+    assert code == 0, out
+    return {row["module"]: row for row in map(json.loads, (mixed / "proj/.lake/leap/build/status.jsonl").read_text().splitlines())}
+mixed_build("Lib")
+(mixed / "proj/Root.lean").write_text("import Lib.M0\n")
+(mixed / "proj/Lib/M0.lean").write_text("def m0 := 1\n")
+rows = mixed_build("Lib", "Root")
+assert rows["Root"].get("waiting"), rows["Root"]
+assert mixed_script() == (0, "1\n"), mixed_script()
+(mixed / "proj/Lib/M0.lean").write_text("def m0 := 2\n")
+mixed_build("Lib")
+code, out = mixed_script()
+assert code == 1 and "Lake's build of Root is older than leap's, which leap no longer has" in out, out
+mixed_build("Lib", "Root")
+assert mixed_script() == (0, "2\n"), mixed_script()
+print("Lake's older build of a root that waited is not taken for its last one")
+
 # A linter that looks for a file at the end of the root, silently: the next build asks it again.
 plain = source["M11"]
 linter = """import Lean
@@ -200,10 +235,13 @@ initialize addLinter { run := fun stx => do
   if stx.isOfKind ``Parser.Command.eoi && (← getMainModule) == `Proj then
     if ← QUESTION then logWarning "the file is there" }
 """
+(proj / "Runs.lean").write_text("import Proj\n")
 for question in ('System.FilePath.pathExists "warn"', '(try discard <| IO.FS.realPath "warn"; pure true catch _ => pure false)'):
     write("M11", linter.replace("QUESTION", question))
     rows, out = build()
     assert rows["Proj"].get("waiting") and "the file is there" not in out, (rows["Proj"], out)
+    code, out = script("Runs.lean")
+    assert code == 0 and out == "ran\n", (question, out)
     (proj / "warn").write_text("")
     rows, out = build()
     assert "the file is there" in out, (question, out)
