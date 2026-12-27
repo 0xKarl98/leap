@@ -435,7 +435,7 @@ fn an_overlapping_match_s_realized_splitter_records_its_sparse_cases_on_reducibl
 /// its compiled code is not public.
 #[test]
 fn a_definition_s_realized_splitter_keeps_its_code_private() {
-    check_project(&[("CompPoly", include_str!("../fixtures/private_splitter_visibility.lean"))]);
+    check_project(&[("AeneasMeta", include_str!("../fixtures/private_splitter_visibility.lean"))]);
 }
 
 /// The splitter of a well-founded function's match with an equation hypothesis and an overlapping catch-all, realized
