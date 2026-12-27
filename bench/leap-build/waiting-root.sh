@@ -225,10 +225,26 @@ code, out = mixed_script()
 assert code == 1 and "Lake's build of Root is older than leap's, which leap no longer has" in out, out
 mixed_build("Lib", "Root")
 assert mixed_script() == (0, "2\n"), mixed_script()
+# The same when Lake has built all the others since: its build of the root is the old one still, which has `root`.
+(mixed / "proj/Root.lean").write_text("import Std\n")
+(mixed / "proj/Lib/M0.lean").write_text("def m0 := 3\n")
+rows = mixed_build("Lib", "Root")
+assert rows["Root"].get("waiting"), rows["Root"]
+(mixed / "proj/Script.lean").write_text("import Root\ndef main : IO Unit := IO.println root\n")
+code, out = mixed_script()
+assert code == 1 and "root" in out and "of Lake" not in out, out
+subprocess.run([lake, "build", "Lib"], cwd=mixed / "proj", check=True, stdout=subprocess.DEVNULL, env={**os.environ, "LAKE_NO_CACHE": "1"})
+assert mixed_script() == (code, out), mixed_script()
+subprocess.run([lake, "build", "Root"], cwd=mixed / "proj", check=True, stdout=subprocess.DEVNULL, env={**os.environ, "LAKE_NO_CACHE": "1"})
+(mixed / "proj/Script.lean").write_text("import Root\ndef main : IO Unit := IO.println \"of the new one\"\n")
+assert mixed_script() == (0, "of the new one\n"), mixed_script()
 print("Lake's older build of a root that waited is not taken for its last one")
 
-# A linter that looks for a file at the end of the root, silently: the next build asks it again.
-plain = source["M11"]
+# A linter that looks for a file at the end of the root, silently, or that has a message: the root is committed, as what needs it
+# later could not build it as it was. The next build asks the linter again. A script runs over the root whatever the linter would
+# say by now.
+plain, root = source["M11"], (proj / "Proj.lean").read_text()
+(proj / "Proj.lean").write_text(root + "-- Looks.\n")
 linter = """import Lean
 open Lean Elab Command
 initialize addLinter { run := fun stx => do
@@ -239,24 +255,27 @@ initialize addLinter { run := fun stx => do
 for question in ('System.FilePath.pathExists "warn"', '(try discard <| IO.FS.realPath "warn"; pure true catch _ => pure false)'):
     write("M11", linter.replace("QUESTION", question))
     rows, out = build()
-    assert rows["Proj"].get("waiting") and "the file is there" not in out, (rows["Proj"], out)
+    assert "artifact" in rows["Proj"] and "the file is there" not in out, (rows["Proj"], out)
+    (proj / "warn").write_text("")
     code, out = script("Runs.lean")
     assert code == 0 and out == "ran\n", (question, out)
-    (proj / "warn").write_text("")
     rows, out = build()
     assert "the file is there" in out, (question, out)
     code, out = run(work / "waits", "build", "--wfail")
     assert code == 1 and "the file is there" in out, (question, out)
     (proj / "warn").unlink()
-# With the edit undone, only the root is left to build: it is not left waiting.
+write("M11", linter.replace("← QUESTION", "true"))
+rows, out = build()
+assert "artifact" in rows["Proj"] and "the file is there" in out, (rows["Proj"], out)
+# With the edits undone, only the root is left to build: it is not left waiting.
 write("M11", plain)
+(proj / "Proj.lean").write_text(root)
 rows, _ = build()
 assert "artifact" in rows["Proj"], rows["Proj"]
 print("what a linter reads at the end of the root is read again")
 
 # The root changes while the build runs, before it is elaborated: into other imports, whose build is not the first's, and
 # into more than imports, which the kernel gets in this build.
-root = (proj / "Proj.lean").read_text()
 kept = source["M9"]
 def rewrites(name, text, more=""):
     return kept + f"""theorem M9.{name} : 1 = 1 := rfl

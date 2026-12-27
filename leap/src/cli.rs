@@ -8552,22 +8552,29 @@ impl Workspace {
         lock_file(&lock, false).unwrap_or_else(|e| fail(&format!("{}: {e}", lock.display())))
     }
 
-    /// The builds of the workspace's set, if it is one over this toolchain, as `lean` finds them with the plan `plan`.
-    fn found_builds(&self, plan: &Plan) -> crate::build::found::FoundBuilds {
+    /// The workspace's set's `modules.txt`: empty if it is no set over this toolchain.
+    fn set_manifest(&self) -> String {
         let (set, toolchain) = (self.set(), std::fs::read_to_string(self.base.join("modules.txt")).unwrap_or_default());
-        let manifest = crate::build::deps::DependencySet::is_complete(&set).then(|| std::fs::read_to_string(set.join("modules.txt")).ok()).flatten()
-            .filter(|manifest| manifest.starts_with(&toolchain)).unwrap_or_default();
-        crate::build::found::FoundBuilds::read(&set, &manifest, &self.dir, &plan.workspace, plan_olean_search_path(Some(plan), None))
+        crate::build::deps::DependencySet::is_complete(&set).then(|| std::fs::read_to_string(set.join("modules.txt")).ok()).flatten()
+            .filter(|manifest| manifest.starts_with(&toolchain)).unwrap_or_default()
     }
 
-    /// The roots waiting for the kernel ([`crate::build::Waits`]) where `lean` looks for them ([`Workspace::found_builds`]). `set` are the
-    /// modules of the workspace's set.
-    fn found_waiting<'a>(&self, plan: &Plan, found: &crate::build::found::FoundBuilds, set: impl Iterator<Item = (&'a str, crate::artifact::Hash)>) -> FoundWaiting {
+    /// The builds of the workspace's set as `lean` finds them with the plan `plan`, and the roots that wait.
+    fn found_builds(&self, plan: &Plan) -> (crate::build::found::FoundBuilds, FoundWaiting) {
+        let manifest = self.set_manifest();
+        let found = crate::build::found::FoundBuilds::read(&self.set(), &manifest, &self.dir, &plan.workspace, plan_olean_search_path(Some(plan), None));
+        let waiting = self.found_waiting(plan, &found, &manifest);
+        (found, waiting)
+    }
+
+    /// The roots waiting for the kernel ([`crate::build::Waits`]) where `lean` looks for them. `manifest` is the workspace's set's. They count
+    /// for themselves, also when `lean` finds none of the set's builds.
+    fn found_waiting(&self, plan: &Plan, found: &crate::build::found::FoundBuilds, manifest: &str) -> FoundWaiting {
         let mut waiting = crate::build::Waits::all(&waiting_dir(&self.state));
         waiting.retain(|root| root.place.as_ref().is_some_and(|place| found.has_at(&root.module, place, &self.dir, &plan.workspace)));
         if waiting.is_empty() { return FoundWaiting::default(); }
-        let artifacts: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = set.collect();
-        let (roots, gone): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|root| root.is_over(|module| artifacts.get(module).copied()));
+        let artifacts: rustc_hash::FxHashMap<&str, &str> = manifest.lines().filter_map(|line| line.rsplit_once(' ')).collect();
+        let (roots, gone): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|root| root.is_over(|module| crate::artifact::of_hex(artifacts.get(module)?).ok()));
         FoundWaiting { roots, gone: gone.into_iter().map(|root| root.module).collect() }
     }
 
@@ -8600,9 +8607,8 @@ impl Workspace {
         let packages = self.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
         let (found, set, waiting) = {
             let _reading = self.read_set();
-            let found = self.found_builds(&packages);
+            let (found, waiting) = self.found_builds(&packages);
             let set = (!found.is_empty()).then(|| crate::build::deps::DependencySet::load(&self.set()));
-            let waiting = set.as_ref().map_or_else(FoundWaiting::default, |set| self.found_waiting(&packages, &found, set.modules.iter().map(|m| (m.header.module.as_str(), m.hash))));
             (found, set, waiting)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
@@ -8679,16 +8685,18 @@ impl Workspace {
             for m in plan.modules { planned.modules.entry(m.name.clone()).or_insert(m); }
         };
         let is_over_whole = |root: &crate::build::Waits, whole: &Set<&str>| root.imports.iter().all(|(i, _)| toolchain.contains(i.as_str()) || whole.contains(i.as_str()));
-        // The root as it was planned when it was built, if its source is what it was.
-        let root_module = |root: &crate::build::Waits| {
-            let planned = root.planned.as_ref()?;
-            let source = std::fs::read(&planned.file).ok()?;
-            // It has no code of its own to compile.
-            (root.source == Some(crate::artifact::hex(blake3::hash(&source).as_bytes()))).then(|| Module { precompile: false, ..planned.clone() })
-        };
-        // A script can load each of the roots by name too.
-        let by_name: Vec<String> = waiting.roots.iter().filter(|root| is_run && !imports.contains(&root.module) && is_over_whole(root, &whole) && root_module(root).is_some())
-            .map(|root| root.module.clone()).collect();
+        // The roots that wait as they were planned when they were built, those whose source is what it was: a copy of it, which stays so.
+        // They have no code of their own to compile. A script can load each by name too.
+        let mut as_built: Map<&str, Module> = Default::default();
+        for root in waiting.roots.iter().filter(|root| (is_run || imports.contains(&root.module)) && is_over_whole(root, &whole)) {
+            let Some(planned) = &root.planned else { continue };
+            let Ok(source) = std::fs::read(&planned.file) else { continue };
+            if crate::artifact::hex(blake3::hash(&source).as_bytes()) != root.source { continue; }
+            let file = self.own_set().join("roots").join(crate::name::module_file(&root.module, "lean"));
+            std::fs::create_dir_all(file.parent().expect("a directory")).and_then(|()| std::fs::write(&file, &source)).unwrap_or_else(|e| fail(&format!("{}: {e}", file.display())));
+            as_built.insert(&root.module, Module { file, precompile: false, ..planned.clone() });
+        }
+        let by_name: Vec<String> = as_built.keys().filter(|root| !imports.iter().any(|i| i == *root)).map(|root| (*root).to_owned()).collect();
         let imports: &[String] = &[imports, &by_name].concat();
         let to_plan: Vec<String> = imports.iter().filter(|i| !waiting.roots.iter().any(|root| root.module == **i)).cloned().collect();
         if !to_plan.iter().all(|i| whole.contains(i.as_str())) { plan(&to_plan, &mut planned); }
@@ -8709,7 +8717,7 @@ impl Workspace {
             if let Some(root) = waits.filter(|_| !has_leap) {
                 // It is over leap's builds of its imports.
                 if !is_over_whole(root, &whole) { return Err(NoBuilds::Apart(name)); }
-                let Some(module) = root_module(root) else { return Err(NoBuilds::Waits(name)) };
+                let Some(module) = as_built.remove(name.as_str()) else { return Err(NoBuilds::Waits(name)) };
                 todo.push((name.clone(), true));
                 todo.extend(module.imports.iter().rev().map(|i| (i.module.clone(), false)));
                 others.insert(name, module);
@@ -8807,10 +8815,7 @@ impl Workspace {
     fn unbuilt_import(&self, plan: &Plan, imports: &[String], cfg: BuildCfg) -> Option<usize> {
         let (found, waiting) = {
             let _reading = self.read_set();
-            let found = self.found_builds(plan);
-            let set = crate::build::deps::DependencySet::is_complete(&self.set()).then(|| load_manifest(&self.set()));
-            let waiting = set.map_or_else(FoundWaiting::default, |set| self.found_waiting(plan, &found, set.modules.iter().map(|(name, hash)| (name.as_str(), *hash))));
-            (found, waiting)
+            self.found_builds(plan)
         };
         // One of all the plan's dependencies.
         let mut baseline = None;
@@ -8900,7 +8905,7 @@ impl Workspace {
         let same = |name: &&str| root(name) == root(&missing.import);
         let dir = |name: &str| missing.plan.workspace.module_lean_lib_dir(name).map(str::to_owned);
         let baseline = self.baseline_modules();
-        let mut dirs = { let _reading = self.read_set(); self.found_builds(&missing.plan) }.dirs_with_root_of(&missing.import).to_vec();
+        let mut dirs = { let _reading = self.read_set(); self.found_builds(&missing.plan).0 }.dirs_with_root_of(&missing.import).to_vec();
         dirs.extend(missing.built.iter().chain(&baseline).map(String::as_str).filter(same).filter_map(dir));
         // Else those of the workspace's dependencies, when they are all there. This is about the error's words alone: whatever is
         // wrong with the default targets, or not there yet, is not the file's error.
@@ -9369,8 +9374,7 @@ impl WaitingRoots {
             .unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
     }
 
-    /// Record the roots that the build in `out` left waiting, without messages and from nothing but the source of their key
-    /// and their imports.
+    /// Record the roots that the build in `out` left waiting, of the source of their key.
     fn record(&self, out: &Path) {
         #[derive(serde::Deserialize)]
         struct Row<'a> { #[serde(borrow)] module: std::borrow::Cow<'a, str>, artifact: Option<std::borrow::Cow<'a, str>> }
@@ -9380,11 +9384,10 @@ impl WaitingRoots {
         let artifacts = rows.iter().filter_map(|row| Some((&*row.module, crate::artifact::of_hex(row.artifact.as_deref()?).ok()?))).collect();
         let waiting = waiting_rows(&status);
         for root in &self.roots {
-            let waits = waiting.iter().find(|row| row["module"] == root.module.as_str() && row["again"] != true && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
-            let silent = !std::fs::metadata(out.join(format!("{}.messages", root.module))).is_ok_and(|messages| messages.len() > 0);
+            let waits = waiting.iter().find(|row| row["module"] == root.module.as_str() && row["source"] == crate::artifact::hex(&root.source)).map(waiting_row);
             let file = self.file(root);
             // Without a record the next build elaborates it again.
-            let _ = match Self::over(root, &artifacts).zip(waits).filter(|_| silent) {
+            let _ = match Self::over(root, &artifacts).zip(waits) {
                 Some(kept) => std::fs::create_dir_all(&self.dir).and_then(|()| write_atomic(&file, &serde_json::to_vec(&kept).expect("a root's record"))),
                 None => std::fs::remove_file(&file),
             };
