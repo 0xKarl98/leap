@@ -78,7 +78,8 @@ fn discard_layer<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer) -> Result<(), S
     if let Some(first) = removed.iter().map(|l| l.id as usize).min() {
         env::rewind_versions(&mut rt.host.exts, first);
     }
-    env::restore_layered_states(rt, &removed, &[]);
+    let first_scope_op = env::select_scope_ops(&mut rt.host.exts, &visibility);
+    env::restore_layered_states(rt, &removed, &[], first_scope_op);
     rt.elab().select_syntax_layers(&visibility)
 }
 
