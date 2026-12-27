@@ -1307,6 +1307,9 @@ mod tests {
     #[test]
     #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
     fn builtin_collectors_match_the_parser_ir() {
+        if let Ok(version) = std::env::var("LEAP_TEST_LEAN_VERSION") {
+            lean_rt::patches::set_active_version(&version).unwrap();
+        }
         std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
             super::super::set_imports(&["Lean".into()]);
             let mut layer = super::super::Meta::<crate::meta::Meta>::load().expect("meta image");
