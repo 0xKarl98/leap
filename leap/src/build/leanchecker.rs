@@ -52,7 +52,7 @@ pub(super) const STOCK_TOOLCHAIN: Toolchain<'static> =
 const CORE_ROOTS: &[&str] = &["Init", "Std", "Lean", "Lake"];
 
 const HELP: &str = "\
-leanchecker (Leap) — verify Lean .olean files and NDJSON exports using Leap's kernel.
+leanchecker (Leap) — verify Lean .oleap/.olean files and NDJSON exports using Leap's kernel.
 
 Usage:
   leanchecker [OPTIONS] [MODULE...]
@@ -66,9 +66,10 @@ Options:
   --silent         Suppress informational stdout messages
   -h, --help       Show this help text
 
-Note: checking is performed by Leap's kernel, not Lean's C++ kernel. Every run checks
-targets and their transitive imports from their .olean files from scratch; no prior check,
-bootstrap image, or cache record is reused.";
+Note: checking is performed by Leap's kernel, not Lean's C++ kernel. Plain `leanchecker MODULE`
+checks targets and trusts the proofs of imported theorems, as stock leanchecker does; `--fresh`
+and `leap check` check every declaration and proof from scratch. File decoding runs in a
+separate process apart from the kernel.";
 
 /// Entry point when invoked as `leanchecker`.
 pub fn main(args: &[String]) -> i32 {
@@ -3010,6 +3011,185 @@ fn check_export(args: &[String], silent: bool) -> Result<i32, String> {
         }
     }
     Ok(0)
+}
+
+/// Exact Lean 4 `Name.cmp` on `crate::name::Names`.
+fn cmp_st_name(names: &crate::name::Names, a: Name, b: Name) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a == b {
+        return Ordering::Equal;
+    }
+    if a.is_anon() {
+        return Ordering::Less;
+    }
+    if b.is_anon() {
+        return Ordering::Greater;
+    }
+    match (names.part(a), names.part(b)) {
+        (Part::Num(_), Part::Str(_)) => Ordering::Less,
+        (Part::Str(_), Part::Num(_)) => Ordering::Greater,
+        (Part::Num(i1), Part::Num(i2)) => match cmp_st_name(names, names.prefix(a), names.prefix(b)) {
+            Ordering::Equal => i1.cmp(&i2),
+            ord => ord,
+        },
+        (Part::Str(s1), Part::Str(s2)) => match cmp_st_name(names, names.prefix(a), names.prefix(b)) {
+            Ordering::Equal => names.sym_str(s1).cmp(names.sym_str(s2)),
+            ord => ord,
+        },
+    }
+}
+
+/// Collect all axioms referenced by any other constant in an exported environment, sorted by Lean `Name.cmp`,
+/// each paired with the least referring constant by Lean `Name.cmp` (`Lake/Check/Axioms.lean:62-75`).
+fn export_used_axioms(st: &Store, consts: &FxHashMap<Name, Const>) -> Vec<(String, String)> {
+    let mut best_ref: FxHashMap<Name, Name> = FxHashMap::default();
+    let mut stack: Vec<Expr> = Vec::new();
+    let mut seen: FxHashSet<Expr> = FxHashSet::default();
+    for (&cname, c) in consts {
+        stack.clear();
+        seen.clear();
+        stack.push(c.ty);
+        match &c.kind {
+            Kind::Def { value, .. } | Kind::Opaque { value, .. } => stack.push(*value),
+            Kind::Thm { value, .. } => {
+                stack.push(value.expect_ready());
+            }
+            Kind::Rec { rules, .. } => {
+                for r in rules {
+                    stack.push(r.rhs);
+                }
+            }
+            _ => {}
+        }
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match st.get(e) {
+                E::Const(ref_n, _) => {
+                    if ref_n != cname && matches!(consts.get(&ref_n).map(|x| &x.kind), Some(Kind::Axiom)) {
+                        best_ref
+                            .entry(ref_n)
+                            .and_modify(|cur| {
+                                if cmp_st_name(&st.names, cname, *cur) == std::cmp::Ordering::Less {
+                                    *cur = cname;
+                                }
+                            })
+                            .or_insert(cname);
+                    }
+                }
+                E::App(f, a) | E::Lam(_, _, f, a) | E::Pi(_, _, f, a) => {
+                    stack.push(f);
+                    stack.push(a);
+                }
+                E::Let(_, t, v, b, _) => {
+                    stack.push(t);
+                    stack.push(v);
+                    stack.push(b);
+                }
+                E::MData(_, inner) | E::Proj(_, _, inner) => stack.push(inner),
+                _ => {}
+            }
+        }
+    }
+    let mut pairs: Vec<(Name, Name)> = best_ref.into_iter().collect();
+    pairs.sort_by(|(a, _), (b, _)| cmp_st_name(&st.names, *a, *b));
+    pairs
+        .into_iter()
+        .map(|(ax, rf)| (st.names.display(ax), st.names.display(rf)))
+        .collect()
+}
+
+/// Outcome of `check_export_for_lake_check` (`leap check --from-export`).
+pub(super) struct ExportAxiomCheckResult {
+    pub(super) used_axioms: Vec<(String, String)>,
+    pub(super) illegal_axioms: Vec<(String, String)>,
+    pub(super) kernel_error: Option<String>,
+}
+
+/// Parse an NDJSON export file, compute `usedAxioms` first, and if all axioms are permitted replay it
+/// through Leap's kernel (`leap_kernel::parse::Input`) with full quotient post-check.
+pub(super) fn check_export_for_lake_check(
+    path: &Path,
+    allowed_axioms: &[&str],
+) -> Result<ExportAxiomCheckResult, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut st = Store::empty();
+    let orig_consts = parse_export_reader(&mut st, BufReader::new(file))?;
+
+    let used_axioms = export_used_axioms(&st, &orig_consts);
+    let illegal_axioms: Vec<(String, String)> = used_axioms
+        .iter()
+        .filter(|(ax, _)| !allowed_axioms.contains(&ax.as_str()))
+        .cloned()
+        .collect();
+    if !illegal_axioms.is_empty() {
+        return Ok(ExportAxiomCheckResult { used_axioms, illegal_axioms, kernel_error: None });
+    }
+
+    let quot_n = st.names.str(Name::ANON, "Quot");
+    let quot_mk_n = st.names.str(quot_n, "mk");
+    let quot_lift_n = st.names.str(quot_n, "lift");
+    let quot_ind_n = st.names.str(quot_n, "ind");
+    let stripped = [quot_mk_n, quot_lift_n, quot_ind_n];
+
+    let replay_list: Vec<Const> = orig_consts
+        .iter()
+        .filter(|&(n, _)| !stripped.contains(n))
+        .map(|(_, c)| c.clone())
+        .collect();
+
+    let mut input = Input::new(kernel_threads());
+    let mut to = ToKernel::new();
+    if let Err(e) = replay_consts(&mut st, &mut input, &mut to, &replay_list, &[], None, false) {
+        return Ok(ExportAxiomCheckResult {
+            used_axioms,
+            illegal_axioms,
+            kernel_error: Some(format!("Lean default kernel rejects the solution: {e}")),
+        });
+    }
+
+    let verify_targets = [
+        (quot_n, "type"),
+        (quot_mk_n, "ctor"),
+        (quot_lift_n, "lift"),
+        (quot_ind_n, "ind"),
+    ];
+    for (qn, expected_kind_str) in verify_targets {
+        if let Some(orig) = orig_consts.get(&qn) {
+            let dname = st.names.display(qn);
+            let Some(kdecl) = lookup_visible_decl(&st, &mut input, &mut to, qn).cloned() else {
+                return Ok(ExportAxiomCheckResult {
+                    used_axioms,
+                    illegal_axioms,
+                    kernel_error: Some(format!(
+                        "Quotient post-check rejects the solution: Could not find quotient constant in final kernel env: {dname}"
+                    )),
+                });
+            };
+            let kind_ok = matches!(
+                (&orig.kind, &kdecl.kind),
+                (Kind::Quot(q), KKind::Quot(ks))
+                    if ks == expected_kind_str
+                        && matches!((q, expected_kind_str), (0, "type") | (1, "ctor") | (2, "lift") | (3, "ind"))
+            );
+            let ok = kind_ok
+                && !orig.unsafe_
+                && !kdecl.unsafe_
+                && kparams_eq(&st, &input, &orig.lparams, &kdecl.params)
+                && kexpr_eq(&st, &mut input, orig.ty, kdecl.ty);
+            if !ok {
+                return Ok(ExportAxiomCheckResult {
+                    used_axioms,
+                    illegal_axioms,
+                    kernel_error: Some(format!(
+                        "Quotient post-check rejects the solution: Quotient constant mismatch on: {dname}"
+                    )),
+                });
+            }
+        }
+    }
+    Ok(ExportAxiomCheckResult { used_axioms, illegal_axioms, kernel_error: None })
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ pub(crate) mod deps;
 pub(crate) mod dependency_cache;
 pub(crate) mod cache;
 mod census;
+pub(crate) mod check;
 mod checkpoint;
 pub(crate) use checkpoint::covers_workspace_hits;
 pub(crate) mod compare_artifacts;

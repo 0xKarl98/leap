@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# End-to-end regression suite for `leap check` and `lake check` (#1212), comparing Leap's
+# implementation against stock Lean 4.37's `lake check` on CLI options, exit codes, JSON schema,
+# axiom checks, sandbox enforcement, sibling path dependencies, and `--from-export` parity.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+LEAP_ELAB="${1:-${CARGO_TARGET_DIR:-$HERE/target}/release/leap-elab}"
+TOOLCHAIN=$(tr -d ' \n\r' < "$HERE/lean-meta/lean-toolchain")
+ELAN_TC_NAME="${TOOLCHAIN//\//--}"
+ELAN_TC_NAME="${ELAN_TC_NAME//:/---}"
+STOCK_BIN="${ELAN_HOME:-$HOME/.elan}/toolchains/$ELAN_TC_NAME/bin"
+
+[ -x "$LEAP_ELAB" ] || { echo "missing leap-elab at $LEAP_ELAB" >&2; exit 1; }
+[ -x "$STOCK_BIN/lake" ] || { echo "missing stock lake at $STOCK_BIN/lake" >&2; exit 1; }
+
+if [ -z "${LEAP_TOOLCHAIN:-}" ]; then
+  echo "LEAP_TOOLCHAIN must point to a matching toolchain dependency set" >&2
+  exit 1
+fi
+[ -f "$LEAP_TOOLCHAIN/modules.txt" ] || { echo "missing $LEAP_TOOLCHAIN/modules.txt" >&2; exit 1; }
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/check-regress.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+mkdir -p "$TMP/bin" "$TMP/home"
+ln -s "$LEAP_ELAB" "$TMP/bin/leap"
+ln -s "$LEAP_ELAB" "$TMP/bin/lake"
+LEAP="$TMP/bin/leap"
+LAKE="$TMP/bin/lake"
+STOCK_LAKE="$STOCK_BIN/lake"
+export ELAN_HOME="${ELAN_HOME:-$HOME/.elan}"
+
+pass=0
+fail=0
+check() {
+  local name="$1"; shift
+  if "$@"; then
+    echo "PASS: $name"
+    pass=$((pass + 1))
+  else
+    echo "FAIL: $name" >&2
+    fail=$((fail + 1))
+  fi
+}
+
+# 1. Help text and strict stock-only CLI flags (unknown flag / positional arg -> exit 2).
+check "leap-check-help" bash -lc '
+  out=$("'"$LEAP"'" check --help)
+  grep -qi "leap'\''s kernel" <<< "$out" &&
+  grep -q -- "--from-export" <<< "$out" &&
+  grep -q -- "--paranoid" <<< "$out" &&
+  grep -q -- "--inadvisably-no-sandbox" <<< "$out" &&
+  grep -q -- "--json" <<< "$out"
+'
+check "lake-check-help" bash -lc '
+  out=$("'"$LAKE"'" check --help)
+  grep -qi "leap'\''s kernel" <<< "$out"
+'
+check "unknown-flag-exit-2" bash -lc '
+  rc=0; "'"$LEAP"'" check --no-sandbox >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ]
+'
+check "positional-arg-exit-2" bash -lc '
+  rc=0; "'"$LEAP"'" check Foo >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ]
+'
+
+# 2. Missing lake-manifest.json -> exit 2.
+NOMAN="$TMP/nomanifest"
+mkdir -p "$NOMAN"
+printf '%s\n' "$TOOLCHAIN" > "$NOMAN/lean-toolchain"
+cat > "$NOMAN/lakefile.toml" << 'EOF'
+name = "noman"
+defaultTargets = ["NoMan"]
+[[lean_lib]]
+name = "NoMan"
+EOF
+cat > "$NOMAN/NoMan.lean" << 'EOF'
+theorem ok : True := trivial
+EOF
+check "missing-manifest-exit-2" bash -lc '
+  rc=0; HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$NOMAN"'" >"'"$TMP/nm.out"'" 2>"'"$TMP/nm.err"'" || rc=$?
+  [ "$rc" -eq 2 ] && grep -q "lake-manifest.json" "'"$TMP/nm.err"'"
+'
+
+# 3. Clean project: `leap check`, `lake check`, `--json`, and `--inadvisably-no-sandbox`.
+CLEAN="$TMP/clean"
+mkdir -p "$CLEAN/Clean"
+printf '%s\n' "$TOOLCHAIN" > "$CLEAN/lean-toolchain"
+cat > "$CLEAN/lakefile.toml" << 'EOF'
+name = "clean"
+defaultTargets = ["Clean"]
+[[lean_lib]]
+name = "Clean"
+EOF
+cat > "$CLEAN/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "clean", "lakeDir": ".lake"}
+EOF
+cat > "$CLEAN/Clean.lean" << 'EOF'
+theorem clean_ok : 1 + 1 = 2 := rfl
+theorem clean_prop (p : Prop) (h : p) : p := h
+EOF
+
+check "clean-leap-check" bash -lc '
+  out=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$CLEAN"'" 2>"'"$TMP/c1.err"'")
+  grep -q "Resolving dependencies" <<< "$out" &&
+  grep -q "Building and exporting" <<< "$out" &&
+  grep -q "Uses " <<< "$out" &&
+  grep -q "Running Lean default kernel on solution" <<< "$out" &&
+  grep -q "Lean default kernel accepts the solution" <<< "$out" &&
+  grep -q "using leap'\''s kernel" "'"$TMP/c1.err"'"
+'
+
+check "clean-lake-check" bash -lc '
+  out=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LAKE"'" check -d "'"$CLEAN"'" 2>"'"$TMP/c2.err"'")
+  grep -q "Lean default kernel accepts the solution" <<< "$out"
+'
+
+check "clean-json-schema" bash -lc '
+  out=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$CLEAN"'" --json 2>"'"$TMP/cj.err"'")
+  python3 -c '\''
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["version"] == "0.1.0", d
+assert d["sandboxed"] is True, d
+assert d["judgement"] == "accepted", d
+r = d["report"]
+assert r["resolve_dependencies"]["judgement"] == "success", r
+assert r["build_report"]["judgement"] == "success", r
+assert r["check_axioms"]["judgement"] == "success", r
+assert "str" in r["check_axioms"]["output"] and "string" in r["check_axioms"]["output"]["str"], r
+assert r["kernel_reports"]["Lean default"]["judgement"] == "success", r
+'\'' "$out"
+'
+
+check "no-sandbox-warning-and-json" bash -lc '
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$CLEAN"'" --inadvisably-no-sandbox >/dev/null 2>"'"$TMP/ns.err"'" &&
+  grep -q "WARNING: Sandbox disabled, this run is not trustworthy." "'"$TMP/ns.err"'" &&
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$CLEAN"'" --inadvisably-no-sandbox -J 2>"'"$TMP/nsj.err"'") &&
+  ! grep -q "WARNING: Sandbox disabled" "'"$TMP/nsj.err"'" &&
+  python3 -c '\''import json, sys; d = json.loads(sys.argv[1]); assert d["sandboxed"] is False and d["judgement"] == "accepted"'\'' "$j"
+'
+
+# 4. Illegal axiom (`sorry` and custom axiom) -> exit 1, check_axioms=failure, Lean default=skipped.
+SORRY="$TMP/sorry_proj"
+mkdir -p "$SORRY"
+printf '%s\n' "$TOOLCHAIN" > "$SORRY/lean-toolchain"
+cat > "$SORRY/lakefile.toml" << 'EOF'
+name = "sorry_proj"
+defaultTargets = ["SorryProj"]
+[[lean_lib]]
+name = "SorryProj"
+EOF
+cat > "$SORRY/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "sorry_proj", "lakeDir": ".lake"}
+EOF
+cat > "$SORRY/SorryProj.lean" << 'EOF'
+axiom myCheat : False
+theorem bad1 : False := myCheat
+theorem bad2 : False := sorry
+EOF
+
+check "illegal-axiom-rejected-and-skips-kernel" bash -lc '
+  rc=0
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$SORRY"'" --json 2>"'"$TMP/sx.err"'") || rc=$?
+  [ "$rc" -eq 1 ] &&
+  python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "failure", d
+r = d["report"]
+assert r["check_axioms"]["judgement"] == "failure", r
+msg = r["check_axioms"]["output"]["str"]["string"]
+assert "Axiom \x27myCheat\x27 is not permitted; it is used by \x27bad1\x27" in msg, msg
+assert "Axiom \x27sorryAx\x27 is not permitted; it is used by \x27bad2\x27" in msg, msg
+assert r["kernel_reports"]["Lean default"]["judgement"] == "skipped", r
+PY
+'
+
+# 5. Build error -> exit 1, build_report=failure, check_axioms=skipped, Lean default=skipped.
+BADBUILD="$TMP/bad_build"
+mkdir -p "$BADBUILD"
+printf '%s\n' "$TOOLCHAIN" > "$BADBUILD/lean-toolchain"
+cat > "$BADBUILD/lakefile.toml" << 'EOF'
+name = "bad_build"
+defaultTargets = ["BadBuild"]
+[[lean_lib]]
+name = "BadBuild"
+EOF
+cat > "$BADBUILD/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "bad_build", "lakeDir": ".lake"}
+EOF
+cat > "$BADBUILD/BadBuild.lean" << 'EOF'
+theorem broken : Nat := "not a nat"
+EOF
+
+check "build-error-json-and-exit-1" bash -lc '
+  rc=0
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$BADBUILD"'" --json 2>/dev/null) || rc=$?
+  [ "$rc" -eq 1 ] &&
+  python3 -c '\''
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "failure", d
+r = d["report"]
+assert r["build_report"]["judgement"] == "failure", r
+assert r["check_axioms"]["judgement"] == "skipped", r
+assert r["kernel_reports"]["Lean default"]["judgement"] == "skipped", r
+'\'' "$j"
+'
+
+# 6. Sandbox blocks hostile file write outside `.lake` during elaboration.
+HOSTILE="$TMP/hostile"
+MARKER="$TMP/escape-marker.txt"
+mkdir -p "$HOSTILE"
+printf '%s\n' "$TOOLCHAIN" > "$HOSTILE/lean-toolchain"
+cat > "$HOSTILE/lakefile.toml" << 'EOF'
+name = "hostile"
+defaultTargets = ["Hostile"]
+[[lean_lib]]
+name = "Hostile"
+EOF
+cat > "$HOSTILE/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "hostile", "lakeDir": ".lake"}
+EOF
+cat > "$HOSTILE/Hostile.lean" << EOF
+import Lean
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  IO.FS.writeFile "$MARKER" "pwned"
+EOF
+
+check "sandbox-blocks-hostile-write" bash -lc '
+  rc=0
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$HOSTILE"'" >"'"$TMP/hs.out"'" 2>"'"$TMP/hs.err"'" || rc=$?
+  [ "$rc" -eq 1 ] && [ ! -e "'"$MARKER"'" ]
+'
+
+# 7. Sibling local path dependency (Astra Finding 6).
+PATHBASE="$TMP/path_dep_test"
+mkdir -p "$PATHBASE/dep" "$PATHBASE/app"
+printf '%s\n' "$TOOLCHAIN" > "$PATHBASE/dep/lean-toolchain"
+cat > "$PATHBASE/dep/lakefile.toml" << 'EOF'
+name = "dep"
+defaultTargets = ["Dep"]
+[[lean_lib]]
+name = "Dep"
+EOF
+cat > "$PATHBASE/dep/Dep.lean" << 'EOF'
+def depVal : Nat := 42
+EOF
+printf '%s\n' "$TOOLCHAIN" > "$PATHBASE/app/lean-toolchain"
+cat > "$PATHBASE/app/lakefile.toml" << 'EOF'
+name = "app"
+defaultTargets = ["App"]
+[[require]]
+name = "dep"
+path = "../dep"
+[[lean_lib]]
+name = "App"
+EOF
+cat > "$PATHBASE/app/lake-manifest.json" << 'EOF'
+{"version": "1.1.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "dep",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../dep",
+   "configFile": "lakefile.toml"}],
+ "name": "app",
+ "lakeDir": ".lake"}
+EOF
+cat > "$PATHBASE/app/App.lean" << 'EOF'
+import Dep
+theorem app_ok : depVal = 42 := rfl
+EOF
+
+check "sibling-path-dependency-succeeds" bash -lc '
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$PATHBASE/app"'" --json 2>"'"$TMP/pd.err"'")
+  python3 -c '\''import json, sys; d = json.loads(sys.argv[1]); assert d["judgement"] == "accepted" and d["sandboxed"] is True, d'\'' "$j"
+'
+
+# 8. `--from-export` exact parity with stock `lake check --from-export --inadvisably-no-sandbox`.
+EXP="$TMP/exports"
+mkdir -p "$EXP"
+
+cat > "$EXP/ok.ndjson" << 'EOF'
+{"meta":{"formatVersion":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"propext"}}
+{"in":2,"str":{"pre":0,"str":"t"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"thm":{"name":2,"levelParams":[],"type":1,"value":1,"all":[2]}}
+EOF
+
+cat > "$EXP/illegal_ax.ndjson" << 'EOF'
+{"meta":{"formatVersion":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"myAx"}}
+{"in":2,"str":{"pre":0,"str":"t"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"thm":{"name":2,"levelParams":[],"type":1,"value":1,"all":[2]}}
+EOF
+
+cat > "$EXP/bad_proof.ndjson" << 'EOF'
+{"meta":{"formatVersion":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"propext"}}
+{"in":2,"str":{"pre":0,"str":"t"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}
+EOF
+
+check "from-export-missing-file-exit-2" bash -lc '
+  s_rc=0; l_rc=0
+  "'"$STOCK_LAKE"'" check --inadvisably-no-sandbox --from-export "'"$EXP/nope.ndjson"'" >/dev/null 2>&1 || s_rc=$?
+  "'"$LEAP"'" check --inadvisably-no-sandbox --from-export "'"$EXP/nope.ndjson"'" >/dev/null 2>&1 || l_rc=$?
+  [ "$s_rc" -eq 2 ] && [ "$l_rc" -eq 2 ]
+'
+
+check "from-export-dir-exit-2" bash -lc '
+  s_rc=0; l_rc=0
+  "'"$STOCK_LAKE"'" check --inadvisably-no-sandbox --from-export "'"$EXP"'" >/dev/null 2>&1 || s_rc=$?
+  "'"$LEAP"'" check --inadvisably-no-sandbox --from-export "'"$EXP"'" >/dev/null 2>&1 || l_rc=$?
+  [ "$s_rc" -eq 2 ] && [ "$l_rc" -eq 2 ]
+'
+
+check "from-export-illegal-axiom-parity" bash -lc '
+  s_rc=0; l_rc=0
+  sj=$("'"$STOCK_LAKE"'" check --inadvisably-no-sandbox --from-export "'"$EXP/illegal_ax.ndjson"'" --json 2>/dev/null) || s_rc=$?
+  lj=$("'"$LEAP"'" check --inadvisably-no-sandbox --from-export "'"$EXP/illegal_ax.ndjson"'" --json 2>/dev/null) || l_rc=$?
+  [ "$s_rc" -eq 1 ] && [ "$l_rc" -eq 1 ] &&
+  python3 -c '\''
+import json, sys
+s, l = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert s == l, f"stock={s}\nleap={l}"
+'\'' "$sj" "$lj"
+'
+
+check "from-export-bad-proof-parity" bash -lc '
+  s_rc=0; l_rc=0
+  sj=$("'"$STOCK_LAKE"'" check --inadvisably-no-sandbox --from-export "'"$EXP/bad_proof.ndjson"'" --json 2>/dev/null) || s_rc=$?
+  lj=$("'"$LEAP"'" check --inadvisably-no-sandbox --from-export "'"$EXP/bad_proof.ndjson"'" --json 2>/dev/null) || l_rc=$?
+  [ "$s_rc" -eq 1 ] && [ "$l_rc" -eq 1 ] &&
+  python3 -c '\''
+import json, sys
+s, l = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert s["version"] == l["version"] and s["sandboxed"] == l["sandboxed"] and s["judgement"] == l["judgement"]
+assert s["report"]["check_axioms"] == l["report"]["check_axioms"]
+assert s["report"]["kernel_reports"]["Lean default"]["judgement"] == "failure"
+assert l["report"]["kernel_reports"]["Lean default"]["judgement"] == "failure"
+'\'' "$sj" "$lj"
+'
+
+# Valid export: a theorem proving `Prop : Type 0` using zero axioms (`Sort 0 : Sort 1`? `P : Prop`, `p : P`, `t : P := p` uses propext? No: `id : (A : Prop) -> A -> A`).
+cat > "$EXP/valid.ndjson" << 'EOF'
+{"meta":{"formatVersion":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"idProp"}}
+{"in":2,"str":{"pre":0,"str":"P"}}
+{"in":3,"str":{"pre":0,"str":"h"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":3,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":2,"type":0,"body":3,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":3,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":2,"type":0,"body":5,"binderInfo":"default"}}
+{"thm":{"name":1,"levelParams":[],"type":4,"value":6,"all":[1]}}
+EOF
+
+check "from-export-valid-parity" bash -lc '
+  sj=$("'"$STOCK_LAKE"'" check --inadvisably-no-sandbox --from-export "'"$EXP/valid.ndjson"'" --json 2>/dev/null)
+  lj=$("'"$LEAP"'" check --inadvisably-no-sandbox --from-export "'"$EXP/valid.ndjson"'" --json 2>/dev/null)
+  python3 -c '\''
+import json, sys
+s, l = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert s == l, f"stock={s}\nleap={l}"
+'\'' "$sj" "$lj"
+'
+
+echo "=== check-regress: $pass passed, $fail failed ==="
+[ "$fail" -eq 0 ]

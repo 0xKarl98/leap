@@ -58,6 +58,15 @@ fn command() {
         leap_sys::allocator::configure_build_allocator();
         fast_exit(build::leanchecker_stream::decode_child_main());
     }
+    if args.get(1).map(String::as_str) == Some("--leap-check-resolve") {
+        let Some(dir) = args.get(2) else { std::process::exit(2) };
+        std::process::exit(cli::run_check_resolve(std::path::Path::new(dir)));
+    }
+    if args.get(1).map(String::as_str) == Some("--leap-check-build") {
+        let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { std::process::exit(2) };
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(cli::run_check_build(std::path::Path::new(dir), std::path::Path::new(out)));
+    }
     // Run as `leap`, the command line that replaces Lake's.
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leap") {
         std::process::exit(cli::main(&args[1..]));

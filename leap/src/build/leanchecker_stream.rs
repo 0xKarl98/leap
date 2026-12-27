@@ -5673,6 +5673,176 @@ fn replay_views_isolated_from(
     Ok(header.used_release_core)
 }
 
+/// Result of `run_isolated_check_for_lake_check` (`leap check` / `lake check` over `.oleap` / `.olean`).
+pub(super) struct AxiomCheckResult {
+    pub(super) used_release_core: bool,
+    /// `(axiom_name, least_referring_const_name)` sorted by Lean `Name.cmp`.
+    pub(super) used_axioms: Vec<(String, String)>,
+    /// Subset of `used_axioms` whose axiom is not in the permitted list.
+    pub(super) illegal_axioms: Vec<(String, String)>,
+    /// `Some(msg)` if the kernel rejected the environment (only meaningful when `illegal_axioms.is_empty()`).
+    pub(super) kernel_error: Option<String>,
+}
+
+/// Exact Lean 4 `Name.cmp` (`Lean/Data/Name.lean:67-80`): `anonymous < num < str`, comparing prefixes first
+/// within the same constructor kind.
+fn cmp_kname(input: &Input, a: kt::Name, b: kt::Name) -> std::cmp::Ordering {
+    use leap_kernel::env::NameKey;
+    use std::cmp::Ordering;
+    if a == b {
+        return Ordering::Equal;
+    }
+    match (input.name_key(a), input.name_key(b)) {
+        (NameKey::Root, NameKey::Root) => Ordering::Equal,
+        (NameKey::Root, _) => Ordering::Less,
+        (_, NameKey::Root) => Ordering::Greater,
+        (NameKey::Num(_, _), NameKey::Str(_, _)) => Ordering::Less,
+        (NameKey::Str(_, _), NameKey::Num(_, _)) => Ordering::Greater,
+        (NameKey::Num(p1, i1), NameKey::Num(p2, i2)) => {
+            let (p1, p2) = (*p1, *p2);
+            match cmp_kname(input, p1, p2) {
+                Ordering::Equal => i1.cmp(i2),
+                ord => ord,
+            }
+        }
+        (NameKey::Str(p1, s1), NameKey::Str(p2, s2)) => {
+            let (p1, p2) = (*p1, *p2);
+            match cmp_kname(input, p1, p2) {
+                Ordering::Equal => s1.as_ref().cmp(s2.as_ref()),
+                ord => ord,
+            }
+        }
+    }
+}
+
+/// Record direct references to any declared `Axiom` constant from safe non-partial declarations in `pm`,
+/// matching `Lake.Check.usedAxioms` (`Lake/Check/Axioms.lean:62-75`).
+fn record_module_used_axioms(
+    pm: &PipeMod,
+    k_names: &[kt::Name],
+    input: &Input,
+    axiom_gids: &mut FxHashSet<u32>,
+    axiom_best_ref: &mut FxHashMap<kt::Name, kt::Name>,
+    allowed_axioms: &FxHashSet<kt::Name>,
+    has_illegal_axiom: &mut bool,
+) {
+    for c in &pm.consts {
+        if !c.unsafe_ && matches!(c.kind, ModKind::Axiom) {
+            axiom_gids.insert(c.name);
+        }
+    }
+    if axiom_gids.is_empty() {
+        return;
+    }
+    // Single forward pass over `pm.exprs` (wire order guarantees `child < parent`).
+    let mut has_ax = vec![false; pm.exprs.len()];
+    let mut any_ax = false;
+    for (i, ex) in pm.exprs.iter().enumerate() {
+        let hit = match ex {
+            ModExpr::Const(n, _, _) => axiom_gids.contains(n),
+            ModExpr::App(f, a) | ModExpr::Lam(f, a) | ModExpr::Pi(f, a) => {
+                has_ax[*f as usize] || has_ax[*a as usize]
+            }
+            ModExpr::Let(t, v, b) => {
+                has_ax[*t as usize] || has_ax[*v as usize] || has_ax[*b as usize]
+            }
+            ModExpr::Proj(_, _, inner) => has_ax[*inner as usize],
+            _ => false,
+        };
+        has_ax[i] = hit;
+        any_ax |= hit;
+    }
+    if !any_ax {
+        return;
+    }
+
+    let mut stack: Vec<u32> = Vec::new();
+    let mut seen_expr: Vec<u32> = vec![0; pm.exprs.len()];
+    let mut stamp: u32 = 0;
+
+    for c in &pm.consts {
+        if c.unsafe_ || matches!(c.kind, ModKind::Def { partial: true, .. }) {
+            continue;
+        }
+        let mut push_root = |e: u32, st: &mut Vec<u32>| {
+            if has_ax[e as usize] {
+                st.push(e);
+            }
+        };
+        stack.clear();
+        push_root(c.ty, &mut stack);
+        match &c.kind {
+            ModKind::Def { value, .. } | ModKind::Thm { value, .. } | ModKind::Opaque { value, .. } => {
+                push_root(*value, &mut stack);
+            }
+            ModKind::Rec { rules, .. } => {
+                for r in rules {
+                    push_root(r.rhs, &mut stack);
+                }
+            }
+            _ => {}
+        }
+        if stack.is_empty() {
+            continue;
+        }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen_expr.fill(0);
+            stamp = 1;
+        }
+        let ref_kn = k_names[c.name as usize];
+        while let Some(eid) = stack.pop() {
+            if seen_expr[eid as usize] == stamp {
+                continue;
+            }
+            seen_expr[eid as usize] = stamp;
+            match &pm.exprs[eid as usize] {
+                ModExpr::Const(n, _, _) => {
+                    if *n != c.name && axiom_gids.contains(n) {
+                        let ax_kn = k_names[*n as usize];
+                        if !allowed_axioms.contains(&ax_kn) {
+                            *has_illegal_axiom = true;
+                        }
+                        axiom_best_ref
+                            .entry(ax_kn)
+                            .and_modify(|cur| {
+                                if cmp_kname(input, ref_kn, *cur) == std::cmp::Ordering::Less {
+                                    *cur = ref_kn;
+                                }
+                            })
+                            .or_insert(ref_kn);
+                    }
+                }
+                ModExpr::App(f, a) | ModExpr::Lam(f, a) | ModExpr::Pi(f, a) => {
+                    if has_ax[*f as usize] {
+                        stack.push(*f);
+                    }
+                    if has_ax[*a as usize] {
+                        stack.push(*a);
+                    }
+                }
+                ModExpr::Let(t, v, b) => {
+                    if has_ax[*t as usize] {
+                        stack.push(*t);
+                    }
+                    if has_ax[*v as usize] {
+                        stack.push(*v);
+                    }
+                    if has_ax[*b as usize] {
+                        stack.push(*b);
+                    }
+                }
+                ModExpr::Proj(_, _, inner) => {
+                    if has_ax[*inner as usize] {
+                        stack.push(*inner);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Run the isolated parent/child checker (both default mode and `--fresh` mode).
 /// Returns `Ok(used_release_core)` on acceptance.
 pub(super) fn run_isolated_check(
@@ -5680,6 +5850,37 @@ pub(super) fn run_isolated_check(
     verbose: bool,
     silent: bool,
 ) -> Result<bool, String> {
+    let res = run_isolated_check_inner(req, verbose, silent, None)?;
+    if let Some(err) = res.kernel_error {
+        return Err(err);
+    }
+    Ok(res.used_release_core)
+}
+
+/// Run the isolated parent/child `--fresh` checker for `leap check` / `lake check`, collecting
+/// `usedAxioms` before reporting kernel results and skipping kernel checks if an illegal axiom is found.
+pub(super) fn run_isolated_check_for_lake_check(
+    req: &DecodeRequest,
+    allowed_axioms: &[&str],
+) -> Result<AxiomCheckResult, String> {
+    debug_assert!(req.fresh, "leap check must always run in --fresh mode");
+    run_isolated_check_inner(req, false, true, Some(allowed_axioms))
+}
+
+fn intern_dotted_kname(input: &mut Input, dotted: &str) -> kt::Name {
+    let mut cur: kt::Name = 0;
+    for seg in dotted.split('.') {
+        cur = input.str_name(cur, seg);
+    }
+    cur
+}
+
+fn run_isolated_check_inner(
+    req: &DecodeRequest,
+    verbose: bool,
+    silent: bool,
+    allowed_axioms_opt: Option<&[&str]>,
+) -> Result<AxiomCheckResult, String> {
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
 
@@ -5699,8 +5900,18 @@ pub(super) fn run_isolated_check(
     // Multi-target module runs, tiny projects, or module targets sitting atop legacy imports use exact per-module
     // views immediately (reusing the already-spawned cone child). Pure-module single/leaf targets stay in flat mode
     // by declaring hidden imported unexposed definitions as `Opaque` (strictly stricter), falling back only if needed.
-    if any_module_target && (total_imports == 0 || n_mods <= 32 || any_legacy_import) {
-        return replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing);
+    if allowed_axioms_opt.is_none()
+        && any_module_target
+        && (total_imports == 0 || n_mods <= 32 || any_legacy_import)
+    {
+        let used_core =
+            replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing)?;
+        return Ok(AxiomCheckResult {
+            used_release_core: used_core,
+            used_axioms: Vec::new(),
+            illegal_axioms: Vec::new(),
+            kernel_error: None,
+        });
     }
 
     let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
@@ -5734,6 +5945,14 @@ pub(super) fn run_isolated_check(
     let char_of_nat = input.str_name(char_n, "ofNat");
     let eq_name = input.str_name(0, "Eq");
 
+    let allowed_axiom_knames: FxHashSet<kt::Name> = allowed_axioms_opt
+        .map(|list| list.iter().map(|s| intern_dotted_kname(&mut input, s)).collect())
+        .unwrap_or_default();
+    let mut axiom_gids: FxHashSet<u32> = FxHashSet::default();
+    let mut axiom_best_ref: FxHashMap<kt::Name, kt::Name> = FxHashMap::default();
+    let mut has_illegal_axiom = false;
+    let mut deferred_kernel_err: Option<String> = None;
+
     let small_nats = make_small_nats();
     let mut uargs = UArgsCache::default();
     let mut post = PostChecks::default();
@@ -5764,6 +5983,21 @@ pub(super) fn run_isolated_check(
                 return Err(e);
             }
         };
+        if allowed_axioms_opt.is_some() {
+            record_module_used_axioms(
+                &pm,
+                &k_names,
+                &input,
+                &mut axiom_gids,
+                &mut axiom_best_ref,
+                &allowed_axiom_knames,
+                &mut has_illegal_axiom,
+            );
+            if has_illegal_axiom || deferred_kernel_err.is_some() {
+                // Keep scanning remaining modules for complete axiom reporting without spending kernel work.
+                continue;
+            }
+        }
         compute_pipe_used_consts(&mut pm, &k_names, &owners, trans_ref);
         if let Some(t) = t_r {
             timings.read_and_deps += t.elapsed();
@@ -5825,6 +6059,10 @@ pub(super) fn run_isolated_check(
                 break;
             }
             Err(e) => {
+                if allowed_axioms_opt.is_some() {
+                    deferred_kernel_err = Some(e);
+                    continue;
+                }
                 kill_child(child);
                 if !req.fresh && m.is_target {
                     eprintln!("leanchecker found a problem in {}", m.name);
@@ -5839,12 +6077,20 @@ pub(super) fn run_isolated_check(
                 pending_fresh_decls = 0;
                 let t_fl = Instant::now();
                 if let Err(e) = input.flush().map_err(|e| e.to_string()) {
+                    if allowed_axioms_opt.is_some() {
+                        deferred_kernel_err = Some(e);
+                        continue;
+                    }
                     kill_child(child);
                     return Err(e);
                 }
                 timings.flush += t_fl.elapsed();
                 let t_post = Instant::now();
                 if let Err(e) = verify_post_checks(&mut input, &post) {
+                    if allowed_axioms_opt.is_some() {
+                        deferred_kernel_err = Some(e);
+                        continue;
+                    }
                     kill_child(child);
                     return Err(e);
                 }
@@ -5866,7 +6112,13 @@ pub(super) fn run_isolated_check(
         if req.fresh {
             return Err("fresh replay encountered conflicting non-theorem declarations across modules".into());
         }
-        return replay_views_isolated(req, verbose, silent);
+        let used_core = replay_views_isolated(req, verbose, silent)?;
+        return Ok(AxiomCheckResult {
+            used_release_core: used_core,
+            used_axioms: Vec::new(),
+            illegal_axioms: Vec::new(),
+            kernel_error: None,
+        });
     }
 
     let (discover_ms, decode_ms, child_rss_kib) =
@@ -5887,6 +6139,38 @@ pub(super) fn run_isolated_check(
         };
     finish_child(child, &mut reader)?;
 
+    // Build sorted `usedAxioms` / `illegalAxioms` before freeing maps or flushing kernel.
+    let mut used_axioms = Vec::new();
+    let mut illegal_axioms = Vec::new();
+    if allowed_axioms_opt.is_some() {
+        let mut pairs: Vec<(kt::Name, kt::Name)> = axiom_best_ref.into_iter().collect();
+        pairs.sort_by(|(a, _), (b, _)| cmp_kname(&input, *a, *b));
+        for (ax_kn, ref_kn) in pairs {
+            let ax_s = input.name_text(ax_kn).to_string();
+            let ref_s = input.name_text(ref_kn).to_string();
+            if !allowed_axiom_knames.contains(&ax_kn) {
+                illegal_axioms.push((ax_s.clone(), ref_s.clone()));
+            }
+            used_axioms.push((ax_s, ref_s));
+        }
+        if !illegal_axioms.is_empty() {
+            return Ok(AxiomCheckResult {
+                used_release_core: header.used_release_core,
+                used_axioms,
+                illegal_axioms,
+                kernel_error: None,
+            });
+        }
+        if let Some(err) = deferred_kernel_err {
+            return Ok(AxiomCheckResult {
+                used_release_core: header.used_release_core,
+                used_axioms,
+                illegal_axioms,
+                kernel_error: Some(err),
+            });
+        }
+    }
+
     // Free parent-only tracking maps and purge allocator pages before final `flush()`.
     drop(owners);
     drop(mod_trans_imports);
@@ -5901,7 +6185,21 @@ pub(super) fn run_isolated_check(
     let t_fl = Instant::now();
     if let Err(e) = input.flush().map_err(|e| e.to_string()) {
         if downgraded_unexposed && !req.fresh {
-            return replay_views_isolated(req, verbose, silent);
+            let used_core = replay_views_isolated(req, verbose, silent)?;
+            return Ok(AxiomCheckResult {
+                used_release_core: used_core,
+                used_axioms: Vec::new(),
+                illegal_axioms: Vec::new(),
+                kernel_error: None,
+            });
+        }
+        if allowed_axioms_opt.is_some() {
+            return Ok(AxiomCheckResult {
+                used_release_core: header.used_release_core,
+                used_axioms,
+                illegal_axioms,
+                kernel_error: Some(e),
+            });
         }
         if !req.fresh && let Some(t) = req.targets.first() {
             eprintln!("leanchecker found a problem in {t}");
@@ -5912,6 +6210,14 @@ pub(super) fn run_isolated_check(
 
     let t_post = Instant::now();
     if let Err(e) = verify_post_checks(&mut input, &post) {
+        if allowed_axioms_opt.is_some() {
+            return Ok(AxiomCheckResult {
+                used_release_core: header.used_release_core,
+                used_axioms,
+                illegal_axioms,
+                kernel_error: Some(e),
+            });
+        }
         if !req.fresh && let Some(t) = req.targets.first() {
             eprintln!("leanchecker found a problem in {t}");
         }
@@ -5939,5 +6245,10 @@ pub(super) fn run_isolated_check(
         );
     }
 
-    Ok(header.used_release_core)
+    Ok(AxiomCheckResult {
+        used_release_core: header.used_release_core,
+        used_axioms,
+        illegal_axioms,
+        kernel_error: None,
+    })
 }

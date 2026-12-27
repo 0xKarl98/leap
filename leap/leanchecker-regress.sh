@@ -317,16 +317,25 @@ check "ill-typed-unsafe-both-accept" bash -lc '
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" Tamper.IllTypedUnsafe >/dev/null 2>&1
 '
 
-# Tampered import `.olean`: leap checks imports in default mode and MUST reject!
+# Tampered import theorem proof (`Pkg.Base.baseOk`): default mode trusts imported theorem proofs (matching stock),
+# while `--fresh` checks every imported theorem proof and rejects on both stock and leap.
 cp "$TAMPER/lib/TamperBase/Pkg/Base.olean"* "$PROJ/.lake/build/lib/lean/Pkg/"
-check "tampered-import-rejected-in-default" bash -lc '
-  ! (cd "'"$PROJ"'" && HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$LP"'" "'"$LEAP_LC"'" -v Pkg.Use >"'"$TMP/ti.out"'" 2>"'"$TMP/ti.err"'")
+check "tampered-import-thm-trusted-in-default-matches-stock" bash -lc '
+  (cd "'"$PROJ"'" && LEAN_PATH="'"$LP"'" "'"$STOCK_LC"'" Pkg.Use >/dev/null 2>&1) &&
+  (cd "'"$PROJ"'" && HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$LP"'" "'"$LEAP_LC"'" Pkg.Use >/dev/null 2>&1)
+'
+check "tampered-import-thm-rejected-in-fresh" bash -lc '
+  ! (cd "'"$PROJ"'" && LEAN_PATH="'"$LP"'" "'"$STOCK_LC"'" --fresh Pkg.Use >/dev/null 2>&1) &&
+  ! (cd "'"$PROJ"'" && HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$LP"'" "'"$LEAP_LC"'" --fresh Pkg.Use >"'"$TMP/ti.out"'" 2>"'"$TMP/ti.err"'")
 '
 
 # Two-module forged import chain (`#1177`): `Tamper.ForgedA` (`boom : False := Prop`) imported by `Tamper.ForgedB`.
-# Leap rejects `Tamper.ForgedB` in both default mode (stricter than stock) and `--fresh` (matching stock).
-check "forged-import-thm-default" bash -lc '
-  ! HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" Tamper.ForgedB >"'"$TMP/fd.out"'" 2>"'"$TMP/fd.err"'" &&
+# Plain `leanchecker Tamper.ForgedB` trusts imported theorem proofs (matching stock); `--fresh` rejects on both,
+# and checking `Tamper.ForgedA` directly rejects in default mode on both.
+check "forged-import-thm-default-matches-stock" bash -lc '
+  LEAN_PATH="'"$TLP"'" "'"$STOCK_LC"'" Tamper.ForgedB >/dev/null 2>&1 &&
+  HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" Tamper.ForgedB >/dev/null 2>&1 &&
+  ! HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" Tamper.ForgedA >"'"$TMP/fd.out"'" 2>"'"$TMP/fd.err"'" &&
   grep -q "value does not have the declared type" "'"$TMP/fd.err"'"
 '
 check "forged-import-thm-fresh" bash -lc '
@@ -482,7 +491,7 @@ if [ -n "${LEAP_TOOLCHAIN:-}" ] && [ -f "$LEAP_TOOLCHAIN/modules.txt" ]; then
   check "release-core-fallback-when-no-core-olean" bash -lc '
     HOME="'"$LEAP_HOME"'" LEAN_SYSROOT="'"$TMP/empty-sysroot"'" LEAN_PATH="'"$PROJ/.lake/build/lib/lean"'" \
       LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP_LC"'" Pkg.Use >"'"$TMP/rc1.out"'" 2>"'"$TMP/rc1.err"'" &&
-    grep -q "checked .* module(s) from Leap'\''s own core, not stock Lean'\''s core" "'"$TMP/rc1.err"'"
+    grep -q "checked leap'\''s own core modules from scratch" "'"$TMP/rc1.err"'"
   '
 
   # (b) Partial core `.olean` on LEAN_PATH (only Init.Prelude): all-or-nothing refuses fallback and fails.
