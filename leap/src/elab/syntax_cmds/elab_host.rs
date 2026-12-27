@@ -249,6 +249,9 @@ impl<C: Core> Elab<C> {
     fn syntax_value_inner(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.reset();
         self.command.scope.sync(&mut self.m);
+        // `runTermElabM` elaborates the section variables first. No generated definition uses one: a rule's name for one is
+        // that of a quotation.
+        self.take_section_variable_scopes();
         // `elabMutualDef`'s context: the declaration name for auxiliary names, exported unless private or the body
         // is not exposed (a generated `meta def` outside an `@[expose] meta section`).
         self.decl_name = decl;
