@@ -432,7 +432,15 @@ mod tests {
         }
         uses.record(key, None, crate::record::MODULE_LAYER);
         uses.merge_proof(key, Name(3), &start);
-        assert!(!uses.hidden(key, None));
+        // Those of the first proof, the command and the second proof: the discarded one is gone, the later one stays.
+        for _ in 0..2 {
+            let seen = |proof: Option<Name>| [key; 3].map(uses.seen_in(proof));
+            assert_eq!(seen(None), [false, true, false]);
+            assert_eq!(seen(Some(Name(2))), [true, true, false]);
+            assert_eq!(seen(Some(Name(3))), [false, true, true]);
+            assert!(!uses.hidden(key, None));
+            uses.settle();
+        }
     }
 
     #[test]
