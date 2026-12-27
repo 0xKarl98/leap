@@ -662,6 +662,22 @@ pub(crate) fn snapshot_from_observed(o: &Observed, given: &[(&str, String)]) -> 
     Some(Snapshot { taken, stamps, read, listed, stat, lstat, real, env, spawned, metas: Some(LookedAt::captured(o)) })
 }
 
+/// On a missing configuration trace, Lake.importConfigFile calls IO.FS.createDirAll
+/// on the package's .lake directory. Its isDir probe is internal to creating the
+/// directory. Keep the resulting directory as a plan input only when no other
+/// observation could depend on its absence.
+pub(crate) fn refresh_config_dir(o: &mut Observed, dir: &Path, trace: &Path) {
+    let cap = &mut o.captured;
+    if cap.created_after_probe.contains(dir)
+        && cap.stat.get(trace) == Some(&0) && cap.changed_paths.contains(trace)
+        && !o.read.contains(dir) && !o.listed.contains(dir) && !o.lstat.contains(dir) && !o.real.contains(dir)
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+    {
+        cap.stat.insert(dir.to_path_buf(), 2);
+        cap.changed_paths.remove(dir);
+    }
+}
+
 /// When Lake created `manifest` (`lake-manifest.json`, absent before the run) during a workspace load without
 /// spawning any non-query process, refresh `manifest`'s captured observations from disk and clear it from
 /// `changed_paths` so the resulting plan and catalog can be cached without running a second `LakeOptions meta`
@@ -4626,6 +4642,36 @@ mod tests {
             let expected = std::fs::canonicalize(p).ok();
             assert_eq!(actual, expected, "canonicalize_parents mismatch for {}", p.display());
         }
+    }
+
+    #[test]
+    fn created_config_directory_stays_a_plan_input() {
+        let tmp = Dir::new("created-config-dir");
+        let dir = tmp.path().join(".lake");
+        let trace = tmp.path().join("lakefile.olean.trace");
+        std::fs::create_dir(&dir).unwrap();
+        let mut obs = Observed::default();
+        obs.stat.insert(dir.clone());
+        obs.captured.stat.insert(dir.clone(), 0);
+        obs.captured.created_after_probe.insert(dir.clone());
+        obs.captured.changed_paths.insert(dir.clone());
+        refresh_config_dir(&mut obs, &dir, &trace);
+        assert!(snapshot_from_observed(&obs, &[]).is_none());
+        obs.captured.stat.insert(trace.clone(), 0);
+        obs.captured.changed_paths.insert(trace.clone());
+        let mut seen = obs.clone();
+        seen.listed.insert(dir.clone());
+        refresh_config_dir(&mut seen, &dir, &trace);
+        assert!(seen.captured.changed_paths.contains(&dir));
+        refresh_config_dir(&mut obs, &dir, &trace);
+        assert!(obs.captured.changed_paths.remove(&trace));
+        let snap = snapshot_from_observed(&obs, &[]).unwrap();
+        obs.clear_captured();
+        let entry = tmp.path().join("plans/entry");
+        assert!(store_value_snapshot(&entry, b"cached", &obs, &snap));
+        assert!(lookup_value(&entry, &[]).is_some());
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(lookup_value(&entry, &[]).is_none());
     }
 
     #[test]

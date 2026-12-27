@@ -315,6 +315,12 @@ pub struct CapturedValues {
     pub listed: std::collections::BTreeMap<std::path::PathBuf, Option<String>>,
     pub stat: std::collections::BTreeMap<std::path::PathBuf, u8>,
     pub lstat: std::collections::BTreeMap<std::path::PathBuf, u8>,
+    /// Directories made after a single metadata probe found them missing. A second
+    /// probe means the absence may also be an input to the program.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub created_after_probe: std::collections::BTreeSet<std::path::PathBuf>,
+    #[serde(skip)]
+    repeated_probe: std::collections::BTreeSet<std::path::PathBuf>,
     /// The size and modification time (nanoseconds since the epoch) that a `stat` or `lstat` of a file or link gave, or
     /// `None` when repeated ones in the same run differed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -339,6 +345,7 @@ impl CapturedValues {
             && self.listed.is_empty()
             && self.stat.is_empty()
             && self.lstat.is_empty()
+            && self.created_after_probe.is_empty()
             && self.stat_meta.is_empty()
             && self.lstat_meta.is_empty()
             && self.real.is_empty()
@@ -374,14 +381,10 @@ impl CapturedValues {
                 self.listed.insert(p, v);
             }
         }
+        self.created_after_probe.extend(other.created_after_probe);
+        self.repeated_probe.extend(other.repeated_probe);
         for (p, v) in other.stat {
-            if let Some(&prev) = self.stat.get(&p) {
-                if prev != v {
-                    self.changed_paths.insert(p);
-                }
-            } else {
-                self.stat.insert(p, v);
-            }
+            self.record_stat(p, v);
         }
         for (p, v) in other.lstat {
             if let Some(&prev) = self.lstat.get(&p) {
@@ -439,11 +442,23 @@ impl CapturedValues {
 
     fn record_stat(&mut self, abs: std::path::PathBuf, kind: u8) {
         if let Some(&prev) = self.stat.get(&abs) {
+            if prev == 0 || kind == 0 {
+                self.repeated_probe.insert(abs.clone());
+                self.created_after_probe.remove(&abs);
+            }
             if prev != kind {
                 self.changed_paths.insert(abs);
             }
         } else {
             self.stat.insert(abs, kind);
+        }
+    }
+
+    fn record_mkdir(&mut self, abs: std::path::PathBuf) {
+        if self.changed_paths.insert(abs.clone()) && self.stat.get(&abs) == Some(&0) && !self.repeated_probe.contains(&abs) {
+            self.created_after_probe.insert(abs);
+        } else {
+            self.created_after_probe.remove(&abs);
         }
     }
 
@@ -1912,7 +1927,7 @@ crate::prim! {
             let cap_abs = absolute_path(&p);
             observe(rt, |o| {
                 if !o.is_created_temp(&abs) {
-                    o.captured.changed_paths.insert(cap_abs);
+                    o.captured.record_mkdir(cap_abs);
                 }
             });
         }
@@ -2608,6 +2623,30 @@ crate::prim! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_missing_probe_can_belong_to_mkdir() {
+        let path = std::path::PathBuf::from("/example");
+        let mut once = CapturedValues::default();
+        once.record_stat(path.clone(), 0);
+        let mut twice = once.clone();
+        twice.record_stat(path.clone(), 0);
+        twice.record_mkdir(path.clone());
+        assert!(twice.created_after_probe.is_empty());
+        let probe = once.clone();
+        once.record_mkdir(path.clone());
+        assert!(once.created_after_probe.contains(&path));
+        assert!(once.changed_paths.contains(&path));
+        let mut merged = probe.clone();
+        merged.extend_from(once.clone());
+        assert!(merged.created_after_probe.is_empty());
+        let mut present = CapturedValues::default();
+        present.record_stat(path.clone(), 2);
+        present.extend_from(once.clone());
+        assert!(present.created_after_probe.is_empty());
+        once.extend_from(probe);
+        assert!(once.created_after_probe.is_empty());
+    }
 
     #[test]
     fn children_are_reaped_without_wait_and_share_exit_status() {
