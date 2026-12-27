@@ -9214,9 +9214,7 @@ fn verbose_builds_tell_lakes_lean_commands() {
                     let row = &row.replace("Converted ", "Replayed ").replace("Converting ", "Replaying ");
                     module = ["Built ", "Replayed ", "Building ", "Replaying "].iter().any(|verb| row.starts_with(verb)) && !row.contains(':');
                     if module { jobs.push(format!("{icon} {row}")); }
-                } else if line.starts_with("Build ") || line.starts_with("Some ") {
-                    module = false;
-                } else if module {
+                } else if module && ["trace: ", "info: ", "warning: ", "error: "].iter().any(|level| line.starts_with(level)) {
                     let job = jobs.last_mut().unwrap();
                     *job = format!("{job}\n{line}");
                 }
@@ -9240,7 +9238,11 @@ fn verbose_builds_tell_lakes_lean_commands() {
         let stock = commands("stock", over_lake);
         assert!(stock[0].0 && stock[0].1.len() == 24 && stock[0].1.iter().all(|job| job.contains("trace: .> LEAN_PATH=")), "{stock:#?}");
         let leap = commands("leap", over_lake);
-        for (run, (stock, leap)) in stock.iter().zip(&leap).enumerate() { assert_eq!(leap, stock, "over Lake's build: {over_lake}, run {run}"); }
+        let differ: Vec<_> = stock.iter().zip(&leap).enumerate().filter(|(_, (stock, leap))| stock != leap).map(|(run, (stock, leap))| {
+            let only = |a: &[String], b: &[String]| a.iter().filter(|job| !b.contains(job)).cloned().collect::<Vec<_>>();
+            (run, (stock.0, leap.0), only(&stock.1, &leap.1), only(&leap.1, &stock.1))
+        }).collect();
+        assert!(differ.is_empty(), "over Lake's build: {over_lake}. The run, its success, and the modules that differ, in stock and leap: {differ:#?}");
     }
 }
 
