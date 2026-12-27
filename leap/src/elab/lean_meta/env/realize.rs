@@ -585,23 +585,6 @@ pub(super) fn extensions_loaded<C: Core>(rt: &Rt<H<C>>) -> bool {
 
 pub(in crate::elab::lean_meta) fn cell_context<C: Core>(rt: &Rt<H<C>>) -> &usize { &rt.host.exts.realizations.invocation }
 
-/// Enter a fresh cell-context invocation so `ST.Ref`s allocated during the scope (including inline
-/// native `Form::RefMk` allocations) carry a distinct `cell_context` in `[cmd_inv, BOOTSTRAP_CONTEXT)`,
-/// while pre-existing cells fall back to the slow path on native writes and are distinguishable from local state.
-pub(in crate::elab::lean_meta) fn enter_cell_invocation<C: Core>(rt: &mut Rt<H<C>>) -> (usize, usize) {
-    let scopes = &mut rt.host.exts.realizations;
-    scopes.next_invocation = scopes.next_invocation.checked_add(1).expect("realization context identities");
-    assert!(scopes.next_invocation < BOOTSTRAP_CONTEXT);
-    let next = scopes.next_invocation;
-    let prev = std::mem::replace(&mut scopes.invocation, next);
-    (prev, next)
-}
-
-/// Restore the cell-context invocation saved by [`enter_cell_invocation`].
-pub(in crate::elab::lean_meta) fn leave_cell_invocation<C: Core>(rt: &mut Rt<H<C>>, prev: usize) {
-    rt.host.exts.realizations.invocation = prev;
-}
-
 pub(super) fn with_epoch_data(env: super::Env<'_>, epoch: usize) -> usize { env.scope() << SCOPE_BITS | epoch }
 
 pub(super) fn epoch(data: usize) -> usize { data & EPOCH_MASK }

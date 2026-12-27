@@ -186,8 +186,6 @@ pub struct CommandRoots {
     pub outermost_opening: u64,
     /// The namespaces this file registered, layered so discarded Lean environments drop theirs.
     pub file_namespaces: LayeredNameSet,
-    /// The number of top-level commands of the file entered so far (the end of input counts as one).
-    pub top_level_commands: usize,
     /// Where each declaration the module added was added (`addDecl`'s reference), for the kernel's later refusal.
     pub(super) decl_refs: PersistentMap<Name, Syntax>,
     /// The declarations added while elaboration errors were suppressed (after a parse error), whose kernel refusal
@@ -538,7 +536,6 @@ mod tests {
         live.definitions.height_overrides.insert((decl, Name::ANON), 3);
         live.realizations_enabled.insert(decl, 0);
         live.realization_offsets.insert(decl, (1, 2));
-        live.top_level_commands = 2;
         let lint = live.clone();
         let restart = elab.save_command_snapshot();
         let live = &mut elab.command;
@@ -554,7 +551,6 @@ mod tests {
         live.proof_branches.insert(decl, vec![decl].into());
         live.definitions.height_overrides.insert((decl, Name::ANON), 4);
         live.realizations_enabled.clear();
-        live.top_level_commands += 1;
         live.realization_owners_generation = 11;
         assert_eq!(lint.scope.ns, inner);
         assert_eq!(lint.scopes[0].saved.ns, outer);
@@ -572,7 +568,6 @@ mod tests {
         });
         elab.restore_command_snapshot(&restart);
         let resumed = &elab.command;
-        assert_eq!(resumed.top_level_commands, 2);
         assert_eq!(resumed.scope.ns, inner);
         assert_eq!(resumed.scopes[0].saved.ns, outer);
         assert!(resumed.decl_refs.ptr_eq(&lint.decl_refs));
