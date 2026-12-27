@@ -5155,12 +5155,13 @@ end IleanTest
     );
 }
 
-/// `leap build` emits `.ilean` v6 indices into `<leanLibDir>/<Mod>.ilean` matching stock `lake build`,
-/// across fresh builds, edits, cache-hit restores, path dependencies, and failed builds.
+/// The language server finds references, symbols and callers in files that aren't open and that only leap has built (#686),
+/// as stock's does over Lake's builds: after a fresh build, one that takes the modules from the cache, and an edit, also one
+/// built beside the open server. The references that a build keeps of each module are those of stock's `.ilean`, byte for byte.
 #[test]
-fn leap_build_emits_ilean_matching_stock() {
+fn lsp_references_of_unopened_files_built_by_leap() {
     use std::fs;
-    let fixture = Project::temporary("leap_build_ilean_parity");
+    let fixture = Project::temporary("lsp_references_of_unopened_files");
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);
     let stock_lake = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
@@ -5264,66 +5265,68 @@ fn leap_build_emits_ilean_matching_stock() {
     write_pair(&root.join("stock"));
     write_pair(&root.join("leap"));
 
-    // Build stock workspace with stock `lake build` (creates stock `.olean` + `.ilean`).
-    let mut stock_build = Command::new(&stock_lake);
-    stock_build
-        .current_dir(root.join("stock/app"))
-        .args(["build"])
-        .env("ELAN_HOME", &elan)
-        .env("LAKE_NO_CACHE", "1")
-        .env_remove("LEAN_PATH")
-        .env_remove("LEAP_LEAN_PATH");
-    let out = run_fixture_command(&mut stock_build);
-    assert!(
-        out.status.success(),
-        "stock lake build:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // Build leap workspace with `leap build --offline --no-olean` alone using default lanes (never runs `lake build`).
-    let mut leap_build = Command::new(&leap);
-    leap_build
-        .current_dir(root.join("leap/app"))
-        .args(["build", "--offline", "--no-olean"])
-        .env("HOME", &leap_home)
-        .env("ELAN_HOME", &elan)
-        .env("LAKE_NO_CACHE", "1")
-        .env("LEAP_BUILD_CACHE", run_cache())
-        .env("LEAP_NO_INSTR", "1")
-        .env_remove("LEAP_BUILD_LANES")
-        .env_remove("LEAN_PATH")
-        .env_remove("LEAP_LEAN_PATH");
-    let out = run_fixture_command(&mut leap_build);
-    assert!(
-        out.status.success(),
-        "leap build:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let mut cmd = Command::new("python3");
-    cmd.args(["-B", "tests/fixtures/leap_build_ilean_parity.py"])
-        .arg(&leap)
-        .arg(&stock_lake)
-        .arg(root)
-        .env("HOME", &leap_home)
-        .env("ELAN_HOME", &elan)
-        .env("LAKE_NO_CACHE", "1")
-        .env("LEAP_BUILD_CACHE", run_cache())
-        .env("LEAP_NO_INSTR", "1")
-        .env_remove("LEAP_BUILD_LANES")
-        .env_remove("LEAP_BUILD_ERROR_SOCKET")
-        .env_remove("LEAP_RUN_CACHE_DIR")
-        .env_remove("LEAN_PATH")
-        .env_remove("LEAP_LEAN_PATH");
-    let out = run_fixture_command(&mut cmd);
-    assert!(
-        out.status.success(),
-        "leap_build_ilean_parity:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let run = |command: &mut Command| -> String {
+        let out = run_fixture_command(command.env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1")
+            .env("LEAP_BUILD_CACHE", root.join("cache")).env("LEAP_NO_INSTR", "1").env("LEAP_NATIVE", "off")
+            .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        assert!(out.status.success(), "{command:?}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (stock_app, leap_app) = (root.join("stock/app"), root.join("leap/app"));
+    let stock_build = || run(Command::new(&stock_lake).current_dir(&stock_app).arg("build"));
+    let leap_build = || run(Command::new(&leap).current_dir(&leap_app).args(["build", "--offline", "--no-olean"]));
+    let ask = |project: &std::path::Path, server: &std::path::Path, rebuild: &[&std::ffi::OsStr]| -> serde_json::Value {
+        let mut command = Command::new("python3");
+        command.args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_references_of_unopened_files.py")]).arg(project).arg(server).arg("serve");
+        if !rebuild.is_empty() { command.arg("--").args(rebuild); }
+        serde_json::from_str(&run(&mut command)).unwrap()
+    };
+    // The last section of a module's artifact, whose place ends the header: the references, compressed.
+    let kept = |module: &str| -> Vec<u8> {
+        let set = leap_app.join(".lake/leap/set");
+        let modules = fs::read_to_string(set.join("modules.txt")).unwrap();
+        let hash = modules.lines().find_map(|line| line.strip_prefix(module)?.strip_prefix(' ')).unwrap_or_else(|| panic!("{module} is not built"));
+        let bytes = fs::read(set.join("artifacts").join(format!("{hash}.oleap"))).unwrap();
+        let end = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        assert_eq!(word(end - 56), 10, "{module} has no references");
+        zstd::decode_all(&bytes[word(end - 48)..][..word(end - 40)]).unwrap()
+    };
+    let same = |when: &str| for (module, file) in [("App.Dep", "app/.lake/build/lib/lean/App/Dep"), ("App.ModBase", "app/.lake/build/lib/lean/App/ModBase"),
+        ("App.Mod", "app/.lake/build/lib/lean/App/Mod"), ("App.Main", "app/.lake/build/lib/lean/App/Main"), ("DepPkg.Lib", "deppkg/custom_build/lib/lean/DepPkg/Lib")]
+    {
+        let stock = fs::read_to_string(root.join("stock").join(file).with_extension("ilean")).unwrap();
+        assert_eq!(String::from_utf8(kept(module)).unwrap(), stock, "{when}: {module}");
+    };
+    stock_build();
+    leap_build();
+    same("a fresh build");
+    let stock = ask(&stock_app, &stock_lake, &[]);
+    assert!(stock["references unopenedHelperVal"].as_array().unwrap().len() >= 8 && stock["references pkgHelper"].as_array().unwrap().len() >= 4, "{stock}");
+    assert_eq!(ask(&leap_app, &leap, &[]), stock, "a fresh build");
+    assert!(!leap_app.join(".lake/build").exists() && !root.join("leap/deppkg/custom_build").exists(), "leap writes nothing for Lake");
+    // All modules from the cache.
+    fs::remove_dir_all(leap_app.join(".lake")).unwrap();
+    leap_build();
+    same("the cache's modules");
+    assert_eq!(ask(&leap_app, &leap, &[]), stock, "the cache's modules");
+    // Another version of a file that isn't open, built while the server runs.
+    let edited = root.join("Dep.lean");
+    fs::write(&edited, concat!(
+        "import DepPkg.Lib\n\nnamespace IleanTest\n\n-- other lines, and another caller\n",
+        "def unopenedHelperVal (n : Nat) : Nat := DepPkg.pkgHelper n + 10\n",
+        "def unopenedCaller (n : Nat) : Nat := unopenedHelperVal n + 1\n",
+        "def unopenedSecond (n : Nat) : Nat := unopenedHelperVal n + 2\nend IleanTest\n",
+    )).unwrap();
+    fs::copy(&edited, stock_app.join("App/Dep.lean")).unwrap();
+    stock_build();
+    let stock = ask(&stock_app, &stock_lake, &[]);
+    assert!(!stock["symbol unopenedSecond"].as_array().unwrap().is_empty(), "{stock}");
+    let script = "cp \"$0\" App/Dep.lean && \"$1\" build --offline --no-olean";
+    let open = ask(&leap_app, &leap, &["sh".as_ref(), "-c".as_ref(), script.as_ref(), edited.as_os_str(), leap.as_os_str()]);
+    assert_eq!(open, stock, "an edit built beside the open server");
+    same("an edit");
+    assert_eq!(ask(&leap_app, &leap, &[]), stock, "an edit");
 }
 
 /// Linter `Try this:` / hint code actions (unused variable rename), tactic `Try this:` (`simp?`),
