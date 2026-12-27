@@ -20,14 +20,14 @@ pub(super) struct Parent {
 }
 
 /// The kernels of the import roots of the module's running programs (`Core::import_root`), each a kernel of its own
-/// ([`crate::kernel::worker::BuildKernel::open_root`]) opened at the root's first realization, and what they are made
+/// ([`crate::kernel::worker::BuildKernel::open_root`]) opened at the first use of its kernel, and what they are made
 /// from. A realization over another environment than its caller's takes that environment's kernel as `Meta::kernel`
 /// while it runs; the caller's waits here.
 #[derive(Default)]
 pub struct RootKernels {
     pub sources: crate::kernel::worker::KernelSources,
     /// Each root, by its module index.
-    roots: rustc_hash::FxHashMap<u32, Root>,
+    roots: rustc_hash::FxHashMap<u32, std::sync::Arc<Root>>,
     /// The kernels not in use, by root (none for the module's own).
     waiting: rustc_hash::FxHashMap<Option<u32>, crate::kernel::worker::BuildKernel>,
 }
@@ -54,7 +54,7 @@ impl RootKernels {
     /// Import root `root`, new: a kernel an earlier root of its index had (one a rollback forgot) is closed.
     pub fn add_root(&mut self, root: u32, r: Root) {
         self.waiting.remove(&Some(root));
-        self.roots.insert(root, r);
+        self.roots.insert(root, std::sync::Arc::new(r));
     }
     /// The import root an environment of `modules` is, if it is one.
     fn key(&self, modules: Option<&crate::modules::Modules>) -> Option<u32> {
@@ -67,23 +67,7 @@ impl RootKernels {
         }
         let root = key.expect("the module's kernel waits while a root's runs");
         let parent_pid = self.waiting.get(&None).and_then(|k| k.worker_pid());
-        let Root { name, imports, partial_axioms, expose_all, expose_private_of, sections, own_from } = &self.roots[&root];
-        crate::kernel::worker::BuildKernel::open_root_with(
-            || match parent_pid {
-                Some(pid) => crate::kernel::worker::BuildKernel::open_session_on(pid),
-                None => crate::kernel::worker::BuildKernel::start(),
-            },
-            &self.sources,
-            sections,
-            root,
-            name,
-            imports,
-            partial_axioms,
-            *expose_all,
-            expose_private_of,
-            *own_from,
-        )
-        .unwrap_or_else(|e| panic!("the kernel of import root {name}: {e}"))
+        crate::kernel::worker::BuildKernel::import_root(parent_pid, &self.sources, root, self.roots[&root].clone())
     }
     /// Close open root kernel sessions (e.g. before `fork()`), keeping root descriptors so a later realization can
     /// reopen them.

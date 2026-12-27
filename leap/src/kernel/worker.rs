@@ -631,8 +631,53 @@ fn worker_stderr() -> Stdio {
     Stdio::inherit()
 }
 
+/// A realization can read its import root without using its kernel. A root
+/// opens its own worker on the first kernel operation; ordinary sessions
+/// already have a worker. Dropping an unused root never connects to the parent.
+pub struct WorkerSlot {
+    worker: std::cell::OnceCell<Worker>,
+    root_start: std::cell::Cell<Option<Box<RootStart>>>,
+}
+
+struct RootStart {
+    parent: Option<u32>,
+    sources: KernelSources,
+    index: u32,
+    root: std::sync::Arc<crate::meta::realize::Root>,
+}
+
+impl WorkerSlot {
+    fn open(&self) -> Worker {
+        let start = self.root_start.take().expect("an unopened root");
+        let root = &start.root;
+        BuildKernel::open_root_with(
+            || match start.parent {
+                Some(pid) => BuildKernel::open_session_on(pid),
+                None => BuildKernel::start(),
+            },
+            &start.sources, &root.sections, start.index, &root.name, &root.imports, &root.partial_axioms,
+            root.expose_all, &root.expose_private_of, root.own_from,
+        ).unwrap_or_else(|e| panic!("the kernel of import root {}: {e}", root.name)).into_open_worker()
+    }
+}
+
+impl std::ops::Deref for WorkerSlot {
+    type Target = Worker;
+
+    fn deref(&self) -> &Worker {
+        self.worker.get_or_init(|| self.open())
+    }
+}
+
+impl std::ops::DerefMut for WorkerSlot {
+    fn deref_mut(&mut self) -> &mut Worker {
+        self.worker.get_or_init(|| self.open());
+        self.worker.get_mut().expect("initialized worker")
+    }
+}
+
 pub enum BuildKernel {
-    Background(Worker),
+    Background(WorkerSlot),
     #[cfg(test)]
     Local(Kernel),
 }
@@ -765,7 +810,8 @@ impl BuildKernel {
     /// parent's worker child, or removing the parent's trust log.
     pub fn close_inherited_in_fork(self) {
         match self {
-            Self::Background(mut w) => {
+            Self::Background(mut slot) => {
+                let Some(w) = slot.worker.get_mut() else { return };
                 w.ended = true;
                 w.owns_trust_log = false;
                 let _ = w.child.take();
@@ -964,9 +1010,7 @@ impl BuildKernel {
         packet: Option<Vec<u8>>,
         provenance: Provenance,
     ) -> Result<RepackSession, String> {
-        let Self::Background(mut worker) = Self::connect(name, expected_pid)? else {
-            unreachable!("BuildKernel::connect always returns Background");
-        };
+        let mut worker = Self::connect(name, expected_pid)?.into_open_worker();
         for (imp_mod, imp_at, from_cache) in extra_imports {
             let imp_at = crate::build::partial::kernel_section(imp_at);
             let wire = worker.wire_module(imp_mod.clone());
@@ -1314,6 +1358,7 @@ impl BuildKernel {
     /// constant is checked normally.
     pub(crate) fn published(&mut self, st: &Store, env: &Env, index: usize) {
         if let Self::Background(w) = self {
+            let w: &mut Worker = w;
             let name = env.name_at(index);
             if let Some(candidate) = w.kept.unresolved.iter().position(|u| u.name == name) {
                 if w.kept.unresolved[candidate].constant.as_ref().is_some_and(|checked| same(st, env.at(st, index), checked)) {
@@ -1333,6 +1378,7 @@ impl BuildKernel {
     /// when the unchecked tentative layer matches `replacement` (or retracts it on mismatch).
     pub(crate) fn published_held(&mut self, st: &Store, env: &Env, index: usize, replacement: Const) {
         if let Self::Background(w) = self {
+            let w: &mut Worker = w;
             let name = env.name_at(index);
             w.kept.held.insert(index, replacement);
             if let Some(candidate) = w.kept.unresolved.iter().position(|u| u.name == name) {
@@ -1629,10 +1675,13 @@ impl BuildKernel {
     /// Incorporate any completed checks. Return true when the entire prefix is ready.
     pub(crate) fn poll_checks(&mut self) -> Result<bool, String> {
         match self {
-            Self::Background(w) => w.checks_through(CheckId(w.submitted), false).map_err(|error| {
-                if w.lost.is_some() { panic!("{error}"); }
-                error
-            }),
+            Self::Background(w) => {
+                let through = CheckId(w.submitted);
+                w.checks_through(through, false).map_err(|error| {
+                    if w.lost.is_some() { panic!("{error}"); }
+                    error
+                })
+            }
             #[cfg(test)]
             Self::Local(_) => Ok(true),
         }
@@ -1980,6 +2029,7 @@ impl BuildKernel {
     /// Write a bootstrap image of all currently installed sections to `path`, without replacing or retiring this worker.
     pub fn write_image(&mut self, path: &std::path::Path) -> Result<(), String> {
         let Self::Background(w) = self else { unreachable!("file builds use the kernel process") };
+        let w: &mut Worker = w;
         w.finish_pending()?;
         assert!(w.pending.is_empty() && w.deferred_failure.is_none() && w.refused.is_empty() && w.refused_before.is_empty()
             && w.branch.is_none() && w.revision.is_none(), "writing a kernel image while checking declarations");
@@ -2250,6 +2300,31 @@ impl BuildKernel {
         new.trust_log = old.trust_log.take();
         new.owns_trust_log = std::mem::replace(&mut old.owns_trust_log, false);
         *self = Self::Background(new);
+    }
+
+    /// Freeze only the parts of the build used by `open_root_with`. In particular
+    /// the root already holds its closure, so copying the whole workspace's
+    /// imported sections would be both wasteful and unrelated to the root.
+    pub(crate) fn import_root(parent: Option<u32>, sources: &KernelSources, index: u32, root: std::sync::Arc<crate::meta::realize::Root>) -> Self {
+        let sources = KernelSources {
+            image_slots: sources.image_slots.clone(),
+            image: sources.image.clone(),
+            registered: sources.registered.clone(),
+            unexposed_defs: sources.unexposed_defs.clone(),
+            ..Default::default()
+        };
+        Self::Background(WorkerSlot {
+            worker: std::cell::OnceCell::new(),
+            root_start: std::cell::Cell::new(Some(Box::new(RootStart { parent, sources, index, root }))),
+        })
+    }
+
+    fn into_open_worker(self) -> Worker {
+        match self {
+            Self::Background(slot) => slot.worker.into_inner().expect("a newly opened worker"),
+            #[cfg(test)]
+            Self::Local(_) => unreachable!("a newly opened worker"),
+        }
     }
 
     /// A kernel of its own for import root `root` (a running Lean program's environment of its own imports,
@@ -3201,7 +3276,7 @@ impl Worker {
             reported: Totals::default(),
         };
         worker.endpoint = EndpointId::from_bytes(&worker.read_reply()??)?;
-        Ok(BuildKernel::Background(worker))
+        Ok(BuildKernel::Background(WorkerSlot { worker: worker.into(), root_start: std::cell::Cell::new(None) }))
     }
 
     fn wire_module(&mut self, module: NativeModule) -> WireModule {
@@ -7743,6 +7818,30 @@ mod tests {
         let err = kernel.fork_async(&name("squatted"), 1).unwrap_err();
         squatter.join().unwrap();
         assert!(err.contains("peer mismatch"), "{err}");
+    }
+
+    #[test]
+    fn import_root_connects_only_on_first_kernel_use() {
+        let root = std::sync::Arc::new(crate::meta::realize::Root {
+            name: "_leap_import_root_1".into(), imports: vec![], partial_axioms: vec![],
+            expose_all: true, expose_private_of: vec![], sections: vec![], own_from: 0,
+        });
+        let sources = KernelSources::default();
+        let unused = BuildKernel::import_root(Some(0), &sources, 1, root.clone());
+        let BuildKernel::Background(slot) = &unused else { unreachable!() };
+        assert!(slot.worker.get().is_none());
+        drop(unused);
+
+        let mut parent = BuildKernel::start().unwrap();
+        let mut kernel = BuildKernel::import_root(parent.worker_pid(), &sources, 1, root);
+        let mut st = Store::empty();
+        let ax = Const { name: st.names.of("first_use"), lparams: vec![], ty: st.prop(), kind: Kind::Axiom, unsafe_: false };
+        let mut env = Env::new(Vec::new());
+        env.push(ax.clone());
+        kernel.check(&st, &env, &[&ax]).unwrap();
+        assert_eq!(kernel.worker_pid(), parent.worker_pid());
+        assert!(kernel.declared(&st, ax.name));
+        assert!(!parent.declared(&st, ax.name));
     }
 
     #[test]
