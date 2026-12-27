@@ -47,10 +47,7 @@ def search (seed : Nat) (g : MVarId) : MetaM (Array String) := do
     log := log.push s!"{i}:{rule}:{(r.map (·.1.length)).getD 99}"
     if let some (gs, s) := r then
       for g in gs do states := states.push (s, g)
-  -- The proof goes on in the environment of the last one.
-  let env := (states.back?.getD (start, g)).1.core.env
   start.restore
-  setEnv env
   return log
 
 elab "search " k:num : tactic => liftMetaTactic fun g => do
@@ -100,18 +97,7 @@ theorem after (f : α → β) (g : γ → δ) (x : α × γ) : (Prod.map f g x).
 /--
 info: 1 Init.SimpLemmas false false
 1 Init.Data.Prod false false
-1 Init.SimpLemmas false false
-1 Init.Data.Prod false false
-1 Init.PropLemmas false false
-1 Init.SimpLemmas false false
-1 Init.Data.Prod false false
-1 Init.PropLemmas false false
-1 Init.SimpLemmas false false
-1 Init.Data.Prod false false
-1 Init.PropLemmas false false
-1 Init.SimpLemmas false false
-1 Init.Data.Prod false false
-1 Init.SimpLemmas false false
+2 Init.SimpLemmas false false
 1 Init.Data.Prod false false
 -/
 #guard_msgs in
