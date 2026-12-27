@@ -384,7 +384,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     where
         T: bytemuck::Pod,
     {
-        let file = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let file = File::open(path).unwrap_or_else(|e| panic!("{}: {}", path.display(), unless_limit(e)));
         Self::from_file(&file)
     }
 

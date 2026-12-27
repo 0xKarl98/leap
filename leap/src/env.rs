@@ -1036,7 +1036,7 @@ fn constants_by(
     let file_len = file.metadata().map_err(io)?.len() as usize;
     let end = offset.checked_add(len).ok_or_else(|| fail("past memory".into()))?;
     let partial = end > file_len;
-    if partial && !(file_len > offset && crate::artifact::recorded_cut(artifact).map_err(fail)? == Some(file_len)) {
+    if partial && !(file_len > offset && crate::artifact::recorded_cut_by(artifact, met).map_err(fail)? == Some(file_len)) {
         return Err(fail(format!("{file_len} bytes, which end before the section's {end} and are no partial artifact's prefix")));
     }
     let readable = if partial { file_len - offset } else { len };

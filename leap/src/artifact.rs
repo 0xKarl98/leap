@@ -451,13 +451,18 @@ pub fn partial_record(cache: &Path, hash: &Hash) -> PathBuf {
 /// artifact is a prefix of its file, which the record admits wherever the prefix lies (the user's store, a build's, a
 /// dependency set's); none for an artifact the cache has no record of.
 pub fn recorded_cut(hash: &Hash) -> Result<Option<usize>, String> {
+    recorded_cut_by(hash, leap_sys::mmap::unless_limit)
+}
+
+/// [`recorded_cut`], an error of reading the record passed through `met`.
+pub fn recorded_cut_by(hash: &Hash, met: fn(io::Error) -> io::Error) -> Result<Option<usize>, String> {
     #[derive(serde::Deserialize)]
     struct Cut { cut: u64 }
     let path = partial_record(&user_cache(), hash);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {}", path.display(), leap_sys::mmap::unless_limit(e))),
+        Err(e) => return Err(format!("{}: {}", path.display(), met(e))),
     };
     let Cut { cut } = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     usize::try_from(cut).map(Some).map_err(|_| format!("{}: cut {cut}", path.display()))
