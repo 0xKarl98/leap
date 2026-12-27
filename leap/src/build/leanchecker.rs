@@ -155,6 +155,12 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 pub(super) fn kernel_threads() -> NonZeroUsize {
+    if let Ok(v) = std::env::var("LEAN_NUM_THREADS")
+        && let Ok(n) = v.trim().parse::<usize>()
+        && let Some(nz) = NonZeroUsize::new(n)
+    {
+        return nz;
+    }
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
 }
 
@@ -2225,6 +2231,8 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
             lean_path: sp,
             release_core_dir,
             report_target_err: false,
+            decode_threads: None,
+            sandbox_ro_paths: None,
         };
         let used_core = super::leanchecker_stream::run_isolated_check(&req, opts.verbose, opts.silent)?;
         if used_core {
@@ -2245,6 +2253,8 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
         lean_path: sp,
         release_core_dir,
         report_target_err: true,
+        decode_threads: None,
+        sandbox_ro_paths: None,
     };
     let used_core = super::leanchecker_stream::run_isolated_check(&req, opts.verbose, opts.silent)?;
     if used_core {

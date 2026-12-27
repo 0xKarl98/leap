@@ -1,32 +1,45 @@
 //! Linux process sandbox backed by Landlock LSM, seccomp-BPF, and a subreaper supervisor.
 //!
-//! Used by `leap check` / `lake check` to confine untrusted project builds and external checkers
-//! without requiring `bwrap` or unprivileged user namespaces. Every child runs inside an isolated
-//! supervisor process (`PR_SET_CHILD_SUBREAPER`, `PR_SET_DUMPABLE = 0`) so all descendants
-//! (including double-forked `setsid` daemons) are reaped before `run_sandboxed` returns, and
-//! subreaper state never leaks into the caller process.
+//! Used by `leap check` / `lake check` to confine untrusted project builds, isolated decoders, and
+//! external checkers without requiring `bwrap` or unprivileged user namespaces.
+//!
+//! Security floor and boundaries:
+//! - Requires Linux Landlock ABI >= 3 (Linux >= 6.2) so `LANDLOCK_ACCESS_FS_TRUNCATE` is always
+//!   mediated; fails closed on older kernels or when Landlock is disabled.
+//! - On Landlock ABI >= 6 (Linux >= 6.12), `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and
+//!   `LANDLOCK_SCOPE_SIGNAL` are additionally enabled. Below ABI 6, Landlock does not scope signals
+//!   to other same-UID processes or abstract Unix sockets (abstract Unix sockets remain blocked
+//!   whenever `strict_no_unix_sockets` seccomp is active).
+//! - At every ABI, metadata changes (`chmod`, `chown`, `utime`, extended attributes) on reachable
+//!   paths are outside Landlock's access model.
+//! - Every child of `run_sandboxed` runs inside a dedicated supervisor (`PR_SET_CHILD_SUBREAPER`,
+//!   `PR_SET_DUMPABLE = 0`) that kills the child's process group and loops until `waitpid(-1)`
+//!   returns `ECHILD`, guaranteeing zero surviving descendants before `run_sandboxed` returns.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::{CString, OsString};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 
-/// Filesystem and syscall confinement policy for a single sandboxed command.
+/// Minimum Linux Landlock ABI required by the sandbox (ABI 3 = Linux >= 6.2, covering `TRUNCATE`).
+pub const MIN_LANDLOCK_ABI: u32 = 3;
+
+/// Filesystem and syscall confinement policy for a single sandboxed command or current process.
 #[derive(Clone, Debug)]
 pub struct SandboxPolicy {
-    /// Additional directories or files granted read-only access on top of standard system paths.
+    /// Additional directories or files granted read-only access on top of minimal system paths.
     pub ro_paths: Vec<PathBuf>,
     /// Directories or files granted read-write access (e.g. `.lake`, private `$TMPDIR`).
     pub rw_paths: Vec<PathBuf>,
     /// Whether network syscalls are permitted (e.g. Phase 1 dependency resolution).
+    /// Even when `true`, the base seccomp filter still blocks non-native/x32 syscalls,
+    /// `io_uring_setup`, SysV IPC, `mq_open`, `ptrace`, and `process_vm_{readv,writev}`.
     pub allow_network: bool,
     /// When `allow_network` is `false`, also deny `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`
     /// for `AF_UNIX` and restrict `socketpair` to `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)`.
-    /// Set to `false` only for children that still use internal `AF_UNIX` sockets; non-`AF_UNIX`
+    /// Set to `false` only for children that still use internal `AF_UNIX` IPC; non-`AF_UNIX`
     /// domains (`AF_INET`, `AF_INET6`, `AF_NETLINK`, etc.) are always denied when `allow_network` is `false`.
     pub strict_no_unix_sockets: bool,
 }
@@ -34,13 +47,19 @@ pub struct SandboxPolicy {
 /// Captured exit status and standard streams of a sandboxed command.
 #[derive(Debug)]
 pub struct SandboxOutput {
-    pub status: ExitStatus,
+    pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
 
-/// Probe whether this kernel supports the sandbox (Linux Landlock ABI >= 1).
-/// Fails closed if Landlock is unavailable or disabled.
+impl SandboxOutput {
+    pub fn success(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
+/// Probe whether this kernel supports the sandbox (Linux Landlock ABI >= `MIN_LANDLOCK_ABI`).
+/// Fails closed if Landlock is unavailable, disabled, or below the minimum ABI floor.
 pub fn probe_available() -> Result<u32, String> {
     #[cfg(target_os = "linux")]
     {
@@ -54,10 +73,10 @@ pub fn probe_available() -> Result<u32, String> {
                 LANDLOCK_CREATE_RULESET_VERSION,
             )
         };
-        if abi < 1 {
+        if abi < MIN_LANDLOCK_ABI as libc::c_long {
             let err = std::io::Error::last_os_error();
             return Err(format!(
-                "Landlock sandbox is unavailable on this kernel (abi={abi}, {err}); Linux >= 5.13 with CONFIG_SECURITY_LANDLOCK is required"
+                "Landlock sandbox requires ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.2 with CONFIG_SECURITY_LANDLOCK; got abi={abi}, {err})"
             ));
         }
         Ok(abi as u32)
@@ -66,6 +85,36 @@ pub fn probe_available() -> Result<u32, String> {
     {
         Err("sandbox is currently supported on Linux (Landlock + seccomp) only".into())
     }
+}
+
+/// Permanently confine the current process (and any threads/children it spawns afterward) with
+/// Landlock + seccomp according to `policy`. Must be called before spawning worker threads or
+/// opening untrusted files (e.g. at the start of `--leanchecker-decode-child`).
+#[cfg(target_os = "linux")]
+pub fn confine_current_process(policy: &SandboxPolicy) -> Result<(), String> {
+    let abi = probe_available()?;
+    let ro_c: Vec<CString> = policy.ro_paths.iter().map(|p| path_to_cstring(p)).collect::<Result<_, _>>()?;
+    let rw_c: Vec<CString> = policy.rw_paths.iter().map(|p| path_to_cstring(p)).collect::<Result<_, _>>()?;
+    let ro_ptrs: Vec<*const libc::c_char> = ro_c.iter().map(|s| s.as_ptr()).collect();
+    let rw_ptrs: Vec<*const libc::c_char> = rw_c.iter().map(|s| s.as_ptr()).collect();
+    // SAFETY: `ro_ptrs` and `rw_ptrs` point to valid NUL-terminated `CString`s kept alive across
+    // both calls; `apply_landlock` and `apply_seccomp` only invoke Linux confinement syscalls.
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        if apply_landlock(abi, &ro_ptrs, &rw_ptrs, !policy.strict_no_unix_sockets) < 0 {
+            return Err(format!("Landlock confinement failed: {}", std::io::Error::last_os_error()));
+        }
+        if apply_seccomp(policy.allow_network, policy.strict_no_unix_sockets) < 0 {
+            return Err(format!("seccomp confinement failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+    let _ = (&ro_c, &rw_c);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn confine_current_process(_policy: &SandboxPolicy) -> Result<(), String> {
+    Err("sandbox is currently supported on Linux (Landlock + seccomp) only".into())
 }
 
 /// Execute `program` with `args`, exact environment `envs`, and working directory `cwd` inside
@@ -114,15 +163,15 @@ pub fn run_sandboxed(
     let err_w_fd = err_w.as_raw_fd();
 
     // SAFETY: All strings, pointer arrays, and BPF filter instructions are prebuilt before `fork()`.
-    // Both the supervisor child and the sandboxed grandchild perform only async-signal-safe libc/syscall
-    // calls before `execve` / `_exit` (no Rust allocator, stdio locks, or panics).
+    // Both the supervisor child and the sandboxed grandchild perform only async-signal-safe raw
+    // syscalls (no Rust allocator, `opendir`/`readdir`, stdio locks, or panics) before `execve`/`_exit`.
     let sup_pid = unsafe { libc::fork() };
     if sup_pid < 0 {
         return Err(format!("sandbox fork failed: {}", std::io::Error::last_os_error()));
     }
     if sup_pid == 0 {
         // Supervisor process: drop parent read ends, become subreaper, fork the sandboxed target.
-        // SAFETY: We are in the freshly forked supervisor; all calls below are raw syscalls / libc.
+        // SAFETY: We are in the freshly forked supervisor; all calls below are async-signal-safe syscalls.
         unsafe {
             libc::close(out_r.as_raw_fd());
             libc::close(err_r.as_raw_fd());
@@ -149,10 +198,10 @@ pub fn run_sandboxed(
                 if libc::chdir(cwd_c.as_ptr()) != 0 {
                     libc::_exit(126);
                 }
-                if apply_landlock(abi, &ro_ptrs, &rw_ptrs) < 0 {
+                if apply_landlock(abi, &ro_ptrs, &rw_ptrs, !policy.strict_no_unix_sockets) < 0 {
                     libc::_exit(125);
                 }
-                if !policy.allow_network && apply_seccomp(policy.strict_no_unix_sockets) < 0 {
+                if apply_seccomp(policy.allow_network, policy.strict_no_unix_sockets) < 0 {
                     libc::_exit(124);
                 }
                 libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
@@ -172,7 +221,7 @@ pub fn run_sandboxed(
                     break;
                 }
             }
-            reap_all_descendants(libc::getpid());
+            reap_all_descendants(libc::getpid(), child_pid);
             if libc::WIFEXITED(st) {
                 libc::_exit(libc::WEXITSTATUS(st));
             }
@@ -183,7 +232,7 @@ pub fn run_sandboxed(
         }
     }
 
-    // Parent process: close write ends so EOF arrives when target + descendants exit.
+    // Parent process: close write ends so EOF arrives once the target and all descendants are reaped.
     drop(out_w);
     drop(err_w);
 
@@ -214,7 +263,15 @@ pub fn run_sandboxed(
     // Keep pre-fork backing buffers alive past the fork/wait.
     let _ = (&argv_c, &env_c, &ro_c, &rw_c);
 
-    Ok(SandboxOutput { status: ExitStatus::from_raw(st), stdout, stderr })
+    let exit_code = if libc::WIFEXITED(st) {
+        libc::WEXITSTATUS(st)
+    } else if libc::WIFSIGNALED(st) {
+        128 + libc::WTERMSIG(st)
+    } else {
+        1
+    };
+
+    Ok(SandboxOutput { exit_code, stdout, stderr })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -263,6 +320,7 @@ mod arch {
     pub const NR_PTRACE: u32 = 101;
     pub const NR_PROCESS_VM_READV: u32 = 310;
     pub const NR_PROCESS_VM_WRITEV: u32 = 311;
+    pub const NR_GETDENTS64: libc::c_long = 217;
     pub const NR_SECCOMP: libc::c_long = 317;
 }
 
@@ -286,6 +344,7 @@ mod arch {
     pub const NR_PTRACE: u32 = 117;
     pub const NR_PROCESS_VM_READV: u32 = 270;
     pub const NR_PROCESS_VM_WRITEV: u32 = 271;
+    pub const NR_GETDENTS64: libc::c_long = 61;
     pub const NR_SECCOMP: libc::c_long = 277;
 }
 
@@ -368,7 +427,23 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), String> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
+/// Directory-only Landlock filesystem rights (passing these on a non-directory fd yields `EINVAL`).
+#[cfg(target_os = "linux")]
+const LL_FS_DIR_ONLY: u64 = LL_FS_READ_DIR
+    | LL_FS_REMOVE_DIR
+    | LL_FS_REMOVE_FILE
+    | LL_FS_MAKE_CHAR
+    | LL_FS_MAKE_DIR
+    | LL_FS_MAKE_REG
+    | LL_FS_MAKE_SOCK
+    | LL_FS_MAKE_FIFO
+    | LL_FS_MAKE_BLOCK
+    | LL_FS_MAKE_SYM
+    | LL_FS_REFER;
+
 /// Add a single Landlock `PATH_BENEATH` rule for a NUL-terminated path (no-op if path doesn't exist).
+/// Automatically strips directory-only rights when the target is not a directory (`fstat`), because
+/// Linux `landlock_add_rule` rejects directory rights on regular files/devices with `EINVAL`.
 #[cfg(target_os = "linux")]
 unsafe fn add_path_rule(rfd: libc::c_int, path: *const libc::c_char, access: u64) {
     // SAFETY: `path` is a valid NUL-terminated C string; `rfd` is a valid Landlock ruleset fd.
@@ -377,14 +452,22 @@ unsafe fn add_path_rule(rfd: libc::c_int, path: *const libc::c_char, access: u64
         if fd < 0 {
             return;
         }
-        let attr = LandlockPathBeneathAttr { allowed_access: access, parent_fd: fd };
-        let _ = libc::syscall(
-            NR_LANDLOCK_ADD_RULE,
-            rfd,
-            LANDLOCK_RULE_PATH_BENEATH,
-            std::ptr::addr_of!(attr),
-            0u32,
-        );
+        let mut st: libc::stat = std::mem::zeroed();
+        let allowed = if libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            access & !LL_FS_DIR_ONLY
+        } else {
+            access
+        };
+        if allowed != 0 {
+            let attr = LandlockPathBeneathAttr { allowed_access: allowed, parent_fd: fd };
+            let _ = libc::syscall(
+                NR_LANDLOCK_ADD_RULE,
+                rfd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                std::ptr::addr_of!(attr),
+                0u32,
+            );
+        }
         libc::close(fd);
     }
 }
@@ -394,8 +477,13 @@ unsafe fn apply_landlock(
     abi: u32,
     ro_ptrs: &[*const libc::c_char],
     rw_ptrs: &[*const libc::c_char],
+    allow_whole_proc: bool,
 ) -> i32 {
+    if abi < MIN_LANDLOCK_ABI {
+        return -1;
+    }
     let fs_read = LL_FS_EXECUTE | LL_FS_READ_FILE | LL_FS_READ_DIR;
+    let fs_read_file = LL_FS_EXECUTE | LL_FS_READ_FILE;
     let mut fs_write = LL_FS_WRITE_FILE
         | LL_FS_REMOVE_DIR
         | LL_FS_REMOVE_FILE
@@ -405,13 +493,9 @@ unsafe fn apply_landlock(
         | LL_FS_MAKE_SOCK
         | LL_FS_MAKE_FIFO
         | LL_FS_MAKE_BLOCK
-        | LL_FS_MAKE_SYM;
-    if abi >= 2 {
-        fs_write |= LL_FS_REFER;
-    }
-    if abi >= 3 {
-        fs_write |= LL_FS_TRUNCATE;
-    }
+        | LL_FS_MAKE_SYM
+        | LL_FS_REFER
+        | LL_FS_TRUNCATE;
     if abi >= 5 {
         fs_write |= LL_FS_IOCTL_DEV;
     }
@@ -427,27 +511,51 @@ unsafe fn apply_landlock(
         std::mem::size_of::<u64>()
     };
     // SAFETY: `attr` matches Linux's `struct landlock_ruleset_attr` layout for the queried ABI size;
-    // all path pointers in `SYS_RO`, `ro_ptrs`, and `rw_ptrs` are valid NUL-terminated C strings.
+    // all path pointers in `SYS_RO_DIRS`, `SYS_RO_FILES`, `ro_ptrs`, and `rw_ptrs` are valid NUL-terminated C strings.
     unsafe {
         let rfd = libc::syscall(NR_LANDLOCK_CREATE_RULESET, &attr as *const _, attr_sz, 0u32) as libc::c_int;
         if rfd < 0 {
             return -1;
         }
-        const SYS_RO: &[&std::ffi::CStr] = &[
+        // System directories needed for dynamic linking, compilers, git, and CPU topology.
+        // Never grant `/dev` whole (avoids exposing `/dev/shm` and user terminals).
+        // Under strict single-process confinement (`allow_whole_proc == false`, used by the decoder
+        // child and external checkers), `/proc` is also narrowed to `/proc/self` + specific system
+        // pseudo-files. Multi-process build phases (`allow_whole_proc == true`) still need `/proc`
+        // read-only so forked build workers/lanes can inspect their own `/proc/self/task` and
+        // `/proc/self/status` without a PID namespace.
+        const SYS_RO_DIRS: &[&std::ffi::CStr] = &[
             c"/usr",
             c"/lib",
             c"/lib64",
             c"/bin",
             c"/sbin",
             c"/etc",
-            c"/dev",
-            c"/proc",
             c"/sys/devices/system/cpu",
         ];
-        for p in SYS_RO {
+        for p in SYS_RO_DIRS {
             add_path_rule(rfd, p.as_ptr(), fs_read);
         }
-        // Allow writing `/dev/null` (common in scripts, git, clang, and compilers).
+        if allow_whole_proc {
+            add_path_rule(rfd, c"/proc".as_ptr(), fs_read);
+        } else {
+            add_path_rule(rfd, c"/proc/self".as_ptr(), fs_read);
+        }
+        const SYS_RO_FILES: &[&std::ffi::CStr] = &[
+            c"/dev/zero",
+            c"/dev/urandom",
+            c"/dev/random",
+            c"/proc/stat",
+            c"/proc/meminfo",
+            c"/proc/cpuinfo",
+            c"/proc/vmstat",
+            c"/proc/sys/vm/overcommit_memory",
+            c"/proc/sys/kernel/random/uuid",
+        ];
+        for p in SYS_RO_FILES {
+            add_path_rule(rfd, p.as_ptr(), fs_read_file);
+        }
+        // Allow reading/writing `/dev/null` (common in scripts, git, clang, and compilers).
         add_path_rule(rfd, c"/dev/null".as_ptr(), LL_FS_READ_FILE | LL_FS_WRITE_FILE);
         for &p in ro_ptrs {
             add_path_rule(rfd, p, fs_read);
@@ -521,9 +629,10 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter { code, jt, jf, k }
 }
 
-/// Install the BPF seccomp filter in the sandboxed child (async-signal-safe, stack-allocated).
+/// Install the BPF seccomp filter in the sandboxed process (async-signal-safe, stack-allocated).
+/// Always enforces native arch + x32 guard + base IPC/ptrace/io_uring denials, even when `allow_network` is `true`.
 #[cfg(target_os = "linux")]
-unsafe fn apply_seccomp(strict_no_unix_sockets: bool) -> i32 {
+unsafe fn apply_seccomp(allow_network: bool, strict_no_unix_sockets: bool) -> i32 {
     let mut prog = [bpf_stmt(0, 0); 96];
     let mut n = 0usize;
     let eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32);
@@ -546,7 +655,7 @@ unsafe fn apply_seccomp(strict_no_unix_sockets: bool) -> i32 {
         n += 1;
     }
 
-    // 3. Unconditionally blocked syscalls -> EACCES.
+    // 3. Unconditionally blocked syscalls -> EACCES (active in both network and offline phases).
     let base_deny = [
         NR_IO_URING_SETUP,
         arch::NR_SHMGET,
@@ -565,62 +674,63 @@ unsafe fn apply_seccomp(strict_no_unix_sockets: bool) -> i32 {
         n += 1;
     }
 
-    if strict_no_unix_sockets {
-        let sock_deny = [
-            arch::NR_SOCKET,
-            arch::NR_CONNECT,
-            arch::NR_BIND,
-            arch::NR_LISTEN,
-            arch::NR_ACCEPT,
-            arch::NR_ACCEPT4,
-        ];
-        for nr in sock_deny {
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
-            n += 1;
-        }
-        // socketpair: allow ONLY (AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0).
-        let stream_mask = !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKETPAIR, 0, 11);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
-        n += 1;
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 0, 8);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG1_LO);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_ALU | BPF_AND | BPF_K, stream_mask);
-        n += 1;
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_STREAM as u32, 0, 5);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_LO);
-        n += 1;
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_HI);
-        n += 1;
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-        n += 1;
-        prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
-        n += 1;
-    } else {
-        // Offline mode allowing internal AF_UNIX IPC only: block every non-AF_UNIX socket/socketpair domain.
-        for nr in [arch::NR_SOCKET, arch::NR_SOCKETPAIR] {
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 3);
+    if !allow_network {
+        if strict_no_unix_sockets {
+            let sock_deny = [
+                arch::NR_SOCKET,
+                arch::NR_CONNECT,
+                arch::NR_BIND,
+                arch::NR_LISTEN,
+                arch::NR_ACCEPT,
+                arch::NR_ACCEPT4,
+            ];
+            for nr in sock_deny {
+                prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
+                n += 1;
+                prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
+                n += 1;
+            }
+            // socketpair: allow ONLY (AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0).
+            let stream_mask = !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
+            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKETPAIR, 0, 11);
             n += 1;
             prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
             n += 1;
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 1, 0);
+            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 0, 8);
+            n += 1;
+            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG1_LO);
+            n += 1;
+            prog[n] = bpf_stmt(BPF_ALU | BPF_AND | BPF_K, stream_mask);
+            n += 1;
+            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_STREAM as u32, 0, 5);
+            n += 1;
+            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_LO);
+            n += 1;
+            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
+            n += 1;
+            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_HI);
+            n += 1;
+            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
+            n += 1;
+            prog[n] = bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
             n += 1;
             prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
             n += 1;
-            // Reload syscall nr for the next check if `nr == NR_SOCKET` matched AF_UNIX.
-            if nr == arch::NR_SOCKET {
-                prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_NR);
+        } else {
+            // Offline mode allowing internal AF_UNIX IPC only: block every non-AF_UNIX socket/socketpair domain.
+            for nr in [arch::NR_SOCKET, arch::NR_SOCKETPAIR] {
+                prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 3);
                 n += 1;
+                prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
+                n += 1;
+                prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 1, 0);
+                n += 1;
+                prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
+                n += 1;
+                if nr == arch::NR_SOCKET {
+                    prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_NR);
+                    n += 1;
+                }
             }
         }
     }
@@ -639,43 +749,71 @@ unsafe fn apply_seccomp(strict_no_unix_sockets: bool) -> i32 {
     }
 }
 
-/// Close all file descriptors >= 3 (async-signal-safe, using `close_range` with `/proc/self/fd` fallback).
+/// Async-signal-safe directory entry iteration over numeric entry names using raw `SYS_getdents64`
+/// on a stack buffer (no heap allocation, no `opendir`/`readdir`).
+#[cfg(target_os = "linux")]
+unsafe fn for_each_numeric_dirent(dir_path: *const libc::c_char, mut f: impl FnMut(u32, libc::c_int)) {
+    // SAFETY: Uses only raw `open`, `SYS_getdents64`, `close`, and stack-allocated `[u8; 4096]`.
+    unsafe {
+        let dfd = libc::open(dir_path, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+        if dfd < 0 {
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let nread = libc::syscall(arch::NR_GETDENTS64, dfd, buf.as_mut_ptr(), buf.len());
+            if nread <= 0 {
+                break;
+            }
+            let nread = nread as usize;
+            let mut off = 0usize;
+            // Linux `struct linux_dirent64`: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name(...)
+            while off + 19 <= nread {
+                let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                if reclen < 19 || off + reclen > nread {
+                    break;
+                }
+                let name_slice = &buf[off + 19..off + reclen];
+                if let Some(val) = parse_ascii_u32_nul(name_slice) {
+                    f(val, dfd);
+                }
+                off += reclen;
+            }
+        }
+        libc::close(dfd);
+    }
+}
+
+/// Close all file descriptors >= 3 (async-signal-safe: `close_range`, with raw `SYS_getdents64` fallback).
 #[cfg(target_os = "linux")]
 unsafe fn close_non_stdio_fds() {
-    // SAFETY: `close_range(3, u32::MAX, 0)` safely closes every open fd >= 3 in this child process.
+    // SAFETY: `close_range(3, u32::MAX, 0)` safely closes every open fd >= 3 in this child process;
+    // the fallback iterates `/proc/self/fd` with raw `SYS_getdents64` on a stack buffer.
     unsafe {
         if libc::syscall(NR_CLOSE_RANGE, 3u32, u32::MAX, 0u32) == 0 {
             return;
         }
-        let d = libc::opendir(c"/proc/self/fd".as_ptr());
-        if d.is_null() {
-            return;
-        }
-        let dfd = libc::dirfd(d);
-        loop {
-            let e = libc::readdir(d);
-            if e.is_null() {
-                break;
+        for_each_numeric_dirent(c"/proc/self/fd".as_ptr(), |fd_u32, dfd| {
+            let fd = fd_u32 as libc::c_int;
+            if fd > 2 && fd != dfd {
+                libc::close(fd);
             }
-            if let Some(fd) = parse_ascii_u32((*e).d_name.as_ptr()) {
-                let fd = fd as libc::c_int;
-                if fd > 2 && fd != dfd {
-                    libc::close(fd);
-                }
-            }
-        }
-        libc::closedir(d);
+        });
     }
 }
 
-/// Reap and terminate any surviving reparented descendants in the subreaper supervisor (async-signal-safe).
-/// Uses the `waitpid(-1, ..., WNOHANG) == -1/ECHILD` fast path so normal exits never touch `/proc`.
+/// Reap and terminate every surviving descendant in the subreaper supervisor (async-signal-safe).
+/// Kills the primary process group immediately, then uses the `waitpid(-1, ..., WNOHANG) == -1/ECHILD`
+/// fast path (0 `/proc` reads on normal exit) and loops until `ECHILD` so no detached descendant can
+/// survive to hold output pipes or access writable sandbox paths.
 #[cfg(target_os = "linux")]
-unsafe fn reap_all_descendants(self_pid: libc::pid_t) {
+unsafe fn reap_all_descendants(self_pid: libc::pid_t, child_pid: libc::pid_t) {
     // SAFETY: Called only in the dedicated subreaper supervisor child after its direct child exited;
-    // uses only raw libc directory/file/kill/waitpid syscalls and stack buffers.
+    // uses only raw async-signal-safe syscalls (`kill`, `waitpid`, `open`, `getdents64`, `read`, `close`, `nanosleep`).
     unsafe {
-        for _ in 0..20 {
+        let _ = libc::kill(-child_pid, libc::SIGKILL);
+        let pause = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
+        loop {
             loop {
                 let r = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
                 if r > 0 {
@@ -686,55 +824,46 @@ unsafe fn reap_all_descendants(self_pid: libc::pid_t) {
                 }
                 break;
             }
-            let d = libc::opendir(c"/proc".as_ptr());
-            if d.is_null() {
-                break;
-            }
-            let mut found = false;
-            loop {
-                let e = libc::readdir(d);
-                if e.is_null() {
-                    break;
-                }
-                let Some(p_u32) = parse_ascii_u32((*e).d_name.as_ptr()) else { continue };
+            for_each_numeric_dirent(c"/proc".as_ptr(), |p_u32, _| {
                 let p = p_u32 as libc::pid_t;
                 if p <= 1 || p == self_pid {
-                    continue;
+                    return;
                 }
                 if proc_ppid(p) == Some(self_pid) {
-                    found = true;
-                    libc::kill(p, libc::SIGKILL);
+                    let _ = libc::kill(-p, libc::SIGKILL);
+                    let _ = libc::kill(p, libc::SIGKILL);
                 }
-            }
-            libc::closedir(d);
-            while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-            if !found {
+            });
+            loop {
                 let r = libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG);
+                if r > 0 {
+                    continue;
+                }
                 if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
                     return;
                 }
+                break;
             }
-            libc::usleep(10_000);
+            let _ = libc::nanosleep(&pause, std::ptr::null_mut());
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn parse_ascii_u32(ptr: *const libc::c_char) -> Option<u32> {
+fn parse_ascii_u32_nul(bytes: &[u8]) -> Option<u32> {
     let mut val = 0u32;
-    let mut i = 0usize;
-    loop {
-        // SAFETY: `ptr` is a NUL-terminated `d_name` from `readdir`.
-        let b = unsafe { *ptr.add(i) } as u8;
+    let mut len = 0usize;
+    for &b in bytes {
         if b == 0 {
-            return (i > 0).then_some(val);
+            return (len > 0).then_some(val);
         }
         if !b.is_ascii_digit() {
             return None;
         }
         val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-        i += 1;
+        len += 1;
     }
+    None
 }
 
 /// Read PPID from `/proc/<pid>/stat` using stack buffers only (async-signal-safe).
@@ -812,7 +941,7 @@ mod tests {
     #[test]
     fn landlock_ro_rw_and_network_confinement() {
         let abi = probe_available().expect("Landlock available on Linux test host");
-        assert!(abi >= 1);
+        assert!(abi >= MIN_LANDLOCK_ABI);
 
         let root = std::env::temp_dir().join(format!("leap-sandbox-test-{}", std::process::id()));
         let ro_dir = root.join("ro");
@@ -844,6 +973,17 @@ try:
     sys.exit(10)
 except PermissionError:
     pass
+# /proc/1/cmdline and /dev/shm must not be readable.
+for forbidden in ("/proc/1/cmdline", "/dev/shm"):
+    if os.path.exists(forbidden):
+        try:
+            if os.path.isdir(forbidden):
+                os.listdir(forbidden)
+            else:
+                open(forbidden, "rb").read(1)
+            sys.exit(13)
+        except PermissionError:
+            pass
 open(os.path.join(rw, "ok.txt"), "w").write("ok")
 for fam, ty in [(socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_INET6, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_STREAM)]:
     try:
@@ -869,14 +1009,35 @@ print("ALL_OK")
         )
         .expect("run_sandboxed");
         assert!(
-            out.status.success(),
-            "strict sandbox test failed: status={:?} stdout={} stderr={}",
-            out.status,
+            out.success(),
+            "strict sandbox test failed: exit={} stdout={} stderr={}",
+            out.exit_code,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ALL_OK");
         assert_eq!(fs::read_to_string(rw_dir.join("ok.txt")).unwrap(), "ok");
+
+        // Verify allow_network=true still enforces base seccomp (io_uring_setup / shmget -> EACCES).
+        let policy_net = SandboxPolicy { allow_network: true, strict_no_unix_sockets: false, ..policy.clone() };
+        let script_net = r#"
+import ctypes, errno, sys
+libc = ctypes.CDLL(None, use_errno=True)
+rc = libc.syscall(425, 1, 0) # SYS_io_uring_setup
+err = ctypes.get_errno()
+assert rc == -1 and err == errno.EACCES, (rc, err)
+print("NET_BASE_OK")
+"#;
+        let out_net = run_sandboxed(
+            py,
+            &[OsString::from("-c"), OsString::from(script_net)],
+            &test_env(&rw_dir),
+            &rw_dir,
+            &policy_net,
+        )
+        .expect("run_sandboxed net");
+        assert!(out_net.success(), "stderr={}", String::from_utf8_lossy(&out_net.stderr));
+        assert_eq!(String::from_utf8_lossy(&out_net.stdout).trim(), "NET_BASE_OK");
 
         // Verify non-strict offline mode still blocks UDP/TCP while allowing AF_UNIX.
         let policy_unix = SandboxPolicy { strict_no_unix_sockets: false, ..policy };
@@ -899,20 +1060,28 @@ print("UNIX_OK")
             &policy_unix,
         )
         .expect("run_sandboxed unix");
-        assert!(out2.status.success(), "stderr={}", String::from_utf8_lossy(&out2.stderr));
+        assert!(out2.success(), "stderr={}", String::from_utf8_lossy(&out2.stderr));
         assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "UNIX_OK");
 
-        // Verify detached double-fork setsid survivor is reaped before run_sandboxed returns.
-        let pid_file = rw_dir.join("survivor.pid");
+        // Verify a 25-deep chain of detached `setsid` descendants is completely reaped before return.
+        let pid_file = rw_dir.join("survivors.pids");
         let script_daemon = r#"
 import os, sys, time
-if os.fork() == 0:
-    os.setsid()
-    if os.fork() == 0:
-        open(sys.argv[1], "w").write(str(os.getpid()))
+pid_path = sys.argv[1]
+def spawn_chain(depth):
+    if depth == 0:
+        with open(pid_path, "a") as f:
+            f.write(f"{os.getpid()}\n")
         time.sleep(30)
-    os._exit(0)
-time.sleep(0.1)
+        return
+    if os.fork() == 0:
+        os.setsid()
+        with open(pid_path, "a") as f:
+            f.write(f"{os.getpid()}\n")
+        spawn_chain(depth - 1)
+        os._exit(0)
+spawn_chain(25)
+time.sleep(0.2)
 "#;
         let out3 = run_sandboxed(
             py,
@@ -922,11 +1091,18 @@ time.sleep(0.1)
             &policy_unix,
         )
         .expect("run_sandboxed daemon");
-        assert!(out3.status.success());
-        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        // SAFETY: `kill(pid, 0)` only probes process existence.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "detached setsid survivor pid {pid} still alive after sandbox exit");
+        assert!(out3.success());
+        let pids: Vec<i32> = fs::read_to_string(&pid_file)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        assert!(!pids.is_empty(), "expected detached chain pids");
+        for pid in pids {
+            // SAFETY: `kill(pid, 0)` only probes process existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "detached setsid survivor pid {pid} still alive after sandbox exit");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

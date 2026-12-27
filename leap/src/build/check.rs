@@ -3,14 +3,29 @@
 //! (matching stock Lean 4.37.0 `lake check` CLI, options, exit codes, axiom checks, and JSON report).
 //!
 //! Pipeline:
-//! 1. `resolve_dependencies`: runs workspace dependency resolution inside a Landlock sandbox (`network = true`),
-//!    with only `project/.lake`, local path-dep `.lake` dirs, and a private temp dir writable.
-//! 2. `build_report`: runs `leap build` of default targets inside a Landlock + seccomp sandbox (`network = false`),
-//!    writing `.lake/leap/set`.
-//! 3. `check_axioms` + `kernel_reports`: in the clean outer process, spawns the isolated `--leanchecker-decode-child`
-//!    to decode `.oleap` `Section::Module` + `Section::Constants` (never `Section::Kernel`), checks `usedAxioms`
-//!    against `[propext, Classical.choice, Quot.sound]`, and replays every declaration and proof from scratch
-//!    through `leap_kernel::parse::Input`.
+//! 1. `resolve_dependencies`: runs workspace dependency resolution inside a Landlock + base-seccomp
+//!    sandbox (`network = true`), with only `project/.lake`, in-tree path-dep `.lake` dirs, and a
+//!    private `0700` temp dir writable.
+//! 2. `build_report`: runs `leap build` of default targets inside a Landlock + seccomp sandbox
+//!    (`network = false`), writing `.lake/leap/set`.
+//! 3. `check_axioms` + `kernel_reports`: in the clean outer process, spawns the isolated
+//!    `--leanchecker-decode-child` (confined with read-only Landlock and strict seccomp before
+//!    opening any file) to decode `.oleap` `Section::Module` + `Section::Constants` (never
+//!    `Section::Kernel`), checks `usedAxioms` against `[propext, Classical.choice, Quot.sound]`,
+//!    and replays every declaration and proof from scratch through `leap_kernel::parse::Input`.
+//!
+//! Sandbox boundaries (Linux):
+//! - Requires Landlock ABI >= 3 (Linux >= 6.2, covering `TRUNCATE`); fails closed below ABI 3.
+//!   Landlock ABI >= 6 (Linux >= 6.12) additionally scopes signals and abstract Unix sockets.
+//!   Metadata changes (`chmod`, `chown`, `utime`, xattrs) on reachable paths are outside Landlock.
+//! - Until `#1177` moves `leap build`'s internal IPC off pathname `AF_UNIX` sockets to inherited
+//!   `socketpair`s, Phases 1 and 2 allow `AF_UNIX` sockets (so pathname Unix sockets such as
+//!   `/run/user/<uid>/bus` or user systemd/ssh-agent sockets remain reachable on machines with
+//!   an active user session) and keep `/proc` read-only so forked build workers/lanes can inspect
+//!   their own `/proc/self/task` and `/proc/self/status`. `/dev` is narrowed to safe device nodes
+//!   (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`) in every phase, and Phase 3
+//!   (`--leanchecker-decode-child`) and `--paranoid` external checkers run with
+//!   `strict_no_unix_sockets: true`, narrowed `/proc`, and zero writable paths.
 //!
 //! With `--from-export FILE`, steps 1 and 2 are skipped and `FILE` (lean4export NDJSON) is checked directly.
 
@@ -173,11 +188,25 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Self(dir))
+        let pid = std::process::id();
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        for attempt in 0..64u64 {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{n}-{nanos:x}-{attempt}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        Err("failed to create exclusive private temp directory".into())
     }
     fn path(&self) -> &Path {
         &self.0
@@ -190,9 +219,30 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Read-only inspection of `lake-manifest.json` to locate local `"type": "path"` dependencies so their
-/// directories can be mounted read-only and their `.lake` directories writable inside the sandbox.
-fn manifest_path_deps(project_dir: &Path) -> Vec<PathBuf> {
+/// Verify that `dir` (inside canonicalized `project_dir`) is not a symlink and canonicalizes inside
+/// `project_dir`, creating it if missing. Prevents an untrusted repo from planting `.lake -> /outside`.
+fn ensure_confined_dir(project_dir: &Path, dir: &Path) -> Result<PathBuf, String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("'{}' must not be a symlink", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("'{}' exists and is not a directory", dir.display()));
+        }
+    } else {
+        fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let canon = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !canon.starts_with(project_dir) {
+        return Err(format!("'{}' resolves outside project directory '{}'", dir.display(), project_dir.display()));
+    }
+    Ok(canon)
+}
+
+/// Read-only inspection of `lake-manifest.json` to locate in-tree `"type": "path"` dependencies whose
+/// canonical paths stay strictly inside `project_dir`, so their `.lake` directories can be created and
+/// mounted writable without ever letting an untrusted manifest expose paths outside `project_dir`.
+fn manifest_in_tree_path_deps(project_dir: &Path) -> Vec<PathBuf> {
     let manifest = project_dir.join("lake-manifest.json");
     let Ok(text) = fs::read_to_string(&manifest) else { return Vec::new() };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
@@ -203,11 +253,16 @@ fn manifest_path_deps(project_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         let Some(dir_str) = pkg.get("dir").and_then(|v| v.as_str()) else { continue };
+        if Path::new(dir_str).is_absolute() {
+            continue;
+        }
         let candidate = project_dir.join(dir_str);
-        if let Ok(canon) = fs::canonicalize(&candidate) {
+        if let Ok(canon) = fs::canonicalize(&candidate)
+            && canon.is_dir()
+            && canon != project_dir
+            && canon.starts_with(project_dir)
+        {
             out.push(canon);
-        } else if candidate.is_dir() {
-            out.push(candidate);
         }
     }
     out
@@ -274,7 +329,7 @@ fn run_maybe_sandboxed(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = cmd.output().map_err(|e| format!("{}: {e}", program.display()))?;
-        Ok(SandboxOutput { status: out.status, stdout: out.stdout, stderr: out.stderr })
+        Ok(SandboxOutput { exit_code: out.status.code().unwrap_or(1), stdout: out.stdout, stderr: out.stderr })
     }
 }
 
@@ -453,17 +508,25 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     }
 
     // Build shared RO / RW path sets and clean sandbox environment.
-    let mut base_ro: Vec<PathBuf> = vec![project_dir.clone()];
+    // Never grant grandparent directories (`exe_root()` or `toolchain_set.parent()`): only grant the
+    // binary + its `native/` dir, a verified release `distribution_root()`, and the toolchain set itself.
+    let mut base_ro: Vec<PathBuf> = vec![project_dir.clone(), current_exe.clone()];
     if let Some(exe_dir) = current_exe.parent() {
-        base_ro.push(exe_dir.to_path_buf());
+        let native_dir = exe_dir.join("native");
+        if native_dir.is_dir() {
+            base_ro.push(native_dir);
+        }
     }
-    if let Some(root) = crate::cli::exe_root() {
+    if let Some(root) = crate::cli::distribution_root() {
         base_ro.push(root);
     }
     if let Some(ref tc) = toolchain_set {
         base_ro.push(tc.clone());
-        if let Some(parent) = tc.parent() {
-            base_ro.push(parent.to_path_buf());
+        if let Ok(arts) = fs::canonicalize(tc.join("artifacts"))
+            && arts.is_dir()
+            && !arts.starts_with(tc)
+        {
+            base_ro.push(arts);
         }
     }
     if let Some(ref host_cache) = host_leap_cache {
@@ -477,14 +540,8 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     {
         base_ro.push(tc_root.to_path_buf());
     }
-    let path_deps = manifest_path_deps(&project_dir);
-    let mut base_rw: Vec<PathBuf> = vec![project_dir.join(".lake"), sandbox_tmp.path().to_path_buf()];
-    for dep in &path_deps {
-        base_ro.push(dep.clone());
-        let dep_lake = dep.join(".lake");
-        let _ = fs::create_dir_all(&dep_lake);
-        base_rw.push(dep_lake);
-    }
+    let path_deps = manifest_in_tree_path_deps(&project_dir);
+    let mut base_rw: Vec<PathBuf> = vec![sandbox_tmp.path().to_path_buf()];
 
     let make_sandbox_env = || -> Vec<(OsString, OsString)> {
         let mut envs: Vec<(OsString, OsString)> = Vec::new();
@@ -572,11 +629,19 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     // -----------------------------------------------------------------------
     // Mode B: Full project check (resolve -> build -> isolated `--fresh` replay)
     // -----------------------------------------------------------------------
-    if let Err(e) = fs::create_dir_all(project_dir.join(".lake")) {
-        return cannot_run(&format!("{}: {e}", project_dir.join(".lake").display()));
+    let project_lake = match ensure_confined_dir(&project_dir, &project_dir.join(".lake")) {
+        Ok(p) => p,
+        Err(e) => return cannot_run(&e),
+    };
+    base_rw.push(project_lake.clone());
+    for dep in &path_deps {
+        match ensure_confined_dir(&project_dir, &dep.join(".lake")) {
+            Ok(dep_lake) => base_rw.push(dep_lake),
+            Err(e) => return cannot_run(&e),
+        }
     }
 
-    // Step 1: resolve_dependencies (sandboxed, network = true).
+    // Step 1: resolve_dependencies (sandboxed, network = true; base seccomp + Landlock writes confined).
     progress("Resolving dependencies");
     let resolve_policy = SandboxPolicy {
         ro_paths: base_ro.clone(),
@@ -600,7 +665,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     };
     let res_stdout = String::from_utf8_lossy(&resolve_out.stdout).into_owned();
     let res_stderr = String::from_utf8_lossy(&resolve_out.stderr).into_owned();
-    let res_ok = resolve_out.status.success();
+    let res_ok = resolve_out.success();
     resolve_rep = StepReport::proc(res_ok, res_stdout.clone(), res_stderr.clone());
     if !res_ok {
         if !opts.json {
@@ -611,7 +676,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
                 eprint!("{res_stderr}");
             }
         }
-        let code = resolve_out.status.code().unwrap_or(1);
+        let code = resolve_out.exit_code;
         let msg = format!("dependency resolution failed with exit code {code}");
         return emit_final(false, Some(&msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
     }
@@ -623,9 +688,12 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         ro_paths: base_ro.clone(),
         rw_paths: base_rw.clone(),
         allow_network: false,
-        // `leap build` still uses internal AF_UNIX IPC until `#1177` moves it to inherited socketpairs;
-        // all non-AF_UNIX domains (TCP/UDP/ICMP/netlink/raw/packet/vsock), io_uring, SysV IPC, ptrace,
-        // x32, and Landlock ABI >= 6 abstract-socket/signal scopes remain enforced.
+        // `leap build` still uses internal pathname `AF_UNIX` IPC until `#1177` moves it to inherited
+        // `socketpair`s, so pathname Unix sockets (e.g. `/run/user/<uid>/bus`, systemd user manager,
+        // ssh-agent) remain reachable on machines with an active user session. All non-`AF_UNIX`
+        // domains (TCP/UDP/ICMP/netlink/raw/packet/vsock), `io_uring`, SysV IPC, `mq_open`, `ptrace`,
+        // `process_vm_{readv,writev}`, x32, and Landlock ABI >= 6 abstract-socket/signal scopes are
+        // enforced.
         strict_no_unix_sockets: false,
     };
     let build_out = match run_maybe_sandboxed(
@@ -648,7 +716,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     };
     let b_stdout = String::from_utf8_lossy(&build_out.stdout).into_owned();
     let b_stderr = String::from_utf8_lossy(&build_out.stderr).into_owned();
-    let b_ok = build_out.status.success();
+    let b_ok = build_out.success();
     build_rep = StepReport::proc(b_ok, b_stdout.clone(), b_stderr.clone());
     if !b_ok {
         if !opts.json {
@@ -659,7 +727,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
                 eprint!("{b_stderr}");
             }
         }
-        let code = build_out.status.code().unwrap_or(1);
+        let code = build_out.exit_code;
         let msg = format!("build failed with exit code {code}");
         return emit_final(false, Some(&msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
     }
@@ -680,7 +748,26 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
 
     // Step 3: Clean outer process runs isolated `--leanchecker-decode-child` (`Section::Module` + `Section::Constants`
     // only, never `Section::Kernel`) + `usedAxioms` + full `--fresh` replay through `leap_kernel::parse::Input`.
-    let set_dir = project_dir.join(".lake/leap/set");
+    // When sandboxed, the decoder child confines itself with strict seccomp (`strict_no_unix_sockets: true`,
+    // `allow_network: false`) and read-only Landlock over trusted artifact roots only (zero writable paths)
+    // before opening any file produced by the build.
+    let set_dir = project_lake.join("leap/set");
+    let mut decoder_ro: Vec<PathBuf> = vec![project_lake.clone(), current_exe.clone()];
+    if let Some(root) = crate::cli::distribution_root() {
+        decoder_ro.push(root);
+    }
+    if let Some(ref tc) = toolchain_set {
+        decoder_ro.push(tc.clone());
+        if let Ok(arts) = fs::canonicalize(tc.join("artifacts"))
+            && arts.is_dir()
+            && !arts.starts_with(tc)
+        {
+            decoder_ro.push(arts);
+        }
+    }
+    if let Some(ref host_cache) = host_leap_cache {
+        decoder_ro.push(host_cache.clone());
+    }
     let req = DecodeRequest {
         fresh: true,
         skip_import_thm_proofs: false,
@@ -689,6 +776,8 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         lean_path: Vec::new(),
         release_core_dir: toolchain_set.clone(),
         report_target_err: false,
+        decode_threads: None,
+        sandbox_ro_paths: sandboxed.then_some(decoder_ro),
     };
 
     let check_res = match leanchecker_stream::run_isolated_check_for_lake_check(&req, STANDARD_AXIOMS) {
@@ -849,7 +938,7 @@ fn run_external_checker(
     }
 
     match run_maybe_sandboxed(&exe, &args, &envs, sandbox_tmp, &policy, sandboxed) {
-        Ok(out) if out.status.success() => {
+        Ok(out) if out.success() => {
             if !json {
                 println!("{kernel_name} kernel accepts the solution");
             }
@@ -864,7 +953,7 @@ fn run_external_checker(
             None
         }
         Ok(out) => {
-            let code = out.status.code().unwrap_or(1);
+            let code = out.exit_code;
             if !json {
                 println!("{kernel_name} kernel rejected the solution");
             }

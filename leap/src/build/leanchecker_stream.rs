@@ -53,6 +53,12 @@ pub(super) struct DecodeRequest {
     pub(super) lean_path: Vec<PathBuf>,
     pub(super) release_core_dir: Option<PathBuf>,
     pub(super) report_target_err: bool,
+    #[serde(default)]
+    pub(super) decode_threads: Option<usize>,
+    /// Optional read-only Landlock allowlist for confining the decoder child itself with
+    /// `strict_no_unix_sockets: true` and zero writable paths before opening any file.
+    #[serde(default)]
+    pub(super) sandbox_ro_paths: Option<Vec<PathBuf>>,
 }
 
 const TAG_HEADER: u8 = 0x01;
@@ -265,9 +271,32 @@ struct ChildResolver {
     used_release_core: bool,
 }
 
+/// Open `path` non-blocking and verify it is a regular file so an attacker-planted FIFO or device
+/// node inside `.lake` fails immediately instead of blocking the decoder child.
+fn ensure_regular_file(path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    Ok(f)
+}
+
+fn open_regular_artifact(module: &str, path: &Path, hash: &Hash) -> Result<Artifact, String> {
+    let _ = ensure_regular_file(path).map_err(|e| format!("{module}: {e}"))?;
+    Artifact::map(path, hash).map_err(|e| format!("{module}: {e}"))
+}
+
 fn load_set_index(set_dir: &Path) -> Result<FxHashMap<String, (PathBuf, Hash)>, String> {
     let mod_file = set_dir.join("modules.txt");
-    let text = fs::read_to_string(&mod_file).map_err(|e| format!("{}: {e}", mod_file.display()))?;
+    let mut f = ensure_regular_file(&mod_file)?;
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(|e| format!("{}: {e}", mod_file.display()))?;
     let arts_dir = set_dir.join("artifacts");
     let mut map = FxHashMap::default();
     for (lineno, line) in text.lines().enumerate() {
@@ -406,7 +435,7 @@ fn read_module_meta(
             Ok((is_module, imports, index))
         }
         ChildModSource::Oleap { path, hash } => {
-            let art = Artifact::map(path, hash).map_err(|e| format!("{module}: {e}"))?;
+            let art = open_regular_artifact(module, path, hash)?;
             let mod_bytes = art.section_lazy(ArtifactSection::Module).map_err(|e| format!("{module}: {e}"))?;
             let md: FastModHeader =
                 serde_json::from_slice(mod_bytes).map_err(|e| format!("{module}: decode ModuleData: {e}"))?;
@@ -440,7 +469,7 @@ fn decode_oleap_mod_direct(
     hash: &Hash,
     skip_thm_proofs: bool,
 ) -> Result<DecodedMod, String> {
-    let mut art = Artifact::map(path, hash).map_err(|e| format!("{module}: {e}"))?;
+    let mut art = open_regular_artifact(module, path, hash)?;
     if !skip_thm_proofs && art.is_partial() {
         art = super::partial::whole_artifact(art).map_err(|e| format!("{module}: complete partial artifact: {e}"))?;
     }
@@ -1389,6 +1418,7 @@ fn child_discover_topo(
     all_parts: bool,
     pre_scan_imports: bool,
     report_target_err: bool,
+    n_threads: usize,
 ) -> Result<Vec<ChildTopoNode>, String> {
     let target_set: FxHashSet<&str> = targets.iter().map(String::as_str).collect();
     struct DiscState {
@@ -1421,7 +1451,7 @@ fn child_discover_topo(
         }
     }
 
-    let n_threads = kernel_threads().get();
+    let n_threads = n_threads.max(1);
     let state = Mutex::new(init_state);
     let cv = Condvar::new();
     let resolver_mx = Mutex::new(resolver);
@@ -2310,7 +2340,7 @@ fn scan_import_index_child(
 ) -> Result<Vec<ImportedConstEntry>, String> {
     match src {
         ChildModSource::Oleap { path, hash } => {
-            let art = Artifact::map(path, hash).map_err(|e| format!("{module}: {e}"))?;
+            let art = open_regular_artifact(module, path, hash)?;
             scan_oleap_index_from_art(module, &art)
         }
         ChildModSource::Olean(olean) => {
@@ -2582,7 +2612,7 @@ fn decode_subset_child(
         !skip_thm_proofs || full_proof_cis.is_some_and(|set| wanted_cis.iter().any(|ci| set.contains(ci)));
     match src {
         ChildModSource::Oleap { path, hash } => {
-            let mut art = Artifact::map(path, hash).map_err(|e| format!("{module}: {e}"))?;
+            let mut art = open_regular_artifact(module, path, hash)?;
             if need_any_full_proof && art.is_partial() {
                 art = super::partial::whole_artifact(art)
                     .map_err(|e| format!("{module}: complete partial artifact: {e}"))?;
@@ -2747,12 +2777,20 @@ fn decode_subset_child(
             let mut unexposed_defs = Vec::new();
             if n > 1 {
                 let priv_names: FxHashSet<u32> = private_consts.iter().map(|c| c.name).collect();
+                // Match each constant's proof-inclusion mode in `private_consts` so duplicate
+                // theorems promoted via `full_proof_cis` decode with full proofs in shallow parts too.
+                let full_proof_names: FxHashSet<u32> = private_consts
+                    .iter()
+                    .filter(|c| matches!(c.kind, ModKind::Thm { .. }))
+                    .map(|c| c.name)
+                    .collect();
                 let len0 = img.array_len(part_consts[0])?;
                 let mut exported_consts = Vec::new();
                 for i in 0..len0 {
                     let c = img.array_get(part_consts[0], i)?;
                     let cn = dec.constant_name_only(c)?;
                     if priv_names.contains(&cn) {
+                        dec.skip_thm_proofs = skip_thm_proofs && !full_proof_names.contains(&cn);
                         exported_consts.push(dec.constant(c)?);
                     }
                 }
@@ -2763,10 +2801,12 @@ fn decode_subset_child(
                         let c = img.array_get(part_consts[1], i)?;
                         let cn = dec.constant_name_only(c)?;
                         if priv_names.contains(&cn) {
+                            dec.skip_thm_proofs = skip_thm_proofs && !full_proof_names.contains(&cn);
                             server_consts.push(dec.constant(c)?);
                         }
                     }
                 }
+                dec.skip_thm_proofs = skip_thm_proofs;
                 drop(dec);
                 let priv_map: FxHashMap<u32, &ModConst> = private_consts.iter().map(|c| (c.name, c)).collect();
                 let mut exported_is_axiom: FxHashMap<u32, bool> = FxHashMap::default();
@@ -2866,9 +2906,10 @@ fn run_decode_child_cone<W: Write>(
     writer: &mut WireWriter<W>,
     topo: &mut [ChildTopoNode],
     skip_import_proofs: bool,
+    n_threads: usize,
 ) -> Result<(), String> {
     let n = topo.len();
-    let workers = kernel_threads().get().min(n.max(1));
+    let workers = n_threads.max(1).min(n.max(1));
 
     // Step 1: take any pre-scanned import indices from discovery, and decode targets + remaining imports in parallel.
     let mut pre_entries: Vec<(usize, Vec<ImportedConstEntry>)> = Vec::new();
@@ -3211,10 +3252,28 @@ fn run_decode_child<W: Write>(writer: &mut WireWriter<W>) -> Result<(), String> 
     let req: DecodeRequest =
         serde_json::from_slice(&req_bytes).map_err(|e| format!("child decode request: {e}"))?;
 
+    if let Some(ref ro_paths) = req.sandbox_ro_paths {
+        let policy = leap_sys::sandbox::SandboxPolicy {
+            ro_paths: ro_paths.clone(),
+            rw_paths: Vec::new(),
+            allow_network: false,
+            strict_no_unix_sockets: true,
+        };
+        leap_sys::sandbox::confine_current_process(&policy)?;
+    }
+
     let t_disc = Instant::now();
     let mut resolver = ChildResolver::new(&req)?;
     let skip_import_proofs = req.skip_import_thm_proofs && !req.fresh;
-    let mut topo = child_discover_topo(&mut resolver, &req.targets, req.fresh, skip_import_proofs, req.report_target_err)?;
+    let n_threads = req.decode_threads.unwrap_or_else(|| kernel_threads().get()).max(1);
+    let mut topo = child_discover_topo(
+        &mut resolver,
+        &req.targets,
+        req.fresh,
+        skip_import_proofs,
+        req.report_target_err,
+        n_threads,
+    )?;
     let discover_ms = t_disc.elapsed().as_millis() as u64;
 
     writer.write_header(resolver.used_release_core, &topo).map_err(|e| format!("child pipe write: {e}"))?;
@@ -3224,7 +3283,7 @@ fn run_decode_child<W: Write>(writer: &mut WireWriter<W>) -> Result<(), String> 
     let n_imports = topo.iter().filter(|m| !m.is_target).count();
 
     if skip_import_proofs && n_imports > 0 {
-        run_decode_child_cone(writer, &mut topo, true)?;
+        run_decode_child_cone(writer, &mut topo, true, n_threads)?;
     } else if n <= 2 {
         let mut pool = OleanBufPool::default();
         for (i, node) in topo.iter().enumerate() {
@@ -3233,7 +3292,7 @@ fn run_decode_child<W: Write>(writer: &mut WireWriter<W>) -> Result<(), String> 
             writer.write_module(i as u32, &dm).map_err(|e| format!("child pipe write: {e}"))?;
         }
     } else {
-        let workers = kernel_threads().get().min(n);
+        let workers = n_threads.min(n);
         let window = workers.max(4);
         let (tx, rx) = mpsc::sync_channel::<(usize, Result<DecodedMod, String>)>(window);
         let next_idx = AtomicUsize::new(0);
@@ -4040,7 +4099,7 @@ fn klevel_eq_in(input: &Input, a: kt::Level, b: kt::Level) -> bool {
         (KUniv::Max(x1, y1), KUniv::Max(x2, y2)) | (KUniv::IMax(x1, y1), KUniv::IMax(x2, y2)) => {
             klevel_eq_in(input, x1, x2) && klevel_eq_in(input, y1, y2)
         }
-        (KUniv::Param(n1), KUniv::Param(n2)) => n1 == n2 || input.name_text(n1) == input.name_text(n2),
+        (KUniv::Param(n1), KUniv::Param(n2)) => n1 == n2,
         _ => false,
     }
 }
@@ -4090,13 +4149,11 @@ fn kname_eq_in(input: &mut Input, a: kt::Name, b: kt::Name) -> bool {
     if a == b {
         return true;
     }
-    let da = input.display_name(a);
-    let db = input.display_name(b);
-    da == db || input.name_text(da) == input.name_text(db)
+    input.display_name(a) == input.display_name(b)
 }
 
-fn kparams_eq_in(input: &mut Input, a: &[kt::Name], b: &[kt::Name]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| kname_eq_in(input, x, y))
+fn kparams_eq_in(_input: &mut Input, a: &[kt::Name], b: &[kt::Name]) -> bool {
+    a == b
 }
 
 fn declare_canonical_quotient_k(input: &mut Input) -> Result<(), String> {
@@ -5217,6 +5274,7 @@ fn replay_views_isolated(
     req: &DecodeRequest,
     verbose: bool,
     silent: bool,
+    k_threads: std::num::NonZeroUsize,
 ) -> Result<bool, String> {
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
@@ -5228,7 +5286,7 @@ fn replay_views_isolated(
             return Err(e);
         }
     };
-    replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing)
+    replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing, k_threads)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5241,8 +5299,9 @@ fn replay_views_isolated_from(
     silent: bool,
     t_total: Instant,
     emit_timing: bool,
+    k_threads: std::num::NonZeroUsize,
 ) -> Result<bool, String> {
-    let mut input = Input::new(kernel_threads());
+    let mut input = Input::new(k_threads);
     let mut k_names: Vec<kt::Name> = vec![0];
     let mut k_levels: Vec<kt::Level> = vec![input.level(KUniv::Zero)];
 
@@ -5878,11 +5937,113 @@ pub(super) fn run_isolated_check(
     verbose: bool,
     silent: bool,
 ) -> Result<bool, String> {
-    let res = run_isolated_check_inner(req, verbose, silent, None)?;
+    let total_threads = kernel_threads();
+    if !req.fresh && req.skip_import_thm_proofs && req.targets.len() >= 16 && total_threads.get() >= 2 {
+        return run_isolated_check_sharded(req, verbose, silent, total_threads.get());
+    }
+    let res = run_isolated_check_inner(req, verbose, silent, None, total_threads)?;
     if let Some(err) = res.kernel_error {
         return Err(err);
     }
     Ok(res.used_release_core)
+}
+
+/// Parallel sharding for multi-target default-mode runs (e.g. `leanchecker Init`, `leanchecker Std`,
+/// or multi-module `module`-system projects): distributes sorted targets in striped 4-module
+/// namespace runs across `n_workers` independent isolated decoder+kernel pairs (4 workers × 2
+/// threads on an 8-thread run) so heavy namespaces balance evenly while shared base imports are
+/// only replayed `n_workers` times. Every target module is checked in full in exactly one shard;
+/// non-owned imports use cone-pruning with imported theorem proofs omitted (matching stock).
+fn run_isolated_check_sharded(
+    req: &DecodeRequest,
+    verbose: bool,
+    silent: bool,
+    total_threads: usize,
+) -> Result<bool, String> {
+    let t_total = Instant::now();
+    let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
+
+    let mut sorted = req.targets.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let n_targets = sorted.len();
+    let n_workers = total_threads.min(8).min((n_targets / 4).max(1)).max(1);
+    let k_per_worker = std::num::NonZeroUsize::new((total_threads / n_workers).max(1)).unwrap();
+
+    let mut buckets: Vec<Vec<String>> = (0..n_workers).map(|_| Vec::new()).collect();
+    for (i, m) in sorted.into_iter().enumerate() {
+        buckets[(i / 4) % n_workers].push(m);
+    }
+    buckets.retain(|b| !b.is_empty());
+    let num_chunks = buckets.len();
+
+    let queue: Mutex<VecDeque<Vec<String>>> = Mutex::new(buckets.into_iter().collect());
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let used_core = AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            let queue = &queue;
+            let failed = &failed;
+            let first_err = &first_err;
+            let used_core = &used_core;
+            s.spawn(move || {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let chunk = {
+                        let mut g = queue.lock().unwrap();
+                        g.pop_front()
+                    };
+                    let Some(chunk_targets) = chunk else { return };
+                    let shard_req = DecodeRequest {
+                        targets: chunk_targets,
+                        decode_threads: Some(k_per_worker.get()),
+                        ..req.clone()
+                    };
+                    match run_isolated_check_inner(&shard_req, verbose, silent, None, k_per_worker) {
+                        Ok(res) => {
+                            if let Some(err) = res.kernel_error {
+                                failed.store(true, Ordering::Release);
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(err);
+                                }
+                                return;
+                            }
+                            if res.used_release_core {
+                                used_core.store(true, Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            failed.store(true, Ordering::Release);
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                    leap_sys::allocator::collect(true);
+                }
+            });
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    if emit_timing {
+        let parent_rss_mib = current_vm_hwm_kib() as f64 / 1024.0;
+        eprintln!(
+            "leanchecker-timing: mode=sharded targets={n_targets} workers={n_workers} chunks={num_chunks} total_ms={} parent_hwm_mib={parent_rss_mib:.1}",
+            t_total.elapsed().as_millis(),
+        );
+    }
+    Ok(used_core.load(Ordering::Acquire))
 }
 
 /// Run the isolated parent/child `--fresh` checker for `leap check` / `lake check`, collecting
@@ -5891,8 +6052,10 @@ pub(super) fn run_isolated_check_for_lake_check(
     req: &DecodeRequest,
     allowed_axioms: &[&str],
 ) -> Result<AxiomCheckResult, String> {
-    debug_assert!(req.fresh, "leap check must always run in --fresh mode");
-    run_isolated_check_inner(req, false, true, Some(allowed_axioms))
+    if !req.fresh || req.skip_import_thm_proofs {
+        return Err("leap check requires fresh mode with all theorem proofs checked".into());
+    }
+    run_isolated_check_inner(req, false, true, Some(allowed_axioms), kernel_threads())
 }
 
 fn intern_dotted_kname(input: &mut Input, dotted: &str) -> kt::Name {
@@ -5908,7 +6071,11 @@ fn run_isolated_check_inner(
     verbose: bool,
     silent: bool,
     allowed_axioms_opt: Option<&[&str]>,
+    k_threads: std::num::NonZeroUsize,
 ) -> Result<AxiomCheckResult, String> {
+    if allowed_axioms_opt.is_some() && (!req.fresh || req.skip_import_thm_proofs) {
+        return Err("axiom-checked replay requires fresh mode with all theorem proofs checked".into());
+    }
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
 
@@ -5925,23 +6092,6 @@ fn run_isolated_check_inner(
     let total_imports = header.mods.iter().filter(|m| !m.is_target).count();
     let any_module_target = !req.fresh && header.mods.iter().any(|m| m.is_target && m.is_module);
     let any_legacy_import = !req.fresh && header.mods.iter().any(|m| !m.is_target && !m.is_module);
-    // Multi-target module runs, tiny projects, or module targets sitting atop legacy imports use exact per-module
-    // views immediately (reusing the already-spawned cone child). Pure-module single/leaf targets stay in flat mode
-    // by declaring hidden imported unexposed definitions as `Opaque` (strictly stricter), falling back only if needed.
-    if allowed_axioms_opt.is_none()
-        && any_module_target
-        && (total_imports == 0 || n_mods <= 32 || any_legacy_import)
-    {
-        let used_core =
-            replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing)?;
-        return Ok(AxiomCheckResult {
-            used_release_core: used_core,
-            used_axioms: Vec::new(),
-            illegal_axioms: Vec::new(),
-            kernel_error: None,
-        });
-    }
-
     let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
     let mut mod_import_all_closure: Vec<ModBitSet> = Vec::new();
     if !req.fresh {
@@ -5962,8 +6112,44 @@ fn run_isolated_check_inner(
             mod_import_all_closure[idx] = imp_all;
         }
     }
+    let any_target_hides_target = any_module_target
+        && header.mods.iter().enumerate().any(|(ti, tm)| {
+            tm.is_target
+                && tm.is_module
+                && header.mods.iter().enumerate().any(|(ji, jm)| {
+                    jm.is_target
+                        && mod_trans_imports[ti].contains(ji as u32)
+                        && !mod_import_all_closure[ti].contains(ji as u32)
+                })
+        });
+    // Multi-target module runs with intra-target non-`import all` edges, tiny projects, or module targets sitting
+    // atop legacy imports use exact per-module views immediately (reusing the already-spawned cone child).
+    // Pure-module single/leaf targets stay in flat mode by declaring hidden imported unexposed definitions as
+    // `Opaque` (strictly stricter), falling back only if needed.
+    if allowed_axioms_opt.is_none()
+        && any_module_target
+        && (total_imports == 0 || n_mods <= 32 || any_legacy_import || any_target_hides_target)
+    {
+        let used_core = replay_views_isolated_from(
+            child,
+            reader,
+            header,
+            req,
+            verbose,
+            silent,
+            t_total,
+            emit_timing,
+            k_threads,
+        )?;
+        return Ok(AxiomCheckResult {
+            used_release_core: used_core,
+            used_axioms: Vec::new(),
+            illegal_axioms: Vec::new(),
+            kernel_error: None,
+        });
+    }
 
-    let mut input = Input::new(kernel_threads());
+    let mut input = Input::new(k_threads);
     let mut k_names: Vec<kt::Name> = vec![0];
     let mut k_levels: Vec<kt::Level> = vec![input.level(KUniv::Zero)];
 
@@ -6140,7 +6326,7 @@ fn run_isolated_check_inner(
         if req.fresh {
             return Err("fresh replay encountered conflicting non-theorem declarations across modules".into());
         }
-        let used_core = replay_views_isolated(req, verbose, silent)?;
+        let used_core = replay_views_isolated(req, verbose, silent, k_threads)?;
         return Ok(AxiomCheckResult {
             used_release_core: used_core,
             used_axioms: Vec::new(),
@@ -6213,7 +6399,7 @@ fn run_isolated_check_inner(
     let t_fl = Instant::now();
     if let Err(e) = input.flush().map_err(|e| e.to_string()) {
         if downgraded_unexposed && !req.fresh {
-            let used_core = replay_views_isolated(req, verbose, silent)?;
+            let used_core = replay_views_isolated(req, verbose, silent, k_threads)?;
             return Ok(AxiomCheckResult {
                 used_release_core: used_core,
                 used_axioms: Vec::new(),

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-LEAP_ELAB="${1:-${CARGO_TARGET_DIR:-$HERE/target}/release/leap-elab}"
+LEAP_ELAB=$(readlink -f "${1:-${CARGO_TARGET_DIR:-$HERE/target}/release/leap-elab}")
 TOOLCHAIN=$(tr -d ' \n\r' < "$HERE/lean-meta/lean-toolchain")
 ELAN_TC_NAME="${TOOLCHAIN//\//--}"
 ELAN_TC_NAME="${ELAN_TC_NAME//:/---}"
@@ -237,17 +237,19 @@ check "sandbox-blocks-hostile-write" bash -lc '
   [ "$rc" -eq 1 ] && [ ! -e "'"$MARKER"'" ]
 '
 
-# 7. Sibling local path dependency (Astra Finding 6).
+# 7. In-tree local path dependency succeeds, while outside-tree manifest path deps and `.lake`
+#    symlinks are never exposed or followed (security confinement tests).
 PATHBASE="$TMP/path_dep_test"
-mkdir -p "$PATHBASE/dep" "$PATHBASE/app"
-printf '%s\n' "$TOOLCHAIN" > "$PATHBASE/dep/lean-toolchain"
-cat > "$PATHBASE/dep/lakefile.toml" << 'EOF'
+mkdir -p "$PATHBASE/app/deps/dep" "$PATHBASE/secret_outside"
+echo "TOP_SECRET" > "$PATHBASE/secret_outside/secret.txt"
+printf '%s\n' "$TOOLCHAIN" > "$PATHBASE/app/deps/dep/lean-toolchain"
+cat > "$PATHBASE/app/deps/dep/lakefile.toml" << 'EOF'
 name = "dep"
 defaultTargets = ["Dep"]
 [[lean_lib]]
 name = "Dep"
 EOF
-cat > "$PATHBASE/dep/Dep.lean" << 'EOF'
+cat > "$PATHBASE/app/deps/dep/Dep.lean" << 'EOF'
 def depVal : Nat := 42
 EOF
 printf '%s\n' "$TOOLCHAIN" > "$PATHBASE/app/lean-toolchain"
@@ -256,7 +258,7 @@ name = "app"
 defaultTargets = ["App"]
 [[require]]
 name = "dep"
-path = "../dep"
+path = "deps/dep"
 [[lean_lib]]
 name = "App"
 EOF
@@ -269,7 +271,7 @@ cat > "$PATHBASE/app/lake-manifest.json" << 'EOF'
    "name": "dep",
    "manifestFile": "lake-manifest.json",
    "inherited": false,
-   "dir": "../dep",
+   "dir": "deps/dep",
    "configFile": "lakefile.toml"}],
  "name": "app",
  "lakeDir": ".lake"}
@@ -279,9 +281,70 @@ import Dep
 theorem app_ok : depVal = 42 := rfl
 EOF
 
-check "sibling-path-dependency-succeeds" bash -lc '
+check "in-tree-path-dependency-succeeds" bash -lc '
   j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$PATHBASE/app"'" --json 2>"'"$TMP/pd.err"'")
   python3 -c '\''import json, sys; d = json.loads(sys.argv[1]); assert d["judgement"] == "accepted" and d["sandboxed"] is True, d'\'' "$j"
+'
+
+# 7b. Untrusted manifest pointing `"dir"` outside `project_dir` must NOT expose reads or create `.lake`.
+ESCAPE_MAN="$TMP/escape_manifest"
+mkdir -p "$ESCAPE_MAN"
+printf '%s\n' "$TOOLCHAIN" > "$ESCAPE_MAN/lean-toolchain"
+cat > "$ESCAPE_MAN/lakefile.toml" << 'EOF'
+name = "esc"
+defaultTargets = ["Esc"]
+[[lean_lib]]
+name = "Esc"
+EOF
+cat > "$ESCAPE_MAN/lake-manifest.json" << EOF
+{"version": "1.1.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "secret",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "$PATHBASE/secret_outside",
+   "configFile": "lakefile.toml"}],
+ "name": "esc",
+ "lakeDir": ".lake"}
+EOF
+cat > "$ESCAPE_MAN/Esc.lean" << EOF
+import Lean
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let _ ← IO.FS.readFile "$PATHBASE/secret_outside/secret.txt"
+EOF
+
+check "manifest-outside-dir-not-exposed" bash -lc '
+  rc=0
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$ESCAPE_MAN"'" >"'"$TMP/em.out"'" 2>"'"$TMP/em.err"'" || rc=$?
+  [ "$rc" -eq 1 ] && [ ! -e "'"$PATHBASE/secret_outside/.lake"'" ]
+'
+
+# 7c. `.lake` symlink pointing outside the project directory is refused with exit 2.
+SYMLINK_PROJ="$TMP/symlink_lake"
+mkdir -p "$SYMLINK_PROJ"
+ln -s "$PATHBASE/secret_outside" "$SYMLINK_PROJ/.lake"
+printf '%s\n' "$TOOLCHAIN" > "$SYMLINK_PROJ/lean-toolchain"
+cat > "$SYMLINK_PROJ/lakefile.toml" << 'EOF'
+name = "sym"
+defaultTargets = ["Sym"]
+[[lean_lib]]
+name = "Sym"
+EOF
+cat > "$SYMLINK_PROJ/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "sym", "lakeDir": ".lake"}
+EOF
+cat > "$SYMLINK_PROJ/Sym.lean" << 'EOF'
+theorem ok : True := trivial
+EOF
+
+check "dot-lake-symlink-rejected" bash -lc '
+  rc=0
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$SYMLINK_PROJ"'" >"'"$TMP/sl.out"'" 2>"'"$TMP/sl.err"'" || rc=$?
+  [ "$rc" -eq 2 ] && grep -qi "symlink" "'"$TMP/sl.err"'"
 '
 
 # 8. `--from-export` exact parity with stock `lake check --from-export --inadvisably-no-sandbox`.

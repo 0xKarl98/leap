@@ -88,13 +88,20 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
 }
 
 fn read_file_into(path: &Path, buf: &mut Vec<u8>) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
     buf.clear();
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Ok(meta) = f.metadata() {
-        let sz = meta.len() as usize;
-        if buf.capacity() < sz {
-            buf.reserve(sz - buf.len());
-        }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let sz = meta.len() as usize;
+    if buf.capacity() < sz {
+        buf.reserve(sz - buf.len());
     }
     f.read_to_end(buf).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
