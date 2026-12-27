@@ -1120,17 +1120,25 @@ impl LiveEnvironment {
 
     /// Run `f` with this live environment the current one, then go back to the current one, as it was.
     pub(super) fn with<C: Core, T>(&self, rt: &mut Rt<MetaHost<C>>, f: impl FnOnce(&mut Rt<MetaHost<C>>) -> T) -> T {
-        if env::checkpoint_extensions_current(&rt.host.exts, &self.view) && RECORDS.with(|r| r.borrow().ptr_eq(&self.records)) {
-            return f(rt);
-        }
-        let mut view = self.view.clone();
-        env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
-        let records = RECORDS.with(|r| r.replace(self.records.clone()));
+        let prev_epoch = env::current_constants_epoch(rt);
+        let same = env::checkpoint_extensions_current(&rt.host.exts, &self.view)
+            && RECORDS.with(|r| r.borrow().ptr_eq(&self.records));
+        let mut saved = if same {
+            None
+        } else {
+            let mut view = self.view.clone();
+            env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
+            let records = RECORDS.with(|r| r.replace(self.records.clone()));
+            Some((view, records))
+        };
         let live_reads = std::mem::replace(&mut rt.host.exts.live_reads, true);
         let out = f(rt);
         rt.host.exts.live_reads = live_reads;
-        RECORDS.with(|r| r.replace(records));
-        env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
+        if let Some((ref mut view, records)) = saved {
+            RECORDS.with(|r| r.replace(records));
+            env::swap_checkpoint_extensions(&mut rt.host.exts, view);
+        }
+        env::select_epoch(rt, prev_epoch);
         out
     }
 }
@@ -1569,7 +1577,7 @@ fn lean_records(arr: &Obj<NewRecords>) -> Vec<LeanRecord> {
 /// are in a layer of their own at a new constants epoch of the caller's environment (`layers::leave_into`), which
 /// they leave with when Lean code goes back to an earlier environment; its frame's take-up finds them logged.
 pub(super) fn take_up_before_native<C: Core, S: env::EnvState>(rt: &mut Rt<MetaHost<C>>, state: Ref<'_, lean_rt::view::StRef<S>>) -> lean_rt::interp::R<()> {
-    if !file_build() || !rt.host.realizing.is_empty() { return Ok(()); }
+    if !file_build() || !rt.host.realizing.is_empty() || rt.host.exts.live_reads { return Ok(()); }
     let env = S::env_of(state.get_owned().borrow()).to_owned();
     let env = env.borrow();
     let caller = env::Env::of(env)?;

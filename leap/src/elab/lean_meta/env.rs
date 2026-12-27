@@ -4265,13 +4265,18 @@ fn adopt_epoch<C: Core>(rt: &mut Rt<H<C>>, state: CoreRef<'_>, epoch: usize) -> 
     Ok(())
 }
 
+/// The constants branch currently selected on `rt`.
+pub(super) fn current_constants_epoch<C: Core>(rt: &Rt<H<C>>) -> usize {
+    rt.host.exts.current_epoch
+}
+
 /// Select the constants branch of `env` for native work and any Lean frames it enters.
 pub(super) fn select_constants_epoch<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>) -> usize {
     select_epoch(rt, env.epoch())
 }
 
 /// Select the constants branch of epoch `seen`.
-fn select_epoch<C: Core>(rt: &mut Rt<H<C>>, seen: usize) -> usize {
+pub(super) fn select_epoch<C: Core>(rt: &mut Rt<H<C>>, seen: usize) -> usize {
     if rt.host.exts.current_epoch != seen {
         rt.host.exts.set_epoch(seen);
         rt.host.exts.clear_envs();
