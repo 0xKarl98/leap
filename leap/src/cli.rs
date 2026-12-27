@@ -367,7 +367,6 @@ struct BuildCfg {
     fail_level: LogLevel,
     jobs: Option<usize>,
     reconfigure: bool,
-    no_build: bool,
     no_cache: bool,
     use_ansi: bool,
     /// Leap's own builds alone: stock's `.olean` files are not converted, and the user's cache's stand-ins of them, and

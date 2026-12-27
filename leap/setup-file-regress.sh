@@ -26,8 +26,7 @@ ln -s "$BIN" "$SHIM_BIN/lean"
 LEAP_LAKE="$SHIM_BIN/lake"
 LEAP_LEAN="$SHIM_BIN/lean"
 
-HOME_DIR="$TMP/home"
-mkdir -p "$HOME_DIR"
+ELAN_DIR="${ELAN_HOME:-$HOME/.elan}"
 
 PASS=0
 FAIL=0
@@ -46,7 +45,7 @@ run_cmd() {
   local dir="$1"
   shift
   set +e
-  (cd "$dir" && env HOME="$HOME_DIR" "$@") >"$TMP/out" 2>"$TMP/err"
+  (cd "$dir" && env ELAN_HOME="$ELAN_DIR" "$@") >"$TMP/out" 2>"$TMP/err"
   RC=$?
   set -e
 }
@@ -276,7 +275,7 @@ HDR='{"imports":[{"module":"Pkg.A","importAll":false,"isExported":true,"isMeta":
 run_cmd "$L_PROJ" "$LEAP_LAKE" setup-file Pkg/B.lean "$HDR"
 L_RC=$RC; L_H1="$(cat "$TMP/out")"
 set +e
-(cd "$L_PROJ" && printf '%s\n' "$HDR" | env HOME="$HOME_DIR" "$LEAP_LAKE" setup-file Pkg/B.lean -) >"$TMP/out2" 2>"$TMP/err2"
+(cd "$L_PROJ" && printf '%s\n' "$HDR" | env ELAN_HOME="$ELAN_DIR" "$LEAP_LAKE" setup-file Pkg/B.lean -) >"$TMP/out2" 2>"$TMP/err2"
 L_RC2=$?
 set -e
 L_H2="$(cat "$TMP/out2")"
@@ -386,7 +385,7 @@ fi
 CLEAN_HOME="$TMP/clean-home"
 mkdir -p "$CLEAN_HOME"
 set +e
-(cd "$L_PROJ" && env HOME="$CLEAN_HOME" "$LEAP_LEAN" --setup "$L_B" Pkg/B.lean) >"$TMP/out" 2>"$TMP/err"
+(cd "$L_PROJ" && env HOME="$CLEAN_HOME" ELAN_HOME="$ELAN_DIR" "$LEAP_LEAN" --setup "$L_B" Pkg/B.lean) >"$TMP/out" 2>"$TMP/err"
 CLEAN_RC=$?
 set -e
 if [ "$CLEAN_RC" = 0 ] && [ ! -e "$CLEAN_HOME/.cache/leap/modules" ] && [ ! -e "$CLEAN_HOME/.cache/leap/artifacts" ]; then
@@ -427,7 +426,7 @@ tampered_set = tmp / "tampered-set"
 shutil.copytree(a_path.parent.parent, tampered_set)
 t_art = tampered_set / "artifacts" / a_path.name
 raw = bytearray(t_art.read_bytes())
-raw[len(raw) // 2] ^= 0xff
+raw[-1] ^= 0xff
 t_art.write_bytes(bytes(raw))
 bad_tamper = dict(data)
 bad_tamper["importArts"] = {
