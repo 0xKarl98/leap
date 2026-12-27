@@ -882,7 +882,6 @@ fn validate_workspace_dir(dir: &Path) {
 /// Active temporary directories created by this process (e.g. `/tmp/leap-run-*`, `/tmp/leap-lean-*`),
 /// cleaned up on normal exit, error exit, and `SIGINT`/`SIGTERM`.
 static TEMP_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-static TEMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) struct TempDir(PathBuf);
 
@@ -892,16 +891,11 @@ impl TempDir {
     }
 
     /// [`TempDir::new`], its directory's failure an error.
-    fn try_new(prefix: &str) -> Result<Self, String> {
-        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = if seq == 0 {
-            format!("{prefix}-{}", std::process::id())
-        } else {
-            format!("{prefix}-{}-{seq}", std::process::id())
-        };
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    pub(crate) fn try_new(prefix: &str) -> Result<Self, String> {
+        let parent = std::env::temp_dir();
+        let full_prefix = format!("{prefix}-{}", std::process::id());
+        let dir = leap_sys::fs::create_private_dir(&parent, &full_prefix)
+            .map_err(|e| format!("{}: {e}", parent.join(&full_prefix).display()))?;
         TEMP_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(dir.clone());
         Ok(Self(dir))
     }
@@ -6619,6 +6613,14 @@ impl Workspace {
                     .replace(
                         &format!("#define LEAN_VERSION_PATCH {}", base.patch),
                         &format!("#define LEAN_VERSION_PATCH {}", patch.patch),
+                    )
+                    .replace(
+                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(base.is_release)),
+                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(patch.is_release)),
+                    )
+                    .replace(
+                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", base.special_desc),
+                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", patch.special_desc),
                     )
                     .replace(base.version, patch.version);
             }
@@ -12550,8 +12552,10 @@ fn quiet_build_with_poll(
 /// alone ends the run after a grace period, and this process's end, the run. Its exit status is the command's.
 fn rerun_past_cache_misses() -> i32 {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    // Absolute: the processes it starts run in other directories.
-    let evict = std::path::absolute(std::env::temp_dir().join(format!("leap-cache-evict-{}", unique_suffix())))
+    // Absolute inside a private `0700` directory: the processes it starts run in other directories,
+    // and `evict` plus its `.baseline` sibling stay inaccessible to other users.
+    let evict_dir = TempDir::new("leap-cache-evict");
+    let evict = std::path::absolute(evict_dir.path().join("evict"))
         .unwrap_or_else(|e| fail(&format!("the directory for temporary files: {e}")));
     crate::build::partial::forget_failures(&evict);
     let mut argv = std::env::args_os();
@@ -13360,8 +13364,7 @@ fn normalize_workspace_env(
     let exe = std::env::current_exe().ok();
     let root = exe_root();
     let caller_githash = caller_lean_githash(patch);
-    let patch_toolchain = format!("leanprover/lean4:v{}", patch.version);
-    let caller_toolchain = std::env::var("ELAN_TOOLCHAIN").unwrap_or(patch_toolchain);
+    let caller_toolchain = std::env::var("ELAN_TOOLCHAIN").unwrap_or_else(|_| patch.toolchain());
     normalize_lake_env_for_leap(
         vars,
         prefix,
@@ -13393,7 +13396,7 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
         (plan.env, ws.prefix)
     } else {
         let caller_githash = caller_lean_githash(patch);
-        let patch_toolchain = format!("leanprover/lean4:v{}", patch.version);
+        let patch_toolchain = patch.toolchain();
         let prefix = try_toolchain_prefix_for(patch.version)
             .unwrap_or_else(|_| root.unwrap_or_else(|| workspace.to_path_buf()));
         let no_cache_override = opts.no_cache.then_some(true);
@@ -15357,6 +15360,36 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn temp_dir_creates_distinct_owner_only_dirs_and_never_reuses_predictable_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let prefix = "leap-tempdir-sec-test";
+        let decoy = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&decoy);
+        std::fs::create_dir(&decoy).unwrap();
+        let marker = decoy.join("decoy-marker");
+        std::fs::write(&marker, b"keep").unwrap();
+
+        let d1 = super::TempDir::try_new(prefix).expect("first TempDir");
+        let d2 = super::TempDir::try_new(prefix).expect("second TempDir");
+        assert_ne!(d1.path(), decoy.as_path());
+        assert_ne!(d2.path(), decoy.as_path());
+        assert_ne!(d1.path(), d2.path());
+        assert!(marker.is_file(), "pre-existing predictable path must neither be reused nor removed");
+        for d in [&d1, &d2] {
+            let meta = std::fs::symlink_metadata(d.path()).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+        let p1 = d1.path().to_path_buf();
+        let p2 = d2.path().to_path_buf();
+        drop(d1);
+        drop(d2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        std::fs::remove_dir_all(&decoy).unwrap();
     }
 
     #[test]
