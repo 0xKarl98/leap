@@ -53,6 +53,9 @@ pub(crate) struct CacheError {
 /// build` and the language server find it in a process's error output.
 pub(crate) const MESSAGE: &str = "error: the leap cache: ";
 
+/// The beginning of the message a process leaves when it ends at a limit ([`at_limit`]).
+const LIMIT_MESSAGE: &str = "error: leap reached a limit of this system: ";
+
 impl std::fmt::Display for CacheError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let module = self.module.as_deref().map_or_else(|| format!("artifact {}", crate::artifact::hex(&self.artifact)),
@@ -122,7 +125,7 @@ pub(crate) fn refused_all(artifacts: &[(Hash, Option<String>, String)]) -> ! {
 /// End the process at a limit of the process or the system ([`leap_sys::mmap::unless_limit`]), as [`fatal`] does: the command that runs
 /// this build ends with what `cause` tells the user. It says nothing of the artifact that was read, which stays in the user's cache.
 pub(crate) fn at_limit(cause: String) -> ! {
-    end(&[Failed { artifact: String::new(), module: None, message: format!("error: leap reached a limit of this system: {cause}"), cause, refused: false, limit: true }])
+    end(&[Failed { artifact: String::new(), module: None, message: format!("{LIMIT_MESSAGE}{cause}"), cause, refused: false, limit: true }])
 }
 
 /// End the process on the cache failures `failures`, told and recorded as [`fatal`] says.
@@ -358,9 +361,9 @@ pub(crate) fn evict_failures(failures: &[Failed], retried: &mut std::collections
     if progress { Ok(()) } else { Err(failures.last().map(|f| f.message.clone())) }
 }
 
-/// The cache failure's message a process left in its error output `text` ([`fatal`]).
+/// The message a process left in its error output `text` when it ended on a cache failure ([`fatal`]) or at a limit ([`at_limit`]).
 pub(crate) fn failure_in(text: &str) -> Option<&str> {
-    text.lines().rev().find(|l| l.starts_with(MESSAGE))
+    text.lines().rev().find(|l| l.starts_with(MESSAGE) || l.starts_with(LIMIT_MESSAGE))
 }
 
 /// Check `bytes`, the prefix of the partial artifact `hash` its record names ([`crate::artifact::Artifact::check_prefix`]).
@@ -391,7 +394,7 @@ pub(crate) fn record(cache: &Path, hash: &Hash) -> Result<Option<Record>, String
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Err(format!("{}: {}", path.display(), leap_sys::mmap::unless_limit(e))),
     };
     serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -891,7 +894,7 @@ pub(crate) mod tests {
         let name = "build::partial::tests::a_limit_ends_the_build_and_evicts_nothing";
         let Some(stderr) = in_home(name, EXIT, &[], || {
             let (cache, hash) = user_cache_with_artifact();
-            leap_sys::mmap::AT_LIMIT.set(at_limit).unwrap();
+            leap_sys::mmap::end_at_limit(at_limit);
             assert_eq!(leap_sys::mmap::unless_limit(error(libc::ENOENT)).raw_os_error(), Some(libc::ENOENT));
             // The failures as the command that runs the build reads them, beside one of another artifact.
             let file = cache.join("failures");
@@ -906,7 +909,36 @@ pub(crate) mod tests {
             *FAILURE_FILE_OF.lock().unwrap() = None;
             leap_sys::mmap::unless_limit(error(libc::ENOMEM));
         }) else { return };
-        assert!(stderr.lines().any(|l| l.starts_with("error: leap reached a limit of this system: ") && l.contains("no memory left")), "{stderr}");
+        assert!(stderr.lines().any(|l| l.starts_with(LIMIT_MESSAGE) && l.contains("no memory left")), "{stderr}");
+    }
+
+    /// A process that has as many files open as it may still leaves its message, and records the failure, for the command and the
+    /// language server.
+    #[test]
+    fn a_limit_on_open_files_is_reported() {
+        const DIR: &str = "LEAP_TEST_LIMIT_REPORT";
+        let dir = std::env::temp_dir().join(format!("leap-limit-report-{}", std::process::id()));
+        let of_child = std::env::var_os(DIR).map(PathBuf::from);
+        if of_child.is_none() { std::fs::create_dir_all(&dir).unwrap(); }
+        let name = "build::partial::tests::a_limit_on_open_files_is_reported";
+        let stderr = in_home(name, EXIT, &[(DIR, dir.to_str().unwrap())], || {
+            let dir = of_child.clone().expect("the directory");
+            leap_sys::mmap::end_at_limit(at_limit);
+            report_failures_to(dir.join("message"), dir.join("failures"));
+            // SAFETY: lowers this process's own limit on open files.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 64, rlim_max: 64 }) }, 0);
+            let mut open = Vec::new();
+            let e = loop {
+                match std::fs::File::open("/dev/null") { Ok(f) => open.push(f), Err(e) => break e }
+            };
+            leap_sys::mmap::unless_limit(e);
+        });
+        let Some(stderr) = stderr else { return };
+        assert!(!stderr.contains(LIMIT_MESSAGE), "{stderr}");
+        let message = std::fs::read_to_string(dir.join("message")).unwrap();
+        assert!(message.starts_with(LIMIT_MESSAGE) && message.contains("ulimit -n"), "{message}");
+        assert_eq!(evict_failed(&dir.join("failures"), &mut Default::default(), |line| panic!("{line}")), Err(Some(message)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The user's cache of the test's home, with the artifact `artifact` in its store.

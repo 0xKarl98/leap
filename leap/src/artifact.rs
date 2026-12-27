@@ -457,7 +457,7 @@ pub fn recorded_cut(hash: &Hash) -> Result<Option<usize>, String> {
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Err(format!("{}: {}", path.display(), leap_sys::mmap::unless_limit(e))),
     };
     let Cut { cut } = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     usize::try_from(cut).map(Some).map_err(|_| format!("{}: cut {cut}", path.display()))
@@ -604,6 +604,11 @@ impl<'a> R<'a> {
 /// in place.
 pub fn map_immutable(file: &std::fs::File) -> io::Result<memmap2::Mmap> {
     leap_sys::mmap::map_immutable(file)
+}
+
+/// Map a file of a snapshot: an optional one for a caller that goes on without it, also at a limit.
+pub fn map_snapshot(file: &std::fs::File, is_optional: bool) -> io::Result<memmap2::Mmap> {
+    if is_optional { leap_sys::mmap::try_map_immutable(file) } else { leap_sys::mmap::map_immutable(file) }
 }
 
 /// Map a byte range of an immutable file read-only from the host page it starts in, returning `(mmap, prefix)`

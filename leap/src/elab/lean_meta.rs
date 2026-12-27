@@ -7187,7 +7187,7 @@ fn artifact_image_with(
                     let fail = |cause: String| -> ! {
                         crate::build::partial::fatal(&crate::build::partial::CacheError { artifact: hash, module: Some(name.clone()), theorem: None, cause })
                     };
-                    let file = std::fs::File::open(&path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+                    let file = std::fs::File::open(&path).unwrap_or_else(|e| fail(format!("{}: {}", path.display(), leap_sys::mmap::unless_limit(e))));
                     let len = file.metadata().unwrap_or_else(|e| fail(format!("{}: {e}", path.display()))).len() as usize;
                     if !directory.within(crate::artifact::Section::ColdEntries, len) {
                         fail(format!("{}: {len} bytes, without its cold entries, and no record admits it as a prefix", path.display()));

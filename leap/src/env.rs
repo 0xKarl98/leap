@@ -988,9 +988,8 @@ impl ConstantDemand {
             if index as usize >= env.mapped_len() { continue; }
             let m = env.mapped_module(index);
             if m.artifact != hash || m.mapped.get().is_some() || !self.record(index as usize, m.len) { continue; }
-            if let Ok(section) = map_constants(&m.path, m.offset, m.len, &m.artifact)
-                && matches!(section.slice, MappedSlice::Arena(_))
-            {
+            let arena = |file: &std::fs::File, offset, len| Ok(zygote_const_append(file, offset, len).map(MappedSlice::Arena));
+            if let Ok(Some(section)) = constants_by(&m.path, m.offset, m.len, &m.artifact, |e| e, arena) {
                 let _ = m.mapped.set(section);
             }
         }
@@ -1022,8 +1021,17 @@ pub struct MappedModule {
 /// A file that is neither, shorter with no record of its cut (one removed meanwhile), is refused: a mapping past a file's
 /// end reads zeros or faults.
 fn map_constants(path: &Path, offset: usize, len: usize, artifact: &crate::artifact::Hash) -> Result<MappedConstants, String> {
+    let slice = |file: &std::fs::File, offset, len| map_const_slice(file, offset, len).map(Some);
+    Ok(constants_by(path, offset, len, artifact, leap_sys::mmap::unless_limit, slice)?.expect("a slice"))
+}
+
+/// [`map_constants`] with the bytes that `slice` gives, if it does, and each error of the system passed through `met`.
+fn constants_by(
+    path: &Path, offset: usize, len: usize, artifact: &crate::artifact::Hash, met: fn(std::io::Error) -> std::io::Error,
+    slice: impl FnOnce(&std::fs::File, usize, usize) -> std::io::Result<Option<MappedSlice>>,
+) -> Result<Option<MappedConstants>, String> {
     let fail = |e: String| format!("{}: the constants section of the dependency artifact: {e}", path.display());
-    let io = |e: std::io::Error| fail(leap_sys::mmap::unless_limit(e).to_string());
+    let io = |e: std::io::Error| fail(met(e).to_string());
     let file = std::fs::File::open(path).map_err(io)?;
     let file_len = file.metadata().map_err(io)?.len() as usize;
     let end = offset.checked_add(len).ok_or_else(|| fail("past memory".into()))?;
@@ -1032,14 +1040,14 @@ fn map_constants(path: &Path, offset: usize, len: usize, artifact: &crate::artif
         return Err(fail(format!("{file_len} bytes, which end before the section's {end} and are no partial artifact's prefix")));
     }
     let readable = if partial { file_len - offset } else { len };
-    let slice = map_const_slice(&file, offset, readable).map_err(io)?;
+    let Some(slice) = slice(&file, offset, readable).map_err(io)? else { return Ok(None) };
     let parsed = if partial {
         crate::build::const_section::ConstSectionLayout::parse_prefix(slice.data(), len)
     } else {
         crate::build::const_section::ConstSectionLayout::parse(slice.data())
     };
     let layout = parsed.map_err(fail)?;
-    Ok(MappedConstants { slice, layout, partial })
+    Ok(Some(MappedConstants { slice, layout, partial }))
 }
 
 /// End the process on `cause`, a cache failure of the artifact `artifact` (`build::partial::fatal`).

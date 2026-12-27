@@ -100,13 +100,23 @@ pub fn is_limit(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::EMFILE | libc::ENFILE))
 }
 
-/// How the program ends at a limit ([`unless_limit`]), given what to tell the user.
-pub static AT_LIMIT: OnceLock<fn(String) -> !> = OnceLock::new();
+/// How the program ends at a limit ([`end_at_limit`]), and an open file that it gives up then.
+static AT_LIMIT: OnceLock<(fn(String) -> !, Mutex<Option<File>>)> = OnceLock::new();
 
-/// The error `e` of opening or mapping a file, unless it is a limit ([`is_limit`]): that ends the program ([`AT_LIMIT`]), which
-/// would fare no better with another file.
+/// End this program with `end` at a limit that [`unless_limit`] meets, given what to tell the user. It can then open one file at a
+/// time, also when the limit is on open files.
+pub fn end_at_limit(end: fn(String) -> !) {
+    let _ = AT_LIMIT.set((end, Mutex::new(File::open("/dev/null").ok())));
+}
+
+/// The error `e` of opening or mapping a file, or of reserving memory, unless it is a limit ([`is_limit`]) and the program ends at
+/// those ([`end_at_limit`]): it would fare no better with another file.
 pub fn unless_limit(e: io::Error) -> io::Error {
-    if is_limit(&e) && let Some(end) = AT_LIMIT.get() { end(format!("{e}: {}", limit_advice(&e))) }
+    if is_limit(&e) && let Some((end, spare)) = AT_LIMIT.get() {
+        let advice = limit_advice(&e);
+        drop(spare.lock().unwrap_or_else(|e| e.into_inner()).take());
+        end(format!("{e}: {advice}"))
+    }
     e
 }
 
@@ -151,6 +161,10 @@ impl<T: Copy> Drop for MapAllocation<T> {
 
 impl<T: Copy> MapAllocation<T> {
     fn reserve(cap: usize) -> Arc<Self> {
+        Self::try_reserve(cap).unwrap_or_else(|e| panic!("reserving a mapped array: {}", unless_limit(e)))
+    }
+
+    fn try_reserve(cap: usize) -> io::Result<Arc<Self>> {
         let bytes = cap.checked_mul(size_of::<T>()).expect("mapped array size");
         #[cfg(target_os = "linux")]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
@@ -167,11 +181,11 @@ impl<T: Copy> MapAllocation<T> {
                 0,
             )
         };
-        assert!(p != libc::MAP_FAILED, "reserving a mapped array");
-        Arc::new(Self { ptr: p.cast(), bytes, file: None })
+        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
+        Ok(Arc::new(Self { ptr: p.cast(), bytes, file: None }))
     }
 
-    fn map_file(&self, file: &File, cap: usize) -> usize
+    fn map_file(&self, file: &File, cap: usize) -> io::Result<usize>
     where
         T: bytemuck::Pod,
     {
@@ -190,10 +204,10 @@ impl<T: Copy> MapAllocation<T> {
                     0,
                 )
             };
-            if p == libc::MAP_FAILED { panic!("mapping a snapshot array: {}", unless_limit(io::Error::last_os_error())); }
+            if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
             assert!(p == self.ptr as *mut libc::c_void, "mapping a snapshot array");
         }
-        bytes / size_of::<T>()
+        Ok(bytes / size_of::<T>())
     }
 
     #[inline(always)]
@@ -374,7 +388,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Self::from_file(&file)
     }
 
-    /// Fallibly map `path`, returning `None` if the file cannot be opened or its byte length is invalid.
+    /// Fallibly map `path`, returning `None` if the file cannot be opened or mapped or its byte length is invalid.
     pub fn try_of_file(path: &Path) -> Option<Self>
     where
         T: bytemuck::Pod,
@@ -384,17 +398,24 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if size_of::<T>() == 0 || bytes % size_of::<T>() != 0 || bytes / size_of::<T>() > CAP {
             return None;
         }
-        Some(Self::from_file(&file))
+        Self::try_from_file(&file).ok()
     }
 
     pub fn from_file(file: &File) -> Self
     where
         T: bytemuck::Pod,
     {
-        let mapping = MapAllocation::reserve(CAP);
+        Self::try_from_file(file).unwrap_or_else(|e| panic!("mapping a snapshot array: {}", unless_limit(e)))
+    }
+
+    fn try_from_file(file: &File) -> io::Result<Self>
+    where
+        T: bytemuck::Pod,
+    {
+        let mapping = MapAllocation::try_reserve(CAP)?;
         let ptr = mapping.ptr;
-        let len = mapping.map_file(file, CAP);
-        Self { mapping, ptr, len: Cell::new(len), published: Cell::new(0) }
+        let len = mapping.map_file(file, CAP)?;
+        Ok(Self { mapping, ptr, len: Cell::new(len), published: Cell::new(0) })
     }
 
     #[inline]

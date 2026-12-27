@@ -909,7 +909,7 @@ impl Names {
             if len % 4 != 0 || !(len / 4).is_power_of_two() {
                 return None;
             }
-            let m = crate::artifact::map_immutable(&f).ok()?;
+            let m = leap_sys::mmap::try_map_immutable(&f).ok()?;
             if m.len() as u64 != len {
                 return None;
             }
