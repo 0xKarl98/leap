@@ -6620,6 +6620,14 @@ impl Workspace {
                         &format!("#define LEAN_VERSION_PATCH {}", base.patch),
                         &format!("#define LEAN_VERSION_PATCH {}", patch.patch),
                     )
+                    .replace(
+                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(base.is_release)),
+                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(patch.is_release)),
+                    )
+                    .replace(
+                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", base.special_desc),
+                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", patch.special_desc),
+                    )
                     .replace(base.version, patch.version);
             }
             let dest = include.join(name);

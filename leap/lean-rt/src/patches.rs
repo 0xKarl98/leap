@@ -2,8 +2,8 @@
 //!
 //! One leap binary serves all patch releases of its `X.Y` line: the base version (`PATCHES[0]`, matching
 //! `leap/lean-meta/lean-toolchain`) is used for leap's own internal `.leap` artifact sections, while the active
-//! patch selected at process startup drives `Lean.version.patch`, `Lean.githash`, `Lean.openSSLVersion`, external
-//! `.olean` headers, and per-patch caches.
+//! patch selected at process startup drives `Lean.version.patch`, `Lean.version.isRelease`,
+//! `Lean.version.specialDesc`, `Lean.githash`, `Lean.openSSLVersion`, external `.olean` headers, and per-patch caches.
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct LeanPatch {
     pub version: &'static str,
     pub patch: u64,
+    pub is_release: bool,
+    pub special_desc: &'static str,
     pub githash: &'static str,
     pub openssl_version: u64,
 }
@@ -103,6 +105,8 @@ mod tests {
     fn patches_table_is_well_formed() {
         assert!(!PATCHES.is_empty());
         assert_eq!(base().version, env!("LEAN_VERSION"));
+        assert_eq!(base().is_release, env!("LEAN_VERSION_IS_RELEASE") == "true");
+        assert_eq!(base().special_desc, env!("LEAN_VERSION_SPECIAL_DESC"));
         assert_eq!(base().githash, env!("LEAN_GITHASH"));
         assert_eq!(find(base().version), Some(base()));
         assert_eq!(find(newest().version), Some(newest()));
