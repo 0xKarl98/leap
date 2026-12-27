@@ -4265,13 +4265,18 @@ fn adopt_epoch<C: Core>(rt: &mut Rt<H<C>>, state: CoreRef<'_>, epoch: usize) -> 
     Ok(())
 }
 
+/// The constants branch currently selected on `rt`.
+pub(super) fn current_constants_epoch<C: Core>(rt: &Rt<H<C>>) -> usize {
+    rt.host.exts.current_epoch
+}
+
 /// Select the constants branch of `env` for native work and any Lean frames it enters.
 pub(super) fn select_constants_epoch<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>) -> usize {
     select_epoch(rt, env.epoch())
 }
 
 /// Select the constants branch of epoch `seen`.
-fn select_epoch<C: Core>(rt: &mut Rt<H<C>>, seen: usize) -> usize {
+pub(super) fn select_epoch<C: Core>(rt: &mut Rt<H<C>>, seen: usize) -> usize {
     if rt.host.exts.current_epoch != seen {
         rt.host.exts.set_epoch(seen);
         rt.host.exts.clear_envs();
@@ -6587,7 +6592,7 @@ fn environment_contains<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>,
     })
 }
 /// Whether the current branch has constant `name` (borrowed): not one an earlier declaration's asynchronous proof
-/// realized and this branch did not realize again.
+/// realized and this branch did not realize again, nor a private realization in the exported view.
 #[inline]
 fn contains_in_named<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>, n: Name) -> R<u64> {
     let e = rt.elab();
@@ -6596,6 +6601,8 @@ fn contains_in_named<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>, n:
     }
     if e.projected_realization(n) && !e.branch_realized.contains(&n)
         && !e.command.main_projections.contains(&n) { return Ok(0); }
+    // The exported environment has a private realization only in `allRealizations`, which this lookup skips.
+    if env.exporting() && e.is_private_realization(n) { return Ok(0); }
     contains_any_named(rt, env, name, n)
 }
 fn contains_any<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>) -> R<u64> {
@@ -8057,8 +8064,7 @@ fn kernel_query<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean::Lo
     let result = with_kernel_environment(rt, env, |rt| {
         let ctx = super::state::to_ctx_typed(rt, lctx)?;
         rt.elab().m.set_lctx(ctx);
-        let terms = args[..op.arity()].iter().map(|&t| super::handles::to_expr(&mut rt.host, t)).collect::<R<Vec<_>>>()?;
-        let mut terms: Vec<_> = terms.into_iter().map(|e| super::boundary::in_context(rt, e)).collect();
+        let mut terms: Vec<_> = args[..op.arity()].iter().map(|&t| super::handles::to_expr(&mut rt.host, ctx, t)).collect::<R<Vec<_>>>()?;
         if let Some(result) = query_projection(&mut rt.elab().m, &mut terms, op) {
             return Ok(result);
         }
@@ -8087,9 +8093,7 @@ fn kernel_check_in<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, lctx: Ref<'_, lean:
     let result = with_kernel_environment(rt, env, |rt| {
         let ctx = super::state::to_ctx_typed(rt, lctx)?;
         rt.elab().m.set_lctx(ctx);
-        let e = super::handles::to_expr(&mut rt.host, term)?;
-        // The term's free variable names, as the local context's declarations (`boundary::in_context`).
-        let e = super::boundary::in_context(rt, e);
+        let e = super::handles::to_expr(&mut rt.host, ctx, term)?;
         let mut roots = vec![e];
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(x) = roots.pop() {
@@ -17864,11 +17868,11 @@ fn decode_inductive<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<InductDecl> {
     let mut types = Vec::new();
     for t in list_elems(d.field(2)) {
         let name = super::syntax::native_name_ref(&mut rt.host, t.field(0));
-        let ty = super::handles::to_expr(&mut rt.host, t.field(1))?;
+        let ty = super::handles::to_expr_closed(&mut rt.host, t.field(1))?;
         let mut ctors = Vec::new();
         for k in list_elems(t.field(2)) {
             let cn = super::syntax::native_name_ref(&mut rt.host, k.field(0));
-            ctors.push((cn, super::handles::to_expr(&mut rt.host, k.field(1))?));
+            ctors.push((cn, super::handles::to_expr_closed(&mut rt.host, k.field(1))?));
         }
         types.push((name, ty, ctors));
     }
@@ -18216,13 +18220,13 @@ fn decode_decls<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Vec<crate::elab::de
         let name = super::syntax::native_name_ref(&mut rt.host, cv.field(0));
         // SAFETY: a `ConstantVal`'s universe parameters, a `List Name`.
         let lparams = super::scopes::names_of(&mut rt.host, cv.field(1).downcast().map_err(Trap)?);
-        let ty = super::handles::to_expr(&mut rt.host, cv.field(2))?;
+        let ty = super::handles::to_expr_closed(&mut rt.host, cv.field(2))?;
         // `AxiomVal`: object toConstantVal, scalar isUnsafe; an axiom has no value.
         // Theorem proofs are never converted back to Lean objects, so decode them ephemerally.
         let value = match t {
             0 => ty,
             2 => super::handles::to_expr_ephemeral(&mut rt.host, v.field(1), &mut expr_memo)?,
-            _ => super::handles::to_expr(&mut rt.host, v.field(1))?,
+            _ => super::handles::to_expr_closed(&mut rt.host, v.field(1))?,
         };
         let mut unsafe_ = false;
         let mut partial = false;
@@ -19880,7 +19884,7 @@ mod import_tests {
                 let replacement = constant_info(&mut rt.host, name).unwrap();
                 assert_eq!(replacement.ref_handle().obj_tag(), 0);
                 let replacement_ty = replacement.ref_handle().field(0).field(0).field(2);
-                let actual = super::super::handles::to_expr(&mut rt.host, replacement_ty).unwrap();
+                let actual = super::super::handles::to_expr_closed(&mut rt.host, replacement_ty).unwrap();
                 assert_eq!(actual, rt.elab().m.st.persist(prop).unwrap());
             });
         }).unwrap().join().unwrap();
