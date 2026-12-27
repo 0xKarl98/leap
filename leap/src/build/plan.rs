@@ -3536,7 +3536,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": false,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "pkgId": "dep",
@@ -3553,7 +3553,7 @@ mod tests {
                     "precompileImports": true,
                     "allowNonModules": false,
                     "requiresModuleSystem": true,
-                    "hasNatives": true, "elabOnlyDefault": false, "native": null
+                    "hasNatives": true, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -3587,13 +3587,13 @@ mod tests {
                     "pkgId": "app", "pkgBaseName": "app", "pkgKeyName": "app", "pkgPrettyName": "app",
                     "pkgDir": root.join("app"), "name": "App", "srcDir": root.join("app"),
                     "roots": ["App"], "globs": [{"kind": "andSubmodules", "name": "App"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "pkgId": "dep", "pkgBaseName": "dep", "pkgKeyName": "dep", "pkgPrettyName": "dep",
                     "pkgDir": root.join("dep"), "name": "Dep", "srcDir": root.join("dep"),
                     "roots": ["Dep"], "globs": [{"kind": "andSubmodules", "name": "Dep"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -3650,13 +3650,13 @@ mod tests {
                     "pkgId": "ws", "pkgBaseName": "ws", "pkgKeyName": "ws", "pkgPrettyName": "ws",
                     "pkgDir": &ws, "name": "Pkg", "srcDir": &ws,
                     "roots": ["Pkg"], "globs": [{"kind": "andSubmodules", "name": "Pkg"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "pkgId": "ws", "pkgBaseName": "ws", "pkgKeyName": "ws", "pkgPrettyName": "ws",
                     "pkgDir": &ws, "name": "Sub", "srcDir": &ws,
                     "roots": ["Sub"], "globs": [{"kind": "andSubmodules", "name": "Sub"}],
-                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -4242,7 +4242,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 },
                 {
                     "name": "ExeOnly",
@@ -4260,7 +4260,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "rootModules": [],
@@ -4282,7 +4282,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false, "native": null
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
                 }
             ],
             "env": [],
@@ -4331,7 +4331,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": true, "elabOnlyDefault": false
+                    "hasNatives": true, "exeInputs": false, "elabOnlyDefault": false
                 },
                 {
                     "pkgId": "dep",
@@ -4348,7 +4348,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                 }
             ],
             "exes": [
@@ -4372,7 +4372,7 @@ mod tests {
                         "precompileImports": false,
                         "allowNonModules": true,
                         "requiresModuleSystem": false,
-                        "hasNatives": false, "elabOnlyDefault": false
+                        "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                     }
                 }
             ],
@@ -4479,7 +4479,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                 },
                 {
                     "pkgId": "ws",
@@ -4497,7 +4497,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": true, "elabOnlyDefault": false
+                    "hasNatives": true, "exeInputs": false, "elabOnlyDefault": false
                 },
                 {
                     "pkgId": "dep",
@@ -4514,7 +4514,7 @@ mod tests {
                     "precompileImports": false,
                     "allowNonModules": true,
                     "requiresModuleSystem": false,
-                    "hasNatives": false, "elabOnlyDefault": false
+                    "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                 }
             ],
             "exes": [
@@ -4539,7 +4539,7 @@ mod tests {
                         "precompileImports": false,
                         "allowNonModules": true,
                         "requiresModuleSystem": false,
-                        "hasNatives": false, "elabOnlyDefault": false
+                        "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                     }
                 },
                 {
@@ -4563,7 +4563,7 @@ mod tests {
                         "precompileImports": false,
                         "allowNonModules": true,
                         "requiresModuleSystem": false,
-                        "hasNatives": false, "elabOnlyDefault": false
+                        "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                     }
                 }
             ],
@@ -4706,7 +4706,7 @@ mod tests {
                 "precompileImports": false,
                 "allowNonModules": true,
                 "requiresModuleSystem": false,
-                "hasNatives": false, "elabOnlyDefault": false
+                "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
             }],
             "exes": [],
             "packages": [{ "baseName": "pkg", "keyName": "pkg", "dir": ws.to_str().unwrap(), "leanLibDir": ws.join(".lake/build/lib/lean").to_str().unwrap(), "irDir": ws.join(".lake/build/ir").to_str().unwrap(), "defaultTargets": ["Lib"], "customTargets": [] }],
@@ -4891,7 +4891,7 @@ mod tests {
                     "roots": ["App"],
                     "globs": [{"kind": "submodules", "name": "App"}],
                     "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": true,
-                    "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                    "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                 },
                 {
                     "name": "Dep", "pkgBaseName": "dep", "pkgKeyName": "dep", "pkgPrettyName": "dep", "pkgId": "dep",
@@ -4899,7 +4899,7 @@ mod tests {
                     "roots": ["Dep"],
                     "globs": [{"kind": "submodules", "name": "Dep"}],
                     "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": true,
-                    "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false
+                    "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false
                 }
             ],
             "exes": [],
@@ -5043,7 +5043,7 @@ mod tests {
                 "roots": ["App"],
                 "globs": [{"kind": "submodules", "name": "App"}],
                 "settings": [], "precompile": false, "precompileImports": false, "allowNonModules": true,
-                "requiresModuleSystem": false, "hasNatives": false, "elabOnlyDefault": false, "native": null
+                "requiresModuleSystem": false, "hasNatives": false, "exeInputs": false, "elabOnlyDefault": false, "native": null
             }],
             "exes": [],
             "packages": [{"keyName": "app", "baseName": "app", "dir": root.to_str().unwrap(), "leanLibDir": root.join(".lake/build/lib/lean").to_str().unwrap(), "irDir": root.join(".lake/build/ir").to_str().unwrap(), "defaultTargets": ["App"], "customTargets": []}],

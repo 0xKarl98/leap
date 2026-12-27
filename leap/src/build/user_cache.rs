@@ -2162,10 +2162,10 @@ mod tests {
             assert!(cache.record_module(&[1; 32], key, None, None, art, "", &observed, &src("a"), &root.join("a"), Some("Pkg.M"), &build));
         };
         let look = |key: &Hash, c: &str, inputs: Option<&str>| {
-            cache.lookup_in_prefer(key, &src(c), &root.join(c), true, None, inputs).map(|e| e.artifact)
+            cache.lookup_in_prefer(key, &src(c), &root.join(c), false, None, inputs).map(|e| e.artifact)
         };
         let lean = |c: &str| UserCache::open_in(root.clone(), None).for_lean_file(Some(&src(c)));
-        let lean_takes = |key: &Hash, c: &str| lean(c).lookup_in(key, &src(c), &root.join(c), true).is_some();
+        let lean_takes = |key: &Hash, c: &str| lean(c).lookup_in(key, &src(c), &root.join(c), false).is_some();
 
         // The files its commands read count for a build, those its linters read for `lean` alone.
         let reads = FileReads { files: vec![abs_read(root.join("a/data"))], linter_files: vec![abs_read(root.join("a/linted"))], ..Default::default() };
