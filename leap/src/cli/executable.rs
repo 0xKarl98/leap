@@ -237,10 +237,7 @@ fn inspect_files_with_llvm_nm(kit: &Path, files: Vec<PathBuf>, bad: &BTreeMap<St
         return Ok(None);
     }
     let root = super::exe_root().ok_or("no distribution root")?;
-    let lib = root.join(format!(
-        "sysroot/lib/rustlib/{}-unknown-linux-gnu/lib",
-        std::env::consts::ARCH
-    ));
+    let lib = root.join(format!("sysroot/lib/rustlib/{}/lib", lean_rt::TARGET_TRIPLE));
     // llvm-nm takes response files and options anywhere in its argument
     // list. Absolute paths are unambiguous. For shared objects inspect the
     // dynamic table, which survives stripping.
@@ -265,6 +262,9 @@ fn inspect_files_with_llvm_nm(kit: &Path, files: Vec<PathBuf>, bad: &BTreeMap<St
         .chain(shared.chunks(256).map(|xs| (xs, true)))
     {
         let mut cmd = Command::new(kit.join("bin/llvm-nm"));
+        #[cfg(target_os = "macos")]
+        cmd.env("DYLD_LIBRARY_PATH", &lib);
+        #[cfg(not(target_os = "macos"))]
         cmd.env("LD_LIBRARY_PATH", &lib);
         if dynamic {
             cmd.arg("--dynamic");
@@ -283,6 +283,14 @@ fn inspect_files_with_llvm_nm(kit: &Path, files: Vec<PathBuf>, bad: &BTreeMap<St
         let Ok(text) = std::str::from_utf8(&out.stdout) else {
             return Ok(Some("cannot read native symbol names".into()));
         };
+        #[cfg(target_os = "macos")]
+        for line in text.lines() {
+            let sym = line.strip_prefix('_').unwrap_or(line);
+            if let Some(reason) = check_symbol_name(sym, bad) {
+                return Ok(Some(reason));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(reason) = check_symbols(text, bad) {
             return Ok(Some(reason));
         }
@@ -520,6 +528,11 @@ fn core_static_linker_flags(core_mask: u8, prune: bool) -> Vec<String> {
             && full[i + 3] == "-Wl,--end-group"
         {
             i += 4;
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if !keep_lean && (full[i] == "-lleancpp" || full[i] == "-lLean") {
+            i += 1;
             continue;
         }
         if !keep_std && full[i] == "-lStd" {
@@ -1213,8 +1226,12 @@ impl Programs {
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .max(1);
         let req_files: Vec<(&str, &Path)> = files.iter().map(|(n, p, _)| (*n, p.as_path())).collect();
+        let req_checked: Vec<&str> = files
+            .iter()
+            .filter_map(|(n, _, _)| checked.contains(*n).then_some(*n))
+            .collect();
         let request = serde_json::json!({"root":exe.root,"file":file,"dir":dir,"sources":req_files,
-            "jobs":jobs,"checkOnly":check,"checker":me});
+            "checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
         super::write_output(&input, request.to_string());
         let _ = std::fs::remove_file(&output);
         let resolver = super::resolver(&ws.base);
