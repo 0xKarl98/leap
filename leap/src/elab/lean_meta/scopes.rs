@@ -274,12 +274,13 @@ pub(super) fn end_with_environment<C: Core>(rt: &mut Rt<H<C>>) {
     let scopes = &mut rt.elab().environment_scopes;
     (scopes.beyond, scopes.lean) = (beyond, lean);
     super::env::forget_module_changes(rt);
-    end_command(rt);
+    rt.host.opened = Opened::default();
 }
 
-/// Forget the scopes of a top-level command that ended.
+/// Lean code of a top-level command ended: forget the scopes that it ran in. When the environment can have others than the
+/// command, the command's end needs them (`end_with_environment`).
 pub(super) fn end_command<C: Core>(rt: &mut Rt<H<C>>) {
-    if rt.host.scope_frame.is_none() { rt.host.opened = Opened::default(); }
+    if rt.host.scope_frame.is_none() && !rt.host.elab_ref().environment_scopes.differs() { rt.host.opened = Opened::default(); }
 }
 
 /// The namespace and `open`s in which names resolve.
