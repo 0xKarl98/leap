@@ -9266,13 +9266,15 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
             ("a package's option that changed with its revision", "1000", ["ROOT/pinned, ", "has changed since it was built"]),
             ("a build of another version of Lean", "failed to read file 'ROOT/other-version/.lake/build/lib/lean/Lib/Basic.olean', incompatible header",
                 ["ROOT/other-version, ", "has changed since it was built"]),
-            // Lean doesn't see that this one is built.
-            ("a project that only leap has built, before another", "42", ["7", ""]),
         ] {
             assert_eq!(expected[case], [value]);
             let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
             assert!(refused.len() == 1 && refusal.iter().all(|text| refused[0].contains(text)), "{case}: {refused:?}");
         }
+        // Lean doesn't see that the first project is built.
+        let case = "a project that only leap has built, before another";
+        assert_eq!((&expected[case][..], &told[case][..]), (&["42".to_owned()][..], &["7".to_owned()][..]));
+        told.insert(case.to_owned(), expected[case].clone());
         assert_eq!(told.len(), expected.len());
         let differ: Vec<_> = expected.iter().filter(|(case, messages)| told.get(*case) != Some(messages))
             .map(|(case, messages)| (case, messages, told.get(case))).collect();
