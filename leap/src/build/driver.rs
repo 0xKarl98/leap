@@ -30,6 +30,29 @@ use serde_json::json;
 use std::io::Write;
 use std::path::Path;
 
+/// Status file written under `OUT` while a `--run-main` invocation is replaying a dependency kernel image,
+/// holding the count of dependency modules being replayed; removed as soon as the replay finishes.
+pub(crate) const REPLAY_NOTICE_FILE: &str = "kernel-replay";
+
+struct ReplayNoticeGuard(Option<std::path::PathBuf>);
+
+impl ReplayNoticeGuard {
+    fn arm(path: Option<std::path::PathBuf>, count: usize) -> Self {
+        if let Some(p) = &path {
+            let _ = std::fs::write(p, format!("{count}\n"));
+        }
+        Self(path)
+    }
+}
+
+impl Drop for ReplayNoticeGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Environment variable naming a newline-delimited `<module> <artifact_hex>` file of prior workspace stand-in
 /// artifacts (`Origin::StandIn`) that default mixed builds should preserve when still valid.
 pub(crate) const PREFERRED_STAND_INS_ENV: &str = "LEAP_PREFERRED_STAND_INS";
@@ -747,11 +770,12 @@ fn build_with(
         None
     } else if kernel_worker.is_ok() {
         let can_project = set.layers.is_some() && layout.dep_end == full_deps && stripe.is_none();
+        let replay_notice = run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE));
         let prep = if is_ws_set && can_project && run_main.is_none() {
             packed_kernel_image(&set, &layout, cache_source, true, &mut m.root_kernels.sources, &mut artifacts)
-                .unwrap_or_else(|| start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, cache_source, false, &mut m.root_kernels.sources))
+                .unwrap_or_else(|| start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, cache_source, false, &mut m.root_kernels.sources, None))
         } else {
-            start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, cache_source, can_project, &mut m.root_kernels.sources)
+            start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, cache_source, can_project, &mut m.root_kernels.sources, replay_notice)
         };
         let start_early = expect_kernel_work && ((lanes.is_none() && prep.is_cached())
             || (preselected_ws_kernel.is_none()
@@ -3584,6 +3608,7 @@ fn dependency_image_writer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_prepare_dependencies(
     artifacts: &mut super::artifacts::Artifacts,
     modules: &crate::modules::Modules,
@@ -3592,6 +3617,7 @@ fn start_prepare_dependencies(
     source: &Path,
     allow_project: bool,
     sources: &mut crate::kernel::worker::KernelSources,
+    replay_notice: Option<std::path::PathBuf>,
 ) -> KernelImagePrep {
     use crate::artifact::Section;
     let mut placed = Vec::with_capacity(set.modules.len());
@@ -3611,12 +3637,16 @@ fn start_prepare_dependencies(
     {
         return projected;
     }
+    let replay_count = set.modules.len().saturating_sub(set.layers.map_or(0, |l| l.toolchain));
     let sections = artifacts.bootstrap_sections(&placed, modules);
     let write_image = dependency_image_writer(set, source, &placed, sections);
     let source_bg = source.to_path_buf();
     let bg = std::thread::spawn(move || {
-        prepare_dependency_image(&source_bg, &key, &placed, |staging| write_image(staging).map_err(build_image_error))
-            .unwrap_or_else(|e| output::fatal("prepare dependency kernel image", e))
+        prepare_dependency_image(&source_bg, &key, &placed, |staging| {
+            let _notice = ReplayNoticeGuard::arm(replay_notice.clone(), replay_count);
+            write_image(staging).map_err(build_image_error)
+        })
+        .unwrap_or_else(|e| output::fatal("prepare dependency kernel image", e))
     });
     KernelImagePrep::Building(bg)
 }
@@ -3690,6 +3720,7 @@ impl RecoveryImage {
         artifacts: &super::artifacts::Artifacts,
         modules: &crate::modules::Modules,
         kernel: &mut crate::kernel::worker::BuildKernel,
+        notice: Option<std::path::PathBuf>,
     ) -> (std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>) {
         use super::cache::Lease;
         let source = crate::elab::lean_meta::cache_dir();
@@ -3704,6 +3735,8 @@ impl RecoveryImage {
             Some((lease.path.join("kernel.image"), sections))
         });
         let bootstrap = artifacts.bootstrap_sections_prefix(&placed, modules, self.partial_axioms_len);
+        let replay_count = placed.len().saturating_sub(base.as_ref().map_or(0, |(_, s)| s.len()));
+        let _notice = ReplayNoticeGuard::arm(notice, replay_count);
         let staging = super::cache::WsDepStaging::create(&self.source)
             .unwrap_or_else(|e| output::fatal("create dependency image staging directory", e));
         let path = staging.dir.join("kernel.image");
@@ -3736,7 +3769,8 @@ pub(super) fn install_dependencies(cx: &mut Cx, image: DependencyImage) -> Optio
             eprintln!("dependency kernel image unreadable ({e}); replaying dependencies");
             sources.image_slots = None;
             let modules = cx.e.m.modules.as_ref().expect("the build's modules");
-            let (path, sections) = cx.recovery_image.rebuild(&cx.artifacts, modules, kernel);
+            let notice = Some(cx.out.join(REPLAY_NOTICE_FILE));
+            let (path, sections) = cx.recovery_image.rebuild(&cx.artifacts, modules, kernel, notice);
             let hidden = sources.image_hidden(cx.artifacts.unexposed_defs(), &sections);
             kernel.load_bootstrap_image(&path, sections.clone(), hidden)
                 .unwrap_or_else(|e| output::fatal("load rebuilt dependency kernel image", std::io::Error::other(e)));
