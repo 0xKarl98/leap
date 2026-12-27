@@ -62,7 +62,7 @@ pub(super) fn smap_find_name<'a>(
     if stage1 {
         dhashmap_find(smap.field1(), hash, key)
     } else {
-        if let Ok(Some((_, v))) = phm::phm_find(smap.field2().root(), hash, |k| Ok::<_, Infallible>(lean_rt::name::eq(key, k))) {
+        if let Ok(Some((_, v))) = phm::phm_find(smap.field2(), hash, |k| Ok::<_, Infallible>(lean_rt::name::eq(key, k))) {
             return Some(v);
         }
         dhashmap_find(smap.field1(), hash, key)
@@ -76,7 +76,7 @@ pub(super) fn phset_contains_name(
 ) -> bool {
     let hash = lean_rt::name::hash(key);
     matches!(
-        phm::phm_find(set.root(), hash, |k| Ok::<_, Infallible>(lean_rt::name::eq(key, k))),
+        phm::phm_find(set, hash, |k| Ok::<_, Infallible>(lean_rt::name::eq(key, k))),
         Ok(Some(_))
     )
 }
