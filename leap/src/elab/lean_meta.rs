@@ -5925,7 +5925,7 @@ pub(crate) fn toolchain_module(name: &str) -> bool {
 
 /// Whether the toolchain leap runs has the module `name`. A project's module can begin with the name of a toolchain's
 /// library too ([`toolchain_module`]), `Lake.Extra` for example.
-fn in_toolchain(name: &str) -> bool {
+pub(in crate::elab::lean_meta) fn in_toolchain(name: &str) -> bool {
     match toolchain_set() {
         Some(set) if set.contains_key("LeapMeta") => set.contains_key(name),
         _ => toolchain_module(name),
