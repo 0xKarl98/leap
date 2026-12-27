@@ -3883,6 +3883,16 @@ pub(super) fn bound<C: Core>(rt: &Rt<H<C>>, n: Name) -> bool {
     rt.host.exts.added_at.contains_key(&n.0)
 }
 
+/// Which installation of the name `n` Lean code's environments have since its last declaration.
+pub(super) fn installation<C: Core>(rt: &Rt<H<C>>, n: Name) -> Option<std::sync::Arc<()>> {
+    rt.host.exts.added_at.get(&n.0).map(|b| b.identity.clone())
+}
+
+/// Which installation of the name `n` the environment with the constants `consts` has.
+pub(super) fn installation_in<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name) -> Option<std::sync::Arc<()>> {
+    rt.host.exts.binding_identity(consts, n)
+}
+
 /// Whether `consts` does not see constant `n`: either Lean code added it after `consts`'s epoch,
 /// or `consts` is a frozen LSP snapshot capped before `n` was added natively.
 ///
@@ -19214,6 +19224,7 @@ fn import_root_of<C: Core>(rt: &mut Rt<H<C>>, key: realize::ImportKey, opts: Ref
                     let m = rt.elab().m.st_ref().names.module_text(m);
                     return Ok(Err(user_error_raw(&format!("importModules: {m} is not loaded in this process, which imports only its own modules' dependencies"))));
                 }
+                Err(crate::core::ImportRootError::Conflict(message)) => return Ok(Err(user_error_raw(&message))),
             };
             let names = |rt: &mut Rt<H<C>>, v: &[(Name, bool)]| -> Vec<(String, bool)> {
                 v.iter().map(|&(n, private)| (rt.elab().m.st_ref().names.module_text(n), private)).collect()

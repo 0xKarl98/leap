@@ -83,7 +83,7 @@ fn import_modules_has_the_constants_of_its_own_imports() {
     let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
     let dir = root.join("p");
     fs::create_dir(&dir).unwrap();
-    let libs: String = ["A", "B", "C", "OfB"].map(|lib| format!("[[lean_lib]]\nname = \"{lib}\"\n")).concat();
+    let libs: String = ["A", "B", "C", "OfB", "P", "PA", "PB", "T", "TA", "TB"].map(|lib| format!("[[lean_lib]]\nname = \"{lib}\"\n")).concat();
     for (file, text) in [
         ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
         ("lakefile.toml", &format!("name = \"p\"\n{libs}")),
@@ -91,6 +91,13 @@ fn import_modules_has_the_constants_of_its_own_imports() {
         ("B.lean", "def a := 5\ntheorem t : a = 5 := rfl\n"),
         ("C.lean", "theorem a : 2 = 2 := rfl\n"),
         ("OfB.lean", "import B\ndef ofB := a\n"),
+        // Two axioms of one name are one constant when they are of a proposition, which the modules they come with say.
+        ("P.lean", "axiom MyP : Prop\n"),
+        ("PA.lean", "import P\naxiom common : MyP\n"),
+        ("PB.lean", "import P\naxiom common : MyP\n"),
+        ("T.lean", "axiom MyP : Type\n"),
+        ("TA.lean", "import T\naxiom common : MyP\n"),
+        ("TB.lean", "import T\naxiom common : MyP\n"),
         ("Load.lean", "import Lean\nopen Lean\ndef main (names : List String) : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
             for name in names do\n    let env ← importModules #[{ module := name.toName }] {}\n    \
             for c in [`a, `t, `ofB] do\n      let some info := env.find? c | IO.println s!\"{name} {c}: {env.contains c}\"\n      \
@@ -103,11 +110,25 @@ fn import_modules_has_the_constants_of_its_own_imports() {
         let output = run_fixture_command(&mut command);
         (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
     };
-    for bin in [&stock, &leap] { let built = run(bin, &["build", "A", "B", "C", "OfB"]); assert_eq!(built.0, Some(0), "{built:?}"); }
+    for bin in [&stock, &leap] { let built = run(bin, &["build", "A", "B", "C", "OfB", "PA", "PB", "TA", "TB"]); assert_eq!(built.0, Some(0), "{built:?}"); }
     let loads = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Load.lean", "A", "B", "C", "OfB", "A"]);
     let expected = loads(&stock);
     assert!(expected.0 == Some(0) && expected.1.contains("B a: true false"), "{expected:?}");
     assert_eq!(loads(&leap), expected);
+    // Two of them at once are an error that the program can catch and go on from. (Which name the error is of, when they share several, is the
+    // order of a hash table: these share one.)
+    let both = "open Lean\ndef main : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
+        for modules in [[`A], [`A, `C], [`C, `B], [`OfB, `B], [`C, `OfB], [`OfB, `C], [`A], [`PA, `PB], [`TA, `TB], [`P, `T], [`PB, `PA], [`TB, `TA], [`TA], [`PA, `PB]] do\n    try\n      \
+        let env ← importModules (modules.map fun m => { module := m }).toArray {}\n      \
+        IO.println s!\"{modules}: {(env.find? `a).map (·.value?.map toString)} {(env.find? `MyP).map (toString ·.type)}\"\n    catch e => IO.println s!\"{modules}: {e}\"\n";
+    // What the program itself imports has no part in it.
+    for import in ["", "import P\n", "import T\n"] {
+        fs::write(dir.join("Both.lean"), format!("import Lean\n{import}{both}")).unwrap();
+        let loads = |bin: &std::path::Path| run(bin, &["env", "lean", "--run", "Both.lean"]);
+        let expected = loads(&stock);
+        assert!(expected.0 == Some(0) && expected.1.contains("[A, C]: import C failed, environment already contains 'a' from A"), "{import:?} {expected:?}");
+        assert_eq!(loads(&leap), expected, "{import:?}");
+    }
 }
 
 /// An attribute's handler that adds a declaration under `Elab.async := false` gets the kernel's refusal as an exception
@@ -187,6 +208,26 @@ fn held_contexts_stay_restorable() {
 #[test]
 fn a_tasks_metavariables_keep_their_identity_when_restored() {
     check_project(&[("CompPoly", include_str!("../fixtures/task_mvar_restore.lean"))]);
+}
+
+/// A background task that ends while a later definition is elaborated drops none of that definition's helpers.
+#[test]
+fn a_task_that_ends_in_a_later_definition_leaves_its_helpers() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/task_ends_in_later_definition.lean"))]);
+}
+
+/// Two that go on in the environment of one ended task at the same time both have its helpers. A proof that a reader
+/// elaborates has them too.
+#[test]
+fn tasks_share_the_helpers_of_one_that_ended() {
+    let project = check_project(&[("AeneasMeta", include_str!("../fixtures/tasks_share_helpers.lean"))]);
+    let out = project.0.join("readers");
+    let log = run_build(&project, &out, "AeneasMeta", &[("LEAP_TEST_PROOF_WORKERS", "2".into())]);
+    assert_eq!(statuses(&out, &log), ["AeneasMeta"], "{log}");
+    assert!(log.contains("proof reader: completed=1 resumed=0 "), "{log}");
+    // There is no such file when the module has no messages.
+    let messages = |out: &str| std::fs::read_to_string(project.0.join(out).join("AeneasMeta.messages")).ok();
+    assert_eq!(messages("out"), messages("readers"), "{log}");
 }
 
 /// An elaborator or macro that a project registers for the end of the file (`Lean.Parser.Command.eoi`) runs at the end
@@ -9119,4 +9160,151 @@ run_cmd do
         "expected 'flag is false' in exported-level build:\n{}",
         output_text(&out6),
     );
+}
+
+/// `lean --server` finds the imports of a file outside any Lake project as Lean's does (#1053): in the project of its own
+/// directory, or else through `LEAN_PATH`, whose projects don't configure the file. The projects are built by leap, and by
+/// stock's Lake for both servers.
+#[test]
+fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() {
+    use std::fs;
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_outside_files.py");
+    let fixture = Project::temporary("lsp_outside_files");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin");
+    let shims = root.join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    std::os::unix::fs::symlink(&leap, shims.join("lean")).unwrap();
+    let run = |own: bool, command: &mut Command| {
+        if own { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
+        if !command.get_envs().any(|(name, _)| name == "LAKE_NO_CACHE") { command.env("LAKE_NO_CACHE", "1"); }
+        let out = run_fixture_command(command.env("ELAN_HOME", &elan).env("LEAP_NATIVE", "off")
+            .env("LEAP_NO_INSTR", "1").env("TOOLCHAIN", env!("LEAN_TOOLCHAIN")).env("SYSROOT", stock.parent().unwrap()).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        assert!(out.status.success(), "{command:?}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let python = |args: &[&std::ffi::OsStr]| { let mut c = Command::new("python3"); c.args(["-B", SCRIPT]).args(args); c };
+    let messages = |built_by_leap: bool, own: bool, lean: &std::path::Path| -> std::collections::BTreeMap<String, Vec<String>> {
+        let projects = root.join(if built_by_leap { "leap" } else { "stock" });
+        let project = projects.join("new-value");
+        let source = project.join("Lib/Basic.lean");
+        if !projects.exists() {
+            run(false, &mut python(&["make".as_ref(), projects.as_ref()]));
+            for project in run(false, &mut python(&["projects".as_ref()])).lines() {
+                let by_leap = built_by_leap || project == "built-by-leap";
+                run(by_leap, Command::new(if by_leap { leap.clone() } else { stock.join("lake") }).current_dir(projects.join(project)).arg("build"));
+            }
+            // A package at a Git revision, and one after it that differs in an option alone: the pin moves from the one to the other.
+            let (package, pinned) = (projects.join("package"), projects.join("pinned"));
+            let write = |file: std::path::PathBuf, text: &str| { fs::create_dir_all(file.parent().unwrap()).unwrap(); fs::write(file, text).unwrap(); };
+            let git = |args: &[&str]| run(false, Command::new("git").current_dir(&package).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args));
+            let basic = fs::read_to_string(projects.join("new-option/Lib/Basic.lean")).unwrap();
+            write(package.join("Package.lean"), &basic);
+            for dir in [&package, &pinned] { write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")); }
+            git(&["init", "-q"]);
+            for revision in ["1000", "2000"] {
+                write(package.join("lakefile.toml"), &format!("name = \"package\"\nleanOptions = {{maxRecDepth = {revision}}}\n[[lean_lib]]\nname = \"Package\"\n"));
+                git(&["add", "."]);
+                git(&["commit", "-qm", revision]);
+                git(&["tag", revision]);
+            }
+            write(pinned.join("App.lean"), "import Package\n");
+            let pin = |revision: &str| write(pinned.join("lakefile.toml"), &format!("name = \"pinned\"\ndefaultTargets = [\"App\"]\n\
+                [[require]]\nname = \"package\"\ngit = \"{}\"\nrev = \"{revision}\"\n[[lean_lib]]\nname = \"App\"\n", package.display()));
+            pin("1000");
+            let lake = |project: &str, args: &[&str]| run(false, Command::new(stock.join("lake")).current_dir(projects.join(project)).args(args)
+                .env("LAKE_NO_CACHE", "").env("LAKE_CACHE_DIR", root.join("lake-cache")).env("LAKE_ARTIFACT_CACHE", "true").env("LAKE_RESTORE_ARTIFACTS", "true"));
+            lake("new-option", &["build"]);
+            for (project, olean) in [("restored-value", ".lake/build/lib/lean/Lib/Basic"), ("pinned", ".lake/packages/package/.lake/build/lib/lean/Package")] {
+                for args in [["build"], ["clean"], ["build"]] { lake(project, &args); }
+                let trace = fs::read_to_string(projects.join(project).join(olean).with_extension("trace")).unwrap();
+                assert!(trace.contains("\"inputs\": []"), "{trace}");
+            }
+            pin("2000");
+            lake("pinned", &["update"]);
+            // leap has built the value that this one changes to before, and has it in its cache. The changed source looks
+            // older than its build.
+            let built = fs::read(&source).unwrap();
+            fs::write(&source, "def value := 88\n").unwrap();
+            run(true, Command::new(&leap).current_dir(&project).arg("build"));
+            fs::write(&source, built).unwrap();
+            if !built_by_leap { run(false, Command::new(stock.join("lake")).current_dir(&project).arg("build")); }
+            run(true, Command::new(&leap).current_dir(&project).arg("build"));
+            run(false, &mut python(&["change".as_ref(), projects.as_ref()]));
+            fs::File::options().append(true).open(&source).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            // leap has built the present sources of these too, whose `.olean` files are older: what Lake's trace says of one does
+            // not tell, since the source is the same, or none is named after Lake has restored the build from its artifact cache.
+            for changed in ["restored-value", "new-option", "pinned"] { run(true, Command::new(&leap).current_dir(projects.join(changed)).arg("build")); }
+            // An `.olean` of another version of Lean, over the same source that leap has built.
+            let other = projects.join("other-version");
+            run(true, Command::new(&leap).current_dir(&other).arg("build"));
+            if built_by_leap { run(false, Command::new(stock.join("lake")).current_dir(&other).arg("build")); }
+            let olean = other.join(".lake/build/lib/lean/Lib/Basic.olean");
+            let mut bytes = fs::read(&olean).unwrap();
+            bytes[40..80].fill(b'0');
+            fs::remove_file(&olean).unwrap();
+            fs::write(&olean, bytes).unwrap();
+        }
+        let set = || fs::read_to_string(project.join(".lake/leap/set/modules.txt")).unwrap();
+        let before = set();
+        let told = serde_json::from_str(&run(own, &mut python(&[lean.as_ref(), projects.as_ref()]))).unwrap();
+        assert_eq!(set(), before, "a refused project keeps its builds");
+        told
+    };
+    let expected = messages(false, false, &stock.join("lean"));
+    for built_by_leap in [true, false] {
+        let mut told = messages(built_by_leap, true, &shims.join("lean"));
+        // leap has the modules of one project at a time, and no build that its sources have left behind. It says so.
+        for (case, value, refusal) in [
+            ("modules of two projects", "49", ["several Lake projects", "`OnlyB` from ROOT/b/"]),
+            ("another project for the package", "51", ["several Lake projects", "`Dep` from ROOT/other/"]),
+            ("imports that changed since the build", "7", ["ROOT/new-import, ", "has changed since it was built"]),
+            ("a value that changed since the build", "7", ["ROOT/new-value, ", "has changed since it was built"]),
+            ("a value that changed since Lake restored the build", "7", ["ROOT/restored-value, ", "has changed since it was built"]),
+            ("an option that changed since the build", "1000", ["ROOT/new-option, ", "has changed since it was built"]),
+            ("a package's option that changed with its revision", "1000", ["ROOT/pinned, ", "has changed since it was built"]),
+            ("a build of another version of Lean", "failed to read file 'ROOT/other-version/.lake/build/lib/lean/Lib/Basic.olean', incompatible header",
+                ["ROOT/other-version, ", "has changed since it was built"]),
+        ] {
+            assert_eq!(expected[case], [value]);
+            let refused = told.insert(case.to_owned(), expected[case].clone()).unwrap();
+            assert!(refused.len() == 1 && refusal.iter().all(|text| refused[0].contains(text)), "{case}: {refused:?}");
+        }
+        // Lean doesn't see that the first project is built.
+        let case = "a project that only leap has built, before another";
+        assert_eq!((&expected[case][..], &told[case][..]), (&["42".to_owned()][..], &["7".to_owned()][..]));
+        told.insert(case.to_owned(), expected[case].clone());
+        assert_eq!(told.len(), expected.len());
+        let differ: Vec<_> = expected.iter().filter(|(case, messages)| told.get(*case) != Some(messages))
+            .map(|(case, messages)| (case, messages, told.get(case))).collect();
+        assert!(differ.is_empty(), "built by leap: {built_by_leap}. The case, stock's messages and leap's: {differ:#?}");
+    }
+}
+
+/// Files of one project open at the same time as in stock's server while the server builds the imports of each (#1087),
+/// which adds to the project's dependency set and to its modules under the files that are opening.
+#[test]
+fn lsp_files_opened_together_each_open_over_their_own_imports() {
+    use std::fs;
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_files_opened_together.py");
+    let fixture = Project::temporary("lsp_files_opened_together");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let shims = root.join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    std::os::unix::fs::symlink(&leap, shims.join("lean")).unwrap();
+    let messages = |lean: &std::path::Path, own: bool| -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+        let mut command = Command::new("python3");
+        command.args(["-B", SCRIPT]).arg(lean).arg(root.join(if own { "leap" } else { "stock" })).env("ELAN_HOME", &elan)
+            .env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1").env("TOOLCHAIN", env!("LEAN_TOOLCHAIN"))
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        if own { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", run_cache()); }
+        let out = run_fixture_command(&mut command);
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let expected = messages(&elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lean"), false);
+    assert_eq!(expected["one server"], (100..108).map(|n| vec![n.to_string()]).collect::<Vec<_>>());
+    assert_eq!(messages(&shims.join("lean"), true), expected);
 }
