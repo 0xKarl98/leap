@@ -3,9 +3,9 @@
 //! `Lean.Json.compress (toJson (Ilean.mk ...))`.
 #![forbid(unsafe_code)]
 use super::{CommandInfo, Core, Elab, Meta, Trap, syntax};
-use lean_rt::interp::Value;
 use lean_rt::obj::Obj;
-use lean_rt::views::{self as lean, Syntax};
+use lean_rt::typed::Value;
+use lean_rt::views as lean;
 
 pub(crate) fn emit_ilean<C: Core>(
     e: &mut Elab<C>,
@@ -29,7 +29,7 @@ pub(crate) fn emit_ilean<C: Core>(
                 all_trees.push(t.to_owned());
             }
         }
-        let trees = Obj::array_of(all_trees).erase();
+        let trees = Obj::array_of(all_trees.into_iter()).erase();
 
         let find_refs = rt
             .find_str("Lean.Server.findModuleRefs")
@@ -71,7 +71,6 @@ pub(crate) fn emit_ilean<C: Core>(
             .find_str("Lean.Json.compress")
             .ok_or_else(|| Trap("missing Lean.Json.compress".into()))?;
         let out = rt.call_objs(compress, vec![json])?;
-        let _ = Obj::<Syntax>::missing();
         Ok(out.borrow().str().to_owned())
     };
     emit().map_err(|Trap(message)| message)

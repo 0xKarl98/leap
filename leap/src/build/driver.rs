@@ -86,17 +86,26 @@ fn publish_json_messages(out: &std::path::Path, top: &std::path::Path, module: &
     if top != out { write_messages(&top.join(file), messages); }
 }
 
-/// Write `bytes` to `path` atomically via a sibling temp file, matching `Lean/Shell.lean`'s
-/// `writeFileAtomically`.
+/// Write `bytes` to `path` atomically via an exclusively-created sibling temp file, matching
+/// `Lean/Shell.lean`'s `writeFileAtomically`.
 fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp{}", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
-    let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
-        use std::io::Write as _;
-        f.write_all(bytes)?;
-        f.flush()
-    });
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp = std::path::PathBuf::from(tmp_name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let write_res = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
