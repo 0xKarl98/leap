@@ -194,6 +194,15 @@ pub enum Error {
     Io(std::io::Error),
     Format(String),
 }
+impl Error {
+    /// This error, one of the system passed through `f`.
+    pub fn map_io(self, f: impl FnOnce(std::io::Error) -> std::io::Error) -> Self {
+        match self {
+            Error::Io(e) => Error::Io(f(e)),
+            Error::Format(s) => Error::Format(s),
+        }
+    }
+}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
@@ -324,6 +333,27 @@ struct FileMap {
     map_len: usize,
 }
 
+/// The bytes of a region that this process keeps: mapped from the file while there is a place for one more mapping
+/// ([`leap_sys::mmap::Kept`]), else copied.
+fn keep_file_range(f: &File, offset: usize, size: usize, base: usize) -> Result<FileMap, Error> {
+    if let Some(place) = leap_sys::mmap::Kept::place() {
+        match map_file_range(f, offset, size, base, false) {
+            Err(Error::Io(e)) if leap_sys::mmap::is_limit(&e) => {}
+            mapped => {
+                // Regions stay while the process runs.
+                std::mem::forget(place);
+                return mapped;
+            }
+        }
+    }
+    copy_file_range(f, offset, size)
+}
+
+fn copy_file_range(f: &File, offset: usize, size: usize) -> Result<FileMap, Error> {
+    let begin = leap_sys::mmap::copy_kept(f, offset, size)?.as_mut_ptr().expose_provenance();
+    Ok(FileMap { begin, map_begin: begin, map_len: size })
+}
+
 fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<FileMap, Error> {
     let fd = f.as_raw_fd();
     let prot = if readonly_shared { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
@@ -374,7 +404,13 @@ fn map_region_bytes(
     path: &std::path::Path, f: &File, offset: usize, size: usize,
     base: usize, unrelocated_root: O, fingerprint: [u8; 32], deps: &[Region],
 ) -> Result<Region, Error> {
-    let mapped = map_file_range(f, offset, size, base, false)?;
+    region_of(path, keep_file_range(f, offset, size, base)?, size, base, unrelocated_root, fingerprint, deps)
+}
+
+/// The region whose bytes, of the file at `path` with the preferred address `base`, are at `mapped`, its pointers those of its place.
+fn region_of(
+    path: &std::path::Path, mapped: FileMap, size: usize, base: usize, unrelocated_root: O, fingerprint: [u8; 32], deps: &[Region],
+) -> Result<Region, Error> {
     let begin = mapped.begin;
     let mut r = Region { base, begin, size, map_begin: mapped.map_begin, map_len: mapped.map_len, root: std::ptr::null_mut(), fingerprint };
     if begin == base && deps.iter().all(|d| d.begin == d.base) {
@@ -1975,6 +2011,13 @@ mod tests {
         let displaced = map_section_cached(&path, &File::open(&path).unwrap(), page, entries.bytes.len(), &content, Some(cached)).unwrap();
         assert_ne!(displaced.begin, displaced.base);
         assert_eq!(displaced.root().field(0).array_get(0).str(), "entry");
+        // Copied, without a mapping of its own, it is the same.
+        let copy = copy_file_range(&File::open(&path).unwrap(), page, entries.bytes.len()).unwrap();
+        let copied = region_of(&path, copy, r.size, r.base, r.root, r.fingerprint, &[]).unwrap();
+        assert_ne!(copied.begin, copied.base);
+        assert_eq!(copied.root().field(0).array_get(0).str(), "entry");
+        assert!(copied.root().is_persistent() && copied.root().field(0).array_get(0).same(copied.root().field(1)));
+        crate::obj::unregister_immutable_range(copied.begin, copied.size);
         let root = r.root();
         let a = root.field(0);
         assert_eq!(a.array_size(), 4);

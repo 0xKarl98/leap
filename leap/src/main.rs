@@ -37,6 +37,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     cli::configure_release_env();
     kernel::configure_rules();
+    let _ = artifact::ON_ERROR.set(build::partial::unless_limit);
     stack::run(command)
 }
 

@@ -14093,17 +14093,17 @@ fn map_pending_section<C: Core>(
     rt: &mut Rt<H<C>>, id: ModuleId, what: &str, path: std::path::PathBuf, (offset, len, hash): (usize, usize, [u8; 32]), immutable: Option<bool>,
 ) -> lean_rt::region::Region {
     let path = crate::build::partial::with_section(&path, offset as u64, len as u64);
-    let refused = |cause: String| -> ! {
-        let artifact = crate::artifact::hash_of(&path).expect("an artifact named by its hash");
-        crate::build::partial::refused(&artifact, Some(&rt.host.exts.module_name(id).to_string()), &cause)
-    };
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| refused(format!("{}: {e}", path.display())));
+    let artifact = || crate::artifact::hash_of(&path).expect("an artifact named by its hash");
+    let module = || rt.host.exts.module_name(id).to_string();
+    let refused = |cause: String| -> ! { crate::build::partial::refused(&artifact(), Some(&module()), &cause) };
+    let io = |e: std::io::Error| crate::build::partial::unless_limit(e, &artifact(), Some(&module()));
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| refused(format!("{}: {}", path.display(), io(e))));
     let packed = if !rt.host.exts.lane_mode && immutable != Some(false) { zygote_pack_append(&file, offset, len, &hash) } else { None };
     let (region, immutable) = match packed {
         Some(region) => (region, true),
         None => {
             let region = lean_rt::region::map_section(&path, &file, offset, len, &hash)
-                .unwrap_or_else(|e| refused(format!("mapping its {what}: {e}")));
+                .unwrap_or_else(|e| refused(format!("mapping its {what}: {}", e.map_io(io))));
             (region, immutable.unwrap_or_else(|| !lean_rt::region::holds_mutable_cells(&region)))
         }
     };

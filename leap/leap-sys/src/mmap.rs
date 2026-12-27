@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The available memory from which mapped files are read ahead: less may not hold what a build uses together with the
 /// pages read around it, and pages pushed out before their use are read again.
@@ -25,6 +26,88 @@ fn reads_ahead_with(available: Option<u64>) -> bool {
 /// The advice for a mapped file whose readers touch pages scattered over it (see [`reads_ahead`]).
 pub fn scattered_reads() -> memmap2::Advice {
     if reads_ahead() { memmap2::Advice::Normal } else { memmap2::Advice::Random }
+}
+
+/// Linux's default limit on the mappings of a process, which holds where the system does not tell.
+const DEFAULT_MAPPINGS: usize = 65530;
+
+/// How many mappings a process may have (`vm.max_map_count`).
+pub fn max_mappings() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| std::fs::read_to_string("/proc/sys/vm/max_map_count").ok().and_then(|n| n.trim().parse().ok()).unwrap_or(DEFAULT_MAPPINGS))
+}
+
+/// The mappings of this process now, where the system tells.
+pub fn mappings() -> Option<usize> {
+    std::fs::read_to_string("/proc/self/maps").ok().map(|maps| maps.lines().count())
+}
+
+/// The mappings of parts of files that this process keeps ([`Kept`]), those it inherited from its parent included.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// A place for one more mapping of a part of a file that a process keeps while it runs, one per module and section. They
+/// take up to half of what a process may have ([`max_mappings`]): the rest is for its memory, its threads and its libraries,
+/// whose mappings no one here counts. Without a place, the part is copied ([`copy_kept`]).
+pub struct Kept(());
+
+impl Kept {
+    pub fn place() -> Option<Kept> {
+        Self::place_of(max_mappings() / 2)
+    }
+
+    fn place_of(most: usize) -> Option<Kept> {
+        KEPT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).ok().map(|_| Kept(()))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) { KEPT.fetch_sub(1, Ordering::Relaxed); }
+}
+
+/// Copy the `len` bytes at `offset` of `file` into memory that this process keeps while it runs, at a multiple of 64 bytes.
+/// The copies share blocks of memory, so that any number of them takes few mappings.
+pub fn copy_kept(file: &File, offset: usize, len: usize) -> io::Result<&'static mut [u8]> {
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = 64 << 20;
+    const ALIGN: usize = 64;
+    static REST: Mutex<&'static mut [u8]> = Mutex::new(&mut []);
+    let mut rest = REST.lock().unwrap_or_else(|e| e.into_inner());
+    let skipped = |rest: &[u8]| rest.as_ptr().align_offset(ALIGN);
+    if rest.len() < skipped(&rest).saturating_add(len) {
+        let size = BLOCK.max(len + ALIGN);
+        // Asked for first, so that a machine without the memory gives an error.
+        let mut block: Vec<u8> = Vec::new();
+        block.try_reserve_exact(size).map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+        block.resize(size, 0);
+        *rest = block.leak();
+    }
+    let block = std::mem::take(&mut *rest);
+    let (_, block) = block.split_at_mut(skipped(block));
+    let (copy, left) = block.split_at_mut(len);
+    *rest = left;
+    drop(rest);
+    file.read_exact_at(copy, offset as u64)?;
+    Ok(copy)
+}
+
+/// Whether `e` says that the process or the system has no more of something (memory or mappings, open files), which says nothing
+/// of the file it was about.
+pub fn is_limit(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::EMFILE | libc::ENFILE))
+}
+
+/// What to do about the error `e`, a limit ([`is_limit`]).
+pub fn limit_advice(e: &io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::EMFILE) => "this process has as many files open as it may: allow more with `ulimit -n`".into(),
+        Some(libc::ENFILE) => "the system has as many files open as it may (`fs.file-max`)".into(),
+        _ => match mappings() {
+            Some(n) if n >= max_mappings() / 10 * 9 => format!(
+                "this process has {n} memory mappings, and the system allows {}: allow more with `sudo sysctl vm.max_map_count={}`",
+                max_mappings(), max_mappings().saturating_mul(4)),
+            _ => "the system has no memory left for it: free some, or build with fewer modules at a time (`-j`)".into(),
+        },
+    }
 }
 
 /// The default capacity of a [`MapVec`].
@@ -778,5 +861,41 @@ mod tests {
         // Trailing bytes past the last offset are rejected by try_validate_str_table, ignored by validate_str_table.
         assert!(!try_validate_str_table(&bad, &[1]));
         validate_str_table(&bad, &[1]);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn mappings_kept_are_counted_and_copies_share_a_block() {
+        let before = KEPT.load(Ordering::Relaxed);
+        let places: Vec<Kept> = (0..3).map(|_| Kept::place_of(before + 3).expect("a place")).collect();
+        assert!(Kept::place_of(before + 3).is_none());
+        drop(places);
+        assert!(Kept::place_of(before + 1).is_some());
+
+        let path = std::env::temp_dir().join(format!("leap-copy-kept-{}", std::process::id()));
+        std::fs::write(&path, (0..=255u8).cycle().take(5000).collect::<Vec<_>>()).unwrap();
+        let file = File::open(&path).unwrap();
+        let copies: Vec<&'static mut [u8]> = (0..200).map(|i| copy_kept(&file, i, 1000 + i).unwrap()).collect();
+        for (i, copy) in copies.iter().enumerate() {
+            assert_eq!((copy.len(), copy[0], copy.as_ptr() as usize % 64), (1000 + i, i as u8, 0));
+            assert_eq!(copy[copy.len() - 1], ((i + 999 + i) % 256) as u8);
+        }
+        let (first, last) = (copies[0].as_ptr() as usize, copies[199].as_ptr() as usize);
+        assert!(last > first && last - first < 200 * 1300, "one block");
+        assert_eq!(copy_kept(&file, 4000, 2000).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn limits_are_told_from_failures_of_a_file() {
+        for (code, is) in [(libc::ENOMEM, true), (libc::EMFILE, true), (libc::ENFILE, true), (libc::ENOENT, false), (libc::EIO, false)] {
+            assert_eq!(is_limit(&io::Error::from_raw_os_error(code)), is, "{code}");
+        }
+        assert!(limit_advice(&io::Error::from_raw_os_error(libc::EMFILE)).contains("ulimit -n"));
+        assert!(limit_advice(&io::Error::from_raw_os_error(libc::ENOMEM)).contains("no memory left"));
     }
 }

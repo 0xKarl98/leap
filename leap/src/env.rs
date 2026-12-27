@@ -890,16 +890,18 @@ fn zygote_const_used_range() -> Option<lean_rt::region::RegionRange> {
 }
 
 enum MappedSlice {
-    Mmap { mmap: memmap2::Mmap, prefix: usize, len: usize },
+    Mmap { mmap: memmap2::Mmap, prefix: usize, len: usize, _kept: leap_sys::mmap::Kept },
     Arena(&'static [u8]),
+    /// In memory of its own, without a place for a mapping of its own.
+    Copied(&'static [u8]),
 }
 
 impl MappedSlice {
     #[inline]
     fn data(&self) -> &[u8] {
         match self {
-            Self::Mmap { mmap, prefix, len } => &mmap[*prefix..*prefix + *len],
-            Self::Arena(bytes) => bytes,
+            Self::Mmap { mmap, prefix, len, .. } => &mmap[*prefix..*prefix + *len],
+            Self::Arena(bytes) | Self::Copied(bytes) => bytes,
         }
     }
 
@@ -907,6 +909,7 @@ impl MappedSlice {
         match self {
             Self::Mmap { mmap, .. } => { let _ = crate::expr::release_mmap_pages(mmap); }
             Self::Arena(bytes) => lean_rt::region::release_arena_slice(bytes),
+            Self::Copied(_) => {}
         }
     }
 }
@@ -916,9 +919,17 @@ fn map_const_slice(file: &std::fs::File, offset: usize, len: usize) -> std::io::
     if let Some(bytes) = zygote_const_append(file, offset, len) {
         return Ok(MappedSlice::Arena(bytes));
     }
-    let (mmap, prefix) = crate::artifact::map_immutable_range(file, offset, len)?;
-    let _ = mmap.advise(leap_sys::mmap::scattered_reads());
-    Ok(MappedSlice::Mmap { mmap, prefix, len })
+    if let Some(kept) = leap_sys::mmap::Kept::place() {
+        match crate::artifact::map_immutable_range(file, offset, len) {
+            Ok((mmap, prefix)) => {
+                let _ = mmap.advise(leap_sys::mmap::scattered_reads());
+                return Ok(MappedSlice::Mmap { mmap, prefix, len, _kept: kept });
+            }
+            Err(e) if leap_sys::mmap::is_limit(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    leap_sys::mmap::copy_kept(file, offset, len).map(|bytes| MappedSlice::Copied(bytes))
 }
 
 /// A module's `Section::Constants` as mapped: whole, or a partial artifact's prefix up to its first theorem-proof node
@@ -1012,15 +1023,16 @@ pub struct MappedModule {
 /// end reads zeros or faults.
 fn map_constants(path: &Path, offset: usize, len: usize, artifact: &crate::artifact::Hash) -> Result<MappedConstants, String> {
     let fail = |e: String| format!("{}: the constants section of the dependency artifact: {e}", path.display());
-    let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
-    let file_len = file.metadata().map_err(|e| fail(e.to_string()))?.len() as usize;
+    let io = |e: std::io::Error| fail(crate::build::partial::unless_limit(e, artifact, None).to_string());
+    let file = std::fs::File::open(path).map_err(io)?;
+    let file_len = file.metadata().map_err(io)?.len() as usize;
     let end = offset.checked_add(len).ok_or_else(|| fail("past memory".into()))?;
     let partial = end > file_len;
     if partial && !(file_len > offset && crate::artifact::recorded_cut(artifact).map_err(fail)? == Some(file_len)) {
         return Err(fail(format!("{file_len} bytes, which end before the section's {end} and are no partial artifact's prefix")));
     }
     let readable = if partial { file_len - offset } else { len };
-    let slice = map_const_slice(&file, offset, readable).map_err(|e| fail(e.to_string()))?;
+    let slice = map_const_slice(&file, offset, readable).map_err(io)?;
     let parsed = if partial {
         crate::build::const_section::ConstSectionLayout::parse_prefix(slice.data(), len)
     } else {

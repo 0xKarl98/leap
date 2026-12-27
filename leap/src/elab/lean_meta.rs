@@ -6420,7 +6420,7 @@ fn map_region(module: &str, artifact: &crate::artifact::Hash, section: crate::ar
     let (offset, len, hash) = directory.place(section).unwrap_or_else(|e| refused(e));
     let cached = cached_region_header(&hash).map(|c| lean_rt::region::CachedHeader { base: c.base, root_rel: c.root_rel });
     let region = lean_rt::region::map_section_cached(path, file, offset, len, &hash, cached)
-        .unwrap_or_else(|e| refused(format!("mapping its {section:?}: {e}")));
+        .unwrap_or_else(|e| refused(format!("mapping its {section:?}: {}", e.map_io(|e| crate::build::partial::unless_limit(e, artifact, Some(module))))));
     (region, hash)
 }
 
@@ -7742,6 +7742,7 @@ fn artifact_image_with(
                     eprintln!("error: {module}: {}: {e}\nthe active toolchain is incomplete or was removed during the build; retry with an installed toolchain", path.display());
                     std::process::exit(1);
                 }
+                let e = crate::build::partial::unless_limit(e, &d.hash, Some(module));
                 crate::build::partial::refused(&d.hash, Some(module), &format!("{}: {e}", path.display()))
             }))
         }

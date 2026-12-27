@@ -4,6 +4,7 @@
 
 - The kernel can check proofs with long chains of `let` bindings that used to exhaust memory by checking the same subterms over and over (#827).
 - The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
+- A project of many thousands of modules builds within Linux's usual limit on the memory mappings of a process (`vm.max_map_count`), also with `LEAP_NO_REGION_PACK`. When a process does reach a limit of the system, on mappings, open files or memory, the build ends with an error that says what to do, and the module it was loading stays in the cache (#1277).
 
 ## 4.37-0.16, 4.36-0.16
 

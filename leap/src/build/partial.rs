@@ -96,7 +96,7 @@ pub(crate) fn fatal(e: &CacheError) -> ! {
 /// them ([`EVICT_VAR`]): failures a batch of completions met together, so that one run again builds all their modules.
 pub(crate) fn fatal_all(errors: &[CacheError]) -> ! {
     let failures: Vec<Failed> = errors.iter()
-        .map(|e| Failed { artifact: crate::artifact::hex(&e.artifact), module: e.module.clone(), cause: e.cause.clone(), message: format!("error: {e}"), refused: false }).collect();
+        .map(|e| Failed { artifact: crate::artifact::hex(&e.artifact), module: e.module.clone(), cause: e.cause.clone(), message: format!("error: {e}"), refused: false, limit: false }).collect();
     end(&failures)
 }
 
@@ -114,9 +114,20 @@ pub(crate) fn refused_all(artifacts: &[(Hash, Option<String>, String)]) -> ! {
         let artifact = crate::artifact::hex(artifact);
         let of = module.as_ref().map_or_else(|| format!("artifact {artifact}"), |m| format!("module {m} (artifact {artifact})"));
         let message = format!("{MESSAGE}{of} cannot be used: {cause}");
-        Failed { artifact, module: module.clone(), cause: cause.clone(), message, refused: true }
+        Failed { artifact, module: module.clone(), cause: cause.clone(), message, refused: true, limit: false }
     }).collect();
     end(&failures)
+}
+
+/// The error `e` of opening or mapping the artifact `artifact`, of `module` when known, unless it is a limit of the process or the
+/// system ([`leap_sys::mmap::is_limit`]), which says nothing of the artifact: that ends the process as [`fatal`] does, with what to do
+/// about it, and the command that runs this build ends with that message. The artifact stays in the user's cache.
+pub(crate) fn unless_limit(e: std::io::Error, artifact: &Hash, module: Option<&str>) -> std::io::Error {
+    if !leap_sys::mmap::is_limit(&e) { return e; }
+    let artifact = crate::artifact::hex(artifact);
+    let of = module.map_or_else(|| format!("artifact {artifact}"), |m| format!("module {m} (artifact {artifact})"));
+    let cause = format!("{e}: {}", leap_sys::mmap::limit_advice(&e));
+    end(&[Failed { message: format!("{MESSAGE}{of} could not be loaded: {cause}"), artifact, module: module.map(str::to_owned), cause, refused: false, limit: true }])
 }
 
 /// End the process on the cache failures `failures`, told and recorded as [`fatal`] says.
@@ -186,6 +197,9 @@ pub(crate) struct Failed {
     pub message: String,
     /// Whether the artifact cannot be used as it is ([`refused`]), rather than not be completed.
     pub refused: bool,
+    /// Whether the process or the system had no more of something ([`unless_limit`]): the artifact stays, and the build ends.
+    #[serde(default)]
+    pub limit: bool,
 }
 
 /// Append `failed` to the file `file` of recorded failures, one JSON line each, under its lock.
@@ -321,7 +335,7 @@ pub(crate) fn evictions(cache: &Path) -> u64 {
 /// Evict the artifacts of the failures recorded in `file` ([`take_failures`], [`evict`], [`forget`]) that `retried` does not hold yet,
 /// telling of each marked one with `tell`: whether any was evicted or settled, which `retried` then holds, so that
 /// running again makes progress; else the message of the last failure, which stands. Each artifact counts once, so that
-/// running again ends.
+/// running again ends. A limit ([`unless_limit`]) stands at once, and nothing is evicted.
 pub(crate) fn evict_failed(file: &Path, retried: &mut std::collections::BTreeSet<String>, tell: impl FnMut(&str)) -> Result<(), Option<String>> {
     let failures = take_failures(file).map_err(|e| Some(format!("error: the leap cache: {e}")))?;
     evict_failures(&failures, retried, tell)
@@ -329,6 +343,7 @@ pub(crate) fn evict_failed(file: &Path, retried: &mut std::collections::BTreeSet
 
 /// [`evict_failed`] of the failures `failures`.
 pub(crate) fn evict_failures(failures: &[Failed], retried: &mut std::collections::BTreeSet<String>, mut tell: impl FnMut(&str)) -> Result<(), Option<String>> {
+    if let Some(f) = failures.iter().find(|f| f.limit) { return Err(Some(f.message.clone())); }
     let cache = crate::artifact::user_cache();
     let mut progress = false;
     for f in failures {
@@ -872,6 +887,32 @@ pub(crate) mod tests {
         }).unwrap();
         std::fs::write(&path, prefix).unwrap();
         (path, whole, frame)
+    }
+
+    /// A limit of the system ends the build with what to do about it, and the artifact it was met on stays: the command neither
+    /// evicts it nor runs again. An error of the artifact's own is given back.
+    #[test]
+    fn a_limit_ends_the_build_and_evicts_nothing() {
+        let error = std::io::Error::from_raw_os_error;
+        let name = "build::partial::tests::a_limit_ends_the_build_and_evicts_nothing";
+        let Some(stderr) = in_home(name, EXIT, &[], || {
+            let (cache, hash) = user_cache_with_artifact();
+            assert_eq!(unless_limit(error(libc::ENOENT), &hash, None).raw_os_error(), Some(libc::ENOENT));
+            // The failures as the command that runs the build reads them, beside one of another artifact.
+            let file = cache.join("failures");
+            report_failures_to(cache.join("message"), file.clone());
+            let recorded = |limit| Failed { artifact: crate::artifact::hex(&hash), module: None, cause: "cause".into(), message: "message".into(), refused: true, limit };
+            record_failure(&file, &recorded(false)).unwrap();
+            record_failure(&file, &recorded(true)).unwrap();
+            let told = evict_failed(&file, &mut Default::default(), |line| panic!("{line}"));
+            assert_eq!(told, Err(Some("message".into())));
+            assert!(is_whole(&crate::artifact::path(&cache.join("artifacts"), &hash), &hash));
+            // Without a command to record it for, its message goes to standard error.
+            *FAILURE_FILE_OF.lock().unwrap() = None;
+            unless_limit(error(libc::ENOMEM), &hash, Some("P"));
+        }) else { return };
+        let line = stderr.lines().find(|l| l.starts_with(MESSAGE)).unwrap_or_else(|| panic!("{stderr}"));
+        assert!(line.contains("module P (artifact ") && line.contains(" could not be loaded: ") && line.contains("no memory left"), "{line}");
     }
 
     /// The user's cache of the test's home, with the artifact `artifact` in its store.

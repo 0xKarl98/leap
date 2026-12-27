@@ -600,6 +600,19 @@ fn read_at_retry(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Resul
     }
 }
 
+/// What a program does with an error of opening or mapping an artifact before that is an error of the artifact: `leap` ends on a limit
+/// of the process or the system (`build::partial::unless_limit`).
+pub type OnError = fn(io::Error, &Hash, Option<&str>) -> io::Error;
+pub static ON_ERROR: std::sync::OnceLock<OnError> = std::sync::OnceLock::new();
+
+/// The error `e` of opening or mapping the artifact `hash`, passed through [`ON_ERROR`].
+fn met(e: io::Error, hash: &Hash) -> io::Error {
+    match ON_ERROR.get() {
+        Some(on_error) => on_error(e, hash, None),
+        None => e,
+    }
+}
+
 impl Artifact {
     /// Map the artifact with hash `hash` in the store `dir`.
     pub fn open(dir: &Path, hash: &Hash) -> Result<Artifact, String> {
@@ -611,9 +624,10 @@ impl Artifact {
     /// bytes are taken as named ([`Artifact::verify`] checks them).
     pub fn map(path: &Path, hash: &Hash) -> Result<Artifact, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
-        let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
-        let map = map_immutable(&file).map_err(|e| fail(e.to_string()))?;
-        advise(&map).map_err(|e| fail(e.to_string()))?;
+        let io = |e: io::Error| fail(met(e, hash).to_string());
+        let file = std::fs::File::open(path).map_err(io)?;
+        let map = map_immutable(&file).map_err(io)?;
+        advise(&map).map_err(io)?;
         let (header, manifest_at, entries, header_len) = Self::read_header_of(hash, &map, &map, 0, map.len()).map_err(fail)?;
         Ok(Artifact { path: path.to_path_buf(), file, map, hash: *hash, header, directory: Directory::new(manifest_at, header_len, entries) })
     }
@@ -650,7 +664,8 @@ impl Artifact {
     pub fn header(path: &Path, hash: &Hash) -> Result<(Header, Directory), String> {
         use std::os::unix::fs::FileExt;
         let fail = |e: String| format!("{}: {e}", path.display());
-        let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
+        let io = |e: io::Error| fail(met(e, hash).to_string());
+        let file = std::fs::File::open(path).map_err(io)?;
         // Only the pages read: readahead around them would read the artifact's first sections into the page cache.
         lean_rt::region::try_advise_random(&file, 0, 0).map_err(|e| fail(e.to_string()))?;
         let len = file.metadata().map_err(|e| fail(e.to_string()))?.len() as usize;
@@ -677,9 +692,10 @@ impl Artifact {
     /// [`Artifact::directory`]).
     pub fn remap(path: &Path, hash: &Hash, header: &Header, directory: &Directory) -> Result<Artifact, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
-        let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
-        let map = map_immutable(&file).map_err(|e| fail(e.to_string()))?;
-        advise(&map).map_err(|e| fail(e.to_string()))?;
+        let io = |e: io::Error| fail(met(e, hash).to_string());
+        let file = std::fs::File::open(path).map_err(io)?;
+        let map = map_immutable(&file).map_err(io)?;
+        advise(&map).map_err(io)?;
         directory.readable(hash, map.len()).map_err(fail)?;
         Ok(Artifact { path: path.to_path_buf(), file, map, hash: *hash, header: header.clone(), directory: directory.clone() })
     }
