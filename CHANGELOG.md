@@ -4,6 +4,7 @@
 
 - The kernel can check proofs with long chains of `let` bindings that used to exhaust memory by checking the same subterms over and over (#827).
 - The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
+- After an edit, `leap build` no longer loads the whole project into the kernel for a root file that only imports. The kernel checks such a file when something first needs it: a file that imports it, or an executable. That first use takes longer. Imports that clash still fail in the build itself (#987).
 
 ## 4.37-0.16, 4.36-0.16
 
@@ -57,7 +58,6 @@
   - A module is built again when a module that it imported while it was being checked changes (#1038).
 - Releases include `leantar`, as stock Lean's toolchain does, so that Mathlib's `lake exe cache get` works with leap. Before, it ended with "leantar not found in Lean sysroot" (#1052, #1228).
 - Releases include the license texts of all software they contain: `LICENSE`, `NOTICE`, stock Lean's `LICENSES`, and `third-party/`. The kits for native executables have theirs too, and `leap-kit-sources-TAG-PLATFORM.tar` has the source code of their GNU libraries.
-- After an edit, `leap build` no longer loads the whole project into the kernel for a root file that only imports. The kernel checks such a file when something first needs it: a file that imports it, or an executable. That first use takes longer. Imports that clash still fail in the build itself (#987).
 
 ## 4.37-0.15, 4.36-0.15
 
