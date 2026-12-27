@@ -31,11 +31,13 @@ For any fact about the kernel's own code, the proof must be applied at the call 
 
 The proof also depends on the correspondence between Rust library operations and the Lean definitions linked into the extracted image. The release audit tracks the definitions reached by the theorem statements in its semantic contracts. The linked models add no fields to `StdLibraryLaws`. The Rust probes in `refinement/scripts/external_values/probe.rs` compare concrete results and callback behavior with the models. The correspondence for all inputs remains an assumption.
 
+The full set of linked standard library models is in `refinement/models/KernelModel/`. The table lists four used in wide inference and declaration retries.
+
 | Rust operation | Behavior used by the kernel | Lean model under `refinement/models/KernelModel/` |
 | --- | --- | --- |
 | `LinkedList` and `IntoIter` | `default` gives the empty list. `push_back`, `back`, `back_mut` and `pop_back` operate on the last element. A mutable borrow writes back to that element alone. The model stores the back first, so `into_iter` reverses this representation and `next` visits elements from front to back. | `CollectionsTypes.lean`, `Collections.lean` |
 | `Result::is_err_and` | An `Ok` gives false without calling the predicate. An `Err` passes the error to the predicate once and returns its result. | `Std.lean` |
-| `array::from_fn` | The callback runs in increasing index order, carrying its state between calls. A successful construction calls it once per index. A zero-length array requires no calls. | `Std.lean` |
+| `array::from_fn` | The callback runs in increasing index order, carrying its state between calls. A successful construction calls it once per index. A zero-length array requires no calls. A panic stops construction. A returned `Result::Err` is an ordinary array element. | `Std.lean` |
 | `u64::checked_shl` | A shift by fewer than 64 bits returns the low 64 bits of the shifted value in `Some`. Shift counts of 64 or more give `None`. | `Std.lean` |
 
 ## Third-party crate models
