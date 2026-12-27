@@ -13712,10 +13712,10 @@ fn run_lean_script(
     json: bool,
     rest: &[String],
 ) -> i32 {
-    let (_raw_max_errors, include_end_pos) = match validate_raw_lean_defines(defines) {
+    let (_raw_max_errors, include_end_pos) = match parse_raw_lean_define_flags(defines) {
         Ok(v) => v,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            eprintln!("{msg}");
             return 1;
         }
     };
