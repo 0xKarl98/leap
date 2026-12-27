@@ -57,14 +57,19 @@ class CompiledProgramsTests(unittest.TestCase):
             MOD.normalize_stdout_bytes(a, allow_measurement_lines=False)[0],
             MOD.normalize_stdout_bytes(b, allow_measurement_lines=False)[0],
         )
-        # Non-second units (e.g. bytes or unitless counts) are NOT masked.
+        # Non-second units (e.g. bytes or unitless counts) are NOT masked between stock and leap,
+        # while byte-size measurements (`B`) normalize for `.out.expected` (matching upstream util.sh).
         self.assertNotEqual(
             MOD.normalize_stdout_bytes(b"measurement: snap-size 100 B\n", allow_measurement_lines=True)[0],
             MOD.normalize_stdout_bytes(b"measurement: snap-size 200 B\n", allow_measurement_lines=True)[0],
         )
+        self.assertEqual(
+            MOD.normalize_stdout_bytes(b"measurement: snap-size 100 B\n", allow_measurement_lines=True, for_expected=True)[0],
+            b"measurement: snap-size ...\n",
+        )
         self.assertNotEqual(
-            MOD.normalize_stdout_bytes(b"measurement: count 1\n", allow_measurement_lines=True)[0],
-            MOD.normalize_stdout_bytes(b"measurement: count 2\n", allow_measurement_lines=True)[0],
+            MOD.normalize_stdout_bytes(b"measurement: count 1\n", allow_measurement_lines=True, for_expected=True)[0],
+            b"measurement: count ...\n",
         )
         # Invalid UTF-8 bytes are compared raw and never collapsed to U+FFFD.
         self.assertNotEqual(
@@ -280,6 +285,51 @@ class CompiledProgramsTests(unittest.TestCase):
             )
             self.assertFalse(r_orc["oracle_match"])
             self.assertFalse(MOD.row_passed(r_orc, require_native=True))
+
+            # 5. Interleaved stdout+stderr matches merged expected_out via merged-stream check.
+            interleaved_exe = "#!/bin/sh\nprintf 'A\\n'\nprintf 'B\\n' >&2\nprintf 'C\\n'\n"
+            r_mix = MOD.eval_lake_exe(
+                name="mix",
+                src_dir=proj,
+                exe_name="demo",
+                args=[],
+                run_env={},
+                expected_exit="0",
+                stock_lake=make_builder("stock_mix", interleaved_exe),
+                leap_bin=make_builder("leap_mix", interleaved_exe),
+                stock_home=stock_home,
+                leap_home=leap_home,
+                elan_home=elan,
+                work_root=work,
+                toolchain="leanprover/lean4:v4.37.0",
+                timeout=10,
+                rounds=2,
+                expected_out_bytes=b"A\nB\nC\n",
+            )
+            self.assertTrue(r_mix["expected_match"])
+            self.assertTrue(MOD.row_passed(r_mix, require_native=True))
+
+            # 6. Empty expected_out_bytes (missing .out.expected upstream) rejects non-empty output.
+            r_empty = MOD.eval_lake_exe(
+                name="empty_exp",
+                src_dir=proj,
+                exe_name="demo",
+                args=[],
+                run_env={},
+                expected_exit="0",
+                stock_lake=b_stock,
+                leap_bin=b_leap,
+                stock_home=stock_home,
+                leap_home=leap_home,
+                elan_home=elan,
+                work_root=work,
+                toolchain="leanprover/lean4:v4.37.0",
+                timeout=10,
+                rounds=1,
+                expected_out_bytes=b"",
+            )
+            self.assertFalse(r_empty["expected_match"])
+            self.assertFalse(MOD.row_passed(r_empty, require_native=True))
 
     def test_snapshot_and_diff_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

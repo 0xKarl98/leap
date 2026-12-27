@@ -8,7 +8,9 @@ verifying that each runnable program builds into a native executable (no
 outputs / oracles when provided) across every round on:
 - exact termination (exit code or terminating signal; timeouts always fail),
 - raw `stdout` bytes (with optional, narrow masking of `measurement: <k> <n> s`
-  timing lines to `measurement: <k> ...`),
+  timing lines to `measurement: <k> ...` when comparing stock vs leap; when
+  comparing against upstream `.out.expected`, byte-size lines `measurement: <k>
+  <n> B` are also normalized while remaining exact between stock and leap),
 - raw `stderr` bytes, and
 - workspace file effects (created, modified, and deleted paths, types, symlink
   targets, and SHA-256 digests under the per-round run directory; file modes
@@ -36,6 +38,9 @@ LAUNCHER_MAGIC = b"LEAPEXE1"
 WARN_RE = re.compile(r"warning:.*using the launcher because (.+)")
 MEASUREMENT_LINE_RE = re.compile(
     rb"^(measurement: \S+ )(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)( s)(\r?\n)?$"
+)
+EXPECTED_MEASUREMENT_LINE_RE = re.compile(
+    rb"^(measurement: \S+ )(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?: s| B)(\r?\n)?$"
 )
 SUPPORTED_INIT_ENV_KEYS = (
     "LEAN_STACK_SIZE_KB",
@@ -65,16 +70,21 @@ def is_launcher(exe: Path) -> bool:
         return f.read(len(LAUNCHER_MAGIC)) == LAUNCHER_MAGIC
 
 
-def normalize_stdout_bytes(data: bytes, allow_measurement_lines: bool) -> tuple[bytes, int]:
-    """Compare raw stdout bytes, masking only `measurement: <name> <number> s` lines when enabled."""
+def normalize_stdout_bytes(
+    data: bytes,
+    allow_measurement_lines: bool,
+    for_expected: bool = False,
+) -> tuple[bytes, int]:
+    """Compare raw stdout bytes, masking only `measurement: <name> <number> s` lines (plus `B` for `.out.expected`)."""
     if not allow_measurement_lines:
         return data, 0
+    pat = EXPECTED_MEASUREMENT_LINE_RE if for_expected else MEASUREMENT_LINE_RE
     out: list[bytes] = []
     masked = 0
     for line in data.splitlines(keepends=True):
-        m = MEASUREMENT_LINE_RE.match(line)
+        m = pat.match(line)
         if m:
-            prefix, eol = m.group(1), m.group(3) or b""
+            prefix, eol = m.group(1), m.group(m.lastindex) if m.lastindex and m.group(m.lastindex) in (b"\n", b"\r\n") else b""
             out.append(prefix + b"..." + eol)
             masked += 1
         else:
@@ -207,6 +217,7 @@ def run_cmd(
     cwd: Path,
     env: dict[str, str],
     timeout: int = 300,
+    merge_stderr: bool = False,
 ) -> CmdResult:
     t0 = time.monotonic()
     try:
@@ -215,19 +226,19 @@ def run_cmd(
             cwd=cwd,
             env=env,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             timeout=timeout,
         )
         return CmdResult(
             rc=p.returncode,
             timed_out=False,
             stdout=p.stdout,
-            stderr=p.stderr,
+            stderr=b"" if merge_stderr else p.stderr,
             elapsed_s=time.monotonic() - t0,
         )
     except subprocess.TimeoutExpired as e:
         out = e.stdout if isinstance(e.stdout, bytes) else (e.stdout.encode("utf-8", "replace") if isinstance(e.stdout, str) else b"")
-        err = e.stderr if isinstance(e.stderr, bytes) else (e.stderr.encode("utf-8", "replace") if isinstance(e.stderr, str) else b"")
+        err = b"" if merge_stderr else (e.stderr if isinstance(e.stderr, bytes) else (e.stderr.encode("utf-8", "replace") if isinstance(e.stderr, str) else b""))
         return CmdResult(
             rc=None,
             timed_out=True,
@@ -320,6 +331,8 @@ def evaluate_rounds(
     allow_measurement_lines: bool,
     check_file_effects: bool,
     expected_out: bytes | None = None,
+    stock_merged_rounds: list[bytes | None] | None = None,
+    leap_merged_rounds: list[bytes | None] | None = None,
     mismatch_dir: Path | None = None,
     prog_name: str = "",
 ) -> dict[str, Any]:
@@ -350,8 +363,10 @@ def evaluate_rounds(
         f_ok = (s_delta == l_delta) if check_file_effects else True
 
         if expected_out is not None:
-            s_comb = s_norm + sr.stderr
-            l_comb = l_norm + lr.stderr
+            sm = stock_merged_rounds[idx] if stock_merged_rounds and idx < len(stock_merged_rounds) else None
+            lm = leap_merged_rounds[idx] if leap_merged_rounds and idx < len(leap_merged_rounds) else None
+            s_comb = normalize_stdout_bytes(sm if sm is not None else (sr.stdout + sr.stderr), allow_measurement_lines, for_expected=True)[0]
+            l_comb = normalize_stdout_bytes(lm if lm is not None else (lr.stdout + lr.stderr), allow_measurement_lines, for_expected=True)[0]
             exp_ok = (s_comb == expected_out) and (l_comb == expected_out)
         else:
             exp_ok = True
@@ -462,6 +477,7 @@ def eval_lake_exe(
     allow_measurement_lines: bool = False,
     check_file_effects: bool = True,
     expected_out_path: Path | None = None,
+    expected_out_bytes: bytes | None = None,
     oracle_cmd: list[str] | None = None,
     mismatch_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -507,11 +523,18 @@ def eval_lake_exe(
         shutil.rmtree(leap_dir, ignore_errors=True)
         return res
 
-    expected_out = expected_out_path.read_bytes() if expected_out_path and expected_out_path.is_file() else None
+    if expected_out_bytes is not None:
+        expected_out: bytes | None = expected_out_bytes
+    elif expected_out_path and expected_out_path.is_file():
+        expected_out = expected_out_path.read_bytes()
+    else:
+        expected_out = None
     run_dir = work_root / "run"
     run_home = work_root / "run_home"
     stock_rounds: list[tuple[CmdResult, dict[str, Any]]] = []
     leap_rounds: list[tuple[CmdResult, dict[str, Any]]] = []
+    stock_merged_rounds: list[bytes | None] = []
+    leap_merged_rounds: list[bytes | None] = []
     oracle_ok = True
     oracle_errors: list[str] = []
 
@@ -529,10 +552,22 @@ def eval_lake_exe(
             before = snapshot_tree(run_dir) if check_file_effects else {}
             rr = run_cmd([str(exe), *resolved_args], run_dir, shared_env, timeout=timeout)
             delta = diff_snapshots(before, snapshot_tree(run_dir)) if check_file_effects else {}
+            merged_out: bytes | None = None
+            if expected_out is not None and rr.stdout and rr.stderr and not rr.timed_out:
+                if run_home.exists():
+                    shutil.rmtree(run_home)
+                run_home.mkdir(parents=True)
+                stage_run_dir(src_dir, run_dir)
+                (run_dir / "lean-toolchain").write_text(toolchain + "\n")
+                mr = run_cmd([str(exe), *resolved_args], run_dir, shared_env, timeout=timeout, merge_stderr=True)
+                if not mr.timed_out:
+                    merged_out = mr.stdout
             if arm == "stock":
                 stock_rounds.append((rr, delta))
+                stock_merged_rounds.append(merged_out)
             else:
                 leap_rounds.append((rr, delta))
+                leap_merged_rounds.append(merged_out)
             if oracle_cmd:
                 out_file = work_root / f"{name}.{arm}.r{r}.stdout"
                 err_file = work_root / f"{name}.{arm}.r{r}.stderr"
@@ -566,6 +601,8 @@ def eval_lake_exe(
             allow_measurement_lines=allow_measurement_lines,
             check_file_effects=check_file_effects,
             expected_out=expected_out,
+            stock_merged_rounds=stock_merged_rounds,
+            leap_merged_rounds=leap_merged_rounds,
             mismatch_dir=mismatch_dir,
             prog_name=name,
         )
@@ -669,6 +706,8 @@ def run_lean_compile_dir(
             shutil.rmtree(proj)
         proj.mkdir(parents=True)
         shutil.copy2(lean_file, proj / "Main.lean")
+        if lean_file.name != "Main.lean":
+            shutil.copy2(lean_file, proj / lean_file.name)
         for companion in src_dir.glob(f"{lean_file.name}.*"):
             if companion.name.endswith((".init.sh", ".out.expected", ".do_interpret", ".no_interpret", ".no_interpret_test")):
                 continue
@@ -684,6 +723,14 @@ def run_lean_compile_dir(
         lakefile = 'name = "prog"\ndefaultTargets = ["prog"]\n\n[[lean_exe]]\nname = "prog"\nroot = "Main"\n'
         (proj / "lakefile.toml").write_text(lakefile)
         exp_path = src_dir / f"{lean_file.name}.out.expected"
+        out_ignored = (src_dir / f"{lean_file.name}.out.ignored").exists()
+        exp_bytes: bytes | None
+        if out_ignored:
+            exp_bytes = None
+        elif exp_path.is_file():
+            exp_bytes = exp_path.read_bytes()
+        else:
+            exp_bytes = b""
         print(f"[{suite_name}] {lean_file.name} ...", flush=True)
         r = eval_lake_exe(
             name=f"{suite_name}_{stem}",
@@ -702,7 +749,7 @@ def run_lean_compile_dir(
             timeout=args.timeout,
             rounds=args.rounds,
             allow_measurement_lines=allow_measurements,
-            expected_out_path=exp_path if exp_path.is_file() else None,
+            expected_out_bytes=exp_bytes,
             mismatch_dir=mismatch_dir,
         )
         r["suite"] = suite_name
