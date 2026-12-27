@@ -828,7 +828,7 @@ fn install_prefetched_artifact_timed(
     } else {
         let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: kernel_offset as u64, len: kernel_len as u64, hash: kernel_hash };
         let modules = meta.modules.as_ref().expect("the build's modules");
-        let native = cx.artifacts.native(k, modules);
+        let native = if is_zygote && defer_kernel { cx.artifacts.source(k, modules) } else { cx.artifacts.native(k, modules) };
         if is_zygote && defer_kernel {
             meta.kernel_deferred.push_back((native.index, at.clone(), from_user_cache));
         } else {
@@ -1070,7 +1070,7 @@ fn install_repack_only_artifact(
     } else {
         let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: kernel_offset as u64, len: kernel_len as u64, hash: kernel_hash };
         let modules = meta.modules.as_ref().expect("the build's modules");
-        let native = cx.artifacts.native(k, modules);
+        let native = if defer_kernel { cx.artifacts.source(k, modules) } else { cx.artifacts.native(k, modules) };
         if defer_kernel {
             meta.kernel_deferred.push_back((native.index, at.clone(), from_user_cache));
         } else {
@@ -2416,8 +2416,8 @@ impl<'a> Zygote<'a> {
         }
         // The sections that wait stay sources: a program's import takes them, and a kernel that starts again.
         for (index, at, from_user_cache) in self.cx.e.m.kernel_deferred.iter().cloned().collect::<Vec<_>>() {
-            let native = self.cx.artifacts.native(index as usize, self.cx.e.m.modules.as_ref().expect("the build's modules"));
-            self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at, from_user_cache));
+            let source = self.cx.artifacts.source(index as usize, self.cx.e.m.modules.as_ref().expect("the build's modules"));
+            self.cx.e.m.root_kernels.sources.imported.push((source, at, from_user_cache));
         }
     }
 

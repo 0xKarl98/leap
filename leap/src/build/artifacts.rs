@@ -496,6 +496,13 @@ impl Artifacts {
         self.native_with(k, partial_axioms, expose_all, expose_private_of)
     }
 
+    /// Module `k` as the sources of a root's kernel name it ([`crate::meta::realize`]): without the partial definitions that it sees
+    /// as axioms, which the sources have in one list.
+    pub(super) fn source(&self, k: usize, modules: &crate::modules::Modules) -> NativeModule {
+        let (expose_all, expose_private_of) = modules.body_visibility(k as u32);
+        self.native_with(k, Vec::new(), expose_all, expose_private_of)
+    }
+
     fn partial_axioms_for(&self, k: u32, modules: &crate::modules::Modules) -> Vec<(u32, WireName)> {
         if self.partial_axioms.is_empty() {
             return Vec::new();
