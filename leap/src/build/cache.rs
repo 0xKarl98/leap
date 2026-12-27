@@ -866,7 +866,17 @@ impl SnapshotFiles {
 const MAKER_MEMORY: u64 = 8 << 30;
 
 fn maker_slot_count() -> io::Result<u64> {
-    Ok((leap_sys::memory::total_memory() / MAKER_MEMORY).max(1))
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = fs::read_to_string("/proc/meminfo")?;
+        let total: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok()).expect("MemTotal");
+        Ok(((total << 10) / MAKER_MEMORY).max(1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok((leap_sys::memory::total_memory() / MAKER_MEMORY).max(1))
+    }
 }
 
 fn try_maker_slot(root: &Path) -> io::Result<Option<ExclusiveLock>> {
