@@ -6773,7 +6773,7 @@ call
 
 /// The references that the commands of `check` record in their `InfoTree`s (`findModuleRefs`, with each one's `parentDecl?`), of at
 /// least `commands` commands, are those of stock Lean 4.37. `types` is the module `Types`, which `check` can import.
-fn references_match_stock(fixture: &str, types: &str, check: &str, commands: usize) {
+fn references_match_stock(fixture: &'static str, types: &str, check: &str, commands: usize) {
     use std::process::Command;
 
     let fixture = Project::temporary(fixture);
