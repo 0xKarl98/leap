@@ -96,6 +96,16 @@ pub fn is_limit(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::EMFILE | libc::ENFILE))
 }
 
+/// How the program ends at a limit ([`unless_limit`]), given what to tell the user.
+pub static AT_LIMIT: OnceLock<fn(String) -> !> = OnceLock::new();
+
+/// The error `e` of opening or mapping a file, unless it is a limit ([`is_limit`]): that ends the program ([`AT_LIMIT`]), which
+/// would fare no better with another file.
+pub fn unless_limit(e: io::Error) -> io::Error {
+    if is_limit(&e) && let Some(end) = AT_LIMIT.get() { end(format!("{e}: {}", limit_advice(&e))) }
+    e
+}
+
 /// What to do about the error `e`, a limit ([`is_limit`]).
 pub fn limit_advice(e: &io::Error) -> String {
     match e.raw_os_error() {
@@ -176,6 +186,7 @@ impl<T: Copy> MapAllocation<T> {
                     0,
                 )
             };
+            if p == libc::MAP_FAILED { panic!("mapping a snapshot array: {}", unless_limit(io::Error::last_os_error())); }
             assert!(p == self.ptr as *mut libc::c_void, "mapping a snapshot array");
         }
         bytes / size_of::<T>()
@@ -243,14 +254,25 @@ fn map_read_only(file: &File, options: &memmap2::MmapOptions) -> io::Result<memm
     unsafe { options.map(file) }
 }
 
-/// Map an immutable file read-only: callers only pass files written atomically by rename and never mutated in place.
+/// Map an immutable file read-only: callers only pass files written atomically by rename and never mutated in place. A limit
+/// ends the program ([`unless_limit`]).
 pub fn map_immutable(file: &File) -> io::Result<memmap2::Mmap> {
+    try_map_immutable(file).map_err(unless_limit)
+}
+
+/// [`map_immutable`], for a caller that deals with a limit itself.
+pub fn try_map_immutable(file: &File) -> io::Result<memmap2::Mmap> {
     map_read_only(file, &memmap2::MmapOptions::new())
 }
 
 /// Map a byte range of an immutable file read-only from the host page it starts in, returning `(mmap, prefix)` where
-/// `&mmap[prefix..prefix + len]` is the requested slice.
+/// `&mmap[prefix..prefix + len]` is the requested slice. A limit ends the program ([`unless_limit`]).
 pub fn map_immutable_range(file: &File, offset: usize, len: usize) -> io::Result<(memmap2::Mmap, usize)> {
+    try_map_immutable_range(file, offset, len).map_err(unless_limit)
+}
+
+/// [`map_immutable_range`], for a caller that deals with a limit itself.
+pub fn try_map_immutable_range(file: &File, offset: usize, len: usize) -> io::Result<(memmap2::Mmap, usize)> {
     let prefix = offset % page_size();
     let aligned = offset - prefix;
     let mmap = map_read_only(file, memmap2::MmapOptions::new().offset(aligned as u64).len(prefix + len))?;

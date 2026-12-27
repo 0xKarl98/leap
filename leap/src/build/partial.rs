@@ -119,15 +119,10 @@ pub(crate) fn refused_all(artifacts: &[(Hash, Option<String>, String)]) -> ! {
     end(&failures)
 }
 
-/// The error `e` of opening or mapping the artifact `artifact`, of `module` when known, unless it is a limit of the process or the
-/// system ([`leap_sys::mmap::is_limit`]), which says nothing of the artifact: that ends the process as [`fatal`] does, with what to do
-/// about it, and the command that runs this build ends with that message. The artifact stays in the user's cache.
-pub(crate) fn unless_limit(e: std::io::Error, artifact: &Hash, module: Option<&str>) -> std::io::Error {
-    if !leap_sys::mmap::is_limit(&e) { return e; }
-    let artifact = crate::artifact::hex(artifact);
-    let of = module.map_or_else(|| format!("artifact {artifact}"), |m| format!("module {m} (artifact {artifact})"));
-    let cause = format!("{e}: {}", leap_sys::mmap::limit_advice(&e));
-    end(&[Failed { message: format!("{MESSAGE}{of} could not be loaded: {cause}"), artifact, module: module.map(str::to_owned), cause, refused: false, limit: true }])
+/// End the process at a limit of the process or the system ([`leap_sys::mmap::unless_limit`]), as [`fatal`] does: the command that runs
+/// this build ends with what `cause` tells the user. It says nothing of the artifact that was read, which stays in the user's cache.
+pub(crate) fn at_limit(cause: String) -> ! {
+    end(&[Failed { artifact: String::new(), module: None, message: format!("error: leap reached a limit of this system: {cause}"), cause, refused: false, limit: true }])
 }
 
 /// End the process on the cache failures `failures`, told and recorded as [`fatal`] says.
@@ -197,8 +192,7 @@ pub(crate) struct Failed {
     pub message: String,
     /// Whether the artifact cannot be used as it is ([`refused`]), rather than not be completed.
     pub refused: bool,
-    /// Whether the process or the system had no more of something ([`unless_limit`]): the artifact stays, and the build ends.
-    #[serde(default)]
+    /// Whether the process or the system had no more of something ([`at_limit`]): no artifact is meant, and the build ends.
     pub limit: bool,
 }
 
@@ -335,7 +329,7 @@ pub(crate) fn evictions(cache: &Path) -> u64 {
 /// Evict the artifacts of the failures recorded in `file` ([`take_failures`], [`evict`], [`forget`]) that `retried` does not hold yet,
 /// telling of each marked one with `tell`: whether any was evicted or settled, which `retried` then holds, so that
 /// running again makes progress; else the message of the last failure, which stands. Each artifact counts once, so that
-/// running again ends. A limit ([`unless_limit`]) stands at once, and nothing is evicted.
+/// running again ends. A limit ([`at_limit`]) stands at once, and nothing is evicted.
 pub(crate) fn evict_failed(file: &Path, retried: &mut std::collections::BTreeSet<String>, tell: impl FnMut(&str)) -> Result<(), Option<String>> {
     let failures = take_failures(file).map_err(|e| Some(format!("error: the leap cache: {e}")))?;
     evict_failures(&failures, retried, tell)
@@ -897,7 +891,8 @@ pub(crate) mod tests {
         let name = "build::partial::tests::a_limit_ends_the_build_and_evicts_nothing";
         let Some(stderr) = in_home(name, EXIT, &[], || {
             let (cache, hash) = user_cache_with_artifact();
-            assert_eq!(unless_limit(error(libc::ENOENT), &hash, None).raw_os_error(), Some(libc::ENOENT));
+            leap_sys::mmap::AT_LIMIT.set(at_limit).unwrap();
+            assert_eq!(leap_sys::mmap::unless_limit(error(libc::ENOENT)).raw_os_error(), Some(libc::ENOENT));
             // The failures as the command that runs the build reads them, beside one of another artifact.
             let file = cache.join("failures");
             report_failures_to(cache.join("message"), file.clone());
@@ -909,10 +904,9 @@ pub(crate) mod tests {
             assert!(is_whole(&crate::artifact::path(&cache.join("artifacts"), &hash), &hash));
             // Without a command to record it for, its message goes to standard error.
             *FAILURE_FILE_OF.lock().unwrap() = None;
-            unless_limit(error(libc::ENOMEM), &hash, Some("P"));
+            leap_sys::mmap::unless_limit(error(libc::ENOMEM));
         }) else { return };
-        let line = stderr.lines().find(|l| l.starts_with(MESSAGE)).unwrap_or_else(|| panic!("{stderr}"));
-        assert!(line.contains("module P (artifact ") && line.contains(" could not be loaded: ") && line.contains("no memory left"), "{line}");
+        assert!(stderr.lines().any(|l| l.starts_with("error: leap reached a limit of this system: ") && l.contains("no memory left")), "{stderr}");
     }
 
     /// The user's cache of the test's home, with the artifact `artifact` in its store.
@@ -1088,7 +1082,7 @@ pub(crate) mod tests {
             let link = crate::artifact::path(&set, &hash);
             std::fs::hard_link(&path, &link).unwrap();
             let failures = cache.join("evict");
-            let failed = Failed { artifact: crate::artifact::hex(&hash), module: Some("P".into()), cause: "offline".into(), message: "error: the leap cache: P".into(), refused: false };
+            let failed = Failed { artifact: crate::artifact::hex(&hash), module: Some("P".into()), cause: "offline".into(), message: "error: the leap cache: P".into(), refused: false, limit: false };
             record_failure(&failures, &failed).unwrap();
             record_failure(&failures, &failed).unwrap();
             let (mut told, mut retried) = (Vec::new(), std::collections::BTreeSet::new());
@@ -1123,7 +1117,7 @@ pub(crate) mod tests {
             let (path, elsewhere) = (crate::artifact::path(&cache.join("artifacts"), &hash), cache.join("elsewhere"));
             std::fs::rename(&path, &elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-            let failed = Failed { artifact: crate::artifact::hex(&hash), module: Some("P".into()), cause: "outside".into(), message: "error: the leap cache: P".into(), refused: true };
+            let failed = Failed { artifact: crate::artifact::hex(&hash), module: Some("P".into()), cause: "outside".into(), message: "error: the leap cache: P".into(), refused: true, limit: false };
             let (mut told, mut retried) = (Vec::new(), std::collections::BTreeSet::new());
             evict_failures(std::slice::from_ref(&failed), &mut retried, |l| told.push(l.to_string())).unwrap();
             assert!(told.len() == 1 && told[0].contains("cannot be used (outside): building it from source"), "{told:?}");
@@ -1161,7 +1155,7 @@ pub(crate) mod tests {
             std::fs::write(&path, &prefix[..prefix.len() - 1]).unwrap();
             for (_, at) in &sections[..2] {
                 let e = try_kernel_section(at).unwrap_err();
-                let failed = Failed { artifact: crate::artifact::hex(&e.artifact), module: None, cause: e.cause, message: "error".into(), refused: false };
+                let failed = Failed { artifact: crate::artifact::hex(&e.artifact), module: None, cause: e.cause, message: "error".into(), refused: false, limit: false };
                 evict_failures(&[failed], &mut Default::default(), |_| {}).unwrap();
                 assert!(!at.path.exists() && given_up(&cache).contains(&e.artifact));
             }

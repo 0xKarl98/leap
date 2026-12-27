@@ -1672,7 +1672,7 @@ fn link_artifacts(links: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let unreadable = super::par::map(links, |(from, _)| {
         let e = std::fs::File::open(from).err()?;
         let hash = crate::artifact::hash_of(from)?;
-        let e = super::partial::unless_limit(e, &hash, None);
+        let e = leap_sys::mmap::unless_limit(e);
         Some((hash, None, format!("{}: {e}", from.display())))
     });
     let unreadable: Vec<_> = unreadable.into_iter().flatten().collect();

@@ -920,7 +920,7 @@ fn map_const_slice(file: &std::fs::File, offset: usize, len: usize) -> std::io::
         return Ok(MappedSlice::Arena(bytes));
     }
     if let Some(kept) = leap_sys::mmap::Kept::place() {
-        match crate::artifact::map_immutable_range(file, offset, len) {
+        match leap_sys::mmap::try_map_immutable_range(file, offset, len) {
             Ok((mmap, prefix)) => {
                 let _ = mmap.advise(leap_sys::mmap::scattered_reads());
                 return Ok(MappedSlice::Mmap { mmap, prefix, len, _kept: kept });
@@ -1023,7 +1023,7 @@ pub struct MappedModule {
 /// end reads zeros or faults.
 fn map_constants(path: &Path, offset: usize, len: usize, artifact: &crate::artifact::Hash) -> Result<MappedConstants, String> {
     let fail = |e: String| format!("{}: the constants section of the dependency artifact: {e}", path.display());
-    let io = |e: std::io::Error| fail(crate::build::partial::unless_limit(e, artifact, None).to_string());
+    let io = |e: std::io::Error| fail(leap_sys::mmap::unless_limit(e).to_string());
     let file = std::fs::File::open(path).map_err(io)?;
     let file_len = file.metadata().map_err(io)?.len() as usize;
     let end = offset.checked_add(len).ok_or_else(|| fail("past memory".into()))?;

@@ -194,15 +194,6 @@ pub enum Error {
     Io(std::io::Error),
     Format(String),
 }
-impl Error {
-    /// This error, one of the system passed through `f`.
-    pub fn map_io(self, f: impl FnOnce(std::io::Error) -> std::io::Error) -> Self {
-        match self {
-            Error::Io(e) => Error::Io(f(e)),
-            Error::Format(s) => Error::Format(s),
-        }
-    }
-}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
@@ -346,7 +337,10 @@ fn keep_file_range(f: &File, offset: usize, size: usize, base: usize) -> Result<
             }
         }
     }
-    copy_file_range(f, offset, size)
+    copy_file_range(f, offset, size).map_err(|e| match e {
+        Error::Io(e) => leap_sys::mmap::unless_limit(e).into(),
+        e => e,
+    })
 }
 
 fn copy_file_range(f: &File, offset: usize, size: usize) -> Result<FileMap, Error> {
