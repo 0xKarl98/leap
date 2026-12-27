@@ -4653,13 +4653,13 @@ fn run_main_projects_covering_dependency_kernel_image() {
     }
     write("dep/Lib/A.lean", "module\npublic abbrev a := 42\n");
     write("App/Full.lean", &format!("{imports}public import Lib.A\npublic theorem full : a + z0 = 42 := rfl\n"));
-    write("Helper.lean", &format!("{plain_imports}def helperVal : Nat := z63 + 1\n"));
+    write("App/Helper.lean", &format!("{plain_imports}def helperVal : Nat := z63 + 1\n"));
     write("Main.lean", &format!("{plain_imports}def main : IO Unit := IO.println (z0 + z63)\n"));
     write(
         "MetaMain.lean",
-        "import Helper\nimport Lean\n\
+        "import App.Helper\nimport Lean\n\
 def main : IO Unit := do\n\
-  let env ← Lean.importModules #[{ module := `Helper }] {}\n\
+  let env ← Lean.importModules #[{ module := `App.Helper }] {}\n\
   IO.println s!\"{env.contains `helperVal} {env.contains `z63}\"\n",
     );
 
