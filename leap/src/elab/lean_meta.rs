@@ -4116,7 +4116,8 @@ impl<C: Core> Meta<C> {
         rt.elab().level_names = names;
         // The synthetic metavariables it left pending become the caller's, as in Lean's one term state.
         register_pending(rt, ran.out.borrow().pending()).map_err(tr)?;
-        handles::to_expr(&mut rt.host, term).map_err(tr)
+        let e = handles::to_expr(&mut rt.host, term).map_err(tr)?;
+        Ok(boundary::in_context(rt, e))
     }
 
     /// Render a string in a Lean frame with the supplied locals and metavariables.
@@ -4212,12 +4213,18 @@ pub(super) fn register_pending<C: Core>(rt: &mut Rt<MetaHost<C>>, pending: Ref<'
                 crate::elab::SynthKind::TypeClass { note }
             }
             PendingOutView::Coe(v) => {
+                let lctx = rt.elab().m.mdecl(id).lctx;
                 let expected = handles::to_expr(&mut rt.host, v.expected_type().erase())?;
+                let expected = rt.elab().m.fvars_in_context(lctx, expected);
                 let e = handles::to_expr(&mut rt.host, v.e().erase())?;
+                let e = rt.elab().m.fvars_in_context(lctx, e);
                 let header = v.header().get().map_or_else(String::new, |h| h.as_str().to_owned());
                 let f = match v.f().get() {
                     None => None,
-                    Some(f) => Some(handles::to_expr(&mut rt.host, f.erase())?),
+                    Some(f) => {
+                        let f = handles::to_expr(&mut rt.host, f.erase())?;
+                        Some(rt.elab().m.fvars_in_context(lctx, f))
+                    }
                 };
                 crate::elab::SynthKind::Coe { e, expected, header, f, calc: None }
             }
@@ -10300,7 +10307,8 @@ impl<C: Core> Elab<C> {
             let dec = handles::term(&mut rt.host, dec);
             lean_rt::calls::native_decide_proof(rt, spec, name, target, dec, lean_rt::typed::Erased)
         })?;
-        handles::to_expr(&mut rt.host, value.borrow().erase()).map_err(crate::meta::Ex::trap)
+        let e = handles::to_expr(&mut rt.host, value.borrow().erase()).map_err(crate::meta::Ex::trap)?;
+        Ok(rt.elab().m.fvars_in_context(lctx, e))
     }
 
     pub(super) fn omega_config(&mut self, cfg: &Stx, goals: &[u32]) -> R<super::omega_tac::OmegaConfig> {
