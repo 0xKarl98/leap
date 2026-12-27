@@ -9175,19 +9175,22 @@ fn verbose_builds_tell_lakes_lean_commands() {
     let commands = |name: &str, over_lake: bool| {
         let ws = root.join(format!("{name}-{over_lake}"));
         fs::create_dir_all(ws.join("Lib")).unwrap();
+        // Other sources for each, so that leap's cache has no builds of them.
+        let source = |file: &str, text: &str| fs::write(ws.join(file), format!("{text}-- {over_lake}\n")).unwrap();
         fs::write(ws.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
         fs::write(ws.join("lakefile.toml"), "name = \"proj\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n\
             moreLeanArgs = [\"-DmaxRecDepth=600\"]\n[[require]]\nname = \"dep\"\npath = \"dep\"\n").unwrap();
         fs::create_dir_all(ws.join("dep/Dep")).unwrap();
         fs::write(ws.join("dep/lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
-        fs::write(ws.join("dep/Dep/Quiet.lean"), "def quiet := 1\n").unwrap();
-        fs::write(ws.join("dep/Dep.lean"), "import Dep.Quiet\ndef dep := quiet\n").unwrap();
-        fs::write(ws.join("Lib/Basic.lean"), "import Dep\ndef value := dep + 6\ntheorem later : value = 7 := sorry\n").unwrap();
+        source("dep/Dep/Quiet.lean", "def quiet := 1\n");
+        source("dep/Dep.lean", "import Dep.Quiet\ndef dep := quiet\n");
+        source("Lib/Basic.lean", "import Dep\ndef value := dep + 6\ntheorem later : value = 7 := sorry\n");
         // More modules than leap takes over one by one from an earlier build of the project.
-        for i in 0..20 { fs::write(ws.join(format!("Lib/Plain{i}.lean")), format!("def plain{i} := {i}\n")).unwrap(); }
+        for i in 0..20 { source(&format!("Lib/Plain{i}.lean"), &format!("def plain{i} := {i}\n")); }
         let imports: String = (0..20).map(|i| format!("import Lib.Plain{i}\n")).collect();
-        let write_root = |value: &str| fs::write(ws.join("Lib.lean"), format!("import Lib.Basic\n{imports}#eval {value}\n")).unwrap();
+        let write_root = |value: &str| source("Lib.lean", &format!("import Lib.Basic\n{imports}#eval {value}\n"));
         write_root("value");
+        let converted = std::cell::Cell::new(0);
         let build_with = |own: bool, args: &[&str]| {
             let mut command = if own {
                 let mut leap = Command::new(&leap);
@@ -9207,6 +9210,7 @@ fn verbose_builds_tell_lakes_lean_commands() {
                 if let Some((icon, rest)) = line.split_once(" [") {
                     let row = rest.split_once("] ").map_or(rest, |(_, row)| row).split(" (").next().unwrap();
                     // leap's words for Lake's builds that it takes over.
+                    converted.set(converted.get() + usize::from(row.starts_with("Converted ")));
                     let row = &row.replace("Converted ", "Replayed ").replace("Converting ", "Replaying ");
                     module = ["Built ", "Replayed ", "Building ", "Replaying "].iter().any(|verb| row.starts_with(verb)) && !row.contains(':');
                     if module { jobs.push(format!("{icon} {row}")); }
@@ -9223,6 +9227,7 @@ fn verbose_builds_tell_lakes_lean_commands() {
         if over_lake { build_with(false, &[]); }
         let build = |args: &[&str]| build_with(name == "leap", args);
         let fresh = build(&["-v"]);
+        assert_eq!(converted.get() > 20, name == "leap" && over_lake, "{} converted", converted.get());
         let runs = [build(&["-v"]), build(&["--log-level=trace"]), build(&[]), build(&["--fail-level=trace"]), build(&["--fail-level=info"]), build(&["--wfail"])];
         // The rest is replayed when the root alone has changed.
         let changed = ["-v", "--log-level=trace", "--fail-level=trace"].iter().enumerate().map(|(i, arg)| {
