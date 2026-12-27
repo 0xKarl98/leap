@@ -2507,3 +2507,14 @@ fn pending_typeclass_mvars_sync_across_elab_term_matches_stock() {
         ("AeneasMeta", include_str!("../fixtures/pending_typeclass_mvars_user.lean")),
     ]);
 }
+
+/// Nested commands (`variable ... in cmd`, macro-expanded command sequences, and their forwarded
+/// forms under `#guard_msgs`) discard scratch metavariables before the next sibling runs so
+/// `MetavarContext.mvarCounter` matches stock Lean (#1170).
+#[test]
+fn nested_command_mvar_reset_matches_stock() {
+    check_project(&[(
+        "Aeneas",
+        include_str!("../fixtures/nested_command_mvar_reset.lean"),
+    )]);
+}

@@ -348,8 +348,20 @@ impl<C: Core> Elab<C> {
     /// Lean caller can immediately refer to their declarations, in the enclosing command's scope.
     pub(super) fn elab_nested_command(&mut self, stx: &Stx) -> R<()> {
         let info_start = self.info.trees.len();
+        let (mvars, lmvars) = (self.m.num_mvars(), self.m.num_lmvars());
         let result = self.with_nested_command_handlers(|me| me.elab_command(stx));
         self.complete_command_info(info_start, &stx.to_syntax());
+        // Discard scratch terms and metavariables left by a nested command so later siblings
+        // (e.g. `variable ... in cmd`, or a macro-expanded command sequence) start from a clean
+        // `Meta` state, matching `enter_top_level_command`.
+        let needs_reset = self.m.num_mvars() != mvars
+            || self.m.num_lmvars() != lmvars
+            || (!super::lean_meta::in_forwarded_command::<C>() && (self.m.num_mvars() > 0 || self.m.num_lmvars() > 0))
+            || self.m.lctx() != crate::meta::Ctx(0)
+            || !self.pending.is_empty();
+        if needs_reset {
+            self.reset();
+        }
         result
     }
 
