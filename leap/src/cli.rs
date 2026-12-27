@@ -8464,7 +8464,7 @@ impl Workspace {
         &self,
         plan: &Plan,
         dep_match: &DependencySetMatch,
-        native_keys: &std::collections::HashMap<String, String>,
+        native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
         roots: &[String],
         leap_only: bool,
     ) -> rustc_hash::FxHashMap<String, crate::artifact::Hash> {
@@ -8475,7 +8475,7 @@ impl Workspace {
         &self,
         plan: &Plan,
         dep_match: &DependencySetMatch,
-        native_keys: &std::collections::HashMap<String, String>,
+        native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
         roots: &[String],
         leap_only: bool,
         open_cache: impl FnOnce() -> crate::build::user_cache::UserCache,
