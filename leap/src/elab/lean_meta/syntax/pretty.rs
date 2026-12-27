@@ -171,7 +171,12 @@ fn is_standard_kind_entry(
             _ => None,
         };
         if let Some(base) = expected {
-            return super::is_name_path(decl, &[b"Lean", b"Parser", base, suffix]);
+            let ns = if suffix == b"parenthesizer" {
+                b"Parenthesizer".as_slice()
+            } else {
+                b"Formatter".as_slice()
+            };
+            return super::is_name_path(decl, &[b"Lean", b"PrettyPrinter", ns, base, suffix]);
         }
     }
     // `Lean.Doc.Parser.document` has a hand-written `@[builtin_formatter]`.
