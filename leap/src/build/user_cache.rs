@@ -3709,8 +3709,8 @@ mod tests {
         let key = [20u8; 32];
         let key_changed_import = [21u8; 32];
         let reads = FileReads {
-            files: vec![ObservedRead::File { path: inc_file.clone(), hash: *blake3::hash(b"v1").as_bytes() }],
-            linter_files: vec![ObservedRead::File { path: linter_file.clone(), hash: *blake3::hash(b"l1").as_bytes() }],
+            files: vec![abs_read(inc_file.clone())],
+            linter_files: vec![abs_read(linter_file.clone())],
             untracked: false,
             path_observed: true,
             dynamic_imports: Some(vec!["Dep.Dyn".to_owned()]),
