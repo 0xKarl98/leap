@@ -11283,7 +11283,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn imported_private_in_public(&mut self) -> bool {
         let mut meta = Meta::enter(self).expect("a module file's options");
         let options = options::imported(&mut meta.rt).unwrap_or_else(|Trap(t)| panic!("the header's options: {t}"));
-        options::bool_in(options.borrow(), Obj::<lean::Name>::of_str("backward.privateInPublic").borrow(), false)
+        options::bool_in(options.borrow(), Obj::<lean_rt::views::Name>::of_str("backward.privateInPublic").borrow(), false)
     }
 
     /// `eqnOptionsExt`'s entries for `decl` in the current module's Lean environment: the equation-affecting options
