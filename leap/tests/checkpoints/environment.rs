@@ -210,6 +210,12 @@ fn a_tasks_metavariables_keep_their_identity_when_restored() {
     check_project(&[("CompPoly", include_str!("../fixtures/task_mvar_restore.lean"))]);
 }
 
+/// A command that goes back to a state inside a section it closed has that section's local instances again.
+#[test]
+fn a_restored_state_has_its_sections_local_instances() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/state_restored_across_sections.lean"))]);
+}
+
 /// A background task that ends while a later definition is elaborated drops none of that definition's helpers.
 #[test]
 fn a_task_that_ends_in_a_later_definition_leaves_its_helpers() {

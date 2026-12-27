@@ -458,8 +458,8 @@ pub struct MetaHost<C: Core> {
     open_decls_cache: Option<(std::sync::Arc<Vec<crate::elab::OpenDecl>>, Obj<lean_rt::view::List<lean_rt::views::OpenDecl>>)>,
     /// Cached enclosing scopes, outermost first: `(OuterScope::id, header, Lean CommandScope, Lean List CommandScope ending at this scope)`.
     outer_scopes: Vec<scopes::OuterList>,
-    /// The native scopes of the command states that Lean code has run commands on.
-    state_scopes: Vec<scopes::StateScopes>,
+    /// The scopes of the running top-level command (`scopes::Opened`).
+    opened: scopes::Opened,
     /// The last top-level command syntax converted to Lean, reused between a builtin command and its frontend linters.
     last_cmd_stx: Option<(crate::syntax::Syntax, Obj<lean_rt::views::Syntax>)>,
     scope_frame: Option<scopes::CommandFrame>,
@@ -3131,7 +3131,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         section_vars: None,
         open_decls_cache: None,
         outer_scopes: Vec::new(),
-        state_scopes: Vec::new(),
+        opened: Default::default(),
         last_cmd_stx: None,
         scope_frame: None,
         macro_methods: Obj::scalar(0),
@@ -4056,7 +4056,8 @@ impl<C: Core> Meta<C> {
         };
         let failed = |rt: &mut Rt<MetaHost<C>>, scope_frame: scopes::CommandFrame, error: String| -> Result<Option<T>, String> {
             rt.host.applied_parser_effects.truncate(applied_before);
-            scope_frame.restore(rt.elab());
+            scope_frame.restore(rt, env0_root.ref_handle());
+            scopes::end_command(rt);
             drop(rt, env0_root.ref_handle())?;
             Err(error)
         };
@@ -4078,7 +4079,8 @@ impl<C: Core> Meta<C> {
         };
         let Some(t) = out.borrow().get() else {
             rt.host.applied_parser_effects.truncate(applied_before);
-            scope_frame.restore(rt.elab());
+            scope_frame.restore(rt, env0_root.ref_handle());
+            scopes::end_command(rt);
             drop(rt, env0_root.ref_handle())?;
             return Ok(None);
         };
@@ -4092,21 +4094,23 @@ impl<C: Core> Meta<C> {
         // The scopes the command changed are the native elaborator's from now on (a command Lean code runs, or
         // `modifyScope`, opened, closed or changed them).
         match scopes.get() {
-            None => scope_frame.restore(rt.elab()),
+            None => scope_frame.restore(rt, env1),
             Some(scopes) => {
-                scopes::enter_final(rt, scopes);
+                scopes::keep(rt);
                 let applied = scopes::set_native(rt, scopes).map_err(tr).and_then(|r| r.map_err(|e| format!("{e:?}")));
                 if let Err(error) = applied {
                     return failed(rt, scope_frame, error);
                 }
+                scopes::follow(rt, env1);
                 // A command of the file's: the scopes it leaves are the parser's. Commands Lean code runs leave
                 // theirs to their caller.
                 if rt.host.forward_depth == 0 {
-                    rt.elab().follow_lean_scopes();
+                    let seen: FxHashMap<_, _> = env::layers_seen_by(rt, env1).into_iter().flatten().collect();
+                    rt.elab().follow_lean_scopes(&|layer| seen.get(&layer).copied());
                 }
             }
         }
-        scopes::drop_ended_states(rt);
+        scopes::end_command(rt);
         // The info trees the command recorded, the native elaborator's where it ran the code.
         let trees = info::lean_trees(trees);
         rt.elab().push_lean_info_trees(trees);
@@ -4905,6 +4909,13 @@ fn forget_dropped<C: Core>(rt: &mut Rt<MetaHost<C>>, dropped: Vec<Name>) -> Resu
         e.module_matchers.extract_from(0, |a| a.name == n).for_each(drop);
     }
     Ok(())
+}
+
+/// A command of the file ended: its scopes are those of the environment it leaves (`scopes::end_with_environment`).
+pub(crate) fn end_scopes<C: Core>(elab: &mut Elab<C>) {
+    if !elab.environment_scopes.differs() || !Meta::<C>::loaded() { return; }
+    let Some(mut meta) = Meta::enter(elab) else { return };
+    scopes::end_with_environment(&mut meta.rt);
 }
 
 /// The records of the layers Lean code entered native work in so far are the module's (`Elab::take_effects`).

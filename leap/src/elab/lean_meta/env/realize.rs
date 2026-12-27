@@ -179,7 +179,7 @@ pub(super) struct Selection {
     added_at: BoundConstants,
     main_module: Option<ModuleId>,
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
-    scope_log: Shared<Vec<ScopeOp>>,
+    scope_log: Shared<Vec<super::LoggedScopeOp>>,
     scope_seen: Shared<FxHashMap<usize, usize>>,
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
@@ -1249,7 +1249,10 @@ fn retag_exts<C: Core>(rt: &mut Rt<H<C>>, exts: Ref<'_>, from_id: usize, to_id: 
     } else if v > 0 && v & FROZEN == 0 && rt.host.exts.version_scopes[v - 1] == from_id {
         let states = rt.host.exts.versions[v - 1].clone();
         let marks = rt.host.exts.version_records[v - 1].clone();
-        Ok(rt.host.exts.push_marked_version(states, to_id, marks))
+        let changes = rt.host.exts.scope_changes(v);
+        let version = rt.host.exts.push_marked_version(states, to_id, marks);
+        rt.host.exts.set_scope_changes(&version, changes);
+        Ok(version)
     } else {
         Ok(exts.to_owned())
     }

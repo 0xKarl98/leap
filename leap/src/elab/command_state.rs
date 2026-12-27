@@ -182,6 +182,8 @@ pub struct CommandRoots {
     pub scope: Shared<Scope>,
     /// The enclosing scopes, outermost first.
     pub scopes: Shared<Vec<command::OuterScope>>,
+    /// What the outermost scope is (`OuterScope::opening`): 0 for that of the file.
+    pub outermost_opening: u64,
     /// The namespaces this file registered, layered so discarded Lean environments drop theirs.
     pub file_namespaces: LayeredNameSet,
     /// The number of top-level commands of the file entered so far (the end of input counts as one).
@@ -529,7 +531,7 @@ mod tests {
         let live = &mut elab.command;
         live.scope.ns = outer;
         let saved = live.scope.clone();
-        live.scopes.push(command::OuterScope { id: 1, header: inner, saved, local_attrs_from: None });
+        live.scopes.push(command::OuterScope { id: 1, opening: 1, header: inner, saved, local_attrs_from: None });
         live.scope.ns = inner;
         live.decl_refs.insert(decl, site(12));
         live.marked_meta.insert(decl);

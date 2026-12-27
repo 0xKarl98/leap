@@ -753,7 +753,7 @@ pub(super) type ExtensionStates = im::HashMap<usize, State, rustc_hash::FxBuildH
 pub(super) struct BuiltStateStamp {
     base: ExtensionStates,
     version: ExtensionStates,
-    scope_log: crate::shared::Identity<Vec<ScopeOp>>,
+    scope_log: crate::shared::Identity<Vec<LoggedScopeOp>>,
     applied: crate::shared::Identity<realize::Applied>,
     record_revision: usize,
     import_states_len: usize,
@@ -1525,6 +1525,13 @@ pub struct Exts {
     /// non-record-taking extensions read `import_state` instead of leaking later commands' live `base` states.
     frozen_lsp_versions: FxHashSet<usize>,
     version_scopes: Vec<usize>,
+    /// The scopes that Lean code opened and closed itself in each version's environment, which a version made of another
+    /// has too ([`scope_changes`]).
+    version_changes: Vec<ScopeChanges>,
+    /// The same of the module's own states (version 0), which the end of the command takes (`scopes::end_with_environment`).
+    module_changes: ScopeChanges,
+    /// The extension whose states tell when Lean code opens a scope ([`note_scope_change`]).
+    scope_witness: Option<usize>,
     /// The record-log revisions each version's states hold the module's records through (`sync_version`).
     version_records: Vec<Marks>,
     /// Each extension's `PersistentEnvExtension` and name when its states take the module's records (`decoded`), by
@@ -1590,7 +1597,7 @@ pub struct Exts {
     diagnostic_env: Option<DiagnosticEnvironment>,
     /// The current module's scope changes in order (`section`, `namespace`, `end`, `open`, `in`), and how many of
     /// them each scoped extension's state has had applied: a state takes them when it is read.
-    scope_log: Shared<Vec<ScopeOp>>,
+    scope_log: Shared<Vec<LoggedScopeOp>>,
     scope_seen: Shared<FxHashMap<usize, usize>>,
     /// Each extension's state with the scope changes it lacked, as the last deferred diagnostic that pinned the
     /// extension took it (`caught_up_pins`), with what it was made from. A native backtracking point restores the
@@ -2156,15 +2163,37 @@ impl Exts {
         let index = if let Some(index) = self.free_versions.pop() {
             self.versions[index - 1] = states;
             self.version_scopes[index - 1] = scope;
+            self.version_changes[index - 1] = Default::default();
             self.version_records[index - 1] = records;
             index
         } else {
             self.versions.push(states);
             self.version_scopes.push(scope);
+            self.version_changes.push(Default::default());
             self.version_records.push(records);
             self.versions.len()
         };
         self.version_object(index)
+    }
+
+    /// A version of `states`, made of those of version `from`: Lean code's scopes there are its own too.
+    fn push_version_of(&mut self, from: usize, states: ExtensionStates, scope: usize) -> Obj {
+        let changes = self.scope_changes(from);
+        let version = self.push_version(states, scope);
+        self.set_scope_changes(&version, changes);
+        version
+    }
+
+    fn scope_changes(&self, version: usize) -> ScopeChanges {
+        if version & realize::FROZEN != 0 { return None; }
+        if version == 0 { return self.module_changes.clone(); }
+        self.version_changes[version - 1].clone()
+    }
+
+    fn set_scope_changes(&mut self, version: &Obj, changes: ScopeChanges) {
+        if changes.is_none() { return; }
+        let index = exts_version(version.borrow()).expect("a new version");
+        self.version_changes[index - 1] = changes;
     }
 
     /// Release state maps after the last environment referencing them dies, including nested environments.
@@ -2641,7 +2670,7 @@ struct PinnedCatchUp {
     applied: Option<usize>,
     records: super::RecordKey,
     seen: usize,
-    scope_log: Shared<Vec<ScopeOp>>,
+    scope_log: Shared<Vec<LoggedScopeOp>>,
     caught_up: State,
     /// `caught_up` with the module's records it lacked, through a revision, as the last version that held it took
     /// them (`sync_version`): the diagnostics that pin it take them once.
@@ -3676,7 +3705,7 @@ pub(super) fn completed_environment<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, e
     }
     if !changed { return Ok(env.get().to_owned()); }
     let scope = realize::extension_scope(rt, v);
-    let exts = rt.host.exts.push_version(states, scope);
+    let exts = rt.host.exts.push_version_of(v, states, scope);
     let base = env.get().field(0);
     let kernel = replace_field(base.field(0), 3, exts);
     Ok(replace_field(env.get(), 0, replace_field(base, 0, kernel)))
@@ -4526,14 +4555,12 @@ struct Forwarded {
     start: ForwardedStart,
 }
 
-/// The module's extension states before a command Lean code elaborates natively, with the scope changes they had
-/// applied (the length of the scope log then, and how much of it each state had applied) and the states before the
-/// record layers they had taken up.
+/// The module's extension states before a command Lean code elaborates natively, with how much of the scope log each had
+/// applied and the states before the record layers they had taken up.
 pub struct ForwardedStart {
     base: ExtensionStates,
     applied: Shared<realize::Applied>,
     carried: Shared<rustc_hash::FxHashSet<usize>>,
-    scope_log: usize,
     scope_seen: Shared<FxHashMap<usize, usize>>,
     layered_bases: Shared<FxHashMap<usize, (State, usize, usize)>>,
 }
@@ -4541,8 +4568,7 @@ pub struct ForwardedStart {
 pub fn forwarded_start<C: Core>(rt: &Rt<H<C>>) -> ForwardedStart {
     let exts = &rt.host.exts;
     ForwardedStart { base: exts.base.clone(), applied: exts.applied.clone(), carried: exts.carried.clone(),
-        scope_log: exts.scope_log.len(), scope_seen: exts.scope_seen.clone(),
-        layered_bases: exts.layered_bases.clone() }
+        scope_seen: exts.scope_seen.clone(), layered_bases: exts.layered_bases.clone() }
 }
 
 /// How many commands Lean code elaborated natively in the running Lean commands.
@@ -4552,8 +4578,9 @@ pub fn forwarded_mark<C: Core>(rt: &Rt<H<C>>) -> usize {
 
 /// A Lean command that started at `mark` ends with environment `env` (borrowed): the module's extension states go
 /// back to those before the first command Lean code elaborated natively in it that `env` does not see (it went back
-/// to an earlier environment: `withoutModifyingEnv`, a docstring's examples), and so do the scope changes, which
-/// Lean's scoped extensions keep in the environment (`activateScoped` of an `open` the command elaborated).
+/// to an earlier environment: `withoutModifyingEnv`, a docstring's examples). They take the scope changes that `env` has
+/// again when next read: Lean's scoped extensions keep them in the environment (`activateScoped` of an `open` the command
+/// elaborated).
 pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
     let seen = env.epoch();
     let exts = &mut rt.host.exts;
@@ -4563,9 +4590,8 @@ pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
         exts.base = start.base;
         exts.applied = start.applied;
         exts.carried = start.carried;
-        if exts.scope_log.len() > start.scope_log {
-            exts.scope_log.truncate(start.scope_log);
-        }
+        let kept: FxHashMap<RecordLayer, bool> = exts.record_layers.bound.iter().map(|b| (b.layer, exts.sees_epoch(seen, b.epoch))).collect();
+        select_scope_ops(exts, &|layer| kept.get(&layer).copied());
         exts.scope_seen = start.scope_seen;
         // A state saved before a layer the command's work took up has that work's scope changes and records.
         exts.layered_bases = start.layered_bases;
@@ -4648,6 +4674,13 @@ pub(super) fn select_record_layers<C: Core>(rt: &mut Rt<H<C>>, seen: usize, scop
     changed
 }
 
+/// Which record layers the environment `env` sees; none for one that is not the engine's.
+pub(super) fn layers_seen_by<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> Option<Vec<(RecordLayer, bool)>> {
+    let env = Env::of(env).ok().filter(|env| env.engine())?;
+    let exts = &rt.host.exts;
+    Some(exts.record_layers.bound.iter().map(|b| (b.layer, exts.epochs.sees(env.epoch(), b.epoch))).collect())
+}
+
 /// Which record layers are visible.
 pub(super) fn record_layer_visibility<C: Core>(rt: &Rt<H<C>>) -> Vec<(RecordLayer, bool)> {
     rt.host.exts.record_layers.bound.iter().map(|b| (b.layer, b.visible)).collect()
@@ -4666,10 +4699,14 @@ pub(super) fn reselect_record_layers<C: Core>(rt: &mut Rt<H<C>>, visibility: &[(
     changed
 }
 
-/// Rewind module extension states that have passed records whose layer selection changed.
-pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, removed: &[std::sync::Arc<super::Logged>], resumed: &[std::sync::Arc<super::Logged>]) {
-    if removed.is_empty() && resumed.is_empty() { return; }
-    for c in rt.host.exts.pinned_catch_ups.values_mut() { c.with_records = None; }
+/// Rewind module extension states that have passed records, or scope changes from `first_scope_op` on, whose layer selection
+/// changed.
+pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, removed: &[std::sync::Arc<super::Logged>], resumed: &[std::sync::Arc<super::Logged>],
+    first_scope_op: Option<usize>) {
+    if removed.is_empty() && resumed.is_empty() && first_scope_op.is_none() { return; }
+    if !removed.is_empty() || !resumed.is_empty() {
+        for c in rt.host.exts.pinned_catch_ups.values_mut() { c.with_records = None; }
+    }
     let exts = &mut rt.host.exts;
     if exts.layered_bases.is_empty() { return; }
     // A state can have passed a suspended record without ever encoding it.
@@ -4687,12 +4724,11 @@ pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, removed: &[std:
     let restored: Vec<_> = exts.layered_bases.iter()
         .filter(|(i, _)| exts.applied.get(i).is_some_and(|(p, taken)| {
             earliest_resumed.is_some_and(|id| id <= *taken) || names.contains(&name_key(p.ref_handle().field(1)))
-        }))
+        }) || first_scope_op.is_some_and(|first| exts.scope_seen.get(i).is_some_and(|&seen| seen > first)))
         .map(|(&i, (s, n, seen))| (i, s.clone(), *n, *seen)).collect();
     if restored.is_empty() { return; }
     for (i, s, n, seen) in restored {
-        let p = exts.applied.get(&i).expect("an extension taking the module's records").0.clone();
-        exts.applied.insert(i, (p, n));
+        if let Some((p, _)) = exts.applied.get(&i).cloned() { exts.applied.insert(i, (p, n)); }
         exts.base.insert(i, s);
         exts.scope_seen.insert(i, seen);
     }
@@ -8409,7 +8445,7 @@ impl CheckedChanges {
             states.insert(i, State::of(values[slot].borrow()));
         }
         let scope = realize::extension_scope(rt, v);
-        let extension = rt.host.exts.push_version(states, scope);
+        let extension = rt.host.exts.push_version_of(v, states, scope);
         let after = with_env_kernel(&mut rt.host.exts, rt.tasks.owner_id(), before.ref_handle(), |kernel| {
             replace_field(kernel, 3, extension)
         });
@@ -8931,7 +8967,7 @@ fn restore_local_exts_mark<C: Core>(rt: &mut Rt<H<C>>, mark: LocalExtsMark, labe
                 }
             }
             let scope = realize::extension_scope(rt, from);
-            rt.host.exts.forwarded_exts = Some(State::from(rt.host.exts.push_version(states, scope)));
+            rt.host.exts.forwarded_exts = Some(State::from(rt.host.exts.push_version_of(from, states, scope)));
             any_changed = true;
         }
     }
@@ -9055,7 +9091,7 @@ impl<C: Core> crate::elab::Elab<C> {
         if !super::Meta::<C>::loaded() { return Ok(()); }
         let Some(mut meta) = super::Meta::enter(self) else { return Ok(()) };
         let rt = &mut meta.rt;
-        let open = rt.host.exts.scope_log[mark..].iter().fold(0usize, |open, op| match op {
+        let open = visible_scope_ops(&rt.host.exts.scope_log[mark..]).fold(0usize, |open, op| match op {
             ScopeOp::Push => open + 1,
             ScopeOp::Pop => open.saturating_sub(1),
             ScopeOp::Activate(_) | ScopeOp::DelimitsLocal(_) => open,
@@ -12468,6 +12504,7 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.pinned_catch_ups.clear();
     rt.host.exts.scope_log.clear();
     rt.host.exts.scope_seen.clear();
+    rt.host.exts.module_changes = None;
     rt.host.exts.base.clear();
     rt.host.exts.not_regular_init_key = None;
     rt.host.exts.not_regular_init.clear();
@@ -12509,10 +12546,11 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
             states.insert(*i, rt.host.exts.versions[v - 1][i].clone());
         }
         let scope = realize::extension_scope(rt, from);
-        rt.host.exts.forwarded_exts = Some(State::from(rt.host.exts.push_version(states, scope)));
+        rt.host.exts.forwarded_exts = Some(State::from(rt.host.exts.push_version_of(from, states, scope)));
         rt.host.exts.clear_envs();
         return Ok(());
     }
+    rt.host.exts.module_changes = rt.host.exts.scope_changes(v);
     for &i in idxs {
         let s = rt.host.exts.versions[v - 1][&i].clone();
         install_state(rt, i, s, "carry")?;
@@ -12536,7 +12574,8 @@ pub fn scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) -> R<()> {
     if rt.host.exts.forwarded_exts.is_some() {
         apply_forwarded_scope_op(rt, op)?;
     }
-    rt.host.exts.scope_log.push(op);
+    let layer = rt.elab().effects.entries.layer;
+    rt.host.exts.scope_log.push(LoggedScopeOp { op, layer, visible: true });
     Ok(())
 }
 
@@ -12585,11 +12624,15 @@ fn apply_forwarded_scope_op<C: Core>(rt: &mut Rt<H<C>>, op: ScopeOp) -> R<()> {
     }
     let ops = encode_scope_ops(rt, &[op]);
     let module = rt.elab().module;
+    let lean = rt.host.exts.scope_changes(from);
     let mut env = environment(rt, module)?.into_obj();
     for ext in scoped {
         env = lean_rt::calls::scope_ops(rt, env, ext, ops.borrow())?;
     }
     let next = State::of(Env::of(env.borrow())?.exts());
+    // The scope is the native command's own (`EnvironmentScopes`), not one that Lean code opened or closed.
+    let version = exts_version(next.ref_handle())?;
+    rt.host.exts.version_changes[version - 1] = lean;
     rt.host.exts.forwarded_exts = Some(next);
     rt.host.exts.clear_envs();
     Ok(())
@@ -12603,17 +12646,35 @@ fn scope_catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     if seen == n {
         return Ok(s);
     }
-    let pending = pending_scope_ops(&rt.host.exts.scope_log[seen..]);
-    rt.host.exts.scope_seen.insert(i, n);
+    let Some(ext_state) = scoped_ext(rt, i)? else {
+        rt.host.exts.scope_seen.insert(i, n);
+        return Ok(s);
+    };
+    let exts = &mut rt.host.exts;
+    // The state before the first scope change of a layer Lean code can still drop, as `catch_up` keeps it for records.
+    if !exts.layered_bases.contains_key(&i) && exts.scope_log[seen..].iter().any(|logged| logged.layer > exts.settled_record_layer) {
+        let taken = exts.applied.get(&i).map_or(0, |&(_, taken)| taken);
+        exts.layered_bases.insert(i, (s.clone(), taken, seen));
+    }
+    let pending = pending_scope_ops(visible_scope_ops(&exts.scope_log[seen..]));
+    exts.scope_seen.insert(i, n);
     if pending.is_empty() {
         return Ok(s);
     }
-    let Some(ext_state) = scoped_ext(rt, i)? else { return Ok(s) };
     let ext = ext_state.ref_handle().downcast::<lean::ScopedEnvExtension<Any, Any, Any>>().map_err(Trap)?.to_owned();
     let ops = encode_scope_ops(rt, &pending);
     let module = rt.elab().module;
-    let env_root = environment(rt, module)?;
-    let env1 = lean_rt::calls::scope_ops(rt, env_root.into_obj(), ext, ops.borrow())?;
+    let mut env = environment(rt, module)?.into_obj();
+    if rt.host.exts.forwarded_exts.is_some() {
+        // The module's own states, not those of the Lean caller that a command runs for.
+        let own = rt.host.exts.version_object(0);
+        env = with_env_kernel(&mut rt.host.exts, rt.tasks.owner_id(), env.borrow(), |kernel| replace_field(kernel, 3, own));
+    }
+    // Of the environment that is selected now, whatever the module's present one sees.
+    let live_reads = std::mem::replace(&mut rt.host.exts.live_reads, true);
+    let env1 = lean_rt::calls::scope_ops(rt, env, ext, ops.borrow());
+    rt.host.exts.live_reads = live_reads;
+    let env1 = env1?;
     let v = exts_version(Env::of(env1.borrow()).map(|e| e.exts())?)?;
     if v == 0 || v & realize::FROZEN != 0 {
         return Ok(s);
@@ -12626,10 +12687,10 @@ fn scope_catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
 
 /// An extension only needs a scope it observed or one still open. In a suffix it has not read,
 /// a push and its matching pop cancel unless a delimiter change inside reached an enclosing scope.
-fn pending_scope_ops(ops: &[ScopeOp]) -> smallvec::SmallVec<[ScopeOp; 8]> {
+fn pending_scope_ops(ops: impl IntoIterator<Item = ScopeOp>) -> smallvec::SmallVec<[ScopeOp; 8]> {
     let mut needed = smallvec::SmallVec::new();
     let mut opened = smallvec::SmallVec::<[Option<usize>; 8]>::new();
-    for &op in ops {
+    for op in ops {
         match op {
             ScopeOp::Push => opened.push(Some(needed.len())),
             ScopeOp::Pop => {
@@ -12649,6 +12710,30 @@ fn pending_scope_ops(ops: &[ScopeOp]) -> smallvec::SmallVec<[ScopeOp; 8]> {
         needed.push(op);
     }
     needed
+}
+
+/// A scope change of the module's log, in the layer of the native work that made it.
+#[derive(Clone, Copy)]
+struct LoggedScopeOp {
+    op: ScopeOp,
+    layer: RecordLayer,
+    /// Whether the selected environment sees the layer.
+    visible: bool,
+}
+
+/// Those of `ops` that the selected environment has.
+fn visible_scope_ops(ops: &[LoggedScopeOp]) -> impl Iterator<Item = ScopeOp> + '_ {
+    ops.iter().filter(|logged| logged.visible).map(|logged| logged.op)
+}
+
+/// Make the scope changes of the layers that `visibility` names visible or not: the position of the first one that changed.
+pub(super) fn select_scope_ops(exts: &mut Exts, visibility: &dyn Fn(RecordLayer) -> Option<bool>) -> Option<usize> {
+    let changes = |logged: &LoggedScopeOp| visibility(logged.layer).is_some_and(|visible| visible != logged.visible);
+    let first = exts.scope_log.iter().position(changes)?;
+    for logged in &mut exts.scope_log[first..] {
+        if let Some(visible) = visibility(logged.layer) { logged.visible = visible; }
+    }
+    Some(first)
 }
 
 /// A scope change of [`scope_op`].
@@ -15305,7 +15390,7 @@ fn set_version<C: Core>(rt: &mut Rt<H<C>>, exts: Ref<'_>, ext: Ref<'_>, s: Obj) 
     let scope = realize::extension_scope(rt, v);
     let mut m = if v == 0 || v & (1 << 63) != 0 { ExtensionStates::default() } else { rt.host.exts.versions[v - 1].clone() };
     m.insert(ext_idx(ext), State::from(s));
-    Ok(rt.host.exts.push_version(m, scope))
+    Ok(rt.host.exts.push_version_of(v, m, scope))
 }
 
 /// Set an owned extension array, reusing a unique version as Lean's `Array.set` does.
@@ -16592,11 +16677,16 @@ fn modify_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Obj, f: Obj) -> 
         rt.host.exts.versions[v - 1].remove(&ext_idx(ext))
     } else { None };
     let s = match s { Some(s) => s, None => state(rt, ext, v)? };
-    let s2 = {
+    let witness = rt.host.has_elab() && scope_witness(rt)? == Some(ext_idx(ext));
+    let before = witness.then(|| scope_depth(s.ref_handle()));
+    let s2: Obj = {
         let _callback = super::meters::pause();
         rt.apply_obj(f, [s.into_obj()])?
     };
-    set_owned_version(rt, exts, ext, s2)
+    let after = before.map(|before| (before, scope_depth(s2.borrow())));
+    let exts = set_owned_version(rt, exts, ext, s2)?;
+    if let Some((before, after)) = after && before != after { note_scope_change(rt, exts.borrow(), before, after)?; }
+    Ok(exts)
 }
 lean_rt::prim! {
     /// `setStateImpl (σ) (ext : @&) (exts) (s)`.
@@ -16607,6 +16697,64 @@ lean_rt::prim! {
         let _meter = super::meters::enter(super::meters::Kind::Environment);
         set_owned_version(rt, exts, ext, s)
     }
+}
+
+/// The scopes that Lean code opened and closed itself in an environment.
+pub(super) type ScopeChanges = Option<std::rc::Rc<Vec<crate::elab::environment_scopes::LeanChange>>>;
+
+/// The extension whose states tell when Lean code opens or closes a scope: that of the instances, as `pushScope` and
+/// `popScope` change every scoped one.
+fn scope_witness<C: Core>(rt: &mut Rt<H<C>>) -> R<Option<usize>> {
+    if rt.host.exts.scope_witness.is_none() && rt.find_str(super::instances::EXTENSION).is_some() {
+        let ext = lean_rt::calls::instance_extension(rt)?;
+        rt.host.exts.scope_witness = Some(ext_idx(ext.borrow().ext().erase().field(0)));
+    }
+    Ok(rt.host.exts.scope_witness)
+}
+
+/// How many scopes the state `s` of a scoped extension has (`StateStack.stateStack`).
+fn scope_depth(s: Ref<'_>) -> usize {
+    let mut depth = 0;
+    let mut stack = s.field(1).field(0);
+    while !stack.is_scalar() {
+        depth += 1;
+        stack = stack.field(1);
+    }
+    depth
+}
+
+/// Lean code opened or closed scopes in the environment with the extension states `exts`: it had `before` and has `after`.
+fn note_scope_change<C: Core>(rt: &mut Rt<H<C>>, exts: Ref<'_>, before: usize, after: usize) -> R<()> {
+    use crate::elab::environment_scopes::LeanChange;
+    let v = exts_version(exts)?;
+    let mut changes = rt.host.exts.scope_changes(v).unwrap_or_default();
+    let list = std::rc::Rc::make_mut(&mut changes);
+    for _ in after..before { list.push(LeanChange::close()); }
+    for _ in before..after { list.push(LeanChange::open(rt.elab().alloc_scope_id())); }
+    rt.host.exts.version_changes[v - 1] = Some(changes);
+    rt.elab().environment_scopes.lean_changed = true;
+    Ok(())
+}
+
+/// The scopes that Lean code opened and closed itself in the environment `env`.
+pub(super) fn lean_scope_changes<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> ScopeChanges {
+    Env::of(env).and_then(|env| exts_version(env.exts())).map_or(None, |v| rt.host.exts.scope_changes(v))
+}
+
+/// A command of the file ended, and its scopes have those of the module's states.
+pub(super) fn forget_module_changes<C: Core>(rt: &mut Rt<H<C>>) {
+    rt.host.exts.module_changes = None;
+}
+
+/// The scopes open in the environment `env`, outermost first (`OuterScope::opening`): that of the file, then those that
+/// commands and Lean code opened.
+pub(super) fn open_scopes<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> Vec<u64> {
+    let lean = lean_scope_changes(rt, env);
+    let lean = lean.as_ref().map_or(&[][..], |changes| &changes[..]);
+    let seen: FxHashMap<_, _> = if rt.elab().environment_scopes.is_unchanged() { Default::default() } else {
+        layers_seen_by(rt, env).into_iter().flatten().collect()
+    };
+    std::iter::once(0).chain(rt.elab().environment_scopes.open(&|layer| seen.get(&layer).copied(), lean)).collect()
 }
 
 lean_rt::prim! {
