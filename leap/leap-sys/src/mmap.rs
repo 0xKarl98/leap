@@ -64,17 +64,21 @@ impl Drop for Kept {
     fn drop(&mut self) { KEPT.fetch_sub(1, Ordering::Relaxed); }
 }
 
-/// Copy the `len` bytes at `offset` of `file` into memory that this process keeps while it runs, at a multiple of 64 bytes.
-/// The copies share blocks of memory, so that any number of them takes few mappings.
+/// Copy the `len` bytes at `offset` of `file` into memory that this process keeps while it runs, at a multiple of 64 bytes that
+/// does not start a page: a region at the address its file asks for, which starts one, is therefore a mapping of the file, whose
+/// pages can be released and read again. The copies share blocks of memory, so that any number of them takes few mappings.
 pub fn copy_kept(file: &File, offset: usize, len: usize) -> io::Result<&'static mut [u8]> {
     use std::os::unix::fs::FileExt;
-    const BLOCK: usize = 64 << 20;
+    const BLOCK: usize = 8 << 20;
     const ALIGN: usize = 64;
     static REST: Mutex<&'static mut [u8]> = Mutex::new(&mut []);
     let mut rest = REST.lock().unwrap_or_else(|e| e.into_inner());
-    let skipped = |rest: &[u8]| rest.as_ptr().align_offset(ALIGN);
+    let skipped = |rest: &[u8]| {
+        let aligned = rest.as_ptr().align_offset(ALIGN);
+        aligned + if (rest.as_ptr().addr() + aligned).is_multiple_of(4096) { ALIGN } else { 0 }
+    };
     if rest.len() < skipped(&rest).saturating_add(len) {
-        let size = BLOCK.max(len + ALIGN);
+        let size = BLOCK.max(len + 2 * ALIGN);
         // Asked for first, so that a machine without the memory gives an error.
         let mut block: Vec<u8> = Vec::new();
         block.try_reserve_exact(size).map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
@@ -906,6 +910,10 @@ mod limit_tests {
             assert_eq!((copy.len(), copy[0], copy.as_ptr() as usize % 64), (1000 + i, i as u8, 0));
             assert_eq!(copy[copy.len() - 1], ((i + 999 + i) % 256) as u8);
         }
+        assert!(copies.iter().all(|copy| copy.as_ptr() as usize % 4096 != 0));
+        for _ in 0..3 { assert_eq!(copy_kept(&file, 0, 4096).unwrap().as_ptr() as usize % 4096 % 64, 0); }
+        let starts: Vec<usize> = (0..70).map(|_| copy_kept(&file, 0, 64).unwrap().as_ptr() as usize % 4096).collect();
+        assert!(!starts.contains(&0) && starts.contains(&64), "{starts:?}");
         let (first, last) = (copies[0].as_ptr() as usize, copies[199].as_ptr() as usize);
         assert!(last > first && last - first < 200 * 1300, "one block");
         assert_eq!(copy_kept(&file, 4000, 2000).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);

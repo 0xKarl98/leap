@@ -2020,7 +2020,7 @@ mod tests {
         assert_eq!(places.len(), leap_sys::mmap::max_mappings() / 2, "a freed region kept a place");
         let kept: Vec<Region> = (0..3).map(|_| { let kept = read(&path, &[]).unwrap(); read_and_free(); kept }).collect();
         for r in &kept { assert_eq!(r.root().field(0).str(), long); }
-        assert!(kept[2].begin - kept[0].begin < 1 << 20, "the kept regions were not copied");
+        assert!(kept.iter().all(|r| r.begin % page_size() != 0), "the kept regions were not copied");
         std::fs::remove_file(&path).unwrap();
     }
 
