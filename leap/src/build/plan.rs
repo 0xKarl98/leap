@@ -2116,17 +2116,18 @@ impl WorkspaceLayout {
         })
     }
 
-    /// Whether Lake's build of each of `modules` can be taken as far as its source tells: its `.olean` is in the directory of the
-    /// package that owns it, and beside it a trace that records the source as it is now ([`source_traced`]). Lake's check is
-    /// asked for a module by its name and answers for the first package that has it, so none of another package can be taken.
+    /// Whether Lake's build of each of `modules` can be taken as far as its source tells: its `.olean` is in the directory of its
+    /// package, and beside it a trace that records the source as it is now ([`source_traced`]). Lake's check is asked for a
+    /// module by its name and answers for the first library that has it (`Workspace.findModule?`): that one has to have the source.
     pub fn lake_traced(&self, modules: &[&Module]) -> Vec<bool> {
-        let owners = self.owners(modules.iter().map(|m| (m.name.as_str(), Some(m.file.as_path()))));
-        let named = self.owners(modules.iter().map(|m| (m.name.as_str(), None)));
-        let places: Vec<_> = modules.iter().zip(owners.into_iter().zip(named)).collect();
-        super::par::map(&places, |(m, (owner, named))| owner == named && owner.is_some_and(|k| {
-            let olean = mod_to_file_path(Path::new(&self.packages[k].lean_lib_dir), &m.name, "olean");
-            olean.is_file() && source_traced(&m.name, &m.file, &olean)
-        }))
+        let libraries: Vec<_> = self.packages.iter().flat_map(|pkg| self.libraries.iter().filter(|l| l.pkg_key_name == pkg.key_name)
+            .map(move |l| (pkg, l, l.roots.iter().map(|r| split_lean_name(r)).collect::<Vec<_>>(), parse_glob_metas(&l.globs)))).collect();
+        super::par::map(modules, |m| {
+            let parts = split_lean_name(&m.name);
+            let Some((pkg, library, ..)) = libraries.iter().find(|(_, _, roots, globs)| is_buildable_module_parts(roots, globs, &parts)) else { return false };
+            let olean = mod_to_file_path(Path::new(&pkg.lean_lib_dir), &m.name, "olean");
+            library.src_file(&m.name) == m.file && olean.is_file() && source_traced(&m.name, &m.file, &olean)
+        })
     }
 
     /// The Lake `leanLibDir` (`LEAN_PATH` entry) of the package that owns `module`.
