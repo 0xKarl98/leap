@@ -849,6 +849,16 @@ pub(super) fn import_root_environment<C: Core>(rt: &mut Rt<H<C>>, root: Name, na
 /// the import level, the trust level and whether with the extensions.
 pub(super) type ImportKey = (Vec<(Name, bool, bool, bool)>, super::OLeanLevel, u32, bool);
 
+/// A live import root with exactly this array of module parts, outside the current scope.
+pub(super) fn import_scope(exts: &Exts, data: Ref<'_>) -> Option<usize> {
+    exts.realizations.import_roots.values().find_map(|(ctx, _)| {
+        let id = ctx._slot.id;
+        let imports = exts.headers.get(&ctx.module.0)?;
+        (id != exts.realizations.active && imports.from_modules
+            && imports.header.ref_handle().field(7).same(data)).then_some(id)
+    })
+}
+
 /// The environment of the import root of `key` a program's `importModules` made before, if any, with the realization
 /// options `opts` (borrowed): the import of the same modules again, at the same level and trust, with or without the
 /// extensions as before, is the same context.
@@ -1901,6 +1911,18 @@ mod tests {
                 let env = super::Env::lean(reused.borrow());
                 assert!(old.borrow().same(rt.host.exts.headers[&root.0].header.ref_handle().field(7)));
                 let projected = imported_projection(env);
+                // A caller outside the import root reads the exported axiom, even though
+                // the declaration in the caller's own directory is a definition.
+                let map = projected.ref_handle();
+                let missing = super::super::super::syntax::lean_name_owned(&mut rt.host, consumer);
+                let found = imported_lookup::<_, true>(rt, map, || cache.borrow(), missing.borrow()).unwrap();
+                assert_eq!(found.index().unwrap(), None);
+                let found = imported_lookup::<_, false>(rt, map, || cache.borrow(), name.borrow()).unwrap();
+                assert_eq!(found.index().unwrap(), Some(0));
+                let found = imported_lookup::<_, true>(rt, map, || cache.borrow(), name.borrow()).unwrap();
+                let entry = found.value(&mut rt.host).unwrap();
+                assert_eq!(entry.borrow().erase().field(0).field(0).obj_tag(), 0);
+                assert!(map.external::<ImportedConstsHandle>().unwrap().get().materialized.get().is_none());
                 with_scope(rt, env.scope(), |rt| {
                     rt.elab().m.set_hidden_names(&[n]);
                     let found = imported_lookup::<_, true>(rt, projected.ref_handle(), || cache.borrow(), name.borrow())?;
