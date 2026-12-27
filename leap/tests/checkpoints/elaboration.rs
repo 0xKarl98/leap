@@ -2471,3 +2471,15 @@ open Lean Elab Command in
         assert!(messages.contains(expected), "missing `{expected}` in:\n{messages}");
     }
 }
+
+/// Native `TermElabM` entries (`elabTerm`, `elabDo`, `runFixedTerm`, `synthesizeSyntheticMVars`)
+/// mirror newly registered and still-postponed typeclass metavariables into Lean's
+/// `Term.State.pendingMVars` and `syntheticMVars` so Lean term elaborators (such as Iris's
+/// `fillStepIndex`) observe them as in stock Lean (#1169).
+#[test]
+fn pending_typeclass_mvars_sync_across_elab_term_matches_stock() {
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/pending_typeclass_mvars_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/pending_typeclass_mvars_user.lean")),
+    ]);
+}

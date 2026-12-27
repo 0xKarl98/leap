@@ -4240,9 +4240,18 @@ pub(super) fn register_pending<C: Core>(rt: &mut Rt<MetaHost<C>>, pending: Ref<'
             }
         };
         let elab = rt.elab();
-        elab.register(id, kind);
-        if let Some(reference) = reference {
-            elab.synth_refs.insert(id, reference);
+        if elab.pending.contains(&id) {
+            if !matches!(&kind, crate::elab::SynthKind::TypeClass { note: None }) {
+                elab.synth.insert(id, kind);
+                if let Some(reference) = reference {
+                    elab.synth_refs.insert(id, reference);
+                }
+            }
+        } else {
+            elab.register(id, kind);
+            if let Some(reference) = reference {
+                elab.synth_refs.insert(id, reference);
+            }
         }
     }
     Ok(())
