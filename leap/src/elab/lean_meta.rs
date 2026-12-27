@@ -3660,8 +3660,23 @@ impl<C: Core> Meta<C> {
     /// `expandMacroImpl?`: the expansion of `stx` by the latest macro of its kind that does not reject it, with the
     /// macro's declaration when it is not builtin (the one `liftMacroM` records, `expandedMacroDecls`).
     fn expand(&mut self, stx: Obj<lean_rt::views::Syntax>) -> Result<Option<(Obj<lean_rt::views::Syntax>, Option<crate::name::Name>)>, MacroError> {
-        let lean_rt::views::SyntaxView::Node(node) = stx.borrow().view() else { return Ok(None) };
-        let kind = NameRef(node.kind());
+        let kind_obj = match stx.borrow().view() {
+            lean_rt::views::SyntaxView::Node(node) => node.kind().to_owned(),
+            lean_rt::views::SyntaxView::Ident(_) => {
+                let k = self.rt.elab().k.ident;
+                syntax::lean_name_owned(&mut self.rt.host, k)
+            }
+            lean_rt::views::SyntaxView::Missing => {
+                let k = self.rt.elab().k.missing;
+                syntax::lean_name_owned(&mut self.rt.host, k)
+            }
+            lean_rt::views::SyntaxView::Atom(atom) => {
+                let s = atom.val().as_str().to_owned();
+                let k = self.rt.elab().m.st().names.str(crate::name::Name::ANON, &s);
+                syntax::lean_name_owned(&mut self.rt.host, k)
+            }
+        };
+        let kind = NameRef(kind_obj.borrow());
         let table = take_keyed_table(&mut self.rt, Table::Macros);
         let fns: Vec<(u32, bool, bool)> = self.applicable(Table::Macros, &table, kind).into_iter()
             .map(|f| (f, self.is_core(&table, kind, f), table.get(&kind).into_iter().flatten().any(|e| e.0 == f && e.2 == usize::MAX)))
@@ -9619,7 +9634,7 @@ impl<C: Core> Elab<C> {
     /// `elabCommandUsing` tries each entry once. Dependencies and the module come before native command
     /// elaborators, then the remaining core entries. Macro dispatch is complete before this step.
     fn try_command_elabs(&mut self, stx: &crate::parse::stx::Stx, core: bool) -> R<CommandStep> {
-        let Some(k) = stx.node_kind() else { return Ok(CommandStep::Missing) };
+        let k = self.parse_stx_kind(stx);
         let Some(mut meta) = Meta::enter(self) else { return Ok(CommandStep::Missing) };
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         let es = if core { meta.core_imported(Table::Commands, key) } else { meta.imported(Table::Commands, key) };
@@ -9656,7 +9671,7 @@ impl<C: Core> Elab<C> {
     /// Whether a dependency or the module has an elaborator or macro of its own for the end of input `stx`. It is then
     /// elaborated as any command; Lean's own `elabEoi` does nothing (`elab_eoi`).
     pub(crate) fn has_end_of_input_elaborator(&mut self, stx: &crate::parse::stx::Stx) -> bool {
-        let Some(k) = stx.node_kind() else { return false };
+        let k = self.parse_stx_kind(stx);
         let declared = Meta::enter(self).is_some_and(|mut meta| {
             let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
             !meta.imported(Table::Commands, key).is_empty()
@@ -10924,6 +10939,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn invalidate_tactic_handlers(&mut self) {
         self.lean_handlers.clear();
         self.macro_candidates_of.clear();
+        self.dep_macro_of.clear();
         self.handler_meta_epoch = 0;
         self.handler_state_version = 0;
     }
@@ -10934,6 +10950,7 @@ impl<C: Core> Elab<C> {
         if self.handler_state_version != version {
             self.lean_handlers.clear();
             self.macro_candidates_of.clear();
+            self.dep_macro_of.clear();
             self.handler_state_version = version;
         }
         self.handler_meta_epoch = lend::meta_epoch();
@@ -11507,12 +11524,23 @@ impl<C: Core> Elab<C> {
 
     /// Whether a dependency (not Lean itself) declares a macro for `stx`'s kind that applies.
     fn has_dependency_macro_of(&mut self, stx: &Stx) -> bool {
-        let native_kind = match &*stx.0 {
-            crate::syntax::Node::Node(k, _) => *k,
-            _ => return false,
+        let native_kind = self.syntax_kind(stx);
+        self.sync_handler_caches();
+        let key = (self.module, native_kind, self.active_namespaces_hash(), self.records_exporting());
+        if let Some(&has) = self.dep_macro_of.get(&key) {
+            return has;
+        }
+        let (has, version) = match Meta::enter(self) {
+            None => (false, None),
+            Some(mut meta) => {
+                let has = meta.has_dependency_macro(native_kind);
+                let version = meta.sync_handler_states();
+                (has, Some(version))
+            }
         };
-        let Some(mut meta) = Meta::enter(self) else { return false };
-        meta.has_dependency_macro(native_kind)
+        self.latch_handler_cache(version);
+        self.dep_macro_of.insert(key, has);
+        has
     }
 
     /// `lean_meta_expand_macro` by the imported macros: Lean's own macros of a kind ported natively expand natively
@@ -11546,10 +11574,8 @@ impl<C: Core> Elab<C> {
     /// (`expandMacroImpl?`), none when that one is builtin or one throws. The macros are tried on a copy of the
     /// quotation state, only when one of them would record a dependency new to the module.
     pub(in crate::elab) fn record_term_macro(&mut self, stx: &Stx) -> R<()> {
-        if !matches!(&*stx.0, crate::syntax::Node::Node(..)) {
-            return Ok(());
-        }
-        let candidates = self.macro_candidates(stx.kind());
+        let k = self.syntax_kind(stx);
+        let candidates = self.macro_candidates(k);
         let mut new = false;
         for &(_, builtin, decl) in candidates.iter() {
             if !builtin && self.adds_extra_mod_uses(decl, true)? {
@@ -11636,7 +11662,8 @@ impl<C: Core> Elab<C> {
             return Some(crate::meta::err(e.clone()));
         }
         // Only a kind some macro is declared for is converted and expanded.
-        let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, stx.kind()));
+        let k = meta.rt.elab().syntax_kind(stx);
+        let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         if meta.macro_fns(key).is_empty() {
             drop(meta);
             return None;
@@ -11815,14 +11842,15 @@ impl<C: Core> Elab<C> {
     /// dependencies declare (`@[term_elab]`), the latest first, as Lean's `elabUsingElabFns` runs them; `None` when
     /// there are none.
     pub(super) fn lean_meta_term(&mut self, stx: &Stx, expected: Option<crate::expr::Expr>) -> Option<R<crate::expr::Expr>> {
-        let kind = self.m.st_ref().names.display(stx.kind());
+        let k = self.syntax_kind(stx);
+        let kind = self.m.st_ref().names.display(k);
         // `include_str <rel>` (a relative string literal or pure `/` join of relative literals) resolves against
         // `ctx.fileName`'s directory and returns only the file's contents; track the read relative to `source.parent()`.
         let static_rel_include_str = kind == "Lean.includeStr"
             && stx.args().len() == 2
             && self.is_static_rel_file_path(&stx.args()[1]);
         let mut meta = Meta::enter(self)?;
-        let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, stx.kind()));
+        let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         let fs = meta.imported(Table::Terms, key);
         let is_builtin_include_str = fs.is_empty() && static_rel_include_str;
         let fs = if fs.is_empty() {
@@ -11870,7 +11898,7 @@ impl<C: Core> Elab<C> {
                 ensure_term_elab_kinds(&mut meta.rt);
             }
         }
-        let k = stx.kind();
+        let k = self.syntax_kind(stx);
         let known = TERM_ELAB_KIND_CACHE.with(|c| c.borrow().get(&k).copied());
         let has = match known {
             Some(b) => b,
@@ -11886,7 +11914,7 @@ impl<C: Core> Elab<C> {
         }
         let kind = self.m.st_ref().names.display(k);
         let mut meta = Meta::enter(self)?;
-        let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, stx.kind()));
+        let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         let fs = meta.imported(Table::Terms, key);
         let out = if fs.is_empty() {
             None
@@ -11905,7 +11933,8 @@ impl<C: Core> Elab<C> {
             return Some(err(e.clone()));
         }
         drop(meta);
-        let kind = self.m.st_ref().names.display(stx.kind());
+        let k = self.syntax_kind(stx);
+        let kind = self.m.st_ref().names.display(k);
         if kind == "choice" {
             // Lean's `evalChoice`: the first alternative that does not reject its syntax as unsupported.
             for (i, alt) in stx.args().to_vec().into_iter().enumerate() {

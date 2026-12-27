@@ -192,7 +192,7 @@ impl<C: Core> Elab<C> {
         if let Some(&g) = goals.iter().find(|&&g| !self.m.is_assigned(g)) {
             self.enter_goal(g);
         }
-        let k = stx.kind();
+        let k = self.syntax_kind(stx);
         if !self.module_macros_for(k).is_empty() {
             if let Some(r) = self.lean_meta_tactic(stx, goals) {
                 return r;
@@ -216,7 +216,7 @@ impl<C: Core> Elab<C> {
 
     /// A conv tactic or sequence.
     fn eval_conv_core(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
-        let k = stx.kind();
+        let k = self.syntax_kind(stx);
         let kk = &self.k;
         if k == kk.conv_seq {
             return self.eval_conv(&stx.arg(0), goals);
