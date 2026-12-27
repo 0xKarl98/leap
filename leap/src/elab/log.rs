@@ -256,7 +256,9 @@ impl ModuleMessages {
                             entry.continues_open,
                         );
                         if let (Some(file), Some(jout)) = (json_file, json_out.as_mut()) {
-                            jout.push(format_serial_message_json(file, "error", l, c, end, None, "", false, &msg));
+                            let caption = entry.serial.as_deref().and_then(|s| s.caption.as_deref()).unwrap_or("");
+                            let keep_full_range = entry.serial.as_deref().is_some_and(|s| s.keep_full_range);
+                            jout.push(format_serial_message_json(file, "error", l, c, end, None, caption, keep_full_range, &msg));
                         }
                     }
                     break;

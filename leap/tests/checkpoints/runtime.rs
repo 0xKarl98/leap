@@ -2689,8 +2689,13 @@ fn lean_stdin_matches_stock() {
         "import Lean\nopen Lean Elab Command in #eval show CommandElabM Unit from do IO.println s!\"file={← getFileName} mod={← getMainModule}\"\n",
     );
     check_exact(
-        "getFileName and getMainModule virtual",
+        "getFileName and getMainModule virtual nonexistent",
         &["--stdin", "Foo/Bar.lean"],
+        "import Lean\nopen Lean Elab Command in #eval show CommandElabM Unit from do IO.println s!\"file={← getFileName} mod={← getMainModule}\"\n",
+    );
+    check_exact(
+        "getFileName and getMainModule virtual existing file",
+        &["--stdin", "Lib.lean"],
         "import Lean\nopen Lean Elab Command in #eval show CommandElabM Unit from do IO.println s!\"file={← getFileName} mod={← getMainModule}\"\n",
     );
     check_exact("-D pp.all=true", &["--stdin", "-D", "pp.all=true"], "#check (1 : Nat)\n");

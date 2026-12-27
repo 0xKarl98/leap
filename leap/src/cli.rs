@@ -786,8 +786,17 @@ struct LeanShimInvocation {
 }
 
 const STDIN_DISPLAY_NAME: &str = "<stdin>";
-const STDIN_MODULE: &str = "_stdin";
 const STDIN_FILE_VAR: &str = "LEAP_STDIN_FILE";
+
+/// Module name for `--stdin`, matching stock `Lean/Shell.lean`: when a virtual filename is supplied,
+/// derive the module name from it via `raw_lean_module_name` (canonicalized under cwd, falling back
+/// to `_stdin` if it does not exist or lies outside cwd); otherwise use `_stdin`.
+fn stdin_module_name(virtual_name: Option<&str>, taken: impl Fn(&str) -> bool) -> String {
+    match virtual_name {
+        Some(name) if name != STDIN_DISPLAY_NAME => raw_lean_module_name(Path::new(name), taken),
+        _ => free_module_name(&[UNNAMED_MODULE], taken),
+    }
+}
 
 fn args_without(args: &[String], skip: usize) -> Vec<String> {
     let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
@@ -2810,8 +2819,8 @@ fn build_standalone_file(
 ) -> i32 {
     let temp = TempDir::new("leap-lean");
     let base_set = load_manifest(base);
-    let module_name = if lean_file.is_some_and(|lf| lf.file_name_override.is_some()) {
-        free_module_name(&[STDIN_MODULE], |name| base_set.names().any(|n| n == name))
+    let module_name = if let Some(vname) = lean_file.and_then(|lf| lf.file_name_override) {
+        stdin_module_name(Some(vname), |name| base_set.names().any(|n| n == name))
     } else {
         invocation_module_name(file_abs, mode, |name| base_set.names().any(|n| n == name))
     };
@@ -3314,7 +3323,7 @@ fn run_leap_lean(
         let base_set = load_manifest(&ws.base);
         let baseline = ws.baseline_modules();
         let synth_name = if is_stdin {
-            free_module_name(&[STDIN_MODULE], |name| {
+            stdin_module_name(file, |name| {
                 plan.modules.iter().any(|m| m.name == name) || base_set.names().any(|n| n == name) || baseline.iter().any(|n| n == name)
             })
         } else {
@@ -10789,7 +10798,14 @@ fn raw_lean_json_messages(messages: &str, file: &str) -> Vec<(&'static str, Stri
         .map(|m| {
             let start = m.start.and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)));
             let end = m.end.and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)));
-            let line = raw_lean_json_message(file, m.severity, start, end, m.name, &m.text);
+            let kind_owned = m.name.map(|n| {
+                if m.severity == "error" && !n.ends_with("._namedError") {
+                    format!("{n}._namedError")
+                } else {
+                    n.to_owned()
+                }
+            });
+            let line = raw_lean_json_message(file, m.severity, start, end, kind_owned.as_deref(), &m.text);
             (m.severity, line)
         })
         .collect()
@@ -12633,8 +12649,8 @@ fn program_set_cached(base: &Path, kind: &str, module: &str, source: &str) -> bo
 /// The CLI propagates the status to its retry loop. The template notifies the watchdog.
 enum ProgramError {
     Cache(String),
-    /// Lean's errors in the program: all of the module's `messages`, as its build recorded them in `work`, the directory it leaves.
-    Rejected { module: String, work: PathBuf, messages: String },
+    /// Lean's errors in the program: all of the module's `messages` (and optional `json_messages`), as its build recorded them in `work`, the directory it leaves.
+    Rejected { module: String, work: PathBuf, messages: String, json_messages: Option<String> },
     Other(String),
 }
 
@@ -12796,16 +12812,12 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     }
     let built = built_modules(&out);
     if built.is_empty() {
-        let messages = if json_messages.is_some() {
-            std::fs::read_to_string(out.join(format!("{module}.messages.json")))
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default())
-        } else {
-            std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default()
-        };
-        if !messages.trim().is_empty() {
-            return Err(ProgramError::Rejected { module: module.to_owned(), work: work.to_path_buf(), messages });
+        let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default();
+        let json_out = json_messages
+            .and_then(|_| std::fs::read_to_string(out.join(format!("{module}.messages.json"))).ok())
+            .filter(|s| !s.trim().is_empty());
+        if !messages.trim().is_empty() || json_out.is_some() {
+            return Err(ProgramError::Rejected { module: module.to_owned(), work: work.to_path_buf(), messages, json_messages: json_out });
         }
         return Err(error_with_log(&format!("leap's build of {module} failed"), &log).into());
     }
@@ -12930,14 +12942,15 @@ fn rerun_past_cache_misses() -> i32 {
 
 fn rerun_past_cache_misses_with_stdin(spool_stdin: bool) -> i32 {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    // Spool `--stdin` once before spawning children so any cache-eviction retry sees the same input bytes,
-    // and `--stdin --run`'s `main` observes EOF on stdin as in stock Lean.
+    // Spool `--stdin` once into a private `TempDir` before spawning children so any cache-eviction
+    // retry sees the same input bytes, and `--stdin --run`'s `main` observes EOF on stdin as in stock Lean.
     let spooled_stdin = if spool_stdin && std::env::var_os(STDIN_FILE_VAR).is_none() {
         let bytes = read_stdin_bytes();
-        let path = std::path::absolute(std::env::temp_dir().join(format!("leap-stdin-{}.lean", unique_suffix())))
+        let dir = TempDir::new("leap-stdin-spool");
+        let path = std::path::absolute(dir.path().join("stdin.lean"))
             .unwrap_or_else(|e| fail(&format!("the directory for temporary files: {e}")));
         std::fs::write(&path, &bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        Some(TempPath::new(path))
+        Some((dir, path))
     } else {
         None
     };
@@ -12955,8 +12968,8 @@ fn rerun_past_cache_misses_with_stdin(spool_stdin: bool) -> i32 {
     let code = loop {
         let mut run = Command::new(&exe);
         run.arg0(&arg0).args(&rest).env(crate::build::partial::EVICT_VAR, &evict);
-        if let Some(ref stdin_path) = spooled_stdin {
-            run.env(STDIN_FILE_VAR, stdin_path.path());
+        if let Some((_, ref stdin_path)) = spooled_stdin {
+            run.env(STDIN_FILE_VAR, stdin_path);
         }
         leap_sys::process::die_with_parent_cmd(&mut run);
         let mut child = run.spawn().unwrap_or_else(|e| fail(&format!("{}: {e}", exe.display())));
@@ -13569,7 +13582,7 @@ fn run_lean_script(
     let base_set = load_set(&base);
     let in_base = |name: &str| base_set.names().any(|n| n == name);
     let module = if is_stdin {
-        free_module_name(&[STDIN_MODULE], in_base)
+        stdin_module_name(file, in_base)
     } else {
         raw_lean_module_name(&disk_path, in_base)
     };
@@ -13578,8 +13591,6 @@ fn run_lean_script(
     let print = |messages: &str, json_messages: Option<&str>| {
         if json && let Some(jtext) = json_messages {
             print!("{jtext}");
-        } else if json && messages.starts_with('{') {
-            print!("{messages}");
         } else {
             for (_, text) in format_lean_messages(messages, lean_file) { print!("{text}"); }
         }
@@ -13588,9 +13599,9 @@ fn run_lean_script(
     let json_file = json.then_some(display_name.as_str());
     let (set, messages, json_messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override, json_file) {
         Ok(built) => built,
-        Err(ProgramError::Rejected { work, messages, .. }) => {
+        Err(ProgramError::Rejected { work, messages, json_messages, .. }) => {
             remove_temp_path(&work);
-            print(&messages, None);
+            print(&messages, json_messages.as_deref());
             return 1;
         }
         Err(e) => e.exit(),
@@ -18131,7 +18142,7 @@ package dep
             )
         );
         let json_msgs = super::raw_lean_json_messages(
-            "1:0-1:6: info: 1 : Nat\n2:7-2:8: warning(linter.unusedVariables): unused\n3:17-3:20: error: bad\n",
+            "1:0-1:6: info: 1 : Nat\n2:7-2:8: warning(linter.unusedVariables): unused\n3:17-3:20: error(lean.unknownIdentifier): bad\n",
             "<stdin>",
         );
         assert_eq!(json_msgs.len(), 3);
@@ -18145,7 +18156,7 @@ package dep
         );
         assert_eq!(
             json_msgs[2].1,
-            "{\"caption\":\"\",\"data\":\"bad\",\"endPos\":{\"column\":20,\"line\":3},\"fileName\":\"<stdin>\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":17,\"line\":3},\"severity\":\"error\"}\n"
+            "{\"caption\":\"\",\"data\":\"bad\",\"endPos\":{\"column\":20,\"line\":3},\"fileName\":\"<stdin>\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"lean.unknownIdentifier._namedError\",\"pos\":{\"column\":17,\"line\":3},\"severity\":\"error\"}\n"
         );
     }
 
