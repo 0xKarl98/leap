@@ -335,8 +335,8 @@ fn check_binding_context() {
         let left_ctx = to_ctx(rt, contexts[0].borrow()).unwrap();
         let right_ctx = to_ctx(rt, contexts[1].borrow()).unwrap();
         let moved = FxHashMap::default();
-        assert_eq!(to_expr_moved(rt, left_ctx, right.borrow().erase(), &moved).unwrap(), handles::to_expr_closed(&mut rt.host, left.borrow().erase()).unwrap());
-        assert_eq!(to_expr_moved(rt, right_ctx, left.borrow().erase(), &moved).unwrap(), handles::to_expr_closed(&mut rt.host, right.borrow().erase()).unwrap());
+        assert_eq!(to_expr_moved(rt, left_ctx, right.borrow().erase(), &moved).unwrap(), super::super::handles::to_expr_closed(&mut rt.host, left.borrow().erase()).unwrap());
+        assert_eq!(to_expr_moved(rt, right_ctx, left.borrow().erase(), &moved).unwrap(), super::super::handles::to_expr_closed(&mut rt.host, right.borrow().erase()).unwrap());
         // Each context names its own declaration.
         to_ctx(rt, contexts[0].borrow()).unwrap();
         assert_eq!(rt.host.hs.fvar_of[&NameRef(id)], x);
@@ -344,8 +344,12 @@ fn check_binding_context() {
         assert_eq!(rt.host.hs.fvar_of[&NameRef(id)], y);
         // `install_delayed` projects `DelayedMetavarAssignment.fvars` into the pending metavariable's
         // local context rather than using whichever alias `hs.fvar_of` currently points to (#1184).
-        let outer_m = rt.elab().m.mk_mvar(right_ctx, prop);
-        let pending_m = rt.elab().m.mk_mvar(left_ctx, prop);
+        let saved_ctx = rt.elab().m.lctx();
+        rt.elab().m.set_lctx(right_ctx);
+        let outer_m = rt.elab().m.new_mvar(prop, MKind::Natural);
+        rt.elab().m.set_lctx(left_ctx);
+        let pending_m = rt.elab().m.new_mvar(prop, MKind::Natural);
+        rt.elab().m.set_lctx(saved_ctx);
         let (outer_id, pending_id) = match (rt.elab().m.st_ref().get(outer_m), rt.elab().m.st_ref().get(pending_m)) {
             (E::MVar(o), E::MVar(p)) => (o, p),
             _ => unreachable!(),
@@ -377,7 +381,7 @@ fn check_binding_context() {
                 Value::Scalar(1),
             ],
         ).unwrap();
-        let result_expr = handles::to_expr_closed(&mut rt.host, result.borrow()).unwrap();
+        let result_expr = super::super::handles::to_expr_closed(&mut rt.host, result.borrow()).unwrap();
         assert!(matches!(rt.elab().m.st_ref().get(result_expr), E::Pi(_, _, domain, _) if domain == ty1));
         drop(result);
 
@@ -574,7 +578,7 @@ fn read_only_writeback_follows_term_delayed_and_level_assignments_and_restores()
                 let value = value.borrow().downcast::<Opt<Any>>().unwrap().to_owned();
                 let value = value.borrow().get().expect("an assignment");
                 match kind {
-                    0 => assert_eq!(handles::to_expr_closed(&mut rt.host, value).unwrap(), prop),
+                    0 => assert_eq!(super::super::handles::to_expr_closed(&mut rt.host, value).unwrap(), prop),
                     1 => assert!(lean_rt::name::eq(value.field(1).downcast().unwrap(), mvar_name(&mut rt.host, ids[2]).borrow())),
                     _ => assert_eq!(super::super::handles::to_level(&mut rt.host, value).unwrap(), crate::level::Level(0)),
                 }
@@ -675,7 +679,7 @@ fn undeclared_variables_translate_and_are_declared_in_place() {
             // A free variable Lean code made (`withLocalDecl`) that no context the engine was given declares.
             let id = Obj::<lean::Name>::of_str("_uniq.4242").persist();
             let lean_fvar = rt.call_objs(rt.host.hs.expr_ctor[1], vec![id.to_owned().erase()]).unwrap();
-            let e = handles::to_expr_closed(&mut rt.host, lean_fvar.borrow()).unwrap();
+            let e = super::super::handles::to_expr_closed(&mut rt.host, lean_fvar.borrow()).unwrap();
             let E::FVar(x) = rt.elab().m.st_ref().get(e) else { panic!("a free variable") };
             assert_eq!(rt.elab().m.fdecl(x).home, crate::meta::UNDECLARED);
             // Looking its declaration up is Lean's error, under Lean's display of the variable.
@@ -1154,7 +1158,7 @@ fn simp_callbacks_project_local_types_and_values() {
                 for name in &names[..2] {
                     assert!(id_value(context.borrow().decls(), name.borrow()).is_some());
                     let value = id_value(context.borrow().e_assignment(), name.borrow()).unwrap();
-                    assert_eq!(handles::to_expr_closed(&mut rt.host, value.erase()).unwrap(), prop);
+                    assert_eq!(super::super::handles::to_expr_closed(&mut rt.host, value.erase()).unwrap(), prop);
                 }
                 assert_eq!(id_value(context.borrow().decls(), names[2].borrow()).is_some(), arg == extra);
                 if arg == local {
