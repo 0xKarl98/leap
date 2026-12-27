@@ -34,75 +34,77 @@ pub(super) type ModUse = (Name, bool, bool);
 /// those of the command prefix and of the proof whose branch it is.
 #[derive(Clone, Default)]
 pub(super) struct ModUses {
-    /// For each entry the proofs, or none for the command prefix, that recorded it, in the order of the module's records.
-    settled: PersistentMap<ModUse, Shared<Vec<Option<Name>>>>,
+    /// For each entry who recorded it, in the order of the module's records.
+    settled: PersistentMap<ModUse, Shared<Vec<Recorded>>>,
     /// Whether a proof is among them.
     by_proofs: bool,
     /// Writes in the current command still subject to tactic backtracking
-    /// and Lean environment selection, each with how many of the command prefix's before it are gone.
-    pending: Option<LocalEntries<(ModUse, Option<Name>, usize)>>,
+    /// and Lean environment selection.
+    pending: Option<LocalEntries<(ModUse, Recorded)>>,
     /// Names the content: every change draws a new one, and a copy keeps it.
     stamp: u64,
 }
 
-/// `owners` without the first `gone` of the command prefix, and with `owner`.
-fn add_owner(owners: &mut Vec<Option<Name>>, owner: Option<Name>, mut gone: usize) {
-    if gone > 0 {
-        owners.retain(|o| {
-            let drop = o.is_none() && gone > 0;
-            gone -= usize::from(drop);
-            !drop
-        });
+#[derive(Clone, Copy)]
+struct Recorded {
+    /// The proof that recorded it, or none for the command prefix.
+    proof: Option<Name>,
+    /// Its content's stamp (`ModUses::stamp`): later ones are larger.
+    stamp: u64,
+    /// A proof records only what it doesn't see. So the environments in which the prefix recorded the entry through this
+    /// stamp are gone.
+    gone: u64,
+}
+
+impl Recorded {
+    fn join(self, all: &mut Vec<Self>) {
+        if self.proof.is_some() { all.retain(|r| r.proof.is_some() || r.stamp > self.gone); }
+        all.push(self);
     }
-    owners.push(owner);
+
+    /// Whether the branch of `proof` sees it.
+    fn seen_by(&self, proof: Option<Name>) -> bool { self.proof.is_none() || self.proof == proof }
 }
 
 impl ModUses {
-    fn changed(&mut self) {
+    fn changed(&mut self) -> u64 {
         static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.stamp = STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stamp
     }
 
     /// The content's stamp when a proof recorded any entry, so that [`Self::hidden`] can hold of one.
     pub(super) fn proofs_stamp(&self) -> Option<u64> {
         let recorded = self.by_proofs
-            || self.pending.as_ref().is_some_and(|pending| pending.iter().any(|(_, proof, _)| proof.is_some()));
+            || self.pending.as_ref().is_some_and(|pending| pending.iter().any(|(_, r)| r.proof.is_some()));
         recorded.then_some(self.stamp)
     }
 
-    fn owners(&self, key: ModUse) -> std::borrow::Cow<'_, [Option<Name>]> {
-        let mut owners = std::borrow::Cow::Borrowed(self.settled.get(&key).map_or(&[][..], |owners| &owners[..]));
-        for &(entry, owner, gone) in self.pending.iter().flat_map(|pending| pending.iter()) {
-            if entry == key { add_owner(owners.to_mut(), owner, gone); }
+    fn recorded(&self, key: ModUse) -> std::borrow::Cow<'_, [Recorded]> {
+        let mut all = std::borrow::Cow::Borrowed(self.settled.get(&key).map_or(&[][..], |all| &all[..]));
+        for &(entry, recorded) in self.pending.iter().flat_map(|pending| pending.iter()) {
+            if entry == key { recorded.join(all.to_mut()); }
         }
-        owners
+        all
     }
 
-    /// How often the command prefix recorded the entry.
-    fn prefix_count(&self, key: ModUse) -> usize {
-        self.owners(key).iter().filter(|owner| owner.is_none()).count()
-    }
-
-    /// A proof records only what it doesn't see. So the environments in which the prefix recorded it before are gone.
     pub(super) fn record(&mut self, key: ModUse, proof: Option<Name>, layer: crate::record::RecordLayer) {
-        let gone = if proof.is_some() { self.prefix_count(key) } else { 0 };
-        self.pending.get_or_insert_with(Default::default).push((key, proof, gone), layer);
-        self.changed();
+        let stamp = self.changed();
+        self.pending.get_or_insert_with(Default::default).push((key, Recorded { proof, stamp, gone: stamp }), layer);
     }
 
     /// An entry that the proof recorded in the branch that it forked from `start`, which joins the module's.
     pub(super) fn merge_proof(&mut self, key: ModUse, proof: Name, start: &Self) {
-        let gone = start.prefix_count(key).min(self.prefix_count(key));
+        let recorded = Recorded { proof: Some(proof), stamp: self.changed(), gone: start.stamp };
         match &mut self.pending {
-            Some(pending) => pending.push((key, Some(proof), gone), crate::record::MODULE_LAYER),
-            None => self.settle_one(key, Some(proof), gone),
+            Some(pending) => pending.push((key, recorded), crate::record::MODULE_LAYER),
+            None => self.settle_one(key, recorded),
         }
-        self.changed();
     }
 
-    fn settle_one(&mut self, key: ModUse, owner: Option<Name>, gone: usize) {
-        add_owner(self.settled.entry(key).or_default(), owner, gone);
-        self.by_proofs |= owner.is_some();
+    fn settle_one(&mut self, key: ModUse, recorded: Recorded) {
+        recorded.join(self.settled.entry(key).or_default());
+        self.by_proofs |= recorded.proof.is_some();
     }
 
     pub(super) fn select_layers(&mut self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) {
@@ -115,23 +117,23 @@ impl ModUses {
     /// Commit only the environment selected at the end of the command.
     pub(super) fn settle(&mut self) {
         let Some(pending) = self.pending.take() else { return };
-        for &(key, owner, gone) in pending.iter() { self.settle_one(key, owner, gone); }
+        for &(key, recorded) in pending.iter() { self.settle_one(key, recorded); }
         self.changed();
     }
 
     /// Whether the entry was recorded, but only by proofs whose branches `proof` (none: the command prefix) does not see.
     pub(super) fn hidden(&self, key: ModUse, proof: Option<Name>) -> bool {
-        let owners = self.owners(key);
-        !owners.is_empty() && owners.iter().all(|&owner| owner.is_some() && owner != proof)
+        let recorded = self.recorded(key);
+        !recorded.is_empty() && !recorded.iter().any(|r| r.seen_by(proof))
     }
 
     /// Whether the branch of `proof` sees an entry, for the module's entries in the order in which they were recorded.
     pub(super) fn seen_in(&self, proof: Option<Name>) -> impl FnMut(ModUse) -> bool + '_ {
-        let mut owners: rustc_hash::FxHashMap<ModUse, (std::borrow::Cow<'_, [Option<Name>]>, usize)> = Default::default();
+        let mut all: rustc_hash::FxHashMap<ModUse, (std::borrow::Cow<'_, [Recorded]>, usize)> = Default::default();
         move |key| {
-            let (owners, at) = owners.entry(key).or_insert_with(|| (self.owners(key), 0));
+            let (recorded, at) = all.entry(key).or_insert_with(|| (self.recorded(key), 0));
             *at += 1;
-            owners.get(*at - 1).is_none_or(|&owner| owner.is_none() || owner == proof)
+            recorded.get(*at - 1).is_none_or(|r| r.seen_by(proof))
         }
     }
 }
