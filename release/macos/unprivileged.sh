@@ -31,7 +31,7 @@ sudo mv "$site" /opt/leap/site
 sudo chown -R root:wheel /opt/leap
 sudo chmod -R a+rX,go-w /opt/leap
 status=0
-(cd / && sudo -u ci env -i HOME=/Users/ci USER=ci PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+(cd / && sudo -u ci env -i HOME=/Users/ci USER=ci PATH=/opt/leap/site/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
   LEAP_RELEASE_URL=file:///opt/leap/site LEAP_DOWNLOAD_URL=file:///opt/leap/site/download \
   bash "/opt/leap/checkout/release/$script" "$tag" "$@" /Users/ci/out) || status=$?
 # Stop the user's processes before reading what it wrote.
