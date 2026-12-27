@@ -22,6 +22,11 @@ inductive OrdDep : Nat → Type where
   | mk (n : Nat) (h : n = n) (x : Nat) : OrdDep n
   deriving Ord
 
+inductive OrdPoly.{u, v} (α : Type u) (β : Type v) where
+  | inl (a : α)
+  | inr (b : β)
+  deriving Ord
+
 inductive OrdTree where
   | leaf (n : Nat)
   | node (l r : OrdTree)
@@ -59,6 +64,22 @@ inductive OrdLinearMulti where
   | two (a : String) (b : Bool)
   deriving Ord
 
+inductive OrdLinearParam (α : Type) (β : Type) where
+  | left (a : α)
+  | right (b : β)
+  | both (a : α) (b : β)
+  deriving Ord
+
+inductive OrdLinearDep : Nat → Type where
+  | zero : OrdLinearDep 0
+  | mk (n : Nat) (x : Nat) : OrdLinearDep n
+  deriving Ord
+
+inductive OrdLinearRec where
+  | leaf (n : Nat)
+  | branch (l r : OrdLinearRec)
+  deriving Ord
+
 end Linear
 
 inductive OrdPrivCtor where
@@ -84,3 +105,7 @@ deriving instance Ord for OrdNotInductive
 #guard compare (OrdTree.leaf 2) (OrdTree.node (.leaf 1) (.leaf 3)) == Ordering.lt
 #guard compare (OrdLinearMulti.one 1 rfl) (OrdLinearMulti.one 2 rfl) == Ordering.lt
 #guard compare (OrdLinearMulti.two "a" false) (OrdLinearMulti.empty) == Ordering.gt
+#guard compare (OrdPoly.inl 1 : OrdPoly Nat String) (OrdPoly.inr "a") == Ordering.lt
+#guard compare (OrdLinearParam.both 1 "a") (OrdLinearParam.both 1 "b") == Ordering.lt
+#guard compare (OrdLinearDep.mk 2 1) (OrdLinearDep.mk 2 3) == Ordering.lt
+#guard compare (OrdLinearRec.leaf 1) (OrdLinearRec.branch (.leaf 0) (.leaf 2)) == Ordering.lt

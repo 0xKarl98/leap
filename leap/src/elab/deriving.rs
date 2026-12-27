@@ -28,6 +28,7 @@ fn and_list(xs: &[String]) -> String {
 pub(super) struct DerivCtx {
     pub types: Vec<Induct>,
     pub aux: Vec<Name>,
+    pub inst: Name,
     pub partial: bool,
 }
 
@@ -197,7 +198,7 @@ impl<C: Core> Elab<C> {
             if native && !self.lean_meta_deriving_handlers_are_toolchain(class)? {
                 return self.lean_meta_derive(class, targets.as_slice());
             }
-            if name.as_str() == "Ord" {
+            if matches!(name.as_str(), "BEq" | "Repr" | "Hashable" | "Ord") {
                 let all_induct = targets.as_slice().iter().all(|&n| {
                     matches!(self.m.find(n).map(|c| &c.kind), Some(crate::env::Kind::Induct { .. }))
                 });
@@ -208,14 +209,6 @@ impl<C: Core> Elab<C> {
                 }
             }
             if matches!(name.as_str(), "BEq" | "Repr" | "Hashable") {
-                let all_induct = targets.as_slice().iter().all(|&n| {
-                    matches!(self.m.find(n).map(|c| &c.kind), Some(crate::env::Kind::Induct { .. }))
-                });
-                if !all_induct {
-                    let names = &self.m.st_ref().names;
-                    let types: Vec<String> = targets.as_slice().iter().map(|&t| format!("`{}`", names.display(t))).collect();
-                    return err(format!("None of the deriving handlers for class `{name}` applied to {}", and_list(&types)));
-                }
                 // `groupByMutualBlock`: group remaining targets belonging to the first target's mutual block.
                 let head = match self.m.find(t).map(|c| &c.kind) {
                     Some(crate::env::Kind::Induct { all, .. }) => all[0],
@@ -329,7 +322,7 @@ impl<C: Core> Elab<C> {
         } else {
             (1..=all.len()).map(|i| self.m.st().names.str(inst, &format!("{prefix}_{i}"))).collect()
         };
-        Ok(DerivCtx { types, aux, partial: nnested > 0 || all.len() > 1 || (is_rec && !supports_rec) })
+        Ok(DerivCtx { types, aux, inst, partial: nnested > 0 || all.len() > 1 || (is_rec && !supports_rec) })
     }
 
     /// `mkLocalInstanceLetDecls` and `mkLet`: `let localinst {indices} : class (@Tⱼ params indices) := ⟨auxⱼ⟩; …`
@@ -1712,10 +1705,9 @@ impl<C: Core> Elab<C> {
                 let ordering = self.ds_q("Ordering", &["Ordering"]);
                 defs.push(self.ds_def(false, ctx.partial, aux_i, h.binders, ordering, body, None));
             }
-            let inst_name = self.derived_inst_name("Ord", &ind)?;
             let mut cmds = vec![self.ds_mutual(defs), self.instance_cmd("Ord", &ind, aux, true)?];
             if !ctx.partial {
-                cmds.push(self.ds_method_specs_attribute(Syntax::ident(inst_name)));
+                cmds.push(self.ds_method_specs_attribute(Syntax::ident(ctx.inst)));
             }
             cmds
         };
