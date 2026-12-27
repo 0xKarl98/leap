@@ -1,5 +1,5 @@
 import Lean
-open Lean Elab Command Meta
+open Lean Elab Command Meta Tactic
 
 namespace NestedCommandMVarReset
 
@@ -35,6 +35,11 @@ macro "pair_thm " name:ident p1:ident p2:ident : command => `(
 
 macro "pair_synth " p1:ident p2:ident : command => `(
   #my_synth MyFrom (P1 := $p1) .out _ _ (sorry : $p2) (sorry : $p1) _
+  #my_synth MyFrom (P1 := $p1) .out _ _ (sorry : $p2) (sorry : $p1) _
+)
+
+macro "pair_fail_then_synth " p1:ident p2:ident : command => `(
+  variable (n : Nat) in #check (n : String)
   #my_synth MyFrom (P1 := $p1) .out _ _ (sorry : $p2) (sorry : $p1) _
 )
 
@@ -84,6 +89,52 @@ info: c0=2 c1=9
 #guard_msgs in
 pair_synth P1 P2
 
+-- Exception logged after a nested command throws over a local variable (`#check (n : String)`).
+/--
+error: Type mismatch
+  n
+has type
+  Nat
+but is expected to have type
+  String
+-/
+#guard_msgs in
+variable (n : Nat) in #check (n : String)
+
+-- Macro expanding to a failing `#check` over a local followed by `#my_synth` under `#guard_msgs`.
+/--
+error: Type mismatch
+  n✝
+has type
+  Nat
+but is expected to have type
+  String
+---
+info: c0=2 c1=9
+-/
+#guard_msgs in
+pair_fail_then_synth P1 P2
+
 end S
+
+-- Tactic calling `liftCommandElabM (elabCommand ...)` in the middle of a universe-polymorphic
+-- proof with an open goal must preserve the outer declaration's universe params and goal state.
+elab "lift_open_nat" : tactic => do
+  let cmd ← `(open Nat)
+  liftCommandElabM (Command.elabCommand cmd)
+
+elab "lift_open_nat_in" : tactic => do
+  let cmd ← `(open Nat in #check (0 : Nat))
+  liftCommandElabM (Command.elabCommand cmd)
+
+theorem liftOpenPreservesPolyGoal.{u} {α : Type u} (x : α) : x = x := by
+  lift_open_nat
+  rfl
+
+/-- info: 0 : Nat -/
+#guard_msgs in
+theorem liftOpenInPreservesPolyGoal.{u} {α : Type u} (x : α) : x = x := by
+  lift_open_nat_in
+  rfl
 
 end NestedCommandMVarReset
