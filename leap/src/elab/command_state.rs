@@ -30,20 +30,31 @@ impl std::ops::DerefMut for CommandState {
 
 pub(super) type ModUse = (Name, bool, bool);
 
-/// Who recorded the entries of `extraModUses`, in the order of the module's records. The synchronous extension exports
-/// all of them. Its local state has only those of the command prefix (no proof) and of the proof whose branch it is.
+/// Who recorded the entries of `extraModUses`. The synchronous extension exports all of them. Its local state has only
+/// those of the command prefix and of the proof whose branch it is.
 #[derive(Clone, Default)]
 pub(super) struct ModUses {
-    /// How often each entry was recorded by the commands that ended, and which of these a proof or the prefix recorded.
-    counts: PersistentMap<ModUse, usize>,
-    recorded: PersistentMap<(ModUse, Option<Name>), Shared<Vec<usize>>>,
-    /// Whether a proof recorded any of them.
+    /// For each entry the proofs, or none for the command prefix, that recorded it, in the order of the module's records.
+    settled: PersistentMap<ModUse, Shared<Vec<Option<Name>>>>,
+    /// Whether a proof is among them.
     by_proofs: bool,
     /// Writes in the current command still subject to tactic backtracking
-    /// and Lean environment selection.
-    pending: Option<LocalEntries<(ModUse, Option<Name>)>>,
+    /// and Lean environment selection, each with how many of the command prefix's before it are gone.
+    pending: Option<LocalEntries<(ModUse, Option<Name>, usize)>>,
     /// Names the content: every change draws a new one, and a copy keeps it.
     stamp: u64,
+}
+
+/// `owners` without the first `gone` of the command prefix, and with `owner`.
+fn add_owner(owners: &mut Vec<Option<Name>>, owner: Option<Name>, mut gone: usize) {
+    if gone > 0 {
+        owners.retain(|o| {
+            let drop = o.is_none() && gone > 0;
+            gone -= usize::from(drop);
+            !drop
+        });
+    }
+    owners.push(owner);
 }
 
 impl ModUses {
@@ -55,29 +66,43 @@ impl ModUses {
     /// The content's stamp when a proof recorded any entry, so that [`Self::hidden`] can hold of one.
     pub(super) fn proofs_stamp(&self) -> Option<u64> {
         let recorded = self.by_proofs
-            || self.pending.as_ref().is_some_and(|pending| pending.iter().any(|(_, proof)| proof.is_some()));
+            || self.pending.as_ref().is_some_and(|pending| pending.iter().any(|(_, proof, _)| proof.is_some()));
         recorded.then_some(self.stamp)
     }
 
-    fn add(&mut self, key: ModUse, proof: Option<Name>) {
-        let count = self.counts.entry(key).or_default();
-        self.recorded.entry((key, proof)).or_default().push(*count);
-        *count += 1;
-        self.by_proofs |= proof.is_some();
+    fn owners(&self, key: ModUse) -> std::borrow::Cow<'_, [Option<Name>]> {
+        let mut owners = std::borrow::Cow::Borrowed(self.settled.get(&key).map_or(&[][..], |owners| &owners[..]));
+        for &(entry, owner, gone) in self.pending.iter().flat_map(|pending| pending.iter()) {
+            if entry == key { add_owner(owners.to_mut(), owner, gone); }
+        }
+        owners
     }
 
+    /// How often the command prefix recorded the entry.
+    fn prefix_count(&self, key: ModUse) -> usize {
+        self.owners(key).iter().filter(|owner| owner.is_none()).count()
+    }
+
+    /// A proof records only what it doesn't see. So the environments in which the prefix recorded it before are gone.
     pub(super) fn record(&mut self, key: ModUse, proof: Option<Name>, layer: crate::record::RecordLayer) {
-        self.pending.get_or_insert_with(Default::default).push((key, proof), layer);
+        let gone = if proof.is_some() { self.prefix_count(key) } else { 0 };
+        self.pending.get_or_insert_with(Default::default).push((key, proof, gone), layer);
         self.changed();
     }
 
-    /// An entry that the proof recorded in a branch of its own, which joins the module's.
-    pub(super) fn merge_proof(&mut self, key: ModUse, proof: Name) {
+    /// An entry that the proof recorded in the branch that it forked from `start`, which joins the module's.
+    pub(super) fn merge_proof(&mut self, key: ModUse, proof: Name, start: &Self) {
+        let gone = start.prefix_count(key).min(self.prefix_count(key));
         match &mut self.pending {
-            Some(pending) => pending.push((key, Some(proof)), crate::record::MODULE_LAYER),
-            None => self.add(key, Some(proof)),
+            Some(pending) => pending.push((key, Some(proof), gone), crate::record::MODULE_LAYER),
+            None => self.settle_one(key, Some(proof), gone),
         }
         self.changed();
+    }
+
+    fn settle_one(&mut self, key: ModUse, owner: Option<Name>, gone: usize) {
+        add_owner(self.settled.entry(key).or_default(), owner, gone);
+        self.by_proofs |= owner.is_some();
     }
 
     pub(super) fn select_layers(&mut self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) {
@@ -90,31 +115,23 @@ impl ModUses {
     /// Commit only the environment selected at the end of the command.
     pub(super) fn settle(&mut self) {
         let Some(pending) = self.pending.take() else { return };
-        for &(key, proof) in pending.iter() { self.add(key, proof); }
+        for &(key, owner, gone) in pending.iter() { self.settle_one(key, owner, gone); }
         self.changed();
     }
 
     /// Whether the entry was recorded, but only by proofs whose branches `proof` (none: the command prefix) does not see.
     pub(super) fn hidden(&self, key: ModUse, proof: Option<Name>) -> bool {
-        let mut pending = self.pending.iter().flat_map(|pending| pending.iter()).filter(|(entry, _)| *entry == key).peekable();
-        (self.counts.contains_key(&key) || pending.peek().is_some())
-            && [None, proof].iter().all(|&owner| !self.recorded.contains_key(&(key, owner)))
-            && pending.all(|&(_, owner)| owner.is_some() && owner != proof)
+        let owners = self.owners(key);
+        !owners.is_empty() && owners.iter().all(|&owner| owner.is_some() && owner != proof)
     }
 
     /// Whether the branch of `proof` sees an entry, for the module's entries in the order in which they were recorded.
     pub(super) fn seen_in(&self, proof: Option<Name>) -> impl FnMut(ModUse) -> bool + '_ {
-        let mut pending: rustc_hash::FxHashMap<ModUse, Vec<Option<Name>>> = Default::default();
-        for &(key, owner) in self.pending.iter().flat_map(|pending| pending.iter()) { pending.entry(key).or_default().push(owner); }
-        let mut before: rustc_hash::FxHashMap<ModUse, usize> = Default::default();
+        let mut owners: rustc_hash::FxHashMap<ModUse, (std::borrow::Cow<'_, [Option<Name>]>, usize)> = Default::default();
         move |key| {
-            let before = before.entry(key).or_default();
-            let at = std::mem::replace(before, *before + 1);
-            let settled = self.counts.get(&key).copied().unwrap_or(0);
-            if at < settled {
-                return [None, proof].iter().any(|&owner| self.recorded.get(&(key, owner)).is_some_and(|all| all.binary_search(&at).is_ok()));
-            }
-            pending.get(&key).and_then(|owners| owners.get(at - settled)).is_none_or(|&owner| owner.is_none() || owner == proof)
+            let (owners, at) = owners.entry(key).or_insert_with(|| (self.owners(key), 0));
+            *at += 1;
+            owners.get(*at - 1).is_none_or(|&owner| owner.is_none() || owner == proof)
         }
     }
 }
@@ -299,6 +316,7 @@ pub(super) struct PublishedCommand {
 }
 
 impl PublishedCommand {
+    pub(super) fn mod_uses(&self) -> &ModUses { &self.roots.mod_uses }
 
     pub(super) fn into_local(self) -> CommandState {
         CommandState {
@@ -432,6 +450,23 @@ mod tests {
         assert!(uses.hidden(key, None));
         assert!(!uses.hidden(key, Some(Name(2))));
         assert!(!uses.hidden(key, Some(Name(3))));
+    }
+
+    #[test]
+    fn a_branch_sees_its_own_occurrences_and_the_prefixs() {
+        let mut uses = super::ModUses::default();
+        let (key, other) = ((Name(1), false, false), (Name(9), false, false));
+        for proof in [2, 3] { uses.record(key, Some(Name(proof)), crate::record::MODULE_LAYER); }
+        uses.record(other, Some(Name(3)), crate::record::MODULE_LAYER);
+        uses.settle();
+        uses.record(key, None, crate::record::MODULE_LAYER);
+        let list = [key, key, other, key];
+        let seen = |uses: &super::ModUses, proof: Option<Name>| list.map(uses.seen_in(proof));
+        assert_eq!(seen(&uses, None), [false, false, false, true]);
+        assert_eq!(seen(&uses, Some(Name(2))), [true, false, false, true]);
+        assert_eq!(seen(&uses, Some(Name(3))), [false, true, true, true]);
+        uses.settle();
+        assert_eq!(seen(&uses, Some(Name(3))), [false, true, true, true]);
     }
 
     #[test]

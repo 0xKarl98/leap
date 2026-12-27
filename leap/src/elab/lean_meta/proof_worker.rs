@@ -605,8 +605,9 @@ impl Effects {
             }
             if let Record::ExtraModUse { module, exported, meta } = record {
                 let key = (module, exported, meta);
-                e.command.mod_uses.merge_proof(key, name);
-                if let Some(lint) = &mut lint { lint.command.mod_uses.merge_proof(key, name); }
+                let start = owner.job.frame.command.mod_uses();
+                e.command.mod_uses.merge_proof(key, name, start);
+                if let Some(lint) = &mut lint { lint.command.mod_uses.merge_proof(key, name, start); }
                 e.m.log_entry(&record);
                 e.m.meta_env_modified();
             } else {
