@@ -1647,7 +1647,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                         return lean_main_in(prog_args, &workspace);
                     }
                     Ok(None) => {}
-                    Err(e) => fail_usage(&e),
+                    Err(e) => fail(&e),
                 }
             }
             let env_vars = resolve_lake_env(&workspace, &opts);
@@ -13918,7 +13918,7 @@ fn lean_main_in(args: &[String], dir: &Path) -> i32 {
             );
         }
         Ok(None) => {}
-        Err(e) => fail_usage(&e),
+        Err(e) => fail(&e),
     }
     fail("expected `--server`, `--version`, `--githash`, `--help`, `--print-prefix`, `--print-libdir`, `[--stdin] [--json] [-D name=value]... --run [FILE] [ARG…]`, or `[--stdin] [--json] [--setup FILE] [-D name=value]... [FILE]`")
 }
