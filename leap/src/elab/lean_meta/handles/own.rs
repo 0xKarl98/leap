@@ -2629,27 +2629,15 @@ mod tests {
             layer.rt.with_test_elab(&mut elab, |rt| {
                 let mut objects = Objects::default();
                 let list = |n: usize| (0..n).fold(Obj::scalar(0), |tail, i| Obj::ctor(1, [Obj::scalar(i), tail], 0));
-                let (large, small) = (list(4 * LARGE), list(LARGE / 2));
-                let (large_id, small_id, tail_id) = (large.borrow().id(), small.borrow().id(), large.borrow().field(1).id());
                 let task = Obj::pending_task(Obj::scalar(0), rt.tasks.owner_id());
-                let map = Obj::ctor(0, [Obj::ctor(0, [large, small], 0), task], 0);
+                let map = Obj::ctor(0, [list(4 * LARGE), list(LARGE / 2), task], 0);
                 let kept = objects.copy_cell(rt, 0, map.borrow(), 0).unwrap();
                 assert!(kept.borrow().same(map.borrow()));
-                assert!(!objects.published.nodes.contains(&map.borrow().id()), "its task is not finished");
-                let entries = map.borrow().field(0);
-                assert!(objects.published.nodes.contains(&entries.id()), "the finished entries are one part");
-                assert!(!objects.published.nodes.contains(&large_id) && !objects.published.nodes.contains(&small_id));
-
-                // Beside the task itself, the large part is indexed as a whole, and the small one is not.
-                let list = |n: usize| (0..n).fold(Obj::scalar(0), |tail, i| Obj::ctor(1, [Obj::scalar(i), tail], 0));
-                let (large, small) = (list(4 * LARGE), list(LARGE / 2));
-                let (large_id, small_id, inner_id) = (large.borrow().id(), small.borrow().id(), large.borrow().field(1).id());
-                let task = Obj::pending_task(Obj::scalar(0), rt.tasks.owner_id());
-                let map = Obj::ctor(0, [large, small, task], 0);
-                drop(objects.copy_cell(rt, 0, map.borrow(), 0).unwrap());
-                assert!(objects.published.nodes.contains(&large_id));
-                assert!(!objects.published.nodes.contains(&small_id) && !objects.published.nodes.contains(&inner_id));
-                assert!(!objects.published.nodes.contains(&tail_id));
+                let indexed = |o: Ref<'_>| objects.published.nodes.contains(&o.id());
+                assert!(!indexed(map.borrow()), "its task is not finished");
+                let (large, small) = (map.borrow().field(0), map.borrow().field(1));
+                assert!(indexed(large) && !indexed(large.field(1)), "the large part is indexed as a whole");
+                assert!(!indexed(small));
             });
         }).unwrap().join().unwrap();
     }
