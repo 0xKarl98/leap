@@ -661,3 +661,109 @@ error: failed to synthesize
 Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
 -/
 #guard_msgs in #synth Mark
+
+/-! Lean code that goes back to a state from before an `end` closes the section itself: it is still open there for Lean's
+extension states too. -/
+
+section
+attribute [local instance] one
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
+run_cmd do
+  let z ← get
+  elabCommand (← `(end))
+  set z
+  Lean.popScope
+  elabCommand (← `(#synth Mark))
+  set { z with messages := (← get).messages }
+/-- info: one -/
+#guard_msgs in #synth Mark
+end
+
+section
+attribute [local instance] one
+/--
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
+run_cmd do
+  let z ← get
+  elabCommand (← `(end))
+  set z
+  Lean.popScope
+  Lean.pushScope
+  elabCommand (← `(#synth Mark))
+  set { z with messages := (← get).messages }
+/-- info: one -/
+#guard_msgs in #synth Mark
+end
+
+section
+attribute [local instance] one
+/--
+info: one
+---
+error: failed to synthesize
+  Mark
+
+Hint: Additional diagnostic information may be available using the `set_option diagnostics true` command.
+-/
+#guard_msgs in
+run_cmd do
+  let z ← get
+  elabCommand (← `(end))
+  set z
+  elabCommand (← `(#synth Mark))
+  Lean.popScope
+  Lean.pushScope
+  elabCommand (← `(#synth Mark))
+  set { z with messages := (← get).messages }
+end
+
+/-! The number of scopes that Lean's instances have, in each state. -/
+
+/-- How many scopes `Lean.Meta.instanceExtension` has. -/
+def scopesOfInstances : CommandElabM Nat := do
+  return (Lean.Meta.instanceExtension.ext.getState (← getEnv)).stateStack.length
+section
+run_cmd do
+  let z ← get
+  let n ← scopesOfInstances
+  elabCommand (← `(end))
+  let ended ← get
+  elabCommand (← `(section))
+  elabCommand (← `(section))
+  let opened ← get
+  let mut seen := [← scopesOfInstances]
+  for s in [z, ended, opened, z, opened] do
+    set s
+    seen := seen ++ [← scopesOfInstances]
+  unless seen == [n + 1, n, n - 1, n + 1, n, n + 1] do throwError "{n}: {seen}"
+  -- What a command does after going back stays.
+  set z
+  elabCommand (← `(section))
+run_cmd do unless (← scopesOfInstances) == 3 do throwError "{← scopesOfInstances}"
+end
+end
+run_cmd do unless (← scopesOfInstances) == 1 do throwError "{← scopesOfInstances}"
+
+instance fallback : Mark := ⟨0⟩
+section
+attribute [local instance] one
+run_cmd do
+  let z ← get
+  elabCommand (← `(end))
+  set z
+  Lean.popScope
+  elabCommand (← `(def $(mkIdent `result) := Mark.n))
+end
+/-- info: 0 -/
+#guard_msgs in #eval result

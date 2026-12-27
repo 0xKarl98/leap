@@ -179,7 +179,7 @@ pub(super) struct Selection {
     added_at: BoundConstants,
     main_module: Option<ModuleId>,
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
-    scope_log: Shared<Vec<ScopeOp>>,
+    scope_log: Shared<Vec<super::LoggedScopeOp>>,
     scope_seen: Shared<FxHashMap<usize, usize>>,
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
