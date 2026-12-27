@@ -1423,8 +1423,6 @@ impl UserCache {
         output::fatal(format_args!("fetch artifact into {}", target.display()), e)
     }
 
-    /// [`UserCache::record_module`] of an elaboration that touched only what the cache checks.
-    #[cfg(test)]
     /// [`UserCache::record_module`] of a module whose elaboration read `reads`, under its key alone.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -1754,7 +1752,7 @@ fn recorded_read(read: &ObservedRead, norm_src: &Path, canon_ws: &Path, roots: &
         (if up == 0 { "source_rel" } else { "parent_rel" }, rel)
     };
     let hash = match std::fs::metadata(&file) {
-        Ok(meta) if meta.is_file() => Some(blake3::hash(&std::fs::read(&file).ok()?).to_hex().to_string()),
+        Ok(meta) if meta.is_file() => Some(crate::artifact::hex(&file_digest(&file)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         _ => return None,
     };

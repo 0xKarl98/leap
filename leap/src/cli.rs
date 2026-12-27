@@ -1499,7 +1499,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let (workspace, _) = opts.workspace_dir();
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
-            forget_own_modules(&workspace.join(".lake/leap"));
+            forget_own_modules(&workspace.join(".lake/leap"), &crate::elab::lean_meta::cache_dir().join("artifacts"));
             for rel in [".lake/leap", ".lake/build"] {
                 let p = workspace.join(rel);
                 if p.exists() {
@@ -2441,26 +2441,27 @@ fn cache_clean(root: &Path) -> i32 {
     }
 }
 
-/// Remove from the user's cache the artifacts of the workspace's own modules, as its state directory `state` has them, so that
-/// its next build makes them again. That is how a user makes leap take a change that no build notices, such as another version
-/// of a program that a module runs.
-fn forget_own_modules(state: &Path) {
+/// Remove the artifacts of the workspace's own modules, as its state directory `state` has them, from the user's store `store`, so
+/// that its next build makes them again. That is how a user makes leap take a change that no build notices, such as another
+/// version of a program that a module runs. It is also what they run when something is broken: what cannot be read of the
+/// state is passed over.
+fn forget_own_modules(state: &Path, store: &Path) {
+    #[derive(serde::Deserialize)]
+    struct Module { name: String, package: Option<String> }
+    #[derive(serde::Deserialize)]
+    struct Modules { root: Option<String>, modules: Vec<Module> }
     let set = state.join("set");
-    let Some(layers) = crate::build::deps::Layers::read(&set) else { return };
+    let text = |file: PathBuf| std::fs::read_to_string(file).unwrap_or_default();
+    let Some(base) = text(set.join("layers")).lines().find_map(|l| l.strip_prefix("base ")?.parse().ok()) else { return };
     // Dependencies that the last build made along with the workspace's modules are in the set beside them.
-    let dependencies: std::collections::HashSet<String> = if state.join("plan.json").is_file() {
-        let plan = Plan::load(&state.join("plan.json"));
-        plan.modules.into_iter().filter(|m| m.package != plan.root).map(|m| m.name).collect()
-    } else {
-        Default::default()
-    };
-    let modules = std::fs::read_to_string(set.join("modules.txt")).unwrap_or_default();
-    for (name, hash) in modules.lines().skip(layers.base).filter_map(|line| line.rsplit_once(' ')) {
+    let dependencies: std::collections::HashSet<String> = serde_json::from_str::<Modules>(&text(state.join("plan.json")))
+        .map(|plan| plan.modules.into_iter().filter(|m| m.package != plan.root).map(|m| m.name).collect()).unwrap_or_default();
+    for (name, hash) in text(set.join("modules.txt")).lines().skip(base).filter_map(|line| line.rsplit_once(' ')) {
+        let Ok(hash) = crate::artifact::of_hex(hash) else { continue };
         if dependencies.contains(name) { continue; }
-        let hash = crate::artifact::of_hex(hash).unwrap_or_else(|e| fail(&format!("{}: {e}", set.join("modules.txt").display())));
-        let artifact = crate::artifact::path(&crate::elab::lean_meta::cache_dir().join("artifacts"), &hash);
+        let artifact = crate::artifact::path(store, &hash);
         match std::fs::remove_file(&artifact) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => fail(&format!("{}: {e}", artifact.display())),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("warning: {}: {e}", artifact.display()),
             _ => {}
         }
     }
@@ -19789,6 +19790,38 @@ package dep
         assert_eq!(told(&trace_level, replayed()).0, ["ℹ [1/1] Replayed App.Bad", "trace", info]);
         let (lines, failed) = told(&|opts: &mut super::CliOptions| opts.fail_level = super::LogLevel::Trace, built());
         assert_eq!((lines, failed), (["ℹ [1/1] Building App.Bad", "trace", info].map(str::to_owned).to_vec(), vec!["App.Bad".to_owned()]));
+    }
+
+    /// `leap clean` takes the workspace's own modules from the user's store, not its dependencies, and does what it can with a state
+    /// that is damaged.
+    #[test]
+    fn clean_forgets_the_projects_own_modules() {
+        let dir = std::env::temp_dir().join(format!("leap-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, store) = (dir.join("state"), dir.join("store"));
+        std::fs::create_dir_all(state.join("set")).unwrap();
+        let modules = [("Init", [1u8; 32]), ("Dep", [2; 32]), ("App", [3; 32])];
+        let left = |plan: &str, layers: &str, extra: &str| -> Vec<&str> {
+            for (_, hash) in &modules {
+                let artifact = crate::artifact::path(&store, hash);
+                std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+                std::fs::write(artifact, "").unwrap();
+            }
+            let listed: String = modules.iter().map(|(m, hash)| super::set_line(m, hash)).collect();
+            std::fs::write(state.join("set/modules.txt"), listed + extra).unwrap();
+            std::fs::write(state.join("set/layers"), layers).unwrap();
+            std::fs::write(state.join("plan.json"), plan).unwrap();
+            super::forget_own_modules(&state, &store);
+            modules.iter().filter(|(_, hash)| crate::artifact::path(&store, hash).exists()).map(|(m, _)| *m).collect()
+        };
+        let plan = r#"{"root": "app", "modules": [{"name": "Dep", "package": "dep"}, {"name": "App", "package": "app"}]}"#;
+        let layers = "toolchain 1\nbase 1\n";
+        assert_eq!(left(plan, layers, ""), ["Init", "Dep"]);
+        assert_eq!(left(plan, layers, "cut short\nX 00"), ["Init", "Dep"]);
+        assert_eq!(left("{\"root\"", layers, ""), ["Init"], "without the plan the set's own part goes");
+        assert_eq!(left(plan, "base", ""), ["Init", "Dep", "App"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        super::forget_own_modules(&state, &store);
     }
 
     #[test]
