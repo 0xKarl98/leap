@@ -2262,6 +2262,7 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         ("dep/Dep/Simp.lean", "import Dep.Low\n@[simp] theorem low_eq : low = 1 := rfl\n".into()),
         ("Low.lean", format!("import Dep.Low\n#eval LOW\n#check top\n#eval TOP\n#eval (default : Fin 7)\nexample : low = 1 := by simp\ndef top := 5\n#eval top\n#print top\n{name}")),
         ("Again.lean", "import Dep.Low\nimport Dep.Simp\nexample : low = 1 := by simp\ntheorem low_eq : low = 1 := rfl\ndef own := 3\n#eval own\n".into()),
+        ("Warm.lean", "import Dep.Top\nimport Dep.Simp\ntheorem warm : top = 2 := by simp [top]\n".into()),
         ("Loads.lean", "import Dep.Low\nopen Lean\n#eval show CoreM Unit from do IO.println (← getEnv).header.moduleNames.back?\n".into()),
         ("Dep/Top.lean", format!("import Dep.Low\nexample : False := True.intro\n#check top\n{name}")),
         ("Dep/Simp.lean", format!("import Dep.Low\nexample : low = 1 := by simp\n{name}")),
@@ -2284,6 +2285,8 @@ fn lean_checks_a_file_over_a_ready_set_that_has_its_imports() {
         sets.sort();
         sets
     };
+    // A file with all of the set's imports leaves the set ready, which a build of so few modules does not.
+    assert_eq!(run(&leap, "", &["env", "lean", "Warm.lean"]), (Some(0), String::new(), String::new()));
     let before = sets();
     // The project imports less from here on, without a build: a file's plan has no more than the file imports.
     fs::write(root.join("p/P.lean"), "import Dep.Low\n").unwrap();
