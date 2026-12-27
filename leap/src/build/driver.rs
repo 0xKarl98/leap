@@ -746,8 +746,8 @@ fn build_with(
     {
         None
     } else if kernel_worker.is_ok() {
-        let can_project = set.layers.is_some() && layout.dep_end == layout.deps && stripe.is_none() && run_main.is_none();
-        let prep = if is_ws_set && can_project {
+        let can_project = set.layers.is_some() && layout.dep_end == full_deps && stripe.is_none();
+        let prep = if is_ws_set && can_project && run_main.is_none() {
             packed_kernel_image(&set, &layout, cache_source, true, &mut m.root_kernels.sources, &mut artifacts)
                 .unwrap_or_else(|| start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, cache_source, false, &mut m.root_kernels.sources))
         } else {
@@ -1950,7 +1950,10 @@ fn startup_phase(name: &str, start: &mut u64) {
     *start = crate::instr::raw();
 }
 
-/// This process's resident anonymous and file-backed memory, in bytes (`/proc/self/status`).
+/// This process's resident memory split, in bytes: on Linux, `(RssAnon, RssFile)` from `/proc/self/status`;
+/// on macOS, `(ri_phys_footprint, ri_resident_size.saturating_sub(ri_phys_footprint))` from `proc_pid_rusage`
+/// (note that `ri_phys_footprint` includes compressed pages, so under memory pressure it can exceed `ri_resident_size`
+/// and the second component saturates to 0).
 fn resident() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     {
@@ -1959,7 +1962,13 @@ fn resident() -> (u64, u64) {
             .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()).expect("a resident set field") << 10;
         (field("RssAnon:"), field("RssFile:"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        leap_sys::memory::process_memory(std::process::id())
+            .map(|m| (m.phys_footprint, m.rss.saturating_sub(m.phys_footprint)))
+            .unwrap_or((0, 0))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         (0, 0)
     }
