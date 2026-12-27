@@ -79,6 +79,13 @@ fn publish_messages(out: &std::path::Path, top: &std::path::Path, module: &str, 
     if top != out { write_messages(&top.join(file), messages); }
 }
 
+fn publish_json_messages(out: &std::path::Path, top: &std::path::Path, module: &str, messages: &str) {
+    if messages.is_empty() { return; }
+    let file = format!("{module}.messages.json");
+    write_messages(&out.join(&file), messages);
+    if top != out { write_messages(&top.join(file), messages); }
+}
+
 /// The stages of a module's build, with their user instructions.
 #[derive(Default)]
 pub(super) struct Stages {
@@ -273,9 +280,9 @@ fn build_with(
         Option<(super::plan::Plan, super::plan::RunPlanMeta)>,
     )>,
 ) -> Option<i32> {
-    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, file_name } = targets;
-    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, file_name) =
-        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *file_name);
+    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, file_name, json_messages } = targets;
+    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, file_name, json_messages) =
+        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *file_name, *json_messages);
     // `--run-main`'s program's executable: `--app-path`'s, or one that runs this build again up to its OUT argument,
     // with the arguments after it but the program's (run_module_main).
     let app = match app_path { Some(file) => App::File(file.to_path_buf()), None => App::Rerun({
@@ -1428,8 +1435,10 @@ fn build_with(
             Status::Failed { stage: "stand-in", command: None, line: None, kind: None, reason: "a probe's import without source: stock's".into() }
         } else {
             let settings = settings.remove(m);
-            let display_name = file_name.filter(|_| only.first().is_some_and(|t| t == m));
-            let mod_cache = if display_name.is_some() { None } else { cache.as_ref() };
+            let is_only_target = only.first().is_some_and(|t| t == m);
+            let display_name = file_name.filter(|_| is_only_target);
+            let json_file = json_messages.filter(|_| is_only_target);
+            let mod_cache = if display_name.is_some() || json_file.is_some() { None } else { cache.as_ref() };
             // The module's module key and key in the user's cache, and the cache's artifact of it.
             let module_key = mod_cache.map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(String::as_str)));
             // When any direct import is restored on a kernel-equivalent baseline substitute (`V_0` for `V_1`), `key`
@@ -1640,9 +1649,13 @@ fn build_with(
                     cx.e.leave_local_simp_scope(0);
                 }
                 // The module's messages (`M.messages`, `line:column: severity: text`), as Lean's build prints them.
-                let msgs = cx.e.take_module_messages();
+                let (msgs, json_msgs) = cx.e.take_module_messages_with_json(json_file);
                 let messages = if msgs.is_empty() { String::new() } else { msgs.join("\n") + "\n" };
                 publish_messages(&cx.out, top_out, m, &messages);
+                if let Some(jmsgs) = json_msgs && !jmsgs.is_empty() {
+                    let jtext = jmsgs.join("\n") + "\n";
+                    publish_json_messages(&cx.out, top_out, m, &jtext);
+                }
                 if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s)
                     && let Some(scope) = cache_scope(
                         file_name, &cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, m,

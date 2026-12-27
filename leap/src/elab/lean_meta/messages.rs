@@ -1154,8 +1154,32 @@ fn render<C: Core>(
         _ => return Err(Trap("invalid MessageSeverity".into())),
     };
     let flags = extract_message_flags(msg);
+    let kind = extract_message_kind(msg.data());
+    let cap = msg.caption().as_str();
+    let caption = (!cap.is_empty()).then(|| cap.to_owned());
     let lean = Some(LeanMessage { message: msg.to_owned(), environment: Some(environment.clone()).into() });
-    Ok(Rc::new(Message { severity, line, column, end, name, silent, flags, text: Default::default(), lean, reported }))
+    Ok(Rc::new(Message { severity, line, column, end, name, kind, caption, silent, flags, text: Default::default(), lean, reported }))
+}
+
+/// `Lean.MessageData.kind` (`Lean/Message.lean`): outermost `tagged` / `trace` name, unwrapping contexts.
+fn extract_message_kind(mut data: Ref<'_, lean::MessageData>) -> Option<String> {
+    use lean::MessageDataView as D;
+    loop {
+        match data.view() {
+            D::WithContext(d) => data = d.field1(),
+            D::WithNamingContext(d) => data = d.field1(),
+            D::OfOriginatingSyntax(d) => data = d.field1(),
+            D::Tagged(d) => {
+                let n = d.field0();
+                return (!n.is_scalar()).then(|| lean_rt::name::to_string(n));
+            }
+            D::Trace(d) => {
+                let n = d.cls();
+                return (!n.is_scalar()).then(|| lean_rt::name::to_string(n));
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Whether a Lean `Name` is the dot-separated string components `parts` (outermost first).

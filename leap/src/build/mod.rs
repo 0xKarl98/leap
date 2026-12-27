@@ -145,10 +145,12 @@ pub struct Targets<'a> {
     /// passed with `--stdin`), keeping disk reads pointed at the module's source file while skipping user-cache reuse
     /// for that virtual target.
     pub file_name: Option<&'a str>,
+    /// `--json-messages FILE`: write `Lean.SerialMessage` JSON lines (with `fileName = FILE`) to `OUT/MODULE.messages.json` for the target module.
+    pub json_messages: Option<&'a str>,
 }
 
 pub fn targets(rest: &[String]) -> Targets<'_> {
-    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None };
+    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None };
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -160,6 +162,7 @@ pub fn targets(rest: &[String]) -> Targets<'_> {
             "--app-path" => { t.app_path = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
             "--lean-file" => { t.lean_file = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
             "--file-name" => { t.file_name = Some(rest[i + 1].as_str()); i += 2; }
+            "--json-messages" => { t.json_messages = Some(rest[i + 1].as_str()); i += 2; }
             "--targets-file" => {
                 let text = std::fs::read_to_string(&rest[i + 1])
                     .unwrap_or_else(|e| panic!("{}: {e}", rest[i + 1]));

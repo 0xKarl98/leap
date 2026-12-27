@@ -2837,6 +2837,9 @@ fn build_standalone_file(
     if let Some(name) = lean_file.and_then(|lf| lf.file_name_override) {
         build.arg("--file-name").arg(name);
     }
+    if let Some(lf) = lean_file && lf.json {
+        build.arg("--json-messages").arg(lf.name);
+    }
     build
         .arg(&module_name)
         .env("LEAP_BUILD_LANES", cfg.jobs.unwrap_or(1).to_string());
@@ -5713,7 +5716,7 @@ impl Workspace {
         let prior_set = (!is_deps).then(|| self.set());
         let virtual_target: Option<&str> = scope
             .lean_file
-            .filter(|lf| lf.file_name_override.is_some())
+            .filter(|lf| lf.file_name_override.is_some() || lf.json)
             .and_then(|_| requested.first().map(String::as_str));
         let cacheable_unbuilt: Vec<&crate::build::plan::Module> = if let Some(vt) = virtual_target {
             unbuilt.iter().copied().filter(|m| m.name != vt).collect()
@@ -5932,6 +5935,9 @@ impl Workspace {
             if let Some(file) = checked { build.arg("--lean-file").arg(file); }
             if let Some(name) = scope.lean_file.and_then(|lf| lf.file_name_override) {
                 build.arg("--file-name").arg(name);
+            }
+            if let Some(lf) = scope.lean_file && lf.json {
+                build.arg("--json-messages").arg(lf.name);
             }
             if targets.len() > 16 {
                 let targets_file = out.with_extension("targets");
@@ -9662,18 +9668,26 @@ fn emit_status_row(
 ) -> Vec<String> {
     let Some(m) = row["module"].as_str() else { return Vec::new() };
     let messages = std::fs::read_to_string(out.join(format!("{m}.messages"))).unwrap_or_default();
-    emit_status_row_with_messages(
+    let json_messages = (scope.lean_file.is_some_and(|lf| lf.json) && scope.targets.contains(m))
+        .then(|| std::fs::read_to_string(out.join(format!("{m}.messages.json"))).ok())
+        .flatten();
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    emit_status_row_to_writers_with_json(
         display_root,
         files,
         plan_warnings,
         compile_trace,
         row,
         &messages,
+        json_messages.as_deref(),
         index,
         total,
         cfg,
         is_deps,
         scope,
+        &mut stdout,
+        &mut stderr,
     )
 }
 
@@ -9736,6 +9750,41 @@ fn emit_status_row_to_writers(
     stdout_w: &mut dyn std::io::Write,
     stderr_w: &mut dyn std::io::Write,
 ) -> Vec<String> {
+    emit_status_row_to_writers_with_json(
+        display_root,
+        files,
+        plan_warnings,
+        compile_trace,
+        row,
+        messages,
+        None,
+        index,
+        total,
+        cfg,
+        is_deps,
+        scope,
+        stdout_w,
+        stderr_w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_status_row_to_writers_with_json(
+    display_root: &Path,
+    files: &rustc_hash::FxHashMap<&str, &Path>,
+    plan_warnings: &rustc_hash::FxHashMap<&str, &[String]>,
+    compile_trace: Option<&CompileTraceContext>,
+    row: &serde_json::Value,
+    messages: &str,
+    json_messages: Option<&str>,
+    index: usize,
+    total: usize,
+    cfg: BuildCfg,
+    is_deps: bool,
+    scope: &ReportScope<'_, '_>,
+    stdout_w: &mut dyn std::io::Write,
+    stderr_w: &mut dyn std::io::Write,
+) -> Vec<String> {
     let status = row["status"].as_str();
     if status == Some("blocked") && cfg.is_raw_lean() {
         return Vec::new();
@@ -9750,7 +9799,7 @@ fn emit_status_row_to_writers(
         reason: row["reason"].as_str(),
     };
     let abs_file = files.get(m).copied();
-    emit_status_row_ref_to_writers(
+    emit_status_row_ref_to_writers_with_json(
         &mut |module| {
             files
                 .get(module)
@@ -9762,6 +9811,7 @@ fn emit_status_row_to_writers(
         compile_trace,
         row_ref,
         messages,
+        json_messages,
         index,
         total,
         cfg,
@@ -9788,6 +9838,41 @@ fn emit_status_row_ref_to_writers(
     stdout_w: &mut dyn std::io::Write,
     stderr_w: &mut dyn std::io::Write,
 ) -> Vec<String> {
+    emit_status_row_ref_to_writers_with_json(
+        file_of,
+        abs_file,
+        plan_warnings,
+        compile_trace,
+        row,
+        messages,
+        None,
+        index,
+        total,
+        cfg,
+        is_deps,
+        scope,
+        stdout_w,
+        stderr_w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_status_row_ref_to_writers_with_json(
+    file_of: &mut dyn FnMut(&str) -> String,
+    abs_file: Option<&Path>,
+    plan_warnings: &rustc_hash::FxHashMap<&str, &[String]>,
+    compile_trace: Option<&CompileTraceContext>,
+    row: StatusRowRef<'_>,
+    messages: &str,
+    json_messages: Option<&str>,
+    index: usize,
+    total: usize,
+    cfg: BuildCfg,
+    is_deps: bool,
+    scope: &ReportScope<'_, '_>,
+    stdout_w: &mut dyn std::io::Write,
+    stderr_w: &mut dyn std::io::Write,
+) -> Vec<String> {
     let status = row.status;
     if status == Some("blocked") && cfg.is_raw_lean() {
         return Vec::new();
@@ -9805,8 +9890,12 @@ fn emit_status_row_ref_to_writers(
         }
         let lines = format_lean_messages(messages, file);
         let has_error = lines.iter().any(|(severity, _)| *severity == "error");
-        for (_, text) in &lines {
-            stdout_w.write_all(text.as_bytes()).expect("write lean output");
+        if file.json && let Some(jtext) = json_messages {
+            stdout_w.write_all(jtext.as_bytes()).expect("write lean json output");
+        } else {
+            for (_, text) in &lines {
+                stdout_w.write_all(text.as_bytes()).expect("write lean output");
+            }
         }
         let _ = stdout_w.flush();
         if status == Some("failed") && !has_error {
@@ -10146,13 +10235,17 @@ fn report_build_rows_to_writers(
     for (i, row) in rows.iter().enumerate() {
         let Some(m) = row["module"].as_str() else { continue };
         let messages = std::fs::read_to_string(out.join(format!("{m}.messages"))).unwrap_or_default();
-        failed.extend(emit_status_row_to_writers(
+        let json_messages = (scope.lean_file.is_some_and(|lf| lf.json) && scope.targets.contains(m))
+            .then(|| std::fs::read_to_string(out.join(format!("{m}.messages.json"))).ok())
+            .flatten();
+        failed.extend(emit_status_row_to_writers_with_json(
             display_root,
             &files,
             &plan_warnings,
             compile_trace,
             row,
             &messages,
+            json_messages.as_deref(),
             index_offset + i + 1,
             total,
             cfg,
@@ -10677,23 +10770,7 @@ fn raw_lean_json_message(
     text: &str,
 ) -> String {
     let (line, column) = start.unwrap_or((1, 0));
-    let end_pos = end.map(|(el, ec)| serde_json::json!({ "column": ec, "line": el }));
-    let sev = match severity {
-        "info" => "information",
-        other => other,
-    };
-    let val = serde_json::json!({
-        "caption": "",
-        "data": text,
-        "endPos": end_pos,
-        "fileName": file,
-        "isSilent": false,
-        "keepFullRange": false,
-        "kind": kind.unwrap_or("[anonymous]"),
-        "pos": { "column": column, "line": line },
-        "severity": sev,
-    });
-    let mut s = serde_json::to_string(&val).expect("serialize SerialMessage JSON");
+    let mut s = crate::elab::log::format_serial_message_json(file, severity, line, column, end, kind, "", false, text);
     s.push('\n');
     s
 }
@@ -12616,7 +12693,8 @@ fn script_set(
     imports: Vec<crate::build::plan::Import>,
     defines: &[(String, String)],
     file_name_override: Option<&str>,
-) -> Result<(PathBuf, String), ProgramError> {
+    json_file: Option<&str>,
+) -> Result<(PathBuf, String, Option<String>), ProgramError> {
     let base_set = load_set(base);
     let file = std::path::absolute(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut row = file_module(module, &file, is_module, imports);
@@ -12624,7 +12702,7 @@ fn script_set(
     let plan = file_plan(row, true, false);
     let place = |artifact: &crate::artifact::Hash|
         crate::elab::lean_meta::cache_dir().join("lean-run").join(program_set_key(&base_set, module, &crate::artifact::hex(artifact)));
-    let hit = if file_name_override.is_some() {
+    let hit = if file_name_override.is_some() || json_file.is_some() {
         None
     } else {
         let cache = crate::build::user_cache::UserCache::open().for_lean_file(Some(&file));
@@ -12633,18 +12711,20 @@ fn script_set(
     };
     let work = crate::build::deps::sibling_temp(&place(&[0; 32]), "tmp");
     let mut cleanup = TempPath::new(work.clone());
-    let (built, messages) = match hit.and_then(|mut hits| hits.pop()) {
-        Some((name, entry)) => (vec![(name, entry.artifact)], entry.messages),
+    let (built, messages, json_messages) = match hit.and_then(|mut hits| hits.pop()) {
+        Some((name, entry)) => (vec![(name, entry.artifact)], entry.messages, None),
         None => {
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
             let plan = serde_json::to_value(&plan).expect("a script's plan");
-            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, &plan, &[]).inspect_err(|e| e.keep_log(&mut cleanup))?;
-            (built, std::fs::read_to_string(work.join("build").join(format!("{module}.messages"))).unwrap_or_default())
+            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, &plan, &[]).inspect_err(|e| e.keep_log(&mut cleanup))?;
+            let msgs = std::fs::read_to_string(work.join("build").join(format!("{module}.messages"))).unwrap_or_default();
+            let jmsgs = json_file.and_then(|_| std::fs::read_to_string(work.join("build").join(format!("{module}.messages.json"))).ok());
+            (built, msgs, jmsgs)
         }
     };
     let dir = place(&built[0].1);
     if !crate::build::deps::DependencySet::is_complete(&dir.join("set")) { write_program_set(&base_set, &work, &built, &dir)?; }
-    Ok((dir.join("set"), messages))
+    Ok((dir.join("set"), messages, json_messages))
 }
 
 fn build_program_set(
@@ -12662,7 +12742,7 @@ fn build_program_set(
         "isExported": i.is_exported, "isMeta": i.is_meta})).collect();
     let plan = serde_json::json!({"targets": [], "env": [], "natives": [], "leanVersion": lean_ver, "modules": [{"name": module, "file": file, "package": null, "module": is_module,
         "imports": imports, "settings": [], "precompile": false}]});
-    let built = build_program(&base_set.dir, &work, module, None, None, &plan, env).inspect_err(|e| e.keep_log(&mut cleanup))?;
+    let built = build_program(&base_set.dir, &work, module, None, None, None, &plan, env).inspect_err(|e| e.keep_log(&mut cleanup))?;
     write_program_set(base_set, &work, &built, dir)?;
     Ok(dir.join("set"))
 }
@@ -12676,7 +12756,8 @@ fn write_program_set(base_set: &crate::build::deps::DependencySet, work: &Path, 
 }
 
 /// Build `module`, the one of `plan`, over the set `base` into `work`/build: its artifact. `script` is its source when `lean` runs it.
-fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, plan: &serde_json::Value, env: &[(&str, String)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
+#[allow(clippy::too_many_arguments)]
+fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, plan: &serde_json::Value, env: &[(&str, String)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
     let plan_path = work.join("plan.json");
     std::fs::write(&plan_path, plan.to_string()).map_err(|e| format!("{}: {e}", plan_path.display()))?;
     let out = work.join("build");
@@ -12698,6 +12779,7 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     build.arg("build").arg("--plan").arg(plan_path).arg(base).arg(&out);
     if let Some(file) = script { build.arg("--lean-file").arg(file); }
     if let Some(name) = file_name_override { build.arg("--file-name").arg(name); }
+    if let Some(name) = json_messages { build.arg("--json-messages").arg(name); }
     build.arg(module).envs(env.iter().map(|(k, v)| (k, v))).env_remove("LEAP_LEAN_PATH");
     let log = work.join("build.log");
     let status = quiet_build_with_poll(build.stdin(Stdio::null()), &log, None, false, |_| {})?;
@@ -12706,7 +12788,14 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     }
     let built = built_modules(&out);
     if built.is_empty() {
-        let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default();
+        let messages = if json_messages.is_some() {
+            std::fs::read_to_string(out.join(format!("{module}.messages.json")))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default())
+        } else {
+            std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default()
+        };
         if !messages.trim().is_empty() {
             return Err(ProgramError::Rejected { module: module.to_owned(), work: work.to_path_buf(), messages });
         }
@@ -13478,20 +13567,27 @@ fn run_lean_script(
     };
     let file_name_override = is_stdin.then_some(display_name.as_str());
     let lean_file = LeanFile { name: &display_name, include_end_pos, json, file_name_override };
-    let print = |messages: &str| {
-        for (_, text) in format_lean_messages(messages, lean_file) { print!("{text}"); }
+    let print = |messages: &str, json_messages: Option<&str>| {
+        if json && let Some(jtext) = json_messages {
+            print!("{jtext}");
+        } else if json && messages.starts_with('{') {
+            print!("{messages}");
+        } else {
+            for (_, text) in format_lean_messages(messages, lean_file) { print!("{text}"); }
+        }
         std::io::Write::flush(&mut std::io::stdout()).expect("print the file's messages");
     };
-    let (set, messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override) {
+    let json_file = json.then_some(display_name.as_str());
+    let (set, messages, json_messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override, json_file) {
         Ok(built) => built,
         Err(ProgramError::Rejected { work, messages, .. }) => {
             remove_temp_path(&work);
-            print(&messages);
+            print(&messages, None);
             return 1;
         }
         Err(e) => e.exit(),
     };
-    print(&messages);
+    print(&messages, json_messages.as_deref());
     let leap = std::env::current_exe().expect("this executable");
     run_main_attached(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), &[])
 }

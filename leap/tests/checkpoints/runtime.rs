@@ -2668,8 +2668,8 @@ fn lean_stdin_matches_stock() {
         "def main : IO Unit := do let s ← (← IO.getStdin).readToEnd; IO.println s!\"stdin={s.length}\"\n",
     );
 
-    // `--json` exact match (info, warning with kind, error with endPos, and `--json --stdin --run`).
-    let json_src = "set_option linter.unusedVariables true\ndef f (x : Nat) := 1\n#check (1 : Nat)\ndef bad : Nat := \"x\"\n";
+    // `--json` exact match (info, warning with kind, named error, `#eval`, error with endPos, and `--json --stdin --run`).
+    let json_src = "set_option linter.unusedVariables true\ndef f (x : Nat) := 1\n#check (1 : Nat)\n#eval IO.println \"hello\"\ndef bad : Nat := \"x\"\ndef unk := noSuchThing\n";
     check_exact("--stdin --json", &["--stdin", "--json"], json_src);
     check_exact("--stdin virtual --json", &["--stdin", "Foo/Bar.lean", "--json"], "def bad : Nat := \"x\"\n");
     check_exact("--json --stdin --run", &["--json", "--stdin", "--run"], "#check (1 : Nat)\ndef main : IO Unit := IO.println \"ok\"\n");
