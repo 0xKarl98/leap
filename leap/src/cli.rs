@@ -2511,7 +2511,8 @@ fn run_exe(ws: &Workspace, name: &str, rest: &[String], cfg: BuildCfg, reuse_nat
     if reuse_native && file.is_file() && executable::program_dir(ws, &file).join("program").is_file() {
         let (files, verified) = ws.available_natives(&plan);
         let keys = plan.native_fingerprints(&files, &verified);
-        let programs = executable::Programs::prepare(ws, &plan, std::slice::from_ref(&exe.root), &keys, cfg, true);
+        let empty_cached_deps = rustc_hash::FxHashMap::default();
+        let programs = executable::Programs::prepare(ws, &plan, std::slice::from_ref(&exe.root), &keys, &empty_cached_deps, cfg, true);
         if programs.publish(ws, &exe, cfg, true) {
             use std::os::unix::process::CommandExt;
             clear_any_transient();
@@ -5040,8 +5041,6 @@ impl Workspace {
         let roots: Vec<_> = if link_exes && !cfg.olean_only {
             plan.targets.iter().filter_map(|t| t.exe.as_ref().map(|e| e.root.clone())).collect()
         } else { Vec::new() };
-        let programs = (!roots.is_empty()).then(|| executable::Programs::prepare(self, plan, &roots, &native_keys, cfg, false));
-        let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
         let mut dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.map(|_| cfg));
         if !cfg.no_cache && !cfg.olean_only {
             if over.is_some() && dep_count == 0 {
@@ -5080,18 +5079,11 @@ impl Workspace {
             let own: Vec<String> = plan.modules.iter().filter(|m| m.package == plan.root).map(|m| m.name.clone()).collect();
             self.take_oleans_as_is(plan, &own, &cached, over.map(|over| over.stock));
         }
-        // A packed dependency only supplies the checked artifact. If its C
-        // is missing, build the selected modules over the toolchain instead.
-        if let Some(slots) = slots {
-            let packed = match &dep_match {
-                DependencySetMatch::Complete(p) | DependencySetMatch::Partial { packed: p, .. } => Some(&p.dir),
-                DependencySetMatch::None => None,
-            };
-            if let Some(dir) = packed && load_manifest(dir).modules.iter().any(|(m, h)|
-                slots.get(m).is_some_and(|s| s.reusable.as_ref() != Some(h))) {
-                dep_match = DependencySetMatch::None;
-            }
-        }
+        let programs = (!roots.is_empty()).then(|| {
+            let cached_deps = self.cached_dep_artifacts(plan, &dep_match, &native_keys, &roots, cfg.no_olean);
+            executable::Programs::prepare(self, plan, &roots, &native_keys, &cached_deps, cfg, false)
+        });
+        let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
         // Reclaim abandoned per-invocation build directories and workspace kernel staging files from
         // interrupted runs before starting this build.
         sweep_abandoned_build_dirs_in(&self.state);
@@ -8427,6 +8419,66 @@ impl Workspace {
         };
         let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins);
         (hits.into_iter().map(|(_, _, entry, _)| entry.artifact).collect(), dependencies.len())
+    }
+
+    /// Cached dependency modules (`m.package != plan.root`) and their artifact hashes for executable
+    /// preparation. Never triggers a build; returns empty when no executable root imports a dependency.
+    fn cached_dep_artifacts(
+        &self,
+        plan: &Plan,
+        dep_match: &DependencySetMatch,
+        native_keys: &std::collections::HashMap<String, String>,
+        roots: &[String],
+        leap_only: bool,
+    ) -> rustc_hash::FxHashMap<String, crate::artifact::Hash> {
+        let dep_names: rustc_hash::FxHashSet<&str> = plan
+            .modules
+            .iter()
+            .filter(|m| m.package != plan.root)
+            .map(|m| m.name.as_str())
+            .collect();
+        if dep_names.is_empty() {
+            return Default::default();
+        }
+        let needed = transitive_module_closure(plan, roots);
+        if !needed.iter().any(|m| dep_names.contains(m)) {
+            return Default::default();
+        }
+        match dep_match {
+            DependencySetMatch::Complete(packed) | DependencySetMatch::Partial { packed, .. } => {
+                load_manifest(&packed.dir)
+                    .modules
+                    .iter()
+                    .filter(|(m, _)| dep_names.contains(m.as_str()))
+                    .map(|(m, h)| (m.clone(), *h))
+                    .collect()
+            }
+            DependencySetMatch::None => {
+                let dependencies = plan.dependencies();
+                let cache = crate::build::user_cache::UserCache::open();
+                let preferred_stand_ins = if leap_only {
+                    Default::default()
+                } else {
+                    self.prior_dep_stand_ins()
+                };
+                cached_prefix(
+                    &cache,
+                    crate::build::deps::SetView::Manifest(&load_manifest(&self.base)),
+                    &dependencies,
+                    &plan.settings(),
+                    native_keys,
+                    &self.dir,
+                    None,
+                    leap_only,
+                    true,
+                    false,
+                    &preferred_stand_ins,
+                )
+                .into_iter()
+                .map(|(m, _, entry, _)| (m, entry.artifact))
+                .collect()
+            }
+        }
     }
 
     /// `leap cache get`'s download, of what the user's cache lacks of the workspace's dependencies: the workspace's plan, with the keys of its

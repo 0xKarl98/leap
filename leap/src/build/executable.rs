@@ -115,6 +115,20 @@ impl Slot {
         slot
     }
 
+    /// Fast pre-check: whether a slot's `record.json` already exists on disk for `artifact` with
+    /// emitted C output, without reading `.lean` sources or hashing `module.c`. Callers still
+    /// validate full inputs and content digests through [`Slot::new`].
+    pub fn has_artifact_record(base: &Path, name: &str, artifact: &Hash) -> bool {
+        let dir = base.join(hex(blake3::hash(name.as_bytes()).as_bytes()));
+        let Ok(bytes) = std::fs::read(dir.join("record.json")) else {
+            return false;
+        };
+        let Ok(rec) = serde_json::from_slice::<Record>(&bytes) else {
+            return false;
+        };
+        rec.artifact == *artifact && rec.references.is_some()
+    }
+
     pub fn save(&self, artifact: Hash, output: Option<crate::elab::lean_meta::emit_c::Emitted>) -> Result<(), String> {
         let path = self.path();
         let write = |err| format!("writing {}: {err}", path.display());
@@ -206,6 +220,32 @@ mod tests {
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::File::options().append(true).open(slot.path()).unwrap().set_modified(later).unwrap();
         assert!(slot.read().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_artifact_record_requires_matching_artifact_and_c_output() {
+        let root = std::env::temp_dir().join(format!("leap-slot-has-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let artifact = [5; 32];
+        let other = [6; 32];
+        let inputs = [7; 32];
+        assert!(!Slot::has_artifact_record(&root, "Mod", &artifact));
+
+        let slot = Slot::new(&root, "Mod", inputs);
+        slot.save(artifact, None).unwrap();
+        assert!(!Slot::has_artifact_record(&root, "Mod", &artifact));
+
+        slot.save(
+            artifact,
+            Some(crate::elab::lean_meta::emit_c::Emitted {
+                source: "int main(void) { return 0; }\n".into(),
+                references: Vec::new(),
+            }),
+        )
+        .unwrap();
+        assert!(Slot::has_artifact_record(&root, "Mod", &artifact));
+        assert!(!Slot::has_artifact_record(&root, "Mod", &other));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
