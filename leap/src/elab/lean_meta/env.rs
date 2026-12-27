@@ -771,14 +771,18 @@ struct Marks {
     /// The earliest revision any of the states holds the module's records through.
     earliest: usize,
     behind: Option<std::sync::Arc<FxHashMap<usize, usize>>>,
+    /// The records that the version's own entries made (`hold_logged`), each range after its first revision and through
+    /// its second: the version never takes them.
+    own: Option<std::sync::Arc<Vec<(usize, usize)>>>,
 }
 
 impl Marks {
-    fn through(all: usize) -> Self { Self { all, earliest: all, behind: None } }
+    fn through(all: usize) -> Self { Self { all, earliest: all, behind: None, own: None } }
+    fn is_own(&self, id: usize) -> bool { self.own.as_ref().is_some_and(|own| own.iter().any(|&(after, through)| after < id && id <= through)) }
     /// `all`, but for the states of `behind`, each through its own revision before `all`.
     fn pinned(all: usize, behind: FxHashMap<usize, usize>) -> Self {
         let earliest = behind.values().copied().fold(all, usize::min);
-        Self { all, earliest, behind: (!behind.is_empty()).then(|| std::sync::Arc::new(behind)) }
+        Self { all, earliest, behind: (!behind.is_empty()).then(|| std::sync::Arc::new(behind)), own: None }
     }
     /// The revision extension `i`'s state holds the module's records through.
     fn of(&self, i: usize) -> usize { self.behind.as_ref().and_then(|b| b.get(&i).copied()).unwrap_or(self.all) }
@@ -9505,8 +9509,11 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
     let since = rt.host.exts.version_records[v - 1].earliest;
     if since >= now || rt.host.exts.version_scopes[v - 1] != rt.host.exts.realizations.active() { return Ok(()); }
     // The entries' constructors may read this version again.
-    let marks = std::mem::replace(&mut rt.host.exts.version_records[v - 1], Marks::through(now));
+    let own = rt.host.exts.version_records[v - 1].own.clone();
+    let marks = std::mem::replace(&mut rt.host.exts.version_records[v - 1], Marks { own, ..Marks::through(now) });
     let mut undo = VersionUndo { version: v, marks: marks.clone(), states: Vec::new(), through: now };
+    // Lean code can select the layers of these records again (`layers::apply_selection`).
+    let suspended = rt.host.exts.retired.iter().rev().any(|r| r.bound_to_layer && r.record.id as usize > since);
     // The states of the extensions that take the module's records, each from the revision it holds them through.
     let indices: Vec<usize> = rt.host.exts.versions[v - 1].keys().copied().filter(|&i| marks.of(i) < now).collect();
     let mut held = Vec::new();
@@ -9542,7 +9549,7 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
     };
     if held.is_empty() {
         keep_scoped(rt, scoped);
-        undo.keep(&mut rt.host.exts);
+        undo.keep(&mut rt.host.exts, suspended);
         return Ok(());
     }
     let module = rt.elab().module;
@@ -9553,13 +9560,14 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
     });
     if !any_pending {
         keep_scoped(rt, scoped);
-        undo.keep(&mut rt.host.exts);
+        undo.keep(&mut rt.host.exts, suspended);
         return Ok(());
     }
     let from = held.iter().map(|h| h.2).min().expect("an extension behind");
     let recs = super::records_after(&mod_name, from);
     let env_root = environment(rt, module)?;
     for rec in &recs {
+        if marks.is_own(rec.id as usize) { continue; }
         let mask = super::records::record_bucket_mask(&rec.record);
         if !held.iter().zip(&held_buckets).any(|((_, _, through), &b)| {
             rec.id as usize > *through && (mask & (1u64 << b)) != 0
@@ -9583,7 +9591,7 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
         }
     }
     keep_scoped(rt, scoped);
-    undo.keep(&mut rt.host.exts);
+    undo.keep(&mut rt.host.exts, suspended);
     Ok(())
 }
 
@@ -9595,20 +9603,24 @@ impl VersionUndo {
         }
     }
 
-    fn keep(self, exts: &mut Exts) {
-        if !self.states.is_empty() { exts.version_undo.push(self); }
+    /// Keep what goes back when records leave or come back to the module's log: the states replaced, or only the marks
+    /// when they passed records that are `suspended`.
+    fn keep(self, exts: &mut Exts, suspended: bool) {
+        if suspended || !self.states.is_empty() { exts.version_undo.push(self); }
     }
 }
 
-/// Native backtracking removed the module's records from `from_id` on: the versions that took them in place go back to
-/// their states before, and take the records still logged again when next read.
+/// The module's records from `from_id` on have changed: native backtracking removed them, or another selection of the
+/// record layers removed some or brought some back. The versions that took them in place, or passed them while they
+/// were suspended, go back to their states before, and take the records logged now when next read.
 pub(super) fn rewind_versions(exts: &mut Exts, from_id: usize) {
     while exts.version_undo.last().is_some_and(|u| u.through >= from_id) {
         let u = exts.version_undo.pop().expect("an undo entry");
         for (i, s) in u.states {
             exts.versions[u.version - 1].insert(i, s);
         }
-        exts.version_records[u.version - 1] = u.marks;
+        let marks = &mut exts.version_records[u.version - 1];
+        *marks = Marks { own: marks.own.take(), ..u.marks };
     }
 }
 
@@ -9672,11 +9684,13 @@ pub(super) fn synced_versions<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>) -> R<Vec
     Ok(versions)
 }
 
-/// The versions `synced_versions` gave hold the records logged since: their entries are the Lean code's own, which
-/// it made in them before its records were logged (`take_up_before_native`).
-pub(super) fn hold_logged<C: Core>(rt: &mut Rt<H<C>>, versions: &[usize]) {
+/// The records logged after revision `before` came from the Lean code's own entries in the versions `versions`, which hold
+/// them already (`take_up_before_native`).
+pub(super) fn hold_logged<C: Core>(rt: &mut Rt<H<C>>, versions: &[usize], before: usize) {
     let now = super::record_revision();
-    for &v in versions { rt.host.exts.version_records[v - 1] = Marks::through(now); }
+    for &v in versions {
+        std::sync::Arc::make_mut(rt.host.exts.version_records[v - 1].own.get_or_insert_default()).push((before, now));
+    }
 }
 
 /// The module's entries after the live log prefix through `since`, and the subset held by `env`.
@@ -9719,13 +9733,14 @@ pub(super) fn recent_entries<C: Core>(rt: &mut Rt<H<C>>, since: usize, start: &S
 }
 
 /// Which `RecordEntry`s of module `module`'s records logged after revision `since` environment `env` (borrowed) holds,
-/// by record id and entry (borrowed): a version of the running context holds those through the revisions of its
-/// states (`sync_version`), and a frozen environment of another context (a message's, a saved branch's) those of that
-/// context's log when it was frozen.
+/// by record id and entry (borrowed): a version of the running context holds those its selected record layers have
+/// (`layers::select_for_read`) through the revisions of its states (`sync_version`), and a frozen environment of another
+/// context (a message's, a saved branch's) those of that context's log when it was frozen.
 fn holds_records<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, module: &str, since: usize) -> R<impl Fn(u64, Ref<'_>) -> bool + use<C>> {
     let v = exts_version(env.exts())?;
     let frozen = v & realize::FROZEN != 0 && v & !realize::FROZEN != rt.host.exts.realizations.active();
-    let ids: Option<rustc_hash::FxHashSet<u64>> = frozen.then(|| realize::context_record_ids(rt, v & !realize::FROZEN, module, since));
+    let ids: rustc_hash::FxHashSet<u64> = if frozen { realize::context_record_ids(rt, v & !realize::FROZEN, module, since) }
+        else { super::records_after(module, since).iter().map(|r| r.id).collect() };
     let marks = if v == 0 || v & realize::FROZEN != 0 { Marks::through(usize::MAX) } else {
         sync_version(rt, v)?;
         rt.host.exts.version_records[v - 1].clone()
@@ -9735,11 +9750,9 @@ fn holds_records<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, module: &str, since: 
     for (&i, &through) in marks.behind.iter().flat_map(|b| b.iter()) {
         if let Some((_, name)) = record_taker(rt, i)? { behind.insert(name, through); }
     }
-    Ok(move |id: u64, e: Ref<'_>| match &ids {
-        Some(ids) => ids.contains(&id),
-        None if behind.is_empty() => id as usize <= marks.all,
-        None => id as usize <= behind.get(name_text(e.field(0)).as_str()).copied().unwrap_or(marks.all),
-    })
+    Ok(move |id: u64, e: Ref<'_>| ids.contains(&id) && (frozen || id as usize <= if behind.is_empty() { marks.all } else {
+        behind.get(name_text(e.field(0)).as_str()).copied().unwrap_or(marks.all)
+    }))
 }
 
 /// A saved journal owns the Lean objects that cannot be reconstructed from a native record.
@@ -16689,6 +16702,15 @@ fn modify_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Obj, f: Obj) -> 
     Ok(exts)
 }
 lean_rt::prim! {
+    /// `modifyStateCore._redArg (ext) (env) (f) (asyncMode : @&) (asyncDecl) (bumpGen)`: Lean code can change a state of an
+    /// environment it went back to before it reads one, so `env`'s record layers are selected as for a read.
+    fn modify_state_core[C: Core](rt: H<C>, ext: Obj, env: Obj, f: Obj, async_mode: Ref, async_decl: Obj, bump_gen: u8) -> Obj {
+        super::layers::select_for_read(rt, Env::of(env.borrow())?).map_err(Trap)?;
+        rt.fallback_fn((ext, env, f, async_mode, async_decl, bump_gen))
+    }
+}
+
+lean_rt::prim! {
     /// `setStateImpl (σ) (ext : @&) (exts) (s)`.
     fn set_state_impl[C: Core](rt: H<C>, _sigma: Erased, ext: Ref, exts: Obj, s: Obj) -> Obj {
         if lean_states(exts.borrow()) {
@@ -19546,6 +19568,7 @@ pub fn register<C: Core>(rt: &mut Rt<H<C>>) {
         ("Lean.MapDeclarationExtension.contains._redArg", map_declaration_contains::<C>()),
         ("Lean.TagDeclarationExtension.isTagged", tag_declaration_contains::<C>()),
         ("Lean.TagAttribute.hasTag", attribute_has_tag::<C>()),
+        ("_private.Lean.Environment.0.Lean.EnvExtension.modifyStateCore._redArg", modify_state_core::<C>()),
         ("_private.Lean.Environment.0.Lean.EnvExtension.modifyStateImpl", modify_state_impl::<C>()),
         ("_private.Lean.Environment.0.Lean.EnvExtension.setStateImpl", set_state_impl::<C>()),
     ];

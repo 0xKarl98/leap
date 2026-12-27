@@ -1538,7 +1538,6 @@ pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::St
         let (recent, held) = env::recent_entries(rt, since, env0_root, env::Env::of(env1)?)?;
         let recent = recent.into_obj().downcast().map_err(Trap)?;
         let held = held.into_obj().downcast().map_err(Trap)?;
-        let held = held_mod_uses(rt, env0_root, env1, &recent, held)?;
         let out = lean_rt::calls::new_records(rt, env0_root.clone().into_obj(), env1.to_owned(), names, recent, held, lean_rt::typed::Erased)?;
         let out = io_value(rt, out, "the records of Lean code's changes")?;
         if ns_ext_name.is_none() {
@@ -1560,31 +1559,6 @@ pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::St
     Ok(Obj::array_of(pairs.into_iter()))
 }
 
-/// The entries `held` without the module uses that `env1` lacks. A proof records uses that earlier proofs have recorded
-/// too, so an equal entry doesn't tell that `env1` has a record: its entries after those it shares with `env0`, which ends
-/// with the entries `recent`, do. A state that a proof search saved can lack a record of its revision.
-fn held_mod_uses<C: Core>(rt: &mut Rt<MetaHost<C>>, env0: &env::State, env1: Ref<'_>, recent: &Obj<lean_rt::view::Array<Any>>, held: Obj<lean_rt::view::Array<Any>>) -> lean_rt::interp::R<Obj<lean_rt::view::Array<Any>>> {
-    let extension = extra_mod_uses_name(rt)?;
-    // `Leap.RecordEntry`: the extension's name and the entry.
-    let is_use = |e: Ref<'_>| e.field(0).downcast::<lean_rt::views::Name>().is_ok_and(|n| lean_rt::name::to_string(n) == extension);
-    if !held.borrow().iter().any(|e| is_use(e.erase())) { return Ok(held); }
-    let recorded = recent.borrow().iter().filter(|e| is_use(e.erase())).count();
-    let mut uses = |env: Obj| -> lean_rt::interp::R<Vec<super::command_state::ModUse>> {
-        let out = lean_rt::calls::extra_mod_uses_in_sync(rt, env)?;
-        Ok(module_uses(rt, out.borrow(), usize::MAX))
-    };
-    let before = uses(env0.clone().into_obj())?.len();
-    let mut added = uses(env1.to_owned())?;
-    added.truncate((added.len() + recorded).saturating_sub(before));
-    let kept: Vec<Obj> = held.borrow().iter().map(|e| e.erase().to_owned()).filter(|e| {
-        if !is_use(e.borrow()) { return true; }
-        let entry = e.borrow().field(1).downcast::<lean_rt::views::ExtraModUse>().expect("a module use");
-        let entry = (syntax::native_name_ref(&mut rt.host, entry.module()), entry.is_exported(), entry.is_meta());
-        added.iter().position(|&use_| use_ == entry).map(|at| added.swap_remove(at)).is_some()
-    }).collect();
-    Ok(Obj::array_of(kept.into_iter()))
-}
-
 /// What `Leap.newRecords` gives: each record's name with the entries it holds.
 type NewRecords = lean_rt::view::Array<lean_rt::view::Prod<lean_rt::view::Str, lean_rt::view::Array<Any>>>;
 
@@ -1604,7 +1578,11 @@ pub(super) fn take_up_before_native<C: Core, S: env::EnvState>(rt: &mut Rt<MetaH
     if !file_build() || !rt.host.realizing.is_empty() { return Ok(()); }
     let env = S::env_of(state.get_owned().borrow()).to_owned();
     let env = env.borrow();
-    if !env::Env::of(env)?.engine() { return Ok(()); }
+    let caller = env::Env::of(env)?;
+    if !caller.engine() { return Ok(()); }
+    // The module's environment has what the caller's sees: another branch can have the caller's entries in a record.
+    env::select_constants_epoch(rt, caller);
+    layers::select_environment(rt, caller.epoch(), layers::Selection::After(0)).map_err(Trap)?;
     let module = rt.elab().module;
     let env0 = env::environment(rt, module)?;
     if env.same(env0.ref_handle()) { return Ok(()); }
@@ -1619,8 +1597,9 @@ pub(super) fn take_up_before_native<C: Core, S: env::EnvState>(rt: &mut Rt<MetaH
     let out = new_records(rt, &env0, env, &taken)?;
     if out.borrow().is_empty() { return Ok(()); }
     let layer = layers::enter(rt);
+    let before = record_revision();
     let taken_up = rt.elab().take_records(lean_records(&out));
-    env::hold_logged(rt, &versions);
+    env::hold_logged(rt, &versions, before);
     let left = layers::leave_into(rt, layer, state);
     taken_up.map_err(|x| Trap(format!("meta layer: Lean code's records before native work: {x:?}")))?;
     left
