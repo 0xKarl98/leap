@@ -38,6 +38,19 @@ partial def scopes (e : Expr) : Array (Name × List MacroScope) := (go e |>.run 
     | .mdata _ e | .proj _ _ e => go e
     | _ => pure ()
 
+/-- The scopes in the generated definitions whose names have `part`. -/
+def showGenerated (part : String) : CommandElabM Unit := do
+  let env ← getEnv
+  let mut made : Array (String × Expr) := #[]
+  for (n, c) in env.constants.map₂.toList do
+    let (.str _ s, some v) := (n, c.value?) | continue
+    unless s.startsWith "_aux_" && (part.isEmpty || (s.splitOn part).length > 1) do continue
+    -- The names without the module's.
+    let inPrivate := s!"_private_{(← getMainModule).toString.replace "." "_"}_0_"
+    made := made.push (("___".intercalate ((s.splitOn "___").drop 1)).replace inPrivate "", v)
+  for (n, v) in made.qsort (·.1 < ·.1) do
+    logInfo s!"{n}: {scopes v}"
+
 /--
 info: elabRules_commandMy_command__1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr, [13]), (x, [2]), (__discr, [15])]
 ---
@@ -76,17 +89,7 @@ info: unexpand_Nat_succ_1: #[(x, [5]), (__discr, [9]), (__discr, [12]), (__discr
 info: unexpand_Nat_zero_1: #[(x, [5]), (__discr, [9]), (f, [2]), (info, [37]), (scp, [37]), (quotCtx, [37]), (__discr, [13])]
 -/
 #guard_msgs in
-run_cmd do
-  let env ← getEnv
-  let mut made : Array (String × Expr) := #[]
-  for (n, c) in env.constants.map₂.toList do
-    let (.str _ s, some v) := (n, c.value?) | continue
-    unless s.startsWith "_aux_" do continue
-    -- The names without the module's.
-    let inPrivate := s!"_private_{(← getMainModule).toString.replace "." "_"}_0_"
-    made := made.push (("___".intercalate ((s.splitOn "___").drop 1)).replace inPrivate "", v)
-  for (n, v) in made.qsort (·.1 < ·.1) do
-    logInfo s!"{n}: {scopes v}"
+run_cmd showGenerated ""
 
 example : (my_rules (3)) = 4 := rfl
 example : (my_macro 1) = 3 := rfl
@@ -126,3 +129,63 @@ info: bound: #[(x, [7]), (x, [9]), (x, [18]), (x, [25])]
 run_cmd do
   for n in [``second, ``first, ``both, ``named, ``all, ``bound] do
     logInfo s!"{n}: {scopes ((← getEnv).find? n |>.get!.value!)}"
+
+/-! The variables of a section are elaborated before each generated definition, and a notation's right-hand side is checked
+where it is quoted. -/
+section
+variable (n m : Nat) {α : Type} [Inhabited α]
+macro "sec_macro " x:term : term => `($x + 1)
+elab "sec_term " x:term : term => Term.elabTerm x none
+notation "sec_notation " x => Nat.succ x
+notation "sec_unfolds " x => Nat.zero + x
+local notation "sec_variable " x => n + x
+local infixl:65 " +sec " => fun a b => a + b + m
+/--
+info: elabRules_termSec_term__1: #[(stx, [15]), (x, [14]), (__discr, [16]), (__discr, [19]), (__discr, [20]), (x, [2]), (__discr, [22])]
+---
+info: macroRules_termSec_macro__1: #[(x, [13]), (__discr, [17]), (__discr, [20]), (__discr, [21]), (x, [2]), (info, [63]), (scp, [63]), (quotCtx, [63]), (__discr, [23])]
+---
+info: macroRules_termSec_notation__1: #[(x, [13]), (__discr, [17]), (__discr, [20]), (__discr, [21]), (info, [56]), (scp, [56]), (quotCtx, [56]), (__discr, [23])]
+---
+info: macroRules_termSec_unfolds__1: #[(x, [13]), (__discr, [17]), (__discr, [20]), (__discr, [21]), (info, [57]), (scp, [57]), (quotCtx, [57]), (__discr, [23])]
+---
+info: macroRules_termSec_variable__1: #[(x, [13]), (__discr, [17]), (__discr, [20]), (__discr, [21]), (info, [65]), (scp, [65]), (quotCtx, [65]), (__discr, [23])]
+---
+info: macroRules_term_+sec__1: #[(x, [13]), (__discr, [17]), (__discr, [20]), (__discr, [21]), (__discr, [22]), (rhs, [3]), (lhs, [3]), (info, [79]), (scp, [79]), (quotCtx, [79]), (__discr, [24])]
+-/
+#guard_msgs in
+run_cmd showGenerated "ec_"
+example : (sec_variable 1) = n + 1 := rfl
+end
+notation "checked_unfolds " x => Nat.zero + x
+notation "checked_paren " x => (Nat.add x x)
+set_option quotPrecheck false
+notation "unchecked_unfolds " x => Nat.zero + x
+notation "unchecked_paren " x => (Nat.add x x)
+set_option quotPrecheck true
+/--
+info: macroRules_termChecked_paren__1: #[(x, [7]), (__discr, [11]), (__discr, [14]), (__discr, [15]), (info, [51]), (scp, [51]), (quotCtx, [51]), (__discr, [17])]
+---
+info: macroRules_termChecked_unfolds__1: #[(x, [7]), (__discr, [11]), (__discr, [14]), (__discr, [15]), (info, [51]), (scp, [51]), (quotCtx, [51]), (__discr, [17])]
+---
+info: macroRules_termUnchecked_paren__1: #[(x, [7]), (__discr, [11]), (__discr, [14]), (__discr, [15]), (info, [50]), (scp, [50]), (quotCtx, [50]), (__discr, [17])]
+---
+info: macroRules_termUnchecked_unfolds__1: #[(x, [7]), (__discr, [11]), (__discr, [14]), (__discr, [15]), (info, [50]), (scp, [50]), (quotCtx, [50]), (__discr, [17])]
+-/
+#guard_msgs in
+run_cmd showGenerated "hecked_"
+
+/-! A notation that fails its check has no rule. -/
+/--
+error: Unknown identifier `unknownFunction` at quotation precheck
+
+Note: You can use `set_option quotPrecheck false` to disable this check.
+-/
+#guard_msgs in
+notation "refused " x => unknownFunction x
+/--
+error: elaboration function for `termRefused_` has not been implemented
+  refused 1
+-/
+#guard_msgs in
+#check refused 1

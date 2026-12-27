@@ -152,13 +152,9 @@ impl Host for Checker<'_> {
     fn expand_cdot(&mut self, e: &Stx, info: Option<Name>) -> R<Option<Stx>> {
         Ok(self.e.expand_cdot(&e.to_syntax(), info)?.map(|s| s.to_stx()))
     }
-    fn precheck_notation(&mut self, qrhs: &Stx, local: bool) -> R<()> {
-        let decl = if local { "Leap.precheckLocalNotationCommand" } else { "Leap.precheckNotationCommand" };
-        self.e.lean_builtin_command(decl, "notation", false, qrhs).map_err(|e| format!("{e:?}").into())
-    }
-    fn with_prechecked_quotation<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    fn with_section_variables_in_quotations<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let opts = self.e.m.opts;
-        self.e.command.scope.options.push(("quotPrecheck".into(), "false".into()));
+        self.e.command.scope.options.push(("quotPrecheck.allowSectionVars".into(), "true".into()));
         let r = f(self);
         self.e.command.scope.options.pop();
         self.e.m.opts = opts;

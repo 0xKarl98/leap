@@ -177,13 +177,11 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
     let deprecated = h.is_deprecated_syntax(k);
     let r = h.with_deprecation_context(deprecated, |h| super::rules::made_command(h, 2, |h| {
         let name = super::rules::rules_name(h, kind, k);
-        // Elaborating its ``($qrhs)`` prechecks it (`elabPrecheckedQuot`).
-        let r = h.precheck_notation(&qrhs, matches!(kind, Kind::Local));
-        out.log(r);
         let rhs = term_quot(h, qrhs.clone());
         let rhs = node(h, "Lean.Parser.Term.precheckedQuot", vec![atom("`"), rhs]).to_syntax();
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
-        h.with_prechecked_quotation(|h| super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out))?;
+        let rules = |h: &mut H| super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out);
+        if matches!(kind, Kind::Local) { h.with_section_variables_in_quotations(rules)? } else { rules(h)? }
         super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out);
         Ok(())
     }));
