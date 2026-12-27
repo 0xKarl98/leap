@@ -47,7 +47,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const STOCK_TOOLCHAIN: Toolchain<'static> = Toolchain { version: env!("LEAN_VERSION"), githash: env!("LEAN_GITHASH") };
+pub(super) const STOCK_TOOLCHAIN: Toolchain<'static> =
+    Toolchain { version: env!("LEAN_VERSION"), githash: env!("LEAN_GITHASH") };
 const CORE_ROOTS: &[&str] = &["Init", "Std", "Lean", "Lake"];
 
 const HELP: &str = "\
@@ -123,7 +124,7 @@ fn parse_cli(args: &[String]) -> CliOpts {
     }
 }
 
-fn println_unless_silent(msg: &str, silent: bool) {
+pub(super) fn println_unless_silent(msg: &str, silent: bool) {
     if !silent {
         println!("{msg}");
     }
@@ -138,7 +139,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
 }
 
-fn kernel_threads() -> NonZeroUsize {
+pub(super) fn kernel_threads() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
 }
 
@@ -266,7 +267,7 @@ fn find_all_oleans(sp: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn adjust_olean_level(olean: &Path, suffix: &str) -> PathBuf {
+pub(super) fn adjust_olean_level(olean: &Path, suffix: &str) -> PathBuf {
     let mut os = olean.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
@@ -815,17 +816,46 @@ fn verify_part_constant(st: &Store, module: &str, part_name: &str, shallow: &Con
     Err(format!("{module}: {part_name} part disagrees with private part on declaration '{dname}'"))
 }
 
-struct ModuleLoader {
+pub(super) struct ModuleLoader {
     search_path: Vec<PathBuf>,
     release_core: Option<DependencySet>,
     release_core_index: FxHashMap<String, usize>,
     release_core_used: BTreeSet<String>,
 }
 
+fn has_any_core_olean(sp: &[PathBuf]) -> bool {
+    fn dir_has_olean(dir: &Path) -> bool {
+        let Ok(rd) = fs::read_dir(dir) else { return false };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if dir_has_olean(&p) {
+                    return true;
+                }
+            } else if p.extension().is_some_and(|e| e == "olean") {
+                return true;
+            }
+        }
+        false
+    }
+    for root in sp {
+        for core in CORE_ROOTS {
+            if root.join(format!("{core}.olean")).is_file() {
+                return true;
+            }
+            let sub = root.join(core);
+            if sub.is_dir() && dir_has_olean(&sub) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl ModuleLoader {
     fn new(sp: Vec<PathBuf>) -> Self {
         // All-or-nothing core fallback: if ANY core `.olean` exists on `LEAN_PATH`, never fall back to Leap's release.
-        let any_core_olean = find_all_oleans(&sp).iter().any(|(m, _)| is_core_module(m));
+        let any_core_olean = has_any_core_olean(&sp);
         let (release_core, release_core_index) = if any_core_olean {
             (None, FxHashMap::default())
         } else {
@@ -840,6 +870,28 @@ impl ModuleLoader {
             }
         };
         Self { search_path: sp, release_core, release_core_index, release_core_used: BTreeSet::new() }
+    }
+
+    pub(super) fn resolve_source(&mut self, module: &str) -> Result<super::leanchecker_stream::ModSource, String> {
+        if let Some(olean) = find_olean_on_path(module, &self.search_path) {
+            return Ok(super::leanchecker_stream::ModSource::Olean(olean));
+        }
+        if is_core_module(module)
+            && let Some(&k) = self.release_core_index.get(module)
+        {
+            self.release_core_used.insert(module.to_string());
+            return Ok(super::leanchecker_stream::ModSource::ReleaseCore(k));
+        }
+        let expected = self
+            .search_path
+            .first()
+            .map(|d| d.join(module_rel_olean(module)))
+            .unwrap_or_else(|| module_rel_olean(module));
+        Err(format!("object file '{}' of module {module} does not exist", expected.display()))
+    }
+
+    pub(super) fn release_core_ref(&self) -> Option<&DependencySet> {
+        self.release_core.as_ref()
     }
 
     fn load(&mut self, st: &mut Store, module: &str) -> Result<LoadedModule, String> {
@@ -1034,7 +1086,7 @@ impl ModuleLoader {
     }
 }
 
-fn parse_name_json(names: &mut crate::name::Names, v: &serde_json::Value) -> Option<Name> {
+pub(super) fn parse_name_json(names: &mut crate::name::Names, v: &serde_json::Value) -> Option<Name> {
     if let Some(s) = v.as_str() {
         let mut cur = Name::ANON;
         for seg in s.split('.') {
@@ -2134,6 +2186,9 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
 /// Mode 1: `--fresh <module>` — load full private transitive closure, apply stock's `subsumesInfo` duplicate rule,
 /// check both proofs of any duplicate theorem with a distinct proof, and replay into a fresh `Input`.
 fn replay_from_fresh(loader: &mut ModuleLoader, root_mod: &str) -> Result<(), String> {
+    if super::leanchecker_stream::replay_from_fresh_fast(loader, root_mod)? {
+        return Ok(());
+    }
     let mut st = Store::empty();
     let mut loaded: FxHashMap<String, LoadedModule> = FxHashMap::default();
     let mut order: Vec<String> = Vec::new();
@@ -2213,6 +2268,9 @@ fn replay_default_targets(
     verbose: bool,
     silent: bool,
 ) -> Result<(), String> {
+    if super::leanchecker_stream::replay_default_targets_fast(loader, targets, verbose, silent)? {
+        return Ok(());
+    }
     let mut st = Store::empty();
     let mut loaded: FxHashMap<String, LoadedModule> = FxHashMap::default();
     let mut topo: Vec<String> = Vec::new();
@@ -2337,7 +2395,7 @@ fn replay_default_targets(
                 println_unless_silent(&format!("replaying {name}"), silent);
             }
         } else if verbose {
-            println_unless_silent(&format!("rechecking import {name}"), silent);
+            eprintln!("leanchecker: rechecking import {name}");
         }
 
         // Check every module from its decoded `.olean` bytes in this run; no cached record is reused.

@@ -116,12 +116,13 @@ check "fresh-multi-rejects" bash -lc '
 # 3. Default mode checks both imports and targets from scratch every run without writing cache records.
 rm -rf "$LEAP_HOME/.cache/leap/leanchecker"
 run1_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r1.err")
-check "default-first-run-rechecks-import" grep -q "rechecking import Pkg.Base" <<< "$run1_out"
+check "default-first-run-rechecks-import" grep -q "rechecking import Pkg.Base" "$TMP/r1.err"
+check "default-stdout-no-rechecking-import" bash -lc '! grep -q "rechecking import" <<< "'"$run1_out"'"'
 check "default-first-run-replays-target" grep -q "replaying Pkg.Use" <<< "$run1_out"
 check "default-writes-no-cache-records" test ! -e "$LEAP_HOME/.cache/leap/leanchecker"
 
 run2_out=$(cd "$PROJ" && HOME="$LEAP_HOME" LEAN_PATH="$LP" "$LEAP_LC" -v Pkg.Use 2>"$TMP/r2.err")
-check "default-second-run-still-rechecks-import" grep -q "rechecking import Pkg.Base" <<< "$run2_out"
+check "default-second-run-still-rechecks-import" grep -q "rechecking import Pkg.Base" "$TMP/r2.err"
 check "default-second-run-still-replays-target" grep -q "replaying Pkg.Use" <<< "$run2_out"
 
 # 4. Craft tampered `.olean` files with stock Lean's `saveModuleDataParts` (bypassing the kernel).
