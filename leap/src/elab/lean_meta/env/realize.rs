@@ -1555,7 +1555,7 @@ lean_rt::prim! {
         // Lean checks the declaration and async branch, and constructs the context and its map reference.
         let f = rt.host.fns.realization_helpers[2];
         let key = Obj::<lean::Name>::of_str("backward.privateInPublic");
-        let private_in_public = super::super::options::bool_in(opts.borrow(), key.borrow(), false);
+        let private_in_public = super::super::options::bool_in(opts.borrow().downcast::<lean::Options>().map_err(Trap)?, key.borrow(), false);
         let result = rt.call_ir_values(f, vec![
             lean_rt::typed::Value::Obj(env_arg.clone()),
             lean_rt::typed::Value::Obj(opts),
