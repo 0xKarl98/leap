@@ -1001,7 +1001,7 @@ fn build_with(
     };
     startup_phase("parser tables", &mut phase);
     let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, supervised: recovery.active(), reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_helpers: FxHashMap::default(), stock_oleans: FxHashMap::default(), search_path, stock_auxiliaries: FxHashMap::default(),
-        out: out.to_path_buf(), recovery_image: RecoveryImage::new(&set.dir, cache_source, &artifacts), artifacts };
+        out: out.to_path_buf(), replay_notice: run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE)), recovery_image: RecoveryImage::new(&set.dir, cache_source, &artifacts), artifacts };
     // From here on the parser reads the elaborator, whose meta layer runs the parsers written in Lean.
     let defer_dep_parsers = lanes.is_some() && parser_cache.is_none() && !toolchain;
     if !toolchain {
@@ -3642,11 +3642,9 @@ fn start_prepare_dependencies(
     let write_image = dependency_image_writer(set, source, &placed, sections);
     let source_bg = source.to_path_buf();
     let bg = std::thread::spawn(move || {
-        prepare_dependency_image(&source_bg, &key, &placed, |staging| {
-            let _notice = ReplayNoticeGuard::arm(replay_notice.clone(), replay_count);
-            write_image(staging).map_err(build_image_error)
-        })
-        .unwrap_or_else(|e| output::fatal("prepare dependency kernel image", e))
+        let _notice = ReplayNoticeGuard::arm(replay_notice, replay_count);
+        prepare_dependency_image(&source_bg, &key, &placed, |staging| write_image(staging).map_err(build_image_error))
+            .unwrap_or_else(|e| output::fatal("prepare dependency kernel image", e))
     });
     KernelImagePrep::Building(bg)
 }
@@ -3735,7 +3733,7 @@ impl RecoveryImage {
             Some((lease.path.join("kernel.image"), sections))
         });
         let bootstrap = artifacts.bootstrap_sections_prefix(&placed, modules, self.partial_axioms_len);
-        let replay_count = placed.len().saturating_sub(base.as_ref().map_or(0, |(_, s)| s.len()));
+        let replay_count = placed.len().saturating_sub(artifacts.toolchain_prefix().map_or(0, |(len, _)| len));
         let _notice = ReplayNoticeGuard::arm(notice, replay_count);
         let staging = super::cache::WsDepStaging::create(&self.source)
             .unwrap_or_else(|e| output::fatal("create dependency image staging directory", e));
@@ -3769,7 +3767,7 @@ pub(super) fn install_dependencies(cx: &mut Cx, image: DependencyImage) -> Optio
             eprintln!("dependency kernel image unreadable ({e}); replaying dependencies");
             sources.image_slots = None;
             let modules = cx.e.m.modules.as_ref().expect("the build's modules");
-            let notice = Some(cx.out.join(REPLAY_NOTICE_FILE));
+            let notice = cx.replay_notice.clone();
             let (path, sections) = cx.recovery_image.rebuild(&cx.artifacts, modules, kernel, notice);
             let hidden = sources.image_hidden(cx.artifacts.unexposed_defs(), &sections);
             kernel.load_bootstrap_image(&path, sections.clone(), hidden)
@@ -3880,6 +3878,8 @@ pub(super) struct Cx {
     /// and name: none when neither build has one; else none when stock's is leap's, or how it differs.
     pub(super) stock_auxiliaries: FxHashMap<(Name, Name), Option<Option<String>>>,
     pub(super) out: std::path::PathBuf,
+    /// Status file written while a `--run-main` invocation replays a dependency kernel image.
+    pub(super) replay_notice: Option<std::path::PathBuf>,
     pub(super) recovery_image: RecoveryImage,
     /// The build's module artifacts.
     pub(super) artifacts: super::artifacts::Artifacts,
@@ -8204,5 +8204,16 @@ mod tests {
         super::seed_dep_stand_ins_from(&mut held_ws, 1, 6, is_si, &imports);
         assert_eq!(held_ws.stand_in, vec![false, true, false, false, false, false]);
         assert_eq!(held_ws.on_stand_ins, vec![false, true, true, false, true, false]);
+    }
+
+    #[test]
+    fn replay_notice_guard_writes_count_and_removes_on_drop() {
+        let dir = crate::cli::TempDir::new("leap-replay-guard");
+        let path = dir.path().join(super::REPLAY_NOTICE_FILE);
+        {
+            let _guard = super::ReplayNoticeGuard::arm(Some(path.clone()), 517);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "517\n");
+        }
+        assert!(!path.exists());
     }
 }

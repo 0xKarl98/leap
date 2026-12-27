@@ -19978,10 +19978,8 @@ package dep
 
     #[test]
     fn replay_notice_waits_for_delay_and_announces_once() {
-        let dir = std::env::temp_dir().join(format!("leap-replay-notice-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("kernel-replay");
+        let dir = super::TempDir::new("leap-replay-notice");
+        let path = dir.path().join("kernel-replay");
         let mut notice = super::ReplayNotice::new(path.clone());
         let t0 = std::time::Instant::now();
 
@@ -20005,7 +20003,5 @@ package dep
             Some("leap: preparing kernel cache for 3311 dependency modules (one-time for this dependency set)...".to_owned()),
         );
         assert_eq!(notice.poll(t1 + std::time::Duration::from_secs(30)), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
