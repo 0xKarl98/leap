@@ -925,8 +925,8 @@ pub(crate) mod tests {
             let dir = of_child.clone().expect("the directory");
             leap_sys::mmap::end_at_limit(at_limit);
             report_failures_to(dir.join("message"), dir.join("failures"));
-            // SAFETY: lowers this process's own limit on open files.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 64, rlim_max: 64 }) }, 0);
+            let lowered = std::process::Command::new("prlimit").args(["--pid", &std::process::id().to_string(), "--nofile=64:64"]).status().unwrap();
+            assert!(lowered.success());
             let mut open = Vec::new();
             let e = loop {
                 match std::fs::File::open("/dev/null") { Ok(f) => open.push(f), Err(e) => break e }
