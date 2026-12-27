@@ -53,7 +53,21 @@ pub(super) fn leave<C: Core>(rt: &mut Rt<H<C>>, entered: Entered) -> Option<Reco
 /// with the Core state reference `state_ref` from now on.
 pub(super) fn leave_into<C: Core, S: env::EnvState>(rt: &mut Rt<H<C>>, entered: Entered, state: Ref<'_, lean_rt::view::StRef<S>>) -> R<()> {
     if let Some(layer) = leave(rt, entered) {
-        env::bind_record_layer(rt, layer, state)?;
+        if rt.host.exts.live_reads {
+            // `LiveEnvironment::with` swaps extension views without swapping the native record stores; any record
+            // emitted by read-only message formatting must stay hidden from the module.
+            let visibility = |l| (l == layer).then_some(false);
+            let e = rt.elab();
+            e.effects.entries.set_layer_visibility(layer, false);
+            e.new_entries.set_layer_visibility(layer, false);
+            e.select_native_layers(&visibility);
+            e.select_scope_layers(&visibility);
+            let module = e.m.st_ref().names.module_text(e.module);
+            let _ = super::drop_logged(&module, &|l| l == layer);
+            rt.elab().select_syntax_layers(&visibility).map_err(Trap)?;
+        } else {
+            env::bind_record_layer(rt, layer, state)?;
+        }
     }
     Ok(())
 }
@@ -66,7 +80,12 @@ pub(super) enum Selection {
 }
 
 /// Select the record layers in the scope of `env` (borrowed) using its constants epoch.
+/// While a logged message's live environment is current (`live_reads`), its reads keep the record layers captured when
+/// it was logged and must not mutate the module's selected layers.
 pub(super) fn select_environment<C: Core>(rt: &mut Rt<H<C>>, seen: usize, scope: Selection) -> Result<(), String> {
+    if rt.host.exts.live_reads {
+        return Ok(());
+    }
     // On the selection of the frames: a read of another environment changed only what reads see.
     restore_frame_selection(rt)?;
     select(rt, seen, scope)

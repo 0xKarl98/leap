@@ -2495,3 +2495,13 @@ fn run_term_aliased_fvar_in_context_matches_stock() {
         ("AeneasMeta", include_str!("../fixtures/run_term_aliased_fvar_user.lean")),
     ]);
 }
+
+/// Formatting messages logged inside rolled-back Verso docstring blocks (`LiveEnvironment::with`)
+/// must not re-select the rolled-back record layers (`DeclRanges`, `SimpThm`, etc.) onto the
+/// module's native record stores.
+#[test]
+fn verso_doc_rollback_records_match_stock() {
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/verso_doc_rollback_records.lean")),
+    ]);
+}
