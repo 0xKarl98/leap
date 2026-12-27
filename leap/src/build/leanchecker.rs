@@ -102,26 +102,40 @@ struct CliOpts {
     fresh: bool,
     verbose: bool,
     silent: bool,
+    set_dir: Option<PathBuf>,
     positional: Vec<String>,
 }
 
 fn parse_cli(args: &[String]) -> CliOpts {
-    let mut flags = Vec::new();
+    let mut from_export = false;
+    let mut fresh = false;
+    let mut verbose = false;
+    let mut silent = false;
+    let mut set_dir = None;
     let mut positional = Vec::new();
-    for a in args {
-        if a.starts_with('-') {
-            flags.push(a.as_str());
-        } else {
-            positional.push(a.clone());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--from-export" => from_export = true,
+            "--fresh" => fresh = true,
+            "-v" | "--verbose" => verbose = true,
+            "--silent" => silent = true,
+            "--set" => {
+                if let Some(next) = args.get(i + 1) {
+                    set_dir = Some(PathBuf::from(next));
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--set=") => {
+                set_dir = Some(PathBuf::from(&s["--set=".len()..]));
+            }
+            s if s.starts_with('-') => {}
+            _ => positional.push(args[i].clone()),
         }
+        i += 1;
     }
-    CliOpts {
-        from_export: flags.contains(&"--from-export"),
-        fresh: flags.contains(&"--fresh"),
-        verbose: flags.contains(&"-v") || flags.contains(&"--verbose"),
-        silent: flags.contains(&"--silent"),
-        positional,
-    }
+    CliOpts { from_export, fresh, verbose, silent, set_dir, positional }
 }
 
 pub(super) fn println_unless_silent(msg: &str, silent: bool) {
@@ -232,33 +246,52 @@ fn find_olean_on_path(name: &str, sp: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn find_all_oleans(sp: &[PathBuf]) -> Vec<(String, PathBuf)> {
+/// Find `.olean` modules matching `target` (exact match, plus `<target>.*` submodules when `include_prefix` is true)
+/// without scanning unrelated subtrees on `LEAN_PATH`.
+fn find_oleans_for_target(sp: &[PathBuf], target: &str, include_prefix: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
+    let segs: Vec<&str> = target.split('.').collect();
+    let mut rel_dir = PathBuf::new();
+    for s in &segs {
+        rel_dir.push(s);
+    }
+    let mut rel_file = rel_dir.clone();
+    rel_file.set_extension("olean");
+
     for root in sp {
         if !root.is_dir() {
             continue;
         }
-        let mut stack = vec![(root.clone(), Vec::<String>::new())];
-        while let Some((dir, segs)) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
-            let mut entries: Vec<_> = rd.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let path = entry.path();
-                let Ok(ft) = entry.file_type() else { continue };
-                let fname = entry.file_name();
-                let Some(fstr) = fname.to_str() else { continue };
-                if ft.is_dir() {
-                    let mut next = segs.clone();
-                    next.push(fstr.to_string());
-                    stack.push((path, next));
-                } else if ft.is_file() && let Some(stem) = fstr.strip_suffix(".olean") {
-                    let mut next = segs.clone();
-                    next.push(stem.to_string());
-                    let mod_name = next.join(".");
-                    if seen.insert(mod_name.clone()) {
-                        out.push((mod_name, path));
+        let exact = root.join(&rel_file);
+        if exact.is_file() && seen.insert(target.to_string()) {
+            out.push(target.to_string());
+        }
+        if include_prefix {
+            let sub_root = root.join(&rel_dir);
+            if sub_root.is_dir() {
+                let mut stack = vec![(sub_root, segs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())];
+                while let Some((dir, cur_segs)) = stack.pop() {
+                    let Ok(rd) = fs::read_dir(&dir) else { continue };
+                    let mut entries: Vec<_> = rd.flatten().collect();
+                    entries.sort_by_key(|e| e.file_name());
+                    for entry in entries {
+                        let path = entry.path();
+                        let Ok(ft) = entry.file_type() else { continue };
+                        let fname = entry.file_name();
+                        let Some(fstr) = fname.to_str() else { continue };
+                        if ft.is_dir() {
+                            let mut next = cur_segs.clone();
+                            next.push(fstr.to_string());
+                            stack.push((path, next));
+                        } else if ft.is_file() && let Some(stem) = fstr.strip_suffix(".olean") {
+                            let mut next = cur_segs.clone();
+                            next.push(stem.to_string());
+                            let mod_name = next.join(".");
+                            if seen.insert(mod_name.clone()) {
+                                out.push(mod_name);
+                            }
+                        }
                     }
                 }
             }
@@ -870,28 +903,6 @@ impl ModuleLoader {
             }
         };
         Self { search_path: sp, release_core, release_core_index, release_core_used: BTreeSet::new() }
-    }
-
-    pub(super) fn resolve_source(&mut self, module: &str) -> Result<super::leanchecker_stream::ModSource, String> {
-        if let Some(olean) = find_olean_on_path(module, &self.search_path) {
-            return Ok(super::leanchecker_stream::ModSource::Olean(olean));
-        }
-        if is_core_module(module)
-            && let Some(&k) = self.release_core_index.get(module)
-        {
-            self.release_core_used.insert(module.to_string());
-            return Ok(super::leanchecker_stream::ModSource::ReleaseCore(k));
-        }
-        let expected = self
-            .search_path
-            .first()
-            .map(|d| d.join(module_rel_olean(module)))
-            .unwrap_or_else(|| module_rel_olean(module));
-        Err(format!("object file '{}' of module {module} does not exist", expected.display()))
-    }
-
-    pub(super) fn release_core_ref(&self) -> Option<&DependencySet> {
-        self.release_core.as_ref()
     }
 
     fn load(&mut self, st: &mut Store, module: &str) -> Result<LoadedModule, String> {
@@ -2124,27 +2135,63 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
         out
     };
 
-    let all_oleans = find_all_oleans(&sp);
-    let mut loader = ModuleLoader::new(sp);
+    let release_core_dir = if !has_any_core_olean(&sp) {
+        crate::cli::try_toolchain_set().ok().filter(|d| d.join("modules.txt").is_file())
+    } else {
+        None
+    };
+
+    let auto_set = PathBuf::from(".lake/leap/set");
+    let explicit_set = opts.set_dir.clone();
+    let set_dir = explicit_set.or_else(|| auto_set.join("modules.txt").is_file().then_some(auto_set));
+
+    let list_set_modules = |dir: &Path| -> Vec<String> {
+        let Ok(text) = fs::read_to_string(dir.join("modules.txt")) else { return Vec::new() };
+        text.lines()
+            .filter_map(|l| l.trim().rsplit_once(' ').map(|(m, _)| m.to_string()))
+            .collect()
+    };
+
+    let set_modules = set_dir.as_deref().map(list_set_modules).unwrap_or_default();
+    let release_core_modules = release_core_dir.as_deref().map(list_set_modules).unwrap_or_default();
 
     let mut target_modules: Vec<String> = Vec::new();
     let mut target_seen: FxHashSet<String> = FxHashSet::default();
+    let mut use_oleap_set = opts.set_dir.is_some();
+
     for target in &targets {
         let mut found = false;
-        for (m, _) in &all_oleans {
-            if (!opts.fresh && module_is_prefix_of(target, m)) || target == m {
+        if opts.set_dir.is_some() {
+            for m in &set_modules {
+                if (!opts.fresh && module_is_prefix_of(target, m)) || target == m {
+                    if target_seen.insert(m.clone()) {
+                        target_modules.push(m.clone());
+                    }
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            for m in find_oleans_for_target(&sp, target, !opts.fresh) {
                 if target_seen.insert(m.clone()) {
-                    target_modules.push(m.clone());
+                    target_modules.push(m);
                 }
                 found = true;
             }
         }
-        if !found
-            && is_core_module(target)
-            && let Some(set) = &loader.release_core
-        {
-            for m in &set.modules {
-                let mn = &m.header.module;
+        if !found && !set_modules.is_empty() {
+            for m in &set_modules {
+                if (!opts.fresh && module_is_prefix_of(target, m)) || target == m {
+                    if target_seen.insert(m.clone()) {
+                        target_modules.push(m.clone());
+                    }
+                    found = true;
+                    use_oleap_set = true;
+                }
+            }
+        }
+        if !found && is_core_module(target) {
+            for mn in &release_core_modules {
                 if (!opts.fresh && module_is_prefix_of(target, mn)) || target == mn {
                     if target_seen.insert(mn.clone()) {
                         target_modules.push(mn.clone());
@@ -2169,8 +2216,19 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
         if opts.verbose {
             println_unless_silent(&format!("replaying {m} with --fresh"), opts.silent);
         }
-        replay_from_fresh(&mut loader, m)?;
-        loader.report_release_core();
+        let req = super::leanchecker_stream::DecodeRequest {
+            fresh: true,
+            skip_import_thm_proofs: false,
+            targets: vec![m.clone()],
+            oleap_set_dir: if use_oleap_set { set_dir } else { None },
+            lean_path: sp,
+            release_core_dir,
+            report_target_err: false,
+        };
+        let used_core = super::leanchecker_stream::run_isolated_check(&req, opts.verbose, opts.silent)?;
+        if used_core {
+            eprintln!("leanchecker: checked leap's own core modules from scratch (no Lean core .olean found on LEAN_PATH)");
+        }
         return Ok(0);
     }
 
@@ -2178,17 +2236,26 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
         return Err("no target modules found".into());
     }
 
-    replay_default_targets(&mut loader, &target_modules, opts.verbose, opts.silent)?;
-    loader.report_release_core();
+    let req = super::leanchecker_stream::DecodeRequest {
+        fresh: false,
+        skip_import_thm_proofs: true,
+        targets: target_modules,
+        oleap_set_dir: if use_oleap_set { set_dir } else { None },
+        lean_path: sp,
+        release_core_dir,
+        report_target_err: true,
+    };
+    let used_core = super::leanchecker_stream::run_isolated_check(&req, opts.verbose, opts.silent)?;
+    if used_core {
+        eprintln!("leanchecker: checked leap's own core modules from scratch (no Lean core .olean found on LEAN_PATH)");
+    }
     Ok(0)
 }
 
 /// Mode 1: `--fresh <module>` — load full private transitive closure, apply stock's `subsumesInfo` duplicate rule,
 /// check both proofs of any duplicate theorem with a distinct proof, and replay into a fresh `Input`.
+#[allow(dead_code)]
 fn replay_from_fresh(loader: &mut ModuleLoader, root_mod: &str) -> Result<(), String> {
-    if super::leanchecker_stream::replay_from_fresh_fast(loader, root_mod)? {
-        return Ok(());
-    }
     let mut st = Store::empty();
     let mut loaded: FxHashMap<String, LoadedModule> = FxHashMap::default();
     let mut order: Vec<String> = Vec::new();
@@ -2262,15 +2329,13 @@ fn replay_from_fresh(loader: &mut ModuleLoader, root_mod: &str) -> Result<(), St
 
 /// Mode 2: default `[mods...]` — check targets and their transitive import DAG from scratch in a fresh `Input` using
 /// per-module kernel views.
+#[allow(dead_code)]
 fn replay_default_targets(
     loader: &mut ModuleLoader,
     targets: &[String],
     verbose: bool,
     silent: bool,
 ) -> Result<(), String> {
-    if super::leanchecker_stream::replay_default_targets_fast(loader, targets, verbose, silent)? {
-        return Ok(());
-    }
     let mut st = Store::empty();
     let mut loaded: FxHashMap<String, LoadedModule> = FxHashMap::default();
     let mut topo: Vec<String> = Vec::new();

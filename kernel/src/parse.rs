@@ -1791,10 +1791,11 @@ impl Input {
     pub(crate) fn declaration(&mut self, d: Decl, value: Option<Expr>, theorem: bool) -> Result<()> {
         self.install(d, value, theorem, false)
     }
-    /// Install a theorem declared through the typed interface: its value's
-    /// fingerprint stands for the value in redeclaration checks.
+    /// Install a theorem declared through the typed interface: inside a module
+    /// view its value's fingerprint stands for the value in redeclaration and
+    /// artifact checks; outside a view it retains the body handle directly.
     pub(crate) fn typed_theorem(&mut self, d: Decl, value: Expr) -> Result<()> {
-        self.install(d, Some(value), true, true)
+        self.install(d, Some(value), true, self.in_module())
     }
     fn install(
         &mut self,

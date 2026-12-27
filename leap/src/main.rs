@@ -52,6 +52,12 @@ fn fast_exit(code: i32) -> ! {
 
 fn command() {
     let args: Vec<String> = std::env::args().collect();
+    // Isolated decoder child process spawned by `leanchecker` / `leap check`: runs before `argv[0]` dispatch so
+    // `Command::new(current_exe)` works even when invoked through a `leanchecker` symlink.
+    if args.get(1).map(String::as_str) == Some("--leanchecker-decode-child") {
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(build::leanchecker_stream::decode_child_main());
+    }
     // Run as `leap`, the command line that replaces Lake's.
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leap") {
         std::process::exit(cli::main(&args[1..]));
@@ -72,7 +78,8 @@ fn command() {
     }
     // Run as `leanchecker`, verifying `.olean` files and NDJSON exports with Leap's kernel (`build::leanchecker`).
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leanchecker") {
-        std::process::exit(build::leanchecker::main(&args[1..]));
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(build::leanchecker::main(&args[1..]));
     }
     let command = args.get(1).map(String::as_str);
     if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker" | "lsp-template")) {
