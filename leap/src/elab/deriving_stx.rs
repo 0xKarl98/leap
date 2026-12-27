@@ -219,7 +219,7 @@ impl<C: Core> Elab<C> {
     /// `match h : d with | p => rhs …`.
     pub(super) fn ds_match_named(&mut self, h: Syntax, discr: Syntax, alts: Vec<(Vec<Syntax>, Syntax)>) -> Syntax {
         let discr = self.stx(
-            r#"(Lean.Parser.Term.matchDiscr (null (Lean.binderIdent $h) ":") $d)"#,
+            r#"(Lean.Parser.Term.matchDiscr (null $h ":") $d)"#,
             &[("h", One(h)), ("d", One(discr))],
         );
         self.ds_match_discrs(vec![discr], alts)
