@@ -9663,9 +9663,13 @@ pub(super) fn recent_entries<C: Core>(rt: &mut Rt<H<C>>, since: usize, start: &S
         .map(|r| r.record.clone());
     let recs: Vec<std::sync::Arc<super::Logged>> = super::records_after(&name, since).into_iter().chain(retired).collect();
     super::layers::select_for_read(rt, env).map_err(Trap)?;
+    // A version has a later revision than the records of a layer that it was made without.
+    let exts = &rt.host.exts;
+    let seen_by_env: FxHashSet<u64> = super::records_after(&name, since).iter().map(|r| r.id)
+        .chain(exts.retired.iter().filter(|r| exts.sees_epoch(env.epoch(), r.epoch)).map(|r| r.record.id)).collect();
     let (mut all, mut held) = (Vec::new(), Vec::new());
     if !recs.is_empty() {
-        let holds = holds_records(rt, env, &name, since)?;
+        let holds = holds_records(rt, env, &name, since, seen_by_env)?;
         for rec in &recs {
             let es = record_entries(rt, env_root.ref_handle(), rec)?;
             for k in 0..es.ref_handle().array_size() {
@@ -9683,10 +9687,10 @@ pub(super) fn recent_entries<C: Core>(rt: &mut Rt<H<C>>, since: usize, start: &S
 }
 
 /// Which `RecordEntry`s of module `module`'s records logged after revision `since` environment `env` (borrowed) holds,
-/// by record id and entry (borrowed): a version of the running context holds those through the revisions of its
-/// states (`sync_version`), and a frozen environment of another context (a message's, a saved branch's) those of that
-/// context's log when it was frozen.
-fn holds_records<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, module: &str, since: usize) -> R<impl Fn(u64, Ref<'_>) -> bool + use<C>> {
+/// by record id and entry (borrowed): a version of the running context holds those of `seen`, the records of the layers
+/// it sees, through the revisions of its states (`sync_version`), and a frozen environment of another context (a
+/// message's, a saved branch's) those of that context's log when it was frozen.
+fn holds_records<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, module: &str, since: usize, seen: FxHashSet<u64>) -> R<impl Fn(u64, Ref<'_>) -> bool + use<C>> {
     let v = exts_version(env.exts())?;
     let frozen = v & realize::FROZEN != 0 && v & !realize::FROZEN != rt.host.exts.realizations.active();
     let ids: Option<rustc_hash::FxHashSet<u64>> = frozen.then(|| realize::context_record_ids(rt, v & !realize::FROZEN, module, since));
@@ -9701,6 +9705,7 @@ fn holds_records<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, module: &str, since: 
     }
     Ok(move |id: u64, e: Ref<'_>| match &ids {
         Some(ids) => ids.contains(&id),
+        None if !seen.contains(&id) => false,
         None if behind.is_empty() => id as usize <= marks.all,
         None => id as usize <= behind.get(name_text(e.field(0)).as_str()).copied().unwrap_or(marks.all),
     })
