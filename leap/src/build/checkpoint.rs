@@ -6694,7 +6694,8 @@ pub(crate) struct Waits {
     pub imports: Vec<(String, String)>,
     /// The digest of the source it was elaborated from.
     pub source: Option<String>,
-    /// Where it was built.
+    /// The file of the source, and where it was built.
+    pub file: Option<PathBuf>,
     pub place: Option<super::found::Place>,
 }
 

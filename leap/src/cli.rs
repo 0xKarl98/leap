@@ -8665,15 +8665,20 @@ impl Workspace {
             for m in plan.modules { planned.modules.entry(m.name.clone()).or_insert(m); }
         };
         let is_over_whole = |root: &crate::build::Waits, whole: &Set<&str>| root.imports.iter().all(|(i, _)| toolchain.contains(i.as_str()) || whole.contains(i.as_str()));
-        let is_as_built = |root: &crate::build::Waits, m: &Module|
-            root.source.is_some() && std::fs::read(&m.file).ok().map(|source| crate::artifact::hex(blake3::hash(&source).as_bytes())) == root.source;
+        // The root as it was built, if its source is what it was: the file has nothing but the header.
+        let root_module = |root: &crate::build::Waits| {
+            let file = root.file.as_ref()?;
+            let source = std::fs::read_to_string(file).ok()?;
+            if root.source != Some(crate::artifact::hex(blake3::hash(source.as_bytes()).as_bytes())) { return None; }
+            let (is_module, imports) = crate::build::plan::parse_imports(&source).ok()?;
+            Some(Module { package: packages.root.clone(), ..file_module(&root.module, file, is_module, imports) })
+        };
         // A script can load each of the roots by name too.
-        let by_name: Vec<String> = waiting.iter().filter(|root| is_run && !imports.contains(&root.module) && is_over_whole(root, &whole)).filter(|root| {
-            plan(std::slice::from_ref(&root.module), &mut planned);
-            planned.modules.get(&root.module).is_some_and(|m| is_as_built(root, m))
-        }).map(|root| root.module.clone()).collect();
+        let by_name: Vec<String> = waiting.iter().filter(|root| is_run && !imports.contains(&root.module) && is_over_whole(root, &whole) && root_module(root).is_some())
+            .map(|root| root.module.clone()).collect();
         let imports: &[String] = &[imports, &by_name].concat();
-        if !imports.iter().all(|i| whole.contains(i.as_str())) { plan(imports, &mut planned); }
+        let to_plan: Vec<String> = imports.iter().filter(|i| !waiting.iter().any(|root| root.module == **i)).cloned().collect();
+        if !to_plan.iter().all(|i| whole.contains(i.as_str())) { plan(&to_plan, &mut planned); }
         let (mut taken, mut others, mut stock, mut is_undeclared): (Set<String>, Map<String, Module>, Map<String, PathBuf>, bool) = Default::default();
         let mut apart = None;
         // As `lean` comes to them, and each again after all that it imports.
@@ -8688,9 +8693,16 @@ impl Workspace {
             }
             let has_leap = of_leap.contains_key(name.as_str());
             let waits = waiting.iter().find(|root| root.module == name);
-            // It is over leap's builds of its imports.
-            if waits.is_some_and(|root| !is_over_whole(root, &whole)) { return Err(NoBuilds::Apart(name)); }
-            let olean = (!has_leap && waits.is_none()).then(|| found.stock(&name)).flatten().filter(|olean| is_stock_build(olean));
+            if let Some(root) = waits {
+                // It is over leap's builds of its imports.
+                if !is_over_whole(root, &whole) { return Err(NoBuilds::Apart(name)); }
+                let Some(module) = root_module(root) else { return Err(NoBuilds::Waits(name)) };
+                todo.push((name.clone(), true));
+                todo.extend(module.imports.iter().rev().map(|i| (i.module.clone(), false)));
+                others.insert(name, module);
+                continue;
+            }
+            let olean = (!has_leap).then(|| found.stock(&name)).flatten().filter(|olean| is_stock_build(olean));
             if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean)) { return Err(NoBuilds::Lost(name)); }
             if !has_leap && olean.is_none() && !planned.modules.contains_key(&name) { plan(std::slice::from_ref(&name), &mut planned); }
             let module = match (planned.modules.get(&name), &olean) {
@@ -8703,8 +8715,7 @@ impl Workspace {
                     continue;
                 }
                 (Some(m), Some(_)) => m.clone(),
-                (Some(m), None) if waits.is_some_and(|root| is_as_built(root, m)) || waits.is_none() && planned.cached.contains(&name) => m.clone(),
-                _ if waits.is_some() => return Err(NoBuilds::Waits(name)),
+                (Some(m), None) if planned.cached.contains(&name) => m.clone(),
                 (None, Some(olean)) => {
                     is_undeclared = true;
                     let (is_module, imports) = crate::elab::lean_meta::stock_header(olean).unwrap_or_else(|e| fail(&format!("{}: {e}", olean.display())));
@@ -8764,8 +8775,10 @@ impl Workspace {
         let mut waiting = Vec::new();
         for row in waiting_rows(&status) {
             let mut root = waiting_row(&row);
-            root.place = sources.iter().find(|(module, _)| *module == root.module)
-                .and_then(|(module, file)| crate::build::found::Place::of(&self.dir, workspace, module, file, *COMMAND_BEGUN));
+            if let Some((module, file)) = sources.iter().find(|(module, _)| *module == root.module) {
+                root.place = crate::build::found::Place::of(&self.dir, workspace, module, file, *COMMAND_BEGUN);
+                root.file = Some(file.to_path_buf());
+            }
             write_atomic(&of(&root.module), &serde_json::to_vec(&root).expect("a root")).unwrap_or_else(|e| fail(&format!("{}: {e}", of(&root.module).display())));
             waiting.push(root.module);
         }
