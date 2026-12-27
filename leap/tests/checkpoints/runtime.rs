@@ -1644,14 +1644,10 @@ def main : IO Unit :=
     assert!(!ok, "unlisted patch should fail: {combined}");
     assert!(combined.contains(base.version) && combined.contains(newest.version), "error should list supported patches: {combined}");
 
-    let expected_identity = |patch: &lean_rt::patches::LeanPatch| -> (String, String) {
-        (patch.version_string(), patch.toolchain())
-    };
-
     // Build base, then newest, then default in the SAME shared HOME user cache: each gets its own identity.
     for (dir, patch) in [(&p_base, base), (&p_newest, newest), (&p_default, newest)] {
         let (ok, out, err) = run_in(dir, &["build"]);
-        let (ver_str, tc_str) = expected_identity(patch);
+        let (ver_str, tc_str) = (patch.version_string(), patch.toolchain());
         let elab_want = format!(
             "ELAB:{ver_str}:{}:{}:{tc_str}:{}:{}:{}",
             patch.is_release, patch.special_desc, patch.githash, patch.openssl_version, patch.openssl_version
@@ -1708,7 +1704,7 @@ def main : IO Unit :=
     let (ok, out, err) = run_in(&p_custom, &["build"]);
     assert!(ok, "custom lakefile.lean target build failed:\n{out}\n{err}");
     let info_txt = fs::read_to_string(p_custom.join(".lake/build/build-info.txt")).expect("build-info.txt");
-    let (base_ver_str, base_tc_str) = expected_identity(base);
+    let (base_ver_str, base_tc_str) = (base.version_string(), base.toolchain());
     assert_eq!(info_txt, format!("app built with Lean {base_ver_str} | {} | {base_tc_str}\n", base.is_release));
 
     // Running base's built executable directly from `p_newest`'s directory still preserves base's patch identity.
@@ -1728,7 +1724,7 @@ def main : IO Unit :=
         "direct exe run expected {base_run_want:?}, got:\n{direct_text}\n{}", String::from_utf8_lossy(&direct_out.stderr));
 
     // `leap env lean --run` inside `p_newest` elaborates and runs under the newest patch.
-    let (newest_ver_str, newest_tc_str) = expected_identity(newest);
+    let (newest_ver_str, newest_tc_str) = (newest.version_string(), newest.toolchain());
     fs::write(p_newest.join("Script.lean"), "def main : IO Unit := IO.println s!\"SCRIPT:{Lean.versionString}:{Lean.toolchain}\"\n").unwrap();
     let (ok, out, err) = run_in(&p_newest, &["env", "lean", "--run", "Script.lean"]);
     let script_want = format!("SCRIPT:{newest_ver_str}:{newest_tc_str}");
