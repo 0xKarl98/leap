@@ -1454,7 +1454,7 @@ fn build_with(
             let is_only_target = only.first().is_some_and(|t| t == m);
             let display_name = file_name.filter(|_| is_only_target);
             let json_file = json_messages.filter(|_| is_only_target);
-            let mod_cache = if display_name.is_some() || json_file.is_some() { None } else { cache.as_ref() };
+            let mod_cache = if display_name.is_some() { None } else { cache.as_ref() };
             // The module's module key and key in the user's cache, and the cache's artifact of it.
             let module_key = mod_cache.map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(|n| n.key.as_str())));
             // When any direct import is restored on a kernel-equivalent baseline substitute (`V_0` for `V_1`), `key`
@@ -1472,6 +1472,12 @@ fn build_with(
                 let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
                 let try_key = |lookup_key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
                     let entry = cache.lookup_in_prefer(lookup_key, &layout.files[k], &workspace, leap_only, pref, inputs)?;
+                    // Under `--json`, a cached entry with no messages has empty JSON output and hits the cache;
+                    // one with messages needs elaboration so `SerialMessage` metadata (`kind`, `caption`,
+                    // `keepFullRange`) is exact.
+                    if json_file.is_some() && !entry.messages.is_empty() {
+                        return None;
+                    }
                     // Under `--olean-only`, never serve a cached stock `.olean` stand-in for a module with unverified
                     // native libraries once stock Lake no longer considers that `.olean` up to date (e.g. after a C edit).
                     if !super::executable::accepts(m, &entry.artifact) { return None; }
@@ -5540,7 +5546,6 @@ fn discard_build(cx: &mut Cx, m: &str, start: usize) {
     crate::elab::lean_meta::drop_records(m);
     forget_since(&mut cx.e.m, start);
 }
-
 
 /// Forget the environment's constants from the `start`-th on: a module's partial build.
 pub(super) fn forget_since(meta: &mut crate::meta::Meta, start: usize) {

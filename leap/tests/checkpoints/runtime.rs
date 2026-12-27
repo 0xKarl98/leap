@@ -2730,6 +2730,45 @@ fn lean_stdin_matches_stock() {
     check_exact("--stdin virtual --json", &["--stdin", "Foo/Bar.lean", "--json"], "def bad : Nat := \"x\"\n");
     check_exact("--json --stdin --run", &["--json", "--stdin", "--run"], "#check (1 : Nat)\ndef main : IO Unit := IO.println \"ok\"\n");
 
+    // Ordinary file with `--json`: clean file hits UserCache cleanly; file with warning still emits exact `kind`
+    // even when already in UserCache.
+    check_exact("ordinary clean file --json (1st)", &["--json", "Lib.lean"], "");
+    check_exact("ordinary clean file --json (cached)", &["--json", "Lib.lean"], "");
+    for dir in [&ws_stock, &ws_leap] {
+        fs::write(dir.join("Warn.lean"), "set_option linter.unusedVariables true\ndef w (x : Nat) := 1\n").unwrap();
+    }
+    check_exact("ordinary warn file --json (1st)", &["--json", "Warn.lean"], "");
+    check_exact("ordinary warn file --json (2nd)", &["--json", "Warn.lean"], "");
+
+    // File before `--run` matches stock glibc `getopt_long`: `--run` takes its file from after `--run`.
+    for dir in [&ws_stock, &ws_leap] {
+        fs::write(dir.join("ScriptA.lean"), "def main (args : List String) : IO Unit := IO.println s!\"A={args}\"\n").unwrap();
+    }
+    check_exact("file before --run with script after", &["Lib.lean", "--run", "ScriptA.lean", "arg1"], "");
+    check_exact("--stdin file before --run", &["--stdin", "Lib.lean", "--run"], "def x : Nat := \"hi\"\n");
+    let (lc, _, _) = run_piped(&leap, &ws_leap, &["env", "lean", "Lib.lean", "--run"], b"", true);
+    assert_eq!(lc, 1);
+
+    // `LEAP_STDIN_FILE` must not leak to `--stdin --run` programs or nested `lean --stdin` invocations.
+    let nested_script = format!(
+        "def main : IO Unit := do\n  \
+         let leaked ← IO.getEnv \"LEAP_STDIN_FILE\"\n  \
+         IO.println s!\"leaked={{leaked}}\"\n  \
+         let child ← IO.Process.spawn {{ cmd := \"{}\", args := #[\"--stdin\"], stdin := .piped, stdout := .piped, stderr := .piped }}\n  \
+         let child ← do\n    \
+           let (stdin, child) ← child.takeStdin\n    \
+           stdin.putStr \"#eval IO.println 777\\n\"\n    \
+           stdin.flush\n    \
+           pure child\n  \
+         let out ← child.stdout.readToEnd\n  \
+         let code ← child.wait\n  \
+         IO.println s!\"nested={{code}}:{{out}}\"\n",
+        leap_lean.display()
+    );
+    let (lc, lout, lerr) = run_piped(&leap, &ws_leap, &["env", "lean", "--stdin", "--run"], nested_script.as_bytes(), true);
+    assert_eq!((lc, lerr.as_str()), (0, ""), "nested --stdin failed: stdout={lout}\nstderr={lerr}");
+    assert_eq!(lout, "leaked=none\nnested=0:777\n\n");
+
     // Direct `lean` shim (`lean --stdin`) outside a workspace.
     let empty = root.join("empty");
     fs::create_dir_all(&empty).unwrap();
