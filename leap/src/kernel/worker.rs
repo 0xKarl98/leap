@@ -829,7 +829,7 @@ impl BuildKernel {
     /// PID of the kernel worker process backing this connection, if any.
     pub fn worker_pid(&self) -> Option<u32> {
         match self {
-            Self::Background(w) => Some(w.endpoint.pid),
+            Self::Background(slot) => slot.worker.get().map(|w| w.endpoint.pid),
             #[cfg(test)]
             Self::Local(_) => None,
         }
@@ -838,7 +838,7 @@ impl BuildKernel {
     /// Path to the kernel-owned trust journal backing this worker lineage, if any.
     pub fn trust_log_path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Background(w) => w.trust_log.as_deref(),
+            Self::Background(slot) => slot.worker.get()?.trust_log.as_deref(),
             #[cfg(test)]
             Self::Local(_) => None,
         }
@@ -1330,7 +1330,7 @@ impl BuildKernel {
     /// retracted installations for a request in a branch that sees them.
     pub(crate) fn retract(&mut self, env: &Env, names: &[Name]) -> Vec<Installation> {
         match self {
-            Self::Background(w) => w.retract(env, names),
+            Self::Background(slot) => slot.worker.get_mut().map_or_else(Vec::new, |w| w.retract(env, names)),
             #[cfg(test)]
             Self::Local(_) => Vec::new(),
         }
@@ -1357,8 +1357,7 @@ impl BuildKernel {
     /// constant matches the checked constant. On mismatch, retract the stale tentative layer so the published
     /// constant is checked normally.
     pub(crate) fn published(&mut self, st: &Store, env: &Env, index: usize) {
-        if let Self::Background(w) = self {
-            let w: &mut Worker = w;
+        if let Self::Background(slot) = self && let Some(w) = slot.worker.get_mut() {
             let name = env.name_at(index);
             if let Some(candidate) = w.kept.unresolved.iter().position(|u| u.name == name) {
                 if w.kept.unresolved[candidate].constant.as_ref().is_some_and(|checked| same(st, env.at(st, index), checked)) {
@@ -1502,7 +1501,7 @@ impl BuildKernel {
     /// A host failure invalidates the document even if the command caught its error.
     pub(crate) fn internal_failure(&self) -> Option<&str> {
         match self {
-            Self::Background(w) => w.internal_failure(),
+            Self::Background(slot) => slot.worker.get()?.internal_failure(),
             #[cfg(test)]
             Self::Local(_) => None,
         }
@@ -1511,7 +1510,7 @@ impl BuildKernel {
     /// Whether a submitted batch still awaits the kernel's reply.
     pub fn has_pending_batch(&self) -> bool {
         match self {
-            Self::Background(w) => !w.pending.is_empty(),
+            Self::Background(slot) => slot.worker.get().is_some_and(|w| !w.pending.is_empty()),
             #[cfg(test)]
             Self::Local(_) => false,
         }
@@ -1519,7 +1518,7 @@ impl BuildKernel {
 
     pub fn preliminary_only(&self, index: usize) -> bool {
         match self {
-            Self::Background(w) => w.kept.preliminary_only.contains(&index),
+            Self::Background(slot) => slot.worker.get().is_some_and(|w| w.kept.preliminary_only.contains(&index)),
             #[cfg(test)]
             Self::Local(_) => false,
         }
@@ -1780,7 +1779,7 @@ impl BuildKernel {
     /// The structured exception of the last declaration the kernel refused, once.
     pub fn take_report(&mut self) -> Option<super::report::Report> {
         match self {
-            Self::Background(w) => w.report.take(),
+            Self::Background(slot) => slot.worker.get_mut()?.report.take(),
             #[cfg(test)]
             Self::Local(k) => k.take_report(),
         }
@@ -2219,7 +2218,8 @@ impl BuildKernel {
     /// `w.lost` (reserved for pipe/protocol failures) so restarts log the cause cleanly.
     pub fn loss_reason(&mut self) -> Option<String> {
         match self {
-            Self::Background(w) => {
+            Self::Background(slot) => {
+                let w = slot.worker.get_mut()?;
                 if let Some(reason) = &w.lost {
                     return Some(reason.clone());
                 }
@@ -2317,6 +2317,13 @@ impl BuildKernel {
             worker: std::cell::OnceCell::new(),
             root_start: std::cell::Cell::new(Some(Box::new(RootStart { parent, sources, index, root }))),
         })
+    }
+
+    /// Only the module worker held during this realization pins its PID.
+    pub(crate) fn set_root_parent(&mut self, parent: Option<u32>) {
+        if let Self::Background(slot) = self && let Some(start) = slot.root_start.get_mut() {
+            start.parent = parent;
+        }
     }
 
     fn into_open_worker(self) -> Worker {
@@ -7827,7 +7834,14 @@ mod tests {
             expose_all: true, expose_private_of: vec![], sections: vec![], own_from: 0,
         });
         let sources = KernelSources::default();
-        let unused = BuildKernel::import_root(Some(0), &sources, 1, root.clone());
+        let mut unused = BuildKernel::import_root(Some(0), &sources, 1, root.clone());
+        assert!(unused.alive());
+        assert_eq!(unused.worker_pid(), None);
+        assert!(unused.internal_failure().is_none());
+        assert!(!unused.has_pending_batch());
+        assert!(!unused.preliminary_only(0));
+        assert!(unused.take_report().is_none());
+        assert!(unused.retract(&Env::new(Vec::new()), &[]).is_empty());
         let BuildKernel::Background(slot) = &unused else { unreachable!() };
         assert!(slot.worker.get().is_none());
         drop(unused);
