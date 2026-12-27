@@ -9518,3 +9518,36 @@ fn lake_builds_are_taken_from_each_packages_directory() {
     let edited = leap_build();
     assert!(edited.contains("Built App") && !edited.contains("from stock .olean files"), "{edited}");
 }
+
+/// A project and its package each have a module `Shared`, both built by Lake. A build of the package's library takes the
+/// package's module, although Lake finds the project's by the name.
+#[test]
+fn lake_builds_of_another_packages_module_are_not_taken() {
+    use std::fs;
+    let fixture = Project::temporary("lake_builds_shared_name");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lake = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let build = |program: &std::path::Path, target: &str| -> String {
+        let out = run_fixture_command(Command::new(program).current_dir(root.join("app")).args(["build", target]).env("ELAN_HOME", &elan)
+            .env("HOME", &leap_home).env("LEAP_BUILD_CACHE", root.join("cache")).env("LAKE_NO_CACHE", "1")
+            .env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{program:?} build {target}:\n{text}");
+        text
+    };
+    for (package, dir, options, library, value) in [
+        ("app", "app", "buildDir = \"artifacts\"\n[[require]]\nname = \"dep\"\npath = \"../lib\"\n", "App", 10),
+        ("dep", "lib", "buildDir = \"objects\"\n", "Lib", 20),
+    ] {
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+        fs::write(dir.join("lakefile.toml"), format!("name = \"{package}\"\n{options}[[lean_lib]]\nname = \"{library}\"\nroots = [\"Shared\"]\n")).unwrap();
+        fs::write(dir.join("Shared.lean"), format!("def shared := {value}\n#eval shared\n")).unwrap();
+    }
+    for target in ["App", "dep/Lib"] { build(&lake, target); }
+    assert!(root.join("app/artifacts/lib/lean/Shared.olean").is_file() && root.join("lib/objects/lib/lean/Shared.olean").is_file());
+    let text = build(&leap, "dep/Lib");
+    assert!(text.contains("Shared.lean:2:0: 20") && !text.contains(": 10"), "{text}");
+}

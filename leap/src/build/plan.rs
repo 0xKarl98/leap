@@ -2117,11 +2117,13 @@ impl WorkspaceLayout {
     }
 
     /// Whether Lake's build of each of `modules` can be taken as far as its source tells: its `.olean` is in the directory of the
-    /// package that owns it, and beside it a trace that records the source as it is now ([`source_traced`]).
+    /// package that owns it, and beside it a trace that records the source as it is now ([`source_traced`]). Lake's check is
+    /// asked for a module by its name and answers for the first package that has it, so none of another package can be taken.
     pub fn lake_traced(&self, modules: &[&Module]) -> Vec<bool> {
         let owners = self.owners(modules.iter().map(|m| (m.name.as_str(), Some(m.file.as_path()))));
-        let places: Vec<_> = modules.iter().zip(owners).collect();
-        super::par::map(&places, |(m, owner)| owner.is_some_and(|k| {
+        let named = self.owners(modules.iter().map(|m| (m.name.as_str(), None)));
+        let places: Vec<_> = modules.iter().zip(owners.into_iter().zip(named)).collect();
+        super::par::map(&places, |(m, (owner, named))| owner == named && owner.is_some_and(|k| {
             let olean = mod_to_file_path(Path::new(&self.packages[k].lean_lib_dir), &m.name, "olean");
             olean.is_file() && source_traced(&m.name, &m.file, &olean)
         }))
