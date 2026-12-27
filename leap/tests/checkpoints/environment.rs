@@ -2898,6 +2898,51 @@ text = true
     assert!(text.contains("rules: two") && text.contains("files: 2"), "{text}");
 }
 
+/// A conversion of stock's build is taken again only with the inputs of the module's library that stock built it with: when one
+/// changed since, leap builds the module, as Lake does, also with stock's files as they were. An importer sees the new one.
+#[test]
+fn a_converted_module_follows_its_librarys_inputs() {
+    use std::fs;
+    let fixture = Project::temporary("converted_inputs");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let app = root.join("app");
+    fs::create_dir_all(&app).unwrap();
+    for (file, text) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"Use\"]\n[[lean_lib]]\nname = \"Gen\"\nneeds = [\"input\"]\n[[lean_lib]]\nname = \"Use\"\n\
+            [[input_file]]\nname = \"input\"\npath = \"gen.txt\"\ntext = true\n"),
+        ("Gen.lean", "module\npublic def gen : String := include_str \"gen.txt\"\n"),
+        ("Use.lean", "module\npublic import Gen\n#eval IO.println s!\"gen: {gen}\"\n"),
+        ("gen.txt", "one"),
+    ] {
+        fs::write(app.join(file), text).unwrap();
+    }
+    let run = |bin: &std::path::Path, home: &std::path::Path| -> String {
+        let out = run_fixture_command(Command::new(bin).current_dir(&app).arg("build").env("HOME", home).env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
+            .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    assert!(run(&stock, &leap_home).contains("gen: one"));
+    let text = run(&leap, &leap_home);
+    assert!(text.contains("Converted Gen") && text.contains("Converted Use") && text.contains("gen: one"), "{text}");
+    let text = run(&leap, &leap_home);
+    assert!(!text.contains("Built ") && text.contains("gen: one"), "{text}");
+    fs::write(app.join("gen.txt"), "two").unwrap();
+    let text = run(&leap, &leap_home);
+    assert!(text.contains("Built Gen") && text.contains("Built Use") && text.contains("gen: two"), "{text}");
+    // Stock's build is up to date again.
+    fs::write(app.join("gen.txt"), "one").unwrap();
+    let text = run(&leap, &leap_home);
+    assert!(!text.contains("Built ") && text.contains("gen: one"), "{text}");
+    let text = run(&stock, &leap_home);
+    assert!(!text.contains("Built ") && text.contains("gen: one"), "{text}");
+}
+
 /// Lean code that ends the process, with whatever status, ends the build of its module: it does not run again.
 #[test]
 fn a_module_that_ends_the_process_is_built_once() {

@@ -1556,7 +1556,8 @@ fn build_with(
                         // Stock `.olean` elaboration was not observed by `lean-rt`: scope conservatively to this
                         // workspace, canonical source, and stock file hashes rather than publishing to `index/<key>`.
                         cache.record_stand_in_with_interface(
-                            module, key, iface_key.as_ref(), cx.artifacts.self_digests(k), &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, &stock_files, &cx.artifacts.dir,
+                            module, key, iface_key.as_ref(), cx.artifacts.self_digests(k), &cx.artifacts.hash(k), &messages,
+                            native_keys.get(m).and_then(|n| n.inputs.as_deref()), &layout.files[k], &workspace, &stock_files, &cx.artifacts.dir,
                         );
                     }
                     Status::Built { compared: None }

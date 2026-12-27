@@ -998,8 +998,8 @@ impl UserCache {
     /// Like [`UserCache::lookup_in`], additionally preserving `preferred_stand_in` when `!leap_only` and this
     /// workspace's stand-in slot still holds that exact validated artifact (preventing a later source build in
     /// another workspace from invalidating a warm mixed workspace's downstream dependents). `inputs` are the current extra
-    /// inputs of the module's library ([`super::plan::NativeKey::inputs`]), which the entry of leap's own build must
-    /// have been built with; without them, as in a command that runs no job of Lake's, any will do.
+    /// inputs of the module's library ([`super::plan::NativeKey::inputs`]), which the entry must be of, leap's own build
+    /// or a conversion of stock's; without them, as in a command that runs no job of Lake's, any will do.
     pub(crate) fn lookup_in_prefer(
         &self,
         key: &Hash,
@@ -1031,7 +1031,7 @@ impl UserCache {
         if !leap_only
             && let Some(pref) = preferred_stand_in
         {
-            match self.lookup_stand_in_precomputed(key, norm_src, real_src, canon_ws, Some(pref)) {
+            match self.lookup_stand_in_precomputed(key, norm_src, real_src, canon_ws, Some(pref), inputs) {
                 StandInLookup::Hit(entry) => return Some(entry),
                 StandInLookup::Miss => stand_in_checked = true,
                 StandInLookup::OtherArtifact => {}
@@ -1045,7 +1045,7 @@ impl UserCache {
         if leap_only || stand_in_checked {
             return None;
         }
-        match self.lookup_stand_in_precomputed(key, norm_src, real_src, canon_ws, None) {
+        match self.lookup_stand_in_precomputed(key, norm_src, real_src, canon_ws, None, inputs) {
             StandInLookup::Hit(entry) => Some(entry),
             StandInLookup::Miss | StandInLookup::OtherArtifact => None,
         }
@@ -1058,8 +1058,9 @@ impl UserCache {
         real_src: &Path,
         canon_ws: &Path,
         expected_artifact: Option<&Hash>,
+        inputs: Option<&str>,
     ) -> StandInLookup {
-        let Some(cand) = self.read_stand_in_candidate(key, norm_src, real_src, canon_ws) else {
+        let Some(cand) = self.read_stand_in_candidate(key, norm_src, real_src, canon_ws, inputs) else {
             return StandInLookup::Miss;
         };
         if let Some(expected) = expected_artifact
@@ -1095,7 +1096,7 @@ impl UserCache {
             && let Some(pref) = preferred_stand_in
         {
             stand_in_checked = true;
-            if let Some(cand) = self.read_stand_in_candidate(key, norm_src, real_src, canon_ws) {
+            if let Some(cand) = self.read_stand_in_candidate(key, norm_src, real_src, canon_ws, inputs) {
                 if cand.artifact == *pref {
                     return Some(cand);
                 }
@@ -1136,7 +1137,7 @@ impl UserCache {
         if stand_in_checked {
             return None;
         }
-        self.read_stand_in_candidate(key, norm_src, real_src, canon_ws)
+        self.read_stand_in_candidate(key, norm_src, real_src, canon_ws, inputs)
     }
 
     fn read_stand_in_candidate(
@@ -1145,6 +1146,7 @@ impl UserCache {
         norm_src: &Path,
         real_src: &Path,
         canon_ws: &Path,
+        inputs: Option<&str>,
     ) -> Option<CandidateEntry> {
         let skey = stand_in_key(key, canon_ws, norm_src, real_src);
         let (path, mut entry) = self.read_index_typed(&skey)?;
@@ -1164,7 +1166,7 @@ impl UserCache {
         if self.is_lean_file(norm_src) {
             return None;
         }
-        self.parse_candidate(entry, &path, norm_src, Some((norm_src, real_src)), stock_files, true, true, None, false)
+        self.parse_candidate(entry, &path, norm_src, Some((norm_src, real_src)), stock_files, true, true, inputs, false)
     }
 
     /// Whether `norm_src` is the file that `lean` checks ([`UserCache::for_lean_file`]).
@@ -1561,10 +1563,11 @@ impl UserCache {
         stock_files: &[(PathBuf, Hash)],
         build: &Path,
     ) -> bool {
-        self.record_stand_in_with_interface(module, key, None, None, artifact, messages, source, workspace, stock_files, build)
+        self.record_stand_in_with_interface(module, key, None, None, artifact, messages, None, source, workspace, stock_files, build)
     }
 
-    /// Like [`UserCache::record_stand_in`], additionally publishing under `iface_key` and storing `self_digests`.
+    /// Like [`UserCache::record_stand_in`], additionally publishing under `iface_key` and storing `self_digests`, for
+    /// a module whose library has the extra inputs `inputs` ([`super::plan::NativeKey::inputs`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_stand_in_with_interface(
         &self,
@@ -1574,6 +1577,7 @@ impl UserCache {
         self_digests: Option<crate::build::interface::SelfDigests>,
         artifact: &Hash,
         messages: &str,
+        inputs: Option<&str>,
         source: &Path,
         workspace: &Path,
         stock_files: &[(PathBuf, Hash)],
@@ -1609,6 +1613,7 @@ impl UserCache {
             "real_source_path": real_src.to_string_lossy(),
             "stock_files": hashed,
         });
+        if let Some(inputs) = inputs { entry["inputs"] = inputs.into(); }
         if let Some(d) = self_digests {
             entry["self_digests"] = serde_json::to_value(d).expect("self_digests");
         }
@@ -2203,6 +2208,24 @@ mod tests {
         assert!(look(&key, "b", Some("two")).is_none(), "other extra inputs");
         record(&cache, &key, &art, &FileReads::default(), None);
         assert!(look(&key, "b", Some("one")).is_none(), "unknown extra inputs");
+
+        // A conversion of stock's build is of the inputs that Lake found it up to date with, under either key, preferred or not.
+        let (key, iface_key) = ([21; 32], [22; 32]);
+        let olean = root.join("M.olean");
+        std::fs::write(&olean, "stock").unwrap();
+        let stock_files = [(olean, *blake3::hash(b"stock").as_bytes())];
+        assert!(cache.record_stand_in_with_interface(&[1; 32], &key, Some(&iface_key), None, &art, "", Some("one"), &src("a"), &root.join("a"), &stock_files, &build));
+        let (canon_ws, real_src) = (super::canonical_path(&root.join("a")), super::canonical_path(&src("a")));
+        for key in [&key, &iface_key] {
+            for preferred in [None, Some(&art)] {
+                let found = |inputs: Option<&str>| {
+                    let entry = cache.lookup_in_prefer(key, &src("a"), &root.join("a"), false, preferred, inputs).is_some();
+                    assert_eq!(cache.read_candidate(key, &src("a"), &real_src, &canon_ws, false, preferred, inputs).is_some(), entry);
+                    entry
+                };
+                assert_eq!([Some("one"), None, Some("two")].map(found), [true, true, false], "{preferred:?}");
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
