@@ -1332,17 +1332,19 @@ mod tests {
         messages.push_entry(super::ModuleEntry::console("1:0: info: before".into()));
         messages.push_entry(super::ModuleEntry {
             line: Some("2:4-2:8: error(lean.unknownIdentifier): first".into()),
+            serial: None,
             error: Some(((2, 4), Some((2, 8)))),
             continues_open: false,
         });
         // Silent error counts as error #2 without printing.
-        messages.push_entry(super::ModuleEntry { line: None, error: Some(((3, 0), None)), continues_open: false });
+        messages.push_entry(super::ModuleEntry { line: None, serial: None, error: Some(((3, 0), None)), continues_open: false });
         assert!(!messages.max_errors_reached());
         // Warning does not increment error count.
         messages.push_entry(super::ModuleEntry::console("4:0: warning: warn".into()));
         // Error #3 exceeds maxErrors = 2 and replaces the message with stock's cutoff (preserving range, dropping kind).
         messages.push_entry(super::ModuleEntry {
             line: Some("5:17-5:21: error(lean.unknownIdentifier): third".into()),
+            serial: None,
             error: Some(((5, 17), Some((5, 21)))),
             continues_open: false,
         });
@@ -1364,6 +1366,7 @@ mod tests {
         for i in 1..=3 {
             unlimited.push_entry(super::ModuleEntry {
                 line: Some(format!("{i}:0: error: err {i}")),
+                serial: None,
                 error: Some(((i, 0), None)),
                 continues_open: false,
             });
