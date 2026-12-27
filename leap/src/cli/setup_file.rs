@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    BuildCfg, CliOptions, LeanFile, LeanShimAction, LeanShimInvocation, LogStream, NO_TARGETS_SPEC,
+    BuildCfg, CliOptions, LeanFile, LeanShimInvocation, LogStream, NO_TARGETS_SPEC,
     OutputMode, PlanError, ProjectWork, STDIN_DISPLAY_NAME, TempDir, Workspace, clean_lexical_path,
     fail, fail_usage, file_module, file_plan, format_resolver_output, init_lean_patch_for_dir,
     load_manifest, print_leap_help, resolve_lean_file, stdin_module_name, toolchain_set,
@@ -892,7 +892,7 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let Some(LeanShimAction::Check(parsed)) = super::parse_lean_shim_args(&a).unwrap() else {
+        let Some(super::super::LeanShimAction::Check(parsed)) = super::super::parse_lean_shim_args(&a).unwrap() else {
             panic!("expected Check action");
         };
         assert_eq!(parsed.setup, Some(PathBuf::from("s.json")));
@@ -909,7 +909,7 @@ mod tests {
 
         let shim_bad: Vec<String> = ["-Dfoo", "Foo.lean"].into_iter().map(String::from).collect();
         assert_eq!(
-            super::parse_lean_shim_args(&shim_bad).unwrap_err(),
+            super::super::parse_lean_shim_args(&shim_bad).unwrap_err(),
             "invalid -D parameter, argument must contain '='"
         );
     }
