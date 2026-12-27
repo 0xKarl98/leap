@@ -24,6 +24,8 @@ PY
 python3 - "$lean/artifacts" "$out/leapmeta/set/artifacts" <<'PY'
 import os, sys
 src_root, dst_root = sys.argv[1], sys.argv[2]
+if not os.path.isdir(src_root):
+    sys.exit(f"leap-seed.sh: missing artifacts directory: {src_root}")
 for dirpath, _, filenames in os.walk(src_root):
     rel = os.path.relpath(dirpath, src_root)
     dst_dir = dst_root if rel == '.' else os.path.join(dst_root, rel)
