@@ -181,8 +181,8 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
         let rhs = node(h, "Lean.Parser.Term.precheckedQuot", vec![atom("`"), rhs]).to_syntax();
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
         let rules = |h: &mut H| super::rules::rules(h, kind, k, name, vec![alt], &Stx::Missing, out);
-        if matches!(kind, Kind::Local) { h.with_section_variables_in_quotations(rules)? } else { rules(h)? }
-        super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out);
+        let elaborated = if matches!(kind, Kind::Local) { h.with_section_variables_in_quotations(rules)? } else { rules(h)? };
+        if elaborated { super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out); }
         Ok(())
     }));
     out.log(r);
@@ -570,8 +570,8 @@ pub fn macro_cmd<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
         let content = q.is_quot(&rhs).then(|| q.quot_content_pub(&rhs));
         let rhs = q.capp("Functor.map", vec![raw, rhs.to_syntax()]);
         let alt = super::rules::quot_alt(h, pat.clone(), rhs);
-        super::rules::rules(h, rules_kind, k, name, vec![alt], &Stx::Missing, out)?;
-        if let Some(content) = content {
+        let elaborated = super::rules::rules(h, rules_kind, k, name, vec![alt], &Stx::Missing, out)?;
+        if let Some(content) = content.filter(|_| elaborated) {
             super::rules::native(h, rules_kind, k, name, &[(Pat::Quot(pat), content)], out);
         }
         let no_attrs = null(h, vec![]);

@@ -80,6 +80,8 @@ pub struct Definition {
     kernel_replacements: Vec<KernelRecovery>,
     check_limits: rustc_hash::FxHashMap<Name, crate::kernel::worker::CheckLimit>,
     groups: Vec<super::decl::PreDefGroup>,
+    /// Whether an error left a `sorry` in the value: Lean doesn't compile it, and its attributes fail.
+    has_error: bool,
 }
 
 /// What the commands need from the elaborator.

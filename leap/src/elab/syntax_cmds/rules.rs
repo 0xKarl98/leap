@@ -277,8 +277,8 @@ pub fn macro_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
                 let mut q = Q::new(&mut *h);
                 let quoted = q.is_quot(&rhs).then(|| q.quot_content_pub(&rhs));
                 let value = q.fun_pub(*binder, rhs.to_syntax());
-                publish_macro(h, kind, k, name, &value, &attrs, out)?;
-                if let Some(quoted) = quoted {
+                let elaborated = publish_macro(h, kind, k, name, &value, &attrs, out)?;
+                if let Some(quoted) = quoted.filter(|_| elaborated) {
                     native(h, kind, k, name, &[(Pat::Var(*binder), quoted)], out);
                 }
                 Ok(())
@@ -316,8 +316,8 @@ pub fn macro_rules<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> R<()> {
                         _ => None,
                     };
                 }
-                rules(h, kind, k, name, checked.iter().map(|(alt, _)| alt.to_syntax()).collect(), &attrs, out)?;
-                if let Some(alts) = pure {
+                let elaborated = rules(h, kind, k, name, checked.iter().map(|(alt, _)| alt.to_syntax()).collect(), &attrs, out)?;
+                if let Some(alts) = pure.filter(|_| elaborated) {
                     native(h, kind, k, name, &alts, out);
                 }
                 super::R::Ok(())
@@ -339,8 +339,9 @@ pub fn rules_name<H: Host>(h: &mut H, kind: Kind, k: Name) -> Name {
 }
 
 /// `elabMacroRulesAux`'s definition `name`: the macro of kind `k` whose alternatives are `alts`,
-/// `fun $alts:matchAlt* | _ => no_error_if_unused% throw Lean.Macro.Exception.unsupportedSyntax`.
-pub fn rules<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, mut alts: Vec<Syntax>, attrs: &Stx, out: &mut Out) -> R<()> {
+/// `fun $alts:matchAlt* | _ => no_error_if_unused% throw Lean.Macro.Exception.unsupportedSyntax`. Whether it elaborated
+/// without an error.
+pub fn rules<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, mut alts: Vec<Syntax>, attrs: &Stx, out: &mut Out) -> R<bool> {
     let mut q = Q::new(&mut *h);
     let throw = q.throw_unsupported("Lean.Macro.Exception.unsupportedSyntax");
     alts.push(otherwise(&mut q, throw));
@@ -348,14 +349,15 @@ pub fn rules<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, mut alts: Vec<
     aux_def(h, name, |h| publish_macro(h, kind, k, name, &value, attrs, out))
 }
 
-fn publish_macro<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<()> {
-    elab_def(h, name, "Lean.Macro", value, attrs, out)?;
+fn publish_macro<H: Host>(h: &mut H, kind: Kind, k: Name, name: Name, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<bool> {
+    let elaborated = elab_def(h, name, "Lean.Macro", value, attrs, out)?;
     out.macros.push((k, name, kind));
-    Ok(())
+    Ok(elaborated)
 }
 
-/// The definition `name : ty := value` as `meta def` adds it, after the auxiliary declarations it makes.
-pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<()> {
+/// The definition `name : ty := value` as `meta def` adds it, after the auxiliary declarations it makes. Whether it
+/// elaborated without an error.
+pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs: &Stx, out: &mut Out) -> R<bool> {
     let ty = Q::new(h).cid(ty);
     let definition = h.elab_value(value, &ty, name, attrs)?;
     for (c, exported) in definition.consts {
@@ -368,7 +370,7 @@ pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs:
     out.kernel_replacements.extend(definition.kernel_replacements);
     out.check_limits.extend(definition.check_limits);
     out.groups.extend(definition.groups);
-    Ok(())
+    Ok(!definition.has_error)
 }
 
 /// The macro of kind `k` whose alternatives are `alts` (a pattern and its quotation's content), for native expansion

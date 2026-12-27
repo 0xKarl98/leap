@@ -387,7 +387,7 @@ impl<C: Core> Elab<C> {
         for a in after {
             push_aux(self, a, &mut out)?;
         }
-        Ok(super::Definition { consts: out, kernel_replacements, check_limits, groups })
+        Ok(super::Definition { consts: out, kernel_replacements, check_limits, groups, has_error: self.has_sorry(x) })
     }
 
     /// The generated `meta def`'s body exposure, including its explicit declaration attributes.
