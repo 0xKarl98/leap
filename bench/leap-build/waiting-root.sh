@@ -35,10 +35,18 @@ name = "Proj"
 name = "Other"
 [[lean_lib]]
 name = "Above"
+[[lean_lib]]
+name = "Listed"
+needs = ["data"]
+[[input_file]]
+name = "data"
+path = "data.txt"
 [[lean_exe]]
 name = "app"
 root = "Proj"
 """)
+(proj / "data.txt").write_text("1\n")
+(proj / "Listed.lean").write_text("import Proj.M1\nimport Proj.M2\n")
 (proj / "Other.lean").write_text("import Proj.M1\ntheorem other : 1 = 1 := rfl\n")
 (proj / "Above.lean").write_text("import Other\ntheorem above : 1 = 1 := other\n")
 (proj / "Proj.lean").write_text("-- Only imports.\n" + "".join(f"import Proj.{m}\n" for m in modules))
@@ -362,5 +370,15 @@ code, out = run(work / "waits", "build")
 first, said_first, _ = fresh()
 assert code == first and "waiting" not in (proj / ".lake/leap/build/status.jsonl").read_text(), (out, said_first)
 print("a repeated name that only looks the same is left to the kernel")
+
+# What a library takes besides its modules is part of what they were built from, as in Lake's traces.
+def listed():
+    code, out = run(work / "waits", "build", "Listed")
+    assert code == 0 and '"waiting":true' in (proj / ".lake/leap/build/status.jsonl").read_text(), out
+    return "Built Listed" in out
+assert listed() and not listed()
+(proj / "data.txt").write_text("2\n")
+assert listed() and not listed()
+print("a root that waits follows its library's other inputs")
 print("leap-build waiting-root: pass")
 PY
