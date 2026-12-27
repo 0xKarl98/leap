@@ -889,7 +889,15 @@ struct Node<'s> {
     tracked: bool,
     had_escaped_child: bool,
     had_escaped_ref_child: bool,
+    /// How many objects the walk had opened before this one.
+    opened: usize,
+    /// The immutable children with one owner that took [`LARGE`] objects or more to visit.
+    large: Vec<Ref<'s>>,
 }
+
+/// An immutable part of this many objects is indexed although it has one owner, when what holds it is not immutable
+/// itself. A map of tasks has an unfinished one whenever it is written, and its finished entries are visited once.
+const LARGE: usize = 64;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum DeltaClass {
@@ -1726,6 +1734,7 @@ impl Objects {
             // Defer in-place cell/task mutations, extension ownership, and cache table updates once a cycle is hit
             // (or on a retry pass) so an aborted pass leaves cells, tasks, extensions, and publication tables intact.
             let mut defer_mutations = !force_shell.is_empty();
+            let mut opened = 0;
             stack.push((root, previous));
             while let Some((first, second)) = stack.pop() {
                 if !first.is_scalar() {
@@ -1951,7 +1960,8 @@ impl Objects {
                         }
                         stack.push((child, old));
                     }
-                    pending.push((key, Node { shape, children, tracked, had_escaped_child, had_escaped_ref_child }));
+                    pending.push((key, Node { shape, children, tracked, had_escaped_child, had_escaped_ref_child, opened, large: Vec::new() }));
+                    opened += 1;
                     continue;
                 }
                 let o = second;
@@ -2037,6 +2047,11 @@ impl Objects {
                         }
                     }
                 }
+                if PUBLISH && !stable {
+                    for &part in &node.large {
+                        if defer_mutations { deferred.push(Deferred::Published(part.to_owned())); } else { self.published.retain(part); }
+                    }
+                }
                 // Immutable nodes need a shell only when a child changes or a cycle needs its address.
                 let compound = matches!(node.shape, Shape::Compound);
                 if was_pending_cycle && !unchanged {
@@ -2066,8 +2081,9 @@ impl Objects {
                                     self.published.retain(o);
                                     if node.tracked { values.remove(&key); }
                                 }
-                            } else if defer_mutations && node.tracked {
-                                values.insert(key, Out::DoneStable(o.to_owned()));
+                            } else {
+                                if opened - node.opened >= LARGE && let Some((_, holder)) = pending.last_mut() { holder.large.push(o); }
+                                if defer_mutations && node.tracked { values.insert(key, Out::DoneStable(o.to_owned())); }
                             }
                         } else if defer_mutations {
                             let owned = o.to_owned();
@@ -2600,6 +2616,42 @@ mod tests {
         assert!(published.immutable::<true>(next.borrow(), prior.borrow(), &mut images, &mut persistent));
         assert!(!published.nodes.contains(&child_id));
         assert!(published.nodes.contains(&next.borrow().id()));
+    }
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn large_immutable_parts_beside_an_unfinished_task_are_visited_once() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            type Native = crate::meta::Meta;
+            super::super::super::set_imports(&["Lean".into()]);
+            let mut layer = super::super::super::Meta::<Native>::load().expect("meta image");
+            let mut elab = crate::elab::Elab::new(Native::new(crate::env::Store::empty(), crate::env::Env::new(Vec::new()), crate::info::Info::default()));
+            layer.rt.with_test_elab(&mut elab, |rt| {
+                let mut objects = Objects::default();
+                let list = |n: usize| (0..n).fold(Obj::scalar(0), |tail, i| Obj::ctor(1, [Obj::scalar(i), tail], 0));
+                let (large, small) = (list(4 * LARGE), list(LARGE / 2));
+                let (large_id, small_id, tail_id) = (large.borrow().id(), small.borrow().id(), large.borrow().field(1).id());
+                let task = Obj::pending_task(Obj::scalar(0), rt.tasks.owner_id());
+                let map = Obj::ctor(0, [Obj::ctor(0, [large, small], 0), task], 0);
+                let kept = objects.copy_cell(rt, 0, map.borrow(), 0).unwrap();
+                assert!(kept.borrow().same(map.borrow()));
+                assert!(!objects.published.nodes.contains(&map.borrow().id()), "its task is not finished");
+                let entries = map.borrow().field(0);
+                assert!(objects.published.nodes.contains(&entries.id()), "the finished entries are one part");
+                assert!(!objects.published.nodes.contains(&large_id) && !objects.published.nodes.contains(&small_id));
+
+                // Beside the task itself, the large part is indexed as a whole, and the small one is not.
+                let list = |n: usize| (0..n).fold(Obj::scalar(0), |tail, i| Obj::ctor(1, [Obj::scalar(i), tail], 0));
+                let (large, small) = (list(4 * LARGE), list(LARGE / 2));
+                let (large_id, small_id, inner_id) = (large.borrow().id(), small.borrow().id(), large.borrow().field(1).id());
+                let task = Obj::pending_task(Obj::scalar(0), rt.tasks.owner_id());
+                let map = Obj::ctor(0, [large, small, task], 0);
+                drop(objects.copy_cell(rt, 0, map.borrow(), 0).unwrap());
+                assert!(objects.published.nodes.contains(&large_id));
+                assert!(!objects.published.nodes.contains(&small_id) && !objects.published.nodes.contains(&inner_id));
+                assert!(!objects.published.nodes.contains(&tail_id));
+            });
+        }).unwrap().join().unwrap();
     }
 
     #[test]
