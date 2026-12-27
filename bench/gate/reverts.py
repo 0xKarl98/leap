@@ -6,8 +6,8 @@ checkout pushed over newer work. A deleted file counts as the content "absent" (
 CANDIDATE renamed it (`git mv`), in which case the renamed destination's content is checked instead (so pure renames
 pass, while a rename that also reverts content to an earlier version is still caught). Prints each such path and the
 commits it reverts, and exits 1, unless a commit of CANDIDATE's own (not on MAIN) names every one of them in a
-`Reverts: COMMIT` trailer (an intended revert): the main commit, or for a landing's merge one of the branch commits it
-brought in that changed the file."""
+`Reverts: COMMIT` trailer (an intended revert): the main commit, or for a landing's merge one of the commits it brought in
+that changed the file, of a branch or itself a merge (another branch's landing, when main was merged into this one)."""
 import re, subprocess, sys
 
 WINDOW_DAYS = 14
@@ -25,12 +25,18 @@ def blob(rev, path):
 
 def excused(commit, path, named):
     """Whether a `Reverts:` trailer names commit (a first-parent commit of main) or one of the commits it brought in
-    (a landing's merge brings its branch's) that changed path."""
+    (a landing's merge brings its branch's, and a merge of another branch that one's landings) that changed path."""
     if any(commit.startswith(n) for n in named):
         return True
     parents = git('rev-list', '--parents', '-n1', commit).split()[1:]
-    brought = git('rev-list', f'{parents[0]}..{commit}', '--', path).split() if len(parents) > 1 else []
-    return any(b.startswith(n) for b in brought for n in named)
+    if len(parents) < 2:
+        return False
+    brought = git('rev-list', f'{parents[0]}..{commit}', '--', path).split()
+    if any(b.startswith(n) for b in brought for n in named):
+        return True
+    # rev-list leaves out a merge that has the path as one of its parents has it.
+    merges = git('rev-list', '--merges', f'{parents[0]}..{commit}').split()
+    return any(blob(f'{m}^1', path) != blob(m, path) for m in merges if any(m.startswith(n) for n in named))
 
 
 def renamed_paths(main_rev, cand):
