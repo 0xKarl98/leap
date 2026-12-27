@@ -123,6 +123,7 @@ find "$libs" -name '*.so' ! -name '*.exports.so' | sort > "$work/changed-libs"
 # `.oleap` artifact, files with errors are never cached, and multi-lane (`-j 2`) behaves alike.
 standalone=$work/standalone
 mkdir -p "$standalone"
+cp "$work/root/lean-toolchain" "$standalone/"
 printf '#check (42 : Nat)\n#eval 40 + 2\ntheorem ok : True := trivial\n' > "$standalone/Good.lean"
 printf 'theorem bad : False := by exact (sorry : True)\n' > "$standalone/Bad.lean"
 arts_before=$(find "$HOME/.cache/leap/artifacts" -name '*.oleap' 2>/dev/null | wc -l)
