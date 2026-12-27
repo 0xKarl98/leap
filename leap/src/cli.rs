@@ -5451,7 +5451,7 @@ impl Workspace {
         // every dependency from `UserCache`.
         let mut dep_failed: Vec<String> = Vec::new();
         let mut replayed_count: usize = 0;
-        if cfg.replay_deps && (!packed_msgs.is_empty() || plan.modules.iter().any(|m| !m.warnings.is_empty())) {
+        if cfg.replay_deps && (cfg.tells_traces() || !packed_msgs.is_empty() || plan.modules.iter().any(|m| !m.warnings.is_empty())) {
             let msg_map: rustc_hash::FxHashMap<&str, &str> =
                 packed_msgs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let to_replay: Vec<(&crate::build::plan::Module, &str)> = plan
@@ -5694,6 +5694,7 @@ impl Workspace {
                         if !entry.messages.is_empty()
                             || plan_warnings.contains_key(m)
                             || cfg.is_verbose()
+                            || cfg.tells_traces()
                         {
                             for failed_mod in emit_status_row_with_messages(
                                 &self.dir,

@@ -9176,10 +9176,17 @@ fn verbose_builds_tell_lakes_lean_commands() {
         fs::create_dir_all(ws.join("Lib")).unwrap();
         fs::write(ws.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
         fs::write(ws.join("lakefile.toml"), "name = \"proj\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n\
-            moreLeanArgs = [\"-DmaxRecDepth=600\"]\n").unwrap();
-        fs::write(ws.join("Lib/Basic.lean"), "def value := 7\n").unwrap();
-        fs::write(ws.join("Lib/Plain.lean"), "def plain := 1\n").unwrap();
-        fs::write(ws.join("Lib.lean"), "import Lib.Basic\nimport Lib.Plain\n#eval value\n").unwrap();
+            moreLeanArgs = [\"-DmaxRecDepth=600\"]\n[[require]]\nname = \"dep\"\npath = \"dep\"\n").unwrap();
+        fs::create_dir_all(ws.join("dep/Dep")).unwrap();
+        fs::write(ws.join("dep/lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
+        fs::write(ws.join("dep/Dep/Quiet.lean"), "def quiet := 1\n").unwrap();
+        fs::write(ws.join("dep/Dep.lean"), "import Dep.Quiet\ndef dep := quiet\n").unwrap();
+        fs::write(ws.join("Lib/Basic.lean"), "import Dep\ndef value := dep + 6\n").unwrap();
+        // More modules than leap takes over one by one from an earlier build of the project.
+        for i in 0..20 { fs::write(ws.join(format!("Lib/Plain{i}.lean")), format!("def plain{i} := {i}\n")).unwrap(); }
+        let imports: String = (0..20).map(|i| format!("import Lib.Plain{i}\n")).collect();
+        let write_root = |value: &str| fs::write(ws.join("Lib.lean"), format!("import Lib.Basic\n{imports}#eval {value}\n")).unwrap();
+        write_root("value");
         let build = |args: &[&str]| {
             let mut command = if name == "leap" {
                 let mut leap = Command::new(&leap);
@@ -9211,10 +9218,15 @@ fn verbose_builds_tell_lakes_lean_commands() {
         };
         let fresh = build(&["-v"]);
         let runs = [build(&["-v"]), build(&["--log-level=trace"]), build(&[]), build(&["--fail-level=trace"]), build(&["--fail-level=info"])];
-        std::iter::once(fresh).chain(runs).collect::<Vec<_>>()
+        // The rest is replayed when the root alone has changed.
+        let changed = ["-v", "--log-level=trace", "--fail-level=trace"].iter().enumerate().map(|(i, arg)| {
+            write_root(&format!("value + {i}"));
+            build(&[arg])
+        }).collect::<Vec<_>>();
+        std::iter::once(fresh).chain(runs).chain(changed).collect::<Vec<_>>()
     };
     let stock = commands("stock");
-    assert!(stock[0].0 && stock[0].1.len() == 3 && stock[0].1.iter().all(|job| job.contains("trace: .> LEAN_PATH=")), "{stock:#?}");
+    assert!(stock[0].0 && stock[0].1.len() == 24 && stock[0].1.iter().all(|job| job.contains("trace: .> LEAN_PATH=")), "{stock:#?}");
     assert_eq!(commands("leap"), stock);
 }
 
