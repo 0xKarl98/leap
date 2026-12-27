@@ -1538,6 +1538,7 @@ pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::St
         let (recent, held) = env::recent_entries(rt, since, env0_root, env::Env::of(env1)?)?;
         let recent = recent.into_obj().downcast().map_err(Trap)?;
         let held = held.into_obj().downcast().map_err(Trap)?;
+        let held = held_mod_uses(rt, env0_root, env1, &recent, held)?;
         let out = lean_rt::calls::new_records(rt, env0_root.clone().into_obj(), env1.to_owned(), names, recent, held, lean_rt::typed::Erased)?;
         let out = io_value(rt, out, "the records of Lean code's changes")?;
         if ns_ext_name.is_none() {
@@ -1557,6 +1558,31 @@ pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::St
         }
     }
     Ok(Obj::array_of(pairs.into_iter()))
+}
+
+/// The entries `held` without the module uses that `env1` lacks. A proof records uses that earlier proofs have recorded
+/// too, so an equal entry doesn't tell that `env1` has a record: its entries after those it shares with `env0`, which ends
+/// with the entries `recent`, do. A state that a proof search saved can lack a record of its revision.
+fn held_mod_uses<C: Core>(rt: &mut Rt<MetaHost<C>>, env0: &env::State, env1: Ref<'_>, recent: &Obj<lean_rt::view::Array<Any>>, held: Obj<lean_rt::view::Array<Any>>) -> lean_rt::interp::R<Obj<lean_rt::view::Array<Any>>> {
+    let extension = extra_mod_uses_name(rt)?;
+    // `Leap.RecordEntry`: the extension's name and the entry.
+    let is_use = |e: Ref<'_>| e.field(0).downcast::<lean_rt::views::Name>().is_ok_and(|n| lean_rt::name::to_string(n) == extension);
+    if !held.borrow().iter().any(|e| is_use(e.erase())) { return Ok(held); }
+    let recorded = recent.borrow().iter().filter(|e| is_use(e.erase())).count();
+    let mut uses = |env: Obj| -> lean_rt::interp::R<Vec<super::command_state::ModUse>> {
+        let out = lean_rt::calls::extra_mod_uses_in_sync(rt, env)?;
+        Ok(module_uses(rt, out.borrow(), usize::MAX))
+    };
+    let before = uses(env0.clone().into_obj())?.len();
+    let mut added = uses(env1.to_owned())?;
+    added.truncate((added.len() + recorded).saturating_sub(before));
+    let kept: Vec<Obj> = held.borrow().iter().map(|e| e.erase().to_owned()).filter(|e| {
+        if !is_use(e.borrow()) { return true; }
+        let entry = e.borrow().field(1).downcast::<lean_rt::views::ExtraModUse>().expect("a module use");
+        let entry = (syntax::native_name_ref(&mut rt.host, entry.module()), entry.is_exported(), entry.is_meta());
+        added.iter().position(|&use_| use_ == entry).map(|at| added.swap_remove(at)).is_some()
+    }).collect();
+    Ok(Obj::array_of(kept.into_iter()))
 }
 
 /// What `Leap.newRecords` gives: each record's name with the entries it holds.
@@ -11140,12 +11166,10 @@ impl<C: Core> Elab<C> {
     /// Whether the module's `extraModUses` has the entry in the local state of the current branch
     /// (`getState (asyncMode := .local)`): not when only other branches' asynchronous proofs recorded it.
     fn has_extra_mod_use(&mut self, module: crate::name::Name, exported: bool, is_meta: bool) -> R<bool> {
-        if self.command.mod_uses.hidden((module, exported, is_meta), self.async_proof) {
-            return Ok(false);
-        }
         // Corpus builds keep their native records in Info without journaling them into Lean extension states.
         if !file_build() {
-            return Ok(self.m.has_extra_mod_use(module, exported, is_meta));
+            return Ok(!self.command.mod_uses.hidden((module, exported, is_meta), self.async_proof)
+                && self.m.has_extra_mod_use(module, exported, is_meta));
         }
         let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
         let rt = &mut meta.rt;
@@ -11159,14 +11183,13 @@ impl<C: Core> Elab<C> {
     /// `copyExtraModUses` reads the source's local entries. Earlier proof
     /// branches may already be in the checked log when this task runs.
     pub(crate) fn extra_mod_uses_in_scope(&mut self) -> R<Vec<(crate::name::Name, bool, bool)>> {
-        let mut entries = if file_build() {
+        if file_build() {
             let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
             let rt = &mut meta.rt;
-            extra_mod_uses_environment(rt).and_then(|env| extra_mod_uses_in(rt, env))
-                .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?
-        } else {
-            self.m.extra_mod_uses()
-        };
+            return extra_mod_uses_environment(rt).and_then(|env| extra_mod_uses_in(rt, env))
+                .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")));
+        }
+        let mut entries = self.m.extra_mod_uses();
         entries.retain(|&key| !self.command.mod_uses.hidden(key, self.async_proof));
         Ok(entries)
     }
