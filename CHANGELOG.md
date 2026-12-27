@@ -3,6 +3,7 @@
 ## 4.37-0.16, 4.36-0.16
 
 - **Native executables.** `leap build` compiles and links `lean_exe` targets to native programs, at the path where Lake puts them. Until now it wrote a launcher that ran the program through leap. Programs in pure Lean need no system C compiler: the first build of an executable downloads a kit of about 125 MB with the compiler and libraries of stock Lean's toolchain. Workspaces with several executables compile each library module once. A program still gets a launcher, and the build says why, when it loads modules or shared libraries while it runs, or when it imports dependencies that came prebuilt from a cache, such as Mathlib (#770, #863, #1082, #1086, #1112, #1143, #1252).
+- A program that gets a launcher starts faster the first time when its dependencies come from the cache: with a part of Mathlib, 0.3 s instead of 5 s. In a workspace that has built other targets over the same dependencies, the first start can still take longer (#1249, #1259).
 - **4.37 only**: Lean 4.37.1 works beside 4.37.0. One leap release serves both, and a project gets the version its `lean-toolchain` names, with binary caches for each (#765).
 - Builds after an edit are faster than with 0.15 (Lean 4.37, 8 cores):
   - An edit in the middle of a project takes about 11% less time: 14.9 s instead of 16.7 s in Clean, and 11.9 s instead of 13.6 s in Strata. Stock Lean needs 32.5 s and 14.7 s.
