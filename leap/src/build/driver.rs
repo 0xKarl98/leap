@@ -273,9 +273,9 @@ fn build_with(
         Option<(super::plan::Plan, super::plan::RunPlanMeta)>,
     )>,
 ) -> Option<i32> {
-    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file } = targets;
-    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path) =
-        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path);
+    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, file_name } = targets;
+    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, file_name) =
+        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *file_name);
     // `--run-main`'s program's executable: `--app-path`'s, or one that runs this build again up to its OUT argument,
     // with the arguments after it but the program's (run_module_main).
     let app = match app_path { Some(file) => App::File(file.to_path_buf()), None => App::Rerun({
@@ -1428,8 +1428,10 @@ fn build_with(
             Status::Failed { stage: "stand-in", command: None, line: None, kind: None, reason: "a probe's import without source: stock's".into() }
         } else {
             let settings = settings.remove(m);
+            let display_name = file_name.filter(|_| only.first().is_some_and(|t| t == m));
+            let mod_cache = if display_name.is_some() { None } else { cache.as_ref() };
             // The module's module key and key in the user's cache, and the cache's artifact of it.
-            let module_key = cache.as_ref().map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(String::as_str)));
+            let module_key = mod_cache.map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(String::as_str)));
             // When any direct import is restored on a kernel-equivalent baseline substitute (`V_0` for `V_1`), `key`
             // names the baseline closure rather than the present imports, so entries marked `no_interface` (dynamic
             // `Lean.importModules`) must not reuse an exact-key hit over that baseline.
@@ -1618,7 +1620,7 @@ fn build_with(
                 recovery.enter(m, Phase::Build);
                 // Messages Lean code logged outside a module's commands are not the module's.
                 drop(cx.e.take_module_messages());
-                if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
+                if mod_cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
                 let drop_export_after_start = !recovery::in_lane()
                     && run_main.is_none()
                     && (in_process_single || stripe.is_none() || lane.is_none())
@@ -1629,11 +1631,11 @@ fn build_with(
                     && run_main.is_none()
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
-                let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages, None);
-                let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
+                let s = module(&mut cx, &layout.files[k], display_name, m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages, None);
+                let mut reads = if mod_cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 // Built in place of stock's file, which was not usable: another there may be.
                 if settings.as_deref().is_some_and(super::plan::is_as_is) { reads = None; }
-                let file_name = if cache.is_some() { crate::elab::lean_meta::take_file_name_verdict(&mut cx.e) } else { None };
+                let file_name = if mod_cache.is_some() { crate::elab::lean_meta::take_file_name_verdict(&mut cx.e) } else { None };
                 if !(forget_lane_state && matches!(s, Status::Built { .. })) {
                     cx.e.leave_local_simp_scope(0);
                 }
@@ -4036,7 +4038,7 @@ pub(super) fn enter_module_lean_meta(cx: &Cx) {
 /// With `stop_after`, it stops after that top-level command and its linters, as [`Status::Probed`], its declarations
 /// not submitted to the kernel.
 #[allow(clippy::too_many_arguments)]
-fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, stages: &mut Stages, stop_after: Option<usize>) -> Status {
+fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, stages: &mut Stages, stop_after: Option<usize>) -> Status {
     use crate::parse::module::Frontend;
     use crate::parse::parsers::Src;
     let mut mod_phase = crate::instr::raw();
@@ -4076,10 +4078,11 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     cx.e.file_text = fe.file.src.clone();
     (*cx.e.file_lines).clone_from(&fe.file.lines);
     let e = &mut cx.e;
+    let display = display_name.map(std::borrow::Cow::Borrowed).unwrap_or_else(|| file.to_string_lossy());
     // Lean.Language.parseHeader stops at a malformed header before processing
     // imports or commands. Retain the file map for the parser's diagnostics.
     if !fe.file.errors.is_empty() {
-        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(e, &file.to_string_lossy(), &text) {
+        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(e, &display, &text) {
             return Status::Failed { stage: "parse", command: None, line: None, kind: None, reason };
         }
         for (pos, end, msg) in std::mem::take(&mut fe.file.errors) {
@@ -4098,7 +4101,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     // have no commands to elaborate: prepare header options without building the environment or running
     // imported initializers in the parent, so both happen once inside the forked program process.
     if defer_program_inits && cx.reference.is_none() && fe.file.pos as usize >= text.len() {
-        if let Err(reason) = crate::elab::lean_meta::prepare_program_module(&mut cx.e, &file.to_string_lossy(), &text, settings) {
+        if let Err(reason) = crate::elab::lean_meta::prepare_program_module(&mut cx.e, &display, &text, settings) {
             return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
         }
         return Status::Built { compared: None };
@@ -4128,7 +4131,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     // Lean's frontend stops at a header whose parse logged errors: they are the module's messages, and neither its
     // imports nor its commands are processed. The messages are positioned in the file without importing anything.
     if !fe.file.errors.is_empty() {
-        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(&mut cx.e, &file.to_string_lossy(), &text) {
+        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(&mut cx.e, &display, &text) {
             drain_pending_begin(cx);
             return Status::Failed { stage: "parse", command: None, line: None, kind: None, reason };
         }
@@ -4148,7 +4151,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         drain_pending_begin(cx);
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }
-    if let Err(reason) = crate::elab::lean_meta::begin_module(&mut cx.e, &file.to_string_lossy(), &text, settings) {
+    if let Err(reason) = crate::elab::lean_meta::begin_module(&mut cx.e, &display, &text, settings) {
         drain_pending_begin(cx);
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }

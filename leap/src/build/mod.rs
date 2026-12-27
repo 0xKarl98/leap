@@ -115,7 +115,8 @@ impl Inputs {
 }
 
 /// What follows a build's OUT argument: `--parser-bootstrap SET`, `--lake-workspace DIR`, `--toolchain`,
-/// `--header-references`, `--startup-only`, `--lean-file FILE`, the modules to build, `--app-path FILE`, and last `--run-main ARG…`.
+/// `--header-references`, `--startup-only`, `--lean-file FILE`, `--file-name NAME`, the modules to build,
+/// `--app-path FILE`, and last `--run-main ARG…`.
 pub struct Targets<'a> {
     pub only: Vec<String>,
     /// The artifact set used to bootstrap the parser for a build of Lean core.
@@ -140,10 +141,14 @@ pub struct Targets<'a> {
     pub app_path: Option<&'a std::path::Path>,
     /// `--lean-file FILE`: the source FILE is one that `lean` checks ([`user_cache::UserCache::for_lean_file`]).
     pub lean_file: Option<&'a std::path::Path>,
+    /// `--file-name NAME`: virtual `Core.Context.fileName` for the target module (e.g. `<stdin>` or a virtual path
+    /// passed with `--stdin`), keeping disk reads pointed at the module's source file while skipping user-cache reuse
+    /// for that virtual target.
+    pub file_name: Option<&'a str>,
 }
 
 pub fn targets(rest: &[String]) -> Targets<'_> {
-    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None };
+    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None };
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -154,6 +159,7 @@ pub fn targets(rest: &[String]) -> Targets<'_> {
             "--startup-only" => { t.startup_only = true; i += 1; }
             "--app-path" => { t.app_path = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
             "--lean-file" => { t.lean_file = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
+            "--file-name" => { t.file_name = Some(rest[i + 1].as_str()); i += 2; }
             "--targets-file" => {
                 let text = std::fs::read_to_string(&rest[i + 1])
                     .unwrap_or_else(|e| panic!("{}: {e}", rest[i + 1]));
