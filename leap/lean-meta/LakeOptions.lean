@@ -549,6 +549,7 @@ def leanCfgJ (c : LeanConfig) : Json :=
     ("moreLinkArgs", toJson c.moreLinkArgs),
     ("weakLinkArgs", toJson c.weakLinkArgs),
     ("hasLinkObjsOrLibs", toJson (!c.moreLinkObjs.isEmpty || !c.moreLinkLibs.isEmpty)),
+    ("hasLoadedLibs", toJson (!c.dynlibs.isEmpty || !c.plugins.isEmpty)),
     ("allowNonModules", toJson c.allowNonModules),
     ("requiresModuleSystem", toJson c.requiresModuleSystem)
   ]
@@ -692,7 +693,8 @@ def seedModJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
     ("allowNonModules", toJson mod.allowNonModules),
     ("requiresModuleSystem", toJson mod.requiresModuleSystem),
     ("hasNatives", toJson (hasNatives mod.lib)),
-    ("exeInputs", toJson (!mod.pkg.leanLibs.any (·.name == mod.lib.name) && hasModuleInputs mod.lib)),
+    -- An executable's root is of a library of the executable's name.
+    ("exeInputs", toJson (mod.pkg.leanExes.any (·.name == mod.lib.name) && hasModuleInputs mod.lib)),
     ("native", libNativeSpecJ mod.lib)
   ]
 
