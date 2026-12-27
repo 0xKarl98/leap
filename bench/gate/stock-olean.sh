@@ -478,7 +478,7 @@ rm -rf "$w/lsp-always" "$w/home-lsp-always"
 
 # path-olean: stock .olean conversions isolate unequal-length checkouts and distinct lexical symlinks sharing one
 # canonical file (derived-only getFileName.utf8ByteSize, no path bytes), preserve same-checkout warm hits, and keep
-# --no-olean + portable source builds independent.
+# --no-olean independent, whose source builds the checkouts share, as with Lake's artifact cache.
 make_path_olean_ws() {
   local d=$1 fresh=$2
   mkdir -p "$d/PathOlean"
@@ -733,13 +733,13 @@ assert saw["PathOlean.EmbedLen"].get("cached") is True and saw["PathOlean.EmbedL
 assert f"freshB.fileBytes={len_b} pure=7" in (out / "po-B.log").read_text(), "po-B leaked A's olean length"
 assert f"freshB.fileBytes={len_b} pure=7" in (out / "po-B-warm.log").read_text(), "po-B-warm wrong length"
 assert f"freshB.fileBytes={len_cl} pure=7" in (out / "po-clean-B.log").read_text(), "po-clean-B wrong length"
-assert f"freshB.fileBytes={len_b} pure=7" in (out / "po-B-noolean.log").read_text(), "po-B-noolean wrong length"
+assert f"freshB.fileBytes={len_a} pure=7" in (out / "po-B-noolean.log").read_text(), "po-B-noolean must take A's source build"
 
 # --no-olean independence + portable source builds preserved:
 assert not sna["PathOlean.Pure"].get("cached") and not sna["PathOlean.Pure"].get("olean")
 assert not sna["PathOlean.EmbedLen"].get("cached") and not sna["PathOlean.EmbedLen"].get("olean")
 assert snb["PathOlean.Pure"].get("cached") is True and not snb["PathOlean.Pure"].get("olean"), "Pure --no-olean must portably hit"
-assert not snb["PathOlean.EmbedLen"].get("cached") and not snb["PathOlean.EmbedLen"].get("olean"), "EmbedLen --no-olean must build from source in B"
+assert snb["PathOlean.EmbedLen"].get("cached") is True and not snb["PathOlean.EmbedLen"].get("olean"), "EmbedLen --no-olean must take A's source build"
 
 # Distinct lexical symlinks sharing one canonical file: actual conversion in both, fresh source FreshB, exact B length.
 assert ss1["PathOlean.EmbedLen"].get("olean") is True and not ss1["PathOlean.EmbedLen"].get("cached"), f"sym1 did not convert: {ss1['PathOlean.EmbedLen']}"
@@ -916,7 +916,8 @@ import Lean
 namespace SymPkg
 open Lean Elab Term
 elab "sym_real!" : term => do return mkStrLit (← IO.FS.realPath (← getFileName)).toString
-def realLen : Nat := sym_real!.utf8ByteSize
+def realPath : String := sym_real!
+def realLen : Nat := realPath.utf8ByteSize
 end SymPkg
 LEAN
 cp "$w/psym-targets/v1.lean" "$w/psym-targets/longer-v2.lean"
