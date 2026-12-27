@@ -6620,6 +6620,14 @@ impl Workspace {
                         &format!("#define LEAN_VERSION_PATCH {}", base.patch),
                         &format!("#define LEAN_VERSION_PATCH {}", patch.patch),
                     )
+                    .replace(
+                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(base.is_release)),
+                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(patch.is_release)),
+                    )
+                    .replace(
+                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", base.special_desc),
+                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", patch.special_desc),
+                    )
                     .replace(base.version, patch.version);
             }
             let dest = include.join(name);
@@ -13360,8 +13368,7 @@ fn normalize_workspace_env(
     let exe = std::env::current_exe().ok();
     let root = exe_root();
     let caller_githash = caller_lean_githash(patch);
-    let patch_toolchain = format!("leanprover/lean4:v{}", patch.version);
-    let caller_toolchain = std::env::var("ELAN_TOOLCHAIN").unwrap_or(patch_toolchain);
+    let caller_toolchain = std::env::var("ELAN_TOOLCHAIN").unwrap_or_else(|_| patch.toolchain());
     normalize_lake_env_for_leap(
         vars,
         prefix,
@@ -13393,7 +13400,7 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
         (plan.env, ws.prefix)
     } else {
         let caller_githash = caller_lean_githash(patch);
-        let patch_toolchain = format!("leanprover/lean4:v{}", patch.version);
+        let patch_toolchain = patch.toolchain();
         let prefix = try_toolchain_prefix_for(patch.version)
             .unwrap_or_else(|_| root.unwrap_or_else(|| workspace.to_path_buf()));
         let no_cache_override = opts.no_cache.then_some(true);
