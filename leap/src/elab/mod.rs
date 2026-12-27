@@ -2572,22 +2572,13 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `Syntax.getKind` on `stx`, reusing pre-interned names for `ident` and `missing`.
+    /// Atoms intern their text on each call, so avoid calling this in hot loops over atoms.
     pub(in crate::elab) fn syntax_kind(&mut self, stx: &Syntax) -> Name {
         match &*stx.0 {
             crate::syntax::Node::Node(k, _) => *k,
             crate::syntax::Node::Ident(..) => self.k.ident,
             crate::syntax::Node::Missing => self.k.missing,
             crate::syntax::Node::Atom(value) => self.m.st().names.str(Name::ANON, value),
-        }
-    }
-
-    /// Lean's `Syntax.getKind` on a parsed `Stx`, reusing pre-interned names for `ident` and `missing`.
-    pub(in crate::elab) fn parse_stx_kind(&mut self, stx: &crate::parse::stx::Stx) -> Name {
-        match stx {
-            crate::parse::stx::Stx::Node(_, k, _) => *k,
-            crate::parse::stx::Stx::Ident(..) => self.k.ident,
-            crate::parse::stx::Stx::Missing => self.k.missing,
-            crate::parse::stx::Stx::Atom(_, value) => self.m.st().names.str(Name::ANON, value),
         }
     }
 

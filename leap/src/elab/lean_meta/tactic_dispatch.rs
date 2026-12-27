@@ -61,9 +61,8 @@ impl<C: Core> Meta<C> {
     /// Lean's tactic handler search for `stx` (`evalTactic`'s `expandEval`): the macros, then the tactic elaborators
     /// of its kind, each tried in order on the elaborator the layer works for.
     pub(super) fn lean_meta_tactic_go(&mut self, kind: &str, stx: &Stx, goals: &mut Goals) -> Option<R<()>> {
-        let k = self.rt.elab().syntax_kind(stx);
-        let key = NameRef(syntax::lean_name_ref(&mut self.rt.host, k));
-        let locals = self.rt.elab().module_macros_for(k);
+        let key = NameRef(syntax::lean_name_ref(&mut self.rt.host, stx.kind()));
+        let locals = self.rt.elab().module_macros_for(stx.kind());
         let mut entries = Vec::new();
         let table = super::take_keyed_table(&mut self.rt, Table::Macros);
         for f in self.applicable(Table::Macros, &table, key) {

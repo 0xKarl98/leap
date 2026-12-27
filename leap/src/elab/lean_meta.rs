@@ -9634,7 +9634,7 @@ impl<C: Core> Elab<C> {
     /// `elabCommandUsing` tries each entry once. Dependencies and the module come before native command
     /// elaborators, then the remaining core entries. Macro dispatch is complete before this step.
     fn try_command_elabs(&mut self, stx: &crate::parse::stx::Stx, core: bool) -> R<CommandStep> {
-        let k = self.parse_stx_kind(stx);
+        let Some(k) = stx.node_kind() else { return Ok(CommandStep::Missing) };
         let Some(mut meta) = Meta::enter(self) else { return Ok(CommandStep::Missing) };
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         let es = if core { meta.core_imported(Table::Commands, key) } else { meta.imported(Table::Commands, key) };
@@ -9671,7 +9671,7 @@ impl<C: Core> Elab<C> {
     /// Whether a dependency or the module has an elaborator or macro of its own for the end of input `stx`. It is then
     /// elaborated as any command; Lean's own `elabEoi` does nothing (`elab_eoi`).
     pub(crate) fn has_end_of_input_elaborator(&mut self, stx: &crate::parse::stx::Stx) -> bool {
-        let k = self.parse_stx_kind(stx);
+        let Some(k) = stx.node_kind() else { return false };
         let declared = Meta::enter(self).is_some_and(|mut meta| {
             let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
             !meta.imported(Table::Commands, key).is_empty()
@@ -11933,8 +11933,7 @@ impl<C: Core> Elab<C> {
             return Some(err(e.clone()));
         }
         drop(meta);
-        let k = self.syntax_kind(stx);
-        let kind = self.m.st_ref().names.display(k);
+        let kind = self.m.st_ref().names.display(stx.kind());
         if kind == "choice" {
             // Lean's `evalChoice`: the first alternative that does not reject its syntax as unsupported.
             for (i, alt) in stx.args().to_vec().into_iter().enumerate() {

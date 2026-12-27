@@ -439,7 +439,7 @@ impl<C: Core> Elab<C> {
         if let Some(&g) = goals.iter().find(|&&g| !self.m.is_assigned(g)) {
             self.enter_goal(g);
         }
-        let k = self.syntax_kind(stx);
+        let k = stx.kind();
         let deprecated_tactic = if k != self.k.null && !stx.is_missing() {
             let dep = self.syntax_is_deprecated(k)?;
             if dep {
@@ -521,7 +521,7 @@ impl<C: Core> Elab<C> {
 
     /// The tactic `stx` of a kind the native elaborator takes, else Lean's handlers of its kind.
     fn eval_native_tactic(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
-        let k = self.syntax_kind(stx);
+        let k = stx.kind();
         let kk = &self.k;
         if k == kk.tactic_exact {
             return self.tac_exact(&stx.arg(1), goals);
