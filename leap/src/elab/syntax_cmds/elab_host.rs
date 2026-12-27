@@ -245,9 +245,6 @@ impl<C: Core> Elab<C> {
     fn syntax_value_inner(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
         self.reset();
         self.command.scope.sync(&mut self.m);
-        // `runTermElabM` elaborates the section variables first. No generated definition uses one: a rule's name for one is
-        // that of a quotation.
-        self.take_section_variable_scopes();
         // `elabMutualDef`'s context: the declaration name for auxiliary names, exported unless private or the body
         // is not exposed (a generated `meta def` outside an `@[expose] meta section`).
         self.decl_name = decl;
@@ -257,15 +254,30 @@ impl<C: Core> Elab<C> {
         let private = self.m.st_ref().names.display(self.m.st_ref().names.root(decl)) == "_private";
         self.set_exporting(!private && self.syntax_exposed(attrs));
         // Retain the instantiated body (`mkBodyInfo`) for consumers of the info tree, as `elabFunValues` does.
-        let r: crate::meta::R<_> = self.elab_type(ty).and_then(|ty| {
-            let x = self.with_body_info(value, |me| {
+        let elab = |me: &mut Self| {
+            let ty = me.elab_type(ty)?;
+            let x = me.with_body_info(value, |me| {
                 let x = me.elab(value, Some(ty))?;
                 // `elabMutualDef`'s `synthesizeSyntheticMVarsNoPostponing`.
                 me.synthesize(crate::elab::Postpone::No)?;
                 Ok(me.m.instantiate_mvars(x))
             })?;
             Ok((ty, x))
-        });
+        };
+        // `runTermElabM` elaborates the section variables first. The check of a local notation's quotation can name them.
+        let vars = self.command.scope.vars.clone();
+        let r: crate::meta::R<_> = if vars.is_empty() { elab(self) } else {
+            let lctx = self.m.lctx();
+            let univs = std::mem::replace(&mut self.level_names, self.command.scope.univs.clone());
+            let r = self.with_section_vars(&vars, |me, locals| {
+                me.section_fvars = vars.iter().map(|v| v.uid).zip(locals[locals.len() - vars.len()..].iter().copied()).collect();
+                elab(me)
+            });
+            self.section_fvars.clear();
+            self.level_names = univs;
+            self.m.set_lctx(lctx);
+            r
+        };
         let (ty, mut x) = match r {
             Ok(r) => r,
             Err(e) => return Err(match e.report_message() {
@@ -276,6 +288,9 @@ impl<C: Core> Elab<C> {
         // `elabMutualDef` instantiates elaborated values again after `elabFunValues` (`MutualDef.lean:1404`),
         // resolving delayed metavariables whose pending values became mvar-free during the first pass's write-back.
         x = self.m.instantiate_mvars(x);
+        if !vars.is_empty() && self.m.st_ref().has_fvar(x) {
+            return Err("elaboration: the value depends on a section variable".into());
+        }
         let (mut lparams, mut ty, mut aux_before, mut custom_hints) = (Vec::new(), ty, None, None);
         let mut groups = Vec::new();
         if !self.let_recs_to_lift.is_empty() {
