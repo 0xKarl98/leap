@@ -212,7 +212,9 @@ pub struct CommandRoots {
     pub(super) branch_only_realized: PersistentSet<Name>,
     /// The module's private realizations the public view finds through `allRealizations` only: `addDecl` leaves
     /// them out of the public `asyncConstsMap` collection.
-    private_realizations: PersistentMap<Name, ByDeclaration<bool>>,
+    /// Each with the constant of the module that it is realized for, whose realization context can export it; none when
+    /// that is an imported constant.
+    pub(super) private_realizations: PersistentMap<Name, Option<Name>>,
     /// The realizations a restore of the environment took back and no request realized again since: the restored
     /// environment lacks them, so the next request realizes them again (Lean's realization context hands back their
     /// constants and the environment takes them anew).
@@ -256,57 +258,40 @@ pub struct CommandRoots {
 pub(super) struct RealizationsEnabled {
     /// The place of the first in the order the constants got theirs.
     pub(super) at: usize,
-    /// `backward.privateInPublic` of each one's options, under which its private realizations are exported.
-    private_in_public: ByDeclaration<bool>,
+    contexts: Vec<RealizationOptions>,
+}
+
+/// What the realization context of one declaration keeps of its options.
+#[derive(Clone, Copy)]
+struct RealizationOptions {
+    /// The declaration's installation, none when it got the context before it was installed.
+    installation: Option<usize>,
+    /// The length of the environment then: a declaration installed later has no lower index.
+    env_len: usize,
+    /// `backward.privateInPublic`, under which private realizations are exported.
+    private_in_public: bool,
 }
 
 impl RealizationsEnabled {
-    pub(super) fn new(at: usize) -> Self { Self { at, private_in_public: ByDeclaration::default() } }
+    pub(super) fn new(at: usize) -> Self { Self { at, contexts: Vec::new() } }
+
+    fn options(&self, installation: Option<usize>) -> Option<&RealizationOptions> {
+        self.contexts.iter().rfind(|c| installation.is_some() && c.installation == installation)
+            .or_else(|| self.contexts.iter().filter(|c| c.installation.is_none() && installation.is_none_or(|i| c.env_len <= i))
+                .max_by_key(|c| c.env_len))
+    }
 
     /// Enable realizations for the declaration at `installation`, which keeps the context it has.
     pub(super) fn enable(&mut self, installation: Option<usize>, env_len: usize, private_in_public: bool) {
-        if installation.is_some() && self.private_in_public.get(installation).is_some() { return; }
-        self.private_in_public.set(installation, env_len, private_in_public);
+        if installation.is_some() && self.options(installation).is_some() { return; }
+        // Those of an environment at least as long are of attempts it no longer has.
+        self.contexts.retain(|c| installation.is_some() || c.installation.is_some() || c.env_len < env_len);
+        self.contexts.push(RealizationOptions { installation, env_len, private_in_public });
     }
 
     /// `backward.privateInPublic` in the context of the declaration at `installation`.
     pub(super) fn private_in_public(&self, installation: Option<usize>) -> bool {
-        self.private_in_public.get(installation).unwrap_or(false)
-    }
-}
-
-/// What is known of each declaration of one name. A command can go back to a state without a declaration, declare the
-/// name again, and select either state later.
-#[derive(Clone)]
-pub(super) struct ByDeclaration<T>(Vec<OfDeclaration<T>>);
-
-#[derive(Clone, Copy)]
-struct OfDeclaration<T> {
-    /// The declaration's installation, none when it was not installed yet.
-    installation: Option<usize>,
-    /// The length of the environment then: a declaration installed later has no lower index.
-    env_len: usize,
-    value: T,
-}
-
-impl<T> Default for ByDeclaration<T> {
-    fn default() -> Self { Self(Vec::new()) }
-}
-
-impl<T: Copy> ByDeclaration<T> {
-    /// What is known of the declaration at `installation`, or of the latest one when it is not installed.
-    pub(super) fn get(&self, installation: Option<usize>) -> Option<T> {
-        self.0.iter().find(|d| installation.is_some() && d.installation == installation)
-            .or_else(|| self.0.iter().filter(|d| d.installation.is_none() && installation.is_none_or(|i| d.env_len <= i))
-                .max_by_key(|d| d.env_len))
-            .map(|d| d.value)
-    }
-
-    /// Note `value` of the declaration at `installation`, or of one about to be installed after `env_len` others.
-    pub(super) fn set(&mut self, installation: Option<usize>, env_len: usize, value: T) {
-        // Entries of an environment at least as long are of declarations it no longer has.
-        self.0.retain(|d| if installation.is_some() { d.installation != installation } else { d.installation.is_some() || d.env_len < env_len });
-        self.0.push(OfDeclaration { installation, env_len, value });
+        self.options(installation).is_some_and(|c| c.private_in_public)
     }
 }
 
@@ -396,18 +381,6 @@ impl CommandState {
             if self.branch_only_realized.contains(name))
     }
 
-    /// Note whether the realization `n` at `installation`, or about to be installed after `env_len` constants, is one
-    /// that the public view finds through `allRealizations` only.
-    pub(super) fn mark_private_realization(&mut self, n: Name, installation: Option<usize>, env_len: usize, private: bool) {
-        if private || self.private_realizations.contains_key(&n) {
-            self.private_realizations.entry(n).or_default().set(installation, env_len, private);
-        }
-    }
-
-    pub(super) fn is_private_realization(&self, n: Name, installation: impl FnOnce() -> Option<usize>) -> bool {
-        self.private_realizations.get(&n).is_some_and(|marks| marks.get(installation()).unwrap_or(false))
-    }
-
     /// A snapshot task has to be replayed by the runtime that created it.
     pub(super) fn publish(&self) -> Option<PublishedCommand> {
         self.realized_by.tasks.is_empty().then(|| PublishedCommand {
@@ -490,26 +463,6 @@ mod tests {
         // An attempt at the same place replaces the one before it.
         enabled.enable(None, 11, true);
         assert!(enabled.private_in_public(Some(12)));
-    }
-
-    #[test]
-    fn a_private_mark_belongs_to_a_realization_of_the_name() {
-        let n = Name(1);
-        let mut state = CommandState::default();
-        state.mark_private_realization(n, None, 5, false);
-        assert!(!state.is_private_realization(n, || None));
-        // A discarded realization, installed at 10, then a public one at 20.
-        state.mark_private_realization(n, None, 10, true);
-        state.mark_private_realization(n, None, 20, false);
-        assert!(!state.is_private_realization(n, || Some(20)));
-        assert!(state.is_private_realization(n, || Some(10)));
-        // A proof's, noted once it is installed.
-        state.mark_private_realization(n, Some(30), 31, true);
-        assert!(state.is_private_realization(n, || Some(30)));
-        assert!(!state.is_private_realization(n, || Some(20)));
-        // The environment was cut back to 15, and the realization made again.
-        state.mark_private_realization(n, None, 15, true);
-        assert!(state.is_private_realization(n, || Some(21)));
     }
 
     #[test]

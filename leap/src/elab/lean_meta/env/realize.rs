@@ -1579,7 +1579,7 @@ fn enable_after<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, name: Ref<'_>, private
     if env_checked.scope() == 0 || env_checked.scope() == rt.host.exts.realizations.active {
         rt.elab().enable_lean_realizations(n, status, private_in_public);
     }
-    let (installation, env_len) = (rt.elab().installation(n), rt.elab().m.env().len());
+    let (installation, env_len) = (rt.elab().realization_installation(n), rt.elab().m.env().len());
     let saved = freeze(rt, env_checked, false)?;
     let saved_id = super::Env::of(saved.borrow())?.scope();
     if saved_id != 0 {

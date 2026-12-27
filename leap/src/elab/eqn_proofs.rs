@@ -56,7 +56,7 @@ impl<C: Core> Elab<C> {
     /// its options.
     pub(in crate::elab) fn enable_realization_context(&mut self, c: Name, private_in_public: bool) {
         let at = self.command.realizations_enabled.len();
-        let (installation, env_len) = (self.installation(c), self.m.env().len());
+        let (installation, env_len) = (self.realization_installation(c), self.m.env().len());
         self.command.realizations_enabled.entry(c).or_insert_with(|| super::command_state::RealizationsEnabled::new(at))
             .enable(installation, env_len, private_in_public);
         if self.m.env().index_of(c).is_some() {
@@ -65,22 +65,26 @@ impl<C: Core> Elab<C> {
         }
     }
 
-    /// The declaration of `n` that the current branch selects, none while it is not installed.
-    pub(in crate::elab) fn installation(&self, n: Name) -> Option<usize> {
-        self.m.branch_installation(n).map(|i| i as usize)
-    }
-
-    /// Whether the public view finds the realization `n` through `allRealizations` only.
-    pub(in crate::elab) fn is_private_realization(&self, n: Name) -> bool {
-        self.command.is_private_realization(n, || self.installation(n))
+    /// The declaration of `owner` that the current branch selects, none while it is not installed.
+    pub(in crate::elab) fn realization_installation(&self, owner: Name) -> Option<usize> {
+        self.m.branch_installation(owner).map(|i| i as usize)
     }
 
     /// `backward.privateInPublic` in the realization context of `owner`: an imported constant's has the options from
     /// before the first command, whatever context Lean code enabled for it (`Environment.realizeValue`).
     fn realizes_in_public(&mut self, owner: Name) -> bool {
         if self.is_imported_const(owner) { return self.imported_private_in_public(); }
-        let installation = self.installation(owner);
+        let installation = self.realization_installation(owner);
         self.command.realizations_enabled.get(&owner).is_some_and(|e| e.private_in_public(installation))
+    }
+
+    /// Whether the public view finds the realization `n` through `allRealizations` only. The declaration of its owner
+    /// that the current branch selects decides: branches with one each share an equal realization.
+    pub(in crate::elab) fn is_private_realization(&self, n: Name) -> bool {
+        self.command.private_realizations.get(&n).is_some_and(|owner| owner.is_none_or(|owner| {
+            !self.command.realizations_enabled.get(&owner)
+                .is_some_and(|e| e.private_in_public(self.realization_installation(owner)))
+        }))
     }
 
     /// Whether `n` was declared after the active `realizeConst` owner's realization context was enabled, so it is
@@ -204,8 +208,6 @@ impl<C: Core> Elab<C> {
             let added = self.adopt_realized_const(&c, exported)?;
             self.effects.consts.push(added);
         }
-        let private = self.command.is_private_realization(name, || None);
-        self.command.mark_private_realization(name, self.installation(name), self.m.env().len(), private);
         Ok(())
     }
 
@@ -442,9 +444,9 @@ impl<C: Core> Elab<C> {
         } else {
             Exported::AsIs
         };
-        if private {
-            let marked = !in_public && matches!(export, Exported::AsIs);
-            self.command.mark_private_realization(c.name, None, self.m.env().len(), marked);
+        let imported = self.is_imported_const(for_const);
+        if private && matches!(export, Exported::AsIs) && !(imported && in_public) {
+            self.command.private_realizations.insert(c.name, (!imported).then_some(for_const));
         }
         export
     }
