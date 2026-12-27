@@ -30,15 +30,15 @@ impl std::ops::DerefMut for CommandState {
 
 pub(super) type ModUse = (Name, bool, bool);
 
-/// The synchronous extension exports every proof's entries. Its local
-/// state contains only entries from the command prefix or this branch.
-/// A later command's use stays visible when an earlier proof finishes.
+/// Who recorded the entries of `extraModUses`, in the order of the module's records. The synchronous extension exports
+/// all of them. Its local state has only those of the command prefix (no proof) and of the proof whose branch it is.
 #[derive(Clone, Default)]
 pub(super) struct ModUses {
-    /// Count new main-branch registrations of each entry. An earlier
-    /// registration can belong to a discarded environment.
-    main: PersistentMap<ModUse, usize>,
-    proofs: PersistentMap<ModUse, PersistentSet<Name>>,
+    /// How often each entry was recorded by the commands that ended, and which of these a proof or the prefix recorded.
+    counts: PersistentMap<ModUse, usize>,
+    recorded: PersistentMap<(ModUse, Option<Name>), Shared<Vec<usize>>>,
+    /// Whether a proof recorded any of them.
+    by_proofs: bool,
     /// Writes in the current command still subject to tactic backtracking
     /// and Lean environment selection.
     pending: Option<LocalEntries<(ModUse, Option<Name>)>>,
@@ -54,21 +54,16 @@ impl ModUses {
 
     /// The content's stamp when a proof recorded any entry, so that [`Self::hidden`] can hold of one.
     pub(super) fn proofs_stamp(&self) -> Option<u64> {
-        let recorded = !self.proofs.is_empty()
+        let recorded = self.by_proofs
             || self.pending.as_ref().is_some_and(|pending| pending.iter().any(|(_, proof)| proof.is_some()));
         recorded.then_some(self.stamp)
     }
 
-    fn main_count(&self, key: ModUse) -> usize {
-        let mut count = self.main.get(&key).copied().unwrap_or(0);
-        if let Some(pending) = &self.pending {
-            for &(entry, owner) in pending.iter() {
-                if entry == key && owner.is_none() {
-                    count += 1;
-                }
-            }
-        }
-        count
+    fn add(&mut self, key: ModUse, proof: Option<Name>) {
+        let count = self.counts.entry(key).or_default();
+        self.recorded.entry((key, proof)).or_default().push(*count);
+        *count += 1;
+        self.by_proofs |= proof.is_some();
     }
 
     pub(super) fn record(&mut self, key: ModUse, proof: Option<Name>, layer: crate::record::RecordLayer) {
@@ -76,16 +71,13 @@ impl ModUses {
         self.changed();
     }
 
-    /// Preserve any main-branch registration made after this proof forked.
-    pub(super) fn merge_proof(&mut self, key: ModUse, proof: Name, start: &Self) {
-        if self.main_count(key) <= start.main_count(key) {
-            if let Some(pending) = &mut self.pending {
-                pending.push((key, Some(proof)), crate::record::MODULE_LAYER);
-            } else {
-                self.proofs.entry(key).or_default().insert(proof);
-            }
-            self.changed();
+    /// An entry that the proof recorded in a branch of its own, which joins the module's.
+    pub(super) fn merge_proof(&mut self, key: ModUse, proof: Name) {
+        match &mut self.pending {
+            Some(pending) => pending.push((key, Some(proof)), crate::record::MODULE_LAYER),
+            None => self.add(key, Some(proof)),
         }
+        self.changed();
     }
 
     pub(super) fn select_layers(&mut self, visibility: &dyn Fn(crate::record::RecordLayer) -> Option<bool>) {
@@ -98,47 +90,32 @@ impl ModUses {
     /// Commit only the environment selected at the end of the command.
     pub(super) fn settle(&mut self) {
         let Some(pending) = self.pending.take() else { return };
-        for &(key, proof) in pending.iter() {
-            if let Some(name) = proof {
-                self.proofs.entry(key).or_default().insert(name);
-            } else {
-                *self.main.entry(key).or_default() += 1;
-                self.proofs.remove(&key);
-            }
-        }
+        for &(key, proof) in pending.iter() { self.add(key, proof); }
         self.changed();
     }
 
+    /// Whether the entry was recorded, but only by proofs whose branches `proof` (none: the command prefix) does not see.
     pub(super) fn hidden(&self, key: ModUse, proof: Option<Name>) -> bool {
-        let mut cleared_base = false;
-        let mut pending_proof = false;
-        let mut pending_mine = false;
-        if let Some(pending) = &self.pending {
-            for &(entry, owner) in pending.iter() {
-                if entry != key { continue; }
-                match owner {
-                    None => {
-                        cleared_base = true;
-                        pending_proof = false;
-                        pending_mine = false;
-                    }
-                    Some(name) => {
-                        pending_proof = true;
-                        if Some(name) == proof {
-                            pending_mine = true;
-                        }
-                    }
-                }
+        let mut pending = self.pending.iter().flat_map(|pending| pending.iter()).filter(|(entry, _)| *entry == key).peekable();
+        (self.counts.contains_key(&key) || pending.peek().is_some())
+            && [None, proof].iter().all(|&owner| !self.recorded.contains_key(&(key, owner)))
+            && pending.all(|&(_, owner)| owner.is_some() && owner != proof)
+    }
+
+    /// Whether the branch of `proof` sees an entry, for the module's entries in the order in which they were recorded.
+    pub(super) fn seen_in(&self, proof: Option<Name>) -> impl FnMut(ModUse) -> bool + '_ {
+        let mut pending: rustc_hash::FxHashMap<ModUse, Vec<Option<Name>>> = Default::default();
+        for &(key, owner) in self.pending.iter().flat_map(|pending| pending.iter()) { pending.entry(key).or_default().push(owner); }
+        let mut before: rustc_hash::FxHashMap<ModUse, usize> = Default::default();
+        move |key| {
+            let before = before.entry(key).or_default();
+            let at = std::mem::replace(before, *before + 1);
+            let settled = self.counts.get(&key).copied().unwrap_or(0);
+            if at < settled {
+                return [None, proof].iter().any(|&owner| self.recorded.get(&(key, owner)).is_some_and(|all| all.binary_search(&at).is_ok()));
             }
+            pending.get(&key).and_then(|owners| owners.get(at - settled)).is_none_or(|&owner| owner.is_none() || owner == proof)
         }
-        let base_branches = if cleared_base { None } else { self.proofs.get(&key) };
-        if !pending_proof && base_branches.is_none() {
-            return false;
-        }
-        if pending_mine || base_branches.is_some_and(|b| proof.is_some_and(|n| b.contains(&n))) {
-            return false;
-        }
-        true
     }
 }
 
@@ -322,7 +299,6 @@ pub(super) struct PublishedCommand {
 }
 
 impl PublishedCommand {
-    pub(super) fn mod_uses(&self) -> &ModUses { &self.roots.mod_uses }
 
     pub(super) fn into_local(self) -> CommandState {
         CommandState {

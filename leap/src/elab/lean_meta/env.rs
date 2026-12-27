@@ -15446,8 +15446,11 @@ fn branch_module_uses<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, ext: Ref<'_>, mo
         entries.len() - shared
     };
     let count = entries.len();
-    let mut i = 0;
-    entries.retain(|&(key, _)| { i += 1; i <= own || !rt.host.elab_ref().command.mod_uses.hidden(key, proof) });
+    let mut sees = rt.host.elab_ref().command.mod_uses.seen_in(proof);
+    let mut seen: Vec<bool> = entries[own..].iter().rev().map(|&(key, _)| sees(key)).collect();
+    drop(sees);
+    seen.resize(count, true);
+    entries.retain(|_| seen.pop() == Some(true));
     let seen = if entries.len() < count {
         // Neither instance is read.
         let instance = Obj::scalar(0);

@@ -6,12 +6,12 @@ recorded, each later proof sees. -/
 
 open Lean Elab Tactic Command Meta
 
-/-- The recorded uses of `modules`, oldest first, and how often each was recorded in a row. -/
-unsafe def showUsesImpl (modules : List Name) : CoreM Unit := do
+/-- The uses of `modules` recorded in all branches, or in this one, oldest first, and how often each was recorded in a row. -/
+unsafe def showUsesImpl (modules : List Name) (branch : Bool) : CoreM Unit := do
   for ext in (← persistentEnvExtensionsRef.get) do
     if ext.name.toString.endsWith "extraModUses" then
       let env ← getEnv
-      let entries : Array ExtraModUse := unsafeCast (ext.exportEntriesFn env (ext.getState env)).private
+      let entries : Array ExtraModUse := unsafeCast (ext.exportEntriesFn env (ext.getState (asyncMode := if branch then .local else .sync) env)).private
       let mut lines : Array (String × Nat) := #[]
       for e in entries do
         unless modules.contains e.module do continue
@@ -22,7 +22,8 @@ unsafe def showUsesImpl (modules : List Name) : CoreM Unit := do
             continue
         lines := lines.push (line, 1)
       logInfo ("\n".intercalate (lines.map fun (line, n) => s!"{n} {line}").toList)
-@[implemented_by showUsesImpl] opaque showUses (modules : List Name) : CoreM Unit
+@[implemented_by showUsesImpl] opaque showUsesIn (modules : List Name) (branch : Bool) : CoreM Unit
+def showUses (modules : List Name) (branch := false) : CoreM Unit := showUsesIn modules branch
 
 theorem grind₁ (a b : Nat) (h : a < b) : ¬ (b ≤ a) := by grind
 theorem grind₂ (a b : Nat) (h : a < b) : ¬ (b ≤ a) := by grind
@@ -78,3 +79,52 @@ theorem copied₂ : True := by copies Option.map_map; uses Option.map_map; trivi
 /-- info: 2 Init.Data.Option.Lemmas false false -/
 #guard_msgs in
 #eval showUses [`Init.Data.Option.Lemmas]
+
+/-! What a branch sees when proofs and commands have recorded the same entry: only the occurrences of its own and of the
+commands before it. -/
+
+def both : List Name := [`Init.Data.Fin.Lemmas, `Init.Data.BitVec.Lemmas]
+elab "shows_branch" : tactic => do showUses both (branch := true)
+
+theorem mixed₁ : True := by uses Fin.ext; uses BitVec.add_comm; trivial
+/--
+info: 1 Init.Data.BitVec.Lemmas false false
+1 Init.Data.Fin.Lemmas false false
+-/
+#guard_msgs in
+theorem mixed₂ : True := by uses BitVec.add_comm; uses Fin.ext; shows_branch; trivial
+/-- info: -/
+#guard_msgs in
+#eval showUses both (branch := true)
+run_cmd liftCoreM <| recordExtraModUseFromDecl (isMeta := false) `Fin.ext
+/-- info: 1 Init.Data.Fin.Lemmas false false -/
+#guard_msgs in
+#eval showUses both (branch := true)
+/--
+info: 1 Init.Data.Fin.Lemmas false false
+2 Init.Data.BitVec.Lemmas false false
+2 Init.Data.Fin.Lemmas false false
+-/
+#guard_msgs in
+#eval showUses both
+/--
+info: 1 Init.Data.Fin.Lemmas false false
+1 Init.Data.BitVec.Lemmas false false
+-/
+#guard_msgs in
+theorem mixed₃ : True := by uses Fin.ext; uses BitVec.add_comm; shows_branch; trivial
+run_cmd liftCoreM <| recordExtraModUseFromDecl (isMeta := false) `BitVec.add_comm
+/--
+info: 1 Init.Data.Fin.Lemmas false false
+1 Init.Data.BitVec.Lemmas false false
+-/
+#guard_msgs in
+#eval showUses both (branch := true)
+/--
+info: 1 Init.Data.Fin.Lemmas false false
+2 Init.Data.BitVec.Lemmas false false
+2 Init.Data.Fin.Lemmas false false
+2 Init.Data.BitVec.Lemmas false false
+-/
+#guard_msgs in
+#eval showUses both
