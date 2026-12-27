@@ -2507,3 +2507,11 @@ fn pending_typeclass_mvars_sync_across_elab_term_matches_stock() {
         ("AeneasMeta", include_str!("../fixtures/pending_typeclass_mvars_user.lean")),
     ]);
 }
+
+/// Native `deriving Ord` matches stock Lean's `Lean.Elab.Deriving.Ord` across enums, structures,
+/// proof/dependent fields, recursive/mutual/nested/empty inductives, linear construction, private
+/// constructors under `@[expose]`, and non-inductive rejection.
+#[test]
+fn deriving_ord_matches_stock() {
+    check_project(&[("CompPoly", include_str!("../fixtures/deriving_ord_native.lean"))]);
+}
