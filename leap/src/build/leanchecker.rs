@@ -34,7 +34,7 @@ use lean_rt::verified::{Image, Toolchain};
 use lean_rt::view::{List, Nat};
 use lean_rt::views as lean;
 use leap_kernel::declaration::{
-    Constructor, Declaration, Inductive, InductiveBlock, MutualDefinition, QuotientKind, Safety, Signature,
+    Constructor, Declaration, Inductive, InductiveBlock, QuotientKind, Safety, Signature,
 };
 use leap_kernel::env::{Decl as KDecl, Hints as KHints, Kind as KKind};
 use leap_kernel::parse::Input;
@@ -43,9 +43,9 @@ use leap_kernel::term::{self as kt, Node as KNode, Univ as KUniv};
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -650,8 +650,6 @@ struct LoadedModule {
     consts: Vec<Const>,
     /// Non-partial definitions owned by this module that are exported as axioms in its exported part.
     unexposed_defs: Vec<Name>,
-    /// Partial definitions owned by this module exported as axioms.
-    partial_axioms: Vec<Name>,
     source_hash: ModuleSourceHash,
 }
 
@@ -814,12 +812,18 @@ fn verify_part_constant(st: &Store, module: &str, part_name: &str, shallow: &Con
     if const_struct_eq(st, shallow, priv_c) {
         return Ok(());
     }
-    // Under the module system, an unexposed definition, theorem, or opaque constant is exported as an axiom stub.
-    if matches!(shallow.kind, Kind::Axiom)
-        && matches!(priv_c.kind, Kind::Def { .. } | Kind::Thm { .. } | Kind::Opaque { .. })
-        && shallow.unsafe_ == priv_c.unsafe_
-    {
-        return Ok(());
+    // Under the module system (`Lean/AddDecl.lean:128-142`), an unexposed theorem, definition, or opaque constant is
+    // exported as an axiom stub with `isUnsafe := safety != .safe` (so `partial` definitions export as `unsafe` axioms).
+    if matches!(shallow.kind, Kind::Axiom) {
+        let expected_unsafe = match &priv_c.kind {
+            Kind::Thm { .. } => Some(false),
+            Kind::Def { partial, .. } => Some(priv_c.unsafe_ || *partial),
+            Kind::Opaque { .. } => Some(priv_c.unsafe_),
+            _ => None,
+        };
+        if expected_unsafe == Some(shallow.unsafe_) {
+            return Ok(());
+        }
     }
     Err(format!("{module}: {part_name} part disagrees with private part on declaration '{dname}'"))
 }
@@ -928,7 +932,6 @@ impl ModuleLoader {
         }
 
         let mut unexposed_defs = Vec::new();
-        let mut partial_axioms = Vec::new();
         if n > 1 {
             let mut exported_consts = Vec::with_capacity(part_datas[0].constants().len());
             for c in part_datas[0].constants().iter() {
@@ -958,14 +961,12 @@ impl ModuleLoader {
             }
             if is_module {
                 for pc in &private_consts {
-                    if let Kind::Def { partial, .. } = &pc.kind {
+                    if let Kind::Def { partial: false, .. } = &pc.kind
+                        && !pc.unsafe_
+                    {
                         let exported_as_axiom = matches!(exported_is_axiom.get(&pc.name), Some(true) | None);
                         if exported_as_axiom {
-                            if *partial {
-                                partial_axioms.push(pc.name);
-                            } else {
-                                unexposed_defs.push(pc.name);
-                            }
+                            unexposed_defs.push(pc.name);
                         }
                     }
                 }
@@ -979,7 +980,6 @@ impl ModuleLoader {
             all_imports,
             consts: private_consts,
             unexposed_defs,
-            partial_axioms,
             source_hash: ModuleSourceHash::Olean(part_hashes),
         })
     }
@@ -1015,7 +1015,6 @@ impl ModuleLoader {
         }
 
         let mut unexposed_defs = Vec::new();
-        let mut partial_axioms = Vec::new();
         if is_module {
             let mut axiom_names = FxHashSet::default();
             for key in ["axioms", "absent"] {
@@ -1028,14 +1027,11 @@ impl ModuleLoader {
                 }
             }
             for c in &consts {
-                if let Kind::Def { partial, .. } = &c.kind
+                if let Kind::Def { partial: false, .. } = &c.kind
+                    && !c.unsafe_
                     && axiom_names.contains(&c.name)
                 {
-                    if *partial {
-                        partial_axioms.push(c.name);
-                    } else {
-                        unexposed_defs.push(c.name);
-                    }
+                    unexposed_defs.push(c.name);
                 }
             }
         }
@@ -1047,7 +1043,6 @@ impl ModuleLoader {
             all_imports: imports,
             consts,
             unexposed_defs,
-            partial_axioms,
             source_hash: ModuleSourceHash::ReleaseCore(art_entry.hash),
         })
     }
@@ -1125,7 +1120,12 @@ fn klevel_eq(st: &Store, input: &Input, st_l: Level, k_l: kt::Level) -> bool {
     }
 }
 
-fn kexpr_eq(st: &Store, input: &Input, st_e: Expr, k_e: kt::Expr) -> bool {
+fn kdisplay_eq(st: &Store, input: &mut Input, st_name: Name, k_name: kt::Name) -> bool {
+    let disp = input.display_name(k_name);
+    kname_eq(st, input, st_name, disp)
+}
+
+fn kexpr_eq(st: &Store, input: &mut Input, st_e: Expr, k_e: kt::Expr) -> bool {
     let mut stack = vec![(st_e, k_e)];
     let mut visited: FxHashSet<(Expr, kt::Expr)> = FxHashSet::default();
     while let Some((mut se, ke)) = stack.pop() {
@@ -1135,7 +1135,8 @@ fn kexpr_eq(st: &Store, input: &Input, st_e: Expr, k_e: kt::Expr) -> bool {
         if !visited.insert((se, ke)) {
             continue;
         }
-        match (st.get(se), input.get_node(ke)) {
+        let knode = input.get_node(ke);
+        match (st.get(se), knode) {
             (E::BVar(i), KNode::Bound(j)) => {
                 if i != j {
                     return false;
@@ -1147,7 +1148,7 @@ fn kexpr_eq(st: &Store, input: &Input, st_e: Expr, k_e: kt::Expr) -> bool {
                 }
             }
             (E::Const(n1, us1), KNode::Const(n2, us2)) => {
-                if !kname_eq(st, input, n1, input.display_name(n2)) {
+                if !kdisplay_eq(st, input, n1, n2) {
                     return false;
                 }
                 let ls1 = st.lv.list_get(us1);
@@ -1169,7 +1170,7 @@ fn kexpr_eq(st: &Store, input: &Input, st_e: Expr, k_e: kt::Expr) -> bool {
                 stack.push((b1, b2));
             }
             (E::Proj(s1, i1, e1), KNode::Proj(s2, i2, e2)) => {
-                if !kname_eq(st, input, s1, input.display_name(s2)) || i1.small() != Some(i2) {
+                if !kdisplay_eq(st, input, s1, s2) || i1.small() != Some(i2) {
                     return false;
                 }
                 stack.push((e1, e2));
@@ -1185,7 +1186,7 @@ fn kexpr_eq(st: &Store, input: &Input, st_e: Expr, k_e: kt::Expr) -> bool {
                 }
             }
             (E::Str(i1), KNode::Str(s2)) => {
-                if st.ex.strs[i1 as usize].as_ref() != s2.as_ref() {
+                if st.ex.strs[i1 as usize].as_ref() != s2.as_str() {
                     return false;
                 }
             }
@@ -1201,6 +1202,9 @@ fn kparams_eq(st: &Store, input: &Input, st_params: &[Name], k_params: &[kt::Nam
 
 fn lookup_visible_decl<'a>(st: &Store, input: &'a mut Input, to: &mut ToKernel, name: Name) -> Option<&'a KDecl> {
     let kn = to.name(st, input, name);
+    if !input.declared(kn) {
+        return None;
+    }
     let vis = input.visible_constant(kn);
     input.get_decl(vis).ok()
 }
@@ -1209,7 +1213,7 @@ fn lookup_visible_decl<'a>(st: &Store, input: &'a mut Input, to: &mut ToKernel, 
 /// bidirectionally (every file entry matches the kernel, and every kernel-generated constructor/recursor for a
 /// declared inductive block is present in the file).
 fn verify_inductives_ctors_recs(
-    st: &Store,
+    st: &mut Store,
     input: &mut Input,
     to: &mut ToKernel,
     inducts: &[&Const],
@@ -1219,10 +1223,12 @@ fn verify_inductives_ctors_recs(
 ) -> Result<(), String> {
     let ctor_names: FxHashSet<Name> = ctors.iter().map(|c| c.name).collect();
     let rec_names: FxHashSet<Name> = recs.iter().map(|c| c.name).collect();
+    // Map each generated recursor (`<ind>.rec` and nested `<all[0]>.rec_1..nested`) to its enclosing block's `all`.
+    let mut expected_rec_all: FxHashMap<Name, Vec<Name>> = FxHashMap::default();
 
     // 1. Check every inductive type's kernel-computed metadata and that all generated ctors/recs exist in the file.
     for ind in inducts {
-        let dname = st.names.display(ind.name);
+        let dname = st.names.display(ind.name).to_string();
         let Kind::Induct { nparams, nindices, all, ctors: file_ctors, is_rec, reflexive, nnested } = &ind.kind else {
             continue;
         };
@@ -1234,6 +1240,10 @@ fn verify_inductives_ctors_recs(
         else {
             return Err(format!("Invalid inductive {dname}"));
         };
+        let all_match = kall.len() == all.len()
+            && kall.iter().zip(all).all(|(&kn, &sn)| kdisplay_eq(st, input, sn, kn));
+        let ctors_match = kctors.len() == file_ctors.len()
+            && kctors.iter().zip(file_ctors).all(|(&kn, &sn)| kdisplay_eq(st, input, sn, kn));
         let ok = kparams_eq(st, input, &ind.lparams, &kdecl.params)
             && kexpr_eq(st, input, ind.ty, kdecl.ty)
             && kdecl.unsafe_ == ind.unsafe_
@@ -1242,10 +1252,8 @@ fn verify_inductives_ctors_recs(
             && *recursive == *is_rec
             && *kref == *reflexive
             && *nested == *nnested as usize
-            && kall.len() == all.len()
-            && kall.iter().zip(all).all(|(&kn, &sn)| kname_eq(st, input, sn, input.display_name(kn)))
-            && kctors.len() == file_ctors.len()
-            && kctors.iter().zip(file_ctors).all(|(&kn, &sn)| kname_eq(st, input, sn, input.display_name(kn)));
+            && all_match
+            && ctors_match;
         if !ok {
             return Err(format!("Invalid inductive {dname}"));
         }
@@ -1254,19 +1262,30 @@ fn verify_inductives_ctors_recs(
                 return Err(format!("No such constructor {}", st.names.display(cn)));
             }
         }
-        // Check that the primary recursor `<ind>.rec` generated by the kernel exists in the file.
+        // Check that every recursor generated by the kernel (`<ind>.rec` and nested `<all[0]>.rec_i`) exists in the file.
         let rec_name = st.names.str(ind.name, "rec");
-        if lookup_visible_decl(st, input, to, rec_name).is_some()
-            && !rec_names.contains(&rec_name)
-            && !all_consts.contains_key(&rec_name)
-        {
-            return Err(format!("No such recursor {}", st.names.display(rec_name)));
+        if lookup_visible_decl(st, input, to, rec_name).is_some() {
+            expected_rec_all.insert(rec_name, all.clone());
+            if !rec_names.contains(&rec_name) && !all_consts.contains_key(&rec_name) {
+                return Err(format!("No such recursor {}", st.names.display(rec_name)));
+            }
+        }
+        if *nested > 0 && all.first() == Some(&ind.name) {
+            for i in 1..=*nested {
+                let nrec = st.names.str(ind.name, &format!("rec_{i}"));
+                if lookup_visible_decl(st, input, to, nrec).is_some() {
+                    expected_rec_all.insert(nrec, all.clone());
+                    if !rec_names.contains(&nrec) && !all_consts.contains_key(&nrec) {
+                        return Err(format!("No such recursor {}", st.names.display(nrec)));
+                    }
+                }
+            }
         }
     }
 
     // 2. Check every postponed constructor against the kernel's generated constructor.
     for c in ctors {
-        let dname = st.names.display(c.name);
+        let dname = st.names.display(c.name).to_string();
         let Kind::Ctor { induct, cidx, nparams, nfields } = &c.kind else { continue };
         let Some(kdecl) = lookup_visible_decl(st, input, to, c.name).cloned() else {
             return Err(format!("No such constructor {dname}"));
@@ -1274,16 +1293,15 @@ fn verify_inductives_ctors_recs(
         let KKind::Constructor { induct: kinduct, params, fields } = &kdecl.kind else {
             return Err(format!("No such constructor {dname}"));
         };
-        let cidx_ok = input.get_decl(*kinduct).ok().is_some_and(|id| match &id.kind {
-            KKind::Inductive { ctors: kctors, .. } => {
-                kctors.get(*cidx as usize).is_some_and(|&kn| kname_eq(st, input, c.name, input.display_name(kn)))
-            }
-            _ => false,
+        let kth_ctor = input.get_decl(*kinduct).ok().and_then(|id| match &id.kind {
+            KKind::Inductive { ctors: kctors, .. } => kctors.get(*cidx as usize).copied(),
+            _ => None,
         });
+        let cidx_ok = kth_ctor.is_some_and(|kn| kdisplay_eq(st, input, c.name, kn));
         let ok = kparams_eq(st, input, &c.lparams, &kdecl.params)
             && kexpr_eq(st, input, c.ty, kdecl.ty)
             && kdecl.unsafe_ == c.unsafe_
-            && kname_eq(st, input, *induct, input.display_name(*kinduct))
+            && kdisplay_eq(st, input, *induct, *kinduct)
             && *params == *nparams as usize
             && *fields == *nfields as usize
             && cidx_ok;
@@ -1294,7 +1312,7 @@ fn verify_inductives_ctors_recs(
 
     // 3. Check every postponed recursor against the kernel's generated recursor.
     for r in recs {
-        let dname = st.names.display(r.name);
+        let dname = st.names.display(r.name).to_string();
         let Kind::Rec { all, nparams, nindices, nmotives, nminors, rules, k } = &r.kind else { continue };
         let Some(kdecl) = lookup_visible_decl(st, input, to, r.name).cloned() else {
             return Err(format!("No such recursor {dname}"));
@@ -1303,16 +1321,21 @@ fn verify_inductives_ctors_recs(
         else {
             return Err(format!("No such recursor {dname}"));
         };
-        let all_ok = input.get_decl(*kinduct).ok().is_some_and(|id| match &id.kind {
-            KKind::Inductive { all: kall, .. } => {
+        let all_ok = if let Some(exp_all) = expected_rec_all.get(&r.name) {
+            all == exp_all
+        } else {
+            let kall = input.get_decl(*kinduct).ok().and_then(|id| match &id.kind {
+                KKind::Inductive { all: kall, .. } => Some(kall.clone()),
+                _ => None,
+            });
+            kall.is_some_and(|kall| {
                 kall.len() == all.len()
-                    && kall.iter().zip(all).all(|(&kn, &sn)| kname_eq(st, input, sn, input.display_name(kn)))
-            }
-            _ => false,
-        });
+                    && kall.iter().zip(all).all(|(&kn, &sn)| kdisplay_eq(st, input, sn, kn))
+            })
+        };
         let rules_ok = krules.len() == rules.len()
             && krules.iter().zip(rules).all(|(kr, sr)| {
-                kname_eq(st, input, sr.ctor, input.display_name(kr.ctor))
+                kdisplay_eq(st, input, sr.ctor, kr.ctor)
                     && kr.nfields == sr.nfields as usize
                     && kexpr_eq(st, input, sr.rhs, kr.rhs)
             });
@@ -1548,17 +1571,9 @@ fn const_used_names(st: &Store, c: &Const) -> Vec<Name> {
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReplayMode {
-    /// Skip unsafe and partial constants (stock `Replay.lean`: `--fresh`, `--from-export`, and default-mode targets).
-    StrictTarget,
-    /// Check a default-mode non-target import: skip unsafe constants, install partial definitions as `Safety::Partial`
-    /// so downstream module views can reference them via `partial_axioms`.
-    DefaultImport,
-}
-
-/// Replay `consts` into `input` in dependency order (starting with `String.ofList` and `Char.ofNat`, `Eq` before
-/// `Quot`), call `input.flush()`, and verify all inductive metadata, constructors, and recursors bidirectionally.
+/// Replay safe, non-partial `consts` into `input` in dependency order (matching `Lean/Replay.lean`: starting with
+/// `String.ofList` and `Char.ofNat`, `Eq` before `Quot`), call `input.flush()`, and verify all inductive metadata,
+/// constructors, recursors, and (when `verify_quots` is set) quotient constants bidirectionally.
 /// Also checks any extra duplicate theorem proofs in `extra_thm_proofs` inside a rolled-back checkpoint.
 fn replay_consts(
     st: &mut Store,
@@ -1566,7 +1581,7 @@ fn replay_consts(
     to: &mut ToKernel,
     consts: &[Const],
     extra_thm_proofs: &[Const],
-    mode: ReplayMode,
+    verify_quots: bool,
 ) -> Result<(), String> {
     let by_name: FxHashMap<Name, &Const> = consts.iter().map(|c| (c.name, c)).collect();
     let mut remaining: BTreeSet<Name> = BTreeSet::new();
@@ -1574,15 +1589,13 @@ fn replay_consts(
     let mut postponed_inducts: Vec<&Const> = Vec::new();
     let mut postponed_ctors: Vec<&Const> = Vec::new();
     let mut postponed_recs: Vec<&Const> = Vec::new();
+    let mut postponed_quots: Vec<&Const> = Vec::new();
+    let mut dup_view_thms: Vec<&Const> = Vec::new();
     let mut quot_declared = false;
 
     for c in consts {
         let is_partial = matches!(c.kind, Kind::Def { partial: true, .. });
-        let include = match mode {
-            ReplayMode::StrictTarget => !c.unsafe_ && !is_partial,
-            ReplayMode::DefaultImport => !c.unsafe_,
-        };
-        if include {
+        if !c.unsafe_ && !is_partial {
             remaining.insert(c.name);
         }
     }
@@ -1605,6 +1618,8 @@ fn replay_consts(
         postponed_inducts: &mut Vec<&'a Const>,
         postponed_ctors: &mut Vec<&'a Const>,
         postponed_recs: &mut Vec<&'a Const>,
+        postponed_quots: &mut Vec<&'a Const>,
+        dup_view_thms: &mut Vec<&'a Const>,
         quot_declared: &mut bool,
         eq_name: Name,
     ) -> Result<(), String> {
@@ -1626,6 +1641,8 @@ fn replay_consts(
                 postponed_inducts,
                 postponed_ctors,
                 postponed_recs,
+                postponed_quots,
+                dup_view_thms,
                 quot_declared,
                 eq_name,
             )?;
@@ -1639,71 +1656,35 @@ fn replay_consts(
                 let sig = make_sig(st, input, to, c);
                 input.declare(Declaration::Axiom { signature: sig, unsafe_: c.unsafe_ }).map_err(|e| e.to_string())
             }
-            Kind::Def { value, hints, partial, all } => {
-                if *partial {
-                    let members: Vec<&Const> = match all {
-                        Block::Alone => vec![c],
-                        Block::Mutual(ms) => ms
-                            .iter()
-                            .filter_map(|m| by_name.get(m).copied())
-                            .filter(|m| matches!(m.kind, Kind::Def { partial: true, .. }))
-                            .collect(),
-                    };
-                    for m in &members {
-                        remaining.remove(&m.name);
-                        pending.remove(&m.name);
-                    }
-                    for m in &members {
-                        for d in const_used_names(st, m) {
-                            replay_one(
-                                d,
-                                st,
-                                input,
-                                to,
-                                by_name,
-                                remaining,
-                                pending,
-                                postponed_inducts,
-                                postponed_ctors,
-                                postponed_recs,
-                                quot_declared,
-                                eq_name,
-                            )?;
-                        }
-                    }
-                    let sigs: Vec<Signature> = members.iter().map(|m| make_sig(st, input, to, m)).collect();
-                    let defs: Vec<MutualDefinition> = members
-                        .iter()
-                        .zip(sigs)
-                        .map(|(m, signature)| {
-                            let Kind::Def { value, hints, .. } = &m.kind else { unreachable!() };
-                            MutualDefinition { signature, value: to.expr(st, input, *value), hints: kernel_hints(hints) }
-                        })
-                        .collect();
-                    input
-                        .declare(Declaration::MutualDefinitions { defs, safety: Safety::Partial })
-                        .map_err(|e| e.to_string())
-                } else {
-                    let sig = make_sig(st, input, to, c);
-                    let val = to.expr(st, input, *value);
-                    let safety = if c.unsafe_ { Safety::Unsafe } else { Safety::Safe };
-                    input
-                        .declare(Declaration::Definition { signature: sig, value: val, hints: kernel_hints(hints), safety })
-                        .map_err(|e| e.to_string())
-                }
+            Kind::Def { value, hints, .. } => {
+                let sig = make_sig(st, input, to, c);
+                let val = to.expr(st, input, *value);
+                input
+                    .declare(Declaration::Definition {
+                        signature: sig,
+                        value: val,
+                        hints: kernel_hints(hints),
+                        safety: Safety::Safe,
+                    })
+                    .map_err(|e| e.to_string())
             }
             Kind::Thm { value, .. } => {
-                // Match `Replay.lean:88-96`: skip an identical theorem already present in the environment.
+                // Match `Replay.lean:88-96`: if an identical safe theorem is already visible in the current module view,
+                // defer checking this copy's proof until after `input.flush()` (so we never flush or roll back mid-module)
+                // and reuse the visible declaration.
                 let kn = to.name(st, input, c.name);
-                let vis = input.visible_constant(kn);
-                if let Ok(existing) = input.get_decl(vis)
-                    && matches!(existing.kind, KKind::Opaque)
-                    && !existing.unsafe_
-                    && !existing.partial
-                    && kparams_eq(st, input, &c.lparams, &existing.params)
-                    && kexpr_eq(st, input, c.ty, existing.ty)
-                {
-                    return Ok(());
+                if input.declared(kn) {
+                    let vis = input.visible_constant(kn);
+                    if let Some(existing) = input.get_decl(vis).ok().cloned()
+                        && matches!(existing.kind, KKind::Opaque)
+                        && !existing.unsafe_
+                        && !existing.partial
+                        && kparams_eq(st, input, &c.lparams, &existing.params)
+                        && kexpr_eq(st, input, c.ty, existing.ty)
+                    {
+                        dup_view_thms.push(c);
+                        return Ok(());
+                    }
                 }
                 let sig = make_sig(st, input, to, c);
                 let val = to.expr(st, input, value.expect_ready());
@@ -1756,6 +1737,8 @@ fn replay_consts(
                             postponed_inducts,
                             postponed_ctors,
                             postponed_recs,
+                            postponed_quots,
+                            dup_view_thms,
                             quot_declared,
                             eq_name,
                         )?;
@@ -1773,6 +1756,8 @@ fn replay_consts(
                                 postponed_inducts,
                                 postponed_ctors,
                                 postponed_recs,
+                                postponed_quots,
+                                dup_view_thms,
                                 quot_declared,
                                 eq_name,
                             )?;
@@ -1808,6 +1793,7 @@ fn replay_consts(
                 Ok(())
             }
             Kind::Quot(_) => {
+                postponed_quots.push(c);
                 replay_one(
                     eq_name,
                     st,
@@ -1819,6 +1805,8 @@ fn replay_consts(
                     postponed_inducts,
                     postponed_ctors,
                     postponed_recs,
+                    postponed_quots,
+                    dup_view_thms,
                     quot_declared,
                     eq_name,
                 )?;
@@ -1846,6 +1834,8 @@ fn replay_consts(
             &mut postponed_inducts,
             &mut postponed_ctors,
             &mut postponed_recs,
+            &mut postponed_quots,
+            &mut dup_view_thms,
             &mut quot_declared,
             eq_name,
         )?;
@@ -1864,6 +1854,8 @@ fn replay_consts(
             &mut postponed_inducts,
             &mut postponed_ctors,
             &mut postponed_recs,
+            &mut postponed_quots,
+            &mut dup_view_thms,
             &mut quot_declared,
             eq_name,
         )?;
@@ -1872,8 +1864,8 @@ fn replay_consts(
     // Flush ALL queued checking jobs before any post-comparison or acceptance.
     input.flush().map_err(|e| e.to_string())?;
 
-    // Check any duplicate theorems with distinct proofs inside a temporary checkpoint so both proofs are verified.
-    for (idx, extra) in extra_thm_proofs.iter().enumerate() {
+    // Check any duplicate theorems with distinct proofs inside a temporary checkpoint so every copy's proof is verified.
+    for (idx, extra) in extra_thm_proofs.iter().chain(dup_view_thms.iter().copied()).enumerate() {
         let Kind::Thm { value, .. } = &extra.kind else { continue };
         let cp = input.checkpoint().map_err(|e| e.to_string())?;
         let memo = to.checkpoint();
@@ -1889,6 +1881,37 @@ fn replay_consts(
         let _ = input.rollback(cp);
         to.rollback(memo);
         check.map_err(|e| format!("while replaying duplicate theorem '{}':\n{e}", st.names.display(extra.name)))?;
+    }
+
+    if verify_quots {
+        for q in &postponed_quots {
+            let dname = st.names.display(q.name).to_string();
+            let Kind::Quot(qkind) = q.kind else { continue };
+            let Some(kdecl) = lookup_visible_decl(st, input, to, q.name).cloned() else {
+                return Err(format!("Quotient constant mismatch on: {dname}"));
+            };
+            let kind_ok = matches!(
+                (&kdecl.kind, qkind),
+                (KKind::Quot(ks), 0) if ks == "type",
+            ) || matches!(
+                (&kdecl.kind, qkind),
+                (KKind::Quot(ks), 1) if ks == "ctor",
+            ) || matches!(
+                (&kdecl.kind, qkind),
+                (KKind::Quot(ks), 2) if ks == "lift",
+            ) || matches!(
+                (&kdecl.kind, qkind),
+                (KKind::Quot(ks), 3) if ks == "ind",
+            );
+            let ok = kind_ok
+                && !q.unsafe_
+                && !kdecl.unsafe_
+                && kparams_eq(st, input, &q.lparams, &kdecl.params)
+                && kexpr_eq(st, input, q.ty, kdecl.ty);
+            if !ok {
+                return Err(format!("Quotient constant mismatch on: {dname}"));
+            }
+        }
     }
 
     verify_inductives_ctors_recs(st, input, to, &postponed_inducts, &postponed_ctors, &postponed_recs, &by_name)
@@ -1970,7 +1993,6 @@ struct ImportRecord {
     exported_imports: Vec<(String, bool, bool, bool)>,
     import_record_hashes: Vec<Hash>,
     unexposed_defs: Vec<Vec<RecordNamePart>>,
-    partial_axioms: Vec<Vec<RecordNamePart>>,
     section_hash: Hash,
     section_bytes: Vec<u8>,
 }
@@ -2167,7 +2189,7 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
 /// Mode 1: `--fresh <module>` — load full private transitive closure, apply stock's `subsumesInfo` duplicate rule,
 /// check both proofs of any duplicate theorem with a distinct proof, and replay into a fresh `Input`.
 fn replay_from_fresh(loader: &mut ModuleLoader, root_mod: &str) -> Result<(), String> {
-    let mut st = Store::default();
+    let mut st = Store::empty();
     let mut loaded: FxHashMap<String, LoadedModule> = FxHashMap::default();
     let mut order: Vec<String> = Vec::new();
     let mut visiting: FxHashSet<String> = FxHashSet::default();
@@ -2235,7 +2257,7 @@ fn replay_from_fresh(loader: &mut ModuleLoader, root_mod: &str) -> Result<(), St
     let consts: Vec<Const> = merged.into_values().collect();
     let mut input = Input::new(kernel_threads());
     let mut to = ToKernel::new();
-    replay_consts(&mut st, &mut input, &mut to, &consts, &extra_thm_proofs, ReplayMode::StrictTarget)
+    replay_consts(&mut st, &mut input, &mut to, &consts, &extra_thm_proofs, true)
 }
 
 /// Mode 2: default `[mods...]` — check transitive import DAG once in a fresh `Input` using per-module views and
@@ -2246,7 +2268,7 @@ fn replay_default_targets(
     verbose: bool,
     silent: bool,
 ) -> Result<(), String> {
-    let mut st = Store::default();
+    let mut st = Store::empty();
     let mut loaded: FxHashMap<String, LoadedModule> = FxHashMap::default();
     let mut topo: Vec<String> = Vec::new();
     let mut visiting: FxHashSet<String> = FxHashSet::default();
@@ -2292,13 +2314,11 @@ fn replay_default_targets(
         input.name_native_module(i as u32, name).map_err(|e| e.to_string())?;
     }
 
-    // Track committed kernel section hashes, record hashes, and per-module partial axioms / import-all closures.
+    // Track committed kernel section hashes, record hashes, and per-module import-all closures.
     let mut section_hashes: Vec<Option<Hash>> = vec![None; topo.len()];
     let mut record_hashes: Vec<Option<Hash>> = vec![None; topo.len()];
-    let mut mod_partial_axioms: Vec<Vec<(u32, Name)>> = vec![Vec::new(); topo.len()];
     // Transitive `import all` closure per module (indices of modules whose private defs are visible via `import all`).
     let mut mod_import_all_closure: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); topo.len()];
-    let mut mod_trans_imports: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); topo.len()];
 
     // Determine which modules are imported by any downstream module in the DAG.
     let mut needed_downstream = vec![false; topo.len()];
@@ -2320,7 +2340,6 @@ fn replay_default_targets(
         let mut direct_k_imports: Vec<KImport> = Vec::with_capacity(m.exported_imports.len());
         let mut import_rec_hashes: Vec<Hash> = Vec::with_capacity(m.exported_imports.len());
         let mut expose_private: BTreeSet<u32> = BTreeSet::new();
-        let mut trans_imps: BTreeSet<u32> = BTreeSet::new();
         for imp in &m.exported_imports {
             let j = mod_index[&imp.module];
             let sh = section_hashes[j as usize]
@@ -2329,24 +2348,13 @@ fn replay_default_targets(
             if let Some(rh) = record_hashes[j as usize] {
                 import_rec_hashes.push(rh);
             }
-            trans_imps.insert(j);
-            trans_imps.extend(mod_trans_imports[j as usize].iter().copied());
             if imp.import_all {
                 expose_private.insert(j);
                 expose_private.extend(mod_import_all_closure[j as usize].iter().copied());
             }
         }
         mod_import_all_closure[idx] = expose_private.clone();
-        mod_trans_imports[idx] = trans_imps.clone();
 
-        // Partial axioms visible from transitive imports (excluding those imported via `import all` or non-module).
-        let mut visible_partials: Vec<(u32, kt::Name)> = Vec::new();
-        for &j in &trans_imps {
-            for &(owner, pname) in &mod_partial_axioms[j as usize] {
-                let kn = to.name(&st, &mut input, pname);
-                visible_partials.push((owner, kn));
-            }
-        }
         let expose_all = !m.is_module;
         let expose_private_vec: Vec<u32> = if expose_all { Vec::new() } else { expose_private.into_iter().collect() };
 
@@ -2355,7 +2363,7 @@ fn replay_default_targets(
             name,
             toolchain,
             imports: &direct_k_imports,
-            partial_axioms: &visible_partials,
+            partial_axioms: &[],
             expose_all,
             expose_private_of: &expose_private_vec,
         };
@@ -2370,12 +2378,6 @@ fn replay_default_targets(
                         rec.unexposed_defs.iter().map(|p| decode_name_parts(&mut st, p)).collect();
                     let unexp_k: Vec<kt::Name> = unexp_names.iter().map(|&n| to.name(&st, &mut input, n)).collect();
                     if unexp_k.is_empty() || input.register_unexposed_defs(idx as u32, &unexp_k).is_ok() {
-                        let part_names: Vec<(u32, Name)> = rec
-                            .partial_axioms
-                            .iter()
-                            .map(|p| (idx as u32, decode_name_parts(&mut st, p)))
-                            .collect();
-                        mod_partial_axioms[idx] = part_names;
                         section_hashes[idx] = Some(rec.section_hash);
                         record_hashes[idx] = Some(rec_key);
                         continue;
@@ -2403,13 +2405,7 @@ fn replay_default_targets(
 
         let consts = m.consts.clone();
         let unexp = m.unexposed_defs.clone();
-        let part_ax = m.partial_axioms.clone();
-        let replay_mode = if is_target && !needed_downstream[idx] {
-            ReplayMode::StrictTarget
-        } else {
-            ReplayMode::DefaultImport
-        };
-        let check_res = replay_consts(&mut st, &mut input, &mut to, &consts, &[], replay_mode);
+        let check_res = replay_consts(&mut st, &mut input, &mut to, &consts, &[], true);
         if let Err(e) = check_res {
             let _ = input.rollback_module_artifact(cp);
             to.rollback(memo_cp);
@@ -2430,7 +2426,6 @@ fn replay_default_targets(
                 let unexp_k: Vec<kt::Name> = unexp.iter().map(|&n| to.name(&st, &mut input, n)).collect();
                 input.register_unexposed_defs(idx as u32, &unexp_k).map_err(|e| format!("{name}: {e}"))?;
             }
-            mod_partial_axioms[idx] = part_ax.iter().map(|&n| (idx as u32, n)).collect();
             section_hashes[idx] = Some(section.hash);
 
             // Persist a `leanchecker` record only for non-target imports (targets are never cached as records, though
@@ -2451,7 +2446,6 @@ fn replay_default_targets(
                         .collect(),
                     import_record_hashes: import_rec_hashes,
                     unexposed_defs: unexp.iter().map(|&n| encode_name_parts(&st, n)).collect(),
-                    partial_axioms: part_ax.iter().map(|&n| encode_name_parts(&st, n)).collect(),
                     section_hash: section.hash,
                     section_bytes: section.bytes,
                 };
@@ -2886,9 +2880,6 @@ fn parse_export_reader(st: &mut Store, reader: impl BufRead) -> Result<FxHashMap
     let _ = lines.next().transpose().map_err(|e| format!("failed to read export header: {e}"))?;
     for line in lines {
         let line = line.map_err(|e| format!("failed to read export line: {e}"))?;
-        if line.is_empty() {
-            continue;
-        }
         parser.parse_line(&line)?;
     }
     Ok(parser.consts)
@@ -2899,7 +2890,7 @@ fn check_export(args: &[String], silent: bool) -> Result<i32, String> {
         return Err(format!("Exactly one export file expected but got: [{}]", args.join(", ")));
     }
     let file = File::open(&args[0]).map_err(|e| format!("{}: {e}", args[0]))?;
-    let mut st = Store::default();
+    let mut st = Store::empty();
     let orig_consts = parse_export_reader(&mut st, BufReader::new(file))?;
 
     let quot_n = st.names.str(Name::ANON, "Quot");
@@ -2910,13 +2901,13 @@ fn check_export(args: &[String], silent: bool) -> Result<i32, String> {
 
     let replay_list: Vec<Const> = orig_consts
         .iter()
-        .filter(|(&n, _)| !stripped.contains(&n))
+        .filter(|&(n, _)| !stripped.contains(n))
         .map(|(_, c)| c.clone())
         .collect();
 
     let mut input = Input::new(kernel_threads());
     let mut to = ToKernel::new();
-    if let Err(e) = replay_consts(&mut st, &mut input, &mut to, &replay_list, &[], ReplayMode::StrictTarget) {
+    if let Err(e) = replay_consts(&mut st, &mut input, &mut to, &replay_list, &[], false) {
         println_unless_silent(&format!("Lean default kernel rejects the solution: {e}"), silent);
         return Ok(1);
     }
@@ -2948,7 +2939,7 @@ fn check_export(args: &[String], silent: bool) -> Result<i32, String> {
                 && !orig.unsafe_
                 && !kdecl.unsafe_
                 && kparams_eq(&st, &input, &orig.lparams, &kdecl.params)
-                && kexpr_eq(&st, &input, orig.ty, kdecl.ty);
+                && kexpr_eq(&st, &mut input, orig.ty, kdecl.ty);
             if !ok {
                 println_unless_silent(
                     &format!("Quotient post-check rejects the solution: Quotient constant mismatch on: {dname}"),
@@ -2985,19 +2976,19 @@ mod tests {
 {\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n\
 {\"ie\":0,\"sort\":0}\n\
 {\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
-        let mut st = Store::default();
+        let mut st = Store::empty();
         let consts = parse_export_reader(&mut st, valid.as_bytes()).expect("valid export");
         assert_eq!(consts.len(), 1);
 
         // Duplicate declaration must fail.
         let dup = format!("{valid}{{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n");
-        let mut st2 = Store::default();
+        let mut st2 = Store::empty();
         let err = parse_export_reader(&mut st2, dup.as_bytes()).unwrap_err();
         assert!(err.contains("Duplicate declaration"), "unexpected error: {err}");
 
         // Unknown key must fail.
         let bad = "{\"meta\":{}}\n{\"bogus\":1}\n";
-        let mut st3 = Store::default();
+        let mut st3 = Store::empty();
         assert!(parse_export_reader(&mut st3, bad.as_bytes()).is_err());
     }
 
@@ -3014,12 +3005,12 @@ mod tests {
 {\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n\
 {\"axiom\":{\"name\":2,\"levelParams\":[],\"type\":1,\"isUnsafe\":false}}\n\
 {\"thm\":{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":2,\"all\":[3]}}\n";
-        let mut st = Store::default();
+        let mut st = Store::empty();
         let cs = parse_export_reader(&mut st, good.as_bytes()).unwrap();
         let list: Vec<Const> = cs.into_values().collect();
         let mut input = Input::new(NonZeroUsize::MIN);
         let mut to = ToKernel::new();
-        replay_consts(&mut st, &mut input, &mut to, &list, &[], ReplayMode::StrictTarget).expect("good proof");
+        replay_consts(&mut st, &mut input, &mut to, &list, &[], true).expect("good proof");
 
         // Bad proof: theorem `t : A := A` (wrong type).
         let bad = "\
@@ -3030,17 +3021,17 @@ mod tests {
 {\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n\
 {\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n\
 {\"thm\":{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":1,\"all\":[3]}}\n";
-        let mut st2 = Store::default();
+        let mut st2 = Store::empty();
         let cs2 = parse_export_reader(&mut st2, bad.as_bytes()).unwrap();
         let list2: Vec<Const> = cs2.into_values().collect();
         let mut input2 = Input::new(NonZeroUsize::MIN);
         let mut to2 = ToKernel::new();
-        assert!(replay_consts(&mut st2, &mut input2, &mut to2, &list2, &[], ReplayMode::StrictTarget).is_err());
+        assert!(replay_consts(&mut st2, &mut input2, &mut to2, &list2, &[], true).is_err());
     }
 
     #[test]
     fn part_consistency_rejects_mismatched_body() {
-        let mut st = Store::default();
+        let mut st = Store::empty();
         let f = st.names.str(Name::ANON, "f");
         let prop = st.sort(crate::level::LevelStore::ZERO);
         let v1 = st.nat_lit(1);
