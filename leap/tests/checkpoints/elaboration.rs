@@ -2472,6 +2472,18 @@ open Lean Elab Command in
     }
 }
 
+/// Leaf-kind syntax handlers (`@[term_elab ident]`, `@[macro ident]`, `macro_rules (kind := ident)`,
+/// and `expandMacro?` on leaf syntax) dispatch on Lean's `Syntax.getKind` rather than `Name::ANON`
+/// (#1164). Covers both imported/scoped handlers (as in Iris's `local stepindex`) and same-module
+/// handlers.
+#[test]
+fn leaf_syntax_kind_elaborators_and_macros_match_stock() {
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/leaf_syntax_kind_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/leaf_syntax_kind_user.lean")),
+    ]);
+}
+
 /// Native `TermElabM` entries (`elabTerm`, `elabDo`, `runFixedTerm`, `synthesizeSyntheticMVars`)
 /// mirror newly registered and still-postponed typeclass metavariables into Lean's
 /// `Term.State.pendingMVars` and `syntheticMVars` so Lean term elaborators (such as Iris's
