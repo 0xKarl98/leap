@@ -2983,13 +2983,13 @@ fn run_leap_lean(
     };
 
     // `lean` does not know of the module of a library that the file is. A dependency's is built as a file of none, over a set that can have
-    // the module itself: the name it goes by.
+    // the module itself unless it has the same name: the name it goes by.
     let named_by_lean = |ws: &Workspace, plan: &mut Plan, module: String| -> String {
         let of_dependency = plan.modules.iter().any(|m| m.name == module && m.package != plan.root);
         if mode != LeanInvocationMode::RawLean || !of_dependency { return module; }
         let name = {
             let base = load_manifest(&ws.base);
-            invocation_module_name(&file_in_ws, mode, |name| name == module || plan.modules.iter().any(|m| m.name == name) || base.names().any(|n| n == name))
+            invocation_module_name(&file_in_ws, mode, |name| plan.modules.iter().any(|m| m.name == name && name != module) || base.names().any(|n| n == name))
         };
         plan.rename_as_own(&module, &name);
         name
@@ -7253,7 +7253,10 @@ impl Workspace {
             return DependencySetMatch::Complete(packed);
         }
         let wider_memo = keyed_dir.join(format!("{}-wider.json", &inputs[..32]));
-        if for_file.is_some() && let Some(packed) = load_memo(&wider_memo, None) {
+        // It is remembered for the imports alone, and one of the plan's own modules can have the name of another module of the set.
+        if for_file.is_some() && let Some(packed) = load_memo(&wider_memo, None)
+            && !load_manifest(&packed.dir).names().any(|name| plan.modules.iter().any(|m| m.package == plan.root && m.name == name))
+        {
             return DependencySetMatch::Complete(packed);
         }
         let dependencies = plan.dependencies();
