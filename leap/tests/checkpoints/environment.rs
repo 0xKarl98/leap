@@ -2913,7 +2913,7 @@ fn a_converted_module_follows_its_librarys_inputs() {
         ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"Use\"]\n[[lean_lib]]\nname = \"Gen\"\nneeds = [\"input\"]\n[[lean_lib]]\nname = \"Use\"\n\
             [[input_file]]\nname = \"input\"\npath = \"gen.txt\"\ntext = true\n"),
         ("Gen.lean", "module\npublic def gen : String := include_str \"gen.txt\"\n"),
-        ("Use.lean", "module\npublic import Gen\n#eval IO.println s!\"gen: {gen}\"\n"),
+        ("Use.lean", "module\npublic import Gen\npublic meta import Gen\n#eval IO.println s!\"gen: {gen}\"\n"),
         ("gen.txt", "one"),
     ] {
         fs::write(app.join(file), text).unwrap();
