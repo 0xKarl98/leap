@@ -6947,7 +6947,7 @@ call
 
 /// The references that the commands of `check` record in their `InfoTree`s (`findModuleRefs`, with each one's `parentDecl?`), of at
 /// least `commands` commands, are those of stock Lean 4.37. `types` is the module `Types`, which `check` can import.
-fn references_match_stock(fixture: &str, types: &str, check: &str, commands: usize) {
+fn references_match_stock(fixture: &'static str, types: &str, check: &str, commands: usize) {
     use std::process::Command;
 
     let fixture = Project::temporary(fixture);
@@ -7101,6 +7101,14 @@ import Types
 
 deriving instance Repr, Inhabited for T, U
 
+def D := Nat
+
+def E (α : Type) := List α
+
+deriving instance Inhabited for D
+
+deriving instance BEq for D, E Nat
+
 namespace T
 
 def size (t : T) : Nat :=
@@ -7164,7 +7172,7 @@ def quotedPattern : Syntax → TermElabM Syntax
   | `(tactic| exact $e:term) => return e
   | s => return s
 "#;
-    references_match_stock("names_outside_terms", types, check, 18);
+    references_match_stock("names_outside_terms", types, check, 22);
 }
 
 /// Unnamed `syntax`, `declare_syntax_cat`, `macro`, `notation`, `mixfix`, and `elab` commands
