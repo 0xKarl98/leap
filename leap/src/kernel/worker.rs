@@ -6806,50 +6806,76 @@ impl<'a> WireCursor<'a> {
     }
 }
 
-fn kernel_name_string(k: &leap_kernel::parse::Input, mut n: leap_kernel::term::Name) -> String {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WireNameDef<'a> {
+    Root,
+    Str(usize, &'a str),
+    Num(usize, u64),
+}
+
+fn wire_name_display(defs: &[WireNameDef<'_>], mut cur: usize) -> String {
+    if cur == 0 {
+        return "[anonymous]".into();
+    }
     let mut parts = Vec::new();
     loop {
-        match k.name_key(n) {
-            leap_kernel::env::NameKey::Root => break,
-            leap_kernel::env::NameKey::Str(p, s) => {
-                parts.push(s.to_string());
-                n = *p;
-            }
-            leap_kernel::env::NameKey::Num(p, i) => {
-                parts.push(i.to_string());
-                n = *p;
-            }
+        match defs[cur] {
+            WireNameDef::Root => break,
+            WireNameDef::Str(p, s) => { parts.push(s.to_owned()); cur = p; }
+            WireNameDef::Num(p, i) => { parts.push(i.to_string()); cur = p; }
         }
     }
     parts.reverse();
     parts.join(".")
 }
 
-struct PrescanInfo {
+/// Lazily intern a wire name into `kernel.input` on its first kernel-visible use (constant, projection,
+/// declaration name, or universe parameter), skipping erased binder names and `all` lists just like `ToKernel`.
+#[inline]
+fn intern_wire_name(
+    k: &mut leap_kernel::parse::Input,
+    defs: &[WireNameDef<'_>],
+    cache: &mut [Option<leap_kernel::term::Name>],
+    id: usize,
+) -> leap_kernel::term::Name {
+    if let Some(h) = cache[id] {
+        return h;
+    }
+    let h = match defs[id] {
+        WireNameDef::Root => 0,
+        WireNameDef::Str(pre, s) => {
+            let pre = intern_wire_name(k, defs, cache, pre);
+            k.str_name(pre, s)
+        }
+        WireNameDef::Num(pre, i) => {
+            let pre = intern_wire_name(k, defs, cache, pre);
+            k.num_name(pre, i.into())
+        }
+    };
+    cache[id] = Some(h);
+    h
+}
+
+struct PrescanInfo<'a> {
     decl_count: usize,
     first_decl_names: smallvec::SmallVec<[String; 3]>,
+    name_defs: Vec<WireNameDef<'a>>,
 }
 
 /// Zero-mutation pre-scan of transport wire bytes: validates every byte bound, UTF-8 string, table index
 /// (including erased binder names and `all` lists), and eligibility constraint so ineligible or malformed packets
 /// fall back to `Store` without touching `kernel.input` or calling `Input::rollback`.
-fn prescan_wire_direct(bytes: &[u8]) -> Option<PrescanInfo> {
+fn prescan_wire_direct(bytes: &[u8]) -> Option<PrescanInfo<'_>> {
     if crate::build::const_section::is_const_section(bytes) {
         return None;
     }
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    enum NameDef<'a> {
-        Root,
-        Str(usize, &'a str),
-        Num(usize, u64),
-    }
     let mut r = WireCursor { b: bytes, at: 0 };
-    let mut name_defs: Vec<NameDef<'_>> = vec![NameDef::Root];
+    let mut name_defs: Vec<WireNameDef<'_>> = vec![WireNameDef::Root];
     let mut n_levels: usize = 1;
     let mut n_exprs: usize = 0;
     let mut decl_count: usize = 0;
     let mut first_decl_names: smallvec::SmallVec<[String; 3]> = smallvec::SmallVec::new();
-    let mut seen_names: FxHashSet<NameDef<'_>> = FxHashSet::default();
+    let mut seen_names: FxHashSet<WireNameDef<'_>> = FxHashSet::default();
     let mut seen_decls: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
     let mut referenced_names: FxHashSet<usize> = FxHashSet::default();
 
@@ -6859,7 +6885,7 @@ fn prescan_wire_direct(bytes: &[u8]) -> Option<PrescanInfo> {
             1 => {
                 let pre = r.idx(n_names)?;
                 let s = r.str()?;
-                let def = NameDef::Str(pre, s);
+                let def = WireNameDef::Str(pre, s);
                 if !seen_names.insert(def) {
                     return None;
                 }
@@ -6868,7 +6894,7 @@ fn prescan_wire_direct(bytes: &[u8]) -> Option<PrescanInfo> {
             2 => {
                 let pre = r.idx(n_names)?;
                 let i = r.u()?;
-                let def = NameDef::Num(pre, i);
+                let def = WireNameDef::Num(pre, i);
                 if !seen_names.insert(def) {
                     return None;
                 }
@@ -6989,24 +7015,14 @@ fn prescan_wire_direct(bytes: &[u8]) -> Option<PrescanInfo> {
                     _ => unreachable!(),
                 }
                 if first_decl_names.len() < 3 {
-                    let mut parts = Vec::new();
-                    let mut cur = name;
-                    loop {
-                        match name_defs[cur] {
-                            NameDef::Root => break,
-                            NameDef::Str(p, s) => { parts.push(s.to_owned()); cur = p; }
-                            NameDef::Num(p, i) => { parts.push(i.to_string()); cur = p; }
-                        }
-                    }
-                    parts.reverse();
-                    first_decl_names.push(parts.join("."));
+                    first_decl_names.push(wire_name_display(&name_defs, name));
                 }
                 decl_count += 1;
             }
             _ => return None,
         }
     }
-    (r.at == bytes.len()).then_some(PrescanInfo { decl_count, first_decl_names })
+    (r.at == bytes.len()).then_some(PrescanInfo { decl_count, first_decl_names, name_defs })
 }
 
 /// Build the structured refusal report from a validated direct wire packet before rolling back `kernel.input`,
@@ -7127,7 +7143,7 @@ fn try_check_wire_direct(
     if !kernel.to.rename.is_empty() {
         return Ok(DirectOutcome::Fallback);
     }
-    let Some(PrescanInfo { decl_count, first_decl_names }) = prescan_wire_direct(bytes) else {
+    let Some(PrescanInfo { decl_count, first_decl_names, name_defs }) = prescan_wire_direct(bytes) else {
         return Ok(DirectOutcome::Fallback);
     };
     if expected_decls.is_some_and(|n| n != decl_count) {
@@ -7136,27 +7152,26 @@ fn try_check_wire_direct(
     let _running = super::running::begin_names(slot, module, decl_count, first_decl_names.into_iter());
     let cp = kernel.input.checkpoint().map_err(|e| kernel.to.input_error(e))?;
     let mut exprs: Vec<kt::Expr> = Vec::new();
-    let outcome: Result<(), (Option<kt::Name>, leap_kernel::error::Error)> = leap_kernel::limits::with_limits(
+    let outcome: Result<(), (Option<usize>, leap_kernel::error::Error)> = leap_kernel::limits::with_limits(
         budget.heartbeats,
         budget.max_rec_depth,
         cancel_flag(),
         || {
             let k = &mut kernel.input;
             let mut r = WireCursor { b: bytes, at: 0 };
-            let mut names: Vec<kt::Name> = vec![0];
+            let mut names: Vec<Option<kt::Name>> = vec![None; name_defs.len()];
+            names[0] = Some(0);
             let mut levels: Vec<kt::Level> = vec![k.level(Univ::Zero)];
 
             while r.at < bytes.len() {
                 match r.byte().unwrap() {
                     1 => {
-                        let pre = names[r.u().unwrap() as usize];
-                        let s = r.str().unwrap();
-                        names.push(k.str_name(pre, s));
+                        let _pre = r.u().unwrap();
+                        let _s = r.str().unwrap();
                     }
                     2 => {
-                        let pre = names[r.u().unwrap() as usize];
-                        let i = r.u().unwrap();
-                        names.push(k.num_name(pre, i.into()));
+                        let _pre = r.u().unwrap();
+                        let _i = r.u().unwrap();
                     }
                     3 => {
                         let a = levels[r.u().unwrap() as usize];
@@ -7173,7 +7188,7 @@ fn try_check_wire_direct(
                         levels.push(k.level(Univ::IMax(a, b)));
                     }
                     6 => {
-                        let n = names[r.u().unwrap() as usize];
+                        let n = intern_wire_name(k, &name_defs, &mut names, r.u().unwrap() as usize);
                         levels.push(k.level(Univ::Param(n)));
                     }
                     10 => {
@@ -7197,7 +7212,8 @@ fn try_check_wire_direct(
                         exprs.push(k.node(Node::Sort(l)));
                     }
                     15 => {
-                        let n = k.visible_constant(names[r.u().unwrap() as usize]);
+                        let raw = intern_wire_name(k, &name_defs, &mut names, r.u().unwrap() as usize);
+                        let n = k.visible_constant(raw);
                         let argc = r.u().unwrap() as usize;
                         let us = match argc {
                             0 => kt::universe_args(&[]),
@@ -7240,15 +7256,19 @@ fn try_check_wire_direct(
                         exprs.push(k.node(Node::Let(t, v, b)));
                     }
                     20 => {
-                        let s = k.visible_constant(names[r.u().unwrap() as usize]);
+                        let raw = intern_wire_name(k, &name_defs, &mut names, r.u().unwrap() as usize);
+                        let s = k.visible_constant(raw);
                         let idx = r.projection_index().unwrap();
                         let y = exprs[r.u().unwrap() as usize];
                         exprs.push(k.node(Node::Proj(s, idx, y)));
                     }
                     tag @ 30..=34 => {
-                        let raw_name = names[r.u().unwrap() as usize];
+                        let raw_name_id = r.u().unwrap() as usize;
+                        let raw_name = intern_wire_name(k, &name_defs, &mut names, raw_name_id);
                         let name = k.declaration_name(raw_name);
-                        let lparams: Vec<kt::Name> = (0..r.u().unwrap()).map(|_| names[r.u().unwrap() as usize]).collect();
+                        let lparams: Vec<kt::Name> = (0..r.u().unwrap())
+                            .map(|_| intern_wire_name(k, &name_defs, &mut names, r.u().unwrap() as usize))
+                            .collect();
                         let ty = exprs[r.u().unwrap() as usize];
                         let signature = Signature { name, params: lparams, ty };
                         let decl = match tag {
@@ -7281,7 +7301,7 @@ fn try_check_wire_direct(
                             }
                             _ => unreachable!(),
                         };
-                        k.declare(decl).map_err(|e| (Some(raw_name), e))?;
+                        k.declare(decl).map_err(|e| (Some(raw_name_id), e))?;
                     }
                     _ => unreachable!("validated by prescan_wire_direct"),
                 }
@@ -7302,15 +7322,15 @@ fn try_check_wire_direct(
             }
             Ok(DirectOutcome::Accepted)
         }
-        Err((decl_name, e)) => {
+        Err((decl_name_id, e)) => {
             if matches!(e, leap_kernel::error::Error::Internal(_)) {
                 kernel.input.rollback(cp).map_err(|e| e.to_string())?;
                 kernel.invalidate_handles();
                 return Err(kernel.to.input_error(e));
             }
             let report = wire_report_of(&kernel.input, bytes, &exprs, &e);
-            let message = match decl_name {
-                Some(raw_name) => format!("{}: {e}", kernel_name_string(&kernel.input, raw_name)),
+            let message = match decl_name_id {
+                Some(id) => format!("{}: {e}", wire_name_display(&name_defs, id)),
                 None => e.to_string(),
             };
             kernel.input.rollback(cp).map_err(|e| e.to_string())?;
@@ -12762,12 +12782,11 @@ mod tests {
         let id_ty = st.pi(x, crate::expr::BI::Default, sort_u, id_ty_inner);
         let id_val_inner = st.lam(x, crate::expr::BI::Default, b0, b0);
         let id_val = st.lam(x, crate::expr::BI::Default, sort_u, id_val_inner);
-        let borrowed_val = st.mark_borrowed(id_val);
         let id_def = Const {
             name: st.names.of("Direct.id"),
             lparams: vec![u],
             ty: id_ty,
-            kind: Kind::Def { value: borrowed_val, hints: Hints::Regular(1), all: Block::Alone, partial: false },
+            kind: Kind::Def { value: id_val, hints: Hints::Regular(1), all: Block::Alone, partial: false },
             unsafe_: false,
         };
         let p_ax = Const { name: st.names.of("Direct.P"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
@@ -12799,7 +12818,33 @@ mod tests {
         ));
         assert!(!kernel.declared(&st, id_def.name));
 
-        // Keep installs all declarations cleanly.
+        // Keep installs all declarations cleanly, with identical section hash and kernel name count to the Store path.
+        let mut mod_direct = test_kernel();
+        let mut mod_store = test_kernel();
+        let m7_name = native(7).name;
+        mod_store.input.name_native_module(7, &m7_name).unwrap();
+        let mut reqs_direct = Vec::new();
+        for req in [register(7), Request::BeginModule(wire_mod(native(7))), check(packet.clone()), Request::CommitModule(Provenance::Source), Request::Quit] {
+            send(&mut reqs_direct, &req).unwrap();
+        }
+        let mut out_direct = Vec::new();
+        requests(&mut mod_direct, &mut reqs_direct.as_slice(), &mut out_direct, &mut Endpoint::local(), &mut None, &std::sync::Mutex::new(TrustState::new())).unwrap();
+        let mut cur_direct = out_direct.as_slice();
+        for _ in 0..3 { receive::<Response>(&mut cur_direct).unwrap().result.unwrap(); }
+        let sec_direct = receive::<Response>(&mut cur_direct).unwrap().result.unwrap();
+
+        let (st_dec, cs_dec) = crate::ingest::read_module(Store::empty(), &packet);
+        let cs_refs: Vec<&Const> = cs_dec.iter().collect();
+        let mod_cp = mod_store.input.begin_module_artifact(&leap_kernel::parse::artifact::Module {
+            index: 7, name: &m7_name, imports: &[], partial_axioms: &[], expose_all: true, expose_private_of: &[], toolchain: crate::artifact::toolchain(),
+        }).unwrap();
+        mod_store.check_finished(&st_dec, &cs_refs).unwrap();
+        let sec_store = mod_store.input.commit_module_artifact(mod_cp, &leap_kernel::parse::artifact::Module {
+            index: 7, name: &m7_name, imports: &[], partial_axioms: &[], expose_all: true, expose_private_of: &[], toolchain: crate::artifact::toolchain(),
+        }, leap_kernel::parse::artifact::Provenance::Source).unwrap();
+        assert_eq!(&sec_direct[..32], &sec_store.hash, "direct path must commit the exact same kernel section hash as the Store path");
+        assert_eq!(mod_direct.input.name_count(), mod_store.input.name_count(), "direct path must not intern erased binder names into kernel.input");
+
         assert!(matches!(
             try_check_wire_direct(&mut kernel, &packet, CheckLimit::default(), None, 0, "Direct", true).unwrap(),
             DirectOutcome::Accepted
@@ -12870,7 +12915,8 @@ mod tests {
         ));
 
         // Malformed transport packets (truncated metadata string and out-of-bounds binder name id) are rejected in Pass 1.
-        let mut truncated_meta = Writer::transport(&st, &[&Const { name: st.names.of("Direct.Q"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false }]);
+        let q_ax = Const { name: st.names.of("Direct.Q"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
+        let mut truncated_meta = Writer::transport(&st, &[&q_ax]);
         truncated_meta.extend_from_slice(&[21, 0, 1, 1, 0, 1]);
         assert!(prescan_wire_direct(&truncated_meta).is_none());
         let bad_binder_packet = [1, 0, 1, 80, 14, 0, 18, 9, 0, 0, 0, 30, 1, 0, 1, 0];
@@ -12911,7 +12957,6 @@ mod tests {
             Request::CheckStrict(first, CheckLimit::default()),
             Request::CheckStrict(second, CheckLimit { heartbeats: 1, max_rec_depth: 0 }),
             Request::CheckStrict(third, CheckLimit { heartbeats: 1, max_rec_depth: 0 }),
-            Request::CheckDetails,
             Request::Quit,
         ] {
             send(&mut reqs, &req).unwrap();
@@ -12921,8 +12966,6 @@ mod tests {
         let mut cur = out.as_slice();
         assert!(receive::<Response>(&mut cur).unwrap().result.is_ok());
         assert!(receive::<Response>(&mut cur).unwrap().result.is_ok(), "fallback must not roll back and evict cached WHNF/types under 1-heartbeat budget");
-        // Receipt for CheckDetails, then the actual first verdict (must be ThmTypeIsNotProp, not a heartbeat timeout).
-        assert_eq!(receive::<Response>(&mut cur).unwrap().result.unwrap(), CHECK_DETAILS);
         let bad_resp = receive::<Response>(&mut cur).unwrap();
         let RequestError::Refused(msg) = bad_resp.result.unwrap_err() else { panic!("expected refusal") };
         assert!(!msg.contains("heartbeat"), "first verdict must reach type-is-not-Prop rather than timing out on a cold retry: {msg}");

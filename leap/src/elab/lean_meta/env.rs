@@ -18216,12 +18216,13 @@ fn decode_decls<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_>) -> R<Vec<crate::elab::de
         let name = super::syntax::native_name_ref(&mut rt.host, cv.field(0));
         // SAFETY: a `ConstantVal`'s universe parameters, a `List Name`.
         let lparams = super::scopes::names_of(&mut rt.host, cv.field(1).downcast().map_err(Trap)?);
-        let ty = super::handles::to_expr_ephemeral(&mut rt.host, cv.field(2), &mut expr_memo)?;
+        let ty = super::handles::to_expr(&mut rt.host, cv.field(2))?;
         // `AxiomVal`: object toConstantVal, scalar isUnsafe; an axiom has no value.
-        let value = if t == 0 {
-            ty
-        } else {
-            super::handles::to_expr_ephemeral(&mut rt.host, v.field(1), &mut expr_memo)?
+        // Theorem proofs are never converted back to Lean objects, so decode them ephemerally.
+        let value = match t {
+            0 => ty,
+            2 => super::handles::to_expr_ephemeral(&mut rt.host, v.field(1), &mut expr_memo)?,
+            _ => super::handles::to_expr(&mut rt.host, v.field(1))?,
         };
         let mut unsafe_ = false;
         let mut partial = false;
