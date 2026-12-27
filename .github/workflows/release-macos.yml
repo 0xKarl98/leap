@@ -67,7 +67,12 @@ jobs:
         with:
           name: set
           path: ${{ runner.temp }}/set
-      - run: |
+      - env:
+          # Standard hosted macos-15 runners have 3 CPUs / 7 GiB RAM; codegen-units=1 + fat LTO stalls
+          # over 80 min on one core, whereas thin LTO with 16 CGUs completes in ~29 min and is recorded in build.json.
+          CARGO_PROFILE_MEASURE_LTO: thin
+          CARGO_PROFILE_MEASURE_CODEGEN_UNITS: "16"
+        run: |
           zstd -dc "$RUNNER_TEMP/set/set.tar.zst" | tar -C "$RUNNER_TEMP/set" -xf -
           bash release/build.sh . "$RUNNER_TEMP/set/set" "$RUNNER_TEMP/release"
       - uses: *upload
