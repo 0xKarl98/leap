@@ -8,6 +8,8 @@ mod find;
 pub(crate) use find::tests::syntax_visit_case;
 mod metadata;
 pub(super) use metadata::{lean_metadata_syntax, metadata_syntax};
+mod pretty;
+pub(super) use pretty::PrettyAttrCache;
 use super::MetaHost;
 use crate::core::Core;
 use crate::name::{Name, Part};
@@ -199,6 +201,7 @@ pub(super) fn register<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     rt.over_sig(file_map::<C>());
     rt.over_sig(trim_ascii::<C>());
     rt.over_sig(format_pretty::<C>());
+    pretty::register(rt);
 }
 
 /// The `FileMap` of `source`. Lean strings contain UTF-8: every newline byte is a complete character, and its
