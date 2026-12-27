@@ -6908,24 +6908,59 @@ fn imported_lookup<'a, C: Core, const VALUE: bool>(
     let Some(handle) = root.external::<ImportedConstsHandle>() else {
         return cached_imported_lookup(rt, cache(), root, name).map(ImportedLookup::Lean);
     };
-    let module = rt.elab().module;
-    if let Some(imports) = rt.host.exts.headers.get(&module.0)
-        && imports.from_modules
-        && imports.header.ref_handle().field(7).same(handle.get().module_data.ref_handle())
-        && rt.host.elab_ref().m.installed_modules().is_some()
+    let data = handle.get().module_data.ref_handle();
+    if let Some(result) = installed_lookup::<C, VALUE>(rt, data, name) {
+        return Ok(result);
+    }
+    // A program can query an environment made by `importModules` while running in its
+    // own module. Look up the declaration in the live import root and encode it there.
+    // The projected map can outlive that root, so it must never retain a scope id.
+    if handle.get().materialized.get().is_none()
+        && let Some(id) = realize::import_scope(&rt.host.exts, data)
+        && let Some(result) = realize::with_scope(rt, id, |rt| {
+            let Some(found) = installed_lookup::<C, VALUE>(rt, data, name) else { return Ok(None) };
+            if VALUE {
+                Ok(Some(ImportedLookup::Lean(found.value(&mut rt.host)?.erase())))
+            } else {
+                Ok(Some(found))
+            }
+        })?
     {
-        let c = super::syntax::native_name_ref(&mut rt.host, name.erase());
-        let m = &rt.host.elab_ref().m;
-        let imports = &rt.host.exts.headers[&module.0];
-        if let Some(result) = imports.entry::<VALUE>(m.installed_modules().unwrap(), m.env(), c) {
-            return Ok(result);
-        }
+        return Ok(result);
     }
     let map = handle.get().materialize(rt)?;
     cached_imported_lookup(rt, map.cache(), map.erase(), name).map(ImportedLookup::Lean)
 }
 
+fn installed_lookup<C: Core, const VALUE: bool>(
+    rt: &mut Rt<H<C>>, data: Ref<'_>, name: Ref<'_, lean::Name>,
+) -> Option<ImportedLookup> {
+    let module = rt.elab().module;
+    if let Some(imports) = rt.host.exts.headers.get(&module.0)
+        && imports.from_modules
+        && imports.header.ref_handle().field(7).same(data)
+        && rt.host.elab_ref().m.installed_modules().is_some()
+    {
+        let c = super::syntax::native_name_ref(&mut rt.host, name.erase());
+        let m = &rt.host.elab_ref().m;
+        let imports = &rt.host.exts.headers[&module.0];
+        return imports.entry::<VALUE>(m.installed_modules().unwrap(), m.env(), c);
+    }
+    None
+}
+
 impl ImportedLookup {
+    fn value<C: Core>(self, host: &mut H<C>) -> R<Obj<lean_rt::view::Opt<lean_rt::view::Prod<lean::ConstantInfo, lean_rt::view::Nat>>>> {
+        match self {
+            Self::Lean(val) => val.downcast().map_err(Trap),
+            Self::Native(None) => Ok(Obj::none()),
+            Self::Native(Some(entry)) => {
+                let ci = indexed_constant_obj(host, entry.constant, entry.axiom);
+                Ok(Obj::some(Obj::pair(ci, Obj::<lean_rt::view::Nat>::of_u64(entry.position as u64))))
+            }
+        }
+    }
+
     fn index(self) -> R<Option<usize>> {
         match self {
             Self::Native(entry) => Ok(entry.map(|e| e.position)),
@@ -7023,14 +7058,7 @@ lean_rt::prim! {
     /// `@[extern "lean_imported_consts_find_entry_cached"]`
     pub(super) fn imported_consts_find_entry_cached[C: Core](rt: H<C>) for lean_rt::overrides::ImportedConstsFindEntryCached => (cache_opt, root, name) -> Obj<lean_rt::view::Opt<lean_rt::view::Prod<lean::ConstantInfo, lean_rt::view::Nat>>> {
         let _meter = super::meters::enter(super::meters::Kind::Environment);
-        match imported_lookup::<C, true>(rt, root.erase(), || cache_opt, name)? {
-            ImportedLookup::Lean(val) => val.downcast().map_err(Trap),
-            ImportedLookup::Native(None) => Ok(Obj::none()),
-            ImportedLookup::Native(Some(entry)) => {
-                let ci = indexed_constant_obj(&mut rt.host, entry.constant, entry.axiom);
-                Ok(Obj::some(Obj::pair(ci, Obj::<lean_rt::view::Nat>::of_u64(entry.position as u64))))
-            }
-        }
+        imported_lookup::<C, true>(rt, root.erase(), || cache_opt, name)?.value(&mut rt.host)
     }
 }
 
