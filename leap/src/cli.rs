@@ -7362,7 +7362,7 @@ impl Workspace {
     }
 
     /// For a file that `lean` checks: the smallest set that has its dependencies `entries`, among other modules, and is ready ([`is_ready`]), else
-    /// the set of the derived files a get took ([`Workspace::derived_set`]) if it has them, made ready here for the files to come. The file sees its own imports
+    /// the first set of derived files a get took ([`Workspace::derived_sets`]) that has them, made ready here for the files to come. The file sees its own imports
     /// alone, as over their own set. None of the plan's other modules may be one of the set's.
     fn wider_set(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, base: &crate::build::deps::DependencySet,
         entries: &[(String, crate::artifact::Hash, crate::build::user_cache::Entry)], cfg: BuildCfg) -> Option<PackedDeps>
@@ -7378,8 +7378,7 @@ impl Workspace {
         let dir = match sets.into_iter().find(|(_, set)| is_ready(set)) {
             Some((_, set)) => set,
             None => {
-                let set = self.derived_set(plan, native_keys, base, cfg)?;
-                if !holds(&set_modules(&set, base)?) { return None; }
+                let set = self.derived_sets(plan, native_keys, base, cfg).find(|set| set_modules(set, base).is_some_and(|modules| holds(&modules)))?;
                 self.make_ready(plan, &set, cfg);
                 set
             }
@@ -7389,19 +7388,33 @@ impl Workspace {
         Some(PackedDeps { dir, messages })
     }
 
-    /// The dependency set that the derived files are of which a get took with one of the workspace's packages
-    /// ([`crate::build::dependency_cache::derived_refs`]), written unless it is there. None when a get took none, or, with a warning, when the
-    /// packages' artifacts do not make that set here.
-    fn derived_set(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, base: &crate::build::deps::DependencySet, cfg: BuildCfg) -> Option<PathBuf> {
+    /// The dependency sets that the derived files are of which gets took with the workspace's packages
+    /// ([`crate::build::dependency_cache::derived_refs`]), each written when it is asked for: the top package's, then those of the packages with
+    /// the most dependencies first.
+    fn derived_sets<'a>(&'a self, plan: &'a Plan, native_keys: &'a std::collections::HashMap<String, String>, base: &'a crate::build::deps::DependencySet,
+        cfg: BuildCfg) -> impl Iterator<Item = PathBuf> + 'a
+    {
         let cache = crate::elab::lean_meta::cache_dir();
-        let (package, refs) = self.archive_keys(plan).into_iter()
-            .find_map(|(package, key, _)| Some((package, crate::build::dependency_cache::derived_refs(&key, &cache)?)))?;
+        let mut packages = self.archive_keys(plan);
+        packages.reverse();
+        packages.sort_by_key(|(_, _, top)| !*top);
+        packages.into_iter().filter_map(move |(package, key, _)| {
+            let refs = crate::build::dependency_cache::derived_refs(&key, &cache)?;
+            self.derived_set(plan, native_keys, base, &package, &refs, cfg)
+        })
+    }
+
+    /// The dependency set that the derived files `refs` of the package `package` are of, written unless it is there. None, with a warning, when
+    /// the packages' artifacts do not make that set here.
+    fn derived_set(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, base: &crate::build::deps::DependencySet, package: &str,
+        refs: &crate::build::dependency_cache::DerivedRefs, cfg: BuildCfg) -> Option<PathBuf>
+    {
         let is_it = |modules: &str| {
             let past: Option<Vec<crate::artifact::Hash>> = modules.lines().map(|line| crate::artifact::of_hex(line.rsplit(' ').next()?).ok()).collect();
             past.is_some_and(|past| crate::artifact::hex(&crate::build::deps::DependencySet::key_of(base.modules.iter().map(|m| &m.hash).chain(&past))) == refs.set)
         };
         if let Some((set, _)) = sets_over(base).find(|(_, modules)| is_it(modules)) { return Some(set); }
-        let set = self.reconstruct_set(plan, native_keys, &package, &refs, cfg).and_then(|set| {
+        let set = self.reconstruct_set(plan, native_keys, package, refs, cfg).and_then(|set| {
             if crate::artifact::hex(&set.key) == refs.set { Ok(set) } else { Err("the dependency set of the derived files is not the one its packages' artifacts make here".into()) }
         });
         let set = match set {
@@ -7412,7 +7425,7 @@ impl Workspace {
             }
         };
         let modules: Vec<_> = set.modules[set.toolchain..].iter().map(|m| (m.name.clone(), m.artifact)).collect();
-        Some(write_dependency_set(&cache.join("sets"), base, &self.base.join("head.jsonl"), crate::build::user_cache::UserCache::open().store(), &modules))
+        Some(write_dependency_set(&crate::elab::lean_meta::cache_dir().join("sets"), base, &self.base.join("head.jsonl"), crate::build::user_cache::UserCache::open().store(), &modules))
     }
 
     /// Make once what a start over the dependency set `dir` reads.
@@ -7483,10 +7496,11 @@ impl Workspace {
     }
 
     /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set, if it imports any, and the one that
-    /// the derived files are of which a get took ([`Workspace::derived_set`]), over which `lean` checks a file with other imports.
+    /// the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a file with other imports.
     fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, String>, cfg: BuildCfg) {
         let own = if plan.dependencies_unordered().is_empty() { None } else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
-        let derived = self.derived_set(plan, native_keys, &load_set(&self.base), cfg).filter(|dir| own.as_ref() != Some(dir));
+        let base = load_set(&self.base);
+        let derived = self.derived_sets(plan, native_keys, &base, cfg).next().filter(|dir| own.as_ref() != Some(dir));
         for dir in own.iter().chain(&derived) { self.make_ready(plan, dir, cfg); }
     }
 
