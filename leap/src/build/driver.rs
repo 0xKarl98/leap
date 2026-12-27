@@ -277,8 +277,9 @@ fn build_with(
     let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, no_user_cache) =
         (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *no_user_cache);
     for lib in dynlibs {
-        lean_rt::capi::load_global_lazy(lib)
-            .unwrap_or_else(|e| panic!("failed to load dynlib {}: {e}", lib.display()));
+        if let Err(e) = lean_rt::capi::load_global_lazy(lib) {
+            super::output::fatal_message(&format!("error loading library, {}: {e}", lib.display()));
+        }
     }
     // `--run-main`'s program's executable: `--app-path`'s, or one that runs this build again up to its OUT argument,
     // with the arguments after it but the program's (run_module_main).

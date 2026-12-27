@@ -381,17 +381,19 @@ else
   fail "lean-setup-option-precedence-matches-stock (true: stock=$S_T_RC leap=$L_T_RC; false: stock=$S_F_RC leap=$L_F_RC)"
 fi
 
-# 3e. `--setup` writes nothing to `$HOME/.cache/leap`
+# 3e. `--setup` writes no built modules, artifacts, or workspace set updates
 CLEAN_HOME="$TMP/clean-home"
 mkdir -p "$CLEAN_HOME"
+WS_BEFORE="$(find "$L_PROJ/.lake/leap/set/artifacts" -type f -printf '%f %s\n' | sort; cat "$L_PROJ/.lake/leap/set/modules.txt")"
 set +e
 (cd "$L_PROJ" && env HOME="$CLEAN_HOME" ELAN_HOME="$ELAN_DIR" "$LEAP_LEAN" --setup "$L_B" Pkg/B.lean) >"$TMP/out" 2>"$TMP/err"
 CLEAN_RC=$?
 set -e
-if [ "$CLEAN_RC" = 0 ] && [ ! -e "$CLEAN_HOME/.cache/leap/modules" ] && [ ! -e "$CLEAN_HOME/.cache/leap/artifacts" ]; then
-  ok "lean-setup-writes-nothing-to-user-cache"
+WS_AFTER="$(find "$L_PROJ/.lake/leap/set/artifacts" -type f -printf '%f %s\n' | sort; cat "$L_PROJ/.lake/leap/set/modules.txt")"
+if [ "$CLEAN_RC" = 0 ] && [ ! -e "$CLEAN_HOME/.cache/leap/modules" ] && [ ! -e "$CLEAN_HOME/.cache/leap/artifacts" ] && [ ! -e "$CLEAN_HOME/.cache/leap/sets" ] && [ "$WS_BEFORE" = "$WS_AFTER" ]; then
+  ok "lean-setup-writes-no-modules-or-artifacts"
 else
-  fail "lean-setup-writes-nothing-to-user-cache (rc=$CLEAN_RC, cache=$(find "$CLEAN_HOME" -maxdepth 4 2>/dev/null || true))"
+  fail "lean-setup-writes-no-modules-or-artifacts (rc=$CLEAN_RC, cache=$(find "$CLEAN_HOME" -maxdepth 4 2>/dev/null || true))"
 fi
 
 # 3f. Trust invariants: loose .oleap refused, incomplete closure refused, tampered artifact refused
@@ -458,10 +460,19 @@ else
 fi
 
 run_cmd "$L_PROJ" "$LEAP_LEAN" --setup "$TMP/bad-tamper.json" Pkg/B.lean
-if [ "$RC" != 0 ]; then
+if [ "$RC" != 0 ] && [[ "$(cat "$TMP/err")" == *"failed integrity verification"* ]]; then
   ok "refuse-tampered-artifact-in-set"
 else
   fail "refuse-tampered-artifact-in-set (rc=$RC err='$(cat "$TMP/err")')"
+fi
+
+# 3g. Bad `--load-dynlib` returns a clean error (no panic) and without `--setup` still resolves workspace imports
+run_cmd "$L_PROJ" "$LEAP_LEAN" --load-dynlib "$TMP/no-such-dynlib.so" Pkg/B.lean
+DYN_ERR="$(cat "$TMP/err")"
+if [ "$RC" = 1 ] && [[ "$DYN_ERR" == *"error loading library"* ]] && [[ "$DYN_ERR" != *"panicked"* ]] && [[ "$DYN_ERR" != *"importArts"* ]]; then
+  ok "refuse-bad-dynlib-clean-error-without-setup"
+else
+  fail "refuse-bad-dynlib-clean-error-without-setup (rc=$RC err='$DYN_ERR')"
 fi
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="

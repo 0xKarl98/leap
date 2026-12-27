@@ -10,26 +10,28 @@
 //! - `lean --setup <setup.json>` matches stock `Lean/Setup.lean` and `Lean/Elab/Frontend.lean:295-307`
 //!   (`setup.options` overrides CLI `-D`, `isModule = setup.isModule || header.is_module`,
 //!   `imports = setup.imports.unwrap_or(header.imports)`). Every `importArts` path must resolve to a member
-//!   of a verified [`DependencySet`] with matching hash, complete import closure, and chaining manifest
-//!   digests; loose files are refused, and `--setup` writes nothing to `~/.cache/leap` or `.lake/leap`.
+//!   of one verified [`DependencySet`] with matching hash, complete import closure, and chaining manifest
+//!   digests; loose files and entries spanning multiple sets are refused. The child runs with
+//!   `--no-user-cache` directly over the verified set (preserving `lossy-modules.txt` without copying
+//!   toolchain artifacts), writing no built modules, artifacts, or workspace set updates (loading a set
+//!   only takes a reader lease and may update its cached set index).
 #![forbid(unsafe_code)]
 
 use super::{
     BuildCfg, CliOptions, LeanFile, LogStream, NO_TARGETS_SPEC, OutputMode, PlanError, ProjectWork,
-    ReportScope, TempDir, Workspace, clean_lexical_path, fail, fail_usage, file_module, file_plan,
-    format_resolver_output, init_lean_patch_for_dir, load_manifest, own_build,
-    parse_one_define, print_leap_help, resolve_lean_file, run_build_streaming, toolchain_set,
-    try_toolchain_set, use_toolchain, ws_imports_up_to_date,
+    Workspace, clean_lexical_path, fail, fail_usage, file_module, file_plan,
+    format_resolver_output, init_lean_patch_for_dir, load_manifest,
+    parse_one_define, print_leap_help, resolve_lean_file, toolchain_set,
+    use_toolchain, ws_imports_up_to_date,
 };
 use crate::artifact::{Artifact, Hash};
-use crate::build::deps::{DependencySet, Layers, SetManifest};
+use crate::build::deps::{DependencySet, SetManifest};
 use crate::build::plan::{Import, Plan};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// Exit code when `setup-file` cannot find a Lake configuration file (`Lake.noConfigFileCode`).
 pub(super) const NO_CONFIG_FILE_CODE: i32 = 2;
@@ -583,19 +585,19 @@ struct VerifiedImportArt {
 }
 
 /// Validate every `importArts` entry against a complete [`DependencySet`], verify every artifact's
-/// content/section hashes and import-closure chaining, and return the topologically ordered modules
-/// plus the loaded sets (whose reader leases must remain live until elaboration finishes).
+/// content/section hashes and import-closure chaining, and return the verified selected module names
+/// plus the single verified non-base set (if any; its reader lease stays live until elaboration finishes).
 fn verify_setup_import_arts(
     base_set: &DependencySet,
     import_arts: &BTreeMap<String, Vec<Vec<PathBuf>>>,
-) -> Result<(Vec<(String, Hash)>, Vec<PathBuf>, Vec<DependencySet>), String> {
+) -> Result<(FxHashSet<String>, Option<(PathBuf, DependencySet)>), String> {
     let base_hashes: FxHashMap<&str, Hash> = base_set
         .modules
         .iter()
         .map(|m| (m.header.module.as_str(), m.hash))
         .collect();
 
-    let mut loaded_sets: FxHashMap<PathBuf, DependencySet> = Default::default();
+    let mut source_set: Option<(PathBuf, DependencySet)> = None;
     let mut selected: FxHashMap<String, VerifiedImportArt> = Default::default();
 
     for (mod_name, arrays) in import_arts {
@@ -641,10 +643,42 @@ fn verify_setup_import_arts(
         }
 
         let set_dir_buf = set_dir.to_path_buf();
-        if !loaded_sets.contains_key(&set_dir_buf) {
-            loaded_sets.insert(set_dir_buf.clone(), DependencySet::load(&set_dir_buf));
+        if let Some(&base_hash) = base_hashes.get(mod_name.as_str()) {
+            if base_hash != hash {
+                return Err(format!(
+                    "importArts `{mod_name}` conflicts with the active toolchain's `{mod_name}`"
+                ));
+            }
+            let base_entry = base_set
+                .modules
+                .iter()
+                .find(|m| m.header.module == *mod_name && m.hash == hash)
+                .ok_or_else(|| format!("importArts `{mod_name}`: missing from active toolchain set"))?;
+            let art = Artifact::remap(&base_entry.path, &base_entry.hash, &base_entry.header, &base_entry.directory)
+                .map_err(|e| format!("importArts `{mod_name}`: {e}"))?;
+            crate::build::partial::verify(&art)
+                .map_err(|e| format!("importArts `{mod_name}` failed integrity verification: {e}"))?;
+            continue;
         }
-        let dep_set = &loaded_sets[&set_dir_buf];
+
+        let dep_set = match &mut source_set {
+            Some((existing_dir, ds)) => {
+                if *existing_dir != set_dir_buf {
+                    return Err(format!(
+                        "importArts `{mod_name}` ({}) belongs to a different dependency set than earlier entries ({}); all non-toolchain importArts must come from one verified set",
+                        set_dir_buf.display(),
+                        existing_dir.display()
+                    ));
+                }
+                ds
+            }
+            None => {
+                let ds = DependencySet::load(&set_dir_buf);
+                source_set = Some((set_dir_buf.clone(), ds));
+                &mut source_set.as_mut().unwrap().1
+            }
+        };
+
         let mod_entry = dep_set
             .modules
             .iter()
@@ -665,14 +699,6 @@ fn verify_setup_import_arts(
             .manifest()
             .map_err(|e| format!("importArts `{mod_name}` failed manifest verification: {e}"))?;
 
-        if let Some(&base_hash) = base_hashes.get(mod_name.as_str()) {
-            if base_hash != hash {
-                return Err(format!(
-                    "importArts `{mod_name}` conflicts with the active toolchain's `{mod_name}`"
-                ));
-            }
-            continue;
-        }
         let direct = mod_entry.header.direct.iter().map(|d| d.module.clone()).collect();
         selected.insert(
             mod_name.clone(),
@@ -712,40 +738,8 @@ fn verify_setup_import_arts(
         }
     }
 
-    // Topologically sort `selected` in dependency order (deterministic by name).
-    let mut names: Vec<String> = selected.keys().cloned().collect();
-    names.sort();
-    let mut state: FxHashMap<String, u8> = Default::default(); // 1 = visiting, 2 = done
-    let mut ordered: Vec<(String, Hash)> = Vec::with_capacity(names.len());
-    fn visit(
-        name: &str,
-        selected: &FxHashMap<String, VerifiedImportArt>,
-        state: &mut FxHashMap<String, u8>,
-        ordered: &mut Vec<(String, Hash)>,
-    ) -> Result<(), String> {
-        match state.get(name).copied() {
-            Some(2) => return Ok(()),
-            Some(1) => return Err(format!("cyclic importArts dependency involving `{name}`")),
-            _ => {}
-        }
-        let Some(item) = selected.get(name) else { return Ok(()) };
-        state.insert(name.to_owned(), 1);
-        for dep in &item.direct {
-            if selected.contains_key(dep) {
-                visit(dep, selected, state, ordered)?;
-            }
-        }
-        state.insert(name.to_owned(), 2);
-        ordered.push((item.module.clone(), item.hash));
-        Ok(())
-    }
-    for name in &names {
-        visit(name, &selected, &mut state, &mut ordered)?;
-    }
-
-    let stores: Vec<PathBuf> = loaded_sets.keys().map(|d| d.join("artifacts")).collect();
-    let live_sets: Vec<DependencySet> = loaded_sets.into_values().collect();
-    Ok((ordered, stores, live_sets))
+    let selected_names: FxHashSet<String> = selected.into_keys().collect();
+    Ok((selected_names, source_set))
 }
 
 /// `bin/lean --setup <setup.json> [--load-dynlib ...] [--plugin ...] [-D ...] <file>`.
@@ -758,33 +752,24 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         return 1;
     }
 
-    let setup: ModuleSetup = match &args.setup {
-        Some(path) => {
-            let text = match std::fs::read_to_string(path) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("failed to load header from {}: {e}", path.display());
-                    return 1;
-                }
-            };
-            match serde_json::from_str::<ModuleSetup>(&text) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("failed to load header from {}: {e}", path.display());
-                    return 1;
-                }
-            }
+    let path = args.setup.as_deref().expect("run_lean_with_setup requires --setup");
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("no such file or directory (error code: 2)\n  file: {}", path.display());
+            return 1;
         }
-        None => ModuleSetup {
-            dynlibs: Vec::new(),
-            import_arts: BTreeMap::new(),
-            imports: None,
-            is_module: false,
-            name: String::new(),
-            options: BTreeMap::new(),
-            package: None,
-            plugins: Vec::new(),
-        },
+        Err(e) => {
+            eprintln!("failed to load header from {}: {e}", path.display());
+            return 1;
+        }
+    };
+    let setup: ModuleSetup = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to load header from {}: {e}", path.display());
+            return 1;
+        }
     };
     if !setup.plugins.is_empty() {
         eprintln!(
@@ -803,32 +788,13 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     };
 
     // Option precedence (`Lean/Elab/Frontend.lean:306`): CLI `-D` first, overridden by `setup.options`.
-    let mut raw_max_errors: usize = crate::elab::log::DEFAULT_MAX_ERRORS;
-    let mut include_end_pos = false;
-    for (k, v) in &args.defines {
-        match k.as_str() {
-            "printMessageEndPos" => match v.as_str() {
-                "true" => include_end_pos = true,
-                "false" => include_end_pos = false,
-                _ => {
-                    eprintln!(
-                        "error: invalid -D parameter, invalid configuration option '{v}' value, it must be true/false"
-                    );
-                    return 1;
-                }
-            },
-            "maxErrors" => match crate::elab::log::parse_max_errors(v) {
-                Some(n) => raw_max_errors = n,
-                None => {
-                    eprintln!(
-                        "error: invalid -D parameter, invalid configuration option '{v}' value, it must be a natural number"
-                    );
-                    return 1;
-                }
-            },
-            _ => {}
+    let (mut raw_max_errors, mut include_end_pos) = match super::parse_raw_lean_define_flags(&args.defines) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
         }
-    }
+    };
     if let Some(v) = setup.options.get("printMessageEndPos").and_then(serde_json::Value::as_bool) {
         include_end_pos = v;
     }
@@ -852,71 +818,11 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         fail(&e);
     }
 
-    // Parse file header (same raw header diagnostics as stock `lean`).
-    let bytes = std::fs::read(&file_lex).unwrap_or_else(|e| fail(&format!("{}: {e}", args.file)));
-    let decoded = crate::build::driver::decode_lossy_utf8(&bytes);
-    let stripped = match crate::parse::module::strip_hash_lang(&decoded) {
-        Ok(s) => s,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return 1;
-        }
-    };
-    let source = crate::lsp::file_map::crlf_to_lf(stripped);
-    let parsed_header = crate::parse::module::parse_raw_header_or_builtin(&source, |src_text| {
-        let base = try_toolchain_set().ok()?;
-        if !DependencySet::is_complete(&base) {
-            return None;
-        }
-        let set = DependencySet::load(&base);
-        let temp = TempDir::new("leap-setup-header");
-        let snap = temp.path().join("snap");
-        let _lease = crate::build::driver::deps_snapshot(&set, &snap, &base).ok()?;
-        let mut m = crate::load_with_artifacts(snap.to_str()?, &set.dir.join("artifacts"));
-        let pexport = crate::parse::state::Export::load(
-            set.dir.join(crate::build::deps::BUILTIN_PARSER).to_str()?,
-            &mut m.st.names,
-        );
-        let mut tables = crate::parse::parsers::PlainStore {
-            st: &mut m.st,
-            env: &m.env,
-            ns: &crate::parse::parsers::TopScope,
+    let (header_is_module, header_imports) =
+        match super::parse_raw_lean_file_header(&file_lex, &args.file, raw_max_errors, include_end_pos) {
+            Ok(p) => p,
+            Err(code) => return code,
         };
-        let mut src_env = crate::parse::parsers::Src::new(&mut tables, None);
-        let ps = crate::parse::parsers::Parsers::new(&mut src_env, &pexport);
-        let mut preds = crate::parse::eval::Preds::new(Default::default());
-        let mut rt = crate::parse::eval::Rt::new(&mut src_env, &ps.k, src_text.into(), &mut preds);
-        Some(crate::parse::module::parse_raw_header_with_parsers(src_text, &ps, &mut rt))
-    });
-    let (header_is_module, header_imports) = match parsed_header {
-        Ok(p) => p,
-        Err(errors) => {
-            let fmap = crate::parse::module::LeanFileMap::new(&source);
-            let mut num_errors = 0usize;
-            for (pos, end_pos, msg) in errors {
-                num_errors += 1;
-                let max_reached = raw_max_errors != 0 && num_errors > raw_max_errors;
-                let (line, col) = fmap.to_position(pos);
-                let end = match (include_end_pos, end_pos) {
-                    (true, Some(ep)) => {
-                        let (el, ec) = fmap.to_position(ep);
-                        format!("-{el}:{ec}")
-                    }
-                    _ => String::new(),
-                };
-                if max_reached {
-                    println!(
-                        "{}:{line}:{col}{end}: error: {}",
-                        args.file,
-                        crate::elab::log::max_errors_message(raw_max_errors)
-                    );
-                    break;
-                }
-                println!("{}:{line}:{col}{end}: error: {msg}", args.file);
-            }
-            return 1;
-        }
-    };
 
     let is_module = setup.is_module || header_is_module;
     let imports: Vec<Import> = match setup.imports {
@@ -928,7 +834,7 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     use_toolchain(&base_dir);
     let base_set = DependencySet::load(&base_dir);
 
-    let (ordered_extra, stores, _live_sets) = match verify_setup_import_arts(&base_set, &setup.import_arts) {
+    let (selected_names, verified_source_set) = match verify_setup_import_arts(&base_set, &setup.import_arts) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -936,30 +842,10 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         }
     };
 
-    let temp = TempDir::new("leap-setup");
-    let effective_set_dir = if ordered_extra.is_empty() {
-        base_dir.clone()
-    } else {
-        let subset_dir = temp.path().join("set");
-        let store_refs: Vec<&Path> = stores.iter().map(PathBuf::as_path).collect();
-        if let Err(e) = DependencySet::write_from_stores(
-            &subset_dir,
-            &base_set,
-            &store_refs,
-            &ordered_extra,
-            &base_dir.join("head.jsonl"),
-            Some(Layers::over(&base_set)),
-        ) {
-            eprintln!("error: failed to prepare verified setup dependency set: {e}");
-            return 1;
-        }
-        subset_dir
-    };
-
-    // Every direct import of the file must exist in `base_set ∪ ordered_extra`.
+    // Every direct import of the file must exist in `base_set ∪ selected_names`.
     let available: FxHashSet<&str> = base_set
         .names()
-        .chain(ordered_extra.iter().map(|(n, _)| n.as_str()))
+        .chain(selected_names.iter().map(String::as_str))
         .collect();
     for imp in &imports {
         if !available.contains(imp.module.as_str()) {
@@ -978,6 +864,11 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         setup.name
     };
 
+    let effective_set_dir = verified_source_set
+        .as_ref()
+        .map(|(dir, _)| dir.as_path())
+        .unwrap_or(base_dir.as_path());
+
     let mut module = file_module(&module_name, &file_lex, is_module, imports);
     module.package = setup.package;
     module.settings = settings_raw;
@@ -986,10 +877,6 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     module.skip_stock_olean = true;
 
     let plan: Plan = file_plan(module, false, false);
-    let plan_path = temp.path().join("plan.json");
-    let json = serde_json::to_string(&plan).expect("serialize setup plan");
-    std::fs::write(&plan_path, json).unwrap_or_else(|e| fail(&format!("{}: {e}", plan_path.display())));
-
     let mut all_dynlibs: Vec<PathBuf> = args.dynlibs.clone();
     for d in setup.dynlibs {
         if !all_dynlibs.contains(&d) {
@@ -997,48 +884,23 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         }
     }
 
-    let out = temp.path().join("build");
-    let mut build = Command::new(std::env::current_exe().expect("this executable"));
-    own_build(&mut build);
-    build
-        .arg("build")
-        .arg("--plan")
-        .arg(&plan_path)
-        .arg(&effective_set_dir)
-        .arg(&out)
-        .arg("--lean-file")
-        .arg(&file_lex)
-        .arg("--no-user-cache");
-    for lib in &all_dynlibs {
-        build.arg("--load-dynlib").arg(lib);
-    }
-    build.arg(&module_name).env("LEAP_BUILD_LANES", "1");
-
     let opts = CliOptions::default();
     let mut cfg = BuildCfg::new(LogStream::Other, &opts);
     cfg.replay_deps = false;
     cfg.use_ansi = false;
     cfg.output = OutputMode::RawLean;
     let lean_file = Some(LeanFile { name: &args.file, include_end_pos });
-    let requested = std::slice::from_ref(&module_name);
-    let scope = ReportScope::new(&plan, requested, lean_file);
-    let files = plan.modules.iter().map(|m| (m.name.as_str(), m.file.as_path())).collect();
-    let stream_warnings: FxHashMap<String, Vec<String>> = Default::default();
-    let failed = run_build_streaming(
-        build.current_dir(cwd).stdin(Stdio::null()),
-        &out,
-        &temp.path().join("build.log"),
+    super::run_standalone_plan_build(
+        effective_set_dir,
+        &plan,
+        &file_lex,
         cwd,
-        &files,
-        &stream_warnings,
-        None,
-        0,
-        1,
+        &module_name,
+        lean_file,
         cfg,
-        false,
-        &scope,
-    );
-    if failed.is_empty() { 0 } else { 1 }
+        true,
+        &all_dynlibs,
+    )
 }
 
 #[cfg(test)]
@@ -1071,6 +933,12 @@ mod tests {
             ]
         );
         assert_eq!(parsed.file, "Foo.lean");
+
+        let shim_bad: Vec<String> = ["-Dfoo", "Foo.lean"].into_iter().map(String::from).collect();
+        assert_eq!(
+            parse_lean_shim_args(&shim_bad).unwrap_err(),
+            "invalid -D parameter, argument must contain '='"
+        );
     }
 
     #[test]
