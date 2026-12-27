@@ -13815,7 +13815,7 @@ fn builds_are_of_sources(
 ) -> bool {
     let modules: Vec<&crate::build::plan::Module> = plan.modules.iter().filter(|m| visited.contains(&m.name)).collect();
     if modules.len() != visited.len() { return false; }
-    let search_path = plan_olean_search_path(Some(plan), None);
+    let search_path = plan_olean_search_path(None, None);
     let has_olean = crate::build::par::map(&modules, |m| stock_built_olean(m, &search_path).is_some());
     let checked: Vec<_> = modules.iter().zip(has_olean).filter(|(_, has_olean)| *has_olean).map(|(m, _)| *m).collect();
     if checked.len() < modules.len() && !ws_imports_up_to_date(ws, plan, visited, verified_natives, native_keys, false, true) { return false; }
