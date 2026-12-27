@@ -55,6 +55,13 @@ pub(crate) struct Record {
     digest: Hash,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordState {
+    WithC,
+    Postponed,
+    Missing,
+}
+
 impl Slot {
     pub fn path(&self) -> PathBuf {
         self.dir.join("module.c")
@@ -115,18 +122,25 @@ impl Slot {
         slot
     }
 
-    /// Fast pre-check: whether a slot's `record.json` already exists on disk for `artifact` with
-    /// emitted C output, without reading `.lean` sources or hashing `module.c`. Callers still
-    /// validate full inputs and content digests through [`Slot::new`].
-    pub fn has_artifact_record(base: &Path, name: &str, artifact: &Hash) -> bool {
+    /// Fast pre-check: whether a slot's `record.json` already exists on disk for `artifact` and
+    /// whether it recorded emitted C or a postponed compilation, without reading `.lean` sources
+    /// or hashing `module.c`. Callers still validate full inputs and content digests through [`Slot::new`].
+    pub fn artifact_record_state(base: &Path, name: &str, artifact: &Hash) -> RecordState {
         let dir = base.join(hex(blake3::hash(name.as_bytes()).as_bytes()));
         let Ok(bytes) = std::fs::read(dir.join("record.json")) else {
-            return false;
+            return RecordState::Missing;
         };
         let Ok(rec) = serde_json::from_slice::<Record>(&bytes) else {
-            return false;
+            return RecordState::Missing;
         };
-        rec.artifact == *artifact && rec.references.is_some()
+        if rec.artifact != *artifact {
+            return RecordState::Missing;
+        }
+        if rec.references.is_some() {
+            RecordState::WithC
+        } else {
+            RecordState::Postponed
+        }
     }
 
     pub fn save(&self, artifact: Hash, output: Option<crate::elab::lean_meta::emit_c::Emitted>) -> Result<(), String> {
@@ -224,17 +238,18 @@ mod tests {
     }
 
     #[test]
-    fn has_artifact_record_requires_matching_artifact_and_c_output() {
-        let root = std::env::temp_dir().join(format!("leap-slot-has-rec-{}", std::process::id()));
+    fn artifact_record_state_distinguishes_missing_postponed_and_c_output() {
+        let root = std::env::temp_dir().join(format!("leap-slot-rec-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let artifact = [5; 32];
         let other = [6; 32];
         let inputs = [7; 32];
-        assert!(!Slot::has_artifact_record(&root, "Mod", &artifact));
+        assert_eq!(Slot::artifact_record_state(&root, "Mod", &artifact), RecordState::Missing);
 
         let slot = Slot::new(&root, "Mod", inputs);
         slot.save(artifact, None).unwrap();
-        assert!(!Slot::has_artifact_record(&root, "Mod", &artifact));
+        assert_eq!(Slot::artifact_record_state(&root, "Mod", &artifact), RecordState::Postponed);
+        assert_eq!(Slot::artifact_record_state(&root, "Mod", &other), RecordState::Missing);
 
         slot.save(
             artifact,
@@ -244,8 +259,8 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(Slot::has_artifact_record(&root, "Mod", &artifact));
-        assert!(!Slot::has_artifact_record(&root, "Mod", &other));
+        assert_eq!(Slot::artifact_record_state(&root, "Mod", &artifact), RecordState::WithC);
+        assert_eq!(Slot::artifact_record_state(&root, "Mod", &other), RecordState::Missing);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

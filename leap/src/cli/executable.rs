@@ -6,7 +6,7 @@ mod kit;
 use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, log_warn, transitive_module_closure};
 use crate::artifact::{Hash, hex};
 use crate::build::{
-    executable::{FileStamp, Slot, Slots, file_stamp},
+    executable::{FileStamp, RecordState, Slot, Slots, file_stamp},
     plan::{Exe, ExeLinkSpec, NativeCompileSpec},
     user_cache::UserCache,
 };
@@ -703,7 +703,9 @@ impl Programs {
         let sources_dir = dir.join("sources");
         // Never discard cached dependencies to emit C: refuse executables whose closure reaches a
         // cached dependency lacking a matching C slot before touching the native kit or reading
-        // dependency sources.
+        // dependency sources. Memoize per module so workspaces with many executables inspect each
+        // dependency record once.
+        let mut record_cache: FxHashMap<&str, RecordState> = FxHashMap::default();
         let mut active: Vec<(&String, rustc_hash::FxHashSet<&str>)> = Vec::with_capacity(roots.len());
         for root in roots {
             let needed = transitive_module_closure(plan, std::slice::from_ref(root));
@@ -712,18 +714,39 @@ impl Programs {
                 continue;
             }
             if !cached_deps.is_empty() {
-                let missing: Vec<&str> = needed
-                    .iter()
-                    .copied()
-                    .filter(|&name| {
-                        cached_deps
-                            .get(name)
-                            .is_some_and(|h| !Slot::has_artifact_record(&sources_dir, name, h))
-                    })
-                    .collect();
+                let mut missing: Vec<&str> = Vec::new();
+                let mut postponed: Option<&str> = None;
+                for m in &plan.modules {
+                    let name = m.name.as_str();
+                    if !needed.contains(name) {
+                        continue;
+                    }
+                    let Some(h) = cached_deps.get(name) else {
+                        continue;
+                    };
+                    let state = *record_cache
+                        .entry(name)
+                        .or_insert_with(|| Slot::artifact_record_state(&sources_dir, name, h));
+                    match state {
+                        RecordState::WithC => {}
+                        RecordState::Postponed => {
+                            if postponed.is_none() {
+                                postponed = Some(name);
+                            }
+                        }
+                        RecordState::Missing => missing.push(name),
+                    }
+                }
                 if !missing.is_empty() {
                     this.refused
                         .insert(root.clone(), cached_dep_refusal_reason(plan, &needed, &missing));
+                    continue;
+                }
+                if let Some(name) = postponed {
+                    this.refused.insert(
+                        root.clone(),
+                        format!("{name} has declarations deferred by compiler.postponeCompile"),
+                    );
                     continue;
                 }
             }
