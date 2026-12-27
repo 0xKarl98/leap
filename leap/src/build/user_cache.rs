@@ -1426,7 +1426,7 @@ impl UserCache {
     /// [`UserCache::record_module`] of a module whose elaboration read `reads`, under its key alone.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record(
+    pub(crate) fn record(
         &self,
         module: &Hash,
         key: &Hash,
@@ -1550,7 +1550,7 @@ impl UserCache {
     /// checkouts. Fails closed (declines to publish) if `stock_files` is empty or if any current path on disk no longer
     /// matches the consumed hash (e.g. concurrent Lake replacement or symlink retargeting).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_stand_in(
+    pub(crate) fn record_stand_in(
         &self,
         module: &Hash,
         key: &Hash,
