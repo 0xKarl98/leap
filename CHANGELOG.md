@@ -7,7 +7,8 @@
 - A changed input of a library's `needs`, `extraDepTargets`, `dynlibs` or `plugins` rebuilds the library's modules, and so does a change of `moreLeanArgs`, as in Lake. Before, leap missed such a change when no module read the file (#547).
 - The kernel can check proofs with long chains of `let` bindings that used to exhaust memory by checking the same subterms over and over (#827).
 - The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
-- A project of many thousands of modules builds within Linux's usual limit on the memory mappings of a process (`vm.max_map_count`), also with `LEAP_NO_REGION_PACK`. When a process does reach a limit of the system, on mappings, open files or memory, the build ends with an error that says what to do, and the module it was loading stays in the cache (#1277).
+- When running a program through leap (`leap exe`, a launcher executable, or `lean --run`) in a terminal falls back to a long one-time dependency kernel replay, leap prints a short notice on stderr after two seconds instead of waiting silently (#1249).
+- A project of many thousands of modules builds within Linux's usual limit on the memory mappings of a process (`vm.max_map_count`), also with `LEAP_NO_REGION_PACK`. When leap cannot open or map one of its build files because of a limit of the system, on mappings, open files or memory, the build ends with an error that says what to do, and nothing is deleted from the cache (#1277).
 
 ## 4.37-0.16, 4.36-0.16
 
