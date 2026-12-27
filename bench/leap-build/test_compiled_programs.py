@@ -44,11 +44,12 @@ class CompiledProgramsTests(unittest.TestCase):
             self.assertFalse(MOD.is_launcher(short))
             self.assertFalse(MOD.is_launcher(p / "missing"))
 
-    def test_normalize_stdout_bytes_is_narrow_and_lossless(self) -> None:
+    def test_normalize_stdout_bytes_masks_only_seconds_and_is_lossless(self) -> None:
         a = b"measurement: compress 0.123 s\nok\n"
         b = b"measurement: compress 0.456 s\nok\n"
         na, ca = MOD.normalize_stdout_bytes(a, allow_measurement_lines=True)
         nb, cb = MOD.normalize_stdout_bytes(b, allow_measurement_lines=True)
+        self.assertEqual(na, b"measurement: compress ...\nok\n")
         self.assertEqual(na, nb)
         self.assertEqual((ca, cb), (1, 1))
         # Disabled by default: numbers stay verbatim.
@@ -56,19 +57,22 @@ class CompiledProgramsTests(unittest.TestCase):
             MOD.normalize_stdout_bytes(a, allow_measurement_lines=False)[0],
             MOD.normalize_stdout_bytes(b, allow_measurement_lines=False)[0],
         )
+        # Non-second units (e.g. bytes or unitless counts) are NOT masked.
+        self.assertNotEqual(
+            MOD.normalize_stdout_bytes(b"measurement: snap-size 100 B\n", allow_measurement_lines=True)[0],
+            MOD.normalize_stdout_bytes(b"measurement: snap-size 200 B\n", allow_measurement_lines=True)[0],
+        )
+        self.assertNotEqual(
+            MOD.normalize_stdout_bytes(b"measurement: count 1\n", allow_measurement_lines=True)[0],
+            MOD.normalize_stdout_bytes(b"measurement: count 2\n", allow_measurement_lines=True)[0],
+        )
         # Invalid UTF-8 bytes are compared raw and never collapsed to U+FFFD.
         self.assertNotEqual(
             MOD.normalize_stdout_bytes(b"\x80\n", allow_measurement_lines=True)[0],
             MOD.normalize_stdout_bytes(b"\x81\n", allow_measurement_lines=True)[0],
         )
-        # Non-numeric measurement lines are not silently masked.
-        self.assertNotEqual(
-            MOD.normalize_stdout_bytes(b"measurement: x foo\n", allow_measurement_lines=True)[0],
-            MOD.normalize_stdout_bytes(b"measurement: x bar\n", allow_measurement_lines=True)[0],
-        )
 
     def test_check_exit_rejects_timeouts_and_different_failures(self) -> None:
-        # Two timeouts never match.
         ok, reason = MOD.check_exit(_res(rc=None, timed_out=True), _res(rc=None, timed_out=True), "0")
         self.assertFalse(ok)
         self.assertEqual(reason, "both_timed_out")
@@ -76,7 +80,6 @@ class CompiledProgramsTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "both_timed_out")
 
-        # Two different nonzero exits never match.
         ok, reason = MOD.check_exit(_res(rc=1), _res(rc=2), "nonzero")
         self.assertFalse(ok)
         self.assertIn("exit_mismatch", reason)
@@ -84,33 +87,54 @@ class CompiledProgramsTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("exit_mismatch", reason)
 
-        # Identical nonzero exit matches when expected_exit == "nonzero", fails when "0".
         self.assertEqual(MOD.check_exit(_res(rc=1), _res(rc=1), "nonzero"), (True, None))
         ok, reason = MOD.check_exit(_res(rc=1), _res(rc=1), "0")
         self.assertFalse(ok)
         self.assertIn("unexpected_nonzero_exit", reason)
 
-        # Specific expected integer exit code.
         self.assertEqual(MOD.check_exit(_res(rc=2), _res(rc=2), "2"), (True, None))
         self.assertFalse(MOD.check_exit(_res(rc=1), _res(rc=1), "2")[0])
 
-    def test_evaluate_rounds_checks_every_round_stderr_and_files(self) -> None:
-        # Mismatch on round 0 caught even if round 1 matches.
-        res = MOD.evaluate_rounds(
-            [(_res(stdout=b"a\n"), EMPTY_DELTA, EMPTY_DELTA), (_res(stdout=b"b\n"), EMPTY_DELTA, EMPTY_DELTA)],
-            [(_res(stdout=b"x\n"), EMPTY_DELTA, EMPTY_DELTA), (_res(stdout=b"b\n"), EMPTY_DELTA, EMPTY_DELTA)],
-            expected_exit="0",
-            allow_measurement_lines=False,
-            check_file_effects=True,
-        )
-        self.assertFalse(res["stdout_match"])
-        self.assertFalse(res["deterministic"])
-        self.assertFalse(res["output_match"])
+    def test_evaluate_rounds_checks_every_round_stderr_expected_and_mismatch_dump(self) -> None:
+        # Mismatch on round 0 caught even if round 1 matches, and raw streams written beside --out.
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "mismatches"
+            res = MOD.evaluate_rounds(
+                [(_res(stdout=b"a\n"), EMPTY_DELTA), (_res(stdout=b"b\n"), EMPTY_DELTA)],
+                [(_res(stdout=b"x\n"), EMPTY_DELTA), (_res(stdout=b"b\n"), EMPTY_DELTA)],
+                expected_exit="0",
+                allow_measurement_lines=False,
+                check_file_effects=True,
+                mismatch_dir=mdir,
+                prog_name="demo",
+            )
+            self.assertFalse(res["stdout_match"])
+            self.assertFalse(res["deterministic"])
+            self.assertFalse(res["output_match"])
+            mf = res["round_results"][0]["mismatch_files"]
+            self.assertEqual(Path(mf["stock_stdout"]).read_bytes(), b"a\n")
+            self.assertEqual(Path(mf["leap_stdout"]).read_bytes(), b"x\n")
+
+            # Both match each other, but fail independent expected_out.
+            res_exp = MOD.evaluate_rounds(
+                [(_res(stdout=b"wrong\n"), EMPTY_DELTA)],
+                [(_res(stdout=b"wrong\n"), EMPTY_DELTA)],
+                expected_exit="0",
+                allow_measurement_lines=False,
+                check_file_effects=True,
+                expected_out=b"right\n",
+                mismatch_dir=mdir,
+                prog_name="exp_demo",
+            )
+            self.assertTrue(res_exp["stdout_match"])
+            self.assertFalse(res_exp["expected_match"])
+            self.assertFalse(res_exp["output_match"])
+            self.assertEqual(Path(res_exp["round_results"][0]["mismatch_files"]["expected"]).read_bytes(), b"right\n")
 
         # Stderr mismatch caught (raw bytes, never discarded).
         res_err = MOD.evaluate_rounds(
-            [(_res(stderr=b"warn A\n"), EMPTY_DELTA, EMPTY_DELTA)],
-            [(_res(stderr=b"warn B\n"), EMPTY_DELTA, EMPTY_DELTA)],
+            [(_res(stderr=b"warn A\n"), EMPTY_DELTA)],
+            [(_res(stderr=b"warn B\n"), EMPTY_DELTA)],
             expected_exit="0",
             allow_measurement_lines=False,
             check_file_effects=True,
@@ -119,12 +143,12 @@ class CompiledProgramsTests(unittest.TestCase):
         self.assertFalse(res_err["stderr_match"])
         self.assertFalse(res_err["output_match"])
 
-        # File-effect mismatch caught; identical deterministic file write across 2 rounds passes.
+        # File-effect mismatch caught.
         delta_a = {"created": {"out.bin": ["file", "aaa"]}, "deleted": [], "modified": {}}
         delta_b = {"created": {"out.bin": ["file", "bbb"]}, "deleted": [], "modified": {}}
         res_files = MOD.evaluate_rounds(
-            [(_res(), delta_a, delta_a)],
-            [(_res(), delta_b, delta_b)],
+            [(_res(), delta_a)],
+            [(_res(), delta_b)],
             expected_exit="0",
             allow_measurement_lines=False,
             check_file_effects=True,
@@ -132,24 +156,16 @@ class CompiledProgramsTests(unittest.TestCase):
         self.assertFalse(res_files["files_match"])
         self.assertFalse(res_files["output_match"])
 
-        res_det_file = MOD.evaluate_rounds(
-            [(_res(), delta_a, delta_a), (_res(), EMPTY_DELTA, delta_a)],
-            [(_res(), delta_a, delta_a), (_res(), EMPTY_DELTA, delta_a)],
-            expected_exit="0",
-            allow_measurement_lines=False,
-            check_file_effects=True,
-        )
-        self.assertTrue(res_det_file["files_match"])
-        self.assertTrue(res_det_file["deterministic"])
-        self.assertTrue(res_det_file["output_match"])
-
-    def test_eval_lake_exe_end_to_end_strict_checks(self) -> None:
+    def test_eval_lake_exe_shared_run_env_independent_rounds_and_expected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             proj = root / "proj"
             proj.mkdir()
-            home = root / "home"
-            home.mkdir()
+            (proj / "log.txt").write_bytes(b"init\n")
+            stock_home = root / "stock_home"
+            leap_home = root / "leap_home"
+            stock_home.mkdir()
+            leap_home.mkdir()
             elan = root / "elan"
             (elan / "bin").mkdir(parents=True)
             work = root / "work"
@@ -168,8 +184,9 @@ class CompiledProgramsTests(unittest.TestCase):
                 p.chmod(0o755)
                 return p
 
-            # 1. Exact match across 2 rounds including file write + passing oracle.
-            same_exe = "#!/bin/sh\nprintf 'hello\\n'\nprintf 'diag\\n' >&2\nprintf 'data' > artifact.txt\n"
+            # 1. Prints HOME and cwd and appends to log.txt across 2 rounds:
+            #    passes because both arms share the same run HOME/cwd and each round starts clean.
+            same_exe = "#!/bin/sh\nprintf '%s|%s\\n' \"$HOME\" \"$(pwd)\"\nprintf 'line\\n' >> log.txt\n"
             b_stock = make_builder("stock_ok", same_exe)
             b_leap = make_builder("leap_ok", same_exe)
             r = MOD.eval_lake_exe(
@@ -181,18 +198,44 @@ class CompiledProgramsTests(unittest.TestCase):
                 expected_exit="0",
                 stock_lake=b_stock,
                 leap_bin=b_leap,
-                stock_home=home,
-                leap_home=home,
+                stock_home=stock_home,
+                leap_home=leap_home,
                 elan_home=elan,
                 work_root=work,
                 toolchain="leanprover/lean4:v4.37.0",
                 timeout=10,
                 rounds=2,
-                oracle_cmd=["python3", "-c", "import sys; from pathlib import Path; sys.exit(0 if Path(sys.argv[1]).read_bytes()==b'hello\\n' else 1)", "{stdout}"],
             )
             self.assertTrue(MOD.row_passed(r, require_native=True))
 
-            # 2. Both time out -> must FAIL, never match.
+            # 2. Independent expected_out check with measurement normalization.
+            exp = root / "demo.out.expected"
+            exp.write_bytes(b"measurement: run ...\n42\n")
+            meas_stock = make_builder("stock_m", "#!/bin/sh\nprintf 'measurement: run 0.11 s\\n42\\n'\n")
+            meas_leap = make_builder("leap_m", "#!/bin/sh\nprintf 'measurement: run 0.22 s\\n42\\n'\n")
+            r_exp = MOD.eval_lake_exe(
+                name="meas",
+                src_dir=proj,
+                exe_name="demo",
+                args=[],
+                run_env={},
+                expected_exit="0",
+                stock_lake=meas_stock,
+                leap_bin=meas_leap,
+                stock_home=stock_home,
+                leap_home=leap_home,
+                elan_home=elan,
+                work_root=work,
+                toolchain="leanprover/lean4:v4.37.0",
+                timeout=10,
+                rounds=2,
+                allow_measurement_lines=True,
+                expected_out_path=exp,
+            )
+            self.assertTrue(r_exp["expected_match"])
+            self.assertTrue(MOD.row_passed(r_exp, require_native=True))
+
+            # 3. Both time out -> must FAIL, never match.
             hang_exe = "#!/bin/sh\nsleep 5\n"
             r_to = MOD.eval_lake_exe(
                 name="to",
@@ -203,8 +246,8 @@ class CompiledProgramsTests(unittest.TestCase):
                 expected_exit="nonzero",
                 stock_lake=make_builder("stock_to", hang_exe),
                 leap_bin=make_builder("leap_to", hang_exe),
-                stock_home=home,
-                leap_home=home,
+                stock_home=stock_home,
+                leap_home=leap_home,
                 elan_home=elan,
                 work_root=work,
                 toolchain="leanprover/lean4:v4.37.0",
@@ -216,7 +259,7 @@ class CompiledProgramsTests(unittest.TestCase):
             self.assertFalse(r_to["exit_match"])
             self.assertFalse(MOD.row_passed(r_to, require_native=True))
 
-            # 3. Oracle failure fails the row even when stock and leap agree.
+            # 4. Oracle failure fails the row even when stock and leap agree.
             r_orc = MOD.eval_lake_exe(
                 name="orc_fail",
                 src_dir=proj,
@@ -226,8 +269,8 @@ class CompiledProgramsTests(unittest.TestCase):
                 expected_exit="0",
                 stock_lake=b_stock,
                 leap_bin=b_leap,
-                stock_home=home,
-                leap_home=home,
+                stock_home=stock_home,
+                leap_home=leap_home,
                 elan_home=elan,
                 work_root=work,
                 toolchain="leanprover/lean4:v4.37.0",
@@ -263,7 +306,7 @@ class CompiledProgramsTests(unittest.TestCase):
         )
         self.assertIsNone(MOD.extract_fallback_reason("✔ Built hello\n"))
 
-    def test_parse_init_sh_and_error(self) -> None:
+    def test_parse_init_sh_rejects_unsupported_args_and_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             init = Path(tmp) / "foo.lean.init.sh"
             init.write_text('TEST_ARGS=("a" "b c")\nTEST_EXIT=nonzero\nexport LEAN_STACK_SIZE_KB=8192\n')
@@ -273,21 +316,34 @@ class CompiledProgramsTests(unittest.TestCase):
             self.assertEqual(meta["env"].get("LEAN_STACK_SIZE_KB"), "8192")
             self.assertNotIn("parse_err", meta)
 
+            lean_arg = Path(tmp) / "la.lean.init.sh"
+            lean_arg.write_text('TEST_LEAN_ARGS=("-Dfoo=true")\n')
+            self.assertIn("TEST_LEAN_ARGS", MOD.parse_init_sh(lean_arg).get("parse_err", ""))
+
+            leanc_arg = Path(tmp) / "lc.lean.init.sh"
+            leanc_arg.write_text('TEST_LEANC_ARGS=("-O0")\n')
+            self.assertIn("TEST_LEANC_ARGS", MOD.parse_init_sh(leanc_arg).get("parse_err", ""))
+
+            extra_env = Path(tmp) / "env.lean.init.sh"
+            extra_env.write_text('export SOME_CUSTOM_VAR=1\n')
+            self.assertIn("SOME_CUSTOM_VAR", MOD.parse_init_sh(extra_env).get("parse_err", ""))
+
             bad = Path(tmp) / "bad.lean.init.sh"
             bad.write_text("exit 7\n")
-            bad_meta = MOD.parse_init_sh(bad)
-            self.assertIn("parse_err", bad_meta)
+            self.assertIn("parse_err", MOD.parse_init_sh(bad))
 
     def test_project_manifest_and_summary_accounting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manifest = root / "targets.toml"
             manifest.write_text(
-                '[[program]]\nname = "tool-a"\nproject = "proj"\nexe = "toolA"\nargs = ["--check", "{project}/in.txt"]\n'
+                '[[program]]\nname = "tool-a"\nproject = "proj"\nexe = "toolA"\n'
+                'args = ["--check", "{project}/in.txt"]\nexpected_out = "exp.txt"\n'
             )
             entries = MOD.load_project_manifest(manifest)
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["project"], (root / "proj").resolve())
+            self.assertEqual(entries[0]["expected_out"], (root / "exp.txt").resolve())
             self.assertFalse(entries[0]["allow_measurement_lines"])
             self.assertTrue(entries[0]["check_file_effects"])
 
@@ -302,6 +358,8 @@ class CompiledProgramsTests(unittest.TestCase):
                 "stdout_match": True,
                 "stderr_match": True,
                 "files_match": True,
+                "expected_match": True,
+                "has_expected_out": True,
                 "deterministic": True,
                 "oracle_match": True,
             }
@@ -311,6 +369,7 @@ class CompiledProgramsTests(unittest.TestCase):
             summary = MOD.summarize_rows([ok, launcher, skipped, parse_fail], require_native=True)
             self.assertEqual(summary["native"], 1)
             self.assertEqual(summary["matched"], 2)
+            self.assertEqual(summary["with_expected_out"], 2)
             self.assertEqual(summary["skipped"], 1)
             self.assertEqual(summary["skipped_by_reason"], {"no_compile": ["c"]})
             self.assertEqual(summary["launchers"], 1)
