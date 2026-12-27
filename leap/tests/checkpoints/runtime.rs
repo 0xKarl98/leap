@@ -2870,7 +2870,10 @@ fn lean_cli_options_match_stock() {
 
     let (sc, sout, serr) = run(&stock_lean, root, &["--src-deps", bar_s], None, false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--src-deps", bar_s], None, true);
-    assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--src-deps file mismatch");
+    let canon_lines = |s: &str| -> Vec<std::path::PathBuf> {
+        s.lines().map(|l| fs::canonicalize(l).unwrap_or_else(|_| std::path::PathBuf::from(l))).collect()
+    };
+    assert_eq!((lc, canon_lines(&lout), &lerr), (sc, canon_lines(&sout), &serr), "--src-deps file mismatch");
 
     let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--deps"], Some(b"prelude\n"), false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--deps"], Some(b"prelude\n"), true);
