@@ -1073,6 +1073,19 @@ impl Plan {
         Some(settings_row_json(opts, None, false, defines))
     }
 
+    /// Let the plan's module `module`, which no other one of it imports, be one of the root package by the name `name`, with none of the native
+    /// libraries of its own.
+    pub fn rename_as_own(&mut self, module: &str, name: &str) {
+        let root = self.root.clone();
+        let m = self.modules.iter_mut().find(|m| m.name == module).expect("a module of the plan");
+        m.name = name.to_owned();
+        m.package = root;
+        for n in &mut self.natives { n.modules.retain(|m| m != module); }
+        self.natives.retain(|n| !n.modules.is_empty());
+        for m in self.targets.iter_mut().flat_map(|t| &mut t.modules).filter(|m| *m == module) { *m = name.to_owned(); }
+        self.source_hash = None;
+    }
+
     /// Match stock `lake lean` (`Lake/Build/Module.lean:1733`, `prepareLeanCommand`) for the target module: pass
     /// `mod.leanArgs` without `mod.weakLeanArgs` (while keeping `weakLeanArgs` on imported dependencies).
     /// Returns `true` iff `weakLeanArgs` contained `-D` options (or a malformed `-D`), in which case `skip_stock_olean`
@@ -4621,8 +4634,10 @@ mod tests {
     fn catalog_preserves_path_and_symlink_parity() {
         use super::*;
         let tmp = std::env::temp_dir().join(format!("leap-catalog-parity-{}", std::process::id()));
-        let ws = tmp.join("ws");
         let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = std::fs::canonicalize(&tmp).unwrap();
+        let ws = tmp.join("ws");
         std::fs::create_dir_all(ws.join("Lib")).unwrap();
         std::fs::create_dir_all(ws.join("real/deep")).unwrap();
         std::fs::create_dir_all(tmp.join("outside")).unwrap();
