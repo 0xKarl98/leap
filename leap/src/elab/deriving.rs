@@ -1727,7 +1727,8 @@ impl<C: Core> Elab<C> {
         let mut rhs = self.ds_q("Ordering.eq", &["Ordering.eq"]);
         for (a, b) in pairs.into_iter().rev() {
             let cmp = self.ds_q("compare", &["Ord.compare"]);
-            let cmp_ab = self.ds_paren(self.ds_app(cmp, vec![a, b]));
+            let cmp_ab_app = self.ds_app(cmp, vec![a, b]);
+            let cmp_ab = self.ds_paren(cmp_ab_app);
             let then = self.ds_q("Ordering.then", &["Ordering.then"]);
             rhs = self.ds_app(then, vec![cmp_ab, rhs]);
         }
@@ -1860,7 +1861,8 @@ impl<C: Core> Elab<C> {
             let pre = vec![crate::syntax::Pre::Decl(self.m.n("Nat.compare_eq_eq"), vec!["mp".into()])];
             Syntax::of_node(crate::syntax::Node::Ident(id, crate::syntax::IdentMeta::from_pre(pre)))
         };
-        let proof = self.ds_paren(self.ds_app(cmp_eq_mp, vec![hh.clone()]));
+        let proof_app = self.ds_app(cmp_eq_mp, vec![hh.clone()]);
+        let proof = self.ds_paren(proof_app);
         let mut cargs = vec![x1, x2, proof];
         cargs.extend(alts);
         let eq_v = self.ds_app(cases, cargs);
