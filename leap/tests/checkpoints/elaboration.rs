@@ -2293,3 +2293,9 @@ end OuterLayerTest
 fn generated_syntax_definitions_have_stocks_scopes() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/generated_definition_scopes.lean"))]);
 }
+
+/// Commands that declare a helper take a quotation context for it, as stock's do (#940).
+#[test]
+fn syntax_commands_take_stocks_quotation_contexts() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/quotation_contexts_of_commands.lean"))]);
+}
