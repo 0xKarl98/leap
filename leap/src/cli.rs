@@ -2749,7 +2749,11 @@ fn build_standalone_file(
         .arg(base)
         .arg(&out)
         .arg("--lean-file")
-        .arg(file_abs)
+        .arg(file_abs);
+    if !cfg.olean_only {
+        build.arg("--check-only");
+    }
+    build
         .arg(&module_name)
         .env("LEAP_BUILD_LANES", cfg.jobs.unwrap_or(1).to_string());
     let requested = std::slice::from_ref(&module_name);

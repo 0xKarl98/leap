@@ -273,9 +273,14 @@ fn build_with(
         Option<(super::plan::Plan, super::plan::RunPlanMeta)>,
     )>,
 ) -> Option<i32> {
-    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file } = targets;
-    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path) =
-        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path);
+    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, check_only } = targets;
+    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, check_only) =
+        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *check_only);
+    let check_only = check_only
+        && matches!(inputs, super::Inputs::Plan { .. })
+        && !toolchain
+        && parser_bootstrap.is_none()
+        && run_main.is_none();
     // `--run-main`'s program's executable: `--app-path`'s, or one that runs this build again up to its OUT argument,
     // with the arguments after it but the program's (run_module_main).
     let app = match app_path { Some(file) => App::File(file.to_path_buf()), None => App::Rerun({
@@ -435,6 +440,58 @@ fn build_with(
     let selected_build_count = selected[full_deps..].iter().filter(|&&build| build).count();
     // The bundled working set also applies to a program split off its toolchain above.
     let mut started_list = super::startup_files::prefetch(inputs, &set, &base, selected_build_count);
+    if check_only
+        && selected_build_count == 1
+        && !*startup_only
+        && !started_list.is_capture()
+        && let Some(cache_ref) = cache.as_ref()
+        && let Some(k) = (full_deps..layout.names.len()).find(|&k| selected[k])
+        && layout.imports[k].iter().all(|&(j, _)| j < layout.deps)
+    {
+        let m = &layout.names[k];
+        let module_key = module_cache_key(
+            &layout,
+            &base,
+            k,
+            settings.get(m).map_or("", |raw| raw.get()),
+            native_keys.get(m).map(|n| n.key.as_str()),
+        );
+        if let Some(key) = cache_key(&layout, &module_key, &set_hashes, k, |_| None) {
+            let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
+            let hit_messages = cache_ref
+                .lookup_check_only(&key, &layout.files[k], &workspace, inputs)
+                .or_else(|| cache_ref.lookup_in_prefer(&key, &layout.files[k], &workspace, leap_only, None, inputs).map(|e| e.messages));
+            if let Some(messages) = hit_messages {
+                let line = json!({
+                    "module": m,
+                    "status": "built",
+                    "artifact": null,
+                    "cached": true,
+                    "onStandIns": false,
+                    "runtimeSwallowed": 0,
+                    "runtimeDeferred": 0,
+                    "instructions": {"load": 0, "parse": 0, "elaborate": 0, "compile": 0, "check": 0, "write": 0, "compare": 0, "standIn": 0, "standInCheck": 0, "total": 0},
+                    "coreTactics": {},
+                });
+                if let Some(lanes) = lanes.as_deref() {
+                    let lane_dir = lanes.root.join("0");
+                    output::create_dir_all(&lane_dir);
+                    publish_messages(&lane_dir, out, m, &messages);
+                    let stripe = Stripe::lane(lanes.checkpoints.clone(), 0, lanes.count);
+                    stripe.publish(k, &line);
+                    if let Ok(mut f) = std::fs::File::options().create(true).append(true).open(out.join("progress.jsonl")) {
+                        let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
+                    }
+                } else {
+                    publish_messages(out, out, m, &messages);
+                    output::write(out.join("status.jsonl"), format!("{line}\n"));
+                }
+                drop(kernel_worker);
+                drop(cache);
+                return Some(0);
+            }
+        }
+    }
     let mut precomputed_user_cache = None;
     let mut preselected_ws_kernel = None;
     let mut preselected_dep_sections: Option<Vec<(u32, crate::artifact::Hash)>> = None;
@@ -1436,53 +1493,78 @@ fn build_with(
             let on_baseline = cx.artifacts.on_baseline_override(k);
             let key = module_key.as_ref().and_then(|module| cache_key(&layout, module, &set_hashes, k, |j| cx.artifacts.artifact(j)));
             let iface_key = module_key.as_ref().and_then(|module| cx.artifacts.interface_cache_key(k, module, layout.module[k]));
-            let hit = cache.as_ref().and_then(|cache| {
-                let reject_stand_in = native_keys.get(m).is_some_and(|k| k.is_unverified())
-                    && layout.oleans[k].is_none();
-                let pref = (!reject_stand_in)
-                    .then(|| preferred_stand_ins.get(m))
-                    .flatten();
+            let module_check_only = check_only
+                && cx.reference.is_none()
+                && super::executable::slot(m).is_none()
+                && only.iter().any(|t| t == m)
+                && !(full_deps..layout.names.len()).any(|j| j != k && layout.imports[j].iter().any(|&(imp, _)| imp == k));
+            let check_only_hit = if module_check_only
+                && let (Some(cache), Some(key)) = (&cache, &key)
+            {
                 let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
-                let try_key = |lookup_key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
-                    let entry = cache.lookup_in_prefer(lookup_key, &layout.files[k], &workspace, leap_only, pref, inputs)?;
-                    // Under `--olean-only`, never serve a cached stock `.olean` stand-in for a module with unverified
-                    // native libraries once stock Lake no longer considers that `.olean` up to date (e.g. after a C edit).
-                    if !super::executable::accepts(m, &entry.artifact) { return None; }
-                    if reject_stand_in && super::user_cache::stand_in(cache, &entry) {
-                        return None;
+                cache.lookup_check_only(key, &layout.files[k], &workspace, inputs)
+            } else {
+                None
+            };
+            let hit = if check_only_hit.is_some() {
+                None
+            } else {
+                cache.as_ref().and_then(|cache| {
+                    let reject_stand_in = native_keys.get(m).is_some_and(|k| k.is_unverified())
+                        && layout.oleans[k].is_none();
+                    let pref = (!reject_stand_in)
+                        .then(|| preferred_stand_ins.get(m))
+                        .flatten();
+                    let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
+                    let try_key = |lookup_key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
+                        let entry = cache.lookup_in_prefer(lookup_key, &layout.files[k], &workspace, leap_only, pref, inputs)?;
+                        // Under `--olean-only`, never serve a cached stock `.olean` stand-in for a module with unverified
+                        // native libraries once stock Lake no longer considers that `.olean` up to date (e.g. after a C edit).
+                        if !super::executable::accepts(m, &entry.artifact) { return None; }
+                        if reject_stand_in && super::user_cache::stand_in(cache, &entry) {
+                            return None;
+                        }
+                        Some(entry)
+                    };
+                    if let Some(exact) = key.as_ref().and_then(try_key).filter(|e| !(on_baseline && e.no_interface)) {
+                        cache.fetch(&exact.artifact, &cx.artifacts.dir);
+                        Some((exact, false))
+                    } else if let Some(iface_hit) = iface_key.as_ref().and_then(try_key) {
+                        cache.fetch(&iface_hit.artifact, &cx.artifacts.dir);
+                        Some((iface_hit, true))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let restored = if check_only_hit.is_some() {
+                None
+            } else {
+                hit.and_then(|(entry, from_iface)| {
+                    recovery.enter(m, Phase::Restore);
+                    let res = super::checkpoint::restore_artifact_from_cache_with_repack(
+                        &mut cx,
+                        cache.as_ref().expect("user cache").store(),
+                        k,
+                        m,
+                        &entry.artifact,
+                        from_iface,
+                    );
+                    recovery.leave();
+                    let (_, repacked) = res?;
+                    if let (Some(new_hash), Some(cache), Some(module), Some(exact), Some(ik)) =
+                        (repacked, &cache, &module_key, &key, &iface_key)
+                    {
+                        cache.record_repacked(module, exact, ik, &entry.artifact, &new_hash, &layout.files[k], &workspace, &cx.artifacts.dir, leap_only);
                     }
                     Some(entry)
-                };
-                if let Some(exact) = key.as_ref().and_then(try_key).filter(|e| !(on_baseline && e.no_interface)) {
-                    cache.fetch(&exact.artifact, &cx.artifacts.dir);
-                    Some((exact, false))
-                } else if let Some(iface_hit) = iface_key.as_ref().and_then(try_key) {
-                    cache.fetch(&iface_hit.artifact, &cx.artifacts.dir);
-                    Some((iface_hit, true))
-                } else {
-                    None
-                }
-            });
-            let restored = hit.and_then(|(entry, from_iface)| {
-                recovery.enter(m, Phase::Restore);
-                let res = super::checkpoint::restore_artifact_from_cache_with_repack(
-                    &mut cx,
-                    cache.as_ref().expect("user cache").store(),
-                    k,
-                    m,
-                    &entry.artifact,
-                    from_iface,
-                );
-                recovery.leave();
-                let (_, repacked) = res?;
-                if let (Some(new_hash), Some(cache), Some(module), Some(exact), Some(ik)) =
-                    (repacked, &cache, &module_key, &key, &iface_key)
-                {
-                    cache.record_repacked(module, exact, ik, &entry.artifact, &new_hash, &layout.files[k], &workspace, &cx.artifacts.dir, leap_only);
-                }
-                Some(entry)
-            });
-            if let Some(entry) = restored {
+                })
+            };
+            if let Some(messages) = check_only_hit {
+                publish_messages(&cx.out, top_out, m, &messages);
+                from_cache = true;
+                Status::Built { compared: None }
+            } else if let Some(entry) = restored {
                 // A conversion of stock's `.olean` the cache kept: from stock's `.olean`, as converted now.
                 from_olean_module = cache.as_ref().is_some_and(|cache| super::user_cache::stand_in(cache, &entry));
                 publish_messages(&cx.out, top_out, m, &entry.messages);
@@ -1610,7 +1692,7 @@ fn build_with(
                     && run_main.is_none()
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
-                let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages);
+                let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, module_check_only, &mut stages);
                 let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 // Built in place of stock's file, which was not usable: another there may be.
                 if settings.as_deref().is_some_and(super::plan::is_as_is) { reads = None; }
@@ -1621,9 +1703,7 @@ fn build_with(
                 let msgs = cx.e.take_module_messages();
                 let messages = if msgs.is_empty() { String::new() } else { msgs.join("\n") + "\n" };
                 publish_messages(&cx.out, top_out, m, &messages);
-                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s)
-                    && let Ok(path_dependent) = embeds_source_path(&cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, m)
-                {
+                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s) {
                     // A module it imported dynamically outside its imports is one of the set's: no other is loaded. The
                     // toolchain's are in every key.
                     let toolchain_end = set.layers.map_or(set_hashes.len(), |l| l.toolchain).min(layout.deps);
@@ -1632,24 +1712,40 @@ fn build_with(
                         layout.names[..layout.deps].iter().zip(&set_hashes).skip(toolchain_end).filter(|(n, _)| names.contains(n.as_str()))
                             .map(|(n, &hash)| (n.clone(), hash)).collect()
                     });
-                    cache.record_module(
-                        module,
-                        key,
-                        iface_key.as_ref(),
-                        cx.artifacts.self_digests(k),
-                        &cx.artifacts.hash(k),
-                        &messages,
-                        &super::user_cache::Observed {
-                            files: reads,
-                            inputs: native_keys.get(m).and_then(|n| n.inputs.as_deref()),
-                            imported: imported.as_deref(),
-                            path_dependent,
-                        },
-                        &layout.files[k],
-                        &workspace,
-                        Some(m),
-                        &cx.artifacts.dir,
-                    );
+                    if module_check_only {
+                        cache.record_check_only(
+                            key,
+                            &messages,
+                            &super::user_cache::Observed {
+                                files: reads,
+                                inputs: native_keys.get(m).and_then(|n| n.inputs.as_deref()),
+                                imported: imported.as_deref(),
+                                path_dependent: true,
+                            },
+                            &layout.files[k],
+                            &workspace,
+                            Some(m),
+                        );
+                    } else if let Ok(path_dependent) = embeds_source_path(&cx.artifacts.dir, &cx.artifacts.hash(k), &messages, &layout.files[k], &workspace, m) {
+                        cache.record_module(
+                            module,
+                            key,
+                            iface_key.as_ref(),
+                            cx.artifacts.self_digests(k),
+                            &cx.artifacts.hash(k),
+                            &messages,
+                            &super::user_cache::Observed {
+                                files: reads,
+                                inputs: native_keys.get(m).and_then(|n| n.inputs.as_deref()),
+                                imported: imported.as_deref(),
+                                path_dependent,
+                            },
+                            &layout.files[k],
+                            &workspace,
+                            Some(m),
+                            &cx.artifacts.dir,
+                        );
+                    }
                 }
                 // `--run-main`: the elaborated module's `main`, before a stand-in replaces the module.
                 if let Some(args) = run_main && only.first().is_some_and(|t| t == m)
@@ -3989,7 +4085,7 @@ pub(super) fn enter_module_lean_meta(cx: &Cx) {
 /// Build module `m` of the project: its header, then each command parsed with the parser state the commands
 /// before it left, elaborated, and its constants checked; then its output written and compared with stock's.
 #[allow(clippy::too_many_arguments)]
-fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, stages: &mut Stages) -> Status {
+fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, check_only: bool, stages: &mut Stages) -> Status {
     use crate::parse::module::Frontend;
     use crate::parse::parsers::Src;
     let mut mod_phase = crate::instr::raw();
@@ -4801,16 +4897,20 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         std::mem::forget(fe);
     }
     let e = &mut cx.e;
-    let mut entries = std::mem::take(&mut e.module_records);
     let own: rustc_hash::FxHashSet<crate::name::Name> = consts.iter().map(|c| c.name).collect();
-    // Extra dependencies come from the final environment: Lean commands may replace their extension state.
-    let uses = match e.extra_mod_uses_for_export(&mut order) {
-        Ok(uses) => uses,
-        Err(error) => return Status::Failed { stage: "write", command: None, line: None, kind: None, reason: message(e, error) },
+    let entries = if check_only {
+        Vec::new()
+    } else {
+        let mut entries = std::mem::take(&mut e.module_records);
+        // Extra dependencies come from the final environment: Lean commands may replace their extension state.
+        let uses = match e.extra_mod_uses_for_export(&mut order) {
+            Ok(uses) => uses,
+            Err(error) => return Status::Failed { stage: "write", command: None, line: None, kind: None, reason: message(e, error) },
+        };
+        entries.retain(|r| !matches!(r, crate::record::Record::ExtraModUse { .. }));
+        entries.extend(uses.into_iter().map(|(module, exported, meta)| crate::record::Record::ExtraModUse { module, exported, meta }));
+        module_records(e, entries, &own)
     };
-    entries.retain(|r| !matches!(r, crate::record::Record::ExtraModUse { .. }));
-    entries.extend(uses.into_iter().map(|(module, exported, meta)| crate::record::Record::ExtraModUse { module, exported, meta }));
-    let entries = module_records(e, entries, &own);
     if let Some(kernel) = &mut e.m.kernel {
         let i0 = crate::instr::count_with_workers();
         kernel.keep_module(&e.m.env, &own);
@@ -4833,22 +4933,27 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
             return Status::Failed { stage: "check", command: None, line: None, kind: None, reason };
         }
     }
-    // The module's checked constants are what its exported entries are made from and what importers load: one Lean's
-    // environment kept as the preliminary constant of a declaration the kernel refused is `addAsAxiom`'s axiom (unless
-    // Lean code declared the name again). The kernel has the module's constants already.
-    for n in std::mem::take(&mut cx.e.refused_consts) {
-        let Some(c) = consts.iter().rev().find(|c| c.name == n) else { continue };
-        if cx.e.m.env.get(&cx.e.m.st, n).is_some_and(|e| e.ty != c.ty || e.lparams != c.lparams || cx.e.m.env.value(&cx.e.m.st, e) != cx.e.m.env.value(&cx.e.m.st, c)
-            || e.unsafe_ != c.unsafe_ || std::mem::discriminant(&e.kind) != std::mem::discriminant(&c.kind))
-        {
-            cx.e.m.install_checked_const(c.clone());
+    let region = if check_only {
+        Ok(None)
+    } else {
+        // The module's checked constants are what its exported entries are made from and what importers load: one Lean's
+        // environment kept as the preliminary constant of a declaration the kernel refused is `addAsAxiom`'s axiom (unless
+        // Lean code declared the name again). The kernel has the module's constants already.
+        for n in std::mem::take(&mut cx.e.refused_consts) {
+            let Some(c) = consts.iter().rev().find(|c| c.name == n) else { continue };
+            if cx.e.m.env.get(&cx.e.m.st, n).is_some_and(|e| e.ty != c.ty || e.lparams != c.lparams || cx.e.m.env.value(&cx.e.m.st, e) != cx.e.m.env.value(&cx.e.m.st, c)
+                || e.unsafe_ != c.unsafe_ || std::mem::discriminant(&e.kind) != std::mem::discriminant(&c.kind))
+            {
+                cx.e.m.install_checked_const(c.clone());
+            }
         }
-    }
-    let i0 = crate::instr::raw();
-    let names: Vec<crate::name::Name> = refs.iter().map(|c| c.name).collect();
-    let region = crate::elab::lean_meta::export_module_entries(&mut cx.e, &names, &order);
-    stages.write += delta(crate::instr::raw(), i0);
-    startup_phase("module export entries", &mut mod_phase);
+        let i0 = crate::instr::raw();
+        let names: Vec<crate::name::Name> = refs.iter().map(|c| c.name).collect();
+        let region = crate::elab::lean_meta::export_module_entries(&mut cx.e, &names, &order);
+        stages.write += delta(crate::instr::raw(), i0);
+        startup_phase("module export entries", &mut mod_phase);
+        region
+    };
     if !refs.is_empty() {
         let i0 = crate::instr::count_with_workers();
         let checked = cx.e.m.kernel.as_mut().expect("submitted kernel check").finish();
@@ -4867,6 +4972,30 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     }
     if let Err(reason) = crate::elab::lean_meta::finish_profile(&mut cx.e, m) {
         return Status::Failed { stage: "write", command: None, line: None, kind: None, reason };
+    }
+    if check_only {
+        let i0 = crate::instr::count_with_workers();
+        let verified = match cx.e.m.kernel.as_mut().map(|kernel| kernel.verify_module()) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => {
+                let reason = match error {
+                    RequestError::Refused(reason) => reason,
+                    RequestError::Irreversible(reason) => {
+                        cx.retire_kernel(format!("irreversible kernel verify failure for {m}: {reason}"));
+                        reason
+                    }
+                };
+                Err(Status::Failed { stage: "check", command: None, line: None, kind: None, reason })
+            }
+            None => Err(Status::Failed { stage: "check", command: None, line: None, kind: None, reason: cx.unloaded.clone().unwrap_or_else(|| "no kernel".into()) }),
+        };
+        stages.check += delta(crate::instr::count_with_workers(), i0);
+        if let Err(status) = verified {
+            return status;
+        }
+        crate::elab::lean_meta::finish_terminal_lane_write(&mut cx.e, m);
+        startup_phase("module finish", &mut mod_phase);
+        return Status::Built { compared: None };
     }
     let refs: Vec<&crate::env::Const> = consts.iter().collect();
     let region = match region {
