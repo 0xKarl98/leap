@@ -6,6 +6,8 @@
 - leap still notices more than Lake: it rebuilds a module when a file that one of its commands read has changed, such as a file of `include_str`. It no longer notices, as Lake doesn't, a change of a file that only a linter read, of a listed directory, of the environment or of the checkout's path. A module's messages can then be those of an earlier build or of another checkout. `leap lean FILE` always checks for these, and `leap clean` makes the next build build all of the project's own modules again (#547).
 - A changed input of a library's `needs`, `extraDepTargets`, `dynlibs` or `plugins` rebuilds the library's modules, and so does a change of `moreLeanArgs`, as in Lake. Before, leap missed such a change when no module read the file (#547).
 - `leap lean -Dname=value FILE` always checks FILE. Before, it could succeed without checking it when FILE was a dependency's module and an earlier build had made a set with it (#1269).
+- The kernel can check proofs with long chains of `let` bindings that used to exhaust memory by checking the same subterms over and over (#827).
+- The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
 
 ## 4.37-0.16, 4.36-0.16
 
