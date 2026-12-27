@@ -1731,6 +1731,8 @@ pub struct Exts {
     pub(in crate::elab::lean_meta) lazy_tries: super::simp::trie::lazy::LazyTries,
     /// Two-level lazy-bucket cache for `Lean.Meta.LibrarySearch`.
     pub(super) library_search: Option<super::library_search::LibrarySearchCache>,
+    /// Two-level lazy-bucket cache for `Lean.Meta.Rewrites`.
+    pub(super) rewrites: Option<super::library_search::RewritesCache>,
     /// The extensions in `base` that are not persistent (their state is their initial state).
     pub initial: Shared<rustc_hash::FxHashSet<usize>>,
     /// Extension states adjusted for the replay declaration's visibility, rebuilt between declarations.
@@ -1942,6 +1944,7 @@ impl Exts {
         self.decl_entries_memo_key = None;
         std::mem::forget(std::mem::take(&mut self.decl_entries_memo));
         std::mem::forget(self.library_search.take());
+        std::mem::forget(self.rewrites.take());
     }
 
     fn clear_decl_entries_cache(&mut self) {
@@ -3878,6 +3881,16 @@ enum Retracted {
 /// Whether Lean code's environments have constant `n` of the module: an environment holds it when it sees its binding.
 pub(super) fn bound<C: Core>(rt: &Rt<H<C>>, n: Name) -> bool {
     rt.host.exts.added_at.contains_key(&n.0)
+}
+
+/// Which installation of the name `n` Lean code's environments have since its last declaration.
+pub(super) fn installation<C: Core>(rt: &Rt<H<C>>, n: Name) -> Option<std::sync::Arc<()>> {
+    rt.host.exts.added_at.get(&n.0).map(|b| b.identity.clone())
+}
+
+/// Which installation of the name `n` the environment with the constants `consts` has.
+pub(super) fn installation_in<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name) -> Option<std::sync::Arc<()>> {
+    rt.host.exts.binding_identity(consts, n)
 }
 
 /// Whether `consts` does not see constant `n`: either Lean code added it after `consts`'s epoch,
@@ -12228,6 +12241,7 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_keyed:
     rt.host.exts.preliminary_consts.clear();
     rt.host.exts.diagnostic_env = None;
     rt.host.exts.library_search = None;
+    rt.host.exts.rewrites = None;
     rt.host.exts.module_error = None;
     rt.host.grind_simprocs.clear();
     if super::file_build() { rt.host.exts.realizations.forget_imported(); }
@@ -12306,6 +12320,7 @@ fn enter_module_resolved<C: Core>(
     rt.host.exts.preliminary_consts.clear();
     rt.host.exts.diagnostic_env = None;
     rt.host.exts.library_search = None;
+    rt.host.exts.rewrites = None;
     rt.host.exts.module_error = missing;
     rt.host.parsing.clear_input_cache();
     let same_order = *rt.host.exts.order == compact_order;
@@ -19209,6 +19224,7 @@ fn import_root_of<C: Core>(rt: &mut Rt<H<C>>, key: realize::ImportKey, opts: Ref
                     let m = rt.elab().m.st_ref().names.module_text(m);
                     return Ok(Err(user_error_raw(&format!("importModules: {m} is not loaded in this process, which imports only its own modules' dependencies"))));
                 }
+                Err(crate::core::ImportRootError::Conflict(message)) => return Ok(Err(user_error_raw(&message))),
             };
             let names = |rt: &mut Rt<H<C>>, v: &[(Name, bool)]| -> Vec<(String, bool)> {
                 v.iter().map(|&(n, private)| (rt.elab().m.st_ref().names.module_text(n), private)).collect()

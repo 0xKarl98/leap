@@ -100,6 +100,39 @@ rows, _ = build()
 assert rows["Proj"].get("waiting"), rows["Proj"]
 code, out = run(work / "waits", "env", "lean", "Use.lean", options=())
 assert code == 0 and "does not depend on any axioms" in out, out
+# A script runs over the builds as they are, whatever became of the sources, and leaves the workspace's as it is. It has the root
+# whether it imports it or loads it by name.
+edit("M5", "script")
+rows, _ = build()
+assert rows["Proj"].get("waiting"), rows["Proj"]
+(proj / "Imports.lean").write_text("import Proj\ntheorem uses : 1 = 1 := M5.script\ndef main : IO Unit := IO.println \"over the root\"\n")
+(proj / "Loads.lean").write_text("""import Lean
+def main : IO Unit := do
+  Lean.initSearchPath (← Lean.findSysroot)
+  let env ← Lean.importModules #[{ module := `Proj }] {}
+  IO.println s!"{env.contains `M5.script} {env.header.moduleNames.contains `Proj}"
+""")
+def script(name): return run(work / "waits", "env", "lean", "--run", name, options=())
+before = in_set(work / "waits")
+kept = (proj / "Proj/M5.lean").read_text()
+(proj / "Proj/M5.lean").write_text("import (\n")
+for name, says in (("Imports.lean", "over the root\n"), ("Loads.lean", "true true\n")):
+    code, out = script(name)
+    assert code == 0 and out == says, (name, code, out)
+(proj / "Proj/M5.lean").write_text(kept)
+assert in_set(work / "waits") == before and "Proj" not in before, "a script changed the workspace's set"
+text = (proj / "Proj.lean").read_text()
+edit("M5", "scripted")
+rows, _ = build()
+assert rows["Proj"].get("waiting"), rows["Proj"]
+(proj / "Proj.lean").write_text(text + "-- Changed.\n")
+code, out = script("Imports.lean")
+assert code == 1 and "Imports.lean:1:0: error: Proj has changed since leap's last build" in out and "leap build" in out, out
+(proj / "Proj.lean").write_text(text)
+code, out = script("Imports.lean")
+assert code == 0 and out == "over the root\n", out
+print("a script has the root as the last build left it")
+
 edit("M5", "again")
 rows, _ = build()
 assert rows["Proj"].get("waiting"), rows["Proj"]
