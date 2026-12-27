@@ -562,10 +562,9 @@ LEAN
   echo 'unsigned long long helper_add(unsigned long long x) { return x + 100; }' > extra.c
   cat >MetaLoader.lean <<'LEAN'
 module
-public meta import Lean
+public meta import Lean.Environment
 public meta def loadNothing : IO Unit := do
   let _ ← Lean.importModules #[] {}
-elab "helper_meta_val" : term => return Lean.Syntax.mkNumLit "23"
 LEAN
   cat >Helper.lean <<'LEAN'
 module
@@ -577,7 +576,7 @@ LEAN
 module
 public import Helper
 public meta import MetaLoader
-public def main : IO Unit := IO.println (runHelper helper_meta_val)
+public def main : IO Unit := IO.println (runHelper 23)
 LEAN
   cat >MainLeg.lean <<'LEAN'
 import Helper
@@ -604,7 +603,7 @@ unsigned long long helper_add(unsigned long long x) {
 }
 C
   build mod_helper_exe >ext_loader.log 2>&1 || { cat ext_loader.log; exit 1; }
-  grep -F 'may load modules at run time' ext_loader.log
+  grep -F "external code requires Lean's runtime loader (lean_load_dynlib)" ext_loader.log
   file=.lake/build/bin/mod_helper_exe
   launcher
 )
