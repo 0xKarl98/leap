@@ -36,7 +36,7 @@ pub(crate) fn emit_ilean<C: Core>(
             .ok_or_else(|| Trap("missing Lean.Server.findModuleRefs".into()))?;
         let mod_refs = rt.call_values(
             find_refs,
-            vec![Value::Obj(file_map), Value::Obj(trees), Value::U8(0), Value::U8(0)],
+            vec![Value::Obj(file_map), Value::Obj(trees), Value::Scalar(0), Value::Scalar(0)],
         )?;
 
         let to_lsp = rt
