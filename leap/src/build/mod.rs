@@ -151,10 +151,14 @@ pub struct Targets<'a> {
     pub emit_c_path: Option<&'a Path>,
     /// `--emit-ilean FILE`: emit `.ilean` v6 JSON (`lean -i FILE`) for the target module upon clean elaboration.
     pub emit_ilean_path: Option<&'a Path>,
+    /// `--no-user-cache`: disable reading and writing `~/.cache/leap` (used by `lean --setup`).
+    pub no_user_cache: bool,
+    /// `--load-dynlib FILE`: extra dynamic libraries loaded globally before elaboration (`lean --setup`).
+    pub dynlibs: Vec<std::path::PathBuf>,
 }
 
 pub fn targets(rest: &[String]) -> Targets<'_> {
-    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, emit_c_path: None, emit_ilean_path: None };
+    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, emit_c_path: None, emit_ilean_path: None, no_user_cache: false, dynlibs: Vec::new() };
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -169,6 +173,8 @@ pub fn targets(rest: &[String]) -> Targets<'_> {
             "--json-messages" => { t.json_messages = Some(rest[i + 1].as_str()); i += 2; }
             "--emit-c" => { t.emit_c_path = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
             "--emit-ilean" => { t.emit_ilean_path = Some(std::path::Path::new(&rest[i + 1])); i += 2; }
+            "--no-user-cache" => { t.no_user_cache = true; i += 1; }
+            "--load-dynlib" => { t.dynlibs.push(std::path::PathBuf::from(&rest[i + 1])); i += 2; }
             "--targets-file" => {
                 let text = std::fs::read_to_string(&rest[i + 1])
                     .unwrap_or_else(|e| panic!("{}: {e}", rest[i + 1]));
