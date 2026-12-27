@@ -14227,7 +14227,7 @@ fn map_pending_section<C: Core>(
         let artifact = crate::artifact::hash_of(&path).expect("an artifact named by its hash");
         crate::build::partial::refused(&artifact, Some(&rt.host.exts.module_name(id).to_string()), &cause)
     };
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| refused(format!("{}: {e}", path.display())));
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| refused(format!("{}: {}", path.display(), leap_sys::mmap::unless_limit(e))));
     let packed = if !rt.host.exts.lane_mode && immutable != Some(false) { zygote_pack_append(&file, offset, len, &hash) } else { None };
     let (region, immutable) = match packed {
         Some(region) => (region, true),
