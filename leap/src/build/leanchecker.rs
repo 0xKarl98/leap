@@ -73,7 +73,9 @@ Options:
 Note: checking is performed by Leap's kernel, not Lean's C++ kernel. In default mode,
 non-target imports may rest on an earlier `leanchecker` run's record in the user's cache
 (`~/.cache/leap/leanchecker`) from this exact build over the exact same .olean files;
-targets, `--fresh`, and `--from-export` ignore all records and check everything from scratch.";
+targets, `--fresh`, and `--from-export` ignore all records and check everything from scratch.
+Use `--fresh` when checking a project you do not trust, since project code running during a
+build can also write to the user's home cache.";
 
 /// Entry point when invoked as `leanchecker`.
 pub fn main(args: &[String]) -> i32 {
@@ -1578,13 +1580,83 @@ fn const_used_names(st: &Store, c: &Const) -> Vec<Name> {
 /// `String.ofList` and `Char.ofNat`, `Eq` before `Quot`), call `input.flush()`, and verify all inductive metadata,
 /// constructors, recursors, and (when `verify_quots` is set) quotient constants bidirectionally.
 /// Also checks any extra duplicate theorem proofs in `extra_thm_proofs` inside a rolled-back checkpoint.
+/// Compact bitset over topological module indices `0..n` for O(n/64) transitive import closure unions.
+#[derive(Clone)]
+struct ModBitSet(Vec<u64>);
+
+impl ModBitSet {
+    fn new(n: usize) -> Self {
+        Self(vec![0; n.div_ceil(64)])
+    }
+    fn insert(&mut self, idx: u32) {
+        let i = idx as usize;
+        self.0[i / 64] |= 1u64 << (i % 64);
+    }
+    fn union_with(&mut self, other: &Self) {
+        for (a, &b) in self.0.iter_mut().zip(&other.0) {
+            *a |= b;
+        }
+    }
+    fn contains(&self, idx: u32) -> bool {
+        let i = idx as usize;
+        self.0.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
+    }
+    fn to_vec(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (wi, &word) in self.0.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros();
+                out.push((wi * 64 + tz as usize) as u32);
+                w &= w - 1;
+            }
+        }
+        out
+    }
+}
+
+/// O(1) query of safe non-partial constants declared in a module's transitive `.olean` import closure.
+struct ImportLookup<'a> {
+    owners: &'a FxHashMap<Name, Vec<(u32, Option<Block>)>>,
+    trans: &'a ModBitSet,
+}
+
+impl<'a> ImportLookup<'a> {
+    fn contains(&self, name: Name) -> bool {
+        self.owners
+            .get(&name)
+            .is_some_and(|list| list.iter().any(|(m, _)| self.trans.contains(*m)))
+    }
+
+    /// Returns `None` if no transitive import declares `name`, `Some(Some(all))` if every visible
+    /// imported copy is a safe theorem with identical `all`, or `Some(None)` otherwise.
+    fn lookup(&self, name: Name) -> Option<Option<&'a Block>> {
+        let list = self.owners.get(&name)?;
+        let mut found: Option<Option<&'a Block>> = None;
+        for (m, blk) in list {
+            if !self.trans.contains(*m) {
+                continue;
+            }
+            match found {
+                None => found = Some(blk.as_ref()),
+                Some(prev) => {
+                    if prev != blk.as_ref() {
+                        found = Some(None);
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
 fn replay_consts(
     st: &mut Store,
     input: &mut Input,
     to: &mut ToKernel,
     consts: &[Const],
     extra_thm_proofs: &[Const],
-    visible_theorems: Option<&FxHashMap<Name, Option<Block>>>,
+    visible_imports: Option<&ImportLookup<'_>>,
     verify_quots: bool,
 ) -> Result<(), String> {
     let by_name: FxHashMap<Name, &Const> = consts.iter().map(|c| (c.name, c)).collect();
@@ -1624,7 +1696,7 @@ fn replay_consts(
         postponed_recs: &mut Vec<&'a Const>,
         postponed_quots: &mut Vec<&'a Const>,
         dup_view_thms: &mut Vec<&'a Const>,
-        visible_theorems: Option<&FxHashMap<Name, Option<Block>>>,
+        visible_imports: Option<&ImportLookup<'_>>,
         quot_declared: &mut bool,
         eq_name: Name,
     ) -> Result<(), String> {
@@ -1635,7 +1707,7 @@ fn replay_consts(
         let c = by_name[&name];
         let deps = const_used_names(st, c);
         for d in deps {
-            if !by_name.contains_key(&d) && visible_theorems.is_some_and(|vt| !vt.contains_key(&d)) {
+            if !by_name.contains_key(&d) && visible_imports.is_some_and(|vi| !vi.contains(d)) {
                 return Err(format!("unknown constant '{}'", st.names.display(d)));
             }
             replay_one(
@@ -1651,7 +1723,7 @@ fn replay_consts(
                 postponed_recs,
                 postponed_quots,
                 dup_view_thms,
-                visible_theorems,
+                visible_imports,
                 quot_declared,
                 eq_name,
             )?;
@@ -1683,9 +1755,9 @@ fn replay_consts(
                 // copy's proof after `input.flush()` in a rolled-back checkpoint so no checkpoint/rollback runs mid-module.
                 let kn = to.name(st, input, c.name);
                 if input.declared(kn) {
-                    let is_matching_thm = visible_theorems
-                        .and_then(|vt| vt.get(&c.name))
-                        .and_then(|opt| opt.as_ref())
+                    let is_matching_thm = visible_imports
+                        .and_then(|vi| vi.lookup(c.name))
+                        .and_then(|opt| opt)
                         .is_some_and(|imp_all| imp_all == all);
                     if is_matching_thm {
                         let vis = input.visible_constant(kn);
@@ -1745,7 +1817,7 @@ fn replay_consts(
                 // Replay dependencies of every type and constructor in the mutual block first.
                 for (t, cs) in block_types.iter().zip(&ctor_lists) {
                     for d in const_used_names(st, t) {
-                        if !by_name.contains_key(&d) && visible_theorems.is_some_and(|vt| !vt.contains_key(&d)) {
+                        if !by_name.contains_key(&d) && visible_imports.is_some_and(|vi| !vi.contains(d)) {
                             return Err(format!("unknown constant '{}'", st.names.display(d)));
                         }
                         replay_one(
@@ -1761,14 +1833,14 @@ fn replay_consts(
                             postponed_recs,
                             postponed_quots,
                             dup_view_thms,
-                            visible_theorems,
+                            visible_imports,
                             quot_declared,
                             eq_name,
                         )?;
                     }
                     for cc in cs {
                         for d in const_used_names(st, cc) {
-                            if !by_name.contains_key(&d) && visible_theorems.is_some_and(|vt| !vt.contains_key(&d)) {
+                            if !by_name.contains_key(&d) && visible_imports.is_some_and(|vi| !vi.contains(d)) {
                                 return Err(format!("unknown constant '{}'", st.names.display(d)));
                             }
                             replay_one(
@@ -1784,7 +1856,7 @@ fn replay_consts(
                                 postponed_recs,
                                 postponed_quots,
                                 dup_view_thms,
-                                visible_theorems,
+                                visible_imports,
                                 quot_declared,
                                 eq_name,
                             )?;
@@ -1834,7 +1906,7 @@ fn replay_consts(
                     postponed_recs,
                     postponed_quots,
                     dup_view_thms,
-                    visible_theorems,
+                    visible_imports,
                     quot_declared,
                     eq_name,
                 )?;
@@ -1864,7 +1936,7 @@ fn replay_consts(
             &mut postponed_recs,
             &mut postponed_quots,
             &mut dup_view_thms,
-            visible_theorems,
+            visible_imports,
             &mut quot_declared,
             eq_name,
         )?;
@@ -1885,7 +1957,7 @@ fn replay_consts(
             &mut postponed_recs,
             &mut postponed_quots,
             &mut dup_view_thms,
-            visible_theorems,
+            visible_imports,
             &mut quot_declared,
             eq_name,
         )?;
@@ -2095,7 +2167,7 @@ fn verify_imported_record(
     input: &mut Input,
     to: &mut ToKernel,
     consts: &[Const],
-    visible_theorems: &FxHashMap<Name, Option<Block>>,
+    visible_imports: &ImportLookup<'_>,
     names_before: usize,
     names_after: usize,
 ) -> bool {
@@ -2124,13 +2196,13 @@ fn verify_imported_record(
             return false;
         }
 
-        if let Some(imp_entry) = visible_theorems.get(&c.name) {
+        if let Some(imp_entry) = visible_imports.lookup(c.name) {
             // Already declared in a transitive import: only a matching safe duplicate theorem is skipped by
             // `replay_consts` (and therefore adds 0 declarations to this module).
             let Kind::Thm { all, .. } = &c.kind else {
                 return false;
             };
-            if imp_entry.as_ref() != Some(all) || !matches!(kdecl.kind, KKind::Opaque) {
+            if imp_entry != Some(all) || !matches!(kdecl.kind, KKind::Opaque) {
                 return false;
             }
             continue;
@@ -2212,7 +2284,7 @@ fn verify_imported_record(
     // Reject any phantom special/builtin declaration not present in this `.olean` or its transitive `.olean` imports.
     for parts in BUILTIN_SPECIAL_NAMES {
         let allowed = lookup_name_parts(st, parts)
-            .is_some_and(|n| seen.contains(&n) || visible_theorems.contains_key(&n));
+            .is_some_and(|n| seen.contains(&n) || visible_imports.contains(n));
         if !allowed {
             let mut kn = 0 as kt::Name;
             for &p in *parts {
@@ -2514,36 +2586,31 @@ fn replay_default_targets(
     let verify_idx = topo.len() as u32;
     input.name_native_module(verify_idx, "__leanchecker_verify").map_err(|e| e.to_string())?;
 
-    // Track committed kernel section hashes, record hashes, import-all closures, and per-module theorem vs non-theorem
-    // metadata (for exact `Replay.lean:88-96` duplicate-theorem matching).
-    let mut section_hashes: Vec<Option<Hash>> = vec![None; topo.len()];
-    let mut record_hashes: Vec<Option<Hash>> = vec![None; topo.len()];
-    // Transitive `import all` closure per module (indices of modules whose private defs are visible via `import all`).
-    let mut mod_import_all_closure: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); topo.len()];
-    let mut mod_trans_imports: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); topo.len()];
-    // For each module: `Some(all)` for safe theorems, `None` for any other safe non-partial constant.
-    let mut mod_const_thms: Vec<FxHashMap<Name, Option<Block>>> = Vec::with_capacity(topo.len());
-    for name in &topo {
+    // Track committed kernel section hashes, record hashes, import-all closures, and constant-owner metadata
+    // (for O(1) `Replay.lean:88-96` duplicate-theorem matching and closed-world `.olean` reference checks).
+    let n_mods = topo.len();
+    let mut section_hashes: Vec<Option<Hash>> = vec![None; n_mods];
+    let mut record_hashes: Vec<Option<Hash>> = vec![None; n_mods];
+    let mut mod_import_all_closure: Vec<ModBitSet> = vec![ModBitSet::new(n_mods); n_mods];
+    let mut mod_trans_imports: Vec<ModBitSet> = vec![ModBitSet::new(n_mods); n_mods];
+    // For each safe non-partial constant name: list of `(module_idx, Some(all) for Thm / None otherwise)`.
+    let mut const_owners: FxHashMap<Name, Vec<(u32, Option<Block>)>> = FxHashMap::default();
+    for (i, name) in topo.iter().enumerate() {
         let m = &loaded[name];
-        let mut map = FxHashMap::default();
         for c in &m.consts {
             if c.unsafe_ || matches!(c.kind, Kind::Def { partial: true, .. }) {
                 continue;
             }
-            match &c.kind {
-                Kind::Thm { all, .. } => {
-                    map.insert(c.name, Some(all.clone()));
-                }
-                _ => {
-                    map.insert(c.name, None);
-                }
-            }
+            let entry = match &c.kind {
+                Kind::Thm { all, .. } => (i as u32, Some(all.clone())),
+                _ => (i as u32, None),
+            };
+            const_owners.entry(c.name).or_default().push(entry);
         }
-        mod_const_thms.push(map);
     }
 
     // Determine which modules are imported by any downstream module in the DAG.
-    let mut needed_downstream = vec![false; topo.len()];
+    let mut needed_downstream = vec![false; n_mods];
     for name in &topo {
         let m = &loaded[name];
         for imp in &m.exported_imports {
@@ -2561,8 +2628,8 @@ fn replay_default_targets(
 
         let mut direct_k_imports: Vec<KImport> = Vec::with_capacity(m.exported_imports.len());
         let mut import_rec_hashes: Vec<Hash> = Vec::with_capacity(m.exported_imports.len());
-        let mut expose_private: BTreeSet<u32> = BTreeSet::new();
-        let mut trans_imps: BTreeSet<u32> = BTreeSet::new();
+        let mut expose_private = ModBitSet::new(n_mods);
+        let mut trans_imps = ModBitSet::new(n_mods);
         for imp in &m.exported_imports {
             let j = mod_index[&imp.module];
             let sh = section_hashes[j as usize]
@@ -2572,34 +2639,17 @@ fn replay_default_targets(
                 import_rec_hashes.push(rh);
             }
             trans_imps.insert(j);
-            trans_imps.extend(mod_trans_imports[j as usize].iter().copied());
+            trans_imps.union_with(&mod_trans_imports[j as usize]);
             if imp.import_all {
                 expose_private.insert(j);
-                expose_private.extend(mod_import_all_closure[j as usize].iter().copied());
+                expose_private.union_with(&mod_import_all_closure[j as usize]);
             }
         }
-        mod_import_all_closure[idx] = expose_private.clone();
-        mod_trans_imports[idx] = trans_imps.clone();
-
-        let mut visible_theorems: FxHashMap<Name, Option<Block>> = FxHashMap::default();
-        for &j in &trans_imps {
-            for (&n, blk) in &mod_const_thms[j as usize] {
-                match visible_theorems.get_mut(&n) {
-                    None => {
-                        visible_theorems.insert(n, blk.clone());
-                    }
-                    Some(slot) => {
-                        // Only stay `Some(b)` if every visible imported copy is a theorem with identical `all`.
-                        if slot.as_ref() != blk.as_ref() {
-                            *slot = None;
-                        }
-                    }
-                }
-            }
-        }
-
         let expose_all = !m.is_module;
-        let expose_private_vec: Vec<u32> = if expose_all { Vec::new() } else { expose_private.into_iter().collect() };
+        let expose_private_vec: Vec<u32> = if expose_all { Vec::new() } else { expose_private.to_vec() };
+        mod_import_all_closure[idx] = expose_private;
+        mod_trans_imports[idx] = trans_imps;
+        let visible_imports = ImportLookup { owners: &const_owners, trans: &mod_trans_imports[idx] };
 
         let k_mod = KModule {
             index: idx as u32,
@@ -2639,7 +2689,7 @@ fn replay_default_targets(
                             &mut input,
                             &mut to,
                             &m.consts,
-                            &visible_theorems,
+                            &visible_imports,
                             names_before,
                             names_after,
                         );
@@ -2687,7 +2737,7 @@ fn replay_default_targets(
         })?;
         let memo_cp = to.checkpoint();
 
-        let check_res = replay_consts(&mut st, &mut input, &mut to, &m.consts, &[], Some(&visible_theorems), true);
+        let check_res = replay_consts(&mut st, &mut input, &mut to, &m.consts, &[], Some(&visible_imports), true);
         if let Err(e) = check_res {
             let rb = input.rollback_module_artifact(cp);
             to.rollback(memo_cp);
@@ -3469,12 +3519,15 @@ mod tests {
                 expose_private_of: &[],
             };
             let vcp = inp.begin_module_artifact(&vmod).unwrap();
+            let empty_owners = FxHashMap::default();
+            let empty_trans = ModBitSet::new(1);
+            let empty_vis = ImportLookup { owners: &empty_owners, trans: &empty_trans };
             let ok = verify_imported_record(
                 st,
                 &mut inp,
                 &mut to,
                 &real_consts,
-                &FxHashMap::default(),
+                &empty_vis,
                 names_before,
                 names_after,
             );

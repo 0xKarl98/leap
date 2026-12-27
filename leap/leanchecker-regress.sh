@@ -267,6 +267,22 @@ def main (args : List String) : IO Unit := do
   }
   let mdDupOpq := mkBase false #[{ module := `Pkg.Base, importAll := true }] #[dupOpqThm]
   saveModuleDataParts `Tamper.DupOpaqueThm #[(System.FilePath.mk (outDir ++ "/Tamper/DupOpaqueThm.olean"), mdDupOpq)]
+
+  -- (j) Two-module forged import chain (`#1177` shape): `Tamper.ForgedA` claims `theorem boom : False := Prop`
+  --     and `Tamper.ForgedB` imports `Tamper.ForgedA` with `theorem proofOfFalse : False := boom`.
+  let forgedBoom : ConstantInfo := .thmInfo {
+    name := `Tamper.boom, levelParams := [], type := .const ``False [],
+    value := .sort .zero, all := [`Tamper.boom]
+  }
+  let mdForgedA := mkBase false #[{ module := `Init.Prelude, importAll := true }] #[forgedBoom]
+  saveModuleDataParts `Tamper.ForgedA #[(System.FilePath.mk (outDir ++ "/Tamper/ForgedA.olean"), mdForgedA)]
+
+  let forgedUse : ConstantInfo := .thmInfo {
+    name := `Tamper.proofOfFalse, levelParams := [], type := .const ``False [],
+    value := .const `Tamper.boom [], all := [`Tamper.proofOfFalse]
+  }
+  let mdForgedB := mkBase false #[{ module := `Tamper.ForgedA, importAll := true }] #[forgedUse]
+  saveModuleDataParts `Tamper.ForgedB #[(System.FilePath.mk (outDir ++ "/Tamper/ForgedB.olean"), mdForgedB)]
 EOF
 
 LEAN_PATH="$LP" "$STOCK_BIN/lean" --run "$TAMPER/craft.lean" "$TAMPER/lib" "$PROJ/.lake/build/lib/lean/Pkg/Base.olean"
@@ -319,6 +335,18 @@ check "ill-typed-unsafe-both-accept" bash -lc '
 cp "$TAMPER/lib/TamperBase/Pkg/Base.olean"* "$PROJ/.lake/build/lib/lean/Pkg/"
 check "tampered-import-invalidates-record" bash -lc '
   ! (cd "'"$PROJ"'" && HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$LP"'" "'"$LEAP_LC"'" -v Pkg.Use >"'"$TMP/ti.out"'" 2>"'"$TMP/ti.err"'")
+'
+
+# Two-module forged import chain (`#1177`): `Tamper.ForgedA` (`boom : False := Prop`) imported by `Tamper.ForgedB`.
+# Leap rejects `Tamper.ForgedB` in both default mode (stricter than stock) and `--fresh` (matching stock).
+check "forged-import-thm-default" bash -lc '
+  ! HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" Tamper.ForgedB >"'"$TMP/fd.out"'" 2>"'"$TMP/fd.err"'" &&
+  grep -q "value does not have the declared type" "'"$TMP/fd.err"'"
+'
+check "forged-import-thm-fresh" bash -lc '
+  ! LEAN_PATH="'"$TLP"'" "'"$STOCK_LC"'" --fresh Tamper.ForgedB >/dev/null 2>&1 &&
+  ! HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$TLP"'" "'"$LEAP_LC"'" --fresh Tamper.ForgedB >"'"$TMP/ff.out"'" 2>"'"$TMP/ff.err"'" &&
+  grep -q "value does not have the declared type" "'"$TMP/ff.err"'"
 '
 
 # 5. --from-export parity with stock (valid, bad proof, tampered Quot, malformed JSON).
