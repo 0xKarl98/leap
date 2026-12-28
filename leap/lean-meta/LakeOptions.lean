@@ -502,16 +502,23 @@ its package's), the libraries Lean loads for its modules (`dynlibs`) or what its
 def hasNatives (lib : LeanLib) : Bool :=
   hasModuleInputs lib || !lib.moreLinkObjs.isEmpty || !lib.moreLinkLibs.isEmpty || !lib.pkg.externLibs.isEmpty
 
-/-- Whether a target of a library of `pkg` is a shared library of the workspace's Lean code: a library's `shared` facet or a
-module's `dynlib` facet. -/
-def isLeanDynlib (ws : Workspace) (pkg : Package) (key : PartialBuildKey) : Bool :=
+/-- The root modules of the workspace's Lean code of which the target `key` of a library of `pkg` is the shared library: of a
+library's `shared` facet its roots, of a module's `dynlib` facet the module. -/
+def leanDynlibRoots? (ws : Workspace) (pkg : Package) (key : PartialBuildKey) : Option (Array Name) :=
   let owner? (name : Name) := if name.isAnonymous then some pkg else
     ws.packages.find? fun p => p.keyName == name || p.baseName == name
   match (key : BuildKey) with
-  | .facet (.packageTarget owner lib) `shared => (owner? owner).any fun p => p.leanLibs.any (·.name == lib)
-  | .facet (.packageModule owner mod) `dynlib => (owner? owner).any (·.findTargetModule? mod |>.isSome)
-  | .facet (.module mod) `dynlib => (ws.findModule? mod).isSome
-  | _ => false
+  | .facet (.packageTarget owner lib) `shared => do (← (← owner? owner).leanLibs.find? (·.name == lib)).config.roots
+  | .facet (.packageModule owner mod) `dynlib => do #[(← (← owner? owner).findTargetModule? mod).name]
+  | .facet (.module mod) `dynlib => do #[(← ws.findModule? mod).name]
+  | _ => none
+
+/-- The plugins of library `lib`, in the order in which Lean loads them: each with its name and, when it is Lean code of the
+workspace, its root modules. -/
+def pluginsJ (ws : Workspace) (lib : LeanLib) : Json :=
+  Json.arr <| lib.plugins.map fun target => Json.mkObj [
+    ("name", toJson (toString target.key)),
+    ("roots", toJson ((leanDynlibRoots? ws lib.pkg target.key).map (·.map (·.toString))))]
 
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the
 hashes of the traces of its `extraDep` facet and its `dynlibs`. leap loads no plugins, and no shared libraries of the workspace's
@@ -520,7 +527,7 @@ def fetchModuleInputs (lib : LeanLib) : FetchM (Job String) := do
   let hash {α : Type} (job : Job α) : FetchM (Job String) :=
     job.mapM (sync := true) fun _ => return (← getTrace).hash.toString
   let ws ← getWorkspace
-  let dynlibs : TargetArray Lake.Dynlib := lib.dynlibs.filter fun target => !isLeanDynlib ws lib.pkg target.key
+  let dynlibs : TargetArray Lake.Dynlib := lib.dynlibs.filter fun target => (leanDynlibRoots? ws lib.pkg target.key).isNone
   let hashes := #[← hash (← lib.extraDep.fetch), ← hash (← dynlibs.fetchIn lib.pkg "module dynlibs")]
   return (Job.collectArray hashes "module inputs").map (sync := true) (" ".intercalate ·.toList)
 
@@ -1243,6 +1250,7 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
         ("allowNonModules", toJson lib.allowNonModules),
         ("requiresModuleSystem", toJson lib.requiresModuleSystem),
         ("hasNatives", toJson (hasNatives lib)),
+        ("plugins", pluginsJ ws lib),
         ("elabOnlyDefault", toJson (lib.defaultFacets.all (· == LeanLib.elabArtsFacet))),
         ("native", libNativeSpecJ lib)
       ]
