@@ -37,7 +37,8 @@ export LEAP_HOME=$tmp/concurrent
 if [ "$(uname -s)" != Linux ]; then
   # On macOS (no /usr/bin/flock), exercise concurrent installers against the perl fd-8 flock.
   # Hold the first installer between elan uninstall and link, assert it still holds the
-  # kernel flock on .install-lock, and verify that without -f both installers serialize cleanly.
+  # kernel flock on .install-lock (positive marker only on exact contention exit 75), and
+  # verify that without -f both installers serialize cleanly with zero overlap.
   cat > "$tmp/bin/elan" <<'STUB'
 #!/bin/sh
 set -eu
@@ -47,17 +48,28 @@ case $2 in
     touch "$HOME/$ORDER"
     if [ "$ORDER" = first ]; then
       # Confirm the shell still holds the kernel flock on .install-lock after perl exited.
-      if /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "<", $ARGV[0]) or die "$!\n"; exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 75);' "$LEAP_HOME/.install-lock"; then
-        echo "first installer did not hold .install-lock during elan uninstall" >&2
-        exit 1
+      # install.sh ignores elan uninstall's exit status, so record a positive marker only on
+      # the exact lock-contention exit code (75) rather than relying on `exit 1`.
+      rc=0
+      /usr/bin/perl -MFcntl=:flock -MErrno -e 'open(my $fh, "<", $ARGV[0]) or exit 2; exit(0) if flock($fh, LOCK_EX | LOCK_NB); exit(($!{EWOULDBLOCK} || $!{EAGAIN}) ? 75 : 3);' "$LEAP_HOME/.install-lock" || rc=$?
+      if [ "$rc" = 75 ]; then
+        touch "$HOME/first-lock-held"
+      else
+        echo "unexpected perl flock probe exit code: $rc" > "$HOME/lock-probe-err"
       fi
       i=0
       while [ ! -e "$HOME/second-started" ] && [ "$i" -lt 200 ]; do
         sleep 0.05
         i=$((i + 1))
       done
-      # Give the second installer time to reach the lock and block.
+      if [ -e "$HOME/second-started" ]; then
+        touch "$HOME/first-reached-rendezvous"
+      fi
+      # Give the second installer time to reach the lock and block; it must not enter elan yet.
       sleep 0.4
+      if [ -e "$HOME/second" ]; then
+        touch "$HOME/overlap-detected"
+      fi
     fi
     ;;
   link) ln -s "$4" "$HOME/elan-link" ;;
@@ -77,10 +89,16 @@ STUB
   status=0
   wait "$first" || status=1
   wait "$second" || status=1
-  if [ "$status" != 0 ] || [ "$(readlink "$HOME/elan-link")" != "$LEAP_HOME/front" ] ||
+  if [ "$status" != 0 ] ||
+     [ ! -e "$HOME/first-lock-held" ] ||
+     [ ! -e "$HOME/first-reached-rendezvous" ] ||
+     [ ! -e "$HOME/second" ] ||
+     [ -e "$HOME/overlap-detected" ] ||
+     [ "$(readlink "$HOME/elan-link")" != "$LEAP_HOME/front" ] ||
      [ "$(basename "$(readlink "$LEAP_HOME/current")")" != "$new" ]; then
     cat "$tmp/first.log" "$tmp/second.log" >&2
-    echo "concurrent installers did not both finish with the newer line selected" >&2
+    [ -e "$HOME/lock-probe-err" ] && cat "$HOME/lock-probe-err" >&2
+    echo "concurrent installers failed lock/rendezvous/serialization check" >&2
     failed=1
   fi
   exit "$failed"

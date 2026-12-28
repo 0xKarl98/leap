@@ -10,15 +10,33 @@ cd "$(dirname "$0")/../.."
 real_path() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 release=$(real_path "$1") input=$2 out=$(real_path "$3") script=$4
 shift 4
-if ! id ci > /dev/null 2>&1; then
-  sudo dscl . -create /Users/ci
-  sudo dscl . -create /Users/ci UserShell /bin/bash
-  sudo dscl . -create /Users/ci RealName "CI"
-  sudo dscl . -create /Users/ci UniqueID 599
-  sudo dscl . -create /Users/ci PrimaryGroupID 20
-  sudo dscl . -create /Users/ci NFSHomeDirectory /Users/ci
+if id ci > /dev/null 2>&1; then
+  echo "release/macos/unprivileged.sh: refusing existing user 'ci'" >&2
+  exit 1
 fi
-sudo rm -rf /Users/ci /opt/leap
+if sudo test -e /Users/ci; then
+  echo "release/macos/unprivileged.sh: refusing existing /Users/ci" >&2
+  exit 1
+fi
+used_uids=$(dscl . -list /Users UniqueID | awk '{print $2}')
+ci_uid=
+for candidate in $(seq 599 699); do
+  if ! printf '%s\n' "$used_uids" | grep -qx "$candidate"; then
+    ci_uid=$candidate
+    break
+  fi
+done
+if [ -z "$ci_uid" ]; then
+  echo "release/macos/unprivileged.sh: no unused UID in 599..699" >&2
+  exit 1
+fi
+sudo dscl . -create /Users/ci
+sudo dscl . -create /Users/ci UserShell /bin/bash
+sudo dscl . -create /Users/ci RealName "CI"
+sudo dscl . -create /Users/ci UniqueID "$ci_uid"
+sudo dscl . -create /Users/ci PrimaryGroupID 20
+sudo dscl . -create /Users/ci NFSHomeDirectory /Users/ci
+sudo rm -rf /opt/leap
 sudo mkdir -p /Users/ci /opt/leap
 sudo chown ci:staff /Users/ci
 sudo chmod 700 /Users/ci
