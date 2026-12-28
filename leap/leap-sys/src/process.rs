@@ -781,8 +781,8 @@ static ATEXIT_INSTALLED: Once = Once::new();
 /// Run any directory removals registered with [`remove_dir_at_exit`] now, draining the list so a
 /// later `atexit` run or repeated call does not remove them twice.
 pub fn run_registered_dir_cleanups() {
-    let dirs = std::mem::take(&mut *ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()));
-    for dir in dirs {
+    // Held during the removals: [`forget_dir_at_exit`] returns once its directory is removed.
+    for dir in ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -791,9 +791,12 @@ extern "C" fn remove_registered_dirs() {
     run_registered_dir_cleanups();
 }
 
-/// Take back [`remove_dir_at_exit`] of `dir`, which is removed.
-pub fn forget_dir_at_exit(dir: &std::path::Path) {
-    ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
+/// Take back [`remove_dir_at_exit`] of `dir`, for the caller to remove it: false when the exit has removed it.
+pub fn forget_dir_at_exit(dir: &std::path::Path) -> bool {
+    let mut dirs = ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = dirs.len();
+    dirs.retain(|d| d != dir);
+    dirs.len() < before
 }
 
 /// Register `dir` to be removed recursively when the process exits normally (`atexit`).
@@ -1268,9 +1271,9 @@ mod tests {
         assert!(dir.exists());
         // Nor one that was taken back.
         remove_dir_at_exit(dir.clone());
-        forget_dir_at_exit(&dir);
+        assert!(forget_dir_at_exit(&dir));
         run_registered_dir_cleanups();
-        assert!(dir.exists());
+        assert!(dir.exists() && !forget_dir_at_exit(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
