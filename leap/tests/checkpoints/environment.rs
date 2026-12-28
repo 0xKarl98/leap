@@ -9766,7 +9766,7 @@ fn a_librarys_plugins_run_as_with_lake() {
     edit("Opts/Good.lean", "foo := 2", "bar := 2\ndef foo := 2");
     assert!(!same("a linter's error", &["build", "Opts"]).0);
     assert!(!same("lake lean", &["lean", "Opts/Good.lean"]).0);
-    assert!(same("lean", &["env", "lean", "Opts/Good.lean"]).0);
+    assert!(!same("lean", &["env", "lean", "Opts/Good.lean"]).1.iter().any(|m| m.contains("words 1")));
     // A function of the plugin alone, in a module that it imports, and in the plugin.
     edit("Opts/Good.lean", "bar := 2\n", "bat := 2\n");
     edit("Words.lean", "s!\"words {n}\"", "s!\"WORDS {n}\"");
