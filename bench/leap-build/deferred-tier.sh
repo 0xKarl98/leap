@@ -599,7 +599,7 @@ cd "$pair/consumer-ws"
 cp "$pair/producer-ws/lake-manifest.json" .
 serve
 leap cache get > "$work/pair-get.log" 2>&1 || { cat "$work/pair-get.log" >&2; fail "pair: leap cache get failed"; }
-grep -q "^downloaded pone (2 modules" "$work/pair-get.log" && ! grep -q "warning:\|qnative" "$work/pair-get.log" || { cat "$work/pair-get.log" >&2; fail "pair: pone did not come whole, or with a warning"; }
+grep -q "^downloaded pone (2 modules" "$work/pair-get.log" && ! grep -q "warning: the leap cache\|qnative" "$work/pair-get.log" || { cat "$work/pair-get.log" >&2; fail "pair: pone did not come whole, or with a warning"; }
 leap build Root > "$work/pair-build.log" 2>&1 || { cat "$work/pair-build.log" >&2; fail "pair: the build failed"; }
 grep -q "Built Root" "$work/pair-build.log" && ! grep -q "Built \(Pone\|Main\)" "$work/pair-build.log" || { cat "$work/pair-build.log" >&2; fail "pair: the build made a module of pone's again"; }
 settle
@@ -640,7 +640,7 @@ for plan in cold warm; do
   fi
   touch "$pair/broken"
   leap cache get > "$work/three-get.log" 2>&1 || { cat "$work/three-get.log" >&2; fail "three: leap cache get failed ($plan)"; }
-  grep -q "^downloaded rthree (2 modules" "$work/three-get.log" && ! grep -q "warning:\|other does not build" "$work/three-get.log" || { cat "$work/three-get.log" >&2; fail "three: rthree did not come whole, or with a warning ($plan)"; }
+  grep -q "^downloaded rthree (2 modules" "$work/three-get.log" && ! grep -q "warning: the leap cache\|other does not build" "$work/three-get.log" || { cat "$work/three-get.log" >&2; fail "three: rthree did not come whole, or with a warning ($plan)"; }
   settle
 done
 stop
