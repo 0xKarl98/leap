@@ -69,9 +69,10 @@ Options:
   -h, --help       Show this help text
 
 Note: checking is performed by Leap's kernel, not Lean's C++ kernel. Plain `leanchecker MODULE`
-checks targets and trusts the proofs of imported theorems (treating omitted imported theorems
-as axioms, as stock leanchecker does); use `--fresh` or `leap check` to check every declaration,
-proof, and axiom from scratch. File decoding runs in a separate process apart from the kernel.";
+checks targets and trusts the proofs of imported theorems, as stock leanchecker does (Leap
+checks imported definitions, inductives, and theorem statements while declaring omitted imported
+theorems as axioms); use `--fresh` or `leap check` to check every declaration, proof, and axiom
+from scratch. File decoding runs in a separate process apart from the kernel.";
 
 /// Entry point when invoked as `leanchecker`.
 pub fn main(args: &[String]) -> i32 {
