@@ -180,7 +180,7 @@ fn tail_shim_def(words: usize) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "define linkonce_odr dso_local hidden i64 @leap.exe.tshim.{words}(ptr %f{params}) noinline nounwind uwtable {{\n  %r = notail call tailcc i64 %f({args})\n  ret i64 %r\n}}\n"
+        "define linkonce_odr dso_local hidden i64 @leap.exe.tshim.{words}(ptr %f{params}) noinline nounwind uwtable \"probe-stack\"=\"inline-asm\" {{\n  %r = notail call tailcc i64 %f({args})\n  ret i64 %r\n}}\n"
     )
 }
 
@@ -1284,7 +1284,7 @@ fn emit_public_c_wrapper(
 
     let mut call_args: Vec<String> = vec!["i64 1".to_owned(); n];
     if boxed_wide {
-        let _ = writeln!(body_out, "define dso_local {ret_decl} @{c_sym_name}(ptr %_args) nounwind uwtable {{");
+        let _ = writeln!(body_out, "define dso_local {ret_decl} @{c_sym_name}(ptr %_args) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
         for (ci, (pi, _)) in c_ps.iter().enumerate() {
             let _ = writeln!(body_out, "  %ap{ci} = getelementptr i64, ptr %_args, i64 {ci}");
             let _ = writeln!(body_out, "  %a{ci} = load i64, ptr %ap{ci}");
@@ -1297,7 +1297,7 @@ fn emit_public_c_wrapper(
             .map(|(ci, (_, ty))| format!("{} %ca{ci}", c_abi_param_ty(ty)))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(body_out, "define dso_local {ret_decl} @{c_sym_name}({cparams}) nounwind uwtable {{");
+        let _ = writeln!(body_out, "define dso_local {ret_decl} @{c_sym_name}({cparams}) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
         for (ci, (pi, ty)) in c_ps.iter().enumerate() {
             let w = match ty {
                 Ty::U8 | Ty::U16 | Ty::U32 => {
@@ -1627,7 +1627,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         let rty = exe_fn_ret_ty(nparams, &head.ret);
         let _ = writeln!(
             body_out,
-            "define {linkage}{cc}{rty} {sym}({}) {noinline}nounwind uwtable {{\nentry:",
+            "define {linkage}{cc}{rty} {sym}({}) {noinline}nounwind uwtable \"probe-stack\"=\"inline-asm\" {{\nentry:",
             params.join(", ")
         );
         for v in 0..code.nvars {
@@ -1648,7 +1648,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
             let mang = fname.mangle("");
             let ct = c_abi_ty(&head.ret);
             let ret_decl = c_abi_ret_ty(&head.ret);
-            let _ = writeln!(body_out, "define internal {ret_decl} @closed.{mang}.init() nounwind uwtable {{");
+            let _ = writeln!(body_out, "define internal {ret_decl} @closed.{mang}.init() nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
             let _ = writeln!(body_out, "  %r = call i64 {sym}()");
             match head.ret {
                 Ty::U8 | Ty::U16 | Ty::U32 => {
@@ -1708,9 +1708,9 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
                     .map(|i| format!("i64 %a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) nounwind uwtable {{");
+                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
             } else {
-                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) nounwind uwtable {{");
+                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
                 for i in 0..arity {
                     let _ = writeln!(body_out, "  %p{i} = getelementptr i64, ptr %args, i64 {i}");
                     let _ = writeln!(body_out, "  %a{i} = load i64, ptr %p{i}");
@@ -1766,12 +1766,12 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
                     .map(|i| format!("i64 %a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) nounwind uwtable {{\nentry:");
+                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{\nentry:");
                 for i in 0..arity {
                     vs.push(format!("%a{i}"));
                 }
             } else {
-                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) nounwind uwtable {{\nentry:");
+                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{\nentry:");
                 for i in 0..arity {
                     let _ = writeln!(body_out, "  %p{i} = getelementptr i64, ptr %args, i64 {i}");
                     let _ = writeln!(body_out, "  %a{i} = load i64, ptr %p{i}");
@@ -1854,7 +1854,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         };
         let guard_sym = format!("@_G_{phase_tag}_{}", info.module_name.mangle(""));
         let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
-        let _ = writeln!(body_out, "define dso_local i64 {init_sym}(i8 zeroext %builtin) nounwind uwtable {{");
+        let _ = writeln!(body_out, "define dso_local i64 {init_sym}(i8 zeroext %builtin) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
         let _ = writeln!(body_out, "entry:");
         let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
         let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
@@ -2085,7 +2085,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         let ct_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::Comptime);
         let guard_sym = format!("@_G_all_{}", info.module_name.mangle(""));
         let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
-        let _ = writeln!(body_out, "define dso_local i64 {all_sym}(i8 zeroext %builtin) nounwind uwtable {{");
+        let _ = writeln!(body_out, "define dso_local i64 {all_sym}(i8 zeroext %builtin) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
         let _ = writeln!(body_out, "entry:");
         let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
         let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
@@ -2149,7 +2149,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
             m.extern_public_c_decls.insert(main_c.clone());
         }
         // `run_main(int argc, char **argv)`
-        let _ = writeln!(body_out, "define internal i64 @run_main(i32 %argc, ptr %argv) nounwind uwtable {{");
+        let _ = writeln!(body_out, "define internal i64 @run_main(i32 %argc, ptr %argv) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
         let _ = writeln!(body_out, "entry:");
         if arity == 2 {
             // Build `List String` in reverse from `argv[argc - 1]` down to `argv[1]`.
@@ -2183,7 +2183,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         }
 
         // `int main(int argc, char **argv)`
-        let _ = writeln!(body_out, "define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable {{");
+        let _ = writeln!(body_out, "define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable \"probe-stack\"=\"inline-asm\" {{");
         let _ = writeln!(body_out, "entry:");
         let _ = writeln!(body_out, "  %argv1 = call ptr @lean_setup_args(i32 %argc, ptr %argv)");
         let _ = writeln!(body_out, "  %res0 = call i64 {root_init}(i8 zeroext 1)");
@@ -2353,7 +2353,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         let _ = writeln!(out, "@nat.val.{id} = private global i64 0, align 8");
         let _ = writeln!(
             out,
-            "define internal i64 @nat.init.{id}() nounwind uwtable {{\n  %r = call i64 @lean_cstr_to_nat(ptr @nat.str.{id})\n  ret i64 %r\n}}"
+            "define internal i64 @nat.init.{id}() nounwind uwtable \"probe-stack\"=\"inline-asm\" {{\n  %r = call i64 @lean_cstr_to_nat(ptr @nat.str.{id})\n  ret i64 %r\n}}"
         );
     }
     // Static persistent 0-capture `lean_closure_object`s (`m_rc = 0, m_cs_sz = 24, m_tag = 245, fixed = 0`).
@@ -3067,7 +3067,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) nounwind
     let _ = write!(
         s,
         r#"
-define internal void @lean_inc_ref(i64 %o, i32 %n) alwaysinline nounwind {{
+define internal void @lean_inc_ref(i64 %o, i32 %n) alwaysinline nounwind "probe-stack"="inline-asm" {{
   %p = inttoptr i64 %o to ptr
   %rc = load i32, ptr %p, align 4
   %st = icmp sgt i32 %rc, 0
@@ -3086,7 +3086,7 @@ done:
   ret void
 }}
 
-define internal void @lean_inc(i64 %o, i32 %n) alwaysinline nounwind {{
+define internal void @lean_inc(i64 %o, i32 %n) alwaysinline nounwind "probe-stack"="inline-asm" {{
   %s = and i64 %o, 1
   %c = icmp ne i64 %s, 0
   br i1 %c, label %done, label %obj
@@ -3097,7 +3097,7 @@ done:
   ret void
 }}
 
-define internal void @lean_dec_ref(i64 %o) alwaysinline nounwind uwtable {{
+define internal void @lean_dec_ref(i64 %o) alwaysinline nounwind uwtable "probe-stack"="inline-asm" {{
   %p = inttoptr i64 %o to ptr
   %rc = load i32, ptr %p, align 4
   %many = icmp sgt i32 %rc, 1
@@ -3116,7 +3116,7 @@ done:
   ret void
 }}
 
-define internal void @lean_dec(i64 %o) alwaysinline nounwind uwtable {{
+define internal void @lean_dec(i64 %o) alwaysinline nounwind uwtable "probe-stack"="inline-asm" {{
   %s = and i64 %o, 1
   %c = icmp ne i64 %s, 0
   br i1 %c, label %done, label %obj
@@ -3144,8 +3144,14 @@ mod tests {
         assert!(ir.contains("declare void @lean_dec_ref_cold(ptr) cold nounwind\n"));
         assert!(ir.contains(&format!("icmp ugt i32 %rc, {LEAN_RC_STICKY_I32}")));
         assert!(ir.contains("atomicrmw sub ptr %p, i32 %n monotonic, align 4"));
-        // Lean-generated functions and runtime helpers match stock `leanc` C mode (`nounwind uwtable`).
-        assert!(ir.contains("define internal void @lean_dec(i64 %o) alwaysinline nounwind uwtable"));
+        // Lean-generated functions and runtime helpers match stock `leanc` C mode (`nounwind uwtable` + stack probes).
+        assert!(ir.contains("define internal void @lean_dec(i64 %o) alwaysinline nounwind uwtable \"probe-stack\"=\"inline-asm\""));
+        for line in ir.lines().filter(|l| l.starts_with("define ")) {
+            assert!(
+                line.contains("\"probe-stack\"=\"inline-asm\""),
+                "missing stack probe attribute on: {line}"
+            );
+        }
         assert!(ir.contains("declare i64 @lean_apply_1(i64, i64) nounwind\n"));
         assert!(ir.contains("declare i64 @lean_apply_16("));
         assert!(ir.contains("declare i64 @lean_apply_n(i64, i32, ptr nocapture readonly) nounwind\n"));

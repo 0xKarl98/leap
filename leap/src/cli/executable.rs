@@ -594,11 +594,15 @@ fn module_rel_path_with_ext(name: &str, ext: &str) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn is_standard_leanc_arg(arg: &str) -> bool {
-    matches!(arg, "-O3" | "-O2" | "-O1" | "-DNDEBUG" | "-fPIC" | "-fPIE")
+    matches!(arg, "-O3" | "-DNDEBUG" | "-fPIC" | "-fPIE")
 }
 
 /// Whether an executable root on Linux can be built via the direct `Lean.IR -> LLVM IR -> .o`
 /// path directly from checked `.oleap` artifacts, without emitting C during elaboration.
+///
+/// Only release-mode modules compiled with `-DNDEBUG` and standard flags (`-O3`, `-DNDEBUG`,
+/// `-fPIC`, `-fPIE`) use this path; modules with `-O1`/`-O2`/`-O0`/`-g`, without `-DNDEBUG`
+/// (where stock keeps `lean.h` assertions), or with custom C flags stay on the C route.
 #[cfg(target_os = "linux")]
 fn root_can_use_direct_llvm(plan: &Plan, exes: &[&Exe], root: &str, needed: &rustc_hash::FxHashSet<&str>) -> bool {
     if std::env::var_os("LEAN_CC").is_some() {
@@ -628,21 +632,63 @@ fn root_can_use_direct_llvm(plan: &Plan, exes: &[&Exe], root: &str, needed: &rus
                 };
                 *s
             };
+            let mut has_ndebug = false;
+            let all_standard = spec
+                .weak_leanc_args
+                .iter()
+                .chain(&spec.leanc_args)
+                .all(|a| {
+                    if a == "-DNDEBUG" {
+                        has_ndebug = true;
+                    }
+                    is_standard_leanc_arg(a)
+                });
             if spec.backend_llvm
                 || spec.custom_native_facet.is_some()
                 || spec.has_link_inputs
                 || spec.pkg_bootstrap
-                || !spec
-                    .weak_leanc_args
-                    .iter()
-                    .chain(&spec.leanc_args)
-                    .all(|a| is_standard_leanc_arg(a))
+                || !all_standard
+                || !has_ndebug
             {
                 return false;
             }
         }
     }
     found_exe
+}
+
+/// Hash the transitive world state visible to `module_name` from `direct`. Every direct import
+/// must either already appear in `mod_world_hash` (in topological order) or belong to the base
+/// toolchain set (`base_modules`, covered by `base_key`); an unknown or out-of-order import fails
+/// explicitly instead of being silently omitted from the object cache key.
+#[cfg(target_os = "linux")]
+fn compute_import_world_hash(
+    base_key: &Hash,
+    module_name: &str,
+    direct: &[crate::artifact::DirectImport],
+    mod_world_hash: &FxHashMap<&str, Hash>,
+    base_modules: &rustc_hash::FxHashSet<&str>,
+) -> Result<Hash, String> {
+    let mut ih = blake3::Hasher::new();
+    ih.update(base_key);
+    ih.update(&(direct.len() as u64).to_le_bytes());
+    for imp in direct {
+        ih.update(&(imp.module.len() as u64).to_le_bytes())
+            .update(imp.module.as_bytes());
+        ih.update(&[u8::from(imp.meta), u8::from(imp.public), u8::from(imp.all)]);
+        if let Some(h) = mod_world_hash.get(imp.module.as_str()) {
+            ih.update(&[1u8]);
+            ih.update(h);
+        } else if base_modules.contains(imp.module.as_str()) {
+            ih.update(&[0u8]);
+        } else {
+            return Err(format!(
+                "import {} of {} missing from topological world order",
+                imp.module, module_name
+            ));
+        }
+    }
+    Ok(ih.finalize().into())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1707,6 +1753,13 @@ impl Programs {
             }
         });
 
+        let base_manifest = crate::build::deps::SetManifest::load(&ws.base);
+        let base_modules: rustc_hash::FxHashSet<&str> = base_manifest
+            .modules
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+
         // Topological order: dependencies (`needed[1..]`) before root (`needed[0]`).
         let mut topo_indices: Vec<usize> = (1..tasks.len()).collect();
         if !tasks.is_empty() {
@@ -1724,19 +1777,14 @@ impl Programs {
                 .take()
                 .expect("delta computed")
                 .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
-            // Hash the world state visible to module `idx` from its transitive imports.
-            let mut ih = blake3::Hasher::new();
-            ih.update(&self.base_key);
-            ih.update(&(direct.len() as u64).to_le_bytes());
-            for imp in &direct {
-                ih.update(&(imp.module.len() as u64).to_le_bytes())
-                    .update(imp.module.as_bytes());
-                ih.update(&[u8::from(imp.meta), u8::from(imp.public), u8::from(imp.all)]);
-                if let Some(h) = mod_world_hash.get(imp.module.as_str()) {
-                    ih.update(h);
-                }
-            }
-            let import_world_hash: Hash = ih.finalize().into();
+            let import_world_hash = compute_import_world_hash(
+                &self.base_key,
+                tasks[idx].name,
+                &direct,
+                &mod_world_hash,
+                &base_modules,
+            )
+            .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
 
             let mut mh = blake3::Hasher::new();
             mh.update(&delta_hash);
@@ -2396,5 +2444,114 @@ mod tests {
             ),
             "dependencies mathlib, Qq, aesop (+2 more) are cached without C output"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compute_import_world_hash_rejects_missing_and_separates_base() {
+        let base_key: Hash = [0x11; 32];
+        let dep_hash: Hash = [0x22; 32];
+        let mut mod_hashes: FxHashMap<&str, Hash> = FxHashMap::default();
+        mod_hashes.insert("Dep", dep_hash);
+        let base_modules: rustc_hash::FxHashSet<&str> = ["Init.Prelude"].into_iter().collect();
+
+        let imp = |name: &str| crate::artifact::DirectImport {
+            module: name.into(),
+            public: true,
+            all: false,
+            meta: false,
+        };
+
+        let ok_base = compute_import_world_hash(&base_key, "Main", &[imp("Init.Prelude")], &mod_hashes, &base_modules)
+            .expect("base-set import should succeed");
+        let ok_dep = compute_import_world_hash(&base_key, "Main", &[imp("Dep")], &mod_hashes, &base_modules)
+            .expect("known workspace import should succeed");
+        assert_ne!(ok_base, ok_dep);
+
+        let err = compute_import_world_hash(&base_key, "Main", &[imp("OutOfOrder")], &mod_hashes, &base_modules)
+            .expect_err("unknown or out-of-order import must fail");
+        assert!(err.contains("OutOfOrder"), "unexpected error: {err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_can_use_direct_llvm_checks_flags_and_ndebug() {
+        let mk_plan_and_exe = |leanc_args: &[&str]| {
+            let spec = NativeCompileSpec {
+                weak_leanc_args: Vec::new(),
+                leanc_args: leanc_args.iter().map(|s| (*s).to_owned()).collect(),
+                backend_llvm: false,
+                custom_native_facet: None,
+                has_link_inputs: false,
+                pkg_bootstrap: false,
+            };
+            let exe = Exe {
+                root: "Main".into(),
+                file: PathBuf::from(".lake/build/bin/app"),
+                link: Some(ExeLinkSpec {
+                    support_interpreter: false,
+                    shared_lean: false,
+                    exe_only_link_args: Vec::new(),
+                    weak_link_args: Vec::new(),
+                    link_args: Vec::new(),
+                    has_extern_libs: false,
+                    root_native: spec.clone(),
+                }),
+            };
+            let plan = Plan {
+                root: Some("app".into()),
+                targets: Vec::new(),
+                modules: vec![crate::build::plan::Module {
+                    name: "Main".into(),
+                    file: PathBuf::from("Main.lean"),
+                    package: Some("app".into()),
+                    module: false,
+                    imports: Vec::new(),
+                    settings: serde_json::value::RawValue::from_string("[]".into()).unwrap(),
+                    precompile: false,
+                    warnings: Vec::new(),
+                    olean: None,
+                    lean_args: Vec::new(),
+                    weak_lean_args: Vec::new(),
+                    server_options: None,
+                    skip_stock_olean: false,
+                    olean_as_is: None,
+                    untraced_olean: false,
+                    cli_defines: Vec::new(),
+                    raw_lean: false,
+                    by_src_owner: false,
+                    native: Some(spec),
+                }],
+                env: Vec::new(),
+                natives: Vec::new(),
+                leap_only: false,
+                olean_only: false,
+                custom_targets: Vec::new(),
+                elab_only_targets: Vec::new(),
+                native_files: None,
+                root_lean_options: None,
+                root_lean_args: Vec::new(),
+                more_global_server_args: Vec::new(),
+                root_server_options: None,
+                git_checkouts: Vec::new(),
+                lean_version: "4.37.0".into(),
+                workspace: Default::default(),
+                source_hash: None,
+            };
+            (plan, exe)
+        };
+        let needed: rustc_hash::FxHashSet<&str> = ["Main"].into_iter().collect();
+
+        let (p, e) = mk_plan_and_exe(&["-O3", "-DNDEBUG"]);
+        assert!(root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
+
+        let (p, e) = mk_plan_and_exe(&["-O2", "-DNDEBUG"]);
+        assert!(!root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
+
+        let (p, e) = mk_plan_and_exe(&["-O1", "-DNDEBUG"]);
+        assert!(!root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
+
+        let (p, e) = mk_plan_and_exe(&["-O3"]);
+        assert!(!root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
     }
 }

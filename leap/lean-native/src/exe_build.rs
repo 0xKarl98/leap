@@ -21,6 +21,10 @@ const EXE_LLC: &[&str] = &[
     "-filetype=obj",
 ];
 
+// Floating-point contraction stays off to match stock `LEANC_EXTRA_FLAGS` (`-ffp-contract=off`):
+// emitted IR uses plain `fmul`/`fadd` without the `contract` fast-math flag (which x86-64 honors
+// directly; passing `-fp-contract` on x86-64 only emits an llc warning), and aarch64 pins
+// `-fp-contract=off` explicitly in `EXE_LLC`.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 const EXE_OPT: &[&str] = &["-O3", "-mtriple=aarch64-unknown-linux-gnu", "-mcpu=generic"];
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -29,6 +33,7 @@ const EXE_LLC: &[&str] = &[
     "-mtriple=aarch64-unknown-linux-gnu",
     "-mcpu=generic",
     "-relocation-model=pic",
+    "-fp-contract=off",
     "-function-sections",
     "-data-sections",
     "-filetype=obj",
