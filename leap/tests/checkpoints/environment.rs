@@ -1937,7 +1937,7 @@ fn a_files_commands_see_lakes_environment() {
         ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), ("lakefile.toml", "name = \"p\"\n[[lean_lib]]\nname = \"A\"\n"), ("A.lean", "def a := 1\n"),
         ("Env.lean", "import A\ndef main : IO Unit := do\n  for name in [\"LEAN_PATH\", \"LEAN_SRC_PATH\", \"LEAN_SYSROOT\", \"ELAN_TOOLCHAIN\", \"LAKE_NO_CACHE\"] do\n    \
             IO.println s!\"{name}={← IO.getEnv name}\"\n#eval main\n"),
-        ("setup.json", "{\"name\": \"Env\", \"options\": {}}"),
+        ("setup.json", "{\"name\": \"Env\", \"isModule\": false, \"importArts\": {}, \"dynlibs\": [], \"plugins\": [], \"options\": {}}"),
     ] {
         fs::write(dir.join(file), text).unwrap();
     }

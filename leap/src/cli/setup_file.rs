@@ -859,7 +859,7 @@ pub(super) fn run_lean_with_setup(args: &LeanShimInvocation, lake_env: &[(String
         .chain(ordered_extra.iter().map(|(n, _)| n.as_str()))
         .collect();
     let fallback_modules = if imports.iter().any(|imp| !available.contains(imp.module.as_str())) {
-        let search_path = super::plan_olean_search_path(None, None);
+        let search_path = super::olean_search_path(Some(lake_env), None);
         match resolve_lean_path_fallback_oleans(&imports, &available, &search_path) {
             Ok(mods) => mods,
             Err(FallbackError::Missing(missing)) => {
