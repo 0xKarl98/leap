@@ -659,14 +659,19 @@ pub(crate) enum RootOpener {
         expected_pid: u32,
         cancel: Option<std::sync::Arc<std::io::PipeWriter>>,
     },
+    Failed(String),
 }
 
 impl RootOpener {
     fn open(&self) -> Result<BuildKernel, String> {
         use std::os::fd::AsFd;
+        if let Self::Failed(err) = self {
+            return Err(err.clone());
+        }
         let (client_end, worker_end) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| format!("kernel root socketpair: {e}"))?;
         match self {
+            Self::Failed(_) => unreachable!(),
             Self::Ctrl { ctrl, expected_pid, cancel } => {
                 let mut stream = ctrl.lock().unwrap();
                 leap_sys::process::send_fd(&stream, &[CTRL_OPEN_ROOT], worker_end.as_fd())
@@ -1000,7 +1005,7 @@ impl BuildKernel {
     /// control socketpair) and forked lane sessions (over their session socketpair via `Request::OpenRoot`).
     pub fn open_root_session(&mut self) -> Result<Self, String> {
         match self {
-            Self::Background(_) => match self.root_opener()? {
+            Self::Background(_) => match self.root_opener() {
                 Some(opener) => opener.open(),
                 None => Err("kernel connection cannot open a root session".into()),
             },
@@ -2430,28 +2435,34 @@ impl BuildKernel {
     /// Borrow a lazy capability to open a read-only import-root session on `self`'s kernel worker without
     /// spawning a new process or using any socket namespace. For forked lane sessions (no `ctrl` socket),
     /// flushes any pending requests first so the session stream is aligned on a message boundary if a root
-    /// later opens while `self` is parked in `RealizationRoots::waiting`. Propagates flush/clone errors
-    /// instead of silently falling back to a fresh worker process.
-    pub(crate) fn root_opener(&mut self) -> Result<Option<RootOpener>, String> {
-        let Self::Background(slot) = self else { return Ok(None) };
-        let Some(w) = slot.worker.get_mut() else { return Ok(None) };
+    /// later opens while `self` is parked in `RealizationRoots::waiting`. Preparation failures are preserved
+    /// in `RootOpener::Failed` and raised on first actual kernel use rather than silently starting a fresh
+    /// worker process.
+    pub(crate) fn root_opener(&mut self) -> Option<RootOpener> {
+        let Self::Background(slot) = self else { return None };
+        let w = slot.worker.get_mut()?;
         if let Some(ctrl) = w.ctrl.clone() {
-            return Ok(Some(RootOpener::Ctrl {
+            return Some(RootOpener::Ctrl {
                 ctrl,
                 expected_pid: w.endpoint.pid,
                 cancel: w.cancel_w.clone(),
-            }));
+            });
         }
         let Some(session_stream) = w.session_stream.as_ref() else {
-            return Err("kernel connection cannot open a root session".into());
+            return Some(RootOpener::Failed("kernel connection cannot open a root session".into()));
         };
-        let stream = session_stream.try_clone().map_err(|e| format!("kernel root clone: {e}"))?;
-        w.finish_pending()?;
-        Ok(Some(RootOpener::Session {
+        let stream = match session_stream.try_clone() {
+            Ok(s) => s,
+            Err(e) => return Some(RootOpener::Failed(format!("kernel root clone: {e}"))),
+        };
+        if let Err(e) = w.finish_pending() {
+            return Some(RootOpener::Failed(e));
+        }
+        Some(RootOpener::Session {
             stream: std::sync::Arc::new(stream),
             expected_pid: w.endpoint.pid,
             cancel: w.cancel_w.clone(),
-        }))
+        })
     }
 
     fn into_open_worker(self) -> Worker {
@@ -8868,7 +8879,7 @@ mod tests {
         drop(unused);
 
         let mut parent = BuildKernel::start().unwrap();
-        let mut kernel = BuildKernel::import_root(parent.root_opener().unwrap(), &sources, 1, root.clone());
+        let mut kernel = BuildKernel::import_root(parent.root_opener(), &sources, 1, root.clone());
         let mut st = Store::empty();
         let ax = Const { name: st.names.of("first_use"), lparams: vec![], ty: st.prop(), kind: Kind::Axiom, unsafe_: false };
         let mut env = Env::new(Vec::new());
@@ -8879,16 +8890,36 @@ mod tests {
         assert!(!parent.declared(&st, ax.name));
         drop(kernel);
 
-        // Also exercise lazy `import_root` on a forked lane session (`RootOpener::Session`).
+        // Exercise lazy `import_root` on a forked lane session (`RootOpener::Session`), then run a follow-up
+        // check on the parent lane to confirm the shared session stream remains aligned.
         let (_, _, lane_stream) = parent.fork_async(1).unwrap();
         let mut lane = BuildKernel::from_stream(lane_stream, parent.worker_pid().unwrap(), None).unwrap();
-        let mut lane_root = BuildKernel::import_root(lane.root_opener().unwrap(), &sources, 2, root);
+        let mut lane_root = BuildKernel::import_root(lane.root_opener(), &sources, 2, root.clone());
         assert!(lane_root.is_unopened_root());
         lane_root.check(&st, &env, &[&ax]).unwrap();
         assert!(!lane_root.is_unopened_root());
         assert_eq!(lane_root.worker_pid(), parent.worker_pid());
         assert!(lane_root.declared(&st, ax.name));
         assert!(!lane.declared(&st, ax.name));
+        drop(lane_root);
+        let ax2 = Const { name: st.names.of("after_lane_root"), lparams: vec![], ty: st.prop(), kind: Kind::Axiom, unsafe_: false };
+        env.push(ax2.clone());
+        lane.check(&st, &env, &[&ax2]).unwrap();
+        assert!(lane.declared(&st, ax2.name));
+
+        // Preparation failure on a lost lane preserves the error in `RootOpener::Failed` (never silently falls
+        // back to `None` / `BuildKernel::start()`), stays lazy if unused, and fails on first open.
+        let (_, _, dead_stream) = parent.fork_async(1).unwrap();
+        let mut dead_lane = BuildKernel::from_stream(dead_stream, parent.worker_pid().unwrap(), None).unwrap();
+        if let BuildKernel::Background(slot) = &mut dead_lane {
+            slot.worker.get_mut().unwrap().session_stream = None;
+        }
+        let failed_opener = dead_lane.root_opener();
+        assert!(matches!(failed_opener, Some(RootOpener::Failed(_))));
+        assert!(failed_opener.as_ref().unwrap().open().is_err());
+        let unused_failed = BuildKernel::import_root(failed_opener, &sources, 3, root);
+        assert!(unused_failed.is_unopened_root());
+        drop(unused_failed);
     }
 
     #[test]
