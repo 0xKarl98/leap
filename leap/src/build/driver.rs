@@ -2153,11 +2153,20 @@ struct LoadedBaseSnapshot {
 }
 
 fn validate_visibility_line(line: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum VisComp {
-        Str(String),
-        Num(u64),
+    // The line is copied verbatim. Check each name component without owning its text.
+    struct VisComp;
+    impl serde::de::Visitor<'_> for VisComp {
+        type Value = Self;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or unsigned integer name component")
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> { Ok(Self) }
+        fn visit_u64<E>(self, _: u64) -> Result<Self, E> { Ok(Self) }
+    }
+    impl<'de> serde::Deserialize<'de> for VisComp {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Self)
+        }
     }
     #[derive(serde::Deserialize)]
     struct VisLine {
@@ -7418,6 +7427,19 @@ mod tests {
         f.build = None;
         f.stand_in = Some(Cause::Panic("stand-in failed".into()));
         assert!(!super::needs_dedicated_kernel(Some(&f), false, false, true));
+    }
+
+    #[test]
+    fn visibility_lines_require_string_or_unsigned_name_components() {
+        use super::validate_visibility_line;
+        assert!(validate_visibility_line(r#"{"module":false}"#));
+        assert!(validate_visibility_line(r#"{"module":true,"absent":[["α","\u0061",0]],"axioms":[[18446744073709551615]]}"#));
+        for component in ["-1", "1.5", "18446744073709551616", "true", "null", "[]", "{}"] {
+            for field in ["absent", "axioms"] {
+                let line = format!(r#"{{"module":true,"{field}":[["A",{component}]]}}"#);
+                assert!(!validate_visibility_line(&line), "{line}");
+            }
+        }
     }
 
     #[test]
