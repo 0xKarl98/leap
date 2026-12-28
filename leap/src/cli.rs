@@ -3418,27 +3418,37 @@ fn run_leap_lean(
         name
     };
 
-    // Whether `lean` misses one of its own modules, and then its error.
-    let misses_own = |base: &Path| raw_header.as_ref().and_then(|(_, imports)| missing_of_lean(base, imports, lake_env)).is_some_and(|message| {
+    // Lean's own modules that `lean` looks for elsewhere than in the toolchain.
+    let elsewhere = |base: &Path| raw_header.as_ref().and_then(|_| elsewhere_of_lean(base, lake_env));
+    let level = |is_module| crate::modules::OLeanLevel::of_file(is_module, is_in_server(defines));
+    let misses_own = |base: &Path, elsewhere: &crate::build::found::Elsewhere| {
+        let (is_module, imports) = raw_header.as_ref().expect("a file that `lean` checks");
+        let Some(message) = missing_of_lean(base, elsewhere, level(*is_module), imports) else { return false };
         let source = lean_source(&file_in_ws);
         let (line, col) = crate::build::plan::line_col(&source, crate::parse::module::raw_header_start_pos(&source));
         print_raw_lean_error(&lean_name, line, col, None, include_end_pos, json, &message);
         true
-    });
+    };
 
     if has_lakefile(&ws_abs) {
         let ws = Workspace::new(ws_abs.clone());
         ws.allow(ProjectWork::None);
-        if misses_own(&ws.base) { return 1; }
+        let elsewhere = elsewhere(&ws.base);
+        if elsewhere.as_ref().is_some_and(|elsewhere| misses_own(&ws.base, elsewhere)) { return 1; }
         if mode == LeanInvocationMode::RawLean {
             ws.headers.set(crate::build::plan::Headers::SourcesElseBuilds);
             if !has_manifest(&ws_abs) { ws.make_manifest(cfg); }
         }
         // The file over the builds of its imports that `lean` finds, whatever their sources are, else its error: when one of these is gone.
-        let over_builds = |is_module: bool, imports: &[crate::build::plan::Import]| match ws.over_builds(imports, false, cfg) {
+        let over_builds = |is_module: bool, imports: &[crate::build::plan::Import]| match ws.over_builds(imports, level(is_module), false, cfg) {
             Ok(set) => build_standalone_file(&set, &file_in_ws, &ws.dir, lean_file, is_module, imports, cfg, defines, dynlibs, mode, None, &[]),
             Err(error) => ws.report(&error, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg, json),
         };
+        // Which of Lean's own modules the imports need depends on what the project's import.
+        if elsewhere.is_some() && let Some((is_module, header)) = &raw_header {
+            let base = load_manifest(&ws.base);
+            if header.iter().any(|i| !base.names().any(|name| name == i.module)) { return over_builds(*is_module, header); }
+        }
         // Whether only the builds have what the file imports: a source is gone, or the workspace has a package or library no more.
         let has_gap = |plan: &Plan| mode == LeanInvocationMode::RawLean && (plan.modules.iter().any(|m| m.file.extension().is_some_and(|e| e == "olean"))
             || raw_header.as_ref().is_some_and(|(_, header)| ws.dropped_import(plan, &header.iter().map(|i| i.module.clone()).collect::<Vec<_>>()).is_some()));
@@ -3608,7 +3618,7 @@ fn run_leap_lean(
     let Some((is_module, imports)) = standalone_header(&file_lex) else { return 1; };
     let base = toolchain_set();
     use_toolchain(&base);
-    if misses_own(&base) { return 1; }
+    if elsewhere(&base).is_some_and(|elsewhere| misses_own(&base, &elsewhere)) { return 1; }
     let base_set = load_manifest(&base);
     let base_names: rustc_hash::FxHashSet<&str> = base_set.names().collect();
     if let Some(missing) = imports.iter().find(|i| !base_names.contains(i.module.as_str())) {
@@ -3628,16 +3638,23 @@ fn run_leap_lean(
     build_standalone_file(&base, &file_lex, &ws_lex, lean_file, is_module, &imports, cfg, defines, dynlibs, mode, None, &[])
 }
 
-/// The error of `lean` for the imports `imports` of a file when it doesn't find one of Lean's own modules, of the toolchain's set `base`,
-/// that they need: a directory before the toolchain's on the search path has something of its root. `lake_env` is what `lake env`
-/// changes in the environment.
-fn missing_of_lean(base: &Path, imports: &[crate::build::plan::Import], lake_env: &[(String, Option<String>)]) -> Option<String> {
-    use crate::build::found;
-    let search_path = olean_search_path(Some(lake_env), None);
-    let roots = found::roots_elsewhere(&search_path, |_| &[], &try_toolchain_prefix().ok()?.join("lib/lean"));
-    if roots.is_empty() { return None; }
-    let missing = found::first_missing_of(&load_set(base), &roots, imports.iter().map(|i| i.module.as_str()))?;
-    Some(crate::build::lsp_env::format_unknown_import(&missing, &search_path, None))
+/// The roots of Lean's own modules, of the toolchain's set `base`, that `lean` looks for in another directory: one before the toolchain's on
+/// the search path has something of them. `lake_env` is what `lake env` changes in the environment.
+fn elsewhere_of_lean(base: &Path, lake_env: &[(String, Option<String>)]) -> Option<crate::build::found::Elsewhere> {
+    let own = || load_manifest(base).names().map(str::to_owned).collect();
+    crate::build::found::Elsewhere::new(olean_search_path(Some(lake_env), None), |_| &[], &toolchain_libs(), own)
+}
+
+/// The error of `lean` for the imports `imports` of a file when it misses one of Lean's own modules, of the toolchain's set `base`, that
+/// those of them need that come before a project's.
+fn missing_of_lean(base: &Path, elsewhere: &crate::build::found::Elsewhere, level: crate::modules::OLeanLevel, imports: &[crate::build::plan::Import]) -> Option<String> {
+    let broken = elsewhere.walk(&load_set(base), level, crate::build::found::edges(imports), |_| None).err()?;
+    elsewhere.message(broken, |module| module)
+}
+
+/// Whether the options `-D` of a file are those of the language server (`Elab.inServer`).
+fn is_in_server(defines: &[(String, String)]) -> bool {
+    defines.iter().rev().find(|(name, _)| name == "Elab.inServer").is_some_and(|(_, value)| value == "true")
 }
 
 /// A set of a command's own ([`Workspace::own_set`]).
@@ -3673,6 +3690,8 @@ struct Over<'a> {
 enum NoBuilds {
     /// It does not find one.
     Missing(Box<MissingImport>),
+    /// It misses one of Lean's own modules, with this error.
+    Own(String),
     /// It finds this module's of leap over another one's of stock, which that was not built over. Leap has no such builds together.
     Apart(String),
     /// It finds stock's of this module, which leap has built since, and leap has that build no more.
@@ -9288,8 +9307,11 @@ impl Workspace {
 
     /// A set of the builds that `lean` finds of `imports`, which a file imports, and of all they import ([`Workspace::choose_builds`]). It is
     /// this command's own, and the workspace's is left as it is, which another command may replace meanwhile. With `is_run`, for a script,
-    /// it has every build of leap's that `lean` finds: the script can load a module by name.
-    fn over_builds(&self, imports: &[crate::build::plan::Import], is_run: bool, cfg: BuildCfg) -> Result<PathBuf, NoBuilds> {
+    /// it has every build of leap's that `lean` finds: the script can load a module by name. The import is at `level`.
+    fn over_builds(
+        &self, imports: &[crate::build::plan::Import], level: crate::modules::OLeanLevel, is_run: bool, cfg: BuildCfg,
+    ) -> Result<PathBuf, NoBuilds> {
+        use crate::build::{found, plan::Module};
         let toolchain = load_set(&self.base);
         let below: rustc_hash::FxHashSet<&str> = toolchain.names().collect();
         if !is_run && imports.iter().all(|i| below.contains(i.module.as_str())) { return Ok(self.base.clone()); }
@@ -9302,9 +9324,23 @@ impl Workspace {
             (found, set)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
-        let hidden = found.hidden_of_toolchain(&toolchain, &try_toolchain_prefix().unwrap_or_else(|e| fail(&e)).join("lib/lean"));
-        let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.contains(m.as_str())).collect();
-        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
+        let mut hidden = found.hidden_of_toolchain(&toolchain, &toolchain_libs());
+        let elsewhere = hidden.elsewhere.take();
+        let edges = found::edges(imports);
+        // `lean`'s import, as far as it is known what the project's modules import: also those of `planned`.
+        let walk = |planned: &rustc_hash::FxHashMap<String, Module>| elsewhere.as_ref().map(|elsewhere| elsewhere.walk(&toolchain, level, edges.clone(), |module| {
+            if found.has(module) { return set.as_ref()?.modules.iter().find(|m| m.header.module == module).map(|m| found::edges_of(&m.header)); }
+            if let Some(root) = found.waiting().iter().find(|root| root.module == module) { return root.planned.as_ref().map(|m| found::edges(&m.imports)); }
+            if let Some(olean) = found.stock(module).filter(|olean| is_stock_build(olean)) {
+                return crate::elab::lean_meta::stock_header(&olean).ok().map(|(_, imports)| found::edges(&imports));
+            }
+            planned.get(module).map(|m| found::edges(&m.imports))
+        }));
+        // What a file needs of Lean's modules depends on how it imports them.
+        if let Some(Ok(reached)) = walk(&Default::default()) { for module in &reached { hidden.modules.remove(module.as_str()); } }
+        let misses = |planned: &rustc_hash::FxHashMap<String, Module>| elsewhere.as_ref()?.message(walk(planned)?.err()?, |module| module);
+        let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.modules.contains(m.as_str())).collect();
+        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden.modules, &misses, cfg)?;
         // The part of the workspace's set, over which the others are.
         self.own_set();
         let part = self.own_set.borrow().as_ref().expect("a set of its own").dir.path().join("part");
@@ -9334,10 +9370,11 @@ impl Workspace {
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
     /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again. With `is_run`, also every other of
     /// leap's that is over none but such ones. The roots that wait for the kernel are built here, of the source they were
-    /// elaborated from. The toolchain's modules `hidden` are not found.
+    /// elaborated from. The toolchain's modules `hidden` are not found, or are over such ones: `misses` tells `lean`'s error for the file's
+    /// imports, with what is planned of them.
     #[allow(clippy::too_many_arguments)]
     fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
-        hidden: &crate::build::found::Hidden<'_>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
+        hidden: &rustc_hash::FxHashSet<&str>, misses: &dyn Fn(&rustc_hash::FxHashMap<String, crate::build::plan::Module>) -> Option<String>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
         type Map<K, V> = rustc_hash::FxHashMap<K, V>;
@@ -9400,7 +9437,7 @@ impl Workspace {
             if whole.contains(name.as_str()) { taken.insert(name); continue; }
             // `lean` looks for this one of Lean's own modules where it is not, and the set would have Lean's.
             if hidden.contains(name.as_str()) {
-                return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: hidden.first_missing(&name), plan: packages.clone() })));
+                match misses(&planned.modules) { Some(message) => return Err(NoBuilds::Own(message)), None => continue }
             }
             let has_leap = of_leap.contains_key(name.as_str());
             let waits = found.waiting().iter().find(|root| root.module == name);
@@ -9461,6 +9498,11 @@ impl Workspace {
     fn report(&self, error: &NoBuilds, file: &str, source: &str, hint: &str, cfg: BuildCfg, json: bool) -> i32 {
         match error {
             NoBuilds::Missing(missing) => self.unknown_import(missing, file, source, hint, cfg, json),
+            NoBuilds::Own(message) => {
+                let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
+                print_raw_lean_error(file, line, col, None, false, json, message);
+                1
+            }
             NoBuilds::Apart(_) | NoBuilds::Lost(_) | NoBuilds::Waits(_) => {
                 let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
                 let what = match error {
@@ -14223,7 +14265,10 @@ fn run_lean_script(
         Ok(header) => header,
         Err((pos, message)) => return error_at(pos, &message),
     };
-    if let Some(message) = missing_of_lean(&toolchain, &imports, lake_env) { return error_at(crate::parse::module::raw_header_start_pos(&source), &message); }
+    let level = crate::modules::OLeanLevel::of_file(is_module, is_in_server(defines));
+    if let Some(message) = elsewhere_of_lean(&toolchain, lake_env).and_then(|elsewhere| missing_of_lean(&toolchain, &elsewhere, level, &imports)) {
+        return error_at(crate::parse::module::raw_header_start_pos(&source), &message);
+    }
     // With a read-only home cache, a workspace's set is what the project could have written: the script runs over the
     // toolchain alone.
     let workspace = workspace.filter(|_| crate::elab::lean_meta::cache_base_dir().is_none());
@@ -14239,7 +14284,7 @@ fn run_lean_script(
         }
         (_, workspace) => {
             let ws = opened.get_or_insert_with(|| open(workspace.expect("the workspace")));
-            match ws.over_builds(&imports, true, cfg) {
+            match ws.over_builds(&imports, level, true, cfg) {
                 Ok(set) => set,
                 Err(error) => return ws.report(&error, &display_name, &source, "Hint: `leap build` builds the workspace's modules.", cfg, json),
             }
@@ -14895,6 +14940,11 @@ fn toolchain_prefixes(version: &str) -> Vec<PathBuf> {
     bundled.into_iter().chain([elan_toolchain(version)]).filter(|prefix| prefix.is_dir()).collect()
 }
 
+/// Where the installations of the toolchain in use have its modules ([`toolchain_prefixes`]): the one of leap's release has no files there.
+pub(crate) fn toolchain_libs() -> Vec<PathBuf> {
+    toolchain_prefixes(lean_rt::patches::active().version).iter().map(|prefix| crate::build::lean_path::real_path(&prefix.join("lib/lean"))).collect()
+}
+
 fn try_toolchain_prefix_for(version: &str) -> Result<PathBuf, String> {
     toolchain_prefixes(version).into_iter().next().ok_or_else(|| format!(
         "toolchain leanprover/lean4:v{version} is not installed at {}",
@@ -14971,7 +15021,7 @@ fn lsp_project(
     let shown = plan_olean_search_path(None, None);
     let entries = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
     let dirs = lean_path::directories(&shown[..entries]);
-    let libs: Vec<PathBuf> = toolchain_prefixes(lean_rt::patches::active().version).iter().map(|p| lean_path::real_path(&p.join("lib/lean"))).collect();
+    let libs = toolchain_libs();
     let toolchain = valid_set_modules(base).unwrap_or_default();
     let of_projects = !imports.iter().all(|m| toolchain.contains(m));
     if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs) { return alone(own); }

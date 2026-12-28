@@ -189,8 +189,7 @@ impl lean_rt::containers::ExternalKind for LookupCacheTable {
     const KIND: usize = K_LOOKUP_CACHE;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum OLeanLevel { Exported, Server, Private }
+use crate::modules::OLeanLevel;
 
 impl OLeanLevel {
     fn declaration(import_all: bool) -> Self {
@@ -19677,7 +19676,7 @@ fn import_modules_in<C: Core>(rt: &mut Rt<H<C>>, imports: Ref<'_>, opts: Ref<'_>
         r.borrow().swap(rt, Obj::scalar(v as usize)).map(drop)
     };
     set(rt, &importing, true)?;
-    let result = match missing_of_lean(rt, &list)? {
+    let result = match missing_of_lean(rt, &list, level)? {
         Some(message) => Ok(Err(user_error_raw(&message))),
         None => import_root_of(rt, (list, level, trust_level, load_exts), opts),
     };
@@ -19695,8 +19694,8 @@ fn import_modules_in<C: Core>(rt: &mut Rt<H<C>>, imports: Ref<'_>, opts: Ref<'_>
 /// Lean's error for the imports `imports` of an `importModules` when it doesn't find one of its own modules that they need: a
 /// directory before the toolchain's on the program's search path (`Lean.searchPathRef`) has something of its root. None as well
 /// for a program that has set no search path.
-fn missing_of_lean<C: Core>(rt: &mut Rt<H<C>>, imports: &[(Name, bool, bool, bool)]) -> R<Option<String>> {
-    use crate::build::found;
+fn missing_of_lean<C: Core>(rt: &mut Rt<H<C>>, imports: &[(Name, bool, bool, bool)], level: OLeanLevel) -> R<Option<String>> {
+    use crate::modules::Presence;
     let Some(reference) = rt.find_str("Lean.searchPathRef") else { return Ok(None) };
     let reference = rt.call_objs(reference, Vec::new())?;
     // `List FilePath`, whose elements are strings at run time.
@@ -19706,14 +19705,16 @@ fn missing_of_lean<C: Core>(rt: &mut Rt<H<C>>, imports: &[(Name, bool, bool, boo
         search_path.push(rest.field(0).downcast::<lean_rt::view::Str>().map_err(Trap)?.as_str().to_owned());
         rest = rest.field(1);
     }
-    if search_path.is_empty() { return Ok(None); }
-    let Ok(prefix) = crate::cli::try_toolchain_prefix() else { return Ok(None) };
-    let roots = found::roots_elsewhere(&search_path, |_| &[], &prefix.join("lib/lean"));
-    if roots.is_empty() { return Ok(None); }
+    if search_path.is_empty() || imports.is_empty() { return Ok(None); }
+    rt.host.dynamic_imports.get_or_insert_default().searched = true;
+    let own = || crate::cli::try_toolchain_set().map_or_else(|_| Default::default(), |set| crate::build::deps::SetManifest::load(&set).names().map(str::to_owned).collect());
+    let Some(elsewhere) = crate::build::found::Elsewhere::new(search_path, |_| &[], &crate::cli::toolchain_libs(), own) else { return Ok(None) };
     let m = &rt.elab().m;
-    let missing = found::first_missing(&roots, imports.iter().map(|&(module, ..)| module).collect(), |&module| m.st_ref().names.module_text(module),
-        |&module| m.module_imports(module).into_iter().flat_map(|(_, imports)| imports).map(|(module, ..)| module).collect());
-    Ok(missing.map(|module| crate::build::lsp_env::format_unknown_import(&module, &search_path, None)))
+    let text = |module: &Name| m.st_ref().names.module_text(*module);
+    // In this process's order of an import's flags: public, all, meta.
+    let direct = |module: &Name| m.module_imports(*module).map_or_else(Vec::new, |(_, imports)| imports);
+    let presence = |module: &Name| if elsewhere.lacks(&text(module)) { Presence::Missing } else if m.module_imports(*module).is_some() { Presence::Found } else { Presence::Unknown };
+    Ok(crate::modules::walk_imports(level, imports.to_vec(), direct, presence).err().and_then(|broken| elsewhere.message(broken, |module| text(&module))))
 }
 
 /// `IO.userError message`.

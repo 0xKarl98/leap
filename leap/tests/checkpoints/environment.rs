@@ -1923,6 +1923,130 @@ fn lean_checks_a_file_over_builds_that_the_set_has_lost() {
     }
 }
 
+/// A project can have modules of its own below a root of Lean's own: `lean` finds those, and of Lean's own ones below that root none
+/// that the project's directory doesn't have.
+#[test]
+fn lean_finds_a_projects_modules_below_a_root_of_its_own() {
+    use std::fs;
+    let fixture = Project::temporary("own_below_lake");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    for bin in [&stock, &leap] {
+        let dir = root.join(if *bin == leap { "ours" } else { "theirs" });
+        fs::create_dir_all(dir.join("Lake")).unwrap();
+        for (file, text) in [
+            ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), ("lakefile.toml", "name = \"p\"\n[[lean_lib]]\nname = \"Own\"\nroots = [\"Lake.MyThing\"]\n"),
+            ("Lake/MyThing.lean", "def myThing := 5\n"), ("Use.lean", "import Lake.MyThing\n#eval myThing\ndef main : IO Unit := IO.println myThing\n"),
+            ("Both.lean", "import Lake.MyThing\nimport Lake.Util.Name\n#eval myThing\ndef main : IO Unit := IO.println myThing\n"),
+            ("Load.lean", "import Lean\nopen Lean\ndef main (names : List String) : IO Unit := do\n  initSearchPath (← findSysroot)\n  \
+                let env ← importModules #[{ module := names.head!.toName }] {}\n  IO.println (env.contains `myThing)\n"),
+        ] {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let run = |bin: &std::path::Path, args: &[&str]| {
+            let out = run_fixture_command(Command::new(bin).current_dir(&dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
+                .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_NATIVE", "off")
+                .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        // Built by stock, and then also by leap, whose scripts can load only its own builds by name.
+        for builder in [&stock, &leap] {
+            let (code, out, err) = run(builder, &["build", "Own"]);
+            assert_eq!(code, Some(0), "{out}\n{err}");
+            for (args, code, text) in [
+                (&["Use.lean"][..], 0, "5\n"), (&["--run", "Use.lean"], 0, "5\n5\n"), (&["--run", "Load.lean", "Lake.MyThing"], 0, "true\n"),
+                (&["Both.lean"], 1, "/Lake/Util/Name.olean' of module Lake.Util.Name does not exist"), (&["--run", "Both.lean"], 1, "of module Lake.Util.Name does not exist"),
+                (&["--run", "Load.lean", "Lake.Util.Name"], 1, "of module Lake.Util.Name does not exist"),
+            ] {
+                if *bin == leap && *builder == stock && args.ends_with(&["Lake.MyThing"]) { continue; }
+                let got = run(bin, &[&["env", "lean"], args].concat());
+                assert!(got.0 == Some(code) && if code == 0 { got.1 == text } else { format!("{}{}", got.1, got.2).contains(text) }, "{bin:?} {args:?}: {got:?}");
+            }
+        }
+    }
+}
+
+/// A project's module below Lean's `Std` hides the others there from `lean`, which then misses those that an import needs: for a `module`
+/// file fewer than for others, and in the language server more. A script's import by name has a level of its own. A release of leap has no
+/// files of the toolchain, only its set and an empty directory.
+#[test]
+fn lean_misses_its_own_modules_as_an_import_needs_them() {
+    use std::fs;
+    let fixture = Project::temporary("own_below_std");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let release = root.join("release/bin/leap-elab");
+    fs::create_dir_all(release.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_leap-elab"), &release).unwrap();
+    fs::create_dir_all(root.join("release/elan/toolchains").join(env!("LEAN_ELAN"))).unwrap();
+    std::os::unix::fs::symlink(toolchain_set(), root.join("release/toolchain")).unwrap();
+    let dir = root.join("p");
+    fs::create_dir_all(dir.join("Std")).unwrap();
+    let main = "public def main : IO Unit := IO.println 1\n";
+    for (file, text) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n").to_owned()),
+        ("lakefile.toml", "name = \"p\"\n[[lean_lib]]\nname = \"Own\"\nroots = [\"Std.Own\", \"Trie\"]\n".to_owned()),
+        ("Std/Own.lean", "def own := 5\n".to_owned()), ("Trie.lean", "module\npublic import Lean.ConstTrie\npublic def trie := 6\n".to_owned()),
+        ("Module.lean", format!("module\nimport Lean.ConstTrie\n{main}")), ("Plain.lean", format!("import Lean.ConstTrie\n{main}")),
+        ("All.lean", format!("module\nimport all Lean.ConstTrie\n{main}")), ("Meta.lean", format!("module\nmeta import Lean.ConstTrie\n{main}")),
+        ("OfTrie.lean", format!("module\nimport Trie\n{main}")), ("PlainOfTrie.lean", format!("import Trie\n{main}")),
+        ("Later.lean", format!("import Trie\nimport MissingFirst\n{main}")), ("First.lean", format!("import MissingFirst\nimport Std.Data.HashMap\n{main}")),
+    ] {
+        fs::write(dir.join(file), text).unwrap();
+    }
+    let run_in = |dir: &std::path::Path, bin: &std::path::Path, args: &[&str]| {
+        let out = run_fixture_command(Command::new(bin).current_dir(dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
+            .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_NATIVE", "off")
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAP_TOOLCHAIN"));
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let run = |bin: &std::path::Path, args: &[&str]| run_in(&dir, bin, args);
+    let (no_data, no_ir) = ("HashMap/Basic.olean' of module Std.Data.HashMap.Basic does not exist", "missing data file for module Std.Data.HashMap.Basic");
+    let cases = [
+        (&["Module.lean"][..], ""), (&["--run", "Module.lean"], ""), (&["Plain.lean"], no_data), (&["--run", "Plain.lean"], no_data), (&["All.lean"], no_data),
+        (&["Meta.lean"], no_ir), (&["-DElab.inServer=true", "Module.lean"], no_ir), (&["OfTrie.lean"], ""), (&["--run", "OfTrie.lean"], ""),
+        (&["PlainOfTrie.lean"], no_data), (&["--run", "PlainOfTrie.lean"], no_data), (&["Later.lean"], no_data), (&["First.lean"], "unknown module prefix 'MissingFirst'"),
+    ];
+    let ran = |bin: &std::path::Path| cases.map(|(args, _)| run(bin, &[&["env", "lean"], args].concat()));
+    let built = |bin: &std::path::Path| { let (code, out, err) = run(bin, &["build", "Own"]); assert_eq!(code, Some(0), "{out}\n{err}"); };
+    built(&stock);
+    let theirs = ran(&stock);
+    for ((args, error), got) in cases.iter().zip(&theirs) {
+        assert!(got.0 == Some(if error.is_empty() { 0 } else { 1 }) && format!("{}{}", got.1, got.2).contains(error), "{args:?}: {got:?}");
+    }
+    for bin in [&leap, &release] {
+        for ((args, _), (ours, theirs)) in cases.iter().zip(ran(bin).iter().zip(&theirs)) { assert_eq!(ours, theirs, "{bin:?} {args:?}"); }
+    }
+    // An import by name on a search path that a script's `main` sets, or a command, which another run looks in again.
+    let (other, shadow, own) = (root.join("q"), root.join("shadow"), elan.join("toolchains").join(env!("LEAN_ELAN")).join("lib/lean"));
+    for dir in [&other, &shadow] { fs::create_dir(dir).unwrap(); }
+    let import = |level: &str| format!("searchPathRef.set [{shadow:?}, {own:?}]\n  let env ← importModules #[{{ module := `Lean.ConstTrie }}] {{}} (level := {level})");
+    for (file, text) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n").to_owned()), ("lakefile.toml", "name = \"q\"\n".to_owned()),
+        ("Command.lean", format!("import Lean\nopen Lean\n#eval show IO Unit from do\n  {}\n  IO.println env.header.moduleNames.size\ndef main : IO Unit := IO.println 1\n", import(".private"))),
+        ("Load.lean", format!("import Lean\nopen Lean\ndef main (args : List String) : IO Unit := do\n  {}\n  IO.println env.header.moduleNames.size\n",
+            import("match args.head! with | \"exported\" => .exported | \"server\" => .server | _ => .private"))),
+    ] {
+        fs::write(other.join(file), text).unwrap();
+    }
+    assert_eq!(run_in(&other, &stock, &["update"]).0, Some(0));
+    for (is_hidden, args, error) in [
+        (false, &["Command.lean"][..], ""), (false, &["--run", "Command.lean"], ""), (false, &["--run", "Load.lean", "private"], ""),
+        (true, &["Command.lean"], no_data), (true, &["--run", "Command.lean"], no_data),
+        (true, &["--run", "Load.lean", "exported"], ""), (true, &["--run", "Load.lean", "server"], no_ir), (true, &["--run", "Load.lean", "private"], no_data),
+    ] {
+        if is_hidden { fs::create_dir_all(shadow.join("Std")).unwrap(); }
+        let theirs = run_in(&other, &stock, &[&["env", "lean"], args].concat());
+        assert!(theirs.0 == Some(if error.is_empty() { 0 } else { 1 }) && format!("{}{}", theirs.1, theirs.2).contains(error), "{args:?}: {theirs:?}");
+        for bin in [&leap, &release] { assert_eq!(run_in(&other, bin, &[&["env", "lean"], args].concat()), theirs, "{bin:?} {args:?} {is_hidden}"); }
+    }
+    // Over leap's builds after stock's.
+    built(&leap);
+    for ((args, _), (ours, theirs)) in cases.iter().zip(ran(&leap).iter().zip(&theirs)) { assert_eq!(ours, theirs, "{args:?}"); }
+}
+
 /// What a file or script imports is the builds that are there, leap's and stock's side by side, whatever the sources are by now. No
 /// source is built for a script, and its command leaves the workspace's builds as they are.
 #[test]

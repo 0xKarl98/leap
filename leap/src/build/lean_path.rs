@@ -41,7 +41,7 @@ pub(crate) fn changed_since_built(project: &Path) -> String {
 }
 
 /// The names that Lean's own modules are below.
-const TOOLCHAIN_ROOTS: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
+pub(super) const TOOLCHAIN_ROOTS: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
 
 /// Whether one of the directories `dirs` has files below a name of the toolchain's, which Lean's search then takes there.
 fn first_with<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>, root: &str) -> Option<usize> {
