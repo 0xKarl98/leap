@@ -482,14 +482,15 @@ impl FoundBuilds {
         &self.waiting
     }
 
-    /// Where `lean` looks for stock's build of `module`, which the set has not: there may be none.
+    /// Where `lean` looks for stock's build of `module`, which the set has not: there may be none. A build that the set has lost was made where it
+    /// would be, and no other directory after that has the module's root.
     pub fn stock(&self, module: &str) -> Option<PathBuf> {
-        super::lsp_env::find_olean(module, &self.search_path, self.dirs_with_root_of(module))
+        super::lsp_env::find_olean(module, &self.search_path, self.dirs_made_with_root_of(module))
     }
 
     /// Whether leap has built `module` since stock made its build `olean` ([`Self::stock`]), and the set has that one no more.
     pub fn is_superseded(&self, module: &str, olean: &Path) -> bool {
-        self.superseded.iter().any(|(m, lib)| m == module && olean.starts_with(lib))
+        self.superseded.iter().any(|(m, lib)| m == module && olean == lib.join(crate::name::module_file(module, "olean")))
     }
 
     /// Whether `lean` would find leap's build of `module` in the package with the directory `lib` (`leanLibDir`), had the set not lost it.
@@ -878,6 +879,16 @@ mod tests {
         let new = f.layout(&[("a", &["S"])]);
         let place = Place::of(&f.dir.join("ws"), &new, "S", Path::new("S"), SystemTime::now() + Duration::from_secs(1)).unwrap();
         assert!(!lost(&new, "S", "a") && read_with(&new, &[], vec![waits("S", &place, &gone)]).has_lost("S", &lib("a")));
+        // Stock's build in a directory after its own is another module, and so is one in a directory below.
+        f.stock("b", "S.olean", "");
+        let found = read_with(&new, &[f.lib("b")], vec![waits("S", &place, &gone)]);
+        assert_eq!(found.stock("S"), Some(f.lib("a").join("S.olean")));
+        assert_eq!(read(&new, &[f.lib("b")]).stock("S"), Some(f.lib("b").join("S.olean")), "one that never waited");
+        f.stock("a", "S.olean", "");
+        f.stock("a", "other/S.olean", "");
+        let place = Place::of(&f.dir.join("ws"), &new, "S", Path::new("S"), SystemTime::now() + Duration::from_secs(1)).unwrap();
+        let found = read_with(&new, &[], vec![waits("S", &place, &gone)]);
+        assert!(found.is_superseded("S", &f.lib("a").join("S.olean")) && !found.is_superseded("S", &f.lib("a").join("other/S.olean")));
         let found = read_with(&both, &[], vec![waits("R.First", &at("R.First"), &[]), waits("R.Sub", &at("R.Sub"), &[])]);
         assert_eq!((found.waiting().iter().map(|root| root.module.as_str()).collect::<Vec<_>>(), found.dirs_with_root_of("R").len()), (vec!["R.First"], 2));
         f.build(&both, &["R.Sub"], 1);
