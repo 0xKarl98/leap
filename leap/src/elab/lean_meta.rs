@@ -5105,9 +5105,14 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
         .and_then(|()| traces::begin_profile(rt))
         .and_then(|()| {
             // `runFrontend` loads the plugins before it processes the header.
-            for (imports, of) in plugins.map(|p| (p, "the plugins' initializers")).into_iter().chain([(module, "the imports' initializers")]) {
-                if let Err(e) = env::run_initializers(rt, imports)? { return env::io_error_trap(rt, e, of); }
+            if let Some(plugins) = plugins {
+                // Lean code finds the plugins' entries and functions by the current module's imports.
+                rt.elab().module = plugins;
+                let ran = env::run_initializers(rt, plugins);
+                rt.elab().module = module;
+                if let Err(e) = ran? { return env::io_error_trap(rt, e, "the plugins' initializers"); }
             }
+            if let Err(e) = env::run_initializers(rt, module)? { return env::io_error_trap(rt, e, "the imports' initializers"); }
             rt.release_prepared_cache();
             crate::elab::return_freed_memory();
             Ok(())
