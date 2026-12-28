@@ -4691,7 +4691,6 @@ fn feed_module_flat(
     post: &mut PostChecks,
     owners: &mut FlatOwners,
     trans_imports: Option<&ModBitSet>,
-    force_opaque: Option<&FxHashSet<u32>>,
     quot_declared: &mut bool,
     str_of_list: kt::Name,
     char_of_nat: kt::Name,
@@ -4732,7 +4731,6 @@ fn feed_module_flat(
         post: &mut PostChecks,
         owners: &FlatOwners,
         trans_imports: Option<&ModBitSet>,
-        force_opaque: Option<&FxHashSet<u32>>,
         quot_declared: &mut bool,
         eq_name: kt::Name,
         is_fresh: bool,
@@ -4760,7 +4758,6 @@ fn feed_module_flat(
                         post,
                         owners,
                         trans_imports,
-                        force_opaque,
                         quot_declared,
                         eq_name,
                         is_fresh,
@@ -4817,21 +4814,14 @@ fn feed_module_flat(
                     timings.translate += t.elapsed();
                 }
                 let t1 = emit_timing.then(Instant::now);
-                let make_opaque = force_opaque.is_some_and(|set| set.contains(&c.name));
-                let r = if make_opaque {
-                    input
-                        .declare(Declaration::Opaque { signature: sig, value: val, unsafe_: c.unsafe_ })
-                        .map_err(|e| e.to_string())
-                } else {
-                    input
-                        .declare(Declaration::Definition {
-                            signature: sig,
-                            value: val,
-                            hints: kernel_hints(hints),
-                            safety: Safety::Safe,
-                        })
-                        .map_err(|e| e.to_string())
-                };
+                let r = input
+                    .declare(Declaration::Definition {
+                        signature: sig,
+                        value: val,
+                        hints: kernel_hints(hints),
+                        safety: Safety::Safe,
+                    })
+                    .map_err(|e| e.to_string());
                 if let Some(t) = t1 {
                     timings.declare += t.elapsed();
                 }
@@ -5014,7 +5004,6 @@ fn feed_module_flat(
                                     post,
                                     owners,
                                     trans_imports,
-                                    force_opaque,
                                     quot_declared,
                                     eq_name,
                                     is_fresh,
@@ -5044,7 +5033,6 @@ fn feed_module_flat(
                                         post,
                                         owners,
                                         trans_imports,
-                                        force_opaque,
                                         quot_declared,
                                         eq_name,
                                         is_fresh,
@@ -5183,7 +5171,6 @@ fn feed_module_flat(
                         post,
                         owners,
                         trans_imports,
-                        force_opaque,
                         quot_declared,
                         eq_name,
                         is_fresh,
@@ -5222,7 +5209,6 @@ fn feed_module_flat(
                 post,
                 owners,
                 trans_imports,
-                force_opaque,
                 quot_declared,
                 eq_name,
                 is_fresh,
@@ -5246,7 +5232,6 @@ fn feed_module_flat(
                 post,
                 owners,
                 trans_imports,
-                force_opaque,
                 quot_declared,
                 eq_name,
                 is_fresh,
@@ -5521,7 +5506,6 @@ fn replay_views_isolated_from(
             &mut post,
             &mut owners,
             Some(&trans_imports[idx]),
-            None,
             &mut quot_declared,
             str_of_list,
             char_of_nat,
@@ -5966,45 +5950,9 @@ fn run_isolated_check_inner(
     let n_mods = header.mods.len();
     let total_imports = header.mods.iter().filter(|m| !m.is_target).count();
     let any_module_target = !req.fresh && header.mods.iter().any(|m| m.is_target && m.is_module);
-    let any_legacy_import = !req.fresh && header.mods.iter().any(|m| !m.is_target && !m.is_module);
-    let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
-    let mut mod_import_all_closure: Vec<ModBitSet> = Vec::new();
-    if !req.fresh {
-        mod_trans_imports = vec![ModBitSet::new(n_mods); n_mods];
-        mod_import_all_closure = vec![ModBitSet::new(n_mods); n_mods];
-        for (idx, m) in header.mods.iter().enumerate() {
-            let mut trans = ModBitSet::new(n_mods);
-            let mut imp_all = ModBitSet::new(n_mods);
-            for &(j, flags) in &m.imports {
-                trans.insert(j);
-                trans.union_with(&mod_trans_imports[j as usize]);
-                if (flags & 1) != 0 {
-                    imp_all.insert(j);
-                    imp_all.union_with(&mod_import_all_closure[j as usize]);
-                }
-            }
-            mod_trans_imports[idx] = trans;
-            mod_import_all_closure[idx] = imp_all;
-        }
-    }
-    let any_target_hides_target = any_module_target
-        && header.mods.iter().enumerate().any(|(ti, tm)| {
-            tm.is_target
-                && tm.is_module
-                && header.mods.iter().enumerate().any(|(ji, jm)| {
-                    jm.is_target
-                        && mod_trans_imports[ti].contains(ji as u32)
-                        && !mod_import_all_closure[ti].contains(ji as u32)
-                })
-        });
-    // Multi-target module runs with intra-target non-`import all` edges, tiny projects, or module targets sitting
-    // atop legacy imports use exact per-module views immediately (reusing the already-spawned cone child).
-    // Pure-module single/leaf targets stay in flat mode by declaring hidden imported unexposed definitions as
-    // `Opaque` (strictly stricter), falling back only if needed.
-    if allowed_axioms_opt.is_none()
-        && any_module_target
-        && (total_imports == 0 || n_mods <= 32 || any_legacy_import || any_target_hides_target)
-    {
+    // Module-system targets use exact per-module views directly (reusing the already-spawned
+    // decoder child) so hidden definitions and `import all` visibility are checked in one pass.
+    if allowed_axioms_opt.is_none() && any_module_target {
         let used_core = replay_views_isolated_from(
             child,
             reader,
@@ -6022,6 +5970,19 @@ fn run_isolated_check_inner(
             illegal_axioms: Vec::new(),
             kernel_error: None,
         });
+    }
+
+    let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
+    if !req.fresh {
+        mod_trans_imports = vec![ModBitSet::new(n_mods); n_mods];
+        for (idx, m) in header.mods.iter().enumerate() {
+            let mut trans = ModBitSet::new(n_mods);
+            for &(j, _) in &m.imports {
+                trans.insert(j);
+                trans.union_with(&mod_trans_imports[j as usize]);
+            }
+            mod_trans_imports[idx] = trans;
+        }
     }
 
     let mut input = Input::new(k_threads);
@@ -6052,7 +6013,6 @@ fn run_isolated_check_inner(
     let mut checked_imports = 0usize;
     let mut last_progress = Instant::now();
     let mut need_views_fallback = false;
-    let mut downgraded_unexposed = false;
     let mut pending_fresh_decls = 0usize;
     const FRESH_FLUSH_CHUNK: usize = 8_000;
 
@@ -6092,24 +6052,6 @@ fn run_isolated_check_inner(
             timings.read_and_deps += t.elapsed();
         }
 
-        let mut hidden_unexp: Option<FxHashSet<u32>> = None;
-        if any_module_target && !pm.unexposed_defs.is_empty() {
-            let is_hidden_from_any_module_target = header.mods.iter().enumerate().any(|(ti, tm)| {
-                tm.is_target
-                    && tm.is_module
-                    && mod_trans_imports[ti].contains(idx as u32)
-                    && !mod_import_all_closure[ti].contains(idx as u32)
-            });
-            if is_hidden_from_any_module_target {
-                if m.is_target {
-                    need_views_fallback = true;
-                    break;
-                }
-                hidden_unexp = Some(pm.unexposed_defs.iter().copied().collect());
-                downgraded_unexposed = true;
-            }
-        }
-
         if !req.fresh {
             if m.is_target {
                 if verbose {
@@ -6131,7 +6073,6 @@ fn run_isolated_check_inner(
             &mut post,
             &mut owners,
             trans_ref,
-            hidden_unexp.as_ref(),
             &mut quot_declared,
             str_of_list,
             char_of_nat,
@@ -6263,7 +6204,6 @@ fn run_isolated_check_inner(
     // Free parent-only tracking maps and purge allocator pages before final `flush()`.
     drop(owners);
     drop(mod_trans_imports);
-    drop(mod_import_all_closure);
     drop(k_names);
     drop(k_levels);
     drop(uargs);
@@ -6273,15 +6213,6 @@ fn run_isolated_check_inner(
 
     let t_fl = Instant::now();
     if let Err(e) = input.flush().map_err(|e| e.to_string()) {
-        if downgraded_unexposed && !req.fresh {
-            let used_core = replay_views_isolated(req, verbose, silent, k_threads)?;
-            return Ok(AxiomCheckResult {
-                used_release_core: used_core,
-                used_axioms: Vec::new(),
-                illegal_axioms: Vec::new(),
-                kernel_error: None,
-            });
-        }
         if allowed_axioms_opt.is_some() {
             return Ok(AxiomCheckResult {
                 used_release_core: header.used_release_core,

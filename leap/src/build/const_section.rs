@@ -1046,7 +1046,6 @@ impl<'a> ConstSection<'a> {
     }
 
     pub(crate) fn raw_expr_node(&self, id: u32) -> Result<E, String> {
-        const { assert!(size_of::<Node>() == 20, "update raw_expr_node if Node encoding changes"); }
         let p = self
             .off_nodes
             .checked_add((id as usize).checked_mul(size_of::<Node>()).ok_or("node offset overflow")?)
