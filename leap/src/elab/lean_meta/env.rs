@@ -19707,14 +19707,18 @@ fn missing_of_lean<C: Core>(rt: &mut Rt<H<C>>, imports: &[(Name, bool, bool, boo
     }
     if search_path.is_empty() || imports.is_empty() { return Ok(None); }
     rt.host.dynamic_imports.get_or_insert_default().searched = true;
-    let own = || crate::cli::try_toolchain_set().map_or_else(|_| Default::default(), |set| crate::build::deps::SetManifest::load(&set).names().map(str::to_owned).collect());
-    let Some(elsewhere) = crate::build::found::Elsewhere::new(search_path, |_| &[], &crate::cli::toolchain_libs(), own) else { return Ok(None) };
+    let Ok(set) = crate::cli::try_toolchain_set() else { return Ok(None) };
+    let own = crate::build::deps::SetManifest::load(&set);
+    let Some(elsewhere) = crate::build::found::Elsewhere::new(search_path, |_| &[], &crate::cli::toolchain_libs(), own.names()) else { return Ok(None) };
     let m = &rt.elab().m;
     let text = |module: &Name| m.st_ref().names.module_text(*module);
     // In this process's order of an import's flags: public, all, meta.
-    let direct = |module: &Name| m.module_imports(*module).map_or_else(Vec::new, |(_, imports)| imports);
-    let presence = |module: &Name| if elsewhere.lacks(&text(module)) { Presence::Missing } else if m.module_imports(*module).is_some() { Presence::Found } else { Presence::Unknown };
-    Ok(crate::modules::walk_imports(level, imports.to_vec(), direct, presence).err().and_then(|broken| elsewhere.message(broken, |module| text(&module))))
+    let look = |module: &Name| {
+        let imports = m.module_imports(*module).map(|(_, imports)| imports);
+        let presence = elsewhere.presence(&text(module)).unwrap_or(if imports.is_some() { Presence::Found } else { Presence::Unknown });
+        (presence, imports.unwrap_or_default())
+    };
+    Ok(crate::modules::walk_imports(level, imports.to_vec(), look).err().and_then(|broken| elsewhere.message(broken, |module| text(&module))))
 }
 
 /// `IO.userError message`.

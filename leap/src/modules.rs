@@ -1468,8 +1468,14 @@ impl OLeanLevel {
     }
 }
 
-/// Whether Lean has a module where it looks for it.
-pub(crate) enum Presence { Found, Missing, Unknown }
+/// What Lean has of a module where it looks for it.
+pub(crate) enum Presence {
+    Found,
+    Missing,
+    /// Another module than leap has by this name.
+    Replaced,
+    Unknown,
+}
 
 /// Why an import doesn't come to its end.
 pub(crate) enum Broken<M> {
@@ -1477,28 +1483,30 @@ pub(crate) enum Broken<M> {
     Data(M),
     /// It needs only the IR of this missing module: `finalizeImport` ends at the first one.
     Ir(M),
+    /// It comes to this module, of which leap has only another one.
+    Replaced(M),
     /// It comes to a module of which nothing is known.
     Unknown,
 }
 
-/// Lean's import of `imports` (each a module, whether it is public, `import all` and `meta`) at `level`, over modules that are as `presence`
-/// has it: all modules that the imports lead to. `direct` gives a module's own imports.
+/// Lean's import of `imports` (each a module, whether it is public, `import all` and `meta`) at `level`: all modules that the imports lead
+/// to. `look` gives what there is of a module, and its own imports.
 pub(crate) fn walk_imports<M: Clone + Eq + std::hash::Hash>(
-    level: OLeanLevel, imports: Vec<(M, bool, bool, bool)>, mut direct: impl FnMut(&M) -> Vec<(M, bool, bool, bool)>, presence: impl FnMut(&M) -> Presence,
+    level: OLeanLevel, imports: Vec<(M, bool, bool, bool)>, mut look: impl FnMut(&M) -> (Presence, Vec<(M, bool, bool, bool)>),
 ) -> Result<Vec<M>, Broken<M>> {
     // The root is 0.
     let (mut modules, mut numbers): (Vec<M>, FxHashMap<M, u32>) = Default::default();
-    let mut lists: Vec<Vec<Import>> = Vec::new();
-    let mut next = Some(imports);
-    while let Some(imports) = next {
+    let (mut lists, mut presences): (Vec<Vec<Import>>, Vec<Presence>) = Default::default();
+    let mut next = Some((Presence::Found, imports));
+    while let Some((presence, imports)) = next {
         let list = imports.into_iter().map(|(module, public, all, meta)| {
             let number = *numbers.entry(module).or_insert_with_key(|module| { modules.push(module.clone()); modules.len() as u32 });
             Import { module: number, public, all, meta }
         }).collect();
         lists.push(list);
-        next = modules.get(lists.len() - 1).map(&mut direct);
+        presences.push(presence);
+        next = modules.get(lists.len() - 1).map(&mut look);
     }
-    let presences: Vec<Presence> = std::iter::once(Presence::Found).chain(modules.iter().map(presence)).collect();
     let is_missing = |m: u32| matches!(presences[m as usize], Presence::Missing);
     let name = |m: u32| modules[m as usize - 1].clone();
     let (mut broken, mut out, mut at) = (None, Vec::new(), vec![u32::MAX; lists.len()]);
@@ -1507,6 +1515,7 @@ pub(crate) fn walk_imports<M: Clone + Eq + std::hash::Hash>(
             Presence::Found => return Load::Found,
             Presence::Missing if !needs_data => return Load::Missing,
             Presence::Missing => broken = Some(Broken::Data(name(m))),
+            Presence::Replaced => broken = Some(Broken::Replaced(name(m))),
             Presence::Unknown => broken = Some(Broken::Unknown),
         }
         Load::Stop

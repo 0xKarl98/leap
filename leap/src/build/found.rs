@@ -502,14 +502,13 @@ impl FoundBuilds {
     /// Lean's own modules, of the toolchain's set `toolchain`, that `lean` does not find ([`Elsewhere`]), and those over them. `libs` are
     /// the directories of the toolchain's installations.
     pub fn hidden_of_toolchain<'a>(&self, toolchain: &'a super::deps::DependencySet, libs: &[PathBuf]) -> Hidden<'a> {
-        let own = || toolchain.names().map(str::to_owned).collect();
-        let elsewhere = Elsewhere::new(self.search_path.clone(), |root| self.dirs_with_root_of(root), libs, own);
+        let elsewhere = Elsewhere::new(self.search_path.clone(), |root| self.dirs_with_root_of(root), libs, toolchain.names());
         let mut modules = rustc_hash::FxHashSet::default();
         if let Some(elsewhere) = &elsewhere {
             // Each comes after what it imports.
             for m in &toolchain.modules {
                 let name = m.header.module.as_str();
-                if elsewhere.lacks(name) || m.header.direct.iter().any(|i| modules.contains(i.module.as_str())) { modules.insert(name); }
+                if !matches!(elsewhere.presence(name), None | Some(Presence::Found)) || m.header.direct.iter().any(|i| modules.contains(i.module.as_str())) { modules.insert(name); }
             }
         }
         Hidden { elsewhere, modules }
@@ -552,6 +551,8 @@ pub(crate) struct Elsewhere {
     roots: FxHashMap<String, String>,
     /// Lean's own modules.
     own: rustc_hash::FxHashSet<String>,
+    /// The directories of the toolchain's installations.
+    libs: Vec<PathBuf>,
     search_path: Vec<String>,
 }
 
@@ -559,20 +560,33 @@ impl Elsewhere {
     /// Those on `search_path`, where a directory can have a root in files or in builds of leap's (`built`): none when it finds all in the
     /// toolchain, whose modules are `own` and which is installed in `libs`, if anywhere.
     pub fn new<'a>(
-        search_path: Vec<String>, built: impl Fn(&str) -> &'a [String], libs: &[PathBuf], own: impl FnOnce() -> rustc_hash::FxHashSet<String>,
+        search_path: Vec<String>, built: impl Fn(&str) -> &'a [String], libs: &[PathBuf], own: impl Iterator<Item = &'a str> + Clone,
     ) -> Option<Elsewhere> {
-        let roots: FxHashMap<String, String> = super::lean_path::TOOLCHAIN_ROOTS.iter().filter_map(|root| {
+        let roots: FxHashMap<String, String> = super::lean_path::roots(own.clone()).into_iter().filter_map(|root| {
             let dir = super::lsp_env::find_root(root, &search_path, built(root)).filter(|dir| !has_root_of_lean(Path::new(dir), root, libs))?;
-            Some(((*root).to_owned(), dir.to_owned()))
+            Some((root.to_owned(), dir.to_owned()))
         }).collect();
-        (!roots.is_empty()).then(|| Elsewhere { roots, own: own(), search_path })
+        (!roots.is_empty()).then(|| Elsewhere { roots, own: own.map(str::to_owned).collect(), libs: libs.to_vec(), search_path })
     }
 
-    /// Whether `module` is one of Lean's own that `lean` misses: the directory where it looks doesn't have it. A project can have modules
-    /// of its own below such a root.
-    pub fn lacks(&self, module: &str) -> bool {
+    /// What `lean` has of `module` when it is one of Lean's own and `lean` looks for its root in another directory. A project can have
+    /// modules of its own below such a root.
+    pub fn presence(&self, module: &str) -> Option<Presence> {
+        let dir = self.roots.get(root_of(module)).filter(|_| self.own.contains(module))?;
         // Lean's `/` on paths, as in [`super::lsp_env::find_olean`].
-        self.roots.get(root_of(module)).is_some_and(|dir| !Path::new(&format!("{dir}/{}", crate::name::module_file(module, "olean").display())).exists()) && self.own.contains(module)
+        let file = PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, "olean").display()));
+        Some(if !file.exists() { Presence::Missing } else if self.is_of_lean(&file, module) { Presence::Found } else { Presence::Replaced })
+    }
+
+    /// Whether `file` is Lean's own `.olean` file of `module`: a link into an installation of the same Lean, or a copy.
+    fn is_of_lean(&self, file: &Path, module: &str) -> bool {
+        let name = crate::name::module_file(module, "olean");
+        let is_installed = |file: PathBuf| {
+            let lib = file.ancestors().nth(name.components().count()).expect("the file's directory");
+            lib.join(&name) == file && lib.ends_with("lib/lean") && lib.join("../../bin/lean").is_file() && crate::cli::is_stock_build(&file)
+        };
+        file.canonicalize().is_ok_and(is_installed)
+            || std::fs::read(file).is_ok_and(|bytes| self.libs.iter().any(|lib| std::fs::read(lib.join(&name)).is_ok_and(|own| own == bytes)))
     }
 
     /// `lean`'s import of `imports` at `level`: the modules that they lead to, or why it fails. `toolchain` has Lean's own modules, and
@@ -581,20 +595,24 @@ impl Elsewhere {
         &self, toolchain: &super::deps::DependencySet, level: OLeanLevel, imports: Vec<ImportEdge>, project: impl Fn(&str) -> Option<Vec<ImportEdge>>,
     ) -> Result<Vec<String>, Broken<String>> {
         let headers: FxHashMap<&str, &crate::artifact::Header> = toolchain.modules.iter().map(|m| (m.header.module.as_str(), &m.header)).collect();
-        let direct = |module: &String| headers.get(module.as_str()).map(|header| edges_of(header)).or_else(|| project(module)).unwrap_or_default();
-        let presence = |module: &String| {
-            if self.lacks(module) { Presence::Missing }
-            else if headers.contains_key(module.as_str()) || project(module).is_some() { Presence::Found }
-            else { Presence::Unknown }
+        let look = |module: &String| {
+            let imports = headers.get(module.as_str()).map(|header| edges_of(header)).or_else(|| project(module));
+            let presence = self.presence(module).unwrap_or(if imports.is_some() { Presence::Found } else { Presence::Unknown });
+            (presence, imports.unwrap_or_default())
         };
-        crate::modules::walk_imports(level, imports, direct, presence)
+        crate::modules::walk_imports(level, imports, look)
     }
 
-    /// Lean's error for the import that is `broken` at one of its own modules, whose name `text` gives.
+    /// Lean's error for the import that is `broken` at one of its own modules, whose name `text` gives, or leap's for a project's module of
+    /// such a name.
     pub fn message<M>(&self, broken: Broken<M>, text: impl Fn(M) -> String) -> Option<String> {
         match broken {
             Broken::Data(module) => Some(super::lsp_env::format_unknown_import(&text(module), &self.search_path, None)),
             Broken::Ir(module) => Some(format!("missing data file for module {}", text(module))),
+            Broken::Replaced(module) => {
+                let module = text(module);
+                Some(format!("{} has a `{module}` before Lean's own, and leap has only Lean's own", self.roots[root_of(&module)]))
+            }
             Broken::Unknown => None,
         }
     }
