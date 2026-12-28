@@ -4739,12 +4739,12 @@ initialize ranInits : IO.Ref NameSet ← IO.mkRef {}
 (`EmitC.emitLegacyInitFn`). -/
 def nativeInitOrder (env : Environment) (modIdx : Nat) (decls : Array Name) : Array Name :=
   let isModule := env.header.moduleData[modIdx]?.any (·.isModule)
+  let marked := if isModule then metaExt.getModuleEntries env modIdx else #[]
+  let places := [OLeanLevel.exported, .server, .private].map fun level => declRangeExt.getModuleEntries (level := level) env modIdx
   let placed := decls.zipIdx.map fun (decl, k) =>
-    let (line, column) :=
-      match [OLeanLevel.exported, .server, .private].findSome? fun level => declRangeExt.find? (level := level) env decl with
-      | some ranges => (ranges.range.pos.line, ranges.range.pos.column)
-      | none => (0, 0)
-    (#[if isModule && isMarkedMeta env decl then 1 else 0, line, column, k], decl)
+    let place := places.findSome? fun (entries : Array (Name × DeclarationRanges)) => entries.binSearch (decl, default) fun a b => Name.quickLt a.1 b.1
+    let (line, column) := (place.map fun (found : Name × DeclarationRanges) => (found.2.range.pos.line, found.2.range.pos.column)).getD (0, 0)
+    (#[if marked.binSearchContains decl Name.quickLt then 1 else 0, line, column, k], decl)
   (placed.qsort fun a b => a.1.toList < b.1.toList).map (·.2)
 
 /-- Lean's `runInitAttrForMod` for a module of the build that `env` imports as `mod` (at `modIdx`), in the build's one

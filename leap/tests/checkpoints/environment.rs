@@ -9833,8 +9833,8 @@ fn a_library_builds_without_what_leap_does_not_load() {
             ("dep/Plugin.lean", "#eval (throw (IO.userError \"built\") : IO Unit)\n"),
             ("Warned.lean", "def warned := 1\n"),
             ("Broken.lean", "def broken := missing\n"),
-            ("OfAbsent.lean", "def ofAbsent := 1\n#eval ofAbsent + 40\n"),
-            ("OfBroken.lean", "def ofBroken := 1\n#eval ofBroken + 40\n"),
+            ("OfAbsent.lean", "def ofAbsent := \"checked\"\n#eval ofAbsent ++ \" alone\"\n"),
+            ("OfBroken.lean", "def ofBroken := \"checked\"\n#eval ofBroken ++ \" alone\"\n"),
             ("native.c", "int native_answer(void) { return 1; }\n"),
             ("other.c", "int other_answer(void) { return 1; }\n"),
             ("Plugin.lean", "import Plugin.Words\ndef plugin := words\n"),
@@ -9880,7 +9880,7 @@ fn a_library_builds_without_what_leap_does_not_load() {
                         .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
                         .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
                     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-                    assert!(out.status.success() == checks && text.contains("41") == checks, "{args:?}: {text}");
+                    assert!(out.status.success() == checks && text.contains("checked alone") == checks, "{args:?}: {text}");
                 }
             }
             // Lake refuses a target that is not there or is no shared library.
