@@ -436,31 +436,25 @@ pub fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<usize> 
     }
 }
 
-fn kill_signal(pid: i32, group: bool, sig: rustix::process::Signal) -> Result<(), i32> {
-    let Some(target) = rustix::process::Pid::from_raw(pid) else {
-        return Err(libc::EINVAL);
-    };
-    let r = if group {
-        rustix::process::kill_process_group(target, sig)
-    } else {
-        rustix::process::kill_process(target, sig)
-    };
-    r.map_err(|e| e.raw_os_error())
+fn kill_signal(pid: i32, group: bool, sig: libc::c_int) -> Result<(), i32> {
+    // SAFETY: signals to a process id, no memory involved.
+    let r = unsafe { if group { libc::killpg(pid, sig) } else { libc::kill(pid, sig) } };
+    if r == -1 { Err(errno()) } else { Ok(()) }
 }
 
 /// `SIGKILL` to process `pid`, or to the process group it leads with `group`: `errno` when that fails.
 pub fn kill(pid: i32, group: bool) -> Result<(), i32> {
-    kill_signal(pid, group, rustix::process::Signal::KILL)
+    kill_signal(pid, group, libc::SIGKILL)
 }
 
 /// `SIGKILL` (when `force`) or `SIGTERM` to process `pid`, or to its process group with `group`.
 pub fn kill_force(pid: i32, group: bool, force: bool) -> Result<(), i32> {
-    kill_signal(pid, group, if force { rustix::process::Signal::KILL } else { rustix::process::Signal::TERM })
+    kill_signal(pid, group, if force { libc::SIGKILL } else { libc::SIGTERM })
 }
 
 /// `SIGTERM` to process `pid`, which ends it the way it handles that: `errno` when that fails.
 pub fn terminate(pid: i32) -> Result<(), i32> {
-    kill_signal(pid, false, rustix::process::Signal::TERM)
+    kill_signal(pid, false, libc::SIGTERM)
 }
 
 /// End child `pid` and reap it.
@@ -633,22 +627,25 @@ pub fn shares_vm(pid: u32, parent: u32) -> io::Result<bool> {
     }
 }
 
-/// Set an environment variable when no concurrent worker threads are running (verified via `/proc/self/task`).
-pub fn set_env_var(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
-    assert_no_extra_threads("updating environment variables");
+fn modify_env_var(what: &str, key: &OsStr, value: Option<&OsStr>) {
+    assert_no_extra_threads(what);
     // SAFETY: verified no concurrent worker threads exist (at most the parked main thread in `stack::run`).
     unsafe {
-        std::env::set_var(key, value);
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
     }
+}
+
+/// Set an environment variable when no concurrent worker threads are running (verified via `/proc/self/task`).
+pub fn set_env_var(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
+    modify_env_var("updating environment variables", key.as_ref(), Some(value.as_ref()));
 }
 
 /// Remove an environment variable when no concurrent worker threads are running (verified via `/proc/self/task`).
 pub fn remove_env_var(key: impl AsRef<OsStr>) {
-    assert_no_extra_threads("removing environment variables");
-    // SAFETY: verified no concurrent worker threads exist (at most the parked main thread in `stack::run`).
-    unsafe {
-        std::env::remove_var(key);
-    }
+    modify_env_var("removing environment variables", key.as_ref(), None);
 }
 
 /// The resolver can be waiting for a batch of concurrent checkouts. Each has
