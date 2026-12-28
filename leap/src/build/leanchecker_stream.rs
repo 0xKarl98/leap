@@ -5445,7 +5445,6 @@ fn replay_views_isolated_from(
     let toolchain = crate::artifact::toolchain();
     let mut committed_leaders: Vec<KImport> = Vec::new();
     let mut committed_owner: Vec<Option<u32>> = vec![None; n_mods];
-    let mut leader_members: Vec<Vec<u32>> = vec![Vec::new(); n_mods];
     let mut section_hashes: Vec<Option<[u8; 32]>> = vec![None; n_mods];
     // Non-leaf modules committed outside `committed_leaders` (because of a non-visible name clash or
     // transitive import of one); any consumer importing them builds exact `trans_imports` leaders.
@@ -5487,7 +5486,6 @@ fn replay_views_isolated_from(
                           header: &PipeHeader,
                           committed_leaders: &mut Vec<KImport>,
                           committed_owner: &mut [Option<u32>],
-                          leader_members: &mut [Vec<u32>],
                           section_hashes: &mut [Option<[u8; 32]>],
                           isolated_mods: &mut ModBitSet,
                           exposable_batches: &mut Vec<(u32, u32)>,
@@ -5546,13 +5544,12 @@ fn replay_views_isolated_from(
                 if !batch.isolated {
                     committed_leaders.push(KImport { module: batch.leader_idx, hash: section.hash });
                 }
-                for &m_idx in &batch.members {
+                for m_idx in batch.members {
                     committed_owner[m_idx as usize] = Some(batch.leader_idx);
                     if batch.isolated {
                         isolated_mods.insert(m_idx);
                     }
                 }
-                leader_members[batch.leader_idx as usize] = batch.members;
             }
         }
         Ok(())
@@ -5663,7 +5660,6 @@ fn replay_views_isolated_from(
                     &header,
                     &mut committed_leaders,
                     &mut committed_owner,
-                    &mut leader_members,
                     &mut section_hashes,
                     &mut isolated_mods,
                     &mut exposable_batches,
@@ -5685,25 +5681,6 @@ fn replay_views_isolated_from(
                         imps.push(KImport { module: leader, hash: sh });
                     }
                 }
-                // If an earlier non-leaf batch merged a clashing sibling with a real dependency of `idx`,
-                // return `RetryUnbatched` so this attempt's `Input` and tables drop before retrying unbatched.
-                if allow_batching && has_non_visible_clash {
-                    let batch_merged_clash = pm.consts.iter().any(|c| {
-                        !c.unsafe_
-                            && !matches!(c.kind, ModKind::Def { partial: true, .. })
-                            && owners.owners.get(&k_names[c.name as usize]).is_some_and(|e_mods| {
-                                e_mods.iter().any(|&(e_mod, _)| {
-                                    !trans_imports[idx].contains(e_mod)
-                                        && committed_owner[e_mod as usize]
-                                            .is_some_and(|leader| seen.contains(&leader))
-                                })
-                            })
-                    });
-                    if batch_merged_clash {
-                        kill_child(child);
-                        return Ok(ViewsOutcome::RetryUnbatched);
-                    }
-                }
                 imps
             } else {
                 committed_leaders.clone()
@@ -5722,16 +5699,11 @@ fn replay_views_isolated_from(
                 Ok(cp) => cp,
                 Err(e) => {
                     kill_child(child);
-                    // A selected leader may carry an unimported sibling batched alongside a real dependency
-                    // that conflicts with another selected leader (e.g. `A`+`A'` batched, `B'` clashes with `A'`,
-                    // `D` imports `A` and `B'`). Retry unbatched so exact per-module views decide.
-                    let batch_has_extra_member = allow_batching
-                        && direct_k_imports.iter().any(|imp| {
-                            leader_members[imp.module as usize]
-                                .iter()
-                                .any(|&m_idx| !trans_imports[idx].contains(m_idx))
-                        });
-                    if batch_has_extra_member {
+                    // While cross-module batching is active, a selected leader (directly or via an
+                    // ordinary batch's `committed_leaders` prefix closure) may carry an unimported
+                    // sibling that conflicts in `views::select`. Drop this attempt and retry unbatched
+                    // so exact per-module views decide.
+                    if allow_batching {
                         return Ok(ViewsOutcome::RetryUnbatched);
                     }
                     if m.is_target {
@@ -5800,6 +5772,12 @@ fn replay_views_isolated_from(
             let b = open_batch.take().unwrap();
             let _ = input.rollback_module_artifact(b.cp);
             kill_child(child);
+            // A non-visible sibling pulled in through a batched leader's closure (either same batch
+            // or an earlier leader in its `committed_leaders` prefix) produces `FALLBACK_SENTINEL`
+            // on declaration collision. Drop this attempt and retry unbatched.
+            if allow_batching && e == FALLBACK_SENTINEL {
+                return Ok(ViewsOutcome::RetryUnbatched);
+            }
             if m.is_target {
                 eprintln!("leanchecker found a problem in {}", m.name);
             }
@@ -5832,7 +5810,6 @@ fn replay_views_isolated_from(
                 &header,
                 &mut committed_leaders,
                 &mut committed_owner,
-                &mut leader_members,
                 &mut section_hashes,
                 &mut isolated_mods,
                 &mut exposable_batches,
@@ -5853,7 +5830,6 @@ fn replay_views_isolated_from(
             &header,
             &mut committed_leaders,
             &mut committed_owner,
-            &mut leader_members,
             &mut section_hashes,
             &mut isolated_mods,
             &mut exposable_batches,

@@ -604,7 +604,22 @@ public import Diam.A
 @[expose] public def clashDef : Nat := 30
 public theorem ownClashOk : aVal + clashDef = 31 := rfl
 EOF
-(cd "$DIAM" && "$STOCK_BIN/lake" build Diam.A Diam.APrime Diam.BPrime Diam.UseAPrime Diam.UseBPrime Diam.D Diam.OwnClash >"$TMP/diam_lake.log" 2>&1) || { cat "$TMP/diam_lake.log" >&2; exit 1; }
+cat > "$DIAM/Diam/MidBase.lean" << 'EOF'
+module
+public def midHidden : Nat := 7
+EOF
+cat > "$DIAM/Diam/Mid.lean" << 'EOF'
+module
+public import all Diam.MidBase
+@[expose] public def midVal : Nat := midHidden + 1
+EOF
+cat > "$DIAM/Diam/TransClash.lean" << 'EOF'
+module
+public import Diam.Mid
+@[expose] public def clashDef : Nat := 40
+public theorem transClashOk : midVal + clashDef = 48 := rfl
+EOF
+(cd "$DIAM" && "$STOCK_BIN/lake" build Diam.A Diam.APrime Diam.BPrime Diam.UseAPrime Diam.UseBPrime Diam.D Diam.OwnClash Diam.MidBase Diam.Mid Diam.TransClash >"$TMP/diam_lake.log" 2>&1) || { cat "$TMP/diam_lake.log" >&2; exit 1; }
 DIAM_LP="$DIAM/.lake/build/lib/lean:$STOCK_LIB"
 
 check "multi-target-nonleaf-sibling-clash" bash -c '
@@ -622,6 +637,14 @@ check "multi-target-batched-diamond-restart" bash -c '
 check "multi-target-batched-own-clash-restart" bash -c '
   LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_s.out"'" 2>"'"$TMP/oc_s.err"'" &&
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_l.out"'" 2>"'"$TMP/oc_l.err"'"
+'
+
+# 7c. Transitive closure clash: Diam.APrime commits in batch L1, Diam.Mid (different expose_private_vec
+# via `import all Diam.MidBase`) commits in a separate batch L2 whose `committed_leaders` prefix includes L1;
+# Diam.TransClash imports only Diam.Mid (not Diam.APrime) and defines `clashDef`, pulling in L1 via L2's closure.
+check "multi-target-transitive-closure-restart" bash -c '
+  LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_s.out"'" 2>"'"$TMP/tc_s.err"'" &&
+  HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_l.out"'" 2>"'"$TMP/tc_l.err"'"
 '
 
 echo "=== leanchecker-regress: $pass passed, $fail failed ==="
