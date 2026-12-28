@@ -437,7 +437,6 @@ rebuilt "$work/gap.log" "\(Dep\|Base\)"
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
 # is built either.
 consumer gap-file
-rm -f "$work/gen-ran"
 printf '\nrequire dep2 from git "%s" @ "main"\n' "$work/dep2" >> lakefile.lean
 mkdir Root
 printf 'import Dep2\nimport Root.Plain\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
@@ -445,6 +444,8 @@ printf 'import Dep\n\n#check Dep.thm\n' > Root/Plain.lean
 (exec -a lake "$leap" update) > "$work/gap-file-update.log" 2>&1 || { cat "$work/gap-file-update.log" >&2; fail "gap-file: lake update failed"; }
 leap cache get > "$work/gap-file-get-again.log" 2>&1 || { cat "$work/gap-file-get-again.log" >&2; fail "gap-file: leap cache get failed"; }
 stop
+# The build before, and the get, which makes the native parts that modules' keys depend on, run the job.
+rm -f "$work/gen-ran"
 for how in "env lean" lean; do
   leap $how Root/Plain.lean > "$work/gap-file.log" 2>&1 || { cat "$work/gap-file.log" >&2; fail "gap-file: leap $how failed"; }
   no_cache_failure "$work/gap-file.log"
