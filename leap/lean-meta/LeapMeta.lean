@@ -4736,11 +4736,23 @@ initialize ranInits : IO.Ref NameSet ← IO.mkRef {}
 
 /-- Lean's `runInitAttrForMod` for a module of the build that `env` imports as `mod` (at `modIdx`), in the build's one
 process: each `[init]` declaration at most once (`interpretedModInits`, per declaration since each module's importers
-reach it with their own phases), when the import's IR phases run it. -/
-unsafe def runModuleInits (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : Nat) : IO Unit := do
+reach it with their own phases), when the import's IR phases run it. A `plugin`'s module runs its `[builtin_init]`
+declarations too, as its native code does (`EmitC.emitInitFn`): among the others, in the order of the source, in a file
+with a `module` header those marked `meta` after the rest (`EmitC.emitLegacyInitFn`). -/
+unsafe def runModuleInits (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : Nat) (plugin : Bool) : IO Unit := do
   let initRuntime := Elab.inServer.get opts || mod.irPhases != .runtime
   let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
   let modEntries := modEntries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!modEntries.contains ·)
+  let modEntries := if !plugin then modEntries else
+    let isModule := env.header.moduleData[modIdx]?.any (·.isModule)
+    let position (decl : Name) : Nat × Nat :=
+      match [OLeanLevel.exported, .server, .private].findSome? fun level => declRangeExt.find? (level := level) env decl with
+      | some ranges => (ranges.range.pos.line, ranges.range.pos.column)
+      | none => (0, 0)
+    let placed := (modEntries ++ builtinInitAttr.ext.getModuleEntries env modIdx).zipIdx.map fun (entry, k) =>
+      let (line, column) := position entry.1
+      (#[if isModule && isMarkedMeta env entry.1 then 1 else 0, line, column, k], entry)
+    (placed.qsort fun a b => a.1.toList < b.1.toList).map (·.2)
   for (decl, initDecl) in modEntries do
     if !initRuntime && getIRPhases env decl == .runtime then continue
     if (← ranInits.get).contains decl then continue

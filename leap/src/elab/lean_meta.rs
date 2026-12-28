@@ -5114,7 +5114,7 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
         .and_then(|()| {
             // `runFrontend` loads the plugins before it processes the header.
             if let Err(e) = env::start_plugins(rt, plugins)? { return env::io_error_trap(rt, e, "the plugins' initializers"); }
-            if let Err(e) = env::run_initializers(rt, module)? { return env::io_error_trap(rt, e, "the imports' initializers"); }
+            if let Err(e) = env::run_initializers(rt, module, false)? { return env::io_error_trap(rt, e, "the imports' initializers"); }
             rt.release_prepared_cache();
             crate::elab::return_freed_memory();
             Ok(())
@@ -5189,7 +5189,7 @@ pub fn begin_stand_in_module<C: Core>(
         .and_then(|()| {
             let need_inits = has_noindex || env::first_unregistered_stock_ext(rt, private_data)?.is_some();
             if need_inits {
-                match env::run_initializers(rt, module)? {
+                match env::run_initializers(rt, module, false)? {
                     Ok(()) => {}
                     Err(e) => env::io_error_trap(rt, e, "the imports' initializers")?,
                 }
@@ -5201,7 +5201,7 @@ pub fn begin_stand_in_module<C: Core>(
                 match options::apply_module(rt, &env) {
                     Ok(()) => Ok(env),
                     Err(_) => {
-                        match env::run_initializers(rt, module)? {
+                        match env::run_initializers(rt, module, false)? {
                             Ok(()) => {}
                             Err(e) => env::io_error_trap(rt, e, "the imports' initializers")?,
                         }

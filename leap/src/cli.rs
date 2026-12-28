@@ -3125,6 +3125,19 @@ fn find_cached_exe_target<'a>(plan: &'a Plan, name: &str) -> Option<&'a crate::b
     })
 }
 
+/// Configure the requested modules `targets` of `plan` for `mode` ([`apply_lean_invocation`]). A plugin that `lean` doesn't load
+/// leaves the plan with the modules that only it needs.
+fn apply_lean_invocation_to_plan(plan: &mut Plan, targets: &[String], mode: LeanInvocationMode, defines: &[(String, String)]) {
+    let owned = |names: rustc_hash::FxHashSet<&str>| names.into_iter().map(str::to_owned).collect::<rustc_hash::FxHashSet<String>>();
+    let before = owned(transitive_module_closure(plan, targets));
+    for m in plan.modules.iter_mut().filter(|m| targets.contains(&m.name)) { apply_lean_invocation(m, mode, defines); }
+    let after = owned(transitive_module_closure(plan, targets));
+    if after.len() == before.len() { return; }
+    plan.modules.retain(|m| !before.contains(&m.name) || after.contains(&m.name));
+    for n in &mut plan.natives { n.modules.retain(|m| !before.contains(m) || after.contains(m)); }
+    plan.natives.retain(|n| !n.modules.is_empty());
+}
+
 /// Restrict `plan` to a single module (`target_name`) and its transitive import closure, also keeping all
 /// external dependency modules when `keep_external_deps` is true (preserving the workspace's shared
 /// dependency set). Drops unrelated custom targets, executables, native libraries, stale `native_files` and the
@@ -3327,11 +3340,7 @@ fn run_leap_lean(
                 if mode == LeanInvocationMode::LakeSetup {
                     for m in &modules { plan.strip_target_weak_lean_args(m); }
                 }
-                for m in &mut plan.modules {
-                    if modules.iter().any(|name| name == &m.name) {
-                        apply_lean_invocation(m, mode, defines);
-                    }
-                }
+                apply_lean_invocation_to_plan(&mut plan, &modules, mode, defines);
                 plan.source_hash = None;
                 let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                 log_progress(cfg, "Using cached workspace plan.");
@@ -3368,10 +3377,8 @@ fn run_leap_lean(
                     false
                 };
                 let keep_external_deps = (!is_ad_hoc && !stripped_weak) || target_is_root;
+                apply_lean_invocation_to_plan(&mut plan, std::slice::from_ref(&target_name), mode, defines);
                 restrict_plan_to_module(&mut plan, &target_name, keep_external_deps);
-                if let Some(target_mod) = plan.modules.iter_mut().find(|m| m.name == target_name) {
-                    apply_lean_invocation(target_mod, mode, defines);
-                }
                 plan.source_hash = None;
                 let target_name = named_by_lean(&ws, &mut plan, target_name);
                 log_progress(cfg, "Using cached workspace plan.");
@@ -3385,11 +3392,7 @@ fn run_leap_lean(
                     if mode == LeanInvocationMode::LakeSetup {
                         for m in &modules { plan.strip_target_weak_lean_args(m); }
                     }
-                    for m in &mut plan.modules {
-                        if modules.iter().any(|name| name == &m.name) {
-                            apply_lean_invocation(m, mode, defines);
-                        }
-                    }
+                    apply_lean_invocation_to_plan(&mut plan, &modules, mode, defines);
                     plan.source_hash = None;
                     let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                     return if ws.build_with_target_file(&mut plan, &modules, cfg, lean_file, dynlibs) { 1 } else { 0 };
@@ -3398,14 +3401,15 @@ fn run_leap_lean(
                     // Standalone scratch file (or file outside declared library roots): build against workspace imports below.
                 }
                 Err(PlanError::Failed(output)) => {
-                    if let Some((is_module, header)) = &raw_header {
-                        let base = load_manifest(&ws.base);
-                        let imports: Vec<String> = header.iter().map(|i| i.module.clone()).filter(|m| !base.names().any(|name| name == m)).collect();
-                        if ws.plan_imports(&imports, true, cfg, &mut announced_resolving).is_err() { return over_builds(*is_module, header); }
-                    }
-                    let formatted = format_resolver_output(&output);
-                    let _ = std::io::Write::write_all(&mut std::io::stderr(), formatted.as_bytes());
-                    return 1;
+                    let Some((is_module, header)) = &raw_header else {
+                        let formatted = format_resolver_output(&output);
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), formatted.as_bytes());
+                        return 1;
+                    };
+                    let base = load_manifest(&ws.base);
+                    let imports: Vec<String> = header.iter().map(|i| i.module.clone()).filter(|m| !base.names().any(|name| name == m)).collect();
+                    if ws.plan_imports(&imports, true, cfg, &mut announced_resolving).is_err() { return over_builds(*is_module, header); }
+                    // What failed is nothing that `lean` reads, such as a plugin of the file's library: the file over its imports, below.
                 }
             }
         }
@@ -10014,6 +10018,17 @@ impl<'a, 'm> ReportScope<'a, 'm> {
 /// Transitive import closure of `roots` within `plan.modules`, used to scope diagnostic replay and
 /// failure gating to modules actually imported by (or equal to) the user-requested targets.
 fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash::FxHashSet<&'a str> {
+    closure_over(plan, roots, |m, add| m.dependencies().for_each(add))
+}
+
+/// The modules whose code an executable with the root module `root` links: it and those it imports, of a library with plugins
+/// not the plugins.
+fn linked_modules<'a>(plan: &'a Plan, root: &String) -> rustc_hash::FxHashSet<&'a str> {
+    closure_over(plan, std::slice::from_ref(root), |m, add| m.imports.iter().map(|i| i.module.as_str()).for_each(add))
+}
+
+/// `roots` and the modules of `plan` that `next` leads to from them: it gives those of a module to its second argument.
+fn closure_over<'a>(plan: &'a Plan, roots: &[String], next: impl Fn(&'a super::build::plan::Module, &mut dyn FnMut(&'a str))) -> rustc_hash::FxHashSet<&'a str> {
     let by_name: rustc_hash::FxHashMap<&'a str, usize> = plan
         .modules
         .iter()
@@ -10032,13 +10047,13 @@ fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash
         if !visited.insert(m.name.as_str()) {
             continue;
         }
-        for name in m.dependencies() {
+        next(m, &mut |name| {
             if let Some(&j) = by_name.get(name)
                 && !visited.contains(plan.modules[j].name.as_str())
             {
                 stack.push(j);
             }
-        }
+        });
     }
     visited
 }
@@ -14430,7 +14445,7 @@ pub(crate) struct LspWorkspaceSetup {
     pub module_settings: Option<String>,
     pub natives: Vec<(String, String)>,
     pub precompiled: Vec<String>,
-    /// The root modules of the plugins of the file's library, which are built and in the set as its imports are.
+    /// The modules of the plugins of the file's library, which are built and in the set as its imports are.
     pub plugins: Vec<String>,
     pub src_search_path: String,
     /// Lean `.olean` search path (`Lean.initSearchPath`: `LEAN_PATH` entries + `<toolchain>/lib/lean`).
@@ -18534,15 +18549,10 @@ package dep
             plugins: Vec::new(),
             native: None,
         };
-        let plan = super::Plan {
+        let mk_plan = |modules: Vec<crate::build::plan::Module>| super::Plan {
             root: Some("app".into()),
             targets: Vec::new(),
-            modules: vec![
-                mk_mod("Ext.WarnA", "ext", &[]),
-                mk_mod("Ext.CleanB", "ext", &[]),
-                mk_mod("App.UsesA", "app", &["Ext.WarnA"]),
-                mk_mod("App.UsesB", "app", &["Ext.CleanB"]),
-            ],
+            modules,
             env: Vec::new(),
             natives: Vec::new(),
             native_files: None,
@@ -18559,6 +18569,12 @@ package dep
             workspace: Default::default(),
             source_hash: None,
         };
+        let plan = mk_plan(vec![
+            mk_mod("Ext.WarnA", "ext", &[]),
+            mk_mod("Ext.CleanB", "ext", &[]),
+            mk_mod("App.UsesA", "app", &["Ext.WarnA"]),
+            mk_mod("App.UsesB", "app", &["Ext.CleanB"]),
+        ]);
         let closure_a = super::transitive_module_closure(&plan, &["App.UsesA".into()]);
         assert!(closure_a.contains("App.UsesA"));
         assert!(closure_a.contains("Ext.WarnA"));
@@ -18569,6 +18585,15 @@ package dep
         assert!(closure_b.contains("App.UsesB"));
         assert!(closure_b.contains("Ext.CleanB"));
         assert!(!closure_b.contains("Ext.WarnA"));
+
+        // A plugin of a module's library is built before the module, and no executable links it.
+        let mut lib = mk_mod("Ext.Lib", "ext", &[]);
+        lib.plugins = vec!["Ext.Plugin".into()];
+        let plugged = mk_plan(vec![mk_mod("Ext.Plugin", "ext", &[]), lib, mk_mod("App.Main", "app", &["Ext.Lib"])]);
+        let main = "App.Main".to_owned();
+        assert!(super::transitive_module_closure(&plugged, std::slice::from_ref(&main)).contains("Ext.Plugin"));
+        assert_eq!(super::linked_modules(&plugged, &main), ["App.Main", "Ext.Lib"].into_iter().collect());
+        assert_eq!(plugged.dependencies().iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Ext.Plugin", "Ext.Lib"]);
 
         // Verify emit_status_row_to_writers honors replay_deps, fail_level (--wfail), and RawLean
         // stock stdout/stderr formatting using captured buffers.

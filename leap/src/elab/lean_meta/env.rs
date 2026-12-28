@@ -1294,6 +1294,8 @@ pub(super) struct BuildImports {
     module_entries_content: crate::shared::LaneMap<ModuleId, [u8; 32]>,
     /// Whether an installed build module may carry `Lean.regularInitAttr` entries in its entries or IR sections.
     build_has_regular_init: crate::shared::LaneMap<ModuleId, bool>,
+    /// Whether one may carry `Lean.builtinInitAttr` entries, which a plugin's module runs too.
+    build_has_builtin_init: crate::shared::LaneMap<ModuleId, bool>,
     /// Build modules whose `Lean.regularInitAttr` initializers already ran in this process.
     ran_build_inits: Shared<FxHashSet<ModuleId>>,
     /// Incremented whenever `module_entries` / `pending_module_entries` changes, to invalidate `project_ext_index`.
@@ -1959,6 +1961,7 @@ impl Exts {
         self.artifacts.module_entries.layer_for_lane();
         self.artifacts.pending_module_entries.layer_for_lane();
         self.artifacts.build_has_regular_init.layer_for_lane();
+        self.artifacts.build_has_builtin_init.layer_for_lane();
         self.artifacts.module_cold_entries.layer_for_lane();
         self.artifacts.pending_module_cold_entries.layer_for_lane();
         self.artifacts.module_entries_content.layer_for_lane();
@@ -14025,7 +14028,7 @@ pub(super) fn start_plugins<C: Core>(rt: &mut Rt<H<C>>, plugins: Option<Name>) -
     let scope = realize::capture_enclosing_scope(rt).expect("a module that begins");
     rt.host.exts.push_enclosing_scope(scope);
     rt.elab().module = plugins;
-    let ran = run_initializers(rt, plugins).and_then(|ran| {
+    let ran = run_initializers(rt, plugins, true).and_then(|ran| {
         if ran.is_ok() { super::options::declare_plugin_options(rt)?; }
         Ok(ran)
     });
@@ -14696,6 +14699,7 @@ pub fn install_pending_module_entries<C: Core>(
     rt.host.exts.artifacts.module_entries.remove_own(&id);
     rt.host.exts.artifacts.pending_module_entries.insert(id, pending_entries);
     rt.host.exts.artifacts.build_has_regular_init.insert(id, true);
+    rt.host.exts.artifacts.build_has_builtin_init.insert(id, true);
     install_pending_cold(rt, id, pending_cold, has_cold_split);
     if let Some(pending) = pending_ir {
         install_pending_ir(rt, id, pending);
@@ -14749,9 +14753,8 @@ fn index_module_entries<C: Core>(
 ) {
     let parts = compact_module_entries_parts(&mut rt.host.exts.artifacts.ext_names, root);
     let id = rt.host.exts.intern_module(module);
-    let init_ext_id = rt.host.exts.artifacts.ext_names.get("Lean.regularInitAttr");
-    let init_in_entries = init_ext_id.is_some_and(|eid| {
-        parts.iter().any(|part| lookup_entry_part(part, eid).is_some())
+    let [init_in_entries, builtin_init] = ["Lean.regularInitAttr", "Lean.builtinInitAttr"].map(|ext| {
+        rt.host.exts.artifacts.ext_names.get(ext).is_some_and(|eid| parts.iter().any(|part| lookup_entry_part(part, eid).is_some()))
     });
     rt.host.exts.artifacts.pending_module_entries.remove_own(&id);
     rt.host.exts.artifacts.module_entries.insert(id, parts);
@@ -14775,6 +14778,7 @@ fn index_module_entries<C: Core>(
         false
     };
     rt.host.exts.artifacts.build_has_regular_init.insert(id, init_in_entries || init_in_ir);
+    rt.host.exts.artifacts.build_has_builtin_init.insert(id, builtin_init);
     if !rt.host.exts.lane_mode && super::is_multi_module_build() {
         prepopulate_build_header_entries(rt, module, id);
     }
@@ -17791,8 +17795,9 @@ fn refresh_parser_aliases<C: Core>(rt: &mut Rt<H<C>>, pi: usize, new_aliases: Op
 /// module's (`Leap.runModuleInits`, each `[init]` declaration at most once in the process); the images of the startup
 /// roots' closure ran theirs when the runtime started (`STARTUP_ROOTS`), as stock's executable runs those of the
 /// modules it links. What the initializers register (extensions, attributes) is in the states computed afterwards.
+/// With `plugins`, `module` imports a library's plugins, whose build modules run their `[builtin_init]` declarations too.
 /// `Err`: the `IO.Error` an initializer threw, owned, as `importModules`' error.
-pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<(), O>> {
+pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name, plugins: bool) -> R<Result<(), O>> {
     let env_root = environment(rt, module)?;
     let (header, srcs) = {
         let i = imported(rt, module)?;
@@ -17800,7 +17805,12 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     };
     let waiting = |rt: &Rt<H<C>>, src: &Src| match src {
         Src::Image(i) => rt.host.pending_inits.contains_key(&(*i as usize)),
-        Src::Build(_, id) => !rt.host.exts.artifacts.ran_build_inits.contains(id) && rt.host.exts.artifacts.build_has_regular_init.get(id).copied().unwrap_or(true),
+        Src::Build(_, id) => {
+            let artifacts = &rt.host.exts.artifacts;
+            !artifacts.ran_build_inits.contains(id)
+                && (artifacts.build_has_regular_init.get(id).copied().unwrap_or(true)
+                    || plugins && artifacts.build_has_builtin_init.get(id).copied().unwrap_or(true))
+        }
     };
     if !srcs.iter().any(|(src, _)| waiting(rt, src)) {
         return Ok(Ok(()));
@@ -17825,7 +17835,7 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
                 continue;
             }
             let idx = Obj::<lean_rt::view::Nat>::small(k);
-            let out = lean_rt::calls::run_module_inits(rt, env_root.clone().into_obj(), opts, m, idx.borrow(), Erased)?;
+            let out = lean_rt::calls::run_module_inits(rt, env_root.clone().into_obj(), opts, m, idx.borrow(), plugins, Erased)?;
             // `EST.Out.ok ()` or `EST.Out.error e`.
             if let Some(err) = out.borrow().error() {
                 return Ok(Err(err.to_owned().into_raw()));

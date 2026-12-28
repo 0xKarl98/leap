@@ -9682,11 +9682,16 @@ fn a_librarys_plugins_run_as_with_lake() {
                 [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Imports\"\nplugins = [\"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Mod\"\nplugins = [\"+ModPlugin:dynlib\"]\n\
+                [[lean_lib]]\nname = \"TwoPlugin\"\nroots = [\"TwoPluginExtra\", \"TwoPlugin\"]\n\
+                [[lean_lib]]\nname = \"Two\"\nplugins = [\"TwoPlugin:shared\"]\n\
+                [[lean_exe]]\nname = \"runner\"\nroot = \"Runner\"\nplugins = [\"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Users\"\n"),
             ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"DepPlugin\"\n[[lean_lib]]\nname = \"DepLib\"\nplugins = [\"DepPlugin:shared\"]\n"),
             ("dep/DepPlugin.lean", "import Lean\nopen Lean\ndef helper (n : Nat) : String := s!\"dep helper {n}\"\n\
-                initialize registerBuiltinAttribute { name := `depmark, descr := \"m\", add := fun n _ _ => logInfo m!\"{n}: {helper 1}\" }\n"),
-            ("dep/DepLib.lean", "@[depmark] def inDep := 1\n"),
+                initialize registerBuiltinAttribute { name := `depmark, descr := \"m\", add := fun n _ _ => logInfo m!\"{n}: {helper 1}\" }\n\
+                builtin_initialize steps : IO.Ref Nat ← IO.mkRef 1\ninitialize steps.modify (· * 10)\nbuiltin_initialize steps.modify (· + 1)\n\
+                builtin_initialize registerBuiltinAttribute { name := `depbuiltin, descr := \"m\", add := fun n _ _ => do logInfo m!\"{n}: {← steps.get} steps\" }\n"),
+            ("dep/DepLib.lean", "@[depmark, depbuiltin] def inDep := 1\n"),
             ("Words/Default.lean", "def defaultWord := \"foo\"\n"),
             // Its root only imports.
             ("Words.lean", "import Words.Linter\n"),
@@ -9697,9 +9702,17 @@ fn a_librarys_plugins_run_as_with_lake() {
                   if let some id := stx.find? fun s => s.isIdent && s.getId == w then logErrorAt id m!\"{says 1}: {w}\"\n\
                 initialize addLinter wordLinter\n\
                 initialize registerBuiltinAttribute { name := `optmark, descr := \"m\", add := fun n _ _ => logInfo m!\"{says 2}: {n}\" }\n"),
-            ("ModPlugin.lean", "module\npublic meta import Lean.Elab.Command\nopen Lean Elab Command\n\
+            // What is not `meta` is initialized before what is.
+            ("ModPlugin.lean", "module\npublic import Lean.Elab.Command\npublic meta import Lean.Elab.Command\nopen Lean Elab Command\n\
                 meta def seen (s : String) : CommandElabM Unit := logInfo m!\"mod plugin: {s}\"\n\
-                meta initialize addLinter { run := fun stx => do if stx.isOfKind ``Lean.Parser.Command.declaration then seen \"a declaration\" }\n"),
+                meta initialize do\n  let rest := (← lintersRef.get).any (·.name == `modRest)\n  \
+                  addLinter { run := fun stx => do if stx.isOfKind ``Lean.Parser.Command.declaration then seen s!\"a declaration, after the rest: {rest}\" }\n\
+                initialize addLinter { name := `modRest, run := fun _ => pure () }\n"),
+            // Lean initializes one root alone, the module of the library's name.
+            ("TwoPlugin.lean", "import Lean.Elab.Command\nopen Lean Elab Command\ninitialize addLinter { run := fun _ => logInfo \"two plugin: main\" }\n"),
+            ("TwoPluginExtra.lean", "import Lean.Elab.Command\nopen Lean Elab Command\ninitialize addLinter { run := fun _ => logInfo \"two plugin: extra\" }\n"),
+            ("Two.lean", "def two := 1\n"),
+            ("Runner.lean", "@[optmark] def main : IO Unit := pure ()\n"),
             ("Opts.lean", "import Opts.Good\n@[optmark] def opts := 1\n"),
             ("Opts/Good.lean", "def foo := 2\nset_option plug.word \"foo\"\n#check 1\n"),
             // Its own `helper`, beside that of the plugin of another package.
@@ -9735,7 +9748,7 @@ fn a_librarys_plugins_run_as_with_lake() {
         if args[0] == "build" {
             leap_args.insert(1, "--no-olean");
             // Lake 4.37 builds a plugin of several libraries more than once at the same time, which can fail.
-            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared"]);
+            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared", "TwoPlugin:shared"]);
             assert!(built, "{what}: {text}");
         }
         let (mut l, s) = (run(&ours, &leap_args), run(&theirs, args));
@@ -9750,10 +9763,10 @@ fn a_librarys_plugins_run_as_with_lake() {
         assert!(text.contains(from), "{file}");
         fs::write(app.join(file), text.replace(from, to)).unwrap();
     };
-    for library in ["Opts", "FromDep", "Imports", "Mod", "Users"] { same(library, &["build", library]); }
-    let all = ["build", "Opts", "FromDep", "Imports", "Mod", "Users"];
+    for library in ["Opts", "FromDep", "Imports", "Mod", "Two", "+Runner", "Users"] { same(library, &["build", library]); }
+    let all = ["build", "Opts", "FromDep", "Imports", "Mod", "Two", "+Runner", "Users"];
     let (built, _, again, text) = same("again", &all);
-    assert!(built && again.is_empty(), "{text}");
+    assert!(built && again.is_empty() && text.contains("two plugin: main") && text.contains("inDep: 11 steps") && text.contains("after the rest: true"), "{text}");
     // Over the plugin of the other package as it was built before.
     edit("FromDep.lean", "helper 7", "helper 8");
     assert!(same("over a built plugin", &["build", "FromDep"]).1.iter().any(|m| m.contains("my own 8")));
@@ -9787,7 +9800,7 @@ fn a_librarys_plugins_run_as_with_lake() {
     assert!(built && messages == ["info: Imports.lean:2:2: WORDS 2: own", "info: Imports.lean:3:0: \"my own 4\""], "{text}");
 }
 
-/// A library builds without the plugins that leap can't load, with a warning, and without the shared libraries of the
+/// A library builds without the plugins that leap can't load, with a warning that says why, and without the shared libraries of the
 /// workspace's Lean code among its `dynlibs`. A change of a native `dynlib` rebuilds it.
 #[test]
 fn a_library_builds_without_what_leap_does_not_load() {
@@ -9796,7 +9809,11 @@ fn a_library_builds_without_what_leap_does_not_load() {
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);
     for lakefile in [
-        ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"Plugin\"\n[[lean_lib]]\nname = \"Extra\"\n\
+        ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \"dep\"\n\
+            [[lean_lib]]\nname = \"Plugin\"\n[[lean_lib]]\nname = \"Extra\"\n[[lean_lib]]\nname = \"Other\"\nroots = [\"Extra\"]\n\
+            [[lean_lib]]\nname = \"Warned\"\nplugins = [\"dep/Plugin:shared\", \"Other:shared\"]\n\
+            [[lean_lib]]\nname = \"Absent\"\n[[lean_lib]]\nname = \"OfAbsent\"\nplugins = [\"Absent:shared\"]\n\
+            [[lean_lib]]\nname = \"Broken\"\n[[lean_lib]]\nname = \"OfBroken\"\nplugins = [\"Broken:shared\"]\n\
             [[lean_lib]]\nname = \"App\"\ndynlibs = [\"app/Extra:shared\", \"+Plugin.Words:dynlib\"]\n"),
         ("lakefile.lean", "import Lake\nopen Lake DSL\npackage app\nlean_lib Plugin\nlean_lib Extra\n\
             target native pkg : Dynlib := do\n  let c ← inputTextFile (pkg.dir / \"native.c\")\n  \
@@ -9808,10 +9825,16 @@ fn a_library_builds_without_what_leap_does_not_load() {
             @[default_target]\nlean_lib App where\n  plugins := #[native]\n  dynlibs := #[`@app/Extra:shared, `@/Extra:other, `@/+Plugin.Words:dynlib, native]\n"),
     ] {
         let app = root.join(lakefile.0.replace('.', "-"));
-        fs::create_dir_all(app.join("Plugin")).unwrap();
+        for dir in ["Plugin", "dep"] { fs::create_dir_all(app.join(dir)).unwrap(); }
         for (file, text) in [
             ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
             lakefile,
+            ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"Plugin\"\n"),
+            ("dep/Plugin.lean", "#eval (throw (IO.userError \"built\") : IO Unit)\n"),
+            ("Warned.lean", "def warned := 1\n"),
+            ("Broken.lean", "def broken := missing\n"),
+            ("OfAbsent.lean", "def ofAbsent := 1\n#eval ofAbsent + 40\n"),
+            ("OfBroken.lean", "def ofBroken := 1\n#eval ofBroken + 40\n"),
             ("native.c", "int native_answer(void) { return 1; }\n"),
             ("other.c", "int other_answer(void) { return 1; }\n"),
             ("Plugin.lean", "import Plugin.Words\ndef plugin := words\n"),
@@ -9821,15 +9844,15 @@ fn a_library_builds_without_what_leap_does_not_load() {
         ] {
             fs::write(app.join(file), text).unwrap();
         }
-        let run = || {
-            let out = run_fixture_command(Command::new(&leap).current_dir(&app).args(["build", "--no-olean"]).env("HOME", &leap_home).env("ELAN_HOME", &elan)
+        let run = |targets: &[&str]| {
+            let out = run_fixture_command(Command::new(&leap).current_dir(&app).args(["build", "--no-olean"]).args(targets).env("HOME", &leap_home).env("ELAN_HOME", &elan)
                 .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
                 .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
             let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             (out.status.success(), text)
         };
         let build = || {
-            let (built, text) = run();
+            let (built, text) = run(&[]);
             assert!(built, "{}: {text}", lakefile.0);
             (text.contains("Built App"), text)
         };
@@ -9844,11 +9867,26 @@ fn a_library_builds_without_what_leap_does_not_load() {
             let (built, text) = build();
             assert_eq!(built, lakefile.0 == "lakefile.lean", "{name}: {text}");
         }
-        // Lake refuses a target that is not there or is no shared library.
         if lakefile.0 == "lakefile.toml" {
+            // Another package's module has the name of the plugin's, and a library whose name is none of its modules'.
+            let (built, text) = run(&["Warned"]);
+            for why in ["`dep/Plugin:shared`, whose module `Plugin` has the name of another", "`Other:shared`, a Lean library without a module"] {
+                assert!(built && text.contains(why), "{why}: {text}");
+            }
+            // `lean` itself loads no plugin of the file's library, whether a plan with it was kept or not.
+            for file in ["OfAbsent.lean", "OfBroken.lean"] {
+                for (args, checks) in [(&["env", "lean", file][..], true), (&["lean", file], false), (&["env", "lean", file], true)] {
+                    let out = run_fixture_command(Command::new(&leap).current_dir(&app).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
+                        .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
+                        .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+                    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                    assert!(out.status.success() == checks && text.contains("41") == checks, "{args:?}: {text}");
+                }
+            }
+            // Lake refuses a target that is not there or is no shared library.
             for (target, error) in [("Extra:missing", "unknown facet"), ("Extra:static", "expected 'dynlib'"), ("+NoSuch:dynlib", "not found in workspace")] {
                 fs::write(app.join(lakefile.0), lakefile.1.replace("app/Extra:shared", target)).unwrap();
-                let (built, text) = run();
+                let (built, text) = run(&[]);
                 assert!(!built && text.contains(error), "{target}: {text}");
             }
         }

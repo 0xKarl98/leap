@@ -9,7 +9,7 @@ pub struct Layout {
     pub names: Vec<String>,
     /// Each module's imports, as build-order indices with `imports.txt`'s flags (`p` public, `a` import all, `m` meta).
     pub imports: Vec<Vec<(usize, &'static str)>>,
-    /// The root modules of the plugins of a module's library, as build-order indices in the order in which Lean loads them, for
+    /// The modules of the plugins of a module's library, whose initializers run, as build-order indices in the order in which Lean loads them, for
     /// each module that has any. It does not import them.
     pub plugins: rustc_hash::FxHashMap<usize, Vec<usize>>,
     /// Each project module's index in the stock export (the dependencies and a plan's modules have none: `usize::MAX`).

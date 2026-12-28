@@ -57,7 +57,7 @@ pub(crate) struct SessionConfig {
     pub natives: std::collections::HashMap<String, PathBuf>,
     /// Precompiled module names from the Lake plan.
     pub precompiled: Vec<String>,
-    /// The root modules of the plugins of the file's library, in the order in which Lean loads them.
+    /// The modules of the plugins of the file's library, whose initializers run, in the order in which Lean loads them.
     pub plugins: Vec<String>,
     /// Lean `.olean` search path (`Lean.initSearchPath`: `LEAN_PATH` + `<toolchain>/lib/lean`).
     pub olean_search_path: Vec<String>,

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 mod kit;
 
-use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, log_warn, transitive_module_closure};
+use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, linked_modules, log_warn};
 use crate::artifact::{Hash, hex};
 use crate::build::{
     executable::{FileStamp, RecordState, Slot, Slots, file_stamp},
@@ -778,7 +778,7 @@ impl Programs {
         let mut record_cache: FxHashMap<&str, RecordState> = FxHashMap::default();
         let mut active: Vec<(&String, rustc_hash::FxHashSet<&str>)> = Vec::with_capacity(roots.len());
         for root in roots {
-            let needed = transitive_module_closure(plan, std::slice::from_ref(root));
+            let needed = linked_modules(plan, root);
             if needed.is_empty() {
                 this.refused.insert(root.clone(), "no current native build plan".into());
                 continue;

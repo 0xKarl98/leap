@@ -502,32 +502,46 @@ its package's), the libraries Lean loads for its modules (`dynlibs`) or what its
 def hasNatives (lib : LeanLib) : Bool :=
   hasModuleInputs lib || !lib.moreLinkObjs.isEmpty || !lib.moreLinkLibs.isEmpty || !lib.pkg.externLibs.isEmpty
 
-/-- The root modules of the workspace's Lean code of which the target `key` of a library of `pkg` is the shared library: of a
-library's `shared` facet its roots, of a module's `dynlib` facet the module. -/
-def leanDynlibRoots? (ws : Workspace) (pkg : Package) (key : PartialBuildKey) : Option (Array Name) :=
+/-- The library (its `shared` facet) or module (its `dynlib` facet) of the workspace of whose Lean code the target `key` of a
+library of `pkg` is the shared library. -/
+def leanDynlib? (ws : Workspace) (pkg : Package) (key : PartialBuildKey) : Option (LeanLib ⊕ Lake.Module) :=
   let owner? (name : Name) := if name.isAnonymous then some pkg else
     ws.packages.find? fun p => p.keyName == name || p.baseName == name
   match (key : BuildKey) with
-  | .facet (.packageTarget owner lib) `shared => do (← (← owner? owner).leanLibs.find? (·.name == lib)).config.roots
-  | .facet (.packageModule owner mod) `dynlib => do #[(← (← owner? owner).findTargetModule? mod).name]
-  | .facet (.module mod) `dynlib => do #[(← ws.findModule? mod).name]
+  | .facet (.packageTarget owner lib) `shared => do .inl <$> (← owner? owner).leanLibs.find? (·.name == lib)
+  | .facet (.packageModule owner mod) `dynlib => do .inr <$> (← owner? owner).findTargetModule? mod
+  | .facet (.module mod) `dynlib => .inr <$> ws.findModule? mod
   | _ => none
 
-/-- The plugins of library `lib`, in the order in which Lean loads them: each with its name and, when it is Lean code of the
-workspace, its root modules. -/
+/-- The module whose initializer Lean runs for the plugin `dynlib` (`Lean.loadPlugin`): the one that the name of the file
+stands for, which is a library's `libName`. None when a library has no such module: the plugin doesn't load. -/
+def pluginModule? : LeanLib ⊕ Lake.Module → Option Lake.Module
+  | .inr mod => some mod
+  | .inl lib => do
+    let stem := (lib.libName.dropSuffix "_shared").toString
+    let name ← (#[lib.name] ++ lib.config.roots).find? fun name =>
+      lib.config.globs.any (·.matches name) && mkModuleInitializationStem name lib.pkg.id? == stem
+    return {lib, name}
+
+/-- The plugins of library `lib`, in the order in which Lean loads them: each with its name, whether it is Lean code of the
+workspace and, when Lean loads that, the module whose initializer runs, with its file. -/
 def pluginsJ (ws : Workspace) (lib : LeanLib) : Json :=
-  Json.arr <| lib.plugins.map fun target => Json.mkObj [
-    ("name", toJson (toString target.key)),
-    ("roots", toJson ((leanDynlibRoots? ws lib.pkg target.key).map (·.map (·.toString))))]
+  Json.arr <| lib.plugins.map fun target =>
+    let dynlib := leanDynlib? ws lib.pkg target.key
+    Json.mkObj [
+      ("name", toJson (toString target.key)),
+      ("lean", toJson dynlib.isSome),
+      ("module", toJson <| (dynlib >>= pluginModule?).map fun mod =>
+        Json.mkObj [("name", toJson mod.name.toString), ("file", toJson mod.leanFile.toString)])]
 
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the
-hashes of the traces of its `extraDep` facet and its `dynlibs`. leap loads no plugins, and no shared libraries of the workspace's
-Lean code: it doesn't build them. -/
+hashes of the traces of its `extraDep` facet and its `dynlibs`. leap builds no shared libraries of the workspace's Lean code:
+it runs a plugin's modules itself (`pluginsJ`), and has no use for one among the `dynlibs`. -/
 def fetchModuleInputs (lib : LeanLib) : FetchM (Job String) := do
   let hash {α : Type} (job : Job α) : FetchM (Job String) :=
     job.mapM (sync := true) fun _ => return (← getTrace).hash.toString
   let ws ← getWorkspace
-  let dynlibs : TargetArray Lake.Dynlib := lib.dynlibs.filter fun target => (leanDynlibRoots? ws lib.pkg target.key).isNone
+  let dynlibs : TargetArray Lake.Dynlib := lib.dynlibs.filter fun target => (leanDynlib? ws lib.pkg target.key).isNone
   let hashes := #[← hash (← lib.extraDep.fetch), ← hash (← dynlibs.fetchIn lib.pkg "module dynlibs")]
   return (Job.collectArray hashes "module inputs").map (sync := true) (" ".intercalate ·.toList)
 

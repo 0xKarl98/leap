@@ -309,7 +309,7 @@ pub struct Module {
     pub module: bool,
     /// Its header's imports (Lean's `HeaderSyntax.imports`), the toolchain's included.
     pub imports: Vec<Import>,
-    /// The root modules of its library's plugins, whose initializers run before its imports' do. The module does not
+    /// The modules of its library's plugins ([`PluginMeta::module`]), whose initializers run before its imports' do. The module does not
     /// import them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
@@ -1917,9 +1917,16 @@ pub struct SeedModuleMeta {
 pub struct PluginMeta {
     /// The target, as Lake writes it.
     pub name: String,
-    /// The root modules of the plugin's Lean code. None when it is no library or module of the workspace: leap doesn't load
-    /// it.
-    pub roots: Option<Vec<String>>,
+    /// Whether it is Lean code of the workspace: a library or a module.
+    pub lean: bool,
+    /// The module of that code whose initializer Lean runs. None when Lean finds none.
+    pub module: Option<PluginModule>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PluginModule {
+    pub name: String,
+    pub file: PathBuf,
 }
 
 /// A workspace library in `Workspace.findModule?` search order (packages forward, each package's `leanLibs` reversed).
@@ -2405,9 +2412,26 @@ enum ModRef {
     Lib(usize),
 }
 
-/// The root modules of the plugins leap loads, in the order in which Lean loads them.
-fn plugin_roots(plugins: &[PluginMeta]) -> impl Iterator<Item = &String> {
-    plugins.iter().flat_map(|p| p.roots.iter().flatten())
+/// The module whose initializers leap runs for `plugin`, or why it can't load it.
+fn plugin_module<'a>(
+    plugin: &'a PluginMeta,
+    meta: &WorkspaceMeta,
+    cwd: &Path,
+    seed_idx: &rustc_hash::FxHashMap<&str, usize>,
+    find_ws_lib: &mut dyn FnMut(&str) -> Option<usize>,
+) -> Result<&'a String, String> {
+    if !plugin.lean { return Err("which is no Lean library or module of the workspace".into()); }
+    let Some(PluginModule { name, file }) = &plugin.module else {
+        return Err("a Lean library without a module of the library's name, whose initializer Lean would run".into());
+    };
+    // A plan has one module of a name.
+    let of_lib = find_ws_lib(name).map(|i| mod_to_file_path(&meta.libs[i].src_dir, name, "lean"));
+    let of_seed = seed_idx.get(name.as_str()).map(|&i| meta.seed_modules[i].file.clone());
+    let own = clean_lexical_path(cwd, file);
+    if of_lib.is_none() || of_lib.into_iter().chain(of_seed).any(|other| clean_lexical_path(cwd, &other) != own) {
+        return Err(format!("whose module `{name}` has the name of another module of the workspace"));
+    }
+    Ok(name)
 }
 
 enum Scanned {
@@ -2609,7 +2633,8 @@ fn resolve_from_meta_with_kept(
                     Some(&i) => &meta.seed_modules[i].plugins[..],
                     None => find_ws_lib(&name).map_or(&[][..], |i| &meta.libs[i].plugins),
                 };
-                for module in imports.iter().map(|i| &i.module).chain(plugin_roots(plugins)) {
+                let plugins: Vec<&String> = plugins.iter().filter_map(|p| plugin_module(p, &meta, cwd, &seed_idx, &mut find_ws_lib).ok()).collect();
+                for module in imports.iter().map(|i| &i.module).chain(plugins) {
                     if !discovered.contains(module)
                         && let Some(lib_i) = find_ws_lib(module)
                     {
@@ -2783,13 +2808,19 @@ fn resolve_from_meta_with_kept(
                 visit(&imp.module, false, meta, parsed_libs, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
             }
         }
-        for p in plugins.iter().filter(|p| p.roots.is_none()) {
-            let library = match mref { ModRef::Seed(i) => &meta.seed_modules[i].lib_name, ModRef::Lib(i) => &meta.libs[i].name };
-            let warning = format!("warning: {library}: leap can't load the plugin `{}`, which is no Lean library or module of the workspace; the library is built without it", p.name);
-            // Once for the library, at the first of its modules.
-            if !rows.iter().any(|m| m.warnings.contains(&warning)) { warnings.push(warning); }
+        let mut loaded = Vec::new();
+        for p in plugins {
+            match plugin_module(p, meta, cwd, seed_idx, find_ws_lib) {
+                Ok(module) => loaded.push(module.clone()),
+                Err(why) => {
+                    let library = match mref { ModRef::Seed(i) => &meta.seed_modules[i].lib_name, ModRef::Lib(i) => &meta.libs[i].name };
+                    let warning = format!("warning: {library}: leap can't load the plugin `{}`, {why}; the library is built without it", p.name);
+                    // Once for the library, at the first of its modules.
+                    if !rows.iter().any(|m| m.warnings.contains(&warning)) { warnings.push(warning); }
+                }
+            }
         }
-        let plugins: Vec<String> = plugin_roots(plugins).cloned().collect();
+        let plugins = loaded;
         for root in &plugins {
             visit(root, false, meta, parsed_libs, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
         }
@@ -3487,8 +3518,8 @@ pub fn resolve_targets_from_catalog(
     }
 }
 
-/// Dependency modules `deps` in canonical topological order ([`crate::artifact::canonical_order`]), of their imports among
-/// them and their names: the same order whatever order they come in.
+/// Dependency modules `deps` in canonical topological order ([`crate::artifact::canonical_order`]), of those among them that
+/// are built before each ([`Module::dependencies`]) and their names: the same order whatever order they come in.
 fn canonical(deps: Vec<&Module>) -> Vec<&Module> {
     if deps.len() <= 1 {
         return deps;
@@ -3501,7 +3532,7 @@ fn canonical(deps: Vec<&Module>) -> Vec<&Module> {
     let ids: Vec<usize> = (0..deps.len()).collect();
     let order = crate::artifact::canonical_order(
         &ids,
-        &|k| deps[k].imports.iter().filter_map(|i| index.get(i.module.as_str()).copied()).collect(),
+        &|k| deps[k].dependencies().filter_map(|m| index.get(m).copied()).collect(),
         &|k| deps[k].name.clone(),
     );
     order.into_iter().map(|k| deps[k]).collect()
