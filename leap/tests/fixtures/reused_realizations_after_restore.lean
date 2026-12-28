@@ -45,7 +45,7 @@ elab "siblings" : tactic => do
   setEnv base
   discard <| Meta.getEqnsFor? ``f
   let two ← getEnv
-  logInfo m!"{[base, one, two].map (·.containsOnBranch `f.eq_1)}"
+  unless [base, one, two].map (·.containsOnBranch `f.eq_1) == [false, true, true] do throwError "another branch"
   setEnv one
 
 theorem branches (n : Nat) (h : f n = 0) : False := by
@@ -58,7 +58,7 @@ elab "realized" : tactic => do
   for _ in [0:2] do
     setEnv base
     Meta.realizeConst ``f `f.eq_1 (throwError "made again")
-    logInfo m!"{base.containsOnBranch `f.eq_1} {(← getEnv).containsOnBranch `f.eq_1}"
+    if base.containsOnBranch `f.eq_1 || !(← getEnv).containsOnBranch `f.eq_1 then throwError "not replayed"
 
 theorem direct (n : Nat) (h : f n = 0) : False := by
   realized

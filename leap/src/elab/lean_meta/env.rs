@@ -4105,12 +4105,14 @@ pub fn replayed_constants<C: Core>(rt: &mut Rt<H<C>>, names: &[Name], state: Cor
             && (rt.elab().command.held_realizations.contains_key(&n) || state.with_value(rt, |st| off_branch(rt, Env::lean(st.env()), n)))
     }).collect();
     // What an earlier declaration's proof realized is new to this branch, though its binding is there already.
-    let reused = names.iter().any(|&n| {
+    let reused: Vec<Name> = names.iter().copied().filter(|&n| {
         let e = rt.elab();
         e.command.async_realized.contains(&n)
             && (!e.branch_realized.contains(&n) || state.with_value(rt, |st| before_reuse(rt, Env::lean(st.env()), n)))
-    });
-    bind_constants(rt, names.iter().copied().map(|name| (name, false)), state, reused)?;
+    }).collect();
+    bind_constants(rt, names.iter().copied().map(|name| (name, false)), state, !reused.is_empty())?;
+    let at = state_epoch(rt, state);
+    for n in reused { rt.elab().reused_at.entry(n).or_default().push(at); }
     for &n in names {
         rt.elab().restore_realization(n);
     }
@@ -4133,6 +4135,7 @@ pub(super) fn replayed_natively<C: Core>(rt: &mut Rt<H<C>>, names: &[Name]) -> R
         return Ok(());
     }
     for &n in names {
+        rt.elab().reused_at.remove(&n);
         rt.elab().restore_held_realization(n);
     }
     bind_replayed(rt, names);
