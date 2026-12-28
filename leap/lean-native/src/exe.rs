@@ -7,7 +7,7 @@
 //!   `tailcc` for wide arities with AArch64 even stack-arg padding and `@leap.exe.tshim.N`).
 //! - Calls into stock prebuilt core archives, C `@[extern]`s, `@[export]`s, module initializers,
 //!   and closure entries use stock's C ABI (`ccc` with `zeroext` on `uint8_t`/`uint16_t`/`bool`,
-//!   C-ABI (`zeroext`/`signext`, `dso_local`, `nounwind uwtable` matching stock `leanc` C mode).
+//!   `dso_local`, and `nounwind uwtable` matching stock `leanc` C mode).
 //! - Allocation, deallocation, sticky RC (`LEAN_RC_STICKY`, `LEAN_RC_INC_MAX`), once cells,
 //!   static simple ground terms, `initialize_*`, and `main`/`run_main` match stock Lean 4.37
 //!   `lean.h`, `SimpleGroundExpr.lean`, and `EmitC.lean`.

@@ -99,13 +99,20 @@ fn main() {
 
     let (mut world, all_mods) = extract_exe_program(&images, &root_name);
 
-    // Compute runtime-reachable modules from `root_name` (when `root_name` uses the module system,
-    // `meta import` edges are comptime-only and do not pull `libLean.a` / `libLake.a` into the link).
+    // Compute reachable modules from `root_name`. When `root_name` uses the module system and does
+    // not export dynamic symbols (`--support-interpreter`), `main` calls `runtime_initialize_*` so
+    // `meta import` edges of `module` files are unreachable at run time (and do not pull `libLean.a`
+    // or `libLake.a` into the link). A legacy (non-`module`) root calls `initialize_*` (all phases),
+    // which reaches `meta import`s of imported `module` files.
     let by_name: FxHashMap<&ExeName, usize> = all_mods
         .iter()
         .enumerate()
         .map(|(i, m)| (&m.module_name, i))
         .collect();
+    let root_is_module = by_name
+        .get(&root_name)
+        .is_some_and(|&idx| all_mods[idx].is_module);
+    let skip_meta = root_is_module && !support_interpreter;
     let mut runtime_reachable: FxHashSet<ExeName> = FxHashSet::default();
     let mut stack = vec![root_name.clone()];
     while let Some(cur) = stack.pop() {
@@ -115,7 +122,7 @@ fn main() {
         if let Some(&idx) = by_name.get(&cur) {
             let m = &all_mods[idx];
             for imp in &m.imports {
-                if m.is_module && imp.is_meta {
+                if skip_meta && m.is_module && imp.is_meta {
                     continue;
                 }
                 stack.push(imp.module.clone());
