@@ -3177,13 +3177,20 @@ mod tests {
         bad_section[entries_start + 73 + 17] = 0;
         assert!(decode_set_index(&bad_section, &tc, &mh, 2).is_none());
 
-        // Entry 0: hash(32) + mod_id(4) + origin(1) + base(32) + n_direct(4) + dir1(17 + 1*49).
-        let entry1_start = entries_start + 32 + 4 + 1 + 32 + 4 + 17 + 49;
+        // Entry 0: hash(32) + mod_id(4) + origin(1) + base(32) + n_direct(4) + dir1(17 + 1*49) + no cold extensions(4).
+        let entry1_start = entries_start + 32 + 4 + 1 + 32 + 4 + 17 + 49 + 4;
         let flag0_off = entry1_start + 32 + 4 + 1 + 32 + 4 + 4;
         assert_eq!(bytes[flag0_off], 1 | 4); // public | meta
         let mut bad_flags = bytes.clone();
         bad_flags[flag0_off] = 8;
         assert!(decode_set_index(&bad_flags, &tc, &mh, 2).is_none());
+
+        // The last entry's cold extensions end the index: their count, above one, and their names.
+        let names_off = bytes.len() - 8;
+        assert_eq!(bytes[names_off - 4..names_off], 3u32.to_le_bytes());
+        let mut bad_name = bytes.clone();
+        bad_name[names_off..names_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_set_index(&bad_name, &tc, &mh, 2).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
