@@ -9,6 +9,7 @@
 - The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
 - When running a program through leap (`leap exe`, a launcher executable, or `lean --run`) in a terminal falls back to a long one-time dependency kernel replay, leap prints a short notice on stderr after two seconds instead of waiting silently (#1249).
 - A project of many thousands of modules builds within Linux's usual limit on the memory mappings of a process (`vm.max_map_count`), also with `LEAP_NO_REGION_PACK`. When leap cannot map a file or open a built module because of a limit of the system, on mappings, open files or memory, the build ends with an error that says what to do, and nothing is deleted from the cache (#1277).
+- **leap loads a library's `plugins`,** as `lake build` does: linters, attributes and options of a plugin work in the library's modules, in `leap build`, in `leap lean FILE` and in the editor, and a changed plugin rebuilds the library. Until now leap ignored plugins. **A build that passed with leap can fail now, with the lint errors that `lake build` reports too**, for example in ArkLib. A plugin has to be a Lean library or module of the workspace (`Lib:shared`, `+Module:dynlib`); for any other, leap prints a warning and builds the library without it (#1260).
 
 ## 4.37-0.16, 4.36-0.16
 
