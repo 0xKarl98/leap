@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 
 ## 4.37-0.17, 4.36-0.17
