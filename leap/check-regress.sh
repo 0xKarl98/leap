@@ -30,6 +30,8 @@ LEAP="$TMP/bin/leap"
 LAKE="$TMP/bin/lake"
 STOCK_LAKE="$STOCK_BIN/lake"
 export ELAN_HOME="${ELAN_HOME:-$HOME/.elan}"
+# Ensure the toolchain's native library exists before sandboxed Phase 2 runs read-only against `native/`.
+HOME="$TMP/home" LEAP_TOOLCHAIN="$LEAP_TOOLCHAIN" "$LEAP_ELAB" native-env >/dev/null
 
 pass=0
 fail=0
