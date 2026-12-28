@@ -1857,6 +1857,8 @@ pub struct Exts {
     /// The environment layers of native work Lean code entered that took records Lean code can still drop, each
     /// with the constants epoch of the Lean environment it is in (`bind_record_layer`).
     pub(super) record_layers: Shared<RecordLayers>,
+    /// The layers entered and not yet bound to an environment or dropped: the module's states have their records.
+    open_record_layers: Vec<RecordLayer>,
     /// The last layer made, and the last one whose records are the module's (`settle_record_layers`).
     last_record_layer: RecordLayer,
     /// While a logged message's live environment is current (`LiveEnvironment::with`): its reads see the record
@@ -4610,12 +4612,20 @@ pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
 
 /// A layer of its own for the records of native work Lean code entered.
 pub(super) fn new_record_layer<C: Core>(rt: &mut Rt<H<C>>) -> RecordLayer {
-    rt.host.exts.last_record_layer += 1;
-    rt.host.exts.last_record_layer
+    let exts = &mut rt.host.exts;
+    exts.last_record_layer += 1;
+    exts.open_record_layers.push(exts.last_record_layer);
+    exts.last_record_layer
+}
+
+/// The layer `layer` is bound to an environment, or dropped.
+pub(super) fn close_record_layer(exts: &mut Exts, layer: RecordLayer) {
+    exts.open_record_layers.retain(|&open| open != layer);
 }
 
 /// The records of `layer` are in the Lean environments at constants epoch `epoch`.
 pub(super) fn bind_record_layer_at<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer, epoch: usize) {
+    close_record_layer(&mut rt.host.exts, layer);
     rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: None, visible: true });
 }
 
@@ -4657,6 +4667,7 @@ pub(super) fn bind_record_layer<C: Core, S: EnvState>(rt: &mut Rt<H<C>>, layer: 
     let module = rt.elab().module;
     let epoch = rt.host.exts.enter_constants_epoch(module, parent, &[]);
     set_state_epoch(rt, state, epoch)?;
+    close_record_layer(&mut rt.host.exts, layer);
     rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: Some(State::of(state.erase())), visible: true });
     Ok(())
 }
@@ -4722,8 +4733,8 @@ struct TakenState {
 struct LayeredBase {
     /// The state before the first record or scope change of a layer not yet settled.
     base: TakenState,
-    /// The states that a selection left while the module had the extension's state from Lean code (`Exts::carried`),
-    /// by the layers visible then: the records and scope changes do not make what Lean code changed in them.
+    /// The extension's states from Lean code (`Exts::carried`), by the layers whose records the module's states had then
+    /// (`Exts::present_layers`): the records and scope changes do not make what Lean code changed in them.
     left: Vec<(std::sync::Arc<[RecordLayer]>, TakenState)>,
 }
 
@@ -4732,78 +4743,127 @@ impl LayeredBase {
         LayeredBase { base: TakenState { state, taken, seen }, left: Vec::new() }
     }
 
-    fn leave(&mut self, visible: &std::sync::Arc<[RecordLayer]>, state: TakenState) {
-        match self.left.iter_mut().find(|(layers, _)| layers == visible) {
+    fn leave(&mut self, present: &std::sync::Arc<[RecordLayer]>, state: TakenState) {
+        match self.left.iter_mut().find(|(layers, _)| layers == present) {
             Some((_, left)) => *left = state,
-            None => self.left.push((visible.clone(), state)),
+            None => self.left.push((present.clone(), state)),
         }
     }
 
-    fn left_at(&self, visible: &[RecordLayer]) -> Option<&TakenState> {
-        self.left.iter().find_map(|(layers, state)| (**layers == *visible).then_some(state))
+    fn left_at(&self, present: &[RecordLayer]) -> Option<&TakenState> {
+        self.left.iter().find_map(|(layers, state)| (**layers == *present).then_some(state))
     }
 }
 
-/// The module's extension states after the visibility of the record layers `changed` changed, which took the records
-/// `removed` out of the log and `resumed` back into it, and changed the scope log from `first_scope_op` on. A state that
-/// has passed any of these goes back to its layered base. A state that Lean code changed comes back with the selection
-/// that it was left at.
-pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, changed: &[(RecordLayer, usize, bool)], removed: &[std::sync::Arc<super::Logged>],
-    resumed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) {
-    if !removed.is_empty() || !resumed.is_empty() {
-        for c in rt.host.exts.pinned_catch_ups.values_mut() { c.with_records = None; }
+impl Exts {
+    /// The layers whose records the module's states have, before the visibility of the layers `changed` changed: the
+    /// visible ones, and those still open.
+    fn present_layers(&self, changed: &[(RecordLayer, usize, bool)]) -> std::sync::Arc<[RecordLayer]> {
+        let mut layers: Vec<RecordLayer> = self.record_layers.bound.iter()
+            .filter(|b| b.visible != changed.iter().any(|&(layer, ..)| layer == b.layer)).map(|b| b.layer)
+            .chain(self.open_record_layers.iter().copied()).collect();
+        layers.sort_unstable();
+        layers.into()
     }
-    let exts = &mut rt.host.exts;
-    if exts.layered_bases.is_empty() { return; }
-    // A state can have passed a suspended record without ever encoding it.
-    let earliest_resumed = resumed.iter().map(|r| r.id as usize).min();
-    let mut names = FxHashSet::default();
-    let mut entries = Vec::new();
-    for rec in removed {
-        let Some(es) = cached_record_entries(exts, rec) else { continue; };
-        for k in 0..es.ref_handle().array_size() {
-            names.insert(name_key(es.ref_handle().array_get(k).field(0)));
+
+    /// The module state of extension `i`, if it has one.
+    fn taken_state(&self, i: usize) -> Option<TakenState> {
+        Some(TakenState {
+            state: self.base.get(&i)?.clone(),
+            taken: self.applied.get(&i).map_or(0, |&(_, taken)| taken),
+            seen: self.scope_seen.get(&i).copied().unwrap_or(0),
+        })
+    }
+
+    /// The extensions with a layered base whose module state has passed one of the records `removed` from the log or
+    /// `resumed` into it, or the scope change at `first_scope_op`.
+    fn passed_layers(&mut self, removed: &[std::sync::Arc<super::Logged>], resumed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) -> Vec<usize> {
+        if removed.is_empty() && resumed.is_empty() && first_scope_op.is_none() { return Vec::new(); }
+        // A state can have passed a suspended record without ever encoding it.
+        let earliest_resumed = resumed.iter().map(|r| r.id as usize).min();
+        let mut names = FxHashSet::default();
+        let mut entries = Vec::new();
+        for rec in removed {
+            let Some(es) = cached_record_entries(self, rec) else { continue; };
+            for k in 0..es.ref_handle().array_size() {
+                names.insert(name_key(es.ref_handle().array_get(k).field(0)));
+            }
+            // The names stay theirs while the set holds them.
+            entries.push(es);
         }
-        // The names stay theirs while the set holds them.
-        entries.push(es);
-    }
-    let bound = &exts.record_layers.bound;
-    let visible: Vec<RecordLayer> = bound.iter().filter(|b| b.visible).map(|b| b.layer).collect();
-    let visible_before: std::sync::Arc<[RecordLayer]> = bound.iter()
-        .filter(|b| b.visible != changed.iter().any(|&(layer, ..)| layer == b.layer)).map(|b| b.layer).collect();
-    let mut restored = Vec::new();
-    let mut left = Vec::new();
-    for (&i, layered) in exts.layered_bases.iter() {
-        let passed = exts.applied.get(&i).is_some_and(|(p, taken)| {
+        self.layered_bases.keys().copied().filter(|i| self.applied.get(i).is_some_and(|(p, taken)| {
             earliest_resumed.is_some_and(|id| id <= *taken) || names.contains(&name_key(p.ref_handle().field(1)))
-        }) || first_scope_op.is_some_and(|first| exts.scope_seen.get(&i).is_some_and(|&seen| seen > first));
-        let back = layered.left_at(&visible);
-        if passed || back.is_some() {
-            restored.push((i, back.unwrap_or(&layered.base).clone()));
+        }) || first_scope_op.is_some_and(|first| self.scope_seen.get(i).is_some_and(|&seen| seen > first))).collect()
+    }
+
+    fn put_back(&mut self, states: Vec<(usize, TakenState)>) {
+        if states.is_empty() { return; }
+        for (i, to) in states {
+            if let Some((p, _)) = self.applied.get(&i).cloned() { self.applied.insert(i, (p, to.taken)); }
+            self.base.insert(i, to.state);
+            self.scope_seen.insert(i, to.seen);
         }
-        // Also one that stays now: a later selection can take it back, and then this one can return.
-        if exts.carried.contains(&i) && let Some(state) = exts.base.get(&i).cloned() {
-            let taken = exts.applied.get(&i).map_or(0, |&(_, taken)| taken);
-            let seen = exts.scope_seen.get(&i).copied().unwrap_or(0);
-            left.push((i, TakenState { state, taken, seen }));
+        self.clear_envs();
+    }
+
+    /// The module's extension states after the visibility of the record layers `changed` changed, which took the records
+    /// `removed` out of the log and `resumed` back into it, and changed the scope log from `first_scope_op` on. A state
+    /// that has passed any of these goes back to its layered base. A state that Lean code changed is kept for the
+    /// selection it is left at, and comes back with it.
+    pub(super) fn reselect_layered_states(&mut self, changed: &[(RecordLayer, usize, bool)], removed: &[std::sync::Arc<super::Logged>],
+        resumed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) {
+        if self.layered_bases.is_empty() { return; }
+        let passed = self.passed_layers(removed, resumed, first_scope_op);
+        let (before, now) = (self.present_layers(changed), self.present_layers(&[]));
+        let mut states = Vec::new();
+        let mut left = Vec::new();
+        for (&i, layered) in self.layered_bases.iter() {
+            let back = layered.left_at(&now);
+            if back.is_some() || passed.contains(&i) {
+                states.push((i, back.unwrap_or(&layered.base).clone()));
+            }
+            // Also one that stays now: a later selection can take it back, and then this one can return.
+            if self.carried.contains(&i) && let Some(state) = self.taken_state(i) { left.push((i, state)); }
         }
+        for (i, state) in left {
+            self.layered_bases.get_mut(&i).expect("a layered base").leave(&before, state);
+        }
+        self.put_back(states);
     }
-    for (i, state) in left {
-        exts.layered_bases.get_mut(&i).expect("a layered base").leave(&visible_before, state);
+
+    /// The module's extension states after a layer was dropped that was never bound, with its records `removed` and its
+    /// scope changes from `first_scope_op` on. The selection stays. A state that took any of these goes back to the one
+    /// Lean code left at this selection or to its layered base; none is kept, since it has what was dropped.
+    pub(super) fn drop_from_layered_states(&mut self, removed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) {
+        if self.layered_bases.is_empty() { return; }
+        let now = self.present_layers(&[]);
+        let states = self.passed_layers(removed, &[], first_scope_op).into_iter().map(|i| {
+            let layered = &self.layered_bases[&i];
+            (i, layered.left_at(&now).unwrap_or(&layered.base).clone())
+        }).collect();
+        self.put_back(states);
     }
-    if restored.is_empty() { return; }
-    for (i, to) in restored {
-        if let Some((p, _)) = exts.applied.get(&i).cloned() { exts.applied.insert(i, (p, to.taken)); }
-        exts.base.insert(i, to.state);
-        exts.scope_seen.insert(i, to.seen);
+
+    /// Lean code's state of extension `i` is the module's now, in place of those it had at other selections.
+    fn carry_layered_state(&mut self, i: usize) {
+        if !self.layered_bases.contains_key(&i) { return; }
+        let (present, state) = (self.present_layers(&[]), self.taken_state(i).expect("the carried state"));
+        let layered = self.layered_bases.get_mut(&i).expect("a layered base");
+        layered.left.clear();
+        layered.leave(&present, state);
     }
-    exts.clear_envs();
+
+    /// Diagnostics that pin a module state take the log's records again, since some left it or came back.
+    pub(super) fn forget_pinned_records(&mut self) {
+        for c in self.pinned_catch_ups.values_mut() { c.with_records = None; }
+    }
 }
 
 /// The records of the layers made so far are the module's: no Lean code drops them any more.
 pub(super) fn settle_record_layers<C: Core>(rt: &mut Rt<H<C>>) -> bool {
     let exts = &mut rt.host.exts;
     exts.settled_record_layer = exts.last_record_layer;
+    exts.open_record_layers.clear();
     let suspended = exts.record_layers.bound.iter().any(|b| !b.visible);
     if !exts.record_layers.bound.is_empty() { exts.record_layers = Default::default(); }
     if !exts.layered_bases.is_empty() { exts.layered_bases = Default::default(); }
@@ -12663,7 +12723,7 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
         }
         rt.host.exts.scope_seen.insert(i, rt.host.exts.scope_log.len());
         rt.host.exts.carried.insert(i);
-        if let Some(layered) = rt.host.exts.layered_bases.get_mut(&i) { layered.left.clear(); }
+        rt.host.exts.carry_layered_state(i);
     }
     Ok(())
 }
