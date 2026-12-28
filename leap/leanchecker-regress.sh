@@ -7,7 +7,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
-LEAP_ELAB="${1:-${CARGO_TARGET_DIR:-$HERE/target}/release/leap-elab}"
+LEAP_ELAB=$(readlink -f "${1:-${CARGO_TARGET_DIR:-$HERE/target}/release/leap-elab}")
 TOOLCHAIN=$(tr -d ' \n\r' < "$HERE/lean-meta/lean-toolchain")
 ELAN_TC_NAME=$(echo "$TOOLCHAIN" | sed 's|/|---|g; s|:|---|g; s|---|--|')
 # Normalize elan toolchain dir name (`leanprover/lean4:v4.37.0` -> `leanprover--lean4---v4.37.0`).
