@@ -419,7 +419,7 @@ echo "deferred-tier: noimage: a source build made $(reproduced) evicted artifact
 
 # 3. A coverage gap: a second dependency, built here, after the downloaded one, the server down.
 mkdir -p "$work/dep2"
-printf 'import Lake\nopen Lake DSL\n\npackage dep2\n\nrequire dep from git "%s" @ "main"\n\nlean_lib Dep2\n' "$work/dep" > "$work/dep2/lakefile.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage dep2\n\nrequire dep from git "%s" @ "main"\n\ntarget gen : Unit := do\n  IO.FS.writeFile "%s" "gen"\n  return pure ()\n\nlean_lib Dep2 where\n  needs := #[gen]\n' "$work/dep" "$work/gen-ran" > "$work/dep2/lakefile.lean"
 printf 'import Dep\n\ntheorem Dep2.val : Dep.val + 1 = 42 := rfl\n' > "$work/dep2/Dep2.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/dep2/"
 git -C "$work/dep2" init -q -b main
@@ -434,7 +434,8 @@ leap build Root > "$work/gap.log" 2>&1 || { cat "$work/gap.log" >&2; fail "gap: 
 rebuilt "$work/gap.log" "\(Dep\|Base\)"
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
-# lean` and `leap lean` check it, and build no module of that package.
+# lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
+# is built either.
 consumer gap-file
 printf '\nrequire dep2 from git "%s" @ "main"\n' "$work/dep2" >> lakefile.lean
 mkdir Root
@@ -448,7 +449,14 @@ for how in "env lean" lean; do
   no_cache_failure "$work/gap-file.log"
   grep -q "Dep.thm : Dep.val + 1 = 42" "$work/gap-file.log" || { cat "$work/gap-file.log" >&2; fail "gap-file: leap $how printed something else"; }
   ! grep -qra "Dep2" .lake/leap/build/artifacts "$HOME/.cache/leap/artifacts" || fail "gap-file: leap $how built a module of a package that the file does not import"
+  [ ! -e "$work/gen-ran" ] || fail "gap-file: leap $how ran a job of a library that the file does not import"
 done
+serve
+leap build Root > "$work/gap-file-build.log" 2>&1 || { cat "$work/gap-file-build.log" >&2; fail "gap-file: the build failed"; }
+[ -e "$work/gen-ran" ] || fail "gap-file: the build did not run the library's job"
+rm "$work/gen-ran"
+leap lean Root/Plain.lean > "$work/gap-file-built.log" 2>&1 || { cat "$work/gap-file-built.log" >&2; fail "gap-file: leap lean failed over the build"; }
+[ ! -e "$work/gen-ran" ] || fail "gap-file: leap lean ran a job of a built library that the file does not import"
 
 # 3b. `get --full` before the first build, with a coverage gap and an unrelated record: the downloaded artifacts
 # complete, no set holds a link of their prefixes, and the build needs the server no more. Under --offline or

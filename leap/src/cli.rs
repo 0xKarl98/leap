@@ -5480,10 +5480,22 @@ impl Workspace {
         let (native_files, verified_natives) = if cfg.olean_only || !self.runs_jobs() {
             self.available_natives(plan)
         } else {
-            let nf = self.natives(plan, cfg);
+            // A file's jobs are those of what it imports. The plan's other libraries, whose modules it keeps when they are built, have the
+            // native parts linked last: to ask Lake whether these are up to date runs their jobs.
+            let of_file = lean_file.map(|_| {
+                let mut own = plan.clone();
+                retain_modules_below(&mut own, modules, |_| false);
+                own
+            });
+            let mut nf = self.natives(of_file.as_ref().unwrap_or(plan), cfg);
             self.custom_targets(plan, cfg);
-            let verified: rustc_hash::FxHashSet<(String, String)> =
+            let mut verified: rustc_hash::FxHashSet<(String, String)> =
                 nf.iter().map(|r| (r.package.clone(), r.library.clone())).collect();
+            if of_file.is_some() {
+                let (linked, verified_linked) = self.natives_as_linked(plan);
+                nf.extend(linked.into_iter().filter(|r| !verified.contains(&(r.package.clone(), r.library.clone()))));
+                verified.extend(verified_linked);
+            }
             (nf, verified)
         };
         let mut native_keys = plan.native_fingerprints(&native_files, &verified_natives);
