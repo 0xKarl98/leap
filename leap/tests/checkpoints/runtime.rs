@@ -3212,6 +3212,10 @@ fn lean_cli_options_match_stock() {
         ("bad-ident", &b"import Init.Data.List.Basic\nimport 5\nimport Init.Data.Nat.Basic\n"[..]),
         ("import-eof", &b"import Init.Data.List.Basic\nimport"[..]),
         ("unterminated-comment", &b"/- unterminated\nimport Init.Data.List.Basic\n"[..]),
+        ("tab-after-import", &b"import Init.Data.List.Basic\n\tdef x := 1\n"[..]),
+        ("unterminated-after-import", &b"import Init.Data.List.Basic\n/- unterminated\n"[..]),
+        ("trailing-dot", &b"import Init.\n"[..]),
+        ("trailing-dot-more", &b"import Init.Data.\nimport Init.Data.Nat.Basic\n"[..]),
     ] {
         for flag in ["--deps", "--src-deps"] {
             let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", flag], Some(src), false);

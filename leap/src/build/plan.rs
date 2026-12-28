@@ -1604,7 +1604,7 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
     }
 
     /// `moduleIdent`: a module name, the import of it with the modifiers read, and the whitespace after it.
-    fn module_ident(&mut self) {
+    fn module_ident(&mut self, lossy: bool) {
         use crate::parse::chars::{ID_BEGIN_ESCAPE, ID_END_ESCAPE, is_id_first, is_id_rest};
         // A byte-identical namespace has the same components, even with escapes. The last dot
         // belongs to the name only if another identifier follows it.
@@ -1647,6 +1647,9 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
                 return self.fail("expected identifier");
             }
             if self.input.as_bytes().get(self.pos) != Some(&b'.') || !self.starts_component(self.pos + 1) {
+                if lossy && self.input.as_bytes().get(self.pos) == Some(&b'.') {
+                    return self.fail("expected identifier");
+                }
                 self.prefix = &self.input[start..i];
                 break;
             }
@@ -1694,8 +1697,9 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
             } else {
                 let before = self.imports.len();
                 if self.modifier("all") { self.import_all = true; }
-                if self.error.is_none() { self.module_ident(); }
-                if lossy && self.error.is_some() && self.imports.len() == before {
+                if self.error.is_none() { self.module_ident(lossy); }
+                if lossy && self.error.is_some() {
+                    self.imports.truncate(before);
                     self.failed_import = true;
                 }
             }
