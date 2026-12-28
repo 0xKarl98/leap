@@ -234,7 +234,7 @@ pub fn rename_if_new(from: &Path, to: &Path) -> Result<(), i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::create_private_dir;
+    use super::{create_private_dir, unique_name};
     use std::os::unix::fs::PermissionsExt;
 
     /// A name is `PID-NUMBER`, digits alone, and no two are the same, of one process as of two whose PIDs may be the same.
