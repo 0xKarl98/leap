@@ -4,7 +4,7 @@
 //! to the CLI. Only the supervisor decides which warning to keep. A fatal build error takes precedence.
 
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -16,7 +16,7 @@ const MAX_MESSAGE: usize = if cfg!(target_os = "macos") { 511 } else { 4095 };
 pub(crate) const WARNING: &str = "warning: ";
 
 pub(crate) struct Errors {
-    read: io::PipeReader,
+    read: Mutex<Option<io::PipeReader>>,
     write: Option<io::PipeWriter>,
     pending: Mutex<Vec<u8>>,
 }
@@ -26,7 +26,7 @@ impl Errors {
         let (read, write) = io::pipe()?;
         leap_sys::process::set_nonblocking(read.as_fd(), true)?;
         leap_sys::process::set_nonblocking(write.as_fd(), true)?;
-        Ok(Self { read, write: Some(write), pending: Mutex::new(Vec::new()) })
+        Ok(Self { read: Mutex::new(Some(read)), write: Some(write), pending: Mutex::new(Vec::new()) })
     }
 
     /// Spawn `cmd` with a fresh build-diagnostic pipe inherited via `LEAP_BUILD_ERROR_FD`.
@@ -50,9 +50,13 @@ impl Errors {
         if let Some(line) = Self::take_buffered_line(&mut buf) {
             return Some(line);
         }
+        let reader_guard = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(reader) = reader_guard.as_ref() else {
+            return None;
+        };
         let mut chunk = [0u8; 4096];
         loop {
-            match (&self.read).read(&mut chunk) {
+            match (&*reader).read(&mut chunk) {
                 Ok(0) => {
                     if !buf.is_empty() {
                         let rest = std::mem::take(&mut *buf);
@@ -85,61 +89,100 @@ fn single_line(message: &str) -> String {
 struct Supervisor {
     pid: u32,
     errors: Errors,
-    parent: Option<&'static io::PipeWriter>,
+    parent: Mutex<Option<io::PipeWriter>>,
 }
 
-static INHERITED_WRITER: OnceLock<Option<io::PipeWriter>> = OnceLock::new();
+static INHERITED_WRITER: OnceLock<Mutex<Option<io::PipeWriter>>> = OnceLock::new();
 static SUPERVISOR: OnceLock<Supervisor> = OnceLock::new();
 static CACHE_FAILURE: OnceLock<String> = OnceLock::new();
 static IMAGE_WARNING: OnceLock<String> = OnceLock::new();
 const IMAGE_PREFIX: &str = "warning: cannot repair kernel image ";
 
-fn inherited_writer() -> Option<&'static io::PipeWriter> {
-    INHERITED_WRITER
-        .get_or_init(|| {
+fn inherited_writer_slot() -> &'static Mutex<Option<io::PipeWriter>> {
+    INHERITED_WRITER.get_or_init(|| {
+        let writer = (|| {
             let raw: RawFd = std::env::var(DESTINATION).ok()?.parse().ok()?;
             let owned = leap_sys::process::claim_inherited_fd(raw).ok()?;
             let _ = leap_sys::process::set_nonblocking(owned.as_fd(), true);
             Some(io::PipeWriter::from(owned))
-        })
-        .as_ref()
+        })();
+        Mutex::new(writer)
+    })
 }
 
 pub(super) fn supervise() -> io::Result<()> {
-    let parent = inherited_writer();
+    let parent = inherited_writer_slot().lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Remove `LEAP_BUILD_ERROR_FD` from the process environment so user children never inherit a
+    // stale descriptor number; forked lanes use `SUPERVISOR` in memory, and Leap helpers receive
+    // the supervisor's pipe explicitly on their `Command` via `error_write_fd` / `spawn_inheriting_error_fd`.
+    leap_sys::process::remove_env_var(DESTINATION);
     let errors = Errors::open()?;
-    let write_fd = errors.write.as_ref().expect("supervisor error pipe writer").as_raw_fd();
-    leap_sys::process::set_env_var(DESTINATION, write_fd.to_string());
-    SUPERVISOR.set(Supervisor { pid: std::process::id(), errors, parent }).ok().expect("one build supervisor");
+    SUPERVISOR
+        .set(Supervisor { pid: std::process::id(), errors, parent: Mutex::new(parent) })
+        .ok()
+        .expect("one build supervisor");
     Ok(())
+}
+
+/// Close supervisor-only diagnostic descriptors (the supervisor's pipe read end and the outer CLI's
+/// pipe write end) in a forked lane so project code running in the lane can only write to the
+/// lane-to-supervisor pipe.
+pub(super) fn after_fork_in_lane() {
+    if let Some(s) = SUPERVISOR.get() && s.pid != std::process::id() {
+        let _ = s.errors.read.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = s.parent.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    if let Some(slot) = INHERITED_WRITER.get() {
+        let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 fn supervisor() -> Option<&'static Supervisor> {
     SUPERVISOR.get().filter(|s| s.pid == std::process::id())
 }
 
-fn reporting_writer() -> Option<&'static io::PipeWriter> {
+fn send_to_reporting_writer(message: &str) -> bool {
     match SUPERVISOR.get() {
-        Some(s) if s.pid == std::process::id() => s.parent,
-        Some(s) => s.errors.write.as_ref(),
-        None => inherited_writer(),
+        Some(s) if s.pid == std::process::id() => {
+            s.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| send(w, message).is_ok())
+        }
+        Some(s) => s.errors.write.as_ref().is_some_and(|w| send(w, message).is_ok()),
+        None => inherited_writer_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| send(w, message).is_ok()),
+    }
+}
+
+fn has_reporting_writer() -> bool {
+    match SUPERVISOR.get() {
+        Some(s) if s.pid == std::process::id() => s.parent.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        Some(s) => s.errors.write.is_some(),
+        None => inherited_writer_slot().lock().unwrap_or_else(|e| e.into_inner()).is_some(),
     }
 }
 
 /// The diagnostic pipe write descriptor that helper child processes (`kernel-worker`, `native-env`)
 /// spawned by this build process should inherit via `LEAP_BUILD_ERROR_FD`.
-pub(crate) fn error_write_fd() -> Option<BorrowedFd<'static>> {
+pub(crate) fn error_write_fd() -> Option<io::PipeWriter> {
     match SUPERVISOR.get() {
-        Some(s) => s.errors.write.as_ref().map(|w| w.as_fd()),
-        None => inherited_writer().map(|w| w.as_fd()),
+        Some(s) => s.errors.write.as_ref().and_then(|w| w.try_clone().ok()),
+        None => inherited_writer_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|w| w.try_clone().ok()),
     }
 }
 
 /// Spawn a Leap helper command (`native-env`, etc.), passing the active build diagnostic pipe if one exists.
 pub(crate) fn spawn_inheriting_error_fd(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
-    if let Some(fd) = error_write_fd() {
-        cmd.env(DESTINATION, fd.as_raw_fd().to_string());
-        leap_sys::process::spawn_with_inherited_fds(cmd, &[fd])
+    if let Some(w) = error_write_fd() {
+        cmd.env(DESTINATION, w.as_raw_fd().to_string());
+        let child = leap_sys::process::spawn_with_inherited_fds(cmd, &[w.as_fd()]);
+        drop(w);
+        child
     } else {
         cmd.env_remove(DESTINATION);
         cmd.spawn()
@@ -147,7 +190,15 @@ pub(crate) fn spawn_inheriting_error_fd(cmd: &mut std::process::Command) -> io::
 }
 
 pub(super) fn error_fd() -> RawFd {
-    supervisor().expect("the supervisor of the lanes").errors.read.as_raw_fd()
+    supervisor()
+        .expect("the supervisor of the lanes")
+        .errors
+        .read
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .expect("supervisor error pipe reader")
+        .as_raw_fd()
 }
 
 pub(super) fn check() {
@@ -158,7 +209,7 @@ pub(super) fn check() {
             } else if message.starts_with(WARNING) {
                 let _ = CACHE_FAILURE.set(message);
             } else {
-                stop(s.parent, &message);
+                stop_to_parent(s, &message);
             }
         }
     }
@@ -168,8 +219,8 @@ pub(super) fn finish() {
     check();
     if let Some(s) = supervisor() {
         match (IMAGE_WARNING.get(), CACHE_FAILURE.get()) {
-            (Some(image), Some(cache)) => report(s.parent, &format!("{image}. {cache}")),
-            (Some(message), None) | (None, Some(message)) => report(s.parent, message),
+            (Some(image), Some(cache)) => report_to_parent(s, &format!("{image}. {cache}")),
+            (Some(message), None) | (None, Some(message)) => report_to_parent(s, message),
             (None, None) => {}
         }
     }
@@ -181,7 +232,7 @@ pub(super) fn image_warning(path: &Path, error: impl std::fmt::Display) {
     if supervisor().is_some() {
         let _ = IMAGE_WARNING.set(message);
     } else {
-        report(reporting_writer(), &message);
+        report_current(&message);
     }
 }
 
@@ -194,22 +245,37 @@ fn send(writer: &io::PipeWriter, message: &str) -> io::Result<()> {
     (&*writer).write_all(&frame)
 }
 
-fn report(parent: Option<&io::PipeWriter>, message: &str) {
-    if !parent.is_some_and(|w| send(w, message).is_ok()) {
-        let prefix = if message.starts_with(WARNING) { "" } else { "error: " };
-        let _ = writeln!(io::stderr(), "{prefix}{}", single_line(message));
+fn write_stderr_fallback(message: &str) {
+    let prefix = if message.starts_with(WARNING) { "" } else { "error: " };
+    let _ = writeln!(io::stderr(), "{prefix}{}", single_line(message));
+}
+
+fn report_to_parent(s: &Supervisor, message: &str) {
+    if !s.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| send(w, message).is_ok()) {
+        write_stderr_fallback(message);
     }
 }
 
-fn stop(parent: Option<&io::PipeWriter>, message: &str) -> ! {
-    report(parent, message);
+fn report_current(message: &str) {
+    if !send_to_reporting_writer(message) {
+        write_stderr_fallback(message);
+    }
+}
+
+fn stop_to_parent(s: &Supervisor, message: &str) -> ! {
+    report_to_parent(s, message);
     // Children have a parent-death signal. Do not recover, synthesize failed modules or write any more output.
+    leap_sys::process::exit_now(EXIT)
+}
+
+fn stop_stderr(message: &str) -> ! {
+    write_stderr_fallback(message);
     leap_sys::process::exit_now(EXIT)
 }
 
 pub(crate) fn fatal_message(message: &str) -> ! {
     fail_if_supervised(message);
-    stop(None, message)
+    stop_stderr(message)
 }
 
 pub(crate) fn fatal(what: impl std::fmt::Display, error: io::Error) -> ! {
@@ -243,7 +309,7 @@ pub(crate) fn prepare_native_folders(native: &Path, lib: &Path) {
 pub(crate) fn cache_folder_error(dir: &Path, error: io::Error) -> ! {
     let message = cache_folder_message(dir, &error, &crate::elab::lean_meta::cache_dir());
     fail_if_supervised(&message);
-    stop(None, &message)
+    stop_stderr(&message)
 }
 
 /// Why `dir` cannot be used, and what to do about what stands in the way: `dir` itself, or the nearest thing above it
@@ -268,10 +334,11 @@ pub(crate) fn end_with_reported(status: std::process::ExitStatus) {
 pub(crate) fn fail_if_supervised(message: &str) {
     if let Some(s) = supervisor() {
         check();
-        stop(s.parent, message);
+        stop_to_parent(s, message);
     }
-    if let Some(writer) = reporting_writer() {
-        stop(Some(writer), message);
+    if has_reporting_writer() {
+        report_current(message);
+        leap_sys::process::exit_now(EXIT);
     }
 }
 
@@ -310,7 +377,7 @@ pub(crate) fn skip_cache_writes() -> bool { CACHE_FAILURE.get().is_some() }
 pub(crate) fn cache_failure(path: &Path, error: impl std::fmt::Display) {
     let message = format!("{WARNING}write cache {}: {error}. Skipping further cache writes", path.display());
     if CACHE_FAILURE.set(message).is_ok() && supervisor().is_none() {
-        report(reporting_writer(), CACHE_FAILURE.get().unwrap());
+        report_current(CACHE_FAILURE.get().unwrap());
     }
 }
 

@@ -243,9 +243,14 @@ pub fn spawn(argv: Vec<CString>, env: Vec<CString>, cwd: Option<CString>, setsid
                 result
             }
         };
-        let result = match launch(&opts) {
-            Err(libc::ENOEXEC) => retry_with_shell(&mut opts, &argv, &env, launch),
-            other => other,
+        let result = {
+            // Serialize with `spawn_with_inherited_fds` so a user `IO.Process.spawn` child never
+            // inherits descriptors temporarily cleared of `FD_CLOEXEC` for a Leap helper spawn.
+            let _fd_guard = SPAWN_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match launch(&opts) {
+                Err(libc::ENOEXEC) => retry_with_shell(&mut opts, &argv, &env, launch),
+                other => other,
+            }
         };
         drop(ends);
         result.map_err(SpawnError::Launch)?
@@ -555,6 +560,7 @@ fn fork_quiescent(what: Option<&str>) -> io::Result<Option<libc::pid_t>> {
     let mut list = WATCHES.lock().unwrap();
     let exits: Vec<_> = list.children.iter().map(|w| w.child.exit.lock().unwrap()).collect();
     let _streams_guard = crate::stdio::flush_all_locked();
+    let _fd_guard = SPAWN_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: callers close worker pools / verify single-threaded state before calling `fork_process`.
     let res = match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
@@ -564,6 +570,7 @@ fn fork_quiescent(what: Option<&str>) -> io::Result<Option<libc::pid_t>> {
         }
         pid => Ok(Some(pid)),
     };
+    drop(_fd_guard);
     drop(_streams_guard);
     if matches!(res, Ok(None)) {
         // Children remain the parent's. The worker must neither reap nor signal them.
