@@ -1,47 +1,73 @@
 #![forbid(unsafe_code)]
 //! A lane cannot rely on its log, a checkpoint or even a new directory entry to report a full disk.
-//! Linux abstract sockets carry complete diagnostics from workers to the supervisor and from there to the
-//! CLI. Only the supervisor decides which warning to keep. A fatal build error takes precedence.
+//! Inherited pipes carry complete single-line diagnostics from workers to the supervisor and from there
+//! to the CLI. Only the supervisor decides which warning to keep. A fatal build error takes precedence.
 
-use std::io::{self, Write};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-const DESTINATION: &str = "LEAP_BUILD_ERROR_SOCKET";
+const DESTINATION: &str = "LEAP_BUILD_ERROR_FD";
 const EXIT: i32 = 74;
-const MAX_MESSAGE: usize = 8192;
+/// Maximum message length before the trailing `'\n'`, kept within POSIX `PIPE_BUF` (4096 on Linux,
+/// 512 on macOS) so concurrent writers emit each diagnostic in a single atomic pipe write.
+const MAX_MESSAGE: usize = if cfg!(target_os = "macos") { 511 } else { 4095 };
 pub(crate) const WARNING: &str = "warning: ";
 
 pub(crate) struct Errors {
-    socket: UnixDatagram,
-    name: String,
+    read: io::PipeReader,
+    write: Option<io::PipeWriter>,
+    pending: Mutex<Vec<u8>>,
 }
 
 impl Errors {
     fn open() -> io::Result<Self> {
-        let name = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim().to_owned();
-        let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
-        leap_sys::process::enable_dgram_passcred(&socket)?;
-        socket.set_nonblocking(true)?;
-        Ok(Self { socket, name })
+        let (read, write) = io::pipe()?;
+        leap_sys::process::set_nonblocking(read.as_fd(), true)?;
+        leap_sys::process::set_nonblocking(write.as_fd(), true)?;
+        Ok(Self { read, write: Some(write), pending: Mutex::new(Vec::new()) })
     }
 
-    pub(crate) fn for_build(cmd: &mut std::process::Command) -> io::Result<Self> {
-        let errors = Self::open()?;
-        cmd.env(DESTINATION, &errors.name);
-        Ok(errors)
+    /// Spawn `cmd` with a fresh build-diagnostic pipe inherited via `LEAP_BUILD_ERROR_FD`.
+    pub(crate) fn spawn_build(cmd: &mut std::process::Command) -> io::Result<(Self, std::process::Child)> {
+        let mut errors = Self::open()?;
+        let write = errors.write.take().expect("fresh error pipe writer");
+        cmd.env(DESTINATION, write.as_raw_fd().to_string());
+        let child = leap_sys::process::spawn_with_inherited_fds(cmd, &[write.as_fd()])?;
+        drop(write);
+        Ok((errors, child))
+    }
+
+    fn take_buffered_line(buf: &mut Vec<u8>) -> Option<String> {
+        let pos = buf.iter().position(|&b| b == b'\n')?;
+        let line: Vec<u8> = buf.drain(..=pos).collect();
+        Some(String::from_utf8_lossy(&line[..pos]).into_owned())
     }
 
     fn receive(&self) -> Option<String> {
-        let mut buf = [0; MAX_MESSAGE];
+        let mut buf = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(line) = Self::take_buffered_line(&mut buf) {
+            return Some(line);
+        }
+        let mut chunk = [0u8; 4096];
         loop {
-            match leap_sys::process::recv_same_uid_dgram(&self.socket, &mut buf) {
-                Ok(Some(n)) => return Some(String::from_utf8_lossy(&buf[..n]).into_owned()),
-                Ok(None) => continue,
+            match (&self.read).read(&mut chunk) {
+                Ok(0) => {
+                    if !buf.is_empty() {
+                        let rest = std::mem::take(&mut *buf);
+                        return Some(String::from_utf8_lossy(&rest).into_owned());
+                    }
+                    return None;
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(line) = Self::take_buffered_line(&mut buf) {
+                        return Some(line);
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Self::take_buffered_line(&mut buf),
                 Err(e) => return Some(format!("receive build error: {e}")),
             }
         }
@@ -59,18 +85,31 @@ fn single_line(message: &str) -> String {
 struct Supervisor {
     pid: u32,
     errors: Errors,
-    parent: Option<String>,
+    parent: Option<&'static io::PipeWriter>,
 }
 
+static INHERITED_WRITER: OnceLock<Option<io::PipeWriter>> = OnceLock::new();
 static SUPERVISOR: OnceLock<Supervisor> = OnceLock::new();
 static CACHE_FAILURE: OnceLock<String> = OnceLock::new();
 static IMAGE_WARNING: OnceLock<String> = OnceLock::new();
 const IMAGE_PREFIX: &str = "warning: cannot repair kernel image ";
 
+fn inherited_writer() -> Option<&'static io::PipeWriter> {
+    INHERITED_WRITER
+        .get_or_init(|| {
+            let raw: RawFd = std::env::var(DESTINATION).ok()?.parse().ok()?;
+            let owned = leap_sys::process::claim_inherited_fd(raw).ok()?;
+            let _ = leap_sys::process::set_nonblocking(owned.as_fd(), true);
+            Some(io::PipeWriter::from(owned))
+        })
+        .as_ref()
+}
+
 pub(super) fn supervise() -> io::Result<()> {
+    let parent = inherited_writer();
     let errors = Errors::open()?;
-    let parent = std::env::var(DESTINATION).ok();
-    leap_sys::process::set_env_var(DESTINATION, &errors.name);
+    let write_fd = errors.write.as_ref().expect("supervisor error pipe writer").as_raw_fd();
+    leap_sys::process::set_env_var(DESTINATION, write_fd.to_string());
     SUPERVISOR.set(Supervisor { pid: std::process::id(), errors, parent }).ok().expect("one build supervisor");
     Ok(())
 }
@@ -79,9 +118,36 @@ fn supervisor() -> Option<&'static Supervisor> {
     SUPERVISOR.get().filter(|s| s.pid == std::process::id())
 }
 
-pub(super) fn error_fd() -> std::os::fd::RawFd {
-    use std::os::fd::AsRawFd;
-    supervisor().expect("the supervisor of the lanes").errors.socket.as_raw_fd()
+fn reporting_writer() -> Option<&'static io::PipeWriter> {
+    match SUPERVISOR.get() {
+        Some(s) if s.pid == std::process::id() => s.parent,
+        Some(s) => s.errors.write.as_ref(),
+        None => inherited_writer(),
+    }
+}
+
+/// The diagnostic pipe write descriptor that helper child processes (`kernel-worker`, `native-env`)
+/// spawned by this build process should inherit via `LEAP_BUILD_ERROR_FD`.
+pub(crate) fn error_write_fd() -> Option<BorrowedFd<'static>> {
+    match SUPERVISOR.get() {
+        Some(s) => s.errors.write.as_ref().map(|w| w.as_fd()),
+        None => inherited_writer().map(|w| w.as_fd()),
+    }
+}
+
+/// Spawn a Leap helper command (`native-env`, etc.), passing the active build diagnostic pipe if one exists.
+pub(crate) fn spawn_inheriting_error_fd(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    if let Some(fd) = error_write_fd() {
+        cmd.env(DESTINATION, fd.as_raw_fd().to_string());
+        leap_sys::process::spawn_with_inherited_fds(cmd, &[fd])
+    } else {
+        cmd.env_remove(DESTINATION);
+        cmd.spawn()
+    }
+}
+
+pub(super) fn error_fd() -> RawFd {
+    supervisor().expect("the supervisor of the lanes").errors.read.as_raw_fd()
 }
 
 pub(super) fn check() {
@@ -92,7 +158,7 @@ pub(super) fn check() {
             } else if message.starts_with(WARNING) {
                 let _ = CACHE_FAILURE.set(message);
             } else {
-                stop(s.parent.as_deref(), &message);
+                stop(s.parent, &message);
             }
         }
     }
@@ -102,8 +168,8 @@ pub(super) fn finish() {
     check();
     if let Some(s) = supervisor() {
         match (IMAGE_WARNING.get(), CACHE_FAILURE.get()) {
-            (Some(image), Some(cache)) => report(s.parent.as_deref(), &format!("{image}. {cache}")),
-            (Some(message), None) | (None, Some(message)) => report(s.parent.as_deref(), message),
+            (Some(image), Some(cache)) => report(s.parent, &format!("{image}. {cache}")),
+            (Some(message), None) | (None, Some(message)) => report(s.parent, message),
             (None, None) => {}
         }
     }
@@ -115,26 +181,27 @@ pub(super) fn image_warning(path: &Path, error: impl std::fmt::Display) {
     if supervisor().is_some() {
         let _ = IMAGE_WARNING.set(message);
     } else {
-        report(std::env::var(DESTINATION).ok().as_deref(), &message);
+        report(reporting_writer(), &message);
     }
 }
 
-fn send(name: &str, message: &str) -> io::Result<()> {
-    let socket = UnixDatagram::unbound()?;
-    socket.set_nonblocking(true)?;
-    let message = &message[..message.floor_char_boundary(MAX_MESSAGE)];
-    socket.send_to_addr(message.as_bytes(), &SocketAddr::from_abstract_name(name)?)?;
-    Ok(())
+fn send(writer: &io::PipeWriter, message: &str) -> io::Result<()> {
+    let clean = single_line(message);
+    let truncated = &clean[..clean.floor_char_boundary(MAX_MESSAGE)];
+    let mut frame = Vec::with_capacity(truncated.len() + 1);
+    frame.extend_from_slice(truncated.as_bytes());
+    frame.push(b'\n');
+    (&*writer).write_all(&frame)
 }
 
-fn report(parent: Option<&str>, message: &str) {
-    if !parent.is_some_and(|name| send(name, message).is_ok()) {
+fn report(parent: Option<&io::PipeWriter>, message: &str) {
+    if !parent.is_some_and(|w| send(w, message).is_ok()) {
         let prefix = if message.starts_with(WARNING) { "" } else { "error: " };
         let _ = writeln!(io::stderr(), "{prefix}{}", single_line(message));
     }
 }
 
-fn stop(parent: Option<&str>, message: &str) -> ! {
+fn stop(parent: Option<&io::PipeWriter>, message: &str) -> ! {
     report(parent, message);
     // Children have a parent-death signal. Do not recover, synthesize failed modules or write any more output.
     leap_sys::process::exit_now(EXIT)
@@ -201,10 +268,10 @@ pub(crate) fn end_with_reported(status: std::process::ExitStatus) {
 pub(crate) fn fail_if_supervised(message: &str) {
     if let Some(s) = supervisor() {
         check();
-        stop(s.parent.as_deref(), message);
+        stop(s.parent, message);
     }
-    if let Ok(parent) = std::env::var(DESTINATION) {
-        stop(Some(&parent), message);
+    if let Some(writer) = reporting_writer() {
+        stop(Some(writer), message);
     }
 }
 
@@ -243,7 +310,7 @@ pub(crate) fn skip_cache_writes() -> bool { CACHE_FAILURE.get().is_some() }
 pub(crate) fn cache_failure(path: &Path, error: impl std::fmt::Display) {
     let message = format!("{WARNING}write cache {}: {error}. Skipping further cache writes", path.display());
     if CACHE_FAILURE.set(message).is_ok() && supervisor().is_none() {
-        report(std::env::var(DESTINATION).ok().as_deref(), CACHE_FAILURE.get().unwrap());
+        report(reporting_writer(), CACHE_FAILURE.get().unwrap());
     }
 }
 
@@ -283,10 +350,16 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_is_one_line_and_rejects_truncated_datagrams() {
+    fn diagnostic_is_one_line_and_bounded_to_pipe_buf() {
         let errors = Errors::open().unwrap();
-        UnixDatagram::unbound().unwrap().send_to_addr(&[0; MAX_MESSAGE + 1], &errors.socket.local_addr().unwrap()).unwrap();
-        send(&errors.name, "write a\n\x1b[2J: disk full").unwrap();
+        let w = errors.write.as_ref().unwrap();
+        send(w, "write a\n\x1b[2J: disk full").unwrap();
+        let long = "x".repeat(MAX_MESSAGE + 128);
+        send(w, &long).unwrap();
         assert_eq!(errors.diagnostic().as_deref(), Some("write a  [2J: disk full"));
+        let second = errors.diagnostic().unwrap();
+        assert_eq!(second.len(), MAX_MESSAGE);
+        assert!(second.bytes().all(|b| b == b'x'));
+        assert_eq!(errors.diagnostic(), None);
     }
 }
