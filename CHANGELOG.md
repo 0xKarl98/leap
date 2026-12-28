@@ -9,7 +9,7 @@
 - The kernel can check proofs with long chains of `let` bindings that used to exhaust memory by checking the same subterms over and over (#827).
 - The kernel can compare deeply nested applications of the same definition that used to hit the heartbeat limit in leap and pass in stock Lean (#1021).
 - When running a program through leap (`leap exe`, a launcher executable, or `lean --run`) in a terminal falls back to a long one-time dependency kernel replay, leap prints a short notice on stderr after two seconds instead of waiting silently (#1249).
-- "Find references", "rename", symbol search and the call hierarchy also cover files that are not open in the editor: `leap build` records the references of each module, and the language server reads them. The format of built modules changes, so the first build after the update downloads or builds them once more (#686).
+- "Find references", "rename", symbol search and the call hierarchy also cover files that are not open in the editor: `leap build` records the references of each module, and the language server reads them. A full build takes about 1% longer for it (32.7 s instead of 32.4 s in Clean, 111.3 s instead of 109.9 s in Strata), a rebuild after an edit as long as before. The format of built modules changes, so the first build after the update downloads or builds them once more (#686).
 
 ## 4.37-0.16, 4.36-0.16
 
