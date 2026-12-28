@@ -131,7 +131,7 @@ pub(crate) fn cache_failure(name: &str) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn socket_tag(name: &str) -> String {
-    blake3::hash(name.as_bytes()).to_hex()[..10].to_owned()
+    blake3::hash(name.as_bytes()).to_hex()[..16].to_owned()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -162,8 +162,7 @@ fn address_in(dir: &std::path::Path, name: &str) -> Result<SocketAddr, String> {
 }
 
 pub(crate) fn address(name: &str) -> Result<SocketAddr, String> {
-    let dir = try_state_dir().unwrap_or_else(|_| state_dir());
-    address_in(&dir, name)
+    address_in(&state_dir(), name)
 }
 
 fn probe_addr(addr: &SocketAddr) -> bool {

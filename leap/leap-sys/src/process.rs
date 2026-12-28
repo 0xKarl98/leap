@@ -2210,7 +2210,7 @@ mod tests {
             || (libc::WIFSIGNALED(probe_status) && libc::WTERMSIG(probe_status) == libc::SIGSEGV);
         assert!(
             refused,
-            "same-user probe failed (21=task_for_pid succeeded, 22=ptrace succeeded): status={probe_status:#x} code={} sig={}",
+            "same-user probe failed (21=task_for_pid succeeded, 22=ptrace succeeded; note SIGSEGV is accepted because XNU signals the attacher on P_LNOATTACH, so an unrelated SIGSEGV would also pass): status={probe_status:#x} code={} sig={}",
             libc::WEXITSTATUS(probe_status),
             libc::WTERMSIG(probe_status),
         );
