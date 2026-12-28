@@ -1944,7 +1944,7 @@ fn a_files_commands_see_lakes_environment() {
     let run = |bin: &std::path::Path, args: &[&str]| {
         let out = run_fixture_command(Command::new(bin).current_dir(&dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
             .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_NATIVE", "off")
-            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAN_SRC_PATH").env_remove("LEAN_SYSROOT"));
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     for bin in [&stock, &leap] { let (code, out, err) = run(bin, &["build", "A"]); assert_eq!(code, Some(0), "{out}\n{err}"); }
@@ -1964,6 +1964,20 @@ fn a_files_commands_see_lakes_environment() {
         dep(version);
         let (code, out, err) = run(&leap, args);
         assert!(code == Some(0) && out.contains("(\"none\", 1)"), "{version} {args:?}: {out}\n{err}");
+    }
+    // So does a dependency that is built with the file.
+    fs::create_dir(root.join("dep")).unwrap();
+    for (file, text) in [
+        ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"Far\"\n"), ("dep/lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("p/lakefile.toml", "name = \"p\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Near\"\n"),
+        ("p/Near.lean", "import Far\n#eval show IO Unit from do IO.println s!\"{far}, {(← IO.getEnv \"LEAN_SRC_PATH\").isSome}\"\n"),
+    ] {
+        fs::write(root.join(file), text).unwrap();
+    }
+    fs::write(root.join("dep/Far.lean"), fs::read_to_string(dir.join("B/Dep.lean")).unwrap().replace("def dep", "def far")).unwrap();
+    for _ in 0..2 {
+        let (code, out, err) = run(&leap, &["lean", "Near.lean"]);
+        assert!(code == Some(0) && out.contains("none, true"), "{out}\n{err}");
     }
 }
 

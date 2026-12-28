@@ -385,6 +385,12 @@ fn build_with(
     let is_dynlib_file = |file: &Path| {
         !dynlibs.is_empty() && lean_file.as_deref().is_none_or(|f| file == f)
     };
+    // Whether module `m` of `file` is the target whose messages and outputs are asked for: the file that `lean` checks, which can come after
+    // dependencies that are built with it, or the first target.
+    let is_checked_target = |file: &Path, m: &str| match lean_file {
+        Some(checked) => file == *checked && only.iter().any(|t| t == m),
+        None => only.first().is_some_and(|t| t == m),
+    };
     // `--run-main`'s program's executable: `--app-path`'s, or one that runs this build again up to its OUT argument,
     // with the arguments after it but the program's (run_module_main).
     let app = match app_path { Some(file) => App::File(file.to_path_buf()), None => App::Rerun({
@@ -574,7 +580,7 @@ fn build_with(
             let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
             let reject_stand_in = native_keys.get(m).is_some_and(|n| n.is_unverified()) && layout.oleans[k].is_none();
             let pref = (!reject_stand_in).then(|| preferred_stand_ins.get(m)).flatten();
-            let is_only_target = only.first().is_some_and(|t| t == m);
+            let is_only_target = is_checked_target(&layout.files[k], m);
             let hit_messages = lookup_check_only_hit(
                 cache_ref,
                 &key,
@@ -1628,7 +1634,7 @@ fn build_with(
             Status::Failed { stage: "stand-in", command: None, line: None, kind: None, reason: "a probe's import without source: stock's".into() }
         } else {
             let settings = settings.remove(m);
-            let is_only_target = only.first().is_some_and(|t| t == m);
+            let is_only_target = is_checked_target(&layout.files[k], m);
             let display_name = file_name.filter(|_| is_only_target);
             let json_file = json_messages.filter(|_| is_only_target);
             let target_emit_c = emit_c_path.filter(|_| is_only_target);
