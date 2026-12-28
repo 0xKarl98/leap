@@ -1420,8 +1420,7 @@ impl std::ops::Deref for Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        leap_sys::process::forget_dir_at_exit(&self.dir);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if leap_sys::process::forget_dir_at_exit(&self.dir) { let _ = std::fs::remove_dir_all(&self.dir); }
     }
 }
 

@@ -114,7 +114,10 @@ fn cached(path: &Path, expected: &[u8; HEADER], payload_bytes: u64) -> std::io::
 fn sweep(cache: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(cache)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "writing") {
+        let extension = path.extension();
+        // A `*.new` is a temporary of leap 0.16 or before, which may be writing it.
+        if extension.is_some_and(|e| e == "new") { continue; }
+        if extension.is_some_and(|e| e == "writing") {
             super::remove_abandoned(&path)?;
         } else if orphaned(&path)? {
             match std::fs::remove_file(&path) {
