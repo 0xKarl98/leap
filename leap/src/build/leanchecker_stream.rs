@@ -5669,7 +5669,7 @@ fn replay_views_isolated_from(
                         !c.unsafe_
                             && !matches!(c.kind, ModKind::Def { partial: true, .. })
                             && owners.owners.get(&k_names[c.name as usize]).is_some_and(|e_mods| {
-                                e_mods.iter().any(|&e_mod| {
+                                e_mods.iter().any(|&(e_mod, _)| {
                                     !trans_imports[idx].contains(e_mod)
                                         && committed_owner[e_mod as usize]
                                             .is_some_and(|leader| seen.contains(&leader))
