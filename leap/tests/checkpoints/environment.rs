@@ -9679,9 +9679,9 @@ fn a_librarys_plugins_run_as_with_lake() {
             ("lean-toolchain", toolchain), ("dep/lean-toolchain", toolchain),
             ("lakefile.toml", "name = \"app\"\n[[require]]\nname = \"dep\"\npath = \"dep\"\n[[lean_lib]]\nname = \"Words\"\n[[lean_lib]]\nname = \"ModPlugin\"\n\
                 [[lean_lib]]\nname = \"Opts\"\nplugins = [\"Words:shared\"]\nleanOptions.plug.word = \"bar\"\n\
-                [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"+Words:dynlib\"]\n\
+                [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Imports\"\nplugins = [\"Words:shared\"]\n\
-                [[lean_lib]]\nname = \"Mod\"\nplugins = [\"ModPlugin:shared\"]\n\
+                [[lean_lib]]\nname = \"Mod\"\nplugins = [\"+ModPlugin:dynlib\"]\n\
                 [[lean_lib]]\nname = \"Users\"\n"),
             ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"DepPlugin\"\n[[lean_lib]]\nname = \"DepLib\"\nplugins = [\"DepPlugin:shared\"]\n"),
             ("dep/DepPlugin.lean", "import Lean\nopen Lean\ndef helper (n : Nat) : String := s!\"dep helper {n}\"\n\
@@ -9746,6 +9746,17 @@ fn a_librarys_plugins_run_as_with_lake() {
     let all = ["build", "Opts", "FromDep", "Imports", "Mod", "Users"];
     let (built, _, again, text) = same("again", &all);
     assert!(built && again.is_empty(), "{text}");
+    // In the editor.
+    let messages = |app: &std::path::Path, server: &[&std::ffi::OsStr]| {
+        let out = run_fixture_command(Command::new("python3").args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_plugins.py")]).arg(app).args(server)
+            .env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
+            .env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let (l, s) = (messages(&ours, &[leap.as_ref(), "serve".as_ref()]), messages(&theirs, &[stock.as_ref(), "serve".as_ref()]));
+    assert_eq!(l, s);
+    assert!(l["Opts.lean"].to_string().contains("words 1: bar") && l["Words.lean"].as_array().unwrap().is_empty(), "{l}");
     // The plugin's error stops the module, and what `lean` is not told of does nothing.
     edit("Opts/Good.lean", "foo := 2", "bar := 2\ndef foo := 2");
     assert!(!same("a linter's error", &["build", "Opts"]).0);
@@ -9813,7 +9824,7 @@ fn a_library_builds_without_what_leap_does_not_load() {
         };
         let (built, text) = build();
         assert!(built && !text.contains("Built Plugin") && !text.contains("Built Extra"), "{text}");
-        assert_eq!(text.matches("leap can't load the plugin").count(), usize::from(lakefile.0 == "lakefile.lean"), "{text}");
+        assert_eq!(text.contains("warning: App: leap can't load the plugin `native`"), lakefile.0 == "lakefile.lean", "{text}");
         let (built, text) = build();
         assert!(!built, "{text}");
         // A native target of its own, and a native facet of a Lean library.

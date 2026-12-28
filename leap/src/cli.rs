@@ -14170,6 +14170,8 @@ pub(crate) struct LspWorkspaceSetup {
     pub module_settings: Option<String>,
     pub natives: Vec<(String, String)>,
     pub precompiled: Vec<String>,
+    /// The root modules of the plugins of the file's library, which are built and in the set as its imports are.
+    pub plugins: Vec<String>,
     pub src_search_path: String,
     /// Lean `.olean` search path (`Lean.initSearchPath`: `LEAN_PATH` entries + `<toolchain>/lib/lean`).
     pub olean_search_path: Vec<String>,
@@ -15052,6 +15054,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
                 module_settings: None,
                 natives: Vec::new(),
                 precompiled: Vec::new(),
+                plugins: Vec::new(),
                 src_search_path: plan_src_search_path(None),
                 olean_search_path: plan_olean_search_path(None, None),
                 workspace_roots: None,
@@ -15070,6 +15073,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         module_settings: None,
         natives: Vec::new(),
         precompiled: Vec::new(),
+        plugins: Vec::new(),
         src_search_path: plan_src_search_path(None),
         olean_search_path: plan_olean_search_path(None, try_toolchain_prefix().ok().as_deref()),
         workspace_roots: None,
@@ -15138,6 +15142,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         module_settings: None,
         natives: Vec::new(),
         precompiled: Vec::new(),
+        plugins: Vec::new(),
         src_search_path: plan_src_search_path(None),
         olean_search_path: plan_olean_search_path(None, Some(&ws.prefix)),
         workspace_roots: None,
@@ -15257,6 +15262,10 @@ pub(crate) fn resolve_lsp_document_with_progress(
             }
         }
     }
+    let plugins: Vec<String> = plan.modules.iter().find(|m| configured && m.name == module_name).map(|m| m.plugins.clone()).unwrap_or_default();
+    for plugin in &plugins {
+        if !base_modules.contains(plugin) && !needed_ws_imports.contains(plugin) { needed_ws_imports.push(plugin.clone()); }
+    }
     let precompiled: Vec<String> = plan
         .modules
         .iter()
@@ -15290,6 +15299,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
             module_settings,
             natives: Vec::new(),
             precompiled,
+            plugins,
             src_search_path: plan_src_search_path(Some(&plan)),
             olean_search_path: plan_olean_search_path(Some(&plan), Some(&ws.prefix)),
             workspace_roots: None,
@@ -15310,9 +15320,9 @@ pub(crate) fn resolve_lsp_document_with_progress(
         if let Some(pm) = plan_by_name.get(mod_name.as_str()) {
             let dep_canon = pm.file.canonicalize().unwrap_or_else(|_| pm.file.clone());
             import_closure.push(crate::lsp::protocol::path_to_uri(&dep_canon));
-            for imp in &pm.imports {
-                if !base_modules.contains(&imp.module) && plan_by_name.contains_key(imp.module.as_str()) {
-                    queue.push_back(imp.module.clone());
+            for name in pm.dependencies() {
+                if !base_modules.contains(name) && plan_by_name.contains_key(name) {
+                    queue.push_back(name.to_owned());
                 }
             }
         }
@@ -15432,6 +15442,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
             module_settings,
             natives: Vec::new(),
             precompiled,
+            plugins,
             src_search_path: plan_src_search_path(Some(&plan)),
             olean_search_path: plan_olean_search_path(Some(&plan), Some(&ws.prefix)),
             workspace_roots: None,
@@ -15473,6 +15484,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         module_settings,
         natives,
         precompiled,
+        plugins,
         src_search_path,
         olean_search_path,
         workspace_roots,

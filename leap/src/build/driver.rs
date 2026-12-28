@@ -4139,7 +4139,7 @@ pub(super) struct Cx {
 
 /// Add to `modules` a module without contents for each list of plugins of the libraries, which imports them: the plugins'
 /// initializers run in its environment, and the library's modules see nothing of them. By module of the build.
-fn add_plugin_modules(layout: &Layout, names: &mut crate::name::Names, modules: &mut crate::modules::Modules) -> FxHashMap<usize, Name> {
+pub(super) fn add_plugin_modules(layout: &Layout, names: &mut crate::name::Names, modules: &mut crate::modules::Modules) -> FxHashMap<usize, Name> {
     let mut made: FxHashMap<&[usize], Name> = FxHashMap::default();
     let mut users: Vec<_> = layout.plugins.iter().collect();
     users.sort_unstable_by_key(|&(k, _)| k);
