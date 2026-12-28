@@ -3146,7 +3146,7 @@ fn find_target_module<'a>(
     None
 }
 
-/// The module `mod_name` of the package `package` ([`find_target_module`]), when nothing else of the workspace may have one of the name:
+/// The module `mod_name` of the package `package`, its assigned name (`Lake.Workspace.findPackageByName?`), as [`find_target_module`] has it, when nothing else of the workspace may have one of the name:
 /// no other package, nor two libraries or executables of this one, of which a target of the package may have built either's.
 fn only_target_module<'a>(
     catalog: &'a WorkspaceCatalog,
@@ -3159,7 +3159,7 @@ fn only_target_module<'a>(
         .chain(catalog.exes.iter().filter(|e| e.root.name == mod_name).map(|e| &e.pkg_base_name));
     let (Some(owner), None) = (of.next(), of.next()) else { return None };
     let mut packages = catalog.packages.iter().filter(|pkg| pkg.base_name == *owner);
-    let pkg = packages.next().filter(|pkg| pkg.base_name == package || pkg.key_name == package);
+    let pkg = packages.next().filter(|pkg| pkg.base_name == package);
     if pkg.is_none() || packages.next().is_some() { return None; }
     find_target_module(catalog, parsed_libs, mod_name)
 }
@@ -4521,7 +4521,7 @@ mod tests {
                 {
                     "pkgId": "ws",
                     "pkgBaseName": "ws",
-                    "pkgKeyName": "ws",
+                    "pkgKeyName": "ws.0",
                     "pkgPrettyName": "ws",
                     "pkgDir": tmp.display().to_string(),
                     "name": "LibA",
@@ -4539,7 +4539,7 @@ mod tests {
                 {
                     "pkgId": "ws",
                     "pkgBaseName": "ws",
-                    "pkgKeyName": "ws",
+                    "pkgKeyName": "ws.0",
                     "pkgPrettyName": "ws",
                     "pkgDir": tmp.display().to_string(),
                     "name": "LibB",
@@ -4557,7 +4557,7 @@ mod tests {
                 {
                     "pkgId": "dep",
                     "pkgBaseName": "dep",
-                    "pkgKeyName": "dep",
+                    "pkgKeyName": "dep.1",
                     "pkgPrettyName": "dep",
                     "pkgDir": tmp.join("dep").display().to_string(),
                     "name": "Dep",
@@ -4575,7 +4575,7 @@ mod tests {
             "exes": [
                 {
                     "pkgBaseName": "ws",
-                    "pkgKeyName": "ws",
+                    "pkgKeyName": "ws.0",
                     "name": "exeSecond",
                     "file": tmp.join(".lake/build/bin/exeSecond").display().to_string(),
                     "rootSrcStem": tmp.join("exe2/SharedMain").display().to_string(),
@@ -4585,7 +4585,7 @@ mod tests {
                         "relFile": "exe2/SharedMain.lean",
                         "pkgId": "ws",
                         "pkgBaseName": "ws",
-                        "pkgKeyName": "ws",
+                        "pkgKeyName": "ws.0",
                         "pkgPrettyName": "ws",
                         "libName": "exeSecond",
                         "settings": [["autoImplicit", true]],
@@ -4599,7 +4599,7 @@ mod tests {
                 },
                 {
                     "pkgBaseName": "ws",
-                    "pkgKeyName": "ws",
+                    "pkgKeyName": "ws.0",
                     "name": "exeFirst",
                     "file": tmp.join(".lake/build/bin/exeFirst").display().to_string(),
                     "rootSrcStem": tmp.join("exe1/SharedMain").display().to_string(),
@@ -4609,7 +4609,7 @@ mod tests {
                         "relFile": "exe1/SharedMain.lean",
                         "pkgId": "ws",
                         "pkgBaseName": "ws",
-                        "pkgKeyName": "ws",
+                        "pkgKeyName": "ws.0",
                         "pkgPrettyName": "ws",
                         "libName": "exeFirst",
                         "settings": [["autoImplicit", false]],
@@ -4623,8 +4623,8 @@ mod tests {
                 }
             ],
             "packages": [
-                {"baseName": "ws", "keyName": "ws", "dir": tmp.to_str().unwrap(), "leanLibDir": tmp.join(".lake/build/lib/lean").to_str().unwrap(), "irDir": tmp.join(".lake/build/ir").to_str().unwrap(), "defaultTargets": ["LibB"], "customTargets": []},
-                {"baseName": "dep", "keyName": "dep", "dir": tmp.join("dep").to_str().unwrap(), "leanLibDir": tmp.join("dep/.lake/build/lib/lean").to_str().unwrap(), "irDir": tmp.join("dep/.lake/build/ir").to_str().unwrap(), "defaultTargets": ["Dep"], "customTargets": []}
+                {"baseName": "ws", "keyName": "ws.0", "dir": tmp.to_str().unwrap(), "leanLibDir": tmp.join(".lake/build/lib/lean").to_str().unwrap(), "irDir": tmp.join(".lake/build/ir").to_str().unwrap(), "defaultTargets": ["LibB"], "customTargets": []},
+                {"baseName": "dep", "keyName": "dep.1", "dir": tmp.join("dep").to_str().unwrap(), "leanLibDir": tmp.join("dep/.lake/build/lib/lean").to_str().unwrap(), "irDir": tmp.join("dep/.lake/build/ir").to_str().unwrap(), "defaultTargets": ["Dep"], "customTargets": []}
             ],
             "env": [],
             "rootLeanOptions": [],
@@ -4715,7 +4715,7 @@ mod tests {
         let base = ("Dep.Base".to_string(), "dep".to_string());
         assert_eq!(of(&catalog, "@dep/+Dep.Base").unwrap(), std::slice::from_ref(&base));
         // Two libraries of `ws` have Foo.Bar: its default target builds the one's, and the name alone means the other's.
-        for spec in ["@ws/+Foo.Bar", "@ws/+Dep.Base", "@dep/+Foo.Bar", "@dep/+Dep.Base:olean", "@none/+Dep.Base", "@dep", "@ws/+SharedMain"] {
+        for spec in ["@ws/+Foo.Bar", "@ws/+Dep.Base", "@dep/+Foo.Bar", "@dep/+Dep.Base:olean", "@none/+Dep.Base", "@dep.1/+Dep.Base", "@dep", "@ws/+SharedMain"] {
             assert!(of(&catalog, spec).is_none(), "expected Fallback for `{spec}`");
         }
         // `dep` has an executable of a root that the workspace's library has a module of, and a module that imports it.
@@ -4726,8 +4726,8 @@ mod tests {
         assert_eq!(of(&two, "@ws/+Foo.Bar").unwrap(), [("Foo.Bar".to_string(), "ws".to_string())]);
         assert!(of(&two, "@dep/+Dep.Uses").unwrap().contains(&("Foo.Sibling".to_string(), "ws".to_string())));
         let mut exe = two.exes[0].clone();
-        (exe.pkg_base_name, exe.pkg_key_name, exe.root.name) = ("dep".into(), "dep".into(), "Foo.Sibling".into());
-        (exe.root.pkg_id, exe.root.pkg_base_name, exe.root.pkg_key_name) = (Some("dep".into()), "dep".into(), "dep".into());
+        (exe.pkg_base_name, exe.pkg_key_name, exe.root.name) = ("dep".into(), "dep.1".into(), "Foo.Sibling".into());
+        (exe.root.pkg_id, exe.root.pkg_base_name, exe.root.pkg_key_name) = (Some("dep".into()), "dep".into(), "dep.1".into());
         two.exes.push(exe);
         assert!(of(&two, "@dep/+Foo.Sibling").is_none() && of(&two, "@ws/+Foo.Sibling").is_none());
         assert_eq!(of(&two, "@dep/+Dep.Base").unwrap(), [base]);
