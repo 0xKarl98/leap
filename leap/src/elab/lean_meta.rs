@@ -5536,9 +5536,12 @@ impl StockFiles {
         Ok(StockFiles { trace: Some((trace, trace_hash)), olean, ir, log: json["log"].take() })
     }
 
-    /// Like [`StockFiles::of`], but when no Lake `.trace` exists beside `olean` (e.g. a standalone
-    /// `lean -o` `.olean` on `LEAN_PATH`), discovers the `.olean` parts directly without `.trace`
-    /// hashes (verified structurally by `lean_rt::verified::Image::read_unhashed`).
+    /// Like [`StockFiles::of`], but when no Lake `.trace` exists beside `olean` (used only by
+    /// `lean --setup`'s `LEAN_PATH` fallback for standalone `.olean` files), reads part 0 to check
+    /// `isModule` (`Lean/Environment.lean:2479-2492`): non-`module` files load `.olean` alone
+    /// (ignoring any leftover `.olean.server`/`.olean.private`/`.ir.sig`/`.ir`), while `module`
+    /// files require all three `.olean` parts and load `.ir.sig`+`.ir` together when `.ir.sig`
+    /// exists (`Lean/Environment.lean:2494-2506`, requiring `.ir`).
     pub fn of_or_untraced(olean: &std::path::Path) -> Result<StockFiles, String> {
         let olean = if olean.is_absolute() {
             olean.to_path_buf()
@@ -5548,22 +5551,24 @@ impl StockFiles {
         if olean.with_extension("trace").exists() {
             return Self::of(&olean);
         }
+        let main = lean_rt::verified::Image::read_unhashed(&[olean.as_path()], &stock_toolchain())
+            .map_err(|r| r.0)?;
+        let is_module = main.module_data(0)?.is_module();
         let base = olean.with_extension("");
-        let mut parts = vec![(olean, None)];
-        let server = std::path::PathBuf::from(format!("{}.olean.server", base.display()));
-        let private = std::path::PathBuf::from(format!("{}.olean.private", base.display()));
-        if server.is_file() {
-            parts.push((server, None));
-            if private.is_file() {
-                parts.push((private, None));
-            }
-        }
-        let ir_sig = std::path::PathBuf::from(format!("{}.ir.sig", base.display()));
-        let ir_file = std::path::PathBuf::from(format!("{}.ir", base.display()));
-        let ir = if ir_sig.is_file() && ir_file.is_file() {
-            vec![(ir_sig, None), (ir_file, None)]
+        let (parts, ir) = if is_module {
+            let server = std::path::PathBuf::from(format!("{}.olean.server", base.display()));
+            let private = std::path::PathBuf::from(format!("{}.olean.private", base.display()));
+            let parts = vec![(olean, None), (server, None), (private, None)];
+            let ir_sig = std::path::PathBuf::from(format!("{}.ir.sig", base.display()));
+            let ir = if ir_sig.exists() {
+                let ir_file = std::path::PathBuf::from(format!("{}.ir", base.display()));
+                vec![(ir_sig, None), (ir_file, None)]
+            } else {
+                Vec::new()
+            };
+            (parts, ir)
         } else {
-            Vec::new()
+            (vec![(olean, None)], Vec::new())
         };
         Ok(StockFiles { trace: None, olean: parts, ir, log: serde_json::Value::Null })
     }
@@ -5611,7 +5616,11 @@ pub fn stock_module<C: Core>(e: &mut Elab<C>, name: &str, files: &StockFiles, mo
 {
     use lean_rt::verified::Image;
     if files.olean.len() > 1 && files.ir.is_empty() {
-        return Err(format!("{name}: stock module `.trace` has no `.ir` outputs (`compiler.postponeCompile`)"));
+        return Err(if files.trace.is_some() {
+            format!("{name}: stock module `.trace` has no `.ir` outputs (`compiler.postponeCompile`)")
+        } else {
+            format!("{name}: stock module has no `.ir` outputs")
+        });
     }
     let tc = stock_toolchain();
     let read = |files: &[(std::path::PathBuf, Option<u64>)]| read_stock_image(files, &tc);
@@ -5654,24 +5663,26 @@ pub fn stock_module<C: Core>(e: &mut Elab<C>, name: &str, files: &StockFiles, mo
     Ok((stock, ExportedRegions { entries, cold_entries, cold_entries_exts, ir, ir_exts, ir_decls, exported_entries_hash, exported_cold_entries_hash }, StockImages { olean, parts: n, ir_view }, consumed))
 }
 
-/// The header of the module whose `.olean` of stock's build is `olean`, as its build had it: whether it is a `module`, and its imports.
-pub fn stock_header(olean: &std::path::Path) -> Result<(bool, Vec<crate::build::plan::Import>), String> {
-    let files = StockFiles::of(olean)?;
-    let image = read_stock_image(&files.olean[..1], &stock_toolchain())?;
+fn header_from_image(image: &lean_rt::verified::Image) -> Result<(bool, Vec<crate::build::plan::Import>), String> {
     let data = image.module_data(0)?;
     let imports = data.imports().iter().map(|i| crate::build::plan::Import {
         module: crate::name::lean_module_text(i.module()), import_all: i.import_all(), is_exported: i.is_exported(), is_meta: i.is_meta() }).collect();
     Ok((data.is_module(), imports))
 }
 
+/// The header of the module whose `.olean` of stock's build is `olean`, as its build had it: whether it is a `module`, and its imports.
+pub fn stock_header(olean: &std::path::Path) -> Result<(bool, Vec<crate::build::plan::Import>), String> {
+    let files = StockFiles::of(olean)?;
+    header_from_image(&read_stock_image(&files.olean[..1], &stock_toolchain())?)
+}
+
 /// Like [`stock_header`], accepting standalone `.olean` files on `LEAN_PATH` without a Lake `.trace`.
 pub fn stock_header_or_untraced(olean: &std::path::Path) -> Result<(bool, Vec<crate::build::plan::Import>), String> {
-    let files = StockFiles::of_or_untraced(olean)?;
-    let image = read_stock_image(&files.olean[..1], &stock_toolchain())?;
-    let data = image.module_data(0)?;
-    let imports = data.imports().iter().map(|i| crate::build::plan::Import {
-        module: crate::name::lean_module_text(i.module()), import_all: i.import_all(), is_exported: i.is_exported(), is_meta: i.is_meta() }).collect();
-    Ok((data.is_module(), imports))
+    if olean.with_extension("trace").exists() {
+        return stock_header(olean);
+    }
+    let image = lean_rt::verified::Image::read_unhashed(&[olean], &stock_toolchain()).map_err(|r| r.0)?;
+    header_from_image(&image)
 }
 
 /// The `.olean` image of a module of stock's build, kept for the process as [`stock_module`]'s are: names and terms

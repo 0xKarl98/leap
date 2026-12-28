@@ -2677,6 +2677,7 @@ fn file_module(name: &str, file: &Path, is_module: bool, imports: Vec<crate::bui
         server_options: None,
         skip_stock_olean: false,
         olean_as_is: None,
+        untraced_olean: false,
         cli_defines: Vec::new(),
         raw_lean: false,
         by_src_owner: false,
@@ -5288,13 +5289,10 @@ impl Workspace {
         let (mut built_raw, mut left_out) = if update_set || cfg.output == OutputMode::LakeThenRun { built_modules(&run_out) } else { Default::default() };
         if !update_set {
             // `leap lean`: the imports it built stay, as the `.olean` files of `lake lean` do, and the file, which it checked and
-            // did not build, goes. A dependency's own overrides and `--load-dynlib` builds are in no shared set.
+            // did not build, goes. A dependency's own overrides are in no shared set.
             built_raw.retain(|(m, _)| !modules.contains(m));
             left_out.retain(|m| !modules.contains(m));
-            if !dynlibs.is_empty() || plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) {
-                built_raw.clear();
-                left_out.clear();
-            }
+            if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); left_out.clear(); }
         }
         if update_set || !built_raw.is_empty() {
             let _set_lock = lock_file(&self.state.join(".set.lock"), true)
@@ -5633,7 +5631,9 @@ impl Workspace {
         }
 
         let checked: Option<&Path> = scope.lean_file.and_then(|_| plan.modules.iter().find(|m| Some(&m.name) == requested.first())).map(|m| m.file.as_path());
-        let cache = crate::build::user_cache::UserCache::open().for_lean_file(checked);
+        let cache = crate::build::user_cache::UserCache::open()
+            .for_lean_file(checked)
+            .bypass_lean_file(!dynlibs.is_empty());
         let unbuilt_names: rustc_hash::FxHashSet<&str> = unbuilt.iter().map(|m| m.name.as_str()).collect();
         let settings = plan.settings_for(&unbuilt_names);
         let preferred_stand_ins = if cfg.no_olean {
@@ -5642,13 +5642,7 @@ impl Workspace {
             self.prior_stand_ins(is_deps)
         };
         let prior_set = (!is_deps).then(|| self.set());
-        let hits = if dynlibs.is_empty() {
-            cached_prefix(&cache, base_view, &unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins)
-        } else {
-            // `--load-dynlib` libraries are not part of the user cache key; bypass cached hits so
-            // dynlib and non-dynlib invocations never replay each other's artifacts.
-            Vec::new()
-        };
+        let hits = cached_prefix(&cache, base_view, &unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins);
         let any_required_iface_hit = match exact_set {
             ExactSet::None => false,
             ExactSet::All => hits.iter().any(|(_, _, _, is_iface)| *is_iface),
@@ -5858,7 +5852,6 @@ impl Workspace {
             own_build(&mut build);
             build.arg("build").arg("--plan").arg(run_plan_guard.path()).arg(&build_base).arg(out);
             if let Some(file) = checked { build.arg("--lean-file").arg(file); }
-            if !dynlibs.is_empty() { build.arg("--no-user-cache"); }
             for lib in dynlibs { build.arg("--load-dynlib").arg(lib); }
             if targets.len() > 16 {
                 let targets_file = out.with_extension("targets");
@@ -16958,6 +16951,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17059,6 +17053,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17146,6 +17141,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17254,6 +17250,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17382,6 +17379,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17407,6 +17405,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17454,6 +17453,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17532,6 +17532,7 @@ package dep
             server_options: Some(serde_json::value::RawValue::from_string(r#"[{"name":"pp.raw","value":true,"frontend":true}]"#.into()).unwrap()),
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17682,6 +17683,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -17948,6 +17950,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: true,
@@ -18062,6 +18065,7 @@ package dep
                 server_options: None,
                 skip_stock_olean: false,
                 olean_as_is: None,
+                untraced_olean: false,
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 by_src_owner,
@@ -18260,6 +18264,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -18361,6 +18366,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -18780,6 +18786,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -18970,6 +18977,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -19228,6 +19236,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -19310,6 +19319,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -19444,6 +19454,7 @@ package dep
                 server_options: None,
                 skip_stock_olean: false,
                 olean_as_is: None,
+                untraced_olean: false,
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 by_src_owner: false,
@@ -19680,6 +19691,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             precompile: false,
@@ -19814,6 +19826,7 @@ package dep
                 server_options: None,
                 skip_stock_olean: false,
                 olean_as_is: None,
+                untraced_olean: false,
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 precompile: false,
@@ -20049,6 +20062,7 @@ package dep
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
