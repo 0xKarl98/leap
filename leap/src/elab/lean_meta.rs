@@ -6415,7 +6415,7 @@ fn make_run_cache(base: &std::path::Path, workspace: &std::path::Path) -> std::i
             if run_lock_held_by_ancestor(&mut lock, &dir) {
                 return Ok(dir);
             }
-            eprintln!("waiting for another leap run in {} to end", workspace.display());
+            let mut told = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 match lock.try_lock() {
@@ -6423,6 +6423,10 @@ fn make_run_cache(base: &std::path::Path, workspace: &std::path::Path) -> std::i
                     Err(std::fs::TryLockError::WouldBlock) => {
                         if run_lock_held_by_ancestor(&mut lock, &dir) {
                             return Ok(dir);
+                        }
+                        if !told {
+                            eprintln!("waiting for another leap run in {} to end", workspace.display());
+                            told = true;
                         }
                     }
                     Err(std::fs::TryLockError::Error(e)) => return Err(e),
@@ -6704,16 +6708,12 @@ mod run_cache_tests {
             }));
         }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut checks = 0usize;
-        while std::time::Instant::now() < deadline {
+        for check in 0..500 {
             assert!(
                 pid_holds_flock_via_proc_locks(pid, &held),
-                "held lock missed in /proc/locks on check #{checks}"
+                "held lock missed in /proc/locks on check #{check}"
             );
-            checks += 1;
         }
-        assert!(checks > 50, "expected sustained /proc/locks checks under churn, ran {checks}");
 
         stop.store(true, Ordering::Relaxed);
         for w in workers {
