@@ -2001,7 +2001,9 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
         let out = run_fixture_command(Command::new(bin).current_dir(dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
             .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_NATIVE", "off")
             .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAP_TOOLCHAIN"));
-        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        // A search path in a message ends in the installation's own directory.
+        let text = |out: &[u8]| String::from_utf8_lossy(out).replace(&*root.join("release/elan").to_string_lossy(), &elan.to_string_lossy());
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
     };
     let run = |bin: &std::path::Path, args: &[&str]| run_in(&dir, bin, args);
     let (no_data, no_ir) = ("HashMap/Basic.olean' of module Std.Data.HashMap.Basic does not exist", "missing data file for module Std.Data.HashMap.Basic");
