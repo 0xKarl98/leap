@@ -22,7 +22,7 @@ mod ty_serde {
     use lean_rt::ir::Ty;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    fn to_u8(ty: Ty) -> u8 {
+    pub(super) fn to_u8(ty: Ty) -> u8 {
         match ty {
             Ty::Float => 0,
             Ty::U8 => 1,
@@ -41,7 +41,7 @@ mod ty_serde {
         }
     }
 
-    fn from_u8(v: u8) -> Result<Ty, String> {
+    pub(super) fn from_u8(v: u8) -> Result<Ty, String> {
         match v {
             0 => Ok(Ty::Float),
             1 => Ok(Ty::U8),
@@ -450,9 +450,476 @@ pub struct CExternSig {
     pub ret: Ty,
 }
 
+/// Compact, zero-deserialization read-only index of the stock toolchain base set
+/// (`Init`, `Std`, `Lean`, `Lake`). Stored as a flat binary blob (~5 MB instead of >500 MB of
+/// serialized hash maps) and queried directly by 16-byte BLAKE3 binary search in O(log N).
+#[derive(Clone, Debug)]
+pub struct FlatBaseWorld {
+    bytes: std::sync::Arc<[u8]>,
+    num_mods: usize,
+    num_decls: usize,
+    payload_off: usize,
+    strings_off: usize,
+}
+
+const FLAT_BASE_MAGIC: &[u8; 8] = b"LEAPBW01";
+const FLAT_BASE_HEADER: usize = 88;
+const FLAT_MOD_ENTRY: usize = 24;
+const FLAT_DECL_ENTRY: usize = 20;
+
+fn exe_name_key(name: &ExeName) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    name.hash_into(&mut h);
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    key
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+impl FlatBaseWorld {
+    /// Build a `FlatBaseWorld` from topologically-ordered `(ModuleWorldDelta, uses_lean)` base-set
+    /// entries. Validates key uniqueness (no 128-bit BLAKE3 collisions) during construction.
+    pub fn build(
+        build_id: &str,
+        base_key: &[u8; 32],
+        entries: &[(ModuleWorldDelta, bool)],
+    ) -> Result<Self, String> {
+        struct DeclRec {
+            has_ir: bool,
+            pkg: Option<String>,
+            export: Option<String>,
+            params: Vec<Ty>,
+            ret: Ty,
+            extern_kind: Option<ExternEntryKind>,
+        }
+
+        let mut mods_map: FxHashMap<ExeName, (Option<String>, bool, bool)> = FxHashMap::default();
+        let mut decls_map: FxHashMap<ExeName, DeclRec> = FxHashMap::default();
+
+        for (delta, uses_lean) in entries {
+            mods_map.insert(
+                delta.module_name.clone(),
+                (delta.pkg.clone(), delta.is_module, *uses_lean),
+            );
+            let mut local_exports: FxHashMap<&ExeName, &str> = FxHashMap::default();
+            for (d, s) in &delta.decl_export {
+                local_exports.insert(d, s.as_str());
+            }
+            let mut local_externs: FxHashMap<&ExeName, &ExternEntryKind> = FxHashMap::default();
+            for (d, k) in &delta.extern_attrs {
+                local_externs.insert(d, k);
+            }
+            for IrDeclSummary {
+                name: fname,
+                params: ptys,
+                ret,
+                first_ext_sym,
+            } in &delta.ir_decls
+            {
+                let extern_kind = if first_ext_sym.is_some() || local_externs.contains_key(fname) {
+                    Some(
+                        match (local_externs.get(fname).copied(), first_ext_sym.as_deref()) {
+                            (Some(ExternEntryKind::Adhoc), Some(c_sym)) => {
+                                ExternEntryKind::Standard(c_sym.to_owned())
+                            }
+                            (Some(k), _) => k.clone(),
+                            (None, Some(c_sym)) => ExternEntryKind::Standard(c_sym.to_owned()),
+                            (None, None) => ExternEntryKind::Opaque,
+                        },
+                    )
+                } else {
+                    None
+                };
+                let export = local_exports.get(fname).map(|s| (*s).to_owned());
+                decls_map.insert(
+                    fname.clone(),
+                    DeclRec {
+                        has_ir: true,
+                        pkg: delta.pkg.clone(),
+                        export,
+                        params: ptys.clone(),
+                        ret: *ret,
+                        extern_kind,
+                    },
+                );
+            }
+            for (d, s) in &delta.decl_export {
+                decls_map
+                    .entry(d.clone())
+                    .and_modify(|r| r.export = Some(s.clone()))
+                    .or_insert_with(|| DeclRec {
+                        has_ir: false,
+                        pkg: None,
+                        export: Some(s.clone()),
+                        params: Vec::new(),
+                        ret: Ty::Object,
+                        extern_kind: None,
+                    });
+            }
+            for (fname, kind) in &delta.extern_attrs {
+                decls_map
+                    .entry(fname.clone())
+                    .and_modify(|r| {
+                        if r.extern_kind.is_none() {
+                            r.extern_kind = Some(kind.clone());
+                        }
+                    })
+                    .or_insert_with(|| DeclRec {
+                        has_ir: false,
+                        pkg: None,
+                        export: local_exports.get(fname).map(|s| (*s).to_owned()),
+                        params: Vec::new(),
+                        ret: Ty::Object,
+                        extern_kind: Some(kind.clone()),
+                    });
+            }
+        }
+
+        let mut strings: Vec<u8> = Vec::new();
+        let mut string_intern: FxHashMap<String, (u32, u16)> = FxHashMap::default();
+        let mut intern = |s: &str| -> Result<(u32, u16), String> {
+            if let Some(&pos) = string_intern.get(s) {
+                return Ok(pos);
+            }
+            let off = u32::try_from(strings.len())
+                .map_err(|_| "base world string pool exceeded u32::MAX".to_owned())?;
+            let len = u16::try_from(s.len())
+                .map_err(|_| format!("base world string too long ({} bytes)", s.len()))?;
+            strings.extend_from_slice(s.as_bytes());
+            string_intern.insert(s.to_owned(), (off, len));
+            Ok((off, len))
+        };
+
+        let mut mod_rows: Vec<([u8; 16], u32, u16, u8)> = Vec::with_capacity(mods_map.len());
+        for (mname, (pkg, is_module, uses_lean)) in &mods_map {
+            let key = exe_name_key(mname);
+            let (pkg_off, pkg_len) = match pkg.as_deref() {
+                Some(p) => intern(p)?,
+                None => (u32::MAX, 0),
+            };
+            let flags = u8::from(*is_module) | (u8::from(*uses_lean) << 1);
+            mod_rows.push((key, pkg_off, pkg_len, flags));
+        }
+        mod_rows.sort_unstable_by_key(|r| r.0);
+        for w in mod_rows.windows(2) {
+            if w[0].0 == w[1].0 {
+                return Err("base world module key collision".into());
+            }
+        }
+
+        let mut decl_items: Vec<([u8; 16], DeclRec)> = decls_map
+            .into_iter()
+            .map(|(n, r)| (exe_name_key(&n), r))
+            .collect();
+        decl_items.sort_unstable_by_key(|r| r.0);
+        for w in decl_items.windows(2) {
+            if w[0].0 == w[1].0 {
+                return Err("base world declaration key collision".into());
+            }
+        }
+
+        let mut payload: Vec<u8> = Vec::with_capacity(decl_items.len() * 8);
+        let mut decl_index: Vec<([u8; 16], u32)> = Vec::with_capacity(decl_items.len());
+        for (key, rec) in decl_items {
+            let po = u32::try_from(payload.len())
+                .map_err(|_| "base world payload exceeded u32::MAX".to_owned())?;
+            decl_index.push((key, po));
+            let ext_tag: u8 = match &rec.extern_kind {
+                None => 0,
+                Some(ExternEntryKind::Standard(_)) => 1,
+                Some(ExternEntryKind::Inline(_)) => 2,
+                Some(ExternEntryKind::Adhoc) => 3,
+                Some(ExternEntryKind::Opaque) => 4,
+            };
+            let flags: u8 = u8::from(rec.pkg.is_some())
+                | (u8::from(rec.export.is_some()) << 1)
+                | (ext_tag << 2)
+                | (u8::from(rec.has_ir) << 5);
+            let nparams = u16::try_from(rec.params.len())
+                .map_err(|_| "base world decl has > u16::MAX params".to_owned())?;
+            payload.push(flags);
+            payload.push(ty_serde::to_u8(rec.ret));
+            payload.extend_from_slice(&nparams.to_le_bytes());
+            for ty in &rec.params {
+                payload.push(ty_serde::to_u8(*ty));
+            }
+            if let Some(pkg) = rec.pkg.as_deref() {
+                let (off, len) = intern(pkg)?;
+                payload.extend_from_slice(&off.to_le_bytes());
+                payload.extend_from_slice(&len.to_le_bytes());
+            }
+            if let Some(exp) = rec.export.as_deref() {
+                let (off, len) = intern(exp)?;
+                payload.extend_from_slice(&off.to_le_bytes());
+                payload.extend_from_slice(&len.to_le_bytes());
+            }
+            if let Some(ExternEntryKind::Standard(sym) | ExternEntryKind::Inline(sym)) =
+                &rec.extern_kind
+            {
+                let (off, len) = intern(sym)?;
+                payload.extend_from_slice(&off.to_le_bytes());
+                payload.extend_from_slice(&len.to_le_bytes());
+            }
+        }
+
+        let num_mods = mod_rows.len();
+        let num_decls = decl_index.len();
+        let payload_off = FLAT_BASE_HEADER + num_mods * FLAT_MOD_ENTRY + num_decls * FLAT_DECL_ENTRY;
+        let strings_off = payload_off + payload.len();
+        let total = strings_off + strings.len();
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(FLAT_BASE_MAGIC);
+        buf.extend_from_slice(blake3::hash(build_id.as_bytes()).as_bytes());
+        buf.extend_from_slice(base_key);
+        buf.extend_from_slice(&(num_mods as u32).to_le_bytes());
+        buf.extend_from_slice(&(num_decls as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload_off as u32).to_le_bytes());
+        buf.extend_from_slice(&(strings_off as u32).to_le_bytes());
+        for (key, pkg_off, pkg_len, flags) in mod_rows {
+            buf.extend_from_slice(&key);
+            buf.extend_from_slice(&pkg_off.to_le_bytes());
+            buf.extend_from_slice(&pkg_len.to_le_bytes());
+            buf.push(flags);
+            buf.push(0);
+        }
+        for (key, po) in decl_index {
+            buf.extend_from_slice(&key);
+            buf.extend_from_slice(&po.to_le_bytes());
+        }
+        buf.extend_from_slice(&payload);
+        buf.extend_from_slice(&strings);
+        Self::from_bytes(buf, build_id, base_key)
+    }
+
+    /// Validate header and slice bounds of a serialized `FlatBaseWorld` without deserializing entries.
+    pub fn from_bytes(bytes: Vec<u8>, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
+        if bytes.len() < FLAT_BASE_HEADER {
+            return Err("truncated base world header".into());
+        }
+        if &bytes[0..8] != FLAT_BASE_MAGIC {
+            return Err("invalid base world magic".into());
+        }
+        if &bytes[8..40] != blake3::hash(build_id.as_bytes()).as_bytes() {
+            return Err("base world build_id mismatch".into());
+        }
+        if &bytes[40..72] != base_key {
+            return Err("base world base_key mismatch".into());
+        }
+        let num_mods = read_u32_le(&bytes, 72) as usize;
+        let num_decls = read_u32_le(&bytes, 76) as usize;
+        let payload_off = read_u32_le(&bytes, 80) as usize;
+        let strings_off = read_u32_le(&bytes, 84) as usize;
+        let expected_payload = FLAT_BASE_HEADER
+            .checked_add(num_mods.checked_mul(FLAT_MOD_ENTRY).ok_or("mod table overflow")?)
+            .and_then(|v| v.checked_add(num_decls.checked_mul(FLAT_DECL_ENTRY).ok_or("decl table overflow").ok()?))
+            .ok_or("base world header overflow")?;
+        if expected_payload != payload_off || payload_off > strings_off || strings_off > bytes.len() {
+            return Err("corrupt base world offsets".into());
+        }
+        Ok(Self {
+            bytes: std::sync::Arc::from(bytes),
+            num_mods,
+            num_decls,
+            payload_off,
+            strings_off,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn get_str(&self, off: u32, len: u16) -> Option<&str> {
+        let start = self.strings_off.checked_add(off as usize)?;
+        let end = start.checked_add(len as usize)?;
+        let slice = self.bytes.get(start..end)?;
+        std::str::from_utf8(slice).ok()
+    }
+
+    fn find_mod(&self, name: &ExeName) -> Option<usize> {
+        let key = exe_name_key(name);
+        let mut lo = 0usize;
+        let mut hi = self.num_mods;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = FLAT_BASE_HEADER + mid * FLAT_MOD_ENTRY;
+            match self.bytes[off..off + 16].cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(off),
+            }
+        }
+        None
+    }
+
+    fn find_decl_payload(&self, name: &ExeName) -> Option<usize> {
+        let key = exe_name_key(name);
+        let table_off = FLAT_BASE_HEADER + self.num_mods * FLAT_MOD_ENTRY;
+        let mut lo = 0usize;
+        let mut hi = self.num_decls;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = table_off + mid * FLAT_DECL_ENTRY;
+            match self.bytes[off..off + 16].cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let rel = read_u32_le(&self.bytes, off + 16) as usize;
+                    let abs = self.payload_off.checked_add(rel)?;
+                    return (abs + 4 <= self.strings_off).then_some(abs);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_module(&self, name: &ExeName) -> bool {
+        self.find_mod(name).is_some()
+    }
+
+    pub fn module_pkg(&self, name: &ExeName) -> Option<&str> {
+        let off = self.find_mod(name)?;
+        let pkg_off = read_u32_le(&self.bytes, off + 16);
+        if pkg_off == u32::MAX {
+            return None;
+        }
+        let pkg_len = read_u16_le(&self.bytes, off + 20);
+        self.get_str(pkg_off, pkg_len)
+    }
+
+    pub fn module_is_module(&self, name: &ExeName) -> Option<bool> {
+        let off = self.find_mod(name)?;
+        Some((self.bytes[off + 22] & 1) != 0)
+    }
+
+    pub fn module_uses_lean(&self, name: &ExeName) -> bool {
+        self.find_mod(name)
+            .is_some_and(|off| (self.bytes[off + 22] & 2) != 0)
+    }
+
+    pub fn contains_ir_decl(&self, name: &ExeName) -> bool {
+        self.find_decl_payload(name)
+            .is_some_and(|off| (self.bytes[off] & 32) != 0)
+    }
+
+    fn decode_decl(&self, name: &ExeName) -> Option<(Vec<Ty>, Ty, Option<&str>, Option<&str>, Option<ExternEntryKind>)> {
+        let off = self.find_decl_payload(name)?;
+        let flags = self.bytes[off];
+        let ret = ty_serde::from_u8(self.bytes[off + 1]).ok()?;
+        let nparams = read_u16_le(&self.bytes, off + 2) as usize;
+        let mut pos = off + 4;
+        if pos + nparams > self.strings_off {
+            return None;
+        }
+        let mut params = Vec::with_capacity(nparams);
+        for i in 0..nparams {
+            params.push(ty_serde::from_u8(self.bytes[pos + i]).ok()?);
+        }
+        pos += nparams;
+        let pkg = if (flags & 1) != 0 {
+            if pos + 6 > self.strings_off {
+                return None;
+            }
+            let so = read_u32_le(&self.bytes, pos);
+            let sl = read_u16_le(&self.bytes, pos + 4);
+            pos += 6;
+            self.get_str(so, sl)
+        } else {
+            None
+        };
+        let export = if (flags & 2) != 0 {
+            if pos + 6 > self.strings_off {
+                return None;
+            }
+            let so = read_u32_le(&self.bytes, pos);
+            let sl = read_u16_le(&self.bytes, pos + 4);
+            pos += 6;
+            self.get_str(so, sl)
+        } else {
+            None
+        };
+        let ext_tag = (flags >> 2) & 0x7;
+        let extern_kind = match ext_tag {
+            0 => None,
+            1 | 2 => {
+                if pos + 6 > self.strings_off {
+                    return None;
+                }
+                let so = read_u32_le(&self.bytes, pos);
+                let sl = read_u16_le(&self.bytes, pos + 4);
+                let s = self.get_str(so, sl)?.to_owned();
+                Some(if ext_tag == 1 {
+                    ExternEntryKind::Standard(s)
+                } else {
+                    ExternEntryKind::Inline(s)
+                })
+            }
+            3 => Some(ExternEntryKind::Adhoc),
+            4 => Some(ExternEntryKind::Opaque),
+            _ => return None,
+        };
+        Some((params, ret, pkg, export, extern_kind))
+    }
+
+    pub fn arity(&self, name: &ExeName) -> Option<usize> {
+        let off = self.find_decl_payload(name)?;
+        if (self.bytes[off] & 32) == 0 {
+            return None;
+        }
+        Some(read_u16_le(&self.bytes, off + 2) as usize)
+    }
+
+    pub fn decl_sig(&self, name: &ExeName) -> Option<(Vec<Ty>, Ty)> {
+        let off = self.find_decl_payload(name)?;
+        if (self.bytes[off] & 32) == 0 {
+            return None;
+        }
+        let (params, ret, _, _, _) = self.decode_decl(name)?;
+        Some((params, ret))
+    }
+
+    pub fn nullary_ty(&self, name: &ExeName) -> Option<Ty> {
+        let off = self.find_decl_payload(name)?;
+        if (self.bytes[off] & 32) == 0 {
+            return None;
+        }
+        if read_u16_le(&self.bytes, off + 2) == 0 {
+            ty_serde::from_u8(self.bytes[off + 1]).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn has_c_extern(&self, name: &ExeName) -> bool {
+        self.find_decl_payload(name)
+            .is_some_and(|off| ((self.bytes[off] >> 2) & 0x7) != 0)
+    }
+
+    pub fn c_extern(&self, name: &ExeName) -> Option<CExternSig> {
+        let (params, ret, _, _, extern_kind) = self.decode_decl(name)?;
+        let kind = extern_kind?;
+        Some(CExternSig { kind, params, ret })
+    }
+
+    pub fn decl_export_and_pkg(&self, name: &ExeName) -> Option<(Option<&str>, Option<&str>)> {
+        let (_, _, pkg, export, _) = self.decode_decl(name)?;
+        Some((export, pkg))
+    }
+}
+
 /// Global compiler decisions shared across all modules of an executable build.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExeWorld {
+    /// Optional zero-deserialization read-only index of the stock toolchain base set.
+    #[serde(skip)]
+    pub base: Option<FlatBaseWorld>,
     /// Total IR parameter arity of every known declaration (for `Pap` emission).
     pub arities: FxHashMap<ExeName, usize>,
     /// Exact IR `(params, ret)` signature of every known declaration (for void/erased filtering).
@@ -575,18 +1042,102 @@ impl ExeWorld {
             }
         }
     }
+    /// Create an `ExeWorld` backed by a read-only `FlatBaseWorld` for toolchain modules.
+    pub fn with_base(base: FlatBaseWorld) -> Self {
+        Self {
+            base: Some(base),
+            ..Self::default()
+        }
+    }
+
+    pub fn arity(&self, name: &ExeName) -> Option<usize> {
+        self.arities
+            .get(name)
+            .copied()
+            .or_else(|| self.base.as_ref().and_then(|b| b.arity(name)))
+    }
+
+    pub fn decl_sig(&self, name: &ExeName) -> Option<(Vec<Ty>, Ty)> {
+        self.decl_sigs
+            .get(name)
+            .cloned()
+            .or_else(|| self.base.as_ref().and_then(|b| b.decl_sig(name)))
+    }
+
+    pub fn nullary_ty(&self, name: &ExeName) -> Option<Ty> {
+        self.nullary_types
+            .get(name)
+            .copied()
+            .or_else(|| self.base.as_ref().and_then(|b| b.nullary_ty(name)))
+    }
+
+    pub fn has_c_extern(&self, name: &ExeName) -> bool {
+        self.c_externs.contains_key(name)
+            || self.base.as_ref().is_some_and(|b| b.has_c_extern(name))
+    }
+
+    pub fn c_extern(&self, name: &ExeName) -> Option<CExternSig> {
+        self.c_externs
+            .get(name)
+            .cloned()
+            .or_else(|| self.base.as_ref().and_then(|b| b.c_extern(name)))
+    }
+
+    pub fn has_module(&self, name: &ExeName) -> bool {
+        self.module_pkgs.contains_key(name)
+            || self.base.as_ref().is_some_and(|b| b.has_module(name))
+    }
+
+    pub fn module_pkg(&self, name: &ExeName) -> Option<&str> {
+        if let Some(p) = self.module_pkgs.get(name) {
+            return p.as_deref();
+        }
+        self.base.as_ref().and_then(|b| b.module_pkg(name))
+    }
+
+    pub fn module_is_module(&self, name: &ExeName) -> bool {
+        if let Some(&b) = self.module_is_module.get(name) {
+            return b;
+        }
+        self.base
+            .as_ref()
+            .and_then(|b| b.module_is_module(name))
+            .unwrap_or(false)
+    }
+
+    pub fn base_uses_lean(&self, name: &ExeName) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|b| b.module_uses_lean(name))
+    }
+
     /// Compute the canonical C-ABI symbol name (`EmitC.toCName`) for `decl_name`.
     pub fn c_name(&self, decl_name: &ExeName) -> String {
-        let export = self.decl_export.get(decl_name).map(String::as_str);
-        let pkg = self.decl_pkg.get(decl_name).and_then(|p| p.as_deref());
+        let base_ep = self
+            .base
+            .as_ref()
+            .and_then(|b| b.decl_export_and_pkg(decl_name));
+        let export = self
+            .decl_export
+            .get(decl_name)
+            .map(String::as_str)
+            .or_else(|| base_ep.and_then(|(e, _)| e));
+        let pkg = if let Some(p) = self.decl_pkg.get(decl_name) {
+            p.as_deref()
+        } else {
+            base_ep.and_then(|(_, p)| p)
+        };
         to_c_name(decl_name, export, pkg)
     }
 
     /// Whether `decl_name` is defined in a module linked from stock's prebuilt core archives.
     pub fn is_stock_core_decl(&self, decl_name: &ExeName) -> bool {
-        self.decl_module
-            .get(decl_name)
-            .is_some_and(|m| self.stock_core_modules.contains(m))
+        if let Some(m) = self.decl_module.get(decl_name) {
+            return self.stock_core_modules.contains(m);
+        }
+        self.base
+            .as_ref()
+            .is_some_and(|b| b.contains_ir_decl(decl_name))
     }
 
     /// Hash world-level ABI decisions referenced by a module into its object cache key.
@@ -1427,5 +1978,106 @@ mod tests {
             ),
             "l_a_0_"
         );
+    }
+
+    #[test]
+    fn flat_base_world_matches_exe_world_and_workspace_overrides() {
+        let m_init = ExeName::from_strs(&["Init", "Core"]);
+        let m_lean = ExeName::from_strs(&["Lean", "Env"]);
+        let fn_add = ExeName::from_strs(&["Nat", "add"]);
+        let fn_null = ExeName::from_strs(&["Init", "unitVal"]);
+        let fn_exp = ExeName::from_strs(&["Lean", "exportedFn"]);
+        let fn_ext = ExeName::from_strs(&["Lean", "externFn"]);
+        let fn_ext_only = ExeName::from_strs(&["Lean", "externOnly"]);
+
+        let d1 = ModuleWorldDelta {
+            module_name: m_init.clone(),
+            pkg: None,
+            is_module: true,
+            decl_export: Vec::new(),
+            extern_attrs: vec![(fn_ext.clone(), ExternEntryKind::Adhoc)],
+            ir_decls: vec![
+                IrDeclSummary {
+                    name: fn_add.clone(),
+                    params: vec![Ty::Object, Ty::Object],
+                    ret: Ty::Object,
+                    first_ext_sym: None,
+                },
+                IrDeclSummary {
+                    name: fn_null.clone(),
+                    params: Vec::new(),
+                    ret: Ty::U32,
+                    first_ext_sym: None,
+                },
+                IrDeclSummary {
+                    name: fn_ext.clone(),
+                    params: vec![Ty::U64],
+                    ret: Ty::U8,
+                    first_ext_sym: Some("c_extern_fn".into()),
+                },
+            ],
+        };
+        let d2 = ModuleWorldDelta {
+            module_name: m_lean.clone(),
+            pkg: Some("lean".into()),
+            is_module: false,
+            decl_export: vec![(fn_exp.clone(), "lean_custom_exp".into())],
+            extern_attrs: vec![(fn_ext_only.clone(), ExternEntryKind::Opaque)],
+            ir_decls: vec![IrDeclSummary {
+                name: fn_exp.clone(),
+                params: vec![Ty::Object],
+                ret: Ty::Object,
+                first_ext_sym: None,
+            }],
+        };
+
+        let mut ref_world = ExeWorld::default();
+        ref_world.apply_delta(&d1, true);
+        ref_world.apply_delta(&d2, true);
+
+        let base_key = [0x42u8; 32];
+        let flat = FlatBaseWorld::build("build-1", &base_key, &[(d1, false), (d2, true)]).unwrap();
+        let reloaded = FlatBaseWorld::from_bytes(flat.as_bytes().to_vec(), "build-1", &base_key).unwrap();
+        assert!(FlatBaseWorld::from_bytes(flat.as_bytes().to_vec(), "build-2", &base_key).is_err());
+
+        let mut flat_world = ExeWorld::with_base(reloaded);
+        assert!(flat_world.has_module(&m_init));
+        assert!(flat_world.module_is_module(&m_init));
+        assert!(!flat_world.base_uses_lean(&m_init));
+        assert_eq!(flat_world.module_pkg(&m_init), None);
+        assert!(flat_world.has_module(&m_lean));
+        assert!(!flat_world.module_is_module(&m_lean));
+        assert!(flat_world.base_uses_lean(&m_lean));
+        assert_eq!(flat_world.module_pkg(&m_lean), Some("lean"));
+
+        for d in [&fn_add, &fn_null, &fn_exp, &fn_ext, &fn_ext_only] {
+            assert_eq!(flat_world.arity(d), ref_world.arity(d), "arity for {d}");
+            assert_eq!(flat_world.decl_sig(d), ref_world.decl_sig(d), "sig for {d}");
+            assert_eq!(flat_world.nullary_ty(d), ref_world.nullary_ty(d), "nullary for {d}");
+            assert_eq!(flat_world.has_c_extern(d), ref_world.has_c_extern(d), "has_ext for {d}");
+            assert_eq!(flat_world.c_extern(d).is_some(), ref_world.c_extern(d).is_some());
+            assert_eq!(flat_world.c_name(d), ref_world.c_name(d), "c_name for {d}");
+            assert_eq!(flat_world.is_stock_core_decl(d), ref_world.is_stock_core_decl(d));
+        }
+
+        // Workspace module overrides base cleanly.
+        let m_ws = ExeName::from_strs(&["Main"]);
+        let ws_delta = ModuleWorldDelta {
+            module_name: m_ws.clone(),
+            pkg: Some("app".into()),
+            is_module: false,
+            decl_export: Vec::new(),
+            extern_attrs: Vec::new(),
+            ir_decls: vec![IrDeclSummary {
+                name: fn_add.clone(),
+                params: vec![Ty::U64],
+                ret: Ty::U64,
+                first_ext_sym: None,
+            }],
+        };
+        flat_world.apply_delta(&ws_delta, false);
+        assert!(!flat_world.is_stock_core_decl(&fn_add));
+        assert_eq!(flat_world.arity(&fn_add), Some(1));
+        assert_eq!(flat_world.c_name(&fn_add), "lp_app_Nat_add");
     }
 }

@@ -13,7 +13,7 @@ use crate::expr::E;
 use lean_native::exe::emit_exe_module_with_refs;
 use lean_native::exe_build::compile_ll_str_to_obj;
 use lean_native::exe_meta::{
-    ExeImport, ExeModuleInfo, ExeName, ExeWorld, InitEntry, ModuleWorldDelta,
+    ExeImport, ExeModuleInfo, ExeName, ExeWorld, FlatBaseWorld, InitEntry, ModuleWorldDelta,
     extract_ir_decls_from_entries, extract_world_delta, has_postponed_compile_entries,
     merge_init_entries, read_decl_positions_from_entries, read_export_attr_from_entries,
     read_init_attr_from_entries, read_meta_ext_from_entries,
@@ -120,34 +120,24 @@ impl MappedSections {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct BaseWorldCache {
-    build_id: String,
-    base_key: Hash,
-    world: ExeWorld,
-    uses_lean: Vec<(ExeName, bool)>,
-}
-
-/// Load or build the cached `ExeWorld` and `uses_lean_pkg` map for the toolchain's base set
+/// Load or build the cached zero-deserialization `FlatBaseWorld` for the toolchain's base set
 /// (`Init`, `Std`, `Lean`, `Lake`). Cached globally by `(LEAP_BUILD_ID, base_key)` under
-/// `~/.cache/leap/` so first builds and edit rebuilds load it in ~2 ms.
+/// `~/.cache/leap/` (~5 MB flat binary, loaded in ~1.5 ms with zero hash-map allocations).
 pub(super) fn load_base_world(
     ws_base: &Path,
     base_key: &Hash,
     jobs: usize,
-) -> Result<(ExeWorld, FxHashMap<ExeName, bool>), String> {
+) -> Result<ExeWorld, String> {
     let cache_dir = crate::elab::lean_meta::cache_dir();
     let cache_path = cache_dir.join(format!(
-        "exe-world-base-{}-{}.bin",
+        "exe-world-base-v2-{}-{}.bin",
         env!("LEAP_BUILD_ID"),
         hex(base_key)
     ));
     if let Ok(bytes) = std::fs::read(&cache_path)
-        && let Ok(cached) = bincode::deserialize::<BaseWorldCache>(&bytes)
-        && cached.build_id == env!("LEAP_BUILD_ID")
-        && cached.base_key == *base_key
+        && let Ok(flat) = FlatBaseWorld::from_bytes(bytes, env!("LEAP_BUILD_ID"), base_key)
     {
-        return Ok((cached.world, cached.uses_lean.into_iter().collect()));
+        return Ok(ExeWorld::with_base(flat));
     }
 
     let manifest = SetManifest::load(ws_base);
@@ -183,7 +173,7 @@ pub(super) fn load_base_world(
         }
     });
 
-    let mut world = ExeWorld::default();
+    let mut entries: Vec<(ModuleWorldDelta, bool)> = Vec::with_capacity(modules.len());
     let mut uses_lean: FxHashMap<ExeName, bool> = FxHashMap::default();
     for item in per_mod.into_iter().flatten() {
         let (delta, direct) = item?;
@@ -196,19 +186,12 @@ pub(super) fn load_base_world(
             im.is_in_namespace("Lean") || uses_lean.get(&im).copied().unwrap_or(false)
         });
         uses_lean.insert(mname, ul);
-        world.apply_delta(&delta, true);
+        entries.push((delta, ul));
     }
 
-    let record = BaseWorldCache {
-        build_id: env!("LEAP_BUILD_ID").to_owned(),
-        base_key: *base_key,
-        world: world.clone(),
-        uses_lean: uses_lean.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-    };
-    if let Ok(bytes) = bincode::serialize(&record) {
-        let _ = crate::cli::write_atomic(&cache_path, &bytes);
-    }
-    Ok((world, uses_lean))
+    let flat = FlatBaseWorld::build(env!("LEAP_BUILD_ID"), base_key, &entries)?;
+    let _ = crate::cli::write_atomic(&cache_path, flat.as_bytes());
+    Ok(ExeWorld::with_base(flat))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -297,14 +280,14 @@ pub(super) fn compile_module_from_artifact(
     let decls = mapped.ir_decls();
 
     let mname = parse_module_name(module_name);
-    let pkg = world.module_pkgs.get(&mname).and_then(|p| p.clone());
+    let pkg = world.module_pkg(&mname).map(str::to_owned);
 
     // Build ordered direct imports, deduplicating by module with runtime (`!is_meta`) precedence.
     let mut imports: Vec<ExeImport> = Vec::with_capacity(direct.len());
     let mut imp_idx: FxHashMap<ExeName, usize> = FxHashMap::default();
     for imp in direct {
         let im = parse_module_name(&imp.module);
-        if !world.module_pkgs.contains_key(&im) {
+        if !world.has_module(&im) {
             continue;
         }
         if let Some(&pos) = imp_idx.get(&im) {
@@ -316,7 +299,7 @@ pub(super) fn compile_module_from_artifact(
         } else {
             imp_idx.insert(im.clone(), imports.len());
             imports.push(ExeImport {
-                pkg: world.module_pkgs.get(&im).and_then(|p| p.clone()),
+                pkg: world.module_pkg(&im).map(str::to_owned),
                 module: im,
                 is_meta: imp.meta,
                 is_exported: imp.public,

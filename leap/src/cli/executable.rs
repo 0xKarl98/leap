@@ -964,7 +964,11 @@ impl Programs {
         // `set-index.bin` for large dependency sets such as Mathlib.
         let base = load_manifest(&ws.base).key();
         this.base_key = base;
-        let base_cache_path = dir.join("base-cache.json");
+        let base_cache_path = crate::elab::lean_meta::cache_dir().join(format!(
+            "exe-base-mask-{}-{}.json",
+            env!("LEAP_BUILD_ID"),
+            hex(&base)
+        ));
         let mut base_set = None;
         let mut core_mask = if let Ok(bytes) = std::fs::read(&base_cache_path)
             && let Ok(cached) = serde_json::from_slice::<BaseCache>(&bytes)
@@ -1825,8 +1829,9 @@ impl Programs {
         }
 
         if !dirty_indices.is_empty() {
-            let (mut world, mut uses_lean) = llvm::load_base_world(&ws.base, &self.base_key, jobs)
+            let mut world = llvm::load_base_world(&ws.base, &self.base_key, jobs)
                 .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+            let mut uses_lean: FxHashMap<lean_native::exe_meta::ExeName, bool> = FxHashMap::default();
 
             let mut mod_uses_lean: Vec<bool> = vec![false; tasks.len()];
             for &idx in &topo_indices {
@@ -1837,7 +1842,11 @@ impl Programs {
                         return false;
                     }
                     let im = llvm::parse_module_name(&imp.module);
-                    im.is_in_namespace("Lean") || uses_lean.get(&im).copied().unwrap_or(false)
+                    im.is_in_namespace("Lean")
+                        || uses_lean
+                            .get(&im)
+                            .copied()
+                            .unwrap_or_else(|| world.base_uses_lean(&im))
                 });
                 uses_lean.insert(mname, ul);
                 mod_uses_lean[idx] = ul;

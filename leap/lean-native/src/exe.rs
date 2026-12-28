@@ -126,7 +126,7 @@ fn once_cold_fn(ty: &Ty) -> (&'static str, &'static str, &'static str) {
 /// boxed closure calling convention (`ccc` taking `arity` `i64` words for `arity <= 16`, or
 /// `ptr %_args` for `arity > 16`).
 fn public_c_is_closure_compatible(world: &ExeWorld, callee: &ExeName, arity: usize) -> bool {
-    if world.c_externs.contains_key(callee) {
+    if world.has_c_extern(callee) {
         return false;
     }
     if world.is_stock_core_decl(callee) {
@@ -135,7 +135,7 @@ fn public_c_is_closure_compatible(world: &ExeWorld, callee: &ExeName, arity: usi
     if arity > 16 && !callee.is_boxed() {
         return false;
     }
-    if let Some((ptys, ret)) = world.decl_sigs.get(callee) {
+    if let Some((ptys, ret)) = world.decl_sig(callee) {
         if ptys.len() != arity {
             return false;
         }
@@ -283,8 +283,8 @@ impl<'a> ModuleEmitter<'a> {
     fn fn_ret_ty(&self, name: &ExeName) -> Ty {
         self.local_ret_tys
             .get(name)
-            .or_else(|| self.world.decl_sigs.get(name).map(|(_, r)| r))
             .copied()
+            .or_else(|| self.world.decl_sig(name).map(|(_, r)| r))
             .unwrap_or(Ty::Object)
     }
 
@@ -307,7 +307,7 @@ impl<'a> ModuleEmitter<'a> {
             }
             sym
         } else {
-            let is_lean_tail = !self.world.c_externs.contains_key(callee)
+            let is_lean_tail = !self.world.has_c_extern(callee)
                 && !self.world.is_stock_core_decl(callee);
             if is_lean_tail && !self.defined_fns.contains(callee) {
                 self.extern_fn_decls.insert((callee.clone(), arity));
@@ -394,6 +394,16 @@ impl ExeFun<'_, '_> {
         let c = self.t();
         self.line(&format!("{c} = icmp ne i64 {b}, 0"));
         c
+    }
+    /// Record for LLVM that `o` is a heap object pointer (`(o & 1) == 0`), emitted only right
+    /// before an unconditional dereference of `o` as an aligned `lean_object*` (matching clang's
+    /// aligned-pointer propagation on `lean_ctor_get` / `lean_is_exclusive`).
+    pub(crate) fn assume_heap(&mut self, o: &str) {
+        let b = self.t();
+        self.line(&format!("{b} = and i64 {o}, 1"));
+        let c = self.t();
+        self.line(&format!("{c} = icmp eq i64 {b}, 0"));
+        self.line(&format!("call void @llvm.assume(i1 {c})"));
     }
     pub(crate) fn bx(&mut self, n: &str) -> String {
         let s = self.t();
@@ -731,9 +741,7 @@ impl ExeFun<'_, '_> {
         let (ptys, ret) = self
             .m
             .world
-            .decl_sigs
-            .get(name)
-            .cloned()
+            .decl_sig(name)
             .unwrap_or_else(|| (vec![Ty::Object; vs.len()], Ty::Object));
         let non_void: Vec<(String, Ty)> = vs
             .iter()
@@ -821,6 +829,7 @@ impl ExeFun<'_, '_> {
             Expr::Reset(n, y) => {
                 // Match `EmitC.lean:591-600`: `Reset` is always emitted on a heap object.
                 let o = self.rd(*y);
+                self.assume_heap(&o);
                 let p = self.t();
                 self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
                 let rc = self.t();
@@ -828,7 +837,7 @@ impl ExeFun<'_, '_> {
                 let c = self.t();
                 self.line(&format!("{c} = icmp eq i32 {rc}, 1"));
                 let (excl, shared, done) = (self.l(), self.l(), self.l());
-                self.line(&format!("br i1 {c}, label %{excl}, label %{shared}, !prof !2"));
+                self.line(&format!("br i1 {c}, label %{excl}, label %{shared}"));
                 self.begin(&excl);
                 for i in 0..*n {
                     let f = self.load("i64", &o, layout::ctor_word(i as u64));
@@ -847,7 +856,7 @@ impl ExeFun<'_, '_> {
                 let o = self.rd(*y);
                 let s = self.is_scalar(&o);
                 let (fresh, keep, done) = (self.l(), self.l(), self.l());
-                self.line(&format!("br i1 {s}, label %{fresh}, label %{keep}, !prof !0"));
+                self.line(&format!("br i1 {s}, label %{fresh}, label %{keep}"));
                 self.begin(&fresh);
                 let n = self.alloc_ctor(info.cidx, info.size, 8 * info.usize + info.ssize);
                 let fresh_end = self.cur();
@@ -865,16 +874,18 @@ impl ExeFun<'_, '_> {
             }
             Expr::Proj(i, y) | Expr::UProj(i, y) => {
                 let o = self.rd(*y);
+                self.assume_heap(&o);
                 self.load("i64", &o, layout::ctor_word(*i as u64))
             }
             Expr::SProj(n, off, y) => {
                 let o = self.rd(*y);
+                self.assume_heap(&o);
                 self.load(scalar_ll_ty(ty), &o, layout::ctor_scalar(*n as u64, *off as u64))
             }
             Expr::Fap(k, ys) => {
                 let callee = self.callees[*k as usize].clone();
                 let vs: Vec<String> = ys.iter().map(|a| self.arg(a)).collect();
-                if let Some(sig) = self.m.world.c_externs.get(&callee).cloned() {
+                if let Some(sig) = self.m.world.c_extern(&callee) {
                     return self.call_c_extern(&callee, &sig, &vs, tail);
                 }
                 if vs.is_empty() {
@@ -917,8 +928,8 @@ impl ExeFun<'_, '_> {
                         .m
                         .defined_globals
                         .get(&callee)
-                        .or_else(|| self.m.world.nullary_types.get(&callee))
                         .copied()
+                        .or_else(|| self.m.world.nullary_ty(&callee))
                         .unwrap_or(Ty::Object);
                     let ct = c_abi_ty(&gty);
                     let g = public_c_sym(self.m.world, &callee);
@@ -933,7 +944,7 @@ impl ExeFun<'_, '_> {
             }
             Expr::Pap(k, ys) => {
                 let callee = self.callees[*k as usize].clone();
-                let arity = self.m.world.arities.get(&callee).copied().unwrap_or_else(|| {
+                let arity = self.m.world.arity(&callee).unwrap_or_else(|| {
                     panic!("lean-native exe: missing arity for Pap callee '{callee}'")
                 });
                 if ys.is_empty() {
@@ -1071,6 +1082,7 @@ impl ExeFun<'_, '_> {
             Expr::IsShared(x) => {
                 // Match `EmitC.lean:693`: `!lean_is_exclusive(x)` (always a heap object).
                 let o = self.rd(*x);
+                self.assume_heap(&o);
                 let p = self.t();
                 self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
                 let rc = self.t();
@@ -1114,20 +1126,24 @@ impl ExeFun<'_, '_> {
                 }
                 Instr::Set(x, i, a) => {
                     let o = self.rd(*x);
+                    self.assume_heap(&o);
                     let v = self.arg(a);
                     self.store("i64", &o, layout::ctor_word(*i as u64), &v);
                 }
                 Instr::SetTag(x, c) => {
                     let o = self.rd(*x);
+                    self.assume_heap(&o);
                     self.store("i8", &o, layout::TAG, &c.to_string());
                 }
                 Instr::USet(x, i, y) => {
                     let o = self.rd(*x);
+                    self.assume_heap(&o);
                     let v = self.rd(*y);
                     self.store("i64", &o, layout::ctor_word(*i as u64), &v);
                 }
                 Instr::SSet(x, n_objs, off, y, ty) => {
                     let o = self.rd(*x);
+                    self.assume_heap(&o);
                     let v = self.rd(*y);
                     self.store(
                         scalar_ll_ty(ty),
@@ -1535,9 +1551,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
     for entry in &info.inits {
         if entry.init_fn.is_some() && !m.defined_globals.contains_key(&entry.decl) {
             let ty = world
-                .nullary_types
-                .get(&entry.decl)
-                .copied()
+                .nullary_ty(&entry.decl)
                 .unwrap_or(Ty::Object);
             m.defined_globals.insert(entry.decl.clone(), ty);
         }
@@ -1746,7 +1760,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
                     _ => body_out.push_str("  ret i64 %r\n}\n"),
                 }
             }
-        } else if let Some(sig) = world.c_externs.get(&callee).cloned() {
+        } else if let Some(sig) = world.c_extern(&callee) {
             let mut f = ExeFun {
                 m: &mut m,
                 me_name: &callee,
@@ -1876,7 +1890,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
             if phase != InitPhase::All && imp.is_meta != (phase == InitPhase::Comptime) {
                 continue;
             }
-            let imp_is_mod = world.module_is_module.get(&imp.module).copied().unwrap_or(false);
+            let imp_is_mod = world.module_is_module(&imp.module);
             let imp_phase = if !imp_is_mod || phase == InitPhase::All {
                 InitPhase::All
             } else if imp.is_meta {
@@ -1905,7 +1919,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
 
         let is_builtin = phase != InitPhase::Comptime;
         let emit_io_init_call = |target_fn: &ExeName, m: &mut ModuleEmitter<'_>| -> String {
-            if let Some(sig) = m.world.c_externs.get(target_fn) {
+            if let Some(sig) = m.world.c_extern(target_fn) {
                 let c_sym = match &sig.kind {
                     ExternEntryKind::Standard(s) => s.clone(),
                     _ => m.world.c_name(target_fn),
@@ -2802,7 +2816,7 @@ fn try_extract_ground(
                     }
                     Expr::Pap(k, args) if is_final => {
                         let callee = callees.get(*k as usize)?;
-                        let arity = world.arities.get(callee).copied()?;
+                        let arity = world.arity(callee)?;
                         if arity <= args.len()
                             || arity > u16::MAX as usize
                             || args.len() > u16::MAX as usize
@@ -3048,6 +3062,7 @@ declare i64 @lean_usize_once_cold(ptr, ptr, ptr) cold nounwind
 declare float @lean_float32_once_cold(ptr, ptr, ptr) cold nounwind
 declare double @lean_float_once_cold(ptr, ptr, ptr) cold nounwind
 declare i64 @lean_apply_n(i64, i32, ptr nocapture readonly) nounwind
+declare void @llvm.assume(i1) nounwind
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nounwind
 declare double @llvm.fabs.f64(double) nounwind
 declare double @llvm.sqrt.f64(double) nounwind
@@ -3232,5 +3247,38 @@ mod tests {
         let h2 = lean_rt::name::mix_hash(h1, lean_rt::name::string_hash(b"Expr"));
         assert_eq!(segs[0], ("@ground.s1".to_owned(), h1));
         assert_eq!(segs[1], ("@ground.s2".to_owned(), h2));
+    }
+
+    #[test]
+    fn all_emitted_module_defines_carry_probe_stack() {
+        let world = ExeWorld::default();
+        let info = ExeModuleInfo {
+            module_name: ExeName::from_strs(&["Main"]),
+            pkg: None,
+            is_module: true,
+            uses_lean_pkg: false,
+            imports: Vec::new(),
+            decls: Vec::new(),
+            meta_decls: FxHashSet::default(),
+            inits: Vec::new(),
+            exports: Vec::new(),
+            closed_terms: FxHashSet::default(),
+            main_info: Some((1, false)),
+            fingerprint: [0u8; 32],
+        };
+        let ir = emit_exe_module(&info, &world);
+        assert!(ir.contains("define dso_local i32 @main("));
+        assert!(ir.contains("define internal i64 @run_main("));
+        assert!(ir.contains("define dso_local i64 @initialize_Main("));
+        assert!(ir.contains("define dso_local i64 @runtime_initialize_Main("));
+        assert!(ir.contains("define dso_local i64 @meta_initialize_Main("));
+        let defs: Vec<&str> = ir.lines().filter(|l| l.starts_with("define ")).collect();
+        assert!(defs.len() >= 9, "expected prelude + module defines, got {}", defs.len());
+        for line in defs {
+            assert!(
+                line.contains("\"probe-stack\"=\"inline-asm\""),
+                "missing stack probe attribute on: {line}"
+            );
+        }
     }
 }
