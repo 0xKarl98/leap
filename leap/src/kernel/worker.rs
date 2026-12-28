@@ -4601,7 +4601,7 @@ impl EndpointId {
         // `USER_HZ`, in which `/proc` counts CPU time: 100 on Linux.
         const TICK: u64 = 10_000_000;
         let mut total = [0; 2];
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{}/task", self.pid)) else { return total };
+        let Ok(tasks) = leap_sys::procfs::number(self.pid).and_then(|n| std::fs::read_dir(format!("/proc/{n}/task"))) else { return total };
         for task in tasks.flatten() {
             let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else { continue };
             let Some((head, fields)) = stat.rsplit_once(") ") else { continue };
@@ -6764,7 +6764,7 @@ fn write_bootstrap_image_bounded(
     let mut remaining = sections[start..].iter().map(|(_, at)| at.len).sum::<u64>();
     // The dependency cache writer lease owns this staging path until the image is published.
     let mut prefix = path.to_path_buf();
-    prefix.as_mut_os_string().push(format!(".replay-{}", std::process::id()));
+    prefix.as_mut_os_string().push(format!(".replay-{}", leap_sys::fs::unique_name()));
     loop {
         for (module, _) in &sections[start..] {
             kernel.input.name_native_module(module.index, &module.name).map_err(|e| e.to_string())?;
@@ -8856,7 +8856,8 @@ mod tests {
         let state = || {
             #[cfg(target_os = "linux")]
             {
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().rsplit_once(") ").unwrap().1.chars().next().unwrap()
+                let number = leap_sys::procfs::number(pid).unwrap();
+                std::fs::read_to_string(format!("/proc/{number}/stat")).unwrap().rsplit_once(") ").unwrap().1.chars().next().unwrap()
             }
             #[cfg(target_os = "macos")]
             {
@@ -12387,7 +12388,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no leap-elab binary above {}", exe.display()));
         let mut base = BuildKernel::start_bin_no_instr(&bin).unwrap();
         base.register_modules(&[(0, "M1".into()), (1, "M2".into()), (2, "M3".into())]).unwrap();
-        let worker_pid = base.worker_pid().expect("background kernel worker pid");
+        let worker_pid = leap_sys::procfs::number(base.worker_pid().expect("background kernel worker pid")).unwrap();
         let threads_of = || -> usize {
             #[cfg(target_os = "linux")]
             {
