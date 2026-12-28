@@ -18027,27 +18027,17 @@ package dep
         assert_eq!(
             super::parse_lean_shim_args(&s(&["Foo.lean", "--run", "a.lean", "b"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
-                stdin: false,
-                json: false,
                 run: Some(vec!["b".to_string()]),
                 file: Some("a.lean".to_string()),
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--stdin", "Foo.lean", "--run"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
                 stdin: true,
-                json: false,
                 run: Some(vec![]),
-                file: None,
+                ..Default::default()
             }))
         );
         assert_eq!(
