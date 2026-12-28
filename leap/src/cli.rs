@@ -991,18 +991,14 @@ pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAct
                 }
                 "--run" => {
                     let rest = &args[i + 1..];
-                    let run_args = if inv.file.is_none() {
-                        if let Some((first, tail)) = rest.split_first() {
-                            inv.file = Some(first.clone());
-                            tail.to_vec()
-                        } else if inv.stdin {
-                            Vec::new()
-                        } else {
-                            return Err("Expected exactly one file name".into());
-                        }
+                    let (run_file, run_args) = if let Some((first, tail)) = rest.split_first() {
+                        (Some(first.clone()), tail.to_vec())
+                    } else if inv.stdin {
+                        (None, Vec::new())
                     } else {
-                        rest.to_vec()
+                        return Err("Expected exactly one file name".into());
                     };
+                    inv.file = run_file;
                     inv.run = Some(run_args);
                     return Ok(Some(LeanShimAction::Check(inv)));
                 }
@@ -3278,7 +3274,7 @@ fn run_leap_lean(
     workspace: &Path,
     workspace_explicit: bool,
     file: Option<&str>,
-    stdin_bytes: Option<&[u8]>,
+    stdin_src: Option<&StdinSource>,
     mut cfg: BuildCfg,
     defines: &[(String, String)],
     dynlibs: &[PathBuf],
@@ -3305,16 +3301,11 @@ fn run_leap_lean(
             defines.iter().rfind(|(k, _)| k == "printMessageEndPos").is_some_and(|(_, v)| v == "true"),
         )
     };
-    let is_stdin = stdin_bytes.is_some();
-    let _stdin_temp: Option<TempDir>;
-    let (file_lex, file_canon, lean_name) = if let Some(bytes) = stdin_bytes {
-        let dir = TempDir::new("leap-stdin");
-        let path = dir.path().join("stdin.lean");
-        std::fs::write(&path, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let lex = clean_lexical_path(&path);
-        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| lex.clone());
+    let is_stdin = stdin_src.is_some();
+    let (file_lex, file_canon, lean_name) = if let Some(src) = stdin_src {
+        let lex = clean_lexical_path(&src.path);
+        let canon = std::fs::canonicalize(&src.path).unwrap_or_else(|_| lex.clone());
         let name = file.unwrap_or(STDIN_DISPLAY_NAME).to_owned();
-        _stdin_temp = Some(dir);
         (lex, canon, name)
     } else {
         let file = file.expect("file path when not reading stdin");
@@ -3329,7 +3320,6 @@ fn run_leap_lean(
             LeanInvocationMode::LakeSetup => canon.display().to_string(),
             LeanInvocationMode::RawLean => file.to_owned(),
         };
-        _stdin_temp = None;
         (lex, canon, name)
     };
     let lean_file = Some(LeanFile {
@@ -5955,6 +5945,7 @@ impl Workspace {
                         compile_trace.as_ref(),
                         row,
                         raw,
+                        None,
                         i + 1,
                         total,
                         cfg,
@@ -5979,14 +5970,20 @@ impl Workspace {
         let prior_set = (!is_deps).then(|| self.set());
         let virtual_target: Option<&str> = scope
             .lean_file
-            .filter(|lf| lf.file_name_override.is_some() || lf.json || lf.emit_c.is_some() || lf.emit_ilean.is_some())
+            .filter(|lf| lf.file_name_override.is_some() || lf.emit_c.is_some() || lf.emit_ilean.is_some())
             .and_then(|_| requested.first().map(String::as_str));
         let cacheable_unbuilt: Vec<&crate::build::plan::Module> = if let Some(vt) = virtual_target {
             unbuilt.iter().copied().filter(|m| m.name != vt).collect()
         } else {
             unbuilt.clone()
         };
-        let hits = cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins);
+        let mut hits = cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins);
+        // `UserCache` stores text messages without `SerialMessage` JSON metadata (`kind`, `caption`, `keepFullRange`).
+        // Clean targets with no messages have empty JSON output and reuse the cache; targets with messages elaborate
+        // so `--json` emits exact `SerialMessage` JSON lines.
+        if scope.lean_file.is_some_and(|lf| lf.json) {
+            hits.retain(|(m, _, entry, _)| !scope.targets.contains(m.as_str()) || entry.messages.is_empty());
+        }
         let any_required_iface_hit = match exact_set {
             ExactSet::None => false,
             ExactSet::All => hits.iter().any(|(_, _, _, is_iface)| *is_iface),
@@ -10030,7 +10027,7 @@ fn emit_status_row(
         .flatten();
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
-    emit_status_row_to_writers_with_json(
+    emit_status_row_to_writers(
         display_root,
         files,
         plan_warnings,
@@ -10071,6 +10068,7 @@ fn emit_status_row_with_messages(
         compile_trace,
         row,
         messages,
+        None,
         index,
         total,
         cfg,
@@ -10093,40 +10091,6 @@ struct StatusRowRef<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_status_row_to_writers(
-    display_root: &Path,
-    files: &rustc_hash::FxHashMap<&str, &Path>,
-    plan_warnings: &rustc_hash::FxHashMap<&str, &[String]>,
-    compile_trace: Option<&CompileTraceContext>,
-    row: &serde_json::Value,
-    messages: &str,
-    index: usize,
-    total: usize,
-    cfg: BuildCfg,
-    is_deps: bool,
-    scope: &ReportScope<'_, '_>,
-    stdout_w: &mut dyn std::io::Write,
-    stderr_w: &mut dyn std::io::Write,
-) -> Vec<String> {
-    emit_status_row_to_writers_with_json(
-        display_root,
-        files,
-        plan_warnings,
-        compile_trace,
-        row,
-        messages,
-        None,
-        index,
-        total,
-        cfg,
-        is_deps,
-        scope,
-        stdout_w,
-        stderr_w,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_status_row_to_writers_with_json(
     display_root: &Path,
     files: &rustc_hash::FxHashMap<&str, &Path>,
     plan_warnings: &rustc_hash::FxHashMap<&str, &[String]>,
@@ -10156,7 +10120,7 @@ fn emit_status_row_to_writers_with_json(
         reason: row["reason"].as_str(),
     };
     let abs_file = files.get(m).copied();
-    emit_status_row_ref_to_writers_with_json(
+    emit_status_row_ref_to_writers(
         &mut |module| {
             files
                 .get(module)
@@ -10181,40 +10145,6 @@ fn emit_status_row_to_writers_with_json(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_status_row_ref_to_writers(
-    file_of: &mut dyn FnMut(&str) -> String,
-    abs_file: Option<&Path>,
-    plan_warnings: &rustc_hash::FxHashMap<&str, &[String]>,
-    compile_trace: Option<&CompileTraceContext>,
-    row: StatusRowRef<'_>,
-    messages: &str,
-    index: usize,
-    total: usize,
-    cfg: BuildCfg,
-    is_deps: bool,
-    scope: &ReportScope<'_, '_>,
-    stdout_w: &mut dyn std::io::Write,
-    stderr_w: &mut dyn std::io::Write,
-) -> Vec<String> {
-    emit_status_row_ref_to_writers_with_json(
-        file_of,
-        abs_file,
-        plan_warnings,
-        compile_trace,
-        row,
-        messages,
-        None,
-        index,
-        total,
-        cfg,
-        is_deps,
-        scope,
-        stdout_w,
-        stderr_w,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_status_row_ref_to_writers_with_json(
     file_of: &mut dyn FnMut(&str) -> String,
     abs_file: Option<&Path>,
     plan_warnings: &rustc_hash::FxHashMap<&str, &[String]>,
@@ -10548,6 +10478,7 @@ fn report_cached_build_rows_to_writers(
             compile_trace,
             row,
             &entry.messages,
+            None,
             index_offset + i + 1,
             total,
             cfg,
@@ -10595,7 +10526,7 @@ fn report_build_rows_to_writers(
         let json_messages = (scope.lean_file.is_some_and(|lf| lf.json) && scope.targets.contains(m))
             .then(|| std::fs::read_to_string(out.join(format!("{m}.messages.json"))).ok())
             .flatten();
-        failed.extend(emit_status_row_to_writers_with_json(
+        failed.extend(emit_status_row_to_writers(
             display_root,
             &files,
             &plan_warnings,
@@ -13276,14 +13207,27 @@ fn quiet_build_with_poll(
 /// without baselines (`build::partial::restart_without_baselines`). The run shares this process's terminal and process
 /// group, which a terminal's signal reaches whole: this process waits for the run to end on it; a signal to this process
 /// alone ends the run after a grace period, and this process's end, the run. Its exit status is the command's.
-fn read_stdin_bytes() -> Vec<u8> {
+/// Spooled `--stdin` source file, either inherited from the outer `rerun_past_cache_misses_with_stdin`
+/// wrapper (`_temp: None`) or freshly written into a private `0700` `TempDir`.
+pub(super) struct StdinSource {
+    pub(super) path: PathBuf,
+    _temp: Option<TempDir>,
+}
+
+/// Obtain the `--stdin` source file for elaboration, removing `LEAP_STDIN_FILE` from the process
+/// environment so child builds and `--stdin --run` programs never inherit it.
+fn take_stdin_source() -> StdinSource {
     if let Some(path) = std::env::var_os(STDIN_FILE_VAR) {
-        return std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", Path::new(&path).display())));
+        leap_sys::process::remove_env_var(STDIN_FILE_VAR);
+        return StdinSource { path: PathBuf::from(path), _temp: None };
     }
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
         .unwrap_or_else(|e| fail(&format!("{STDIN_DISPLAY_NAME}: {e}")));
-    bytes
+    let dir = TempDir::new("leap-stdin");
+    let path = dir.path().join("stdin.lean");
+    std::fs::write(&path, &bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    StdinSource { path, _temp: Some(dir) }
 }
 
 fn rerun_past_cache_misses() -> i32 {
@@ -13295,7 +13239,9 @@ fn rerun_past_cache_misses_with_stdin(spool_stdin: bool) -> i32 {
     // Spool `--stdin` once into a private `0700` `TempDir` before spawning children so any cache-eviction
     // retry sees the same input bytes, and `--stdin --run`'s `main` observes EOF on stdin as in stock Lean.
     let spooled_stdin = if spool_stdin && std::env::var_os(STDIN_FILE_VAR).is_none() {
-        let bytes = read_stdin_bytes();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+            .unwrap_or_else(|e| fail(&format!("{STDIN_DISPLAY_NAME}: {e}")));
         let dir = TempDir::new("leap-stdin-spool");
         let path = std::path::absolute(dir.path().join("stdin.lean"))
             .unwrap_or_else(|e| fail(&format!("the directory for temporary files: {e}")));
@@ -13848,7 +13794,7 @@ fn cxx_runtime(objects: &[PathBuf]) -> Vec<&'static str> {
 fn run_lean_script(
     workspace: Option<&Path>,
     file: Option<&str>,
-    stdin_bytes: Option<&[u8]>,
+    stdin_src: Option<&StdinSource>,
     defines: &[(String, String)],
     json: bool,
     root_dir: Option<&Path>,
@@ -13863,19 +13809,14 @@ fn run_lean_script(
         }
     };
     crate::elab::lean_meta::prepare_script_cache().unwrap_or_else(|e| fail(&e));
-    let is_stdin = stdin_bytes.is_some();
-    let _stdin_temp: Option<TempDir>;
-    let (disk_path, display_name, bytes) = if let Some(bytes) = stdin_bytes {
-        let dir = TempDir::new("leap-stdin-run");
-        let path = dir.path().join("stdin.lean");
-        std::fs::write(&path, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    let is_stdin = stdin_src.is_some();
+    let (disk_path, display_name, bytes) = if let Some(src) = stdin_src {
+        let bytes = std::fs::read(&src.path).unwrap_or_else(|e| fail(&format!("{}: {e}", src.path.display())));
         let name = file.unwrap_or(STDIN_DISPLAY_NAME).to_owned();
-        _stdin_temp = Some(dir);
-        (path, name, bytes.to_vec())
+        (src.path.clone(), name, bytes)
     } else {
         let file = file.expect("script path when not reading stdin");
         let bytes = std::fs::read(file).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-        _stdin_temp = None;
         (PathBuf::from(file), file.to_owned(), bytes)
     };
     let decoded = crate::build::driver::decode_lossy_utf8(&bytes);
@@ -13973,14 +13914,14 @@ fn run_lean_script(
 fn run_lean_deps(
     workspace: Option<(&Path, bool, &CliOptions)>,
     file: Option<&str>,
-    stdin_bytes: Option<&[u8]>,
+    stdin_src: Option<&StdinSource>,
     src_deps: bool,
     dir: &Path,
 ) -> i32 {
     let start = if let Some((ws, _, _)) = workspace {
         ws.to_path_buf()
     } else {
-        file.filter(|_| stdin_bytes.is_none())
+        file.filter(|_| stdin_src.is_none())
             .and_then(|f| Path::new(f).parent())
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
@@ -13988,8 +13929,8 @@ fn run_lean_deps(
     };
     init_lean_patch_for_dir(&start).unwrap_or_else(|e| fail(&e));
 
-    let bytes = if let Some(b) = stdin_bytes {
-        b.to_vec()
+    let bytes = if let Some(src) = stdin_src {
+        std::fs::read(&src.path).unwrap_or_else(|e| fail(&format!("reading stdin spool {}: {e}", src.path.display())))
     } else {
         let f = file.expect("file path when not reading stdin");
         let resolved = match workspace {
@@ -14097,8 +14038,8 @@ fn run_lean_shim_check(
         return 1;
     }
     if inv.only_deps || inv.only_src_deps {
-        let stdin_bytes = inv.stdin.then(read_stdin_bytes);
-        return run_lean_deps(ws_ctx, inv.file.as_deref(), stdin_bytes.as_deref(), inv.only_src_deps, dir);
+        let stdin_src = inv.stdin.then(take_stdin_source);
+        return run_lean_deps(ws_ctx, inv.file.as_deref(), stdin_src.as_ref(), inv.only_src_deps, dir);
     }
     let root_dir_abs = inv.root_dir.as_deref().map(|r| {
         std::path::absolute(Path::new(r)).unwrap_or_else(|e| fail(&format!("{r}: {e}")))
@@ -14130,10 +14071,10 @@ fn run_lean_shim_check(
     if std::env::var_os(crate::build::partial::EVICT_VAR).is_none() {
         return rerun_past_cache_misses_with_stdin(inv.stdin);
     }
-    let stdin_bytes = inv.stdin.then(read_stdin_bytes);
+    let stdin_src = inv.stdin.then(take_stdin_source);
     if inv.setup.is_some() {
         let setup_cwd = ws_ctx.map(|(ws, _, _)| ws).unwrap_or(dir);
-        return setup_file::run_lean_with_setup(&inv, stdin_bytes.as_deref(), setup_cwd);
+        return setup_file::run_lean_with_setup(&inv, stdin_src.as_ref(), setup_cwd);
     }
     if let Some(run_args) = inv.run {
         let start = if let Some((ws, _, _)) = ws_ctx {
@@ -14151,7 +14092,7 @@ fn run_lean_shim_check(
         return run_lean_script(
             ws_ctx.map(|(ws, _, _)| ws),
             inv.file.as_deref(),
-            stdin_bytes.as_deref(),
+            stdin_src.as_ref(),
             &inv.defines,
             inv.json,
             root_dir_abs.as_deref(),
@@ -14177,7 +14118,7 @@ fn run_lean_shim_check(
         &workspace,
         workspace_explicit,
         inv.file.as_deref(),
-        stdin_bytes.as_deref(),
+        stdin_src.as_ref(),
         cfg,
         &inv.defines,
         &inv.dynlibs,
@@ -18066,6 +18007,36 @@ package dep
             "Expected exactly one file name"
         );
         assert_eq!(
+            super::parse_lean_shim_args(&s(&["Foo.lean", "--run"])).unwrap_err(),
+            "Expected exactly one file name"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["Foo.lean", "--run", "a.lean", "b"])).unwrap(),
+            Some(super::LeanShimAction::Check(super::LeanShimInvocation {
+                defines: vec![],
+                setup: None,
+                dynlibs: vec![],
+                plugins: vec![],
+                stdin: false,
+                json: false,
+                run: Some(vec!["b".to_string()]),
+                file: Some("a.lean".to_string()),
+            }))
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["--stdin", "Foo.lean", "--run"])).unwrap(),
+            Some(super::LeanShimAction::Check(super::LeanShimInvocation {
+                defines: vec![],
+                setup: None,
+                dynlibs: vec![],
+                plugins: vec![],
+                stdin: true,
+                json: false,
+                run: Some(vec![]),
+                file: None,
+            }))
+        );
+        assert_eq!(
             super::parse_lean_shim_args(&s(&["-Dfoo", "Foo.lean"])).unwrap_err(),
             "invalid -D parameter, argument must contain '='"
         );
@@ -18591,7 +18562,7 @@ package dep
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
             let res = super::emit_status_row_to_writers(
-                std::path::Path::new("."), &files, &plan_warnings, None, row, msg, idx, total, cfg, is_deps, scope, &mut out_buf, &mut err_buf,
+                std::path::Path::new("."), &files, &plan_warnings, None, row, msg, None, idx, total, cfg, is_deps, scope, &mut out_buf, &mut err_buf,
             );
             (
                 res,
@@ -18626,7 +18597,7 @@ package dep
         for row in [&row_warn_fresh, &row_warn_cached] {
             let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
             super::emit_status_row_to_writers(
-                std::path::Path::new("."), &files, &warned, None, row, "", 1, 2, cfg_default, false, &scope_a, &mut out_buf, &mut err_buf,
+                std::path::Path::new("."), &files, &warned, None, row, "", None, 1, 2, cfg_default, false, &scope_a, &mut out_buf, &mut err_buf,
             );
             let err = String::from_utf8(err_buf).expect("utf-8 stderr");
             assert_eq!(err.matches("designed for use with the module system").count(), 2, "got: {err}");
@@ -18639,7 +18610,7 @@ package dep
         cfg_wfail_plain.use_ansi = false;
         let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
         let failed = super::emit_status_row_to_writers(
-            std::path::Path::new("."), &files, &warned, None, &row_warn_fresh, "", 1, 2, cfg_wfail_plain, false, &scope_a, &mut out_buf, &mut err_buf,
+            std::path::Path::new("."), &files, &warned, None, &row_warn_fresh, "", None, 1, 2, cfg_wfail_plain, false, &scope_a, &mut out_buf, &mut err_buf,
         );
         assert_eq!(failed, ["Ext.WarnA", "Ext.WarnA:irArts"]);
         let err = String::from_utf8(err_buf).expect("utf-8 stderr");
@@ -18650,7 +18621,7 @@ package dep
             let scope = super::ReportScope::new(&elab_only_plan, &requested, None);
             let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
             super::emit_status_row_to_writers(
-                std::path::Path::new("."), &files, &warned, None, &row_warn_fresh, "", 1, 2, cfg_default, false, &scope, &mut out_buf, &mut err_buf,
+                std::path::Path::new("."), &files, &warned, None, &row_warn_fresh, "", None, 1, 2, cfg_default, false, &scope, &mut out_buf, &mut err_buf,
             );
             let err = String::from_utf8(err_buf).expect("utf-8 stderr");
             assert_eq!(err.contains("Ext.WarnA:irArts"), has_ir_arts, "got: {err}");
@@ -18668,7 +18639,7 @@ package dep
         let row_failed = serde_json::json!({"module": "Ext.WarnA", "status": "failed", "cached": false});
         let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
         let failed = super::emit_status_row_to_writers(
-            std::path::Path::new("."), &files, &warned, None, &row_failed, err_msg, 1, 2, cfg_verbose, false, &scope_a, &mut out_buf, &mut err_buf,
+            std::path::Path::new("."), &files, &warned, None, &row_failed, err_msg, None, 1, 2, cfg_verbose, false, &scope_a, &mut out_buf, &mut err_buf,
         );
         assert_eq!(failed, ["Ext.WarnA"]);
         let err = String::from_utf8(err_buf).expect("utf-8 stderr");
@@ -18685,7 +18656,7 @@ package dep
         let row_blocked_warned = serde_json::json!({"module": "Ext.WarnA", "status": "blocked", "cached": false});
         let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
         let failed = super::emit_status_row_to_writers(
-            std::path::Path::new("."), &files, &warned, None, &row_blocked_warned, "", 1, 2, cfg_wfail_plain, false, &scope_a, &mut out_buf, &mut err_buf,
+            std::path::Path::new("."), &files, &warned, None, &row_blocked_warned, "", None, 1, 2, cfg_wfail_plain, false, &scope_a, &mut out_buf, &mut err_buf,
         );
         assert_eq!(failed, ["Ext.WarnA"]);
         let err = String::from_utf8(err_buf).expect("utf-8 stderr");
@@ -20743,7 +20714,7 @@ package dep
         let row_ok = serde_json::json!({"module": "App.Bad", "status": "built", "cached": false});
         let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
         let failed = super::emit_status_row_to_writers(
-            dir, &files, &plan_warnings, Some(&ctx), &row_ok, "", 1, 1, cfg_info, false, &scope, &mut out_buf, &mut err_buf,
+            dir, &files, &plan_warnings, Some(&ctx), &row_ok, "", None, 1, 1, cfg_info, false, &scope, &mut out_buf, &mut err_buf,
         );
         assert!(failed.is_empty());
         let out_s = String::from_utf8(out_buf).unwrap();
@@ -20754,7 +20725,7 @@ package dep
         let row_fail = serde_json::json!({"module": "App.Bad", "status": "failed", "cached": false});
         let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
         let failed = super::emit_status_row_to_writers(
-            dir, &files, &plan_warnings, Some(&ctx), &row_fail, "1:0-1:3: error: boom\n", 1, 1, cfg_info, false, &scope, &mut out_buf, &mut err_buf,
+            dir, &files, &plan_warnings, Some(&ctx), &row_fail, "1:0-1:3: error: boom\n", None, 1, 1, cfg_info, false, &scope, &mut out_buf, &mut err_buf,
         );
         assert_eq!(failed, ["App.Bad"]);
         let out_s = String::from_utf8(out_buf).unwrap();
@@ -20770,7 +20741,7 @@ package dep
         cfg_wfail.use_ansi = false;
         let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
         let failed = super::emit_status_row_to_writers(
-            dir, &files, &plan_warnings, Some(&ctx), &row_ok, "", 1, 1, cfg_wfail, false, &scope, &mut out_buf, &mut err_buf,
+            dir, &files, &plan_warnings, Some(&ctx), &row_ok, "", None, 1, 1, cfg_wfail, false, &scope, &mut out_buf, &mut err_buf,
         );
         assert_eq!(failed, ["App.Bad", "App.Bad:irArts"]);
         let out_s = String::from_utf8(out_buf).unwrap();
@@ -20788,7 +20759,7 @@ package dep
             cfg.use_ansi = false;
             let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
             let failed = super::emit_status_row_to_writers(
-                dir, &files, &empty_warnings, Some(&ctx), &row, "1:0-1:3: info: 7\n", 1, 1, cfg, false, &scope, &mut out_buf, &mut err_buf,
+                dir, &files, &empty_warnings, Some(&ctx), &row, "1:0-1:3: info: 7\n", None, 1, 1, cfg, false, &scope, &mut out_buf, &mut err_buf,
             );
             let out = String::from_utf8(out_buf).unwrap();
             let lines = out.lines().map(|l| if l.starts_with("trace: .> LEAN_PATH=") { "trace" } else { l }.to_owned()).collect::<Vec<_>>();

@@ -20,10 +20,10 @@
 
 use super::{
     BuildCfg, CliOptions, LeanFile, LeanShimInvocation, LogStream, NO_TARGETS_SPEC,
-    OutputMode, PlanError, ProjectWork, STDIN_DISPLAY_NAME, TempDir, Workspace, clean_lexical_path,
-    fail, fail_usage, file_module, file_plan, format_resolver_output, init_lean_patch_for_dir,
-    load_manifest, print_leap_help, resolve_lean_file, stdin_module_name, toolchain_set,
-    use_toolchain, ws_imports_up_to_date,
+    OutputMode, PlanError, ProjectWork, STDIN_DISPLAY_NAME, StdinSource, TempDir, Workspace,
+    clean_lexical_path, fail, fail_usage, file_module, file_plan, format_resolver_output,
+    init_lean_patch_for_dir, load_manifest, print_leap_help, resolve_lean_file, stdin_module_name,
+    toolchain_set, use_toolchain, ws_imports_up_to_date,
 };
 use crate::artifact::{Artifact, Hash};
 use crate::build::deps::{DependencySet, SetManifest};
@@ -682,7 +682,7 @@ fn verify_setup_import_arts(
 }
 
 /// `bin/lean --setup <setup.json> [--load-dynlib ...] [--plugin ...] [--stdin] [--json] [-D ...] [file]`.
-pub(super) fn run_lean_with_setup(args: &LeanShimInvocation, stdin_bytes: Option<&[u8]>, cwd: &Path) -> i32 {
+pub(super) fn run_lean_with_setup(args: &LeanShimInvocation, stdin_src: Option<&StdinSource>, cwd: &Path) -> i32 {
     if !args.plugins.is_empty() {
         eprintln!(
             "error: `--plugin` ({}) is not supported by leap (leap compiles precompiled Lean modules against its own runtime)",
@@ -747,15 +747,10 @@ pub(super) fn run_lean_with_setup(args: &LeanShimInvocation, stdin_bytes: Option
         }
     }
 
-    let is_stdin = stdin_bytes.is_some();
-    let _stdin_temp: Option<TempDir>;
-    let (file_lex, lean_name, patch_dir) = if let Some(bytes) = stdin_bytes {
-        let dir = TempDir::new("leap-setup-stdin");
-        let sp = dir.path().join("stdin.lean");
-        std::fs::write(&sp, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", sp.display())));
-        let lex = clean_lexical_path(&sp);
+    let is_stdin = stdin_src.is_some();
+    let (file_lex, lean_name, patch_dir) = if let Some(src) = stdin_src {
+        let lex = clean_lexical_path(&src.path);
         let name = args.file.as_deref().unwrap_or(STDIN_DISPLAY_NAME).to_owned();
-        _stdin_temp = Some(dir);
         (lex, name, cwd.to_path_buf())
     } else {
         let file = args.file.as_deref().expect("file path when not reading stdin");
@@ -765,7 +760,6 @@ pub(super) fn run_lean_with_setup(args: &LeanShimInvocation, stdin_bytes: Option
         }
         let lex = clean_lexical_path(&resolved);
         let pdir = lex.parent().unwrap_or(cwd).to_path_buf();
-        _stdin_temp = None;
         (lex, file.to_owned(), pdir)
     };
     if let Err(e) = init_lean_patch_for_dir(&patch_dir) {
