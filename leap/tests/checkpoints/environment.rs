@@ -1936,19 +1936,21 @@ fn a_files_commands_see_lakes_environment() {
     for (file, text) in [
         ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), ("lakefile.toml", "name = \"p\"\n[[lean_lib]]\nname = \"A\"\n"), ("A.lean", "def a := 1\n"),
         ("Env.lean", "import A\ndef main : IO Unit := do\n  for name in [\"LEAN_PATH\", \"LEAN_SRC_PATH\", \"LEAN_SYSROOT\", \"ELAN_TOOLCHAIN\", \"LAKE_NO_CACHE\"] do\n    \
-            IO.println s!\"{name}={← IO.getEnv name}\"\n#eval main\n"),
+            IO.println s!\"{name}={← IO.getEnv name}\"\n  \
+            IO.print (← IO.Process.run { cmd := \"printenv\", args := #[\"LEAN_SRC_PATH\"] })\n#eval main\n"),
         ("setup.json", "{\"name\": \"Env\", \"isModule\": false, \"importArts\": {}, \"dynlibs\": [], \"plugins\": [], \"options\": {}}"),
     ] {
         fs::write(dir.join(file), text).unwrap();
     }
     let run = |bin: &std::path::Path, args: &[&str]| {
-        let out = run_fixture_command(Command::new(bin).current_dir(&dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
+        let stdin = if args.contains(&"--stdin") { fs::File::open(dir.join("Env.lean")).unwrap().into() } else { std::process::Stdio::null() };
+        let out = run_fixture_command(Command::new(bin).current_dir(&dir).args(args).stdin(stdin).env("HOME", &leap_home).env("ELAN_HOME", &elan)
             .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_NATIVE", "off")
             .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAN_SRC_PATH").env_remove("LEAN_SYSROOT"));
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     for bin in [&stock, &leap] { let (code, out, err) = run(bin, &["build", "A"]); assert_eq!(code, Some(0), "{out}\n{err}"); }
-    for args in [&["env", "lean", "Env.lean"][..], &["env", "lean", "--run", "Env.lean"], &["env", "lean", "--setup", "setup.json", "Env.lean"]] {
+    for args in [&["env", "lean", "Env.lean"][..], &["env", "lean", "--run", "Env.lean"], &["env", "lean", "--stdin"], &["env", "lean", "--setup", "setup.json", "Env.lean"]] {
         let theirs = run(&stock, args);
         assert!(theirs.0 == Some(0) && theirs.1.contains("LEAN_PATH=(some ") && theirs.1.contains("/p/.lake/build/lib/lean:"), "{args:?}: {theirs:?}");
         // Again as the first run left the caches.
