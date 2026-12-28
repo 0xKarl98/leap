@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A script that runs with `leap env lean --run FILE` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env`. Before, a script that looked for `.olean` files through them found none (#1108).
+- `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 
