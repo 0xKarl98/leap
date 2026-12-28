@@ -1970,7 +1970,7 @@ fn a_files_commands_see_lakes_environment() {
     // Nor does the build of a library's own module see what a check made of its file, whichever comes first.
     for (version, order) in [(1, ["lean", "build"]), (2, ["build", "lean"]), (3, ["env lean", "build"])] {
         fs::write(dir.join("A.lean"), format!("import Lean\nopen Lean Elab Term\nelab \"seen\" : term => do return toExpr (← IO.getEnv \"LEAN_SRC_PATH\").isSome\n\
-            def saw : Bool := seen\n#eval s!\"saw {saw}\"\n-- {version}\n")).unwrap();
+            def saw : Bool := seen\n#eval s!\"saw {{saw}}\"\n-- {version}\n")).unwrap();
         for command in [order, order].concat() {
             let args = [command.split(' ').collect::<Vec<_>>(), vec![if command == "build" { "A" } else { "A.lean" }]].concat();
             let (code, out, err) = run(&leap, &args);
