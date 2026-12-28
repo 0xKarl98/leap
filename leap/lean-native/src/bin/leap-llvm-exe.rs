@@ -9,7 +9,10 @@
 use lean_native::exe_build::{
     LinkOptions, compile_exe_modules, link_executable, stock_runtime_archives,
 };
-use lean_native::exe_meta::{ExeModuleInfo, ExeName, extract_exe_program};
+use lean_native::exe_meta::{
+    ExeModuleInfo, ExeName, extract_exe_program, extract_world_deltas_from_images,
+    verify_flat_base_parity,
+};
 use lean_rt::images::Images;
 use lean_rt::obj::Obj;
 use lean_rt::views::Name;
@@ -47,6 +50,7 @@ fn main() {
     let mut out_bin: Option<PathBuf> = None;
     let mut extra_inputs: Vec<PathBuf> = Vec::new();
     let mut support_interpreter = false;
+    let mut verify_flat_base = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -79,9 +83,37 @@ fn main() {
                 support_interpreter = true;
                 i += 1;
             }
+            "--verify-flat-base" => {
+                verify_flat_base = true;
+                i += 1;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);
+            }
+        }
+    }
+
+    if verify_flat_base {
+        let roots: Vec<lean_rt::obj::Ref<'static, Name>> = ["Init", "Std", "Lean", "Lake"]
+            .into_iter()
+            .map(|s| Obj::<Name>::of_str(s).persist())
+            .collect();
+        let images = Images::imported(search, &roots, &mut |_| None)
+            .unwrap_or_else(|e| panic!("Images::imported(base): {e}"));
+        let entries = extract_world_deltas_from_images(&images);
+        match verify_flat_base_parity(&entries) {
+            Ok((nm, nd, bytes, dur)) => {
+                println!(
+                    "PASS [FlatBaseWorld parity] ({nm} modules, {nd} decls, {:.2} MiB, checksum+load {:.2} ms)",
+                    bytes as f64 / (1024.0 * 1024.0),
+                    dur.as_secs_f64() * 1000.0
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("FAIL [FlatBaseWorld parity]: {e}");
+                std::process::exit(1);
             }
         }
     }

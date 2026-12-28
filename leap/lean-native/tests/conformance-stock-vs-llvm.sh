@@ -729,4 +729,7 @@ if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS CONFORMANCE SUITE(S) FAILED" >&2
   exit 1
 fi
+
+# Exhaustive FlatBaseWorld parity check over the entire stock base set (Init/Std/Lean/Lake).
+"$BIN" --verify-flat-base --search "$STOCK_LIB"
 echo "ALL 7 CONFORMANCE SUITES PASSED"

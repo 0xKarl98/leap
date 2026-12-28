@@ -441,7 +441,7 @@ pub struct InitEntry {
     pub is_builtin: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CExternSig {
     pub kind: ExternEntryKind,
     #[serde(with = "ty_serde::vec")]
@@ -919,6 +919,139 @@ impl FlatBaseWorld {
         let (_, _, pkg, export, _) = self.decode_decl(name)?;
         Some((export, pkg))
     }
+}
+
+/// Exhaustively verify that `FlatBaseWorld::build` + `FlatBaseWorld::from_bytes` (including BLAKE3
+/// body-checksum validation and corruption rejection) produces the exact same lookup answers as
+/// `ExeWorld::apply_delta` for every module and declaration in `entries`.
+/// Returns `(num_mods, num_decls, byte_len, verify_duration)`.
+pub fn verify_flat_base_parity(
+    entries: &[(ModuleWorldDelta, bool)],
+) -> Result<(usize, usize, usize, std::time::Duration), String> {
+    let mut ref_world = ExeWorld::default();
+    let mut expected_uses_lean: FxHashMap<ExeName, bool> = FxHashMap::default();
+    for (delta, ul) in entries {
+        ref_world.apply_delta(delta, true);
+        expected_uses_lean.insert(delta.module_name.clone(), *ul);
+    }
+
+    let base_key = [0x5Au8; 32];
+    let flat = FlatBaseWorld::build("verify-parity", &base_key, entries)?;
+    let raw = flat.as_bytes().to_vec();
+    let byte_len = raw.len();
+
+    let t0 = std::time::Instant::now();
+    let reloaded = FlatBaseWorld::from_bytes(raw.clone(), "verify-parity", &base_key)?;
+    let verify_dur = t0.elapsed();
+
+    if !raw.is_empty() {
+        let mut damaged = raw;
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xff;
+        if FlatBaseWorld::from_bytes(damaged, "verify-parity", &base_key).is_ok() {
+            return Err("FlatBaseWorld accepted a damaged body checksum".into());
+        }
+    }
+
+    let num_mods = reloaded.num_mods;
+    let num_decls = reloaded.num_decls;
+    let flat_world = ExeWorld::with_base(reloaded);
+
+    for (mname, expected_pkg) in &ref_world.module_pkgs {
+        if !flat_world.has_module(mname) {
+            return Err(format!("missing module {mname} in FlatBaseWorld"));
+        }
+        if flat_world.module_pkg(mname) != expected_pkg.as_deref() {
+            return Err(format!("module_pkg mismatch for {mname}"));
+        }
+        let exp_is_mod = ref_world.module_is_module.get(mname).copied().unwrap_or(false);
+        if flat_world.module_is_module(mname) != exp_is_mod {
+            return Err(format!("module_is_module mismatch for {mname}"));
+        }
+        let exp_ul = expected_uses_lean.get(mname).copied().unwrap_or(false);
+        if flat_world.base_uses_lean(mname) != exp_ul {
+            return Err(format!("base_uses_lean mismatch for {mname}"));
+        }
+    }
+
+    let mut all_decls: FxHashSet<&ExeName> = FxHashSet::default();
+    all_decls.extend(ref_world.arities.keys());
+    all_decls.extend(ref_world.decl_sigs.keys());
+    all_decls.extend(ref_world.nullary_types.keys());
+    all_decls.extend(ref_world.c_externs.keys());
+    all_decls.extend(ref_world.decl_export.keys());
+    all_decls.extend(ref_world.decl_pkg.keys());
+    all_decls.extend(ref_world.decl_module.keys());
+
+    for d in all_decls {
+        if flat_world.arity(d) != ref_world.arity(d) {
+            return Err(format!("arity mismatch for {d}: {:?} vs {:?}", flat_world.arity(d), ref_world.arity(d)));
+        }
+        if flat_world.decl_sig(d) != ref_world.decl_sig(d) {
+            return Err(format!("decl_sig mismatch for {d}"));
+        }
+        if flat_world.nullary_ty(d) != ref_world.nullary_ty(d) {
+            return Err(format!("nullary_ty mismatch for {d}"));
+        }
+        if flat_world.has_c_extern(d) != ref_world.has_c_extern(d) {
+            return Err(format!("has_c_extern mismatch for {d}"));
+        }
+        if flat_world.c_extern(d) != ref_world.c_extern(d) {
+            return Err(format!("c_extern mismatch for {d}: {:?} vs {:?}", flat_world.c_extern(d), ref_world.c_extern(d)));
+        }
+        if flat_world.c_name(d) != ref_world.c_name(d) {
+            return Err(format!("c_name mismatch for {d}: {} vs {}", flat_world.c_name(d), ref_world.c_name(d)));
+        }
+        if flat_world.is_stock_core_decl(d) != ref_world.is_stock_core_decl(d) {
+            return Err(format!("is_stock_core_decl mismatch for {d}"));
+        }
+    }
+    Ok((num_mods, num_decls, byte_len, verify_dur))
+}
+
+/// Extract `(ModuleWorldDelta, uses_lean)` entries for every module in `images`, using the same
+/// `extract_world_delta` path used by `.oleap` builds.
+pub fn extract_world_deltas_from_images(images: &Images) -> Vec<(ModuleWorldDelta, bool)> {
+    let mut known: FxHashSet<ExeName> = FxHashSet::default();
+    let mut empty_pkgs: FxHashMap<ExeName, Option<String>> = FxHashMap::default();
+    for idx in 0..images.modules().len() {
+        let mname = ExeName::from_lean(images.module_name(idx));
+        known.insert(mname.clone());
+        empty_pkgs.insert(mname, None);
+    }
+    let mut entries = Vec::with_capacity(images.modules().len());
+    let mut uses_lean: FxHashMap<ExeName, bool> = FxHashMap::default();
+    for (idx, m) in images.modules().iter().enumerate() {
+        let mname = ExeName::from_lean(images.module_name(idx));
+        let mut is_mod = read_is_module(m.ir.root());
+        let olean_parts = images.olean(idx).unwrap_or_default();
+        for part in &olean_parts {
+            if !is_mod {
+                is_mod = read_is_module(part.root());
+            }
+        }
+        let mut tables = Vec::with_capacity(1 + olean_parts.len());
+        tables.push(m.ir.root().field(module_data::ENTRIES));
+        for part in &olean_parts {
+            tables.push(part.root().field(module_data::ENTRIES));
+        }
+        let ir_decls: Vec<Ref<'_, IrDecl>> = Images::ir_decls(m)
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_default();
+        let mut imps = read_imports(m.ir.root(), &known, &empty_pkgs);
+        for part in &olean_parts {
+            imps.extend(read_imports(part.root(), &known, &empty_pkgs));
+        }
+        let ul = imps.iter().any(|imp| {
+            !imp.is_meta
+                && (imp.module.is_in_namespace("Lean")
+                    || uses_lean.get(&imp.module).copied().unwrap_or(false))
+        });
+        uses_lean.insert(mname.clone(), ul);
+        let delta = extract_world_delta(mname, is_mod, &tables, &ir_decls);
+        entries.push((delta, ul));
+    }
+    entries
 }
 
 /// Global compiler decisions shared across all modules of an executable build.
@@ -2043,7 +2176,11 @@ mod tests {
         ref_world.apply_delta(&d2, true);
 
         let base_key = [0x42u8; 32];
-        let flat = FlatBaseWorld::build("build-1", &base_key, &[(d1, false), (d2, true)]).unwrap();
+        let entries = vec![(d1, false), (d2, true)];
+        let (nm, nd, _, _) = verify_flat_base_parity(&entries).unwrap();
+        assert_eq!(nm, 2);
+        assert_eq!(nd, 5);
+        let flat = FlatBaseWorld::build("build-1", &base_key, &entries).unwrap();
         let reloaded = FlatBaseWorld::from_bytes(flat.as_bytes().to_vec(), "build-1", &base_key).unwrap();
         assert!(FlatBaseWorld::from_bytes(flat.as_bytes().to_vec(), "build-2", &base_key).is_err());
         let mut damaged = flat.as_bytes().to_vec();
