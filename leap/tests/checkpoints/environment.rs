@@ -2081,6 +2081,16 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
         let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, &["env", "lean", "Same.lean"]));
         assert_eq!(ours, theirs, "{is_link}");
     }
+    // Without its IR `lean` has the module as long as nothing needs that. leap has the IR, and refuses the module at once.
+    for extension in ["ir", "ir.sig"] {
+        let file = other.join(".lake/build/lib/lean/Lake/Util/Cli.olean").with_extension(extension);
+        let ir = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, &["env", "lean", "Same.lean"]));
+        assert!(theirs.0 == Some(0) && theirs.1.contains("Lake.ArgList : Type"), "{extension}: {theirs:?}");
+        assert!(ours.0 == Some(1) && ours.1.contains("before Lean's own, and leap has only Lean's own"), "{extension}: {ours:?}");
+        fs::write(&file, ir).unwrap();
+    }
     // Without all the files of its data the module is not whole.
     for extension in ["olean.private", "olean.server"] {
         fs::remove_file(other.join(".lake/build/lib/lean/Lake/Util/Cli.olean").with_extension(extension)).unwrap();
