@@ -1655,7 +1655,7 @@ def withGenuineUnused (e : E) : Std.Format :=
         .env("LEAP_NATIVE", "off")
         .env("LEAP_NO_INSTR", "1")
         .env_remove("LEAP_BUILD_CACHE")
-        .env_remove("LEAP_BUILD_ERROR_SOCKET")
+        .env_remove("LEAP_BUILD_ERROR_FD")
         .env_remove("LEAP_RUN_CACHE_DIR")
         .env_remove("LEAN_PATH")
         .env_remove("LEAP_LEAN_PATH");
@@ -1780,7 +1780,7 @@ declare_config_elab readBigConfig BigCfg
         .env("LEAP_NATIVE", "off")
         .env("LEAP_NO_INSTR", "1")
         .env_remove("LEAP_BUILD_CACHE")
-        .env_remove("LEAP_BUILD_ERROR_SOCKET")
+        .env_remove("LEAP_BUILD_ERROR_FD")
         .env_remove("LEAP_RUN_CACHE_DIR")
         .env_remove("LEAN_PATH")
         .env_remove("LEAP_LEAN_PATH");
@@ -2259,7 +2259,7 @@ end OuterLayerTest
         .env("LEAP_NATIVE", "off")
         .env("LEAP_NO_INSTR", "1")
         .env_remove("LEAP_BUILD_CACHE")
-        .env_remove("LEAP_BUILD_ERROR_SOCKET")
+        .env_remove("LEAP_BUILD_ERROR_FD")
         .env_remove("LEAP_RUN_CACHE_DIR")
         .env_remove("LEAN_PATH")
         .env_remove("LEAP_LEAN_PATH");
@@ -2591,4 +2591,12 @@ end S
         "expected intact macro-local Type mismatch diagnostic in:\n{messages}"
     );
     assert!(messages.contains("c0=2 c1=9"), "expected reset mvarCounter c0=2 c1=9 after failing sibling in:\n{messages}");
+}
+
+/// Native `deriving Ord` matches stock Lean's `Lean.Elab.Deriving.Ord` across enums, structures,
+/// proof/dependent fields, recursive/mutual/nested/empty inductives, linear construction, private
+/// constructors under `@[expose]`, and non-inductive rejection.
+#[test]
+fn deriving_ord_matches_stock() {
+    check_project(&[("CompPoly", include_str!("../fixtures/deriving_ord_native.lean"))]);
 }

@@ -176,8 +176,50 @@ pub trait ParserFrontend<C: crate::core::Core> {
     fn since(&self, mark: usize) -> Vec<command::ParserEffect>;
     /// Take back the effects applied from position `mark` on, whose environment is dropped.
     fn restore(&mut self, e: &mut Elab<C>, mark: usize) -> Result<(), String>;
+    /// Run native sanitizer/parenthesizer/formatter using the live parser graph and token table.
+    /// Returns `None` when this frontend cannot serve pretty-printing directly.
+    #[allow(clippy::too_many_arguments)]
+    fn pretty_print_category(
+        &mut self,
+        _e: &mut Elab<C>,
+        _cat: Name,
+        _stx: &crate::parse::stx::Stx,
+        _mode: PrettyMode,
+        _opts: PrettyOpts,
+        _text: &str,
+        _allow_par: &mut dyn FnMut(Name) -> bool,
+        _allow_fmt: &mut dyn FnMut(Name) -> bool,
+    ) -> Option<Result<PrettyOut, String>> {
+        None
+    }
     /// Recover the concrete frontend after the command finishes.
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
+}
+
+/// Options for native category pretty-printing (`ppCategory` / `parenthesizeCategory` / `formatCategory`).
+#[derive(Clone, Copy)]
+pub struct PrettyOpts {
+    pub sanitize_names: bool,
+    pub force_parens: bool,
+    /// `format.unicode`, used by name sanitization (`Lean/Hygiene.lean`, `Lean/Data/Format.lean`).
+    pub format_unicode: bool,
+    /// `pp.unicode`, used by the formatter (`Lean/PrettyPrinter/Formatter.lean`).
+    pub pp_unicode: bool,
+    pub indent: i64,
+}
+
+/// Which pretty-printer stages [`ParserFrontend::pretty_print_category`] runs.
+#[derive(Clone, Copy)]
+pub enum PrettyMode {
+    All,
+    Parenthesize,
+    Format,
+}
+
+/// Result of [`ParserFrontend::pretty_print_category`].
+pub enum PrettyOut {
+    Stx(crate::parse::stx::Stx),
+    Format(crate::pretty::format::Format),
 }
 
 /// The local attribute entries of a scope (Lean's local entries of scoped environment extensions).
@@ -833,6 +875,10 @@ pub struct Elab<C: Core> {
     pub(in crate::elab) linter_realized: rustc_hash::FxHashSet<Name>,
     /// The realizations on the current declaration's branch.
     pub(in crate::elab) branch_realized: rustc_hash::FxHashSet<Name>,
+    /// Where Lean code's environments got a constant of `branch_realized` that an earlier declaration's proof had
+    /// realized: the constants epochs of its replays, one for each branch that asked. An environment that sees none of
+    /// them does not have it yet.
+    pub(in crate::elab) reused_at: rustc_hash::FxHashMap<Name, smallvec::SmallVec<[usize; 1]>>,
     /// Inside `realize_const` for an imported constant (`importRealizationCtx?.env`): module-local caches start empty
     /// at the floor and non-imported constants realized earlier in this module are not yet on this realization branch.
     pub(in crate::elab) in_imported_realization: bool,
@@ -1206,6 +1252,7 @@ impl<C: Core> Elab<C> {
             unlinted_realizations: Default::default(),
             linter_realized: Default::default(),
             branch_realized: Default::default(),
+            reused_at: Default::default(),
             in_imported_realization: false,
             realization_local_consts: Default::default(),
             realization_matcher_skip: (0, 0),
@@ -1611,6 +1658,7 @@ impl<C: Core> Elab<C> {
         self.branch_decls.clear();
         self.proof_branch_starts.clear();
         self.branch_realized.clear();
+        self.reused_at.clear();
         self.realized_undo.clear();
         self.replayed.clear();
         self.pending.clear();
