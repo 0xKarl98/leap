@@ -568,6 +568,7 @@ done
 # 8c. Two packages with a module of one name: one has an executable of the root Main, and the other, whose archive the server lacks, a
 # library Main with a native library that does not build. The first comes whole, its own Main with it, and the second's is left alone.
 pair=$work/pair
+before_pair=$HOME
 mkdir -p "$pair/pone" "$pair/qtwo" "$pair/ws"
 printf 'import Lake\nopen Lake DSL\n\npackage pone\n\n@[default_target]\nlean_lib Pone\n\n@[default_target]\nlean_exe pone where\n  root := `Main\n' > "$pair/pone/lakefile.lean"
 printf 'def Pone.one : Nat := 1\n' > "$pair/pone/Pone.lean"
@@ -603,8 +604,9 @@ leap build Root > "$work/pair-build.log" 2>&1 || { cat "$work/pair-build.log" >&
 grep -q "Built Root" "$work/pair-build.log" && ! grep -q "Built \(Pone\|Main\)" "$work/pair-build.log" || { cat "$work/pair-build.log" >&2; fail "pair: the build made a module of pone's again"; }
 settle
 stop
+export HOME=$before_pair
+cd "$work/$consumer-ws"
 rm -rf "$pair"
-cd "$work"
 
 # 9. A baseline: the workspace's dependencies as a published producer built them (here this binary's baseline of the
 # producer's workspace, whose metadata the server serves as producer ID's and, with its baseline manifests copied under
