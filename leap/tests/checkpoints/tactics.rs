@@ -885,7 +885,7 @@ fn lrat_codec_matches_stock() {
     let run = |bin: &PathBuf| {
         let out = run_fixture_command(Command::new(bin).current_dir(root).arg("Lrat.lean")
             .env("HOME", &home).env("ELAN_HOME", &elan).env("LEAP_TOOLCHAIN", toolchain_set())
-            .env("LEAP_BUILD_CACHE", run_cache()).env_remove("XDG_CACHE_HOME")
+            .env("LEAP_BUILD_CACHE", run_cache()).env("LEAN_BACKTRACE", "0").env_remove("XDG_CACHE_HOME")
             .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
@@ -912,7 +912,7 @@ fn lrat_checker_matches_stock() {
     let run = |bin: &PathBuf| {
         let out = run_fixture_command(Command::new(bin).current_dir(root).arg("LratChecker.lean")
             .env("HOME", &home).env("ELAN_HOME", &elan).env("LEAP_TOOLCHAIN", toolchain_set())
-            .env("LEAP_BUILD_CACHE", run_cache()).env_remove("XDG_CACHE_HOME")
+            .env("LEAP_BUILD_CACHE", run_cache()).env("LEAN_BACKTRACE", "0").env_remove("XDG_CACHE_HOME")
             .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
