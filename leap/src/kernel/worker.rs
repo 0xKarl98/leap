@@ -652,12 +652,12 @@ pub(crate) enum RootOpener {
     Ctrl {
         ctrl: std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
         expected_pid: u32,
-        cancel: Option<std::sync::Arc<std::fs::File>>,
+        cancel: Option<std::sync::Arc<std::io::PipeWriter>>,
     },
     Session {
         stream: std::sync::Arc<std::os::unix::net::UnixStream>,
         expected_pid: u32,
-        cancel: Option<std::sync::Arc<std::fs::File>>,
+        cancel: Option<std::sync::Arc<std::io::PipeWriter>>,
     },
 }
 
@@ -692,15 +692,18 @@ impl RootOpener {
                 BuildKernel::from_stream(client_end, *expected_pid, cancel.clone())
             }
             Self::Session { stream, expected_pid, cancel } => {
+                let err_msg = |e: RequestError| match e {
+                    RequestError::Refused(s) | RequestError::Irreversible(s) => s,
+                };
                 let mut s = stream.try_clone().map_err(|e| format!("kernel root clone: {e}"))?;
                 send(&mut s, &Request::OpenRoot)?;
                 let ack: Response = receive(&mut s)?;
-                ack.result?;
+                ack.result.map_err(err_msg)?;
                 leap_sys::process::send_fd(&s, &[0u8], worker_end.as_fd())
                     .map_err(|e| format!("kernel root send fd: {e}"))?;
                 drop(worker_end);
                 let reply: Response = receive(&mut s)?;
-                let id = EndpointId::from_bytes(&reply.result?)?;
+                let id = EndpointId::from_bytes(&reply.result.map_err(err_msg)?)?;
                 if id.pid != *expected_pid {
                     return Err(format!("kernel root endpoint pid {} mismatch (expected {expected_pid})", id.pid));
                 }
