@@ -805,7 +805,8 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
             let f = fs::File::create(&export_file_path)
                 .map_err(|e| format!("{}: {e}", export_file_path.display()))?;
             let mut w = std::io::BufWriter::new(f);
-            crate::build::export::run(&set_dir, &targets, None, Default::default(), &mut w)?;
+            let waiting = set_dir.parent().unwrap_or(&set_dir).join("waiting");
+            crate::build::export::run(&set_dir, &waiting, &targets, None, Default::default(), &mut w)?;
             w.flush().map_err(|e| e.to_string())
         })();
         match export_res {
