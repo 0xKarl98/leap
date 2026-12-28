@@ -17686,7 +17686,7 @@ fn run_image_initializers<C: Core>(
         }
         let names = Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns.imported_name(f as usize).to_owned()));
         let idx = Obj::<lean_rt::view::Nat>::small(k);
-        let order = lean_rt::calls::native_init_order(rt, env.to_owned(), idx.borrow(), names)?;
+        let order = lean_rt::calls::native_init_order(rt, env, idx.borrow(), names)?;
         inits = order.borrow().iter().map(|n| rt.find_name(n).expect("an initializer's declaration")).collect();
     }
     if inits.is_empty() { return Ok(Ok(())); }
