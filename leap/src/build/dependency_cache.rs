@@ -738,17 +738,16 @@ fn download_from(server: &str, key: &Hash, cache: &Path, derived: Option<(&Depen
             // The index entries, which the manifest holds, each of an entry's form, under its key.
             let index = staging.join("files/index");
             std::fs::create_dir_all(&index).map_err(|e| format!("{}: {e}", index.display()))?;
-            for (name, entry) in &manifest.index {
-                let key = crate::artifact::of_hex(name).ok().filter(|key| crate::artifact::hex(key) == *name)
+            entries = super::par::map_paths(&manifest.index.iter().collect::<Vec<_>>(), |(name, entry)| {
+                let key = crate::artifact::of_hex(name).ok().filter(|key| crate::artifact::hex(key) == **name)
                     .ok_or_else(|| format!("{url}: an index entry not named by its key: {name}"))?;
                 let artifact = entry["artifact"].as_str().and_then(|h| crate::artifact::of_hex(h).ok())
                     .filter(|_| entry["reads"].is_array() && entry["messages"].is_string())
                     .ok_or_else(|| format!("{url}: {name}: not an index entry"))?;
-                let rel = Path::new("index").join(crate::artifact::hex(&key));
-                let to = staging.join("files").join(&rel);
+                let to = index.join(crate::artifact::hex(&key));
                 std::fs::write(&to, serde_json::to_vec(entry).expect("an index entry")).map_err(|e| format!("{}: {e}", to.display()))?;
-                entries.push((key, artifact));
-            }
+                Ok((key, artifact))
+            }).into_iter().collect::<Result<_, String>>()?;
         }
         Ok(Some((entries, artifacts, bytes, derived)))
     })();
@@ -1203,32 +1202,29 @@ fn stage_pack(files: Vec<PathBuf>, what: &str, root: &Path, server: &str) -> Res
 /// The checked artifacts `artifacts` of a manifest's packs (named `what` in errors) into the user's cache `cache`, which
 /// content-addresses them, unless it has them: each prefix with its record, which admits it, first.
 fn move_artifacts(artifacts: &[StagedArtifact], what: &str, cache: &Path) -> Result<(), String> {
-    for a in artifacts {
+    let (partial, whole): (Vec<_>, Vec<_>) = artifacts.iter().partition(|a| a.record.is_some());
+    super::par::try_paths(&partial, |a| {
         super::partial::step(false)?;
-        let Some(record) = &a.record else { continue };
-        super::partial::admit(cache, &a.hash, record, &a.root.join(&a.rel)).map_err(|e| format!("{what}: {e}"))?;
-    }
-    for a in artifacts.iter().filter(|a| a.record.is_none()) {
-        let to = cache.join(&a.rel);
-        if to.exists() { continue; }
-        std::fs::create_dir_all(to.parent().expect("a cache directory")).map_err(|e| format!("{}: {e}", to.display()))?;
-        std::fs::rename(a.root.join(&a.rel), &to).map_err(|e| format!("{}: {e}", to.display()))?;
-    }
-    Ok(())
+        super::partial::admit(cache, &a.hash, a.record.as_ref().expect("a prefix's record"), &a.root.join(&a.rel)).map_err(|e| format!("{what}: {e}"))
+    })?;
+    super::par::try_paths(&whole, |a| move_in(&a.root.join(&a.rel), &cache.join(&a.rel)))
+}
+
+/// The staged file `from` to its place `to` in the user's cache, unless it has it.
+fn move_in(from: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() { return Ok(()); }
+    std::fs::create_dir_all(to.parent().expect("a cache directory")).map_err(|e| format!("{}: {e}", to.display()))?;
+    std::fs::rename(from, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
 /// The index entries `entries` of a staged manifest, whose files are in `staging` and whose artifacts are in the user's
 /// cache `cache` ([`move_artifacts`]), into it.
 fn admit_entries(entries: &[(Hash, Hash)], staging: &Path, cache: &Path) -> Result<(), String> {
-    for (key, _) in entries {
+    super::par::try_paths(entries, |(key, _)| {
         super::partial::step(false)?;
         let rel = Path::new("index").join(crate::artifact::hex(key));
-        let to = cache.join(&rel);
-        if to.exists() { continue; }
-        std::fs::create_dir_all(to.parent().expect("a cache directory")).map_err(|e| format!("{}: {e}", to.display()))?;
-        std::fs::rename(staging.join(&rel), &to).map_err(|e| format!("{}: {e}", to.display()))?;
-    }
-    Ok(())
+        move_in(&staging.join(&rel), &cache.join(&rel))
+    })
 }
 
 /// What a build derived from the dependency set `set` (its key) that the user's cache `cache` has complete, for a pack

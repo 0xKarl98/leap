@@ -30,6 +30,13 @@ pub(crate) fn map_paths<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Syn
     map_with_threads(items, threads().min(batches), f)
 }
 
+/// `f` of each of `items`, changes to local files, on threads as [`map_paths`] has them, each of which ends at its share's first error:
+/// the error of the first share that has one.
+pub(crate) fn try_paths<T: Sync, E: Send>(items: &[T], f: impl Fn(&T) -> Result<(), E> + Sync) -> Result<(), E> {
+    let share = items.len().div_ceil(threads()).max(16);
+    map(&items.chunks(share).collect::<Vec<_>>(), |part| part.iter().try_for_each(&f)).into_iter().collect()
+}
+
 /// Like [`map`], capped at `max_threads` worker threads.
 pub(crate) fn map_with_threads<T: Sync, U: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     if items.len() <= 1 || max_threads <= 1 {
@@ -285,5 +292,20 @@ mod tests {
     fn a_panic_ends_the_work_after() {
         let needs: Vec<Vec<usize>> = (0..3000usize).map(|i| i.checked_sub(1).into_iter().collect()).collect();
         super::after(&needs, |i, _| if i == 40 { panic!("index 40") });
+    }
+
+    /// Each item is done unless one before it in its share fails; a small batch is one share.
+    #[test]
+    fn try_paths_ends_a_share_at_its_error() {
+        let done = std::sync::Mutex::new(Vec::new());
+        let run = |n: usize, bad: usize| super::try_paths(&(0..n).collect::<Vec<_>>(), |&i| if i == bad { Err(i) } else { done.lock().unwrap().push(i); Ok(()) });
+        assert_eq!(run(500, 500), Ok(()));
+        let mut all = std::mem::take(&mut *done.lock().unwrap());
+        all.sort();
+        assert_eq!(all, (0..500).collect::<Vec<_>>());
+        assert_eq!(run(16, 3), Err(3));
+        assert_eq!(std::mem::take(&mut *done.lock().unwrap()), [0, 1, 2]);
+        assert_eq!(run(500, 317), Err(317));
+        assert!(!done.lock().unwrap().contains(&318));
     }
 }
