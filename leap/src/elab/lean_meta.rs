@@ -8065,7 +8065,19 @@ impl<C: Core> Elab<C> {
         let rt = &meta.rt;
         let state = rt.host.core_state.borrow();
         let Some(state) = state.as_ref() else { return false };
-        state.borrow().with_value(rt, |st| env::hidden(rt, env::Env::lean(st.env()), n))
+        state.borrow().with_value(rt, |st| {
+            let env = env::Env::lean(st.env());
+            env::hidden(rt, env, n) || env::before_reuse(rt, env, n)
+        })
+    }
+
+    /// The constants epoch of the Lean caller's current `Core.State` environment.
+    pub(in crate::elab) fn core_env_epoch(&mut self) -> Option<usize> {
+        if !CORE_STATE_ACTIVE.with(std::cell::Cell::get) || !Meta::<C>::loaded() { return None; }
+        let meta = Meta::enter(self)?;
+        let rt = &meta.rt;
+        let state = rt.host.core_state.borrow();
+        Some(state.as_ref()?.borrow().with_value(rt, |st| env::Env::lean(st.env()).epoch()))
     }
 
     /// Lean's `compileDecls` on the definitions the command compiles (`compile_queue`), now in the environment: in a

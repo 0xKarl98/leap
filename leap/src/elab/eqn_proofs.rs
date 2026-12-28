@@ -304,6 +304,16 @@ impl<C: Core> Elab<C> {
             && self.m.proof_realization(n, false).is_some()
     }
 
+    /// The current branch is about to have `n`: when an earlier declaration's proof realized it, note where Lean code's
+    /// environment gets it.
+    fn note_reused(&mut self, n: Name) {
+        if self.branch_realized.contains(&n) && !self.core_env_hides(n) { return; }
+        match self.command.async_realized.contains(&n).then(|| self.core_env_epoch()).flatten() {
+            Some(epoch) => { self.reused_at.insert(n, epoch); }
+            None => { self.reused_at.remove(&n); }
+        }
+    }
+
     /// `n` realized on the current branch.
     pub(in crate::elab) fn note_realized(&mut self, n: Name) {
         if self.in_imported_realization {
@@ -314,6 +324,7 @@ impl<C: Core> Elab<C> {
         let mut export = None;
         let mut proof_only = false;
         let mut added_projection = false;
+        self.note_reused(n);
         self.branch_realized.insert(n);
         if self.async_proof.is_some() {
             let on_main = !self.command.dropped_realized.contains(&n)
