@@ -3,9 +3,8 @@
 //!
 //! Captures all compiler environment decisions that `Lean.IR.Decl` alone drops (`modPkgExt`,
 //! `isModule`, ordered `Import` phases, `metaExt`, `builtinInitAttr` vs `regularInitAttr`,
-//! `exportAttr`, `externAttr` including empty extern entries and inline patterns,
-//! `implementedByAttr`, closed terms, and `main`'s return type), and hashes every field into
-//! object cache keys.
+//! `exportAttr`, `externAttr` including empty extern entries and inline patterns, closed terms,
+//! and `main`'s return type), and hashes every field into object cache keys.
 #![forbid(unsafe_code)]
 
 use lean_rt::images::Images;
@@ -14,9 +13,9 @@ use lean_rt::name::to_string as name_string;
 use lean_rt::obj::Ref;
 use lean_rt::region::module_data;
 use lean_rt::view::Str;
-use lean_rt::views::{IrDecl, Name};
+use lean_rt::views::{IrDecl, Name, NameView};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 // ============================================================================
 // 1. Verbatim Lean 4.37.0 `Lean/Compiler/NameMangling.lean` & `ModPkgExt.lean`
@@ -27,6 +26,134 @@ pub enum InitPhase {
     All,
     Runtime,
     Comptime,
+}
+
+/// An exact component of a Lean `Name` (`Name.str` vs `Name.num`), preserving embedded dots and
+/// distinguishing numeric components from digit-only string components.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NameSeg {
+    Str(String),
+    Num(u64),
+}
+
+/// Exact, thread-safe representation of a Lean `Name` (root-to-leaf segments).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExeName(pub Vec<NameSeg>);
+
+impl ExeName {
+    /// Extract exact components directly from a Lean `Name` object without dotted-string flattening.
+    pub fn from_lean(mut n: Ref<'_, Name>) -> Self {
+        let mut rev = Vec::new();
+        loop {
+            match n.view() {
+                NameView::Anonymous => break,
+                NameView::Str(x) => {
+                    rev.push(NameSeg::Str(x.str().as_str().to_owned()));
+                    n = x.pre();
+                }
+                NameView::Num(x) => {
+                    let num = x.i().small().map(|k| k as u64).unwrap_or_else(|| {
+                        x.i().big().iter_u64_digits().next().unwrap_or(0)
+                    });
+                    rev.push(NameSeg::Num(num));
+                    n = x.pre();
+                }
+            }
+        }
+        rev.reverse();
+        Self(rev)
+    }
+
+    pub fn from_strs(segs: &[&str]) -> Self {
+        Self(segs.iter().map(|s| NameSeg::Str((*s).to_owned())).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn is_main(&self) -> bool {
+        matches!(self.0.as_slice(), [NameSeg::Str(s)] if s == "main")
+    }
+
+    /// Port of `LCNF.isBoxedName` (`LCNF/Types.lean:359`).
+    pub fn is_boxed(&self) -> bool {
+        matches!(self.0.last(), Some(NameSeg::Str(s)) if s == "_boxed")
+    }
+
+    /// Whether `self` is in namespace `top` (`top` itself or `top.*`).
+    pub fn is_in_namespace(&self, top: &str) -> bool {
+        matches!(self.0.first(), Some(NameSeg::Str(s)) if s == top)
+    }
+
+    /// Whether `self` equals the simple all-string path `segs`.
+    pub fn matches_strs(&self, segs: &[&str]) -> bool {
+        self.0.len() == segs.len()
+            && self
+                .0
+                .iter()
+                .zip(segs)
+                .all(|(a, &b)| matches!(a, NameSeg::Str(s) if s == b))
+    }
+
+    /// Whether `self` is a compiler-extracted closed term (`..._closed_<k>`, optionally followed by
+    /// macro hygiene `._@.<module>.<hash>._hygCtx._hyg.<k>`).
+    pub fn is_closed_term(&self) -> bool {
+        for (i, seg) in self.0.iter().enumerate() {
+            if let NameSeg::Str(s) = seg
+                && let Some(rest) = s.strip_prefix("_closed_")
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                return match self.0.get(i + 1) {
+                    None => true,
+                    Some(NameSeg::Str(next)) => next == "_@",
+                    _ => false,
+                };
+            }
+        }
+        false
+    }
+
+    /// Port of `Name.mangle` (`NameMangling.lean:109-128`).
+    pub fn mangle(&self, pre: &str) -> String {
+        mangle_name_segs(&self.0, pre)
+    }
+
+    /// Hash exact segment kinds and contents into a blake3 hasher.
+    pub fn hash_into(&self, h: &mut blake3::Hasher) {
+        h.update(&(self.0.len() as u64).to_le_bytes());
+        for seg in &self.0 {
+            match seg {
+                NameSeg::Str(s) => {
+                    h.update(&[0])
+                        .update(&(s.len() as u64).to_le_bytes())
+                        .update(s.as_bytes());
+                }
+                NameSeg::Num(n) => {
+                    h.update(&[1]).update(&n.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for ExeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("[anonymous]");
+        }
+        for (i, seg) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(".")?;
+            }
+            match seg {
+                NameSeg::Str(s) => f.write_str(s)?,
+                NameSeg::Num(n) => write!(f, "{n}")?,
+            }
+        }
+        Ok(())
+    }
 }
 
 fn is_lower_hex_char(c: char) -> bool {
@@ -86,38 +213,12 @@ pub fn mangle_str(s: &str) -> String {
     out
 }
 
-/// A parsed component of a Lean `Name`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NamePart<'a> {
-    Str(&'a str),
-    Num(u64),
-}
-
-/// Split a `to_string` dotted Lean name back into `NamePart`s (numeric components parsed as `Num`).
-/// Note: for exact fidelity with `Name` values in compacted regions, prefer `mangle_lean_name`.
-pub fn parse_dotted_name(dotted: &str) -> Vec<NamePart<'_>> {
-    if dotted.is_empty() || dotted == "[anonymous]" {
-        return Vec::new();
-    }
-    dotted
-        .split('.')
-        .map(|part| {
-            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(n) = part.parse::<u64>() {
-                    return NamePart::Num(n);
-                }
-            }
-            NamePart::Str(part)
-        })
-        .collect()
-}
-
 /// Port of `Name.mangleAux` (`NameMangling.lean:109-125`).
-pub fn mangle_name_parts(parts: &[NamePart<'_>], pre: &str) -> String {
+pub fn mangle_name_segs(segs: &[NameSeg], pre: &str) -> String {
     let mut out = String::from(pre);
-    for (idx, part) in parts.iter().enumerate() {
-        match part {
-            NamePart::Str(s) => {
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg {
+            NameSeg::Str(s) => {
                 let m = mangle_str(s);
                 if idx == 0 {
                     if check_disambiguation(&m) {
@@ -126,8 +227,8 @@ pub fn mangle_name_parts(parts: &[NamePart<'_>], pre: &str) -> String {
                     out.push_str(&m);
                 } else {
                     let prev_ends_underscore = matches!(
-                        parts[idx - 1],
-                        NamePart::Str(ps) if ps.ends_with('_')
+                        &segs[idx - 1],
+                        NameSeg::Str(ps) if ps.ends_with('_')
                     );
                     if prev_ends_underscore || check_disambiguation(&m) {
                         out.push_str("_00");
@@ -137,7 +238,7 @@ pub fn mangle_name_parts(parts: &[NamePart<'_>], pre: &str) -> String {
                     out.push_str(&m);
                 }
             }
-            NamePart::Num(n) => {
+            NameSeg::Num(n) => {
                 if idx == 0 {
                     let _ = write!(out, "{n}_");
                 } else {
@@ -149,9 +250,9 @@ pub fn mangle_name_parts(parts: &[NamePart<'_>], pre: &str) -> String {
     out
 }
 
-pub fn mangle_name_str(dotted: &str, pre: &str) -> String {
-    let parts = parse_dotted_name(dotted);
-    mangle_name_parts(&parts, pre)
+/// Port of `Name.mangle` directly on a Lean `Name` object.
+pub fn mangle_lean_name(n: Ref<'_, Name>, pre: &str) -> String {
+    mangle_name_segs(&ExeName::from_lean(n).0, pre)
 }
 
 /// Port of `mkPackageSymbolPrefix` (`NameMangling.lean:168-169`).
@@ -163,7 +264,7 @@ pub fn mk_package_symbol_prefix(pkg: Option<&str>) -> String {
 }
 
 /// Port of `mkModuleInitializationFunctionName` (`NameMangling.lean:155-166`).
-pub fn mk_module_init_fn(module_name: &str, pkg: Option<&str>, phase: InitPhase) -> String {
+pub fn mk_module_init_fn(module_name: &ExeName, pkg: Option<&str>, phase: InitPhase) -> String {
     let phase_pre = match phase {
         InitPhase::All => "",
         InitPhase::Runtime => "runtime_",
@@ -173,38 +274,18 @@ pub fn mk_module_init_fn(module_name: &str, pkg: Option<&str>, phase: InitPhase)
         None => String::new(),
         Some(p) => format!("{}_", mangle_str(p)),
     };
-    format!("{phase_pre}initialize_{}", mangle_name_str(module_name, &stem_pre))
+    format!("{phase_pre}initialize_{}", module_name.mangle(&stem_pre))
 }
 
 /// Port of `EmitC.toCName` (`EmitC.lean:243-250`) + `getSymbolStem` (`ModPkgExt.lean:64-69`).
-pub fn to_c_name(decl_name: &str, export_sym: Option<&str>, pkg: Option<&str>) -> String {
+pub fn to_c_name(decl_name: &ExeName, export_sym: Option<&str>, pkg: Option<&str>) -> String {
     if let Some(sym) = export_sym {
         return sym.to_owned();
     }
-    if decl_name == "main" {
+    if decl_name.is_main() {
         return "_lean_main".to_owned();
     }
-    mangle_name_str(decl_name, &mk_package_symbol_prefix(pkg))
-}
-
-/// Port of `LCNF.isBoxedName` (`LCNF/Types.lean:359`).
-pub fn is_boxed_name(name: &str) -> bool {
-    name.ends_with("._boxed")
-}
-
-/// Whether `name` is a compiler-extracted closed term (`ExtractClosed`: `..._closed_<k>`).
-/// True iff `name` is an extracted closed term (`_closed_N`, optionally followed by macro hygiene
-/// `._@.<module>.<hash>._hygCtx._hyg.<k>` as generated inside `initialize` / `builtin_initialize`).
-pub fn is_closed_term_name(name: &str) -> bool {
-    let mut segs = name.split('.');
-    while let Some(seg) = segs.next() {
-        if let Some(rest) = seg.strip_prefix("_closed_") {
-            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                return matches!(segs.next(), None | Some("_@"));
-            }
-        }
-    }
-    false
+    decl_name.mangle(&mk_package_symbol_prefix(pkg))
 }
 
 // ============================================================================
@@ -213,7 +294,7 @@ pub fn is_closed_term_name(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExeImport {
-    pub module: String,
+    pub module: ExeName,
     pub pkg: Option<String>,
     pub is_meta: bool,
     pub is_exported: bool,
@@ -230,8 +311,8 @@ pub enum ExternEntryKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitEntry {
-    pub decl: String,
-    pub init_fn: Option<String>,
+    pub decl: ExeName,
+    pub init_fn: Option<ExeName>,
     pub is_builtin: bool,
 }
 
@@ -246,45 +327,40 @@ pub struct CExternSig {
 #[derive(Clone, Debug, Default)]
 pub struct ExeWorld {
     /// Total IR parameter arity of every known declaration (for `Pap` emission).
-    pub arities: FxHashMap<String, usize>,
+    pub arities: FxHashMap<ExeName, usize>,
     /// Exact IR `(params, ret)` signature of every known declaration (for void/erased filtering).
-    pub decl_sigs: FxHashMap<String, (Vec<Ty>, Ty)>,
+    pub decl_sigs: FxHashMap<ExeName, (Vec<Ty>, Ty)>,
     /// Owning package (`modPkgExt`) of every known declaration (for `getSymbolStem`).
-    pub decl_pkg: FxHashMap<String, Option<String>>,
+    pub decl_pkg: FxHashMap<ExeName, Option<String>>,
     /// Owning module name of every known declaration (for stock core archive dispatch).
-    pub decl_module: FxHashMap<String, String>,
+    pub decl_module: FxHashMap<ExeName, ExeName>,
     /// `@[export]` C symbol of every exported declaration across all modules.
-    pub decl_export: FxHashMap<String, String>,
+    pub decl_export: FxHashMap<ExeName, String>,
     /// Lean names of declarations backed by C extern entries (including empty/inline externs).
-    pub c_externs: FxHashMap<String, CExternSig>,
-    /// `@[implemented_by]` redirections (`decl -> impl_decl`).
-    pub implemented_by: FxHashMap<String, String>,
+    pub c_externs: FxHashMap<ExeName, CExternSig>,
     /// All known nullary declarations (`params.isEmpty()`) and their IR return type.
-    pub nullary_types: FxHashMap<String, Ty>,
+    pub nullary_types: FxHashMap<ExeName, Ty>,
     /// Set of declarations that are compiler-extracted closed terms (lazy once cells).
-    pub closed_terms: FxHashSet<String>,
+    pub closed_terms: FxHashSet<ExeName>,
     /// Package of every known module (`modPkgExt`).
-    pub module_pkgs: FxHashMap<String, Option<String>>,
+    pub module_pkgs: FxHashMap<ExeName, Option<String>>,
     /// Whether each known module uses the module system (`ModuleData.isModule`).
-    pub module_is_module: FxHashMap<String, bool>,
+    pub module_is_module: FxHashMap<ExeName, bool>,
     /// Modules supplied by stock prebuilt core archives (`libInit.a`/`libStd.a`/`libLean.a`/`libLake.a`),
     /// called via stock C ABI (`ccc` + `zeroext`) instead of internal `@t_*` entries.
-    pub stock_core_modules: FxHashSet<String>,
-    /// Whether the executable is linked with `-rdynamic` for `supportInterpreter`, requiring public
-    /// stock-named `ccc` entries on every non-private declaration.
-    pub support_interpreter: bool,
+    pub stock_core_modules: FxHashSet<ExeName>,
 }
 
 impl ExeWorld {
     /// Compute the canonical C-ABI symbol name (`EmitC.toCName`) for `decl_name`.
-    pub fn c_name(&self, decl_name: &str) -> String {
+    pub fn c_name(&self, decl_name: &ExeName) -> String {
         let export = self.decl_export.get(decl_name).map(String::as_str);
         let pkg = self.decl_pkg.get(decl_name).and_then(|p| p.as_deref());
         to_c_name(decl_name, export, pkg)
     }
 
     /// Whether `decl_name` is defined in a module linked from stock's prebuilt core archives.
-    pub fn is_stock_core_decl(&self, decl_name: &str) -> bool {
+    pub fn is_stock_core_decl(&self, decl_name: &ExeName) -> bool {
         self.decl_module
             .get(decl_name)
             .is_some_and(|m| self.stock_core_modules.contains(m))
@@ -292,39 +368,29 @@ impl ExeWorld {
 
     /// Hash world-level ABI decisions referenced by a module into its object cache key.
     pub fn hash_global_abi(&self, h: &mut blake3::Hasher) {
-        h.update(&[self.support_interpreter as u8]);
-        let mut stock_mods: Vec<&str> = self.stock_core_modules.iter().map(String::as_str).collect();
-        stock_mods.sort_unstable();
+        let mut stock_mods: Vec<&ExeName> = self.stock_core_modules.iter().collect();
+        stock_mods.sort();
         h.update(&(stock_mods.len() as u64).to_le_bytes());
         for m in stock_mods {
-            h.update(m.as_bytes()).update(b"\0");
+            m.hash_into(h);
         }
-        let mut exports: Vec<(&str, &str)> = self
+        let mut exports: Vec<(&ExeName, &str)> = self
             .decl_export
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .map(|(k, v)| (k, v.as_str()))
             .collect();
-        exports.sort_unstable();
+        exports.sort();
         h.update(&(exports.len() as u64).to_le_bytes());
         for (k, v) in exports {
-            h.update(k.as_bytes()).update(b"\0").update(v.as_bytes()).update(b"\0");
-        }
-        let mut imps: Vec<(&str, &str)> = self
-            .implemented_by
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        imps.sort_unstable();
-        h.update(&(imps.len() as u64).to_le_bytes());
-        for (k, v) in imps {
-            h.update(k.as_bytes()).update(b"\0").update(v.as_bytes()).update(b"\0");
+            k.hash_into(h);
+            h.update(&(v.len() as u64).to_le_bytes()).update(v.as_bytes());
         }
     }
 }
 
 /// Complete per-module metadata record required to emit standalone LLVM IR matching stock `EmitC`.
 pub struct ExeModuleInfo<'a> {
-    pub module_name: String,
+    pub module_name: ExeName,
     pub pkg: Option<String>,
     pub is_module: bool,
     pub uses_lean_pkg: bool,
@@ -333,13 +399,13 @@ pub struct ExeModuleInfo<'a> {
     /// All IR declarations of this module in declaration order.
     pub decls: Vec<Ref<'a, IrDecl>>,
     /// Declarations tagged with `Lean.metaExt` (`isMarkedMeta`).
-    pub meta_decls: FxHashSet<String>,
-    /// Ordered `builtinInitAttr` and `regularInitAttr` entries.
+    pub meta_decls: FxHashSet<ExeName>,
+    /// `builtinInitAttr` and `regularInitAttr` entries in this module.
     pub inits: Vec<InitEntry>,
     /// `@[export]` entries `(lean_decl_name, c_export_symbol)` in this module.
-    pub exports: Vec<(String, String)>,
+    pub exports: Vec<(ExeName, String)>,
     /// Local declarations that are compiler-extracted closed terms (lazy once cells).
-    pub closed_terms: FxHashSet<String>,
+    pub closed_terms: FxHashSet<ExeName>,
     /// If this module defines `main`: `(arity, returns_uint32)` where `arity` is 1 or 2.
     pub main_info: Option<(u32, bool)>,
     /// Fingerprint of the source `.ir` + `.olean` parts backing this module.
@@ -349,7 +415,7 @@ pub struct ExeModuleInfo<'a> {
 impl ExeModuleInfo<'_> {
     /// Hash every metadata decision of this module into the object cache key.
     pub fn hash_meta(&self, h: &mut blake3::Hasher) {
-        h.update(self.module_name.as_bytes()).update(b"\0");
+        self.module_name.hash_into(h);
         if let Some(pkg) = &self.pkg {
             h.update(&[1]).update(pkg.as_bytes()).update(b"\0");
         } else {
@@ -359,7 +425,7 @@ impl ExeModuleInfo<'_> {
         h.update(&self.fingerprint);
         h.update(&(self.imports.len() as u64).to_le_bytes());
         for imp in &self.imports {
-            h.update(imp.module.as_bytes()).update(b"\0");
+            imp.module.hash_into(h);
             if let Some(p) = &imp.pkg {
                 h.update(&[1]).update(p.as_bytes()).update(b"\0");
             } else {
@@ -367,17 +433,18 @@ impl ExeModuleInfo<'_> {
             }
             h.update(&[imp.is_meta as u8, imp.is_exported as u8, imp.is_all as u8]);
         }
-        let mut metas: Vec<&str> = self.meta_decls.iter().map(String::as_str).collect();
-        metas.sort_unstable();
+        let mut metas: Vec<&ExeName> = self.meta_decls.iter().collect();
+        metas.sort();
         h.update(&(metas.len() as u64).to_le_bytes());
         for m in metas {
-            h.update(m.as_bytes()).update(b"\0");
+            m.hash_into(h);
         }
         h.update(&(self.inits.len() as u64).to_le_bytes());
         for init in &self.inits {
-            h.update(init.decl.as_bytes()).update(b"\0");
+            init.decl.hash_into(h);
             if let Some(f) = &init.init_fn {
-                h.update(&[1]).update(f.as_bytes()).update(b"\0");
+                h.update(&[1]);
+                f.hash_into(h);
             } else {
                 h.update(&[0]);
             }
@@ -385,13 +452,14 @@ impl ExeModuleInfo<'_> {
         }
         h.update(&(self.exports.len() as u64).to_le_bytes());
         for (d, s) in &self.exports {
-            h.update(d.as_bytes()).update(b"\0").update(s.as_bytes()).update(b"\0");
+            d.hash_into(h);
+            h.update(s.as_bytes()).update(b"\0");
         }
-        let mut closed: Vec<&str> = self.closed_terms.iter().map(String::as_str).collect();
-        closed.sort_unstable();
+        let mut closed: Vec<&ExeName> = self.closed_terms.iter().collect();
+        closed.sort();
         h.update(&(closed.len() as u64).to_le_bytes());
         for c in closed {
-            h.update(c.as_bytes()).update(b"\0");
+            c.hash_into(h);
         }
         match self.main_info {
             None => h.update(&[0]),
@@ -405,8 +473,11 @@ impl ExeModuleInfo<'_> {
 // ============================================================================
 
 /// Read `Lean.modPkgExt` (`Array (Option String)`) from a `ModuleData` root.
+/// In Lean 4.37 (`Lean/Compiler/ModPkgExt.lean`), `modPkgExt` is a private extension in a `module`
+/// file (`_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt`); older builds use `Lean.modPkgExt`.
 pub fn read_mod_pkg(root: Ref<'_>) -> Option<String> {
-    let es = Images::entries(root, "Lean.modPkgExt")?;
+    let es = Images::entries(root, "_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt")
+        .or_else(|| Images::entries(root, "Lean.modPkgExt"))?;
     if es.array_size() == 0 {
         return None;
     }
@@ -422,6 +493,37 @@ pub fn read_mod_pkg(root: Ref<'_>) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+/// Read `(line, column)` declaration start positions from `Lean.declRangeExt` (`MapDeclarationExtension DeclarationRanges`).
+fn read_decl_positions(root: Ref<'_>, out: &mut FxHashMap<ExeName, (usize, usize)>) {
+    let Some(es) = Images::entries(root, "Lean.declRangeExt") else {
+        return;
+    };
+    for i in 0..es.array_size() {
+        let entry = es.array_get(i);
+        let Ok(decl_n) = entry.field(0).downcast::<Name>() else {
+            continue;
+        };
+        let ranges = entry.field(1);
+        if ranges.is_scalar() {
+            continue;
+        }
+        let range = ranges.field(0);
+        if range.is_scalar() {
+            continue;
+        }
+        let pos = range.field(0);
+        if pos.is_scalar() {
+            continue;
+        }
+        let line_obj = pos.field(0);
+        let col_obj = pos.field(1);
+        if line_obj.is_scalar() && col_obj.is_scalar() {
+            out.entry(ExeName::from_lean(decl_n))
+                .or_insert((line_obj.unbox(), col_obj.unbox()));
+        }
+    }
+}
+
 /// Read `ModuleData.isModule` (scalar byte 0 after the 7 object fields of `ModuleData`).
 pub fn read_is_module(root: Ref<'_>) -> bool {
     root.scalars().first().copied().unwrap_or(0) != 0
@@ -430,8 +532,8 @@ pub fn read_is_module(root: Ref<'_>) -> bool {
 /// Read `ModuleData.imports` preserving header order and `importAll`/`isExported`/`isMeta` flags.
 pub fn read_imports(
     root: Ref<'_>,
-    known: &FxHashSet<String>,
-    module_pkgs: &FxHashMap<String, Option<String>>,
+    known: &FxHashSet<ExeName>,
+    module_pkgs: &FxHashMap<ExeName, Option<String>>,
 ) -> Vec<ExeImport> {
     let imps = root.field(module_data::IMPORTS);
     let mut out = Vec::new();
@@ -441,7 +543,7 @@ pub fn read_imports(
         let Ok(n) = imp.field(0).downcast::<Name>() else {
             continue;
         };
-        let module = name_string(n);
+        let module = ExeName::from_lean(n);
         if !known.contains(&module) {
             continue;
         }
@@ -479,18 +581,18 @@ pub fn read_init_attr(root: Ref<'_>, ext: &str, is_builtin: bool, out: &mut Vec<
             init_val
                 .downcast::<Name>()
                 .ok()
-                .map(name_string)
-                .filter(|s| !s.is_empty() && s != "[anonymous]")
+                .map(ExeName::from_lean)
+                .filter(|n| !n.is_empty())
         };
         out.push(InitEntry {
-            decl: name_string(decl),
+            decl: ExeName::from_lean(decl),
             init_fn: init_opt,
             is_builtin,
         });
     }
 }
 
-pub fn read_export_attr(root: Ref<'_>) -> Vec<(String, String)> {
+pub fn read_export_attr(root: Ref<'_>) -> Vec<(ExeName, String)> {
     let Some(es) = Images::entries(root, "Lean.exportAttr") else {
         return Vec::new();
     };
@@ -501,13 +603,13 @@ pub fn read_export_attr(root: Ref<'_>) -> Vec<(String, String)> {
             entry.field(0).downcast::<Name>(),
             entry.field(1).downcast::<Name>(),
         ) {
-            out.push((name_string(decl), name_string(sym)));
+            out.push((ExeName::from_lean(decl), name_string(sym)));
         }
     }
     out
 }
 
-pub fn read_meta_ext(root: Ref<'_>, out: &mut FxHashSet<String>) {
+pub fn read_meta_ext(root: Ref<'_>, out: &mut FxHashSet<ExeName>) {
     // Match `EmitC.lean:1051` (`isMarkedMeta`): ONLY `metaExt` (never `declMetaExt`, which is a
     // superset containing runtime declarations transitively used by `meta` code).
     for ext_name in [
@@ -520,30 +622,15 @@ pub fn read_meta_ext(root: Ref<'_>, out: &mut FxHashSet<String>) {
         for i in 0..es.array_size() {
             let entry = es.array_get(i);
             if let Ok(n) = entry.downcast::<Name>() {
-                out.insert(name_string(n));
+                out.insert(ExeName::from_lean(n));
             }
         }
     }
 }
 
-pub fn read_implemented_by(root: Ref<'_>, out: &mut FxHashMap<String, String>) {
-    let Some(es) = Images::entries(root, "Lean.implementedByAttr") else {
-        return;
-    };
-    for i in 0..es.array_size() {
-        let entry = es.array_get(i);
-        if let (Ok(decl), Ok(imp)) = (
-            entry.field(0).downcast::<Name>(),
-            entry.field(1).downcast::<Name>(),
-        ) {
-            out.insert(name_string(decl), name_string(imp));
-        }
-    }
-}
-
 /// Decode `Lean.ExternAttrData` from `Lean.externAttr` entries (`(declName, { entries : List ExternEntry })`),
-/// picking the C backend entry (`backend == `c` or `all`), matching `getExternEntryFor · `c`.
-pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<String, ExternEntryKind>) {
+/// taking the **first** entry whose backend is `all` or `c` (`ExternAttr.lean:getExternEntryForAux`).
+pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<ExeName, ExternEntryKind>) {
     let Some(es) = Images::entries(root, "Lean.externAttr") else {
         return;
     };
@@ -552,17 +639,16 @@ pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<String, ExternEntryKi
         let Ok(decl_n) = entry.field(0).downcast::<Name>() else {
             continue;
         };
-        let data = entry.field(1);
-        // `ExternAttrData` is a 1-field structure (unboxed to `List ExternEntry`).
-        let mut list = data;
-        let mut best: Option<ExternEntryKind> = None;
+        let mut list = entry.field(1);
+        let mut chosen: Option<ExternEntryKind> = None;
         while !list.is_scalar() && list.tag() == 1 {
             let item = list.field(0);
             list = list.field(1);
             if item.is_scalar() {
-                // Tag 3 = `ExternEntry.opaque` (0 fields)
-                if item.unbox() == 3 && best.is_none() {
-                    best = Some(ExternEntryKind::Opaque);
+                // Tag 3 = `ExternEntry.opaque` (0 fields, backend `all`)
+                if item.unbox() == 3 {
+                    chosen = Some(ExternEntryKind::Opaque);
+                    break;
                 }
                 continue;
             }
@@ -571,8 +657,9 @@ pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<String, ExternEntryKi
                     // adhoc (backend : Name)
                     if let Ok(b) = item.field(0).downcast::<Name>() {
                         let bs = name_string(b);
-                        if bs == "c" || (bs == "all" && best.is_none()) {
-                            best = Some(ExternEntryKind::Adhoc);
+                        if bs == "all" || bs == "c" {
+                            chosen = Some(ExternEntryKind::Adhoc);
+                            break;
                         }
                     }
                 }
@@ -583,8 +670,9 @@ pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<String, ExternEntryKi
                         item.field(1).downcast::<Str>(),
                     ) {
                         let bs = name_string(b);
-                        if bs == "c" || (bs == "all" && best.is_none()) {
-                            best = Some(ExternEntryKind::Inline(pat.as_str().to_owned()));
+                        if bs == "all" || bs == "c" {
+                            chosen = Some(ExternEntryKind::Inline(pat.as_str().to_owned()));
+                            break;
                         }
                     }
                 }
@@ -595,20 +683,17 @@ pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<String, ExternEntryKi
                         item.field(1).downcast::<Str>(),
                     ) {
                         let bs = name_string(b);
-                        if bs == "c" || (bs == "all" && best.is_none()) {
-                            best = Some(ExternEntryKind::Standard(fn_s.as_str().to_owned()));
+                        if bs == "all" || bs == "c" {
+                            chosen = Some(ExternEntryKind::Standard(fn_s.as_str().to_owned()));
+                            break;
                         }
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(kind) = best {
-            out.insert(name_string(decl_n), kind);
-        } else {
-            // Empty extern entries (`IR/ToIR.lean:198-205`): record as `Adhoc`.
-            out.insert(name_string(decl_n), ExternEntryKind::Adhoc);
-        }
+        let kind = chosen.unwrap_or(ExternEntryKind::Adhoc);
+        out.insert(ExeName::from_lean(decl_n), kind);
     }
 }
 
@@ -624,7 +709,7 @@ pub fn main_returns_uint32(images: &Images, mod_idx: usize) -> bool {
         let n = names.array_size().min(consts.array_size());
         for i in 0..n {
             if let Ok(nm) = names.array_get(i).downcast::<Name>()
-                && name_string(nm) == "main"
+                && ExeName::from_lean(nm).is_main()
             {
                 let ci = consts.array_get(i);
                 let Some(ci_fields) = ci.ctor_fields() else {
@@ -655,7 +740,7 @@ pub fn main_returns_uint32(images: &Images, mod_idx: usize) -> bool {
                         && arg.tag() == 4
                         && let Ok(an) = arg.field(0).downcast::<Name>()
                     {
-                        return name_string(an) == "UInt32";
+                        return ExeName::from_lean(an).matches_strs(&["UInt32"]);
                     }
                 }
                 return false;
@@ -665,63 +750,18 @@ pub fn main_returns_uint32(images: &Images, mod_idx: usize) -> bool {
     false
 }
 
-/// Extern C symbols that belong to runtime module/dynlib loading or the internal LLVM codegen
-/// backend (never provided in standalone executables so strict linking routes real callers to
-/// `leap-launch`).
-pub fn is_loader_or_llvm_extern(c_sym: &str) -> bool {
-    matches!(
-        c_sym,
-        "lean_dynlib_get"
-            | "lean_dynlib_load"
-            | "lean_dynlib_symbol_run_as_init"
-            | "lean_load_dynlib"
-            | "lean_load_plugin"
-            | "lean_eval_main"
-            | "lean_run_init"
-            | "lean_run_mod_init_core"
-            | "lean_compacted_region_free"
-            | "lean_compacted_region_read"
-            | "lean_compacted_region_save"
-            | "lean_init_llvm"
-            | "lean_emit_llvm"
-            | "llvm_count_params"
-            | "llvm_get_param"
-            | "llvm_is_declaration"
-    ) || c_sym.starts_with("lean_llvm_")
-}
-
-/// Extern C symbols provided directly by `libleap_exe_lean.a` (excluded from `leap_exe_prim`
-/// dispatch so `libLean.a` / `libLake.a` call the direct C-ABI symbols instead).
-pub fn is_lean_exe_c_extern(c_sym: &str) -> bool {
-    matches!(
-        c_sym,
-        "lean_eval_const"
-            | "lean_profileit"
-            | "lean_display_cumulative_profiling_times"
-            | "lean_mark_non_native_module"
-            | "lean_internal_get_believer_trust_level"
-            | "lean_internal_get_default_verbose"
-            | "lean_internal_get_option_overrides"
-            | "lean_get_linker_flags"
-            | "lean_get_internal_linker_flags"
-            | "lean_get_leanc_extra_flags"
-            | "lean_get_leanc_internal_flags"
-    )
-}
-
 /// Extract the full `ExeWorld` and ordered `Vec<ExeModuleInfo>` from loaded `Images`.
 pub fn extract_exe_program<'a>(
     images: &'a Images,
-    root_mod: &str,
-    force_ret_u32: Option<bool>,
+    root_mod: &ExeName,
 ) -> (ExeWorld, Vec<ExeModuleInfo<'a>>) {
     let mut world = ExeWorld::default();
-    let mut known_modules: FxHashSet<String> = FxHashSet::default();
-    let mut all_extern_attrs: FxHashMap<String, ExternEntryKind> = FxHashMap::default();
+    let mut known_modules: FxHashSet<ExeName> = FxHashSet::default();
+    let mut all_extern_attrs: FxHashMap<ExeName, ExternEntryKind> = FxHashMap::default();
 
-    // Pass 1: discover modules, packages, `isModule`, exports, extern attrs, implemented_by, IR heads.
+    // Pass 1: discover modules, packages, `isModule`, exports, extern attrs, and IR heads.
     for (idx, m) in images.modules().iter().enumerate() {
-        let mname = name_string(images.module_name(idx));
+        let mname = ExeName::from_lean(images.module_name(idx));
         known_modules.insert(mname.clone());
 
         let mut pkg = read_mod_pkg(m.ir.root());
@@ -737,7 +777,6 @@ pub fn extract_exe_program<'a>(
                 world.decl_export.insert(d, s);
             }
             read_extern_attr(root, &mut all_extern_attrs);
-            read_implemented_by(root, &mut world.implemented_by);
         };
         scan_root(m.ir.root());
         if let Ok(parts) = images.olean(idx) {
@@ -751,7 +790,7 @@ pub fn extract_exe_program<'a>(
         if let Some(arr) = Images::ir_decls(m) {
             for d in arr.iter() {
                 let head = decode_head(d);
-                let fname = name_string(head.name());
+                let fname = ExeName::from_lean(head.name());
                 let ptys: Vec<Ty> = head.params.iter().map(|p| p.ty).collect();
                 world.arities.insert(fname.clone(), ptys.len());
                 world.decl_sigs.insert(fname.clone(), (ptys.clone(), head.ret));
@@ -759,7 +798,7 @@ pub fn extract_exe_program<'a>(
                 world.decl_module.insert(fname.clone(), mname.clone());
                 if ptys.is_empty() {
                     world.nullary_types.insert(fname.clone(), head.ret);
-                    if is_closed_term_name(&fname) {
+                    if fname.is_closed_term() {
                         world.closed_terms.insert(fname.clone());
                     }
                 }
@@ -805,20 +844,19 @@ pub fn extract_exe_program<'a>(
 
     // Pass 2: assemble complete per-module `ExeModuleInfo` records.
     let mut infos = Vec::with_capacity(images.modules().len());
-    let mut mod_uses_lean: FxHashMap<String, bool> = FxHashMap::default();
+    let mut mod_uses_lean: FxHashMap<ExeName, bool> = FxHashMap::default();
     for (idx, m) in images.modules().iter().enumerate() {
-        let mname = name_string(images.module_name(idx));
+        let mname = ExeName::from_lean(images.module_name(idx));
         let pkg = world.module_pkgs.get(&mname).and_then(|p| p.clone());
         let is_module = world.module_is_module.get(&mname).copied().unwrap_or(false);
         let decls: Vec<Ref<'a, IrDecl>> = Images::ir_decls(m)
             .map(|a| a.iter().collect())
             .unwrap_or_default();
 
-        // Merge imports across all `.olean` parts (`.olean`, `.olean.server`, `.olean.private`,
-        // where private `import`s live under the Lean 4 module system) and `.ir`, preserving order
-        // and keeping runtime (`is_meta == false`) precedence when a module appears in both phases.
+        // Merge imports across all `.olean` parts and `.ir`, preserving header order and keeping
+        // runtime (`is_meta == false`) precedence when a module appears in both phases.
         let mut imports: Vec<ExeImport> = Vec::new();
-        let mut imp_idx: FxHashMap<String, usize> = FxHashMap::default();
+        let mut imp_idx: FxHashMap<ExeName, usize> = FxHashMap::default();
         let mut merge_imports = |root: Ref<'_>| {
             for imp in read_imports(root, &known_modules, &world.module_pkgs) {
                 if let Some(&pos) = imp_idx.get(&imp.module) {
@@ -840,27 +878,37 @@ pub fn extract_exe_program<'a>(
         }
         merge_imports(m.ir.root());
 
+        // Match `EmitC.lean:1029` (`usesModuleFrom env `Lean`): ignore comptime-only (`meta`) imports.
         let uses_lean_pkg = imports.iter().any(|imp| {
-            imp.module == "Lean"
-                || imp.module.starts_with("Lean.")
-                || mod_uses_lean.get(&imp.module).copied().unwrap_or(false)
+            !imp.is_meta
+                && (imp.module.is_in_namespace("Lean")
+                    || mod_uses_lean.get(&imp.module).copied().unwrap_or(false))
         });
         mod_uses_lean.insert(mname.clone(), uses_lean_pkg);
 
-        let mut inits = Vec::new();
+        let mut builtin_inits = Vec::new();
+        let mut regular_inits = Vec::new();
         let mut seen_inits = FxHashSet::default();
+        let mut decl_positions: FxHashMap<ExeName, (usize, usize)> = FxHashMap::default();
         let mut exports = Vec::new();
         let mut seen_exports = FxHashSet::default();
         let mut meta_decls = FxHashSet::default();
         let mut collect = |root: Ref<'_>| {
-            let mut tmp = Vec::new();
-            read_init_attr(root, "Lean.builtinInitAttr", true, &mut tmp);
-            read_init_attr(root, "Lean.regularInitAttr", false, &mut tmp);
-            for item in tmp {
+            let mut btmp = Vec::new();
+            read_init_attr(root, "Lean.builtinInitAttr", true, &mut btmp);
+            for item in btmp {
                 if seen_inits.insert((item.decl.clone(), item.init_fn.clone(), item.is_builtin)) {
-                    inits.push(item);
+                    builtin_inits.push(item);
                 }
             }
+            let mut rtmp = Vec::new();
+            read_init_attr(root, "Lean.regularInitAttr", false, &mut rtmp);
+            for item in rtmp {
+                if seen_inits.insert((item.decl.clone(), item.init_fn.clone(), item.is_builtin)) {
+                    regular_inits.push(item);
+                }
+            }
+            read_decl_positions(root, &mut decl_positions);
             for item in read_export_attr(root) {
                 if seen_exports.insert(item.clone()) {
                     exports.push(item);
@@ -874,27 +922,48 @@ pub fn extract_exe_program<'a>(
                 collect(part.root());
             }
         }
+        // Both `builtinInitAttr` and `regularInitAttr` set `preserveOrder := true` (`InitAttr.lean:69`),
+        // so each list is already in exact declaration order. Merge them by source position from
+        // `Lean.declRangeExt` so mixed `builtin_initialize` and `initialize` blocks run in the same
+        // source order as stock's `EmitC` (`declOrderExt`).
+        let mut inits = Vec::with_capacity(builtin_inits.len() + regular_inits.len());
+        let (mut bi, mut ri) = (0usize, 0usize);
+        while bi < builtin_inits.len() && ri < regular_inits.len() {
+            let bpos = decl_positions.get(&builtin_inits[bi].decl);
+            let rpos = decl_positions.get(&regular_inits[ri].decl);
+            let take_regular = matches!((bpos, rpos), (Some(bp), Some(rp)) if rp < bp);
+            if take_regular {
+                inits.push(regular_inits[ri].clone());
+                ri += 1;
+            } else {
+                inits.push(builtin_inits[bi].clone());
+                bi += 1;
+            }
+        }
+        inits.extend(builtin_inits.into_iter().skip(bi));
+        inits.extend(regular_inits.into_iter().skip(ri));
 
         let mut closed_terms = FxHashSet::default();
         for &d in &decls {
             let head = decode_head(d);
             if head.ext.is_none() && head.params.is_empty() {
-                let fname = name_string(head.name());
-                if is_closed_term_name(&fname) {
+                let fname = ExeName::from_lean(head.name());
+                if fname.is_closed_term() {
                     closed_terms.insert(fname);
                 }
             }
         }
 
-        let main_info = if mname == root_mod {
+        let main_info = if mname == *root_mod {
             let main_arity = decls
                 .iter()
                 .find_map(|&d| {
                     let h = decode_head(d);
-                    (h.ext.is_none() && name_string(h.name()) == "main").then_some(h.params.len() as u32)
+                    (h.ext.is_none() && ExeName::from_lean(h.name()).is_main())
+                        .then_some(h.params.len() as u32)
                 })
                 .expect("root module must define `main`");
-            let ret_u32 = force_ret_u32.unwrap_or_else(|| main_returns_uint32(images, idx));
+            let ret_u32 = main_returns_uint32(images, idx);
             Some((main_arity, ret_u32))
         } else {
             None
@@ -927,100 +996,6 @@ pub fn extract_exe_program<'a>(
     (world, infos)
 }
 
-/// Discover all `@[export]` C-symbol providers (`c_sym -> module_name`) and builtin-parser
-/// provider modules (modules outside `Lean.Parser.*` that declare `@[builtin_*_parser]` inits)
-/// across a loaded `Images` closure (e.g. `Lean` + `Lake`).
-pub fn scan_toolchain_providers(images: &Images) -> (FxHashMap<String, String>, Vec<String>) {
-    let mut export_providers: FxHashMap<String, String> = FxHashMap::default();
-    let mut parser_providers: Vec<String> = Vec::new();
-    let mut seen_parser: FxHashSet<String> = FxHashSet::default();
-    for (idx, m) in images.modules().iter().enumerate() {
-        let mname = name_string(images.module_name(idx));
-        let mut inits = Vec::new();
-        let mut scan_root = |root: Ref<'_>| {
-            for (_decl, sym) in read_export_attr(root) {
-                export_providers.entry(sym).or_insert_with(|| mname.clone());
-            }
-            read_init_attr(root, "Lean.builtinInitAttr", true, &mut inits);
-            if mname.starts_with("Lean.")
-                && !mname.starts_with("Lean.Parser")
-                && (Images::entries(root, "Lean.Parser.builtinCommandParserAttr").is_some()
-                    || Images::entries(root, "Lean.Parser.builtinTacticParserAttr").is_some()
-                    || Images::entries(root, "Lean.Parser.builtinTermParserAttr").is_some()
-                    || Images::entries(root, "Lean.Parser.builtinAttrParserAttr").is_some()
-                    || Images::entries(root, "Lean.Parser.builtinPrioParserAttr").is_some()
-                    || Images::entries(root, "Lean.Parser.builtinPrecParserAttr").is_some())
-                && seen_parser.insert(mname.clone())
-            {
-                parser_providers.push(mname.clone());
-            }
-        };
-        scan_root(m.ir.root());
-        if let Ok(parts) = images.olean(idx) {
-            for part in parts {
-                scan_root(part.root());
-            }
-        }
-        if mname.starts_with("Lean.")
-            && !mname.starts_with("Lean.Parser")
-            && inits.iter().any(|e| {
-                e.init_fn.as_deref().is_some_and(|f| f.contains("Parser") || f.contains("parser"))
-                    || e.decl.contains("builtin_command_parser")
-                    || e.decl.contains("builtin_tactic_parser")
-                    || e.decl.contains("builtin_term_parser")
-            })
-            && seen_parser.insert(mname.clone())
-        {
-            parser_providers.push(mname);
-        }
-    }
-    parser_providers.sort();
-    (export_providers, parser_providers)
-}
-
-/// Return all C extern symbol names referenced by modules in `images` that are not yet provided
-/// by an `@[export]` inside `images`.
-pub fn unresolved_c_extern_symbols(images: &Images) -> Vec<String> {
-    let mut exported: FxHashSet<String> = FxHashSet::default();
-    let mut externs: FxHashMap<String, ExternEntryKind> = FxHashMap::default();
-    let mut needed: FxHashSet<String> = FxHashSet::default();
-    for (idx, m) in images.modules().iter().enumerate() {
-        let mut scan_root = |root: Ref<'_>| {
-            for (_d, s) in read_export_attr(root) {
-                exported.insert(s);
-            }
-            read_extern_attr(root, &mut externs);
-        };
-        scan_root(m.ir.root());
-        if let Ok(parts) = images.olean(idx) {
-            for part in parts {
-                scan_root(part.root());
-            }
-        }
-        if let Some(arr) = Images::ir_decls(m) {
-            for d in arr.iter() {
-                let head = decode_head(d);
-                if let Some(syms) = head.ext {
-                    for s in syms {
-                        needed.insert(s);
-                    }
-                }
-            }
-        }
-    }
-    for kind in externs.values() {
-        if let ExternEntryKind::Standard(sym) = kind {
-            needed.insert(sym.clone());
-        }
-    }
-    let mut missing: Vec<String> = needed
-        .into_iter()
-        .filter(|s| !exported.contains(s))
-        .collect();
-    missing.sort();
-    missing
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,38 +1004,78 @@ mod tests {
     fn stock_name_mangling_matches_lean_4_37() {
         assert_eq!(mangle_str("foo_bar"), "foo__bar");
         assert_eq!(mangle_str("foo'"), "foo_x27");
-        assert_eq!(mangle_name_str("Init.Prelude", "initialize_"), "initialize_Init_Prelude");
         assert_eq!(
-            mk_module_init_fn("Cedar.Main", Some("cedar"), InitPhase::All),
+            ExeName::from_strs(&["Init", "Prelude"]).mangle("initialize_"),
+            "initialize_Init_Prelude"
+        );
+        assert_eq!(
+            mk_module_init_fn(&ExeName::from_strs(&["Cedar", "Main"]), Some("cedar"), InitPhase::All),
             "initialize_cedar_Cedar_Main"
         );
         assert_eq!(
-            mk_module_init_fn("Cedar.Main", Some("cedar"), InitPhase::Runtime),
+            mk_module_init_fn(&ExeName::from_strs(&["Cedar", "Main"]), Some("cedar"), InitPhase::Runtime),
             "runtime_initialize_cedar_Cedar_Main"
         );
         assert_eq!(
-            mk_module_init_fn("Cedar.Main", Some("cedar"), InitPhase::Comptime),
+            mk_module_init_fn(&ExeName::from_strs(&["Cedar", "Main"]), Some("cedar"), InitPhase::Comptime),
             "meta_initialize_cedar_Cedar_Main"
         );
+        assert_eq!(to_c_name(&ExeName::from_strs(&["main"]), None, None), "_lean_main");
         assert_eq!(
-            to_c_name("main", None, None),
-            "_lean_main"
-        );
-        assert_eq!(
-            to_c_name("Foo.bar", Some("my_c_export"), Some("pkg")),
+            to_c_name(&ExeName::from_strs(&["Foo", "bar"]), Some("my_c_export"), Some("pkg")),
             "my_c_export"
         );
         assert_eq!(
-            to_c_name("Foo.bar", None, Some("my_pkg")),
+            to_c_name(&ExeName::from_strs(&["Foo", "bar"]), None, Some("my_pkg")),
             "lp_my__pkg_Foo_bar"
         );
         assert_eq!(
-            to_c_name("Foo._boxed", None, None),
+            to_c_name(&ExeName::from_strs(&["Foo", "_boxed"]), None, None),
             "l_Foo___boxed"
         );
+        // Embedded dots and string-vs-numeric segments stay distinct (exact `Name.mangleAux`).
         assert_eq!(
-            mangle_name_str("_private.Init.0.foo", "l_"),
+            to_c_name(&ExeName::from_strs(&["Rat", "term_/._"]), None, None),
+            "l_Rat_term___x2f_x2e__"
+        );
+        assert_ne!(
+            to_c_name(&ExeName::from_strs(&["a", "b.c"]), None, None),
+            to_c_name(&ExeName::from_strs(&["a", "b", "c"]), None, None)
+        );
+        assert_eq!(
+            to_c_name(
+                &ExeName(vec![
+                    NameSeg::Str("_private".into()),
+                    NameSeg::Str("Init".into()),
+                    NameSeg::Num(0),
+                    NameSeg::Str("foo".into()),
+                ]),
+                None,
+                None,
+            ),
             "l___private_Init_0__foo"
+        );
+        assert_eq!(
+            to_c_name(
+                &ExeName(vec![
+                    NameSeg::Str("a".into()),
+                    NameSeg::Str("0".into()),
+                ]),
+                None,
+                None,
+            ),
+            "l_a_000"
+        );
+        assert_eq!(
+            to_c_name(
+                &ExeName(vec![
+                    NameSeg::Str("a".into()),
+                    NameSeg::Num(0),
+                ]),
+                None,
+                None,
+            ),
+            "l_a_0_"
         );
     }
 }

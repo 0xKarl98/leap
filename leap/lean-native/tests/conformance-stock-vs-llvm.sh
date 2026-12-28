@@ -5,10 +5,17 @@
 #      Array/ByteArray/FloatArray, String ASCII+UTF8, Thunk, Task, IO.getNumHeartbeats, argv/exit).
 #   2. CInterop: stock-compiled C object reading scalar globals, calling zero-arg IO, 17-arg
 #      unboxed @[export] (zeroext on UInt8/UInt16), 17-arg boxed closure, and cross-boundary alloc/free.
-#   3. LeanKernelElab: import Lean (stock libLean.a + libleancpp.a): importModules, addDecl of
+#   3. MultiMod: multi-module user program with cross-object @t_ and 17-arg tailcc calls,
+#      non-closed static ground def (`#[1, 2, 3]`) + absolute IO.getNumHeartbeats, names with
+#      embedded dots, `builtin_initialize`/`initialize`/`@[init]` of every scalar type, and
+#      package-prefixed (`lp_<pkg>_*`) modules via `--setup`.
+#   4. MetaMod: `module` files with `meta import Lean`, exercising `runtime_initialize_*` /
+#      `meta_initialize_*` and verifying the binary links without `libLean.a` / `lean_initialize`.
+#   5. LeanKernelElab: import Lean (stock libLean.a + libleancpp.a): importModules, addDecl of
 #      every kind (incl. Nat/String literals & Quot.lift), Kernel.check/whnf/isDefEq, mkCasesOn,
-#      instantiateMVars with delayed assignments, Expr externs, heartbeats, and evalConst.
-#   4. InterpElab: --support-interpreter (--export-dynamic) elaborating a Lean file with #eval.
+#      instantiateMVars with delayed assignments, Expr externs, and heartbeats.
+#   6. InterpElab: --support-interpreter (--export-dynamic) elaborating a Lean file with #eval
+#      that calls native symbols (including a dotted name) compiled by our emitter via dlsym.
 #
 # Usage: conformance-stock-vs-llvm.sh <leap-llvm-exe-bin> <stock-toolchain-dir> [cache-dir]
 set -euo pipefail
@@ -32,12 +39,12 @@ build_stock() {
   local mod=$1
   local _needs_lean=$2
   local support_interp=$3
-  local extra_o=${4:-}
+  shift 3
   local out="$WORK/out/${mod}.stock"
 
   local args=(-O3 -DNDEBUG -o "$out" "$WORK/out/${mod}.c")
-  if [ -n "$extra_o" ]; then
-    args+=("$extra_o")
+  if [ "$#" -gt 0 ]; then
+    args+=("$@")
   fi
   if [ "$support_interp" = "1" ]; then
     args+=("-rdynamic")
@@ -47,8 +54,8 @@ build_stock() {
 
 compile_lean_ir() {
   local mod=$1
-  local extra_flags=${2:-}
-  LEAN_PATH="$WORK/out:$STOCK_LIB" "$LEAN" $extra_flags \
+  shift 1
+  LEAN_PATH="$WORK/out:$STOCK_LIB" "$LEAN" "$@" \
     --root="$WORK/src" \
     -o "$WORK/out/${mod}.olean" \
     -c "$WORK/out/${mod}.c" \
@@ -67,9 +74,9 @@ run_and_compare() {
   local l_err="$WORK/out/${name}.llvm.err"
 
   set +e
-  LEAN_SYSROOT="$STOCK" LEAN_PATH="$STOCK_LIB" "$stock_bin" "$@" >"$s_out" 2>"$s_err"
+  LEAN_SYSROOT="$STOCK" LEAN_PATH="$WORK/out:$STOCK_LIB" "$stock_bin" "$@" >"$s_out" 2>"$s_err"
   local s_rc=$?
-  LEAN_SYSROOT="$STOCK" LEAN_PATH="$STOCK_LIB" "$llvm_bin" "$@" >"$l_out" 2>"$l_err"
+  LEAN_SYSROOT="$STOCK" LEAN_PATH="$WORK/out:$STOCK_LIB" "$llvm_bin" "$@" >"$l_out" 2>"$l_err"
   local l_rc=$?
   set -e
 
@@ -351,8 +358,155 @@ build_stock CInterop 0 0 "$WORK/out/c_interop_helper.o"
 run_and_compare CInterop "$WORK/out/CInterop.stock" "$WORK/out/CInterop.llvm"
 
 # ==============================================================================
-# 3. LeanKernelElab: Lean-importing program (kernel, importModules, evalConst,
-#    mkCasesOn, instantiateMVars with delayed assignments, Expr externs)
+# 3. MultiMod: multi-module cross-object @t_ and 17-arg tailcc calls, static
+#    ground non-closed def + absolute heartbeats, dotted names, scalar inits,
+#    initializer order, and package-prefixed (`lp_<pkg>_*`) modules.
+# ==============================================================================
+cat >"$WORK/src/ModA.lean" <<'EOF'
+def table : Array Nat := #[1, 2, 3, 4]
+
+def «dot.name» (x : Nat) : Nat := x + 7
+
+infixl:65 " .+. " => fun (a b : Nat) => a + b + 1
+
+def helper (n : Nat) : Nat := n * 3 + 1
+
+def wideSum17
+    (n : Nat)
+    (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 : Nat) : Nat :=
+  match n with
+  | 0 => a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15+a16
+  | k + 1 => wideSum17 k (a1+1) a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+
+initialize
+  IO.println "init-1-regular"
+
+builtin_initialize
+  IO.println "init-2-builtin"
+
+initialize
+  IO.println "init-3-regular"
+
+initialize gU8 : UInt8 ← pure 0x5A
+initialize gU16 : UInt16 ← pure 0x1234
+initialize gU32 : UInt32 ← pure 0x89ABCDEF
+initialize gU64 : UInt64 ← pure 0x1122334455667788
+initialize gUSize : USize ← pure 0x4242
+initialize gF64 : Float ← pure 3.25
+initialize gF32 : Float32 ← pure 1.5
+
+def mkInitU8 : IO UInt8 := pure 0xA5
+def mkInitU16 : IO UInt16 := pure 0x4321
+def mkInitU32 : IO UInt32 := pure 0xCAFEBABE
+def mkInitU64 : IO UInt64 := pure 0x8877665544332211
+def mkInitUSize : IO USize := pure 0x2424
+def mkInitF64 : IO Float := pure (-2.75)
+def mkInitF32 : IO Float32 := pure (-0.5)
+
+@[init mkInitU8] opaque aU8 : UInt8
+@[init mkInitU16] opaque aU16 : UInt16
+@[init mkInitU32] opaque aU32 : UInt32
+@[init mkInitU64] opaque aU64 : UInt64
+@[init mkInitUSize] opaque aUSize : USize
+@[init mkInitF64] opaque aF64 : Float
+@[init mkInitF32] opaque aF32 : Float32
+EOF
+
+cat >"$WORK/src/ModB.lean" <<'EOF'
+import ModA
+
+def localTable : Array Nat := #[10, 20, 30]
+
+def main : IO Unit := do
+  let hb0 ← IO.getNumHeartbeats
+  IO.println s!"hb_abs={hb0} table={table} localTable={localTable}"
+  IO.println s!"helper={helper 13} dot={«dot.name» 5} op={10 .+. 20}"
+  IO.println s!"wide17={wideSum17 50 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16}"
+  IO.println s!"init_g={gU8},{gU16},{gU32},{gU64},{gUSize},{gF64},{gF32}"
+  IO.println s!"init_a={aU8},{aU16},{aU32},{aU64},{aUSize},{aF64},{aF32}"
+EOF
+
+compile_lean_ir ModA
+compile_lean_ir ModB
+build_stock ModB 0 0 "$WORK/out/ModA.c"
+"$BIN" --root ModB --search "$WORK/out" --search "$STOCK_LIB" \
+  --stock-toolchain "$STOCK" --cache "$CACHE" --out "$WORK/out/ModB.llvm" >/dev/null
+run_and_compare MultiMod "$WORK/out/ModB.stock" "$WORK/out/ModB.llvm"
+
+# Package-prefixed modules (`lp_mypkg_*`) via `--setup` JSON
+cat >"$WORK/src/PkgA.lean" <<'EOF'
+def pkgAdd (a b : Nat) : Nat := a + b + 100
+def «pkg.dot» (x : Nat) : Nat := x * 2
+EOF
+
+cat >"$WORK/src/PkgMain.lean" <<'EOF'
+import PkgA
+
+def main : IO Unit := do
+  IO.println s!"pkg={pkgAdd 3 4} dot={«pkg.dot» 21}"
+EOF
+
+cat >"$WORK/out/PkgA.setup.json" <<EOF
+{"name":"PkgA","package":"mypkg","isModule":false,"imports":null,"importArts":{},"dynlibs":[],"plugins":[],"options":{}}
+EOF
+cat >"$WORK/out/PkgMain.setup.json" <<EOF
+{"name":"PkgMain","package":"mypkg","isModule":false,"imports":null,"importArts":{},"dynlibs":[],"plugins":[],"options":{}}
+EOF
+
+compile_lean_ir PkgA --setup "$WORK/out/PkgA.setup.json"
+compile_lean_ir PkgMain --setup "$WORK/out/PkgMain.setup.json"
+build_stock PkgMain 0 1 "$WORK/out/PkgA.c"
+"$BIN" --root PkgMain --search "$WORK/out" --search "$STOCK_LIB" \
+  --stock-toolchain "$STOCK" --support-interpreter \
+  --cache "$CACHE" --out "$WORK/out/PkgMain.llvm" >/dev/null
+nm -D "$WORK/out/PkgMain.llvm" > "$WORK/out/PkgMain.dynsyms"
+for sym in initialize_mypkg_PkgA initialize_mypkg_PkgMain lp_mypkg_pkgAdd lp_mypkg_pkg_x2edot; do
+  if ! grep -q " $sym\$" "$WORK/out/PkgMain.dynsyms"; then
+    echo "FAIL [PkgMain]: expected dynamic symbol $sym in PkgMain.llvm" >&2
+    FAILS=$((FAILS + 1))
+  fi
+done
+run_and_compare PkgMain "$WORK/out/PkgMain.stock" "$WORK/out/PkgMain.llvm"
+
+# ==============================================================================
+# 4. MetaMod: `module` files with `meta import Lean` (runtime_initialize_* /
+#    meta_initialize_*, verifying binary links without libLean.a / lean_initialize)
+# ==============================================================================
+cat >"$WORK/src/MetaMod.lean" <<'EOF'
+module
+
+meta import Lean
+
+public def runtimeVal (n : Nat) : Nat := n * 7 + 3
+
+meta def metaOnlyName : Lean.Name := `MetaMod.secret
+EOF
+
+cat >"$WORK/src/MetaMain.lean" <<'EOF'
+module
+
+public import MetaMod
+meta import Lean
+
+public def main : IO Unit := do
+  IO.println s!"meta_mod={runtimeVal 6}"
+EOF
+
+compile_lean_ir MetaMod
+compile_lean_ir MetaMain
+build_stock MetaMain 0 0 "$WORK/out/MetaMod.c"
+"$BIN" --root MetaMain --search "$WORK/out" --search "$STOCK_LIB" \
+  --stock-toolchain "$STOCK" --cache "$CACHE" --out "$WORK/out/MetaMain.llvm" >/dev/null
+nm "$WORK/out/MetaMain.llvm" > "$WORK/out/MetaMain.syms"
+if grep -qE " [TtUu] lean_initialize$" "$WORK/out/MetaMain.syms"; then
+  echo "FAIL [MetaMod]: MetaMain.llvm linked lean_initialize despite meta-only Lean import" >&2
+  FAILS=$((FAILS + 1))
+fi
+run_and_compare MetaMod "$WORK/out/MetaMain.stock" "$WORK/out/MetaMain.llvm"
+
+# ==============================================================================
+# 5. LeanKernelElab: Lean-importing program (kernel, importModules, mkCasesOn,
+#    instantiateMVars with delayed assignments, Expr externs)
 # ==============================================================================
 cat >"$WORK/src/LeanKernelElab.lean" <<'EOF'
 import Lean
@@ -449,25 +603,40 @@ build_stock LeanKernelElab 1 0
 run_and_compare LeanKernelElab "$WORK/out/LeanKernelElab.stock" "$WORK/out/LeanKernelElab.llvm"
 
 # ==============================================================================
-# 4. InterpElab: --support-interpreter elaborating a Lean file with #eval
+# 6. InterpElab: --support-interpreter elaborating a Lean file with #eval that
+#    calls native symbols (including a dotted name) compiled by our emitter
 # ==============================================================================
+cat >"$WORK/src/InterpHelper.lean" <<'EOF'
+initialize hitRef : IO.Ref Nat ← IO.mkRef 0
+
+def bumpNative (n : Nat) : IO Nat := do
+  hitRef.modify (· + n)
+  hitRef.get
+
+def «interp.dot» (x : Nat) : Nat := x + 99
+EOF
+
 cat >"$WORK/src/InterpElab.lean" <<'EOF'
 import Lean
+import InterpHelper
 
 open Lean
 
 def main : IO Unit := do
   initSearchPath (← findSysroot)
-  let src := "def double (n : Nat) : Nat := n + n\n#eval double 21\ntheorem t : double 3 = 6 := rfl\n"
+  let before ← bumpNative 10
+  let src := "import InterpHelper\ndef double (n : Nat) : Nat := n + n\n#eval double 21\n#eval bumpNative 5\n#eval «interp.dot» 1\ntheorem t : double 3 = 6 := rfl\n"
   let env? ← Elab.runFrontend src {} "inline.lean" `InlineTest
-  IO.println s!"elab_ok={env?.isSome} has_t={(env?.bind (·.find? `t)).isSome}"
+  let after ← hitRef.get
+  IO.println s!"before={before} after={after} elab_ok={env?.isSome} has_t={(env?.bind (·.find? `t)).isSome}"
   if let some env := env? then
     let dbl ← IO.ofExcept <| unsafe env.evalConst (Nat → Nat) {} `double
     IO.println s!"evalConst={dbl 21}"
 EOF
 
+compile_lean_ir InterpHelper
 compile_lean_ir InterpElab
-build_stock InterpElab 1 1
+build_stock InterpElab 1 1 "$WORK/out/InterpHelper.c"
 "$BIN" --root InterpElab --search "$WORK/out" --search "$STOCK_LIB" \
   --stock-toolchain "$STOCK" --support-interpreter \
   --cache "$CACHE" --out "$WORK/out/InterpElab.llvm" >/dev/null
@@ -477,4 +646,4 @@ if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS CONFORMANCE SUITE(S) FAILED" >&2
   exit 1
 fi
-echo "ALL 4 CONFORMANCE SUITES PASSED"
+echo "ALL 6 CONFORMANCE SUITES PASSED"

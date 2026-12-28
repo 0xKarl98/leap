@@ -1,8 +1,8 @@
 //! Direct LLVM IR lowering of every `static inline` C function in Lean 4.37's `include/lean/lean.h`
 //! that Lean `@[extern "..."]` declarations target (`#![forbid(unsafe_code)]`).
 //!
-//! All slow paths call `LEAN_EXPORT` symbols present in both stock `libleanrt.a` and
-//! runtime library implementing `lean.h`, with `zeroext`/`signext` attributes matching C ABI on x86-64 and AArch64.
+//! All slow paths call `LEAN_EXPORT` symbols in stock `libleanrt.a`, with `zeroext`/`signext`
+//! attributes matching C ABI on x86-64 and AArch64.
 #![forbid(unsafe_code)]
 
 use crate::exe::{ExeFun, MAX_SMALL_NAT};

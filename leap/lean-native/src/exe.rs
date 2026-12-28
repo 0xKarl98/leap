@@ -1,20 +1,22 @@
 //! Direct `Lean.IR -> LLVM IR` emitter for standalone native executables (`#![forbid(unsafe_code)]`).
 //!
 //! Translates `lean_rt::ir` declarations directly into standalone LLVM IR targeting stock Lean 4.37's
-//! `lean.h` ABI (compatible with stock `libleanrt.a` + `libleancpp.a` and any `lean.h`-compatible runtime):
+//! `lean.h` ABI and prebuilt core archives (`libInit.a`, `libStd.a`, `libLean.a`, `libLake.a`,
+//! `libleanrt.a`, `libleancpp.a`):
 //! - Intra-compiled Lean calls use fast `@t_<mangled>` entries (`ccc` for register-fit arities,
 //!   `tailcc` for wide arities with AArch64 even stack-arg padding and `@leap.exe.tshim.N`).
-//! - Calls into stock prebuilt core archives (`Init`/`Std`/`Lean`/`Lake`), C `@[extern]`s,
-//!   `@[export]`s, module initializers, and closure entries use stock's C ABI (`ccc` with `zeroext`
-//!   on `uint8_t`/`uint16_t`/`bool`, `uwtable` without `nounwind` for C++ exception unwinding).
+//! - Calls into stock prebuilt core archives, C `@[extern]`s, `@[export]`s, module initializers,
+//!   and closure entries use stock's C ABI (`ccc` with `zeroext` on `uint8_t`/`uint16_t`/`bool`,
+//!   `uwtable` without `nounwind` for C++ exception unwinding).
 //! - Allocation, deallocation, sticky RC (`LEAN_RC_STICKY`, `LEAN_RC_INC_MAX`), once cells,
-//!   `initialize_*`, and `main`/`run_main` match stock Lean 4.37 `lean.h` and `EmitC.lean`.
+//!   static simple ground terms, `initialize_*`, and `main`/`run_main` match stock Lean 4.37
+//!   `lean.h`, `SimpleGroundExpr.lean`, and `EmitC.lean`.
 #![forbid(unsafe_code)]
 
 use crate::exe_lean_h::emit_lean_h_inline;
 use lean_rt::ir::*;
 use lean_rt::layout;
-use lean_rt::name::{NameKey, NameMap, NameRef, to_string as name_string};
+use lean_rt::name::{NameKey, NameMap, NameRef};
 use lean_rt::obj::*;
 use lean_rt::views::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -30,48 +32,27 @@ const LEAN_RC_INC_MAX: u32 = 0x1_0000;
 const LEAN_RC_STICKY_I32: i32 = i32::MIN + 0x1000_0000;
 
 pub use crate::exe_meta::{
-    CExternSig, ExeImport, ExeModuleInfo, ExeWorld, ExternEntryKind, InitEntry, InitPhase,
-    is_boxed_name, is_loader_or_llvm_extern, mk_module_init_fn, to_c_name,
+    CExternSig, ExeImport, ExeModuleInfo, ExeName, ExeWorld, ExternEntryKind, InitEntry, InitPhase,
+    NameSeg, mk_module_init_fn, to_c_name,
 };
 
-/// Deterministic, injective LLVM symbol mangling for internal `@t_` and private `@c_` helpers.
-pub fn mangle(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 8);
-    let bytes = name.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'_' && i + 1 < bytes.len() && bytes[i + 1] == b'x' {
-            out.push_str("_xx");
-            i += 2;
-        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
-            out.push(b as char);
-            i += 1;
-        } else {
-            let _ = write!(out, "_x{b:02x}_");
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Internal function symbol for direct calls between compiled modules.
-pub fn fn_sym(name: &str) -> String {
-    format!("@t_{}", mangle(name))
+pub fn fn_sym(name: &ExeName) -> String {
+    format!("@t_{}", name.mangle(""))
 }
 
 /// Strictly private (`internal`) closure adapter symbol for non-boxed/extern closure targets.
-pub fn private_ccc_sym(name: &str) -> String {
-    format!("@c_{}", mangle(name))
+pub fn private_ccc_sym(name: &ExeName) -> String {
+    format!("@c_{}", name.mangle(""))
 }
 
 /// Public C-ABI symbol matching stock `EmitC.toCName` (`@[export]`, `_lean_main`, `l_*` / `lp_<pkg>_*`).
-pub fn public_c_sym(world: &ExeWorld, name: &str) -> String {
+pub fn public_c_sym(world: &ExeWorld, name: &ExeName) -> String {
     format!("@{}", world.c_name(name))
 }
 
 /// Module initializer C symbol matching stock `mkModuleInitializationFunctionName`.
-pub fn init_fn_sym(module_name: &str, pkg: Option<&str>, phase: InitPhase) -> String {
+pub fn init_fn_sym(module_name: &ExeName, pkg: Option<&str>, phase: InitPhase) -> String {
     format!("@{}", mk_module_init_fn(module_name, pkg, phase))
 }
 
@@ -144,14 +125,14 @@ fn once_cold_fn(ty: &Ty) -> (&'static str, &'static str, &'static str) {
 /// Whether `callee`'s public C-ABI entry `@<world.c_name(callee)>` directly conforms to Lean's
 /// boxed closure calling convention (`ccc` taking `arity` `i64` words for `arity <= 16`, or
 /// `ptr %_args` for `arity > 16`).
-fn public_c_is_closure_compatible(world: &ExeWorld, callee: &str, arity: usize) -> bool {
+fn public_c_is_closure_compatible(world: &ExeWorld, callee: &ExeName, arity: usize) -> bool {
     if world.c_externs.contains_key(callee) {
         return false;
     }
     if world.is_stock_core_decl(callee) {
         return true;
     }
-    if arity > 16 && !is_boxed_name(callee) {
+    if arity > 16 && !callee.is_boxed() {
         return false;
     }
     if let Some((ptys, ret)) = world.decl_sigs.get(callee) {
@@ -205,7 +186,7 @@ fn bytes_lit(b: &[u8]) -> String {
 
 #[derive(Default)]
 struct Callees {
-    names: Vec<String>,
+    names: Vec<ExeName>,
     by_name: NameMap<u32>,
 }
 
@@ -216,8 +197,7 @@ impl Resolve for Callees {
         }
         let k = self.names.len() as u32;
         let owned = name.to_owned();
-        let s = name_string(name);
-        self.names.push(s);
+        self.names.push(ExeName::from_lean(name));
         self.by_name.insert(NameKey::from_owned(owned), k);
         k
     }
@@ -225,22 +205,21 @@ impl Resolve for Callees {
 
 struct ModuleEmitter<'a> {
     world: &'a ExeWorld,
-    defined_fns: FxHashSet<String>,
-    defined_globals: FxHashMap<String, Ty>,
-    local_closed_terms: FxHashMap<String, Ty>,
-    static_ground_closed: FxHashMap<String, String>,
-    extern_ground_decls: BTreeSet<String>,
-    extern_fn_decls: BTreeSet<(String, usize)>,
+    defined_fns: FxHashSet<ExeName>,
+    defined_globals: FxHashMap<ExeName, Ty>,
+    local_closed_terms: FxHashMap<ExeName, Ty>,
+    static_ground: FxHashMap<ExeName, String>,
+    extern_fn_decls: BTreeSet<(ExeName, usize)>,
     extern_public_c_decls: BTreeSet<String>,
     extern_global_decls: BTreeSet<(String, &'static str)>,
     extern_c_decls: FxHashMap<String, String>,
-    private_ccc_wrappers: BTreeSet<(String, usize, bool)>,
+    private_ccc_wrappers: BTreeSet<(ExeName, usize, bool)>,
     str_lits: Vec<String>,
     str_map: FxHashMap<String, usize>,
     nat_lits: Vec<String>,
     nat_map: FxHashMap<String, usize>,
-    static_paps: Vec<(String, usize, String)>,
-    static_pap_map: FxHashMap<(String, usize), usize>,
+    static_paps: Vec<(ExeName, usize, String)>,
+    static_pap_map: FxHashMap<(ExeName, usize), usize>,
     shims: BTreeSet<usize>,
 }
 
@@ -251,8 +230,7 @@ impl<'a> ModuleEmitter<'a> {
             defined_fns: FxHashSet::default(),
             defined_globals: FxHashMap::default(),
             local_closed_terms: FxHashMap::default(),
-            static_ground_closed: FxHashMap::default(),
-            extern_ground_decls: BTreeSet::new(),
+            static_ground: FxHashMap::default(),
             extern_fn_decls: BTreeSet::new(),
             extern_public_c_decls: BTreeSet::new(),
             extern_global_decls: BTreeSet::new(),
@@ -295,7 +273,7 @@ impl<'a> ModuleEmitter<'a> {
     }
 
     /// Resolve the `ccc` function symbol to place inside a `lean_closure_object` for `callee`.
-    fn resolve_closure_sym(&mut self, callee: &str, arity: usize) -> String {
+    fn resolve_closure_sym(&mut self, callee: &ExeName, arity: usize) -> String {
         if public_c_is_closure_compatible(self.world, callee, arity) {
             let sym = public_c_sym(self.world, callee);
             if !self.defined_fns.contains(callee) {
@@ -306,22 +284,22 @@ impl<'a> ModuleEmitter<'a> {
             let is_lean_tail = !self.world.c_externs.contains_key(callee)
                 && !self.world.is_stock_core_decl(callee);
             if is_lean_tail && !self.defined_fns.contains(callee) {
-                self.extern_fn_decls.insert((callee.to_owned(), arity));
+                self.extern_fn_decls.insert((callee.clone(), arity));
             }
             self.private_ccc_wrappers
-                .insert((callee.to_owned(), arity, is_lean_tail));
+                .insert((callee.clone(), arity, is_lean_tail));
             private_ccc_sym(callee)
         }
     }
 
-    fn intern_static_pap(&mut self, callee: &str, arity: usize) -> usize {
-        let key = (callee.to_owned(), arity);
+    fn intern_static_pap(&mut self, callee: &ExeName, arity: usize) -> usize {
+        let key = (callee.clone(), arity);
         if let Some(&id) = self.static_pap_map.get(&key) {
             return id;
         }
         let csym = self.resolve_closure_sym(callee, arity);
         let id = self.static_paps.len();
-        self.static_paps.push((callee.to_owned(), arity, csym));
+        self.static_paps.push((callee.clone(), arity, csym));
         self.static_pap_map.insert(key, id);
         id
     }
@@ -329,9 +307,9 @@ impl<'a> ModuleEmitter<'a> {
 
 pub(crate) struct ExeFun<'a, 'b> {
     m: &'a mut ModuleEmitter<'b>,
-    callees: &'a [String],
+    me_name: &'a ExeName,
+    callees: &'a [ExeName],
     code: &'a Code,
-    me_name: String,
     nparams: usize,
     out: String,
     tmp: u32,
@@ -583,7 +561,7 @@ impl ExeFun<'_, '_> {
         }
     }
 
-    fn call_c_extern(&mut self, callee: &str, sig: &CExternSig, vs: &[String], tail: bool) -> String {
+    fn call_c_extern(&mut self, callee: &ExeName, sig: &CExternSig, vs: &[String], tail: bool) -> String {
         match &sig.kind {
             ExternEntryKind::Standard(c_sym) => {
                 // Match `EmitC.lean:644`: standard C externs drop BOTH `Void` and `Erased` params.
@@ -639,19 +617,13 @@ impl ExeFun<'_, '_> {
             ExternEntryKind::Inline(pat) => self.eval_inline_extern(callee, pat, sig, vs),
             ExternEntryKind::Opaque => self.call_lean_fn(callee, vs, tail),
             ExternEntryKind::Adhoc => {
-                let c_sym = self.m.world.c_name(callee);
-                let std_sig = CExternSig {
-                    kind: ExternEntryKind::Standard(c_sym),
-                    params: sig.params.clone(),
-                    ret: sig.ret,
-                };
-                self.call_c_extern(callee, &std_sig, vs, tail)
+                panic!("failed to emit extern application: {callee}")
             }
         }
     }
 
     /// Lower common `@[extern c inline "..."]` patterns (`#k`, integer literals, simple binary ops).
-    fn eval_inline_extern(&mut self, callee: &str, pat: &str, sig: &CExternSig, vs: &[String]) -> String {
+    fn eval_inline_extern(&mut self, callee: &ExeName, pat: &str, sig: &CExternSig, vs: &[String]) -> String {
         let trimmed = pat.trim();
         let arg_of = |tok: &str| -> Option<String> {
             let t = tok.trim();
@@ -702,7 +674,7 @@ impl ExeFun<'_, '_> {
 
     /// Call a Lean-defined function: uses stock C ABI (`ccc` + `zeroext`) when `callee` lives in
     /// stock's prebuilt core archives, and fast internal `@t_*` otherwise.
-    fn call_lean_fn(&mut self, name: &str, vs: &[String], tail: bool) -> String {
+    fn call_lean_fn(&mut self, name: &ExeName, vs: &[String], tail: bool) -> String {
         if self.m.world.is_stock_core_decl(name) {
             return self.call_stock_core_fn(name, vs);
         }
@@ -712,7 +684,7 @@ impl ExeFun<'_, '_> {
     /// Call a function defined in stock's prebuilt `libInit.a`/`libStd.a`/`libLean.a`/`libLake.a`
     /// using stock `EmitC.lean:942-964`'s exact C ABI (dropping `Ty::Void`, `zeroext` on `i8`/`i16`,
     /// `ptr %buf` for `> 16` boxed functions).
-    fn call_stock_core_fn(&mut self, name: &str, vs: &[String]) -> String {
+    fn call_stock_core_fn(&mut self, name: &ExeName, vs: &[String]) -> String {
         let c_sym = self.m.world.c_name(name);
         let (ptys, ret) = self
             .m
@@ -728,7 +700,7 @@ impl ExeFun<'_, '_> {
             .map(|(v, &ty)| (v.clone(), ty))
             .collect();
         let ret_decl = c_abi_ret_ty(&ret);
-        let boxed_wide = non_void.len() > 16 && is_boxed_name(name);
+        let boxed_wide = non_void.len() > 16 && name.is_boxed();
         if boxed_wide {
             let words: Vec<String> = non_void.iter().map(|(v, _)| v.clone()).collect();
             self.fill_buf(&words);
@@ -757,10 +729,10 @@ impl ExeFun<'_, '_> {
         }
     }
 
-    fn call_tail_fn(&mut self, name: &str, vs: &[String], tail: bool) -> String {
+    fn call_tail_fn(&mut self, name: &ExeName, vs: &[String], tail: bool) -> String {
         let sym = fn_sym(name);
         if !self.m.defined_fns.contains(name) {
-            self.m.extern_fn_decls.insert((name.to_owned(), vs.len()));
+            self.m.extern_fn_decls.insert((name.clone(), vs.len()));
         }
         let mut args: Vec<String> = vs.iter().map(|v| format!("i64 {v}")).collect();
         if exe_tail_padded(args.len()) {
@@ -856,28 +828,21 @@ impl ExeFun<'_, '_> {
                 self.load(scalar_ll_ty(ty), &o, layout::ctor_scalar(*n as u64, *off as u64))
             }
             Expr::Fap(k, ys) => {
-                let raw_callee = self.callees[*k as usize].clone();
-                let callee = self
-                    .m
-                    .world
-                    .implemented_by
-                    .get(&raw_callee)
-                    .cloned()
-                    .unwrap_or(raw_callee);
+                let callee = self.callees[*k as usize].clone();
                 let vs: Vec<String> = ys.iter().map(|a| self.arg(a)).collect();
                 if let Some(sig) = self.m.world.c_externs.get(&callee).cloned() {
                     return self.call_c_extern(&callee, &sig, &vs, tail);
                 }
                 if vs.is_empty() {
-                    // Static `.rodata` simple ground closed term (`SimpleGroundExpr.lean` / `EmitC.lean:309`).
-                    if let Some(gsym) = self.m.static_ground_closed.get(&callee).cloned() {
+                    // Static `.rodata` simple ground declaration (`SimpleGroundExpr.lean` / `EmitC.lean:309`).
+                    if let Some(gsym) = self.m.static_ground.get(&callee).cloned() {
                         let r = self.t();
                         self.line(&format!("{r} = ptrtoint ptr {gsym} to i64"));
                         return r;
                     }
                     // Local closed term: lazy thread-safe `lean_*_once` fast/cold path (`EmitC.lean:633`).
                     if let Some(&cty) = self.m.local_closed_terms.get(&callee) {
-                        let mang = mangle(&callee);
+                        let mang = callee.mangle("");
                         let (cold_fn, ct, ret_decl) = once_cold_fn(&cty);
                         let st = self.t();
                         self.line(&format!(
@@ -923,14 +888,7 @@ impl ExeFun<'_, '_> {
                 self.call_lean_fn(&callee, &vs, tail)
             }
             Expr::Pap(k, ys) => {
-                let raw_callee = self.callees[*k as usize].clone();
-                let callee = self
-                    .m
-                    .world
-                    .implemented_by
-                    .get(&raw_callee)
-                    .cloned()
-                    .unwrap_or(raw_callee);
+                let callee = self.callees[*k as usize].clone();
                 let arity = self.m.world.arities.get(&callee).copied().unwrap_or_else(|| {
                     panic!("lean-native exe: missing arity for Pap callee '{callee}'")
                 });
@@ -1102,7 +1060,7 @@ impl ExeFun<'_, '_> {
                     // Self-tail-call loop lowering.
                     if is_tail_vdecl
                         && let Expr::Fap(k, ys) = e
-                        && self.callees[*k as usize] == self.me_name
+                        && &self.callees[*k as usize] == self.me_name
                         && ys.len() == self.nparams
                         && self.nparams > 0
                     {
@@ -1178,7 +1136,7 @@ impl ExeFun<'_, '_> {
                 self.line(&format!("br label %jp{j}"));
             }
             Term::Unreachable => {
-                self.line("call void @lean_internal_panic(ptr @msg.unreach)");
+                self.line("call void @lean_internal_panic_unreachable()");
                 self.line("unreachable");
             }
             Term::Case(_, x, ty, alts) => {
@@ -1224,7 +1182,7 @@ impl ExeFun<'_, '_> {
                 }
                 if !has_explicit_default {
                     self.begin(&def);
-                    self.line("call void @lean_internal_panic(ptr @msg.unreach)");
+                    self.line("call void @lean_internal_panic_unreachable()");
                     self.line("unreachable");
                 }
             }
@@ -1242,7 +1200,7 @@ impl ExeFun<'_, '_> {
 fn emit_public_c_wrapper(
     body_out: &mut String,
     shims: &mut BTreeSet<usize>,
-    decl_name: &str,
+    decl_name: &ExeName,
     c_sym_name: &str,
     head: &DeclHead,
 ) {
@@ -1257,7 +1215,7 @@ fn emit_public_c_wrapper(
     let ret_decl = c_abi_ret_ty(&head.ret);
     let ret_ct = c_abi_ty(&head.ret);
     let sym = fn_sym(decl_name);
-    let boxed_wide = c_ps.len() > 16 && is_boxed_name(decl_name);
+    let boxed_wide = c_ps.len() > 16 && decl_name.is_boxed();
 
     let mut call_args: Vec<String> = vec!["i64 1".to_owned(); n];
     if boxed_wide {
@@ -1398,261 +1356,133 @@ fn emit_unbox_init_value(body_out: &mut String, step: usize, boxed: &str, ty: &T
     }
 }
 
-fn collect_block_callees(b: &Block, callees: &[String], out: &mut Vec<String>) {
-    for ins in &b.instrs {
-        if let Instr::VDecl(_, _, Expr::Fap(k, _) | Expr::Pap(k, _)) = ins {
-            out.push(callees[*k as usize].clone());
-        }
-    }
-    if let Term::Case(_, _, _, alts) = &*b.term {
-        for (_, _, blk) in alts {
-            collect_block_callees(blk, callees, out);
-        }
-    }
-}
-
-fn callee_is_loader_or_llvm(world: &ExeWorld, callee: &str) -> bool {
-    if let Some(sig) = world.c_externs.get(callee)
-        && let ExternEntryKind::Standard(c_sym) = &sig.kind
-    {
-        return is_loader_or_llvm_extern(c_sym);
-    }
-    false
-}
-
-/// Emit standalone LLVM IR compilation unit(s) for one module.
-pub fn emit_exe_module_units(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> Vec<(String, String)> {
-    let is_lean_or_lake = info.module_name == "Lean"
-        || info.module_name.starts_with("Lean.")
-        || info.module_name == "Lake"
-        || info.module_name.starts_with("Lake.");
-    if is_lean_or_lake {
-        let mut callees = Callees::default();
-        let mut last_idx: FxHashMap<String, usize> = FxHashMap::default();
-        for (i, &d) in info.decls.iter().enumerate() {
-            let head = decode_head(d);
-            if head.ext.is_some() {
-                continue;
-            }
-            last_idx.insert(name_string(head.name()), i);
-        }
-        let mut seen: FxHashSet<String> = FxHashSet::default();
-        let mut rev_edges: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        let mut seeds: Vec<String> = Vec::new();
-        let mut local_names: FxHashSet<String> = FxHashSet::default();
-        let mut decl_refs: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        for (i, &d) in info.decls.iter().enumerate() {
-            let head = decode_head(d);
-            if head.ext.is_some() {
-                continue;
-            }
-            let fname = name_string(head.name());
-            if last_idx.get(&fname) != Some(&i) || !seen.insert(fname.clone()) {
-                continue;
-            }
-            local_names.insert(fname.clone());
-            let code = decode_code(&head, &mut callees);
-            let mut refs = Vec::new();
-            collect_block_callees(&code.body, &callees.names, &mut refs);
-            for jp in &code.jps {
-                collect_block_callees(&jp.body, &callees.names, &mut refs);
-            }
-            if refs.iter().any(|r| callee_is_loader_or_llvm(world, r)) {
-                seeds.push(fname.clone());
-            }
-            decl_refs.insert(fname, refs);
-        }
-        if !seeds.is_empty() {
-            for (src, refs) in &decl_refs {
-                for dst in refs {
-                    if local_names.contains(dst) {
-                        rev_edges.entry(dst.clone()).or_default().push(src.clone());
-                    }
-                }
-            }
-            let mut loader_set: FxHashSet<String> = FxHashSet::default();
-            let mut stack = seeds;
-            while let Some(cur) = stack.pop() {
-                if loader_set.insert(cur.clone())
-                    && let Some(callers) = rev_edges.get(&cur)
-                {
-                    for c in callers {
-                        if !loader_set.contains(c) {
-                            stack.push(c.clone());
-                        }
-                    }
-                }
-            }
-            if !loader_set.is_empty() && loader_set.len() < local_names.len() {
-                let main_ll = emit_exe_module_part(info, world, Some((&loader_set, false)));
-                let loader_ll = emit_exe_module_part(info, world, Some((&loader_set, true)));
-                return vec![(String::new(), main_ll), ("__loader".to_owned(), loader_ll)];
-            }
-        }
-    }
-    vec![(String::new(), emit_exe_module_part(info, world, None))]
-}
-
 /// Emit standalone LLVM IR for one module.
 pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
-    emit_exe_module_part(info, world, None)
-}
-
-fn emit_exe_module_part(
-    info: &ExeModuleInfo<'_>,
-    world: &ExeWorld,
-    split: Option<(&FxHashSet<String>, bool)>,
-) -> String {
-    let is_split = split.is_some();
-    let is_loader_unit = split.is_some_and(|(_, loader)| loader);
-    let include_decl = |fname: &str| match split {
-        None => true,
-        Some((loader_set, want_loader)) => loader_set.contains(fname) == want_loader,
-    };
-
     let mut m = ModuleEmitter::new(world);
     let mut callees = Callees::default();
-    let mut fdecls: Vec<(DeclHead, Code, String)> = Vec::new();
-    let mut seen_names: FxHashSet<String> = FxHashSet::default();
-    let mut last_idx: FxHashMap<String, usize> = FxHashMap::default();
+    let mut fdecls: Vec<(DeclHead, Code, ExeName)> = Vec::new();
+    let mut ordered_decls: Vec<(ExeName, bool, Ty)> = Vec::new();
+    let mut seen_names: FxHashSet<ExeName> = FxHashSet::default();
+    let mut last_idx: FxHashMap<ExeName, usize> = FxHashMap::default();
     for (i, &d) in info.decls.iter().enumerate() {
         let head = decode_head(d);
-        if head.ext.is_some() {
-            continue;
-        }
-        last_idx.insert(name_string(head.name()), i);
+        last_idx.insert(ExeName::from_lean(head.name()), i);
     }
 
-    let init_target_names: FxHashSet<&str> = info
+    let init_target_names: FxHashSet<&ExeName> = info
         .inits
         .iter()
         .filter(|e| e.init_fn.is_some())
-        .map(|e| e.decl.as_str())
+        .map(|e| &e.decl)
         .collect();
-    let exported_names: FxHashSet<&str> = info.exports.iter().map(|(d, _)| d.as_str()).collect();
-    let mut external_closed_terms: FxHashMap<String, Ty> = FxHashMap::default();
-    let mut ground_defs: Vec<(String, String)> = Vec::new();
-    let mut ground_info: FxHashMap<String, GroundInfo> = FxHashMap::default();
+    let mut ground_defs: Vec<String> = Vec::new();
+    let mut ground_exports: Vec<(String, String)> = Vec::new();
+    let mut ground_info: FxHashMap<ExeName, GroundInfo> = FxHashMap::default();
     let mut ground_aux_idx: usize = 0;
 
+    let mut raw_decls: Vec<(DeclHead, Code, ExeName)> = Vec::new();
     for (i, &d) in info.decls.iter().enumerate() {
         let head = decode_head(d);
-        if head.ext.is_some() {
-            continue;
-        }
-        let fname = name_string(head.name());
+        let fname = ExeName::from_lean(head.name());
         if last_idx.get(&fname) != Some(&i) || !seen_names.insert(fname.clone()) {
             continue;
         }
-        let in_this_unit = include_decl(&fname);
-        if head.params.is_empty() {
-            let is_lazy_closed = info.closed_terms.contains(&fname)
-                && !init_target_names.contains(fname.as_str())
-                && !exported_names.contains(fname.as_str());
-            if is_lazy_closed {
-                let code = decode_code(&head, &mut callees);
-                if head.ret.is_obj()
-                    && let Some(ground) = try_extract_ground(
-                        &code,
-                        &callees.names,
-                        world,
-                        &m.static_ground_closed,
-                        &ground_info,
-                    )
-                {
-                    let closed_link = if is_split { "" } else { "internal " };
-                    if in_this_unit {
-                        let (sym, gi, defs) = emit_ground_ir(
-                            &fname,
-                            ground,
-                            closed_link,
-                            &mut m,
-                            &mut ground_aux_idx,
-                        );
-                        m.static_ground_closed.insert(fname.clone(), sym.clone());
-                        ground_info.insert(fname.clone(), gi);
-                        for def in defs {
-                            ground_defs.push((sym.clone(), def));
-                        }
-                    } else {
-                        let (sym, gi, is_ref) = match ground {
-                            GroundObj::Ref { sym, info } => (sym, info, true),
-                            GroundObj::String(s) => {
-                                (format!("@ground.{}", mangle(&fname)), GroundInfo::String(s), false)
-                            }
-                            GroundObj::Ctor { name_hash: Some(h), .. } => {
-                                (format!("@ground.{}", mangle(&fname)), GroundInfo::Name(h), false)
-                            }
-                            GroundObj::NameChain(ref segs) => (
-                                format!("@ground.{}", mangle(&fname)),
-                                GroundInfo::Name(segs.last().map(|s| s.1).unwrap_or(1723)),
-                                false,
-                            ),
-                            GroundObj::Array(ref elems) => {
-                                let bs: Option<Vec<u8>> = elems
-                                    .iter()
-                                    .map(|e| match e {
-                                        GroundArg::Tagged(b) => u8::try_from(*b).ok(),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                (
-                                    format!("@ground.{}", mangle(&fname)),
-                                    bs.map(GroundInfo::ByteElems).unwrap_or(GroundInfo::Other),
-                                    false,
-                                )
-                            }
-                            _ => (format!("@ground.{}", mangle(&fname)), GroundInfo::Other, false),
-                        };
-                        m.static_ground_closed.insert(fname.clone(), sym.clone());
-                        ground_info.insert(fname.clone(), gi);
-                        if !is_ref {
-                            m.extern_ground_decls.insert(sym);
-                        }
-                    }
-                    continue;
-                }
-                m.local_closed_terms.insert(fname.clone(), head.ret);
-                if !in_this_unit {
-                    external_closed_terms.insert(fname.clone(), head.ret);
-                    continue;
-                }
-                fdecls.push((head, code, fname));
-                continue;
-            } else if in_this_unit {
-                m.defined_globals.insert(fname.clone(), head.ret);
-            } else {
-                continue;
-            }
-        } else if in_this_unit {
-            m.defined_fns.insert(fname.clone());
-        } else {
+        ordered_decls.push((fname.clone(), head.params.is_empty(), head.ret));
+        if head.ext.is_some() {
             continue;
         }
         let code = decode_code(&head, &mut callees);
+        raw_decls.push((head, code, fname));
+    }
+
+    // `Lean.IR.declMapExt` exports declarations sorted by `Name.quickLt`, not declaration order
+    // (`IR/CompilerM.lean:91`), so e.g. `table` precedes `table._closed_0`. Run a fixed-point pass
+    // over nullary reference-type declarations so every `SimpleGroundExpr` chain promotes regardless
+    // of alphabetical order (`SimpleGroundExpr.lean` + `EmitC.lean:309-316`).
+    let mut is_promoted = vec![false; raw_decls.len()];
+    loop {
+        let mut progress = false;
+        for (idx, (head, code, fname)) in raw_decls.iter().enumerate() {
+            if is_promoted[idx] || !head.params.is_empty() || !head.ret.is_obj() {
+                continue;
+            }
+            let is_init_target = init_target_names.contains(fname);
+            if is_init_target {
+                continue;
+            }
+            if let Some(ground) = try_extract_ground(
+                code,
+                &callees.names,
+                world,
+                &m.static_ground,
+                &ground_info,
+            ) {
+                let (sym, gi, defs) = emit_ground_ir(
+                    fname,
+                    ground,
+                    &mut m,
+                    &mut ground_aux_idx,
+                );
+                m.static_ground.insert(fname.clone(), sym.clone());
+                ground_info.insert(fname.clone(), gi);
+                ground_defs.extend(defs);
+                let is_closed = info.closed_terms.contains(fname);
+                if !is_closed {
+                    ground_exports.push((world.c_name(fname), sym));
+                }
+                is_promoted[idx] = true;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    for (idx, (head, code, fname)) in raw_decls.into_iter().enumerate() {
+        if is_promoted[idx] {
+            continue;
+        }
+        if head.params.is_empty() {
+            let is_init_target = init_target_names.contains(&fname);
+            let is_closed = info.closed_terms.contains(&fname) && !is_init_target;
+            if is_closed {
+                m.local_closed_terms.insert(fname.clone(), head.ret);
+            } else {
+                m.defined_globals.insert(fname.clone(), head.ret);
+            }
+        } else {
+            m.defined_fns.insert(fname.clone());
+        }
         fdecls.push((head, code, fname));
     }
 
     // Track `[init]` globals whose declaration itself is extern/empty so they still get an
     // exported global data symbol `@<world.c_name(decl)>`.
-    if !is_loader_unit {
-        for entry in &info.inits {
-            if entry.init_fn.is_some() && !m.defined_globals.contains_key(&entry.decl) {
-                let ty = world
-                    .nullary_types
-                    .get(&entry.decl)
-                    .copied()
-                    .unwrap_or(Ty::Object);
-                m.defined_globals.insert(entry.decl.clone(), ty);
-            }
+    for entry in &info.inits {
+        if entry.init_fn.is_some() && !m.defined_globals.contains_key(&entry.decl) {
+            let ty = world
+                .nullary_types
+                .get(&entry.decl)
+                .copied()
+                .unwrap_or(Ty::Object);
+            m.defined_globals.insert(entry.decl.clone(), ty);
         }
     }
 
     let mut body_out = String::with_capacity(16 * 1024);
     let mut defined_c_syms: FxHashSet<String> = FxHashSet::default();
 
-    // Emit exported global data symbols for all non-closed nullary decls and `[init]` targets.
-    let mut sorted_globals: Vec<(&String, &Ty)> = m.defined_globals.iter().collect();
+    // Emit statically initialized exported pointers for non-closed simple ground declarations
+    // (`EmitC.lean:315-316`: `LEAN_EXPORT const lean_object* l_foo = (const lean_object*)&l_foo_value;`).
+    for (cname, gsym) in &ground_exports {
+        if defined_c_syms.insert(cname.clone()) {
+            let _ = writeln!(body_out, "@{cname} = constant ptr {gsym}, align 8");
+        }
+    }
+
+    // Emit exported global data symbols for all remaining non-closed nullary decls and `[init]` targets.
+    let mut sorted_globals: Vec<(&ExeName, &Ty)> = m.defined_globals.iter().collect();
     sorted_globals.sort_by(|a, b| a.0.cmp(b.0));
     for (gname, gty) in sorted_globals {
         let cname = world.c_name(gname);
@@ -1668,50 +1498,30 @@ fn emit_exe_module_part(
     }
 
     // Emit once-cells + value slots for local closed terms (`EmitC.lean:481`).
-    let mut sorted_closed: Vec<(&String, &Ty)> = m.local_closed_terms.iter().collect();
+    let mut sorted_closed: Vec<(&ExeName, &Ty)> = m.local_closed_terms.iter().collect();
     sorted_closed.sort_by(|a, b| a.0.cmp(b.0));
-    let closed_link = if is_split { "" } else { "internal " };
     for (cname, cty) in sorted_closed {
-        let mang = mangle(cname);
+        let mang = cname.mangle("");
         let ct = c_abi_ty(cty);
-        let ret_decl = c_abi_ret_ty(cty);
         let align = c_abi_align(cty);
         let init_lit = match cty {
             Ty::Float | Ty::Float32 => "0.0",
             _ => "0",
         };
-        if external_closed_terms.contains_key(cname) {
-            let _ = writeln!(body_out, "@closed.{mang}.once = external global {{ i32, i32 }}, align 4");
-            let _ = writeln!(body_out, "@closed.{mang}.val = external global {ct}, align {align}");
-            let _ = writeln!(body_out, "declare {ret_decl} @closed.{mang}.init()");
-        } else {
-            let _ = writeln!(
-                body_out,
-                "@closed.{mang}.once = {closed_link}global {{ i32, i32 }} zeroinitializer, align 4"
-            );
-            let _ = writeln!(body_out, "@closed.{mang}.val = {closed_link}global {ct} {init_lit}, align {align}");
-        }
+        let _ = writeln!(
+            body_out,
+            "@closed.{mang}.once = internal global {{ i32, i32 }} zeroinitializer, align 4"
+        );
+        let _ = writeln!(body_out, "@closed.{mang}.val = internal global {ct} {init_lit}, align {align}");
     }
 
-    // Collect intra-module references among 0-arg declarations and helpers for topological init order.
-    let mut decl_refs: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    for (_, code, fname) in &fdecls {
-        let mut refs = Vec::new();
-        collect_block_callees(&code.body, &callees.names, &mut refs);
-        for jp in &code.jps {
-            collect_block_callees(&jp.body, &callees.names, &mut refs);
-        }
-        decl_refs.insert(fname.clone(), refs);
-    }
-
-    let mut zero_arg_inits: Vec<(String, Ty)> = Vec::new();
     for (head, code, fname) in &fdecls {
         let nparams = head.params.len();
         let mut f = ExeFun {
             m: &mut m,
+            me_name: fname,
             callees: &callees.names,
             code,
-            me_name: fname.clone(),
             nparams,
             out: String::from("start:\n"),
             tmp: 0,
@@ -1729,10 +1539,7 @@ fn emit_exe_module_part(
         let wide_tail = f.wide_tail;
 
         let sym = if nparams == 0 {
-            if !m.local_closed_terms.contains_key(fname) {
-                zero_arg_inits.push((fname.clone(), head.ret));
-            }
-            format!("@initval_{}", mangle(fname))
+            format!("@initval_{}", fname.mangle(""))
         } else {
             fn_sym(fname)
         };
@@ -1762,14 +1569,11 @@ fn emit_exe_module_part(
         body_out.push_str("}\n");
 
         // For local closed terms, emit the `ccc` init thunk `@closed.<m>.init`.
-        if nparams == 0
-            && m.local_closed_terms.contains_key(fname)
-            && !external_closed_terms.contains_key(fname)
-        {
-            let mang = mangle(fname);
+        if nparams == 0 && m.local_closed_terms.contains_key(fname) {
+            let mang = fname.mangle("");
             let ct = c_abi_ty(&head.ret);
             let ret_decl = c_abi_ret_ty(&head.ret);
-            let _ = writeln!(body_out, "define {closed_link}{ret_decl} @closed.{mang}.init() uwtable {{");
+            let _ = writeln!(body_out, "define internal {ret_decl} @closed.{mang}.init() uwtable {{");
             let _ = writeln!(body_out, "  %r = call i64 {sym}()");
             match head.ret {
                 Ty::U8 | Ty::U16 | Ty::U32 => {
@@ -1858,9 +1662,9 @@ fn emit_exe_module_part(
         } else if let Some(sig) = world.c_externs.get(&callee).cloned() {
             let mut f = ExeFun {
                 m: &mut m,
+                me_name: &callee,
                 callees: &[],
                 code: &empty_code,
-                me_name: callee.clone(),
                 nparams: arity,
                 out: String::new(),
                 tmp: 0,
@@ -1896,340 +1700,364 @@ fn emit_exe_module_part(
         }
     }
 
-    // Map of non-closed 0-arg declarations for unified topological initialization with `[init]` hooks.
-    let zero_set: FxHashMap<String, Ty> = zero_arg_inits.iter().cloned().collect();
-
-    // Emit exact `EmitC.lean:988-1100` module initializer(s) only in the main unit.
-    let mut declared_imp_inits: BTreeSet<String> = BTreeSet::new();
-    let is_lean_mod = info.module_name == "Lean" || info.module_name.starts_with("Lean.");
-    if !is_loader_unit {
-        let emit_init_ok_return = |out: &mut String| {
-            let _ = writeln!(out, "ret_ok:");
-            let _ = writeln!(out, "  %okp = call noalias ptr @lean_alloc_small_object_core(i32 16)");
-            let hdr = 1u64 | (16u64 << 32) | (1u64 << 48); // rc=1, cs_sz=16, other=1, tag=0
-            let _ = writeln!(out, "  store i64 {hdr}, ptr %okp, align 8");
-            let _ = writeln!(out, "  %ok0 = getelementptr i8, ptr %okp, i64 {}", layout::ctor_word(0));
-            let _ = writeln!(out, "  store i64 1, ptr %ok0");
-            let _ = writeln!(out, "  %ok = ptrtoint ptr %okp to i64");
-            let _ = writeln!(out, "  ret i64 %ok\n}}");
-        };
-
-        let mut emit_phase_init = |phase: InitPhase, body_out: &mut String| {
-            let init_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), phase);
-            let phase_tag = match phase {
-                InitPhase::All => "all",
-                InitPhase::Runtime => "rt",
-                InitPhase::Comptime => "ct",
-            };
-            let guard_sym = format!("@_G_{phase_tag}_{}", mangle(&info.module_name));
-            let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
-            let _ = writeln!(body_out, "define i64 {init_sym}(i8 zeroext %builtin) uwtable {{");
-            let _ = writeln!(body_out, "entry:");
-            let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
-            let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
-            let _ = writeln!(body_out, "  br i1 %is_done, label %ret_ok, label %run");
-            let _ = writeln!(body_out, "run:");
-            let _ = writeln!(body_out, "  store i8 1, ptr {guard_sym}");
-
-            // Runtime / Lean initialization (`EmitC.lean:1027-1035`).
-            if phase != InitPhase::Comptime {
-                if info.uses_lean_pkg && !is_lean_mod {
-                    let _ = writeln!(body_out, "  call void @lean_initialize()");
-                } else {
-                    let _ = writeln!(body_out, "  call void @lean_initialize_runtime_module()");
-                }
-            }
-
-            let mut step = 0usize;
-            for imp in &info.imports {
-                if phase != InitPhase::All && imp.is_meta != (phase == InitPhase::Comptime) {
-                    continue;
-                }
-                let imp_is_mod = world.module_is_module.get(&imp.module).copied().unwrap_or(false);
-                let imp_phase = if !imp_is_mod || phase == InitPhase::All {
-                    InitPhase::All
-                } else if imp.is_meta {
-                    InitPhase::Runtime
-                } else {
-                    phase
-                };
-                let imp_fn = init_fn_sym(&imp.module, imp.pkg.as_deref(), imp_phase);
-                declared_imp_inits.insert(imp_fn.clone());
-                let ok_lbl = format!("imp_ok_{step}");
-                let err_lbl = format!("imp_err_{step}");
-                let _ = writeln!(body_out, "  %ir{step} = call i64 {imp_fn}(i8 zeroext %builtin)");
-                let _ = writeln!(body_out, "  %ip{step} = inttoptr i64 %ir{step} to ptr");
-                let _ = writeln!(
-                    body_out,
-                    "  %itp{step} = getelementptr i8, ptr %ip{step}, i64 {}",
-                    layout::TAG
-                );
-                let _ = writeln!(body_out, "  %it{step} = load i8, ptr %itp{step}");
-                let _ = writeln!(body_out, "  %iok{step} = icmp eq i8 %it{step}, 0");
-                let _ = writeln!(body_out, "  br i1 %iok{step}, label %{ok_lbl}, label %{err_lbl}");
-                let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %ir{step}");
-                let _ = writeln!(body_out, "{ok_lbl}:\n  call void @lean_dec(i64 %ir{step})");
-                step += 1;
-            }
-
-            let in_phase = |name: &str| -> bool {
-                phase == InitPhase::All
-                    || (phase == InitPhase::Comptime) == info.meta_decls.contains(name)
-            };
-            let is_builtin_phase = phase != InitPhase::Comptime;
-
-            enum InitOp<'a> {
-                Zero(&'a str, Ty),
-                Hook(usize),
-            }
-            let mut init_by_decl: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-            for (ei, entry) in info.inits.iter().enumerate() {
-                if in_phase(&entry.decl) && (!entry.is_builtin || is_builtin_phase) {
-                    init_by_decl.entry(entry.decl.as_str()).or_default().push(ei);
-                }
-            }
-            fn visit_init<'a>(
-                name: &'a str,
-                info: &'a ExeModuleInfo<'_>,
-                decl_refs: &'a FxHashMap<String, Vec<String>>,
-                zero_set: &'a FxHashMap<String, Ty>,
-                init_by_decl: &FxHashMap<&'a str, Vec<usize>>,
-                init_target_names: &FxHashSet<&str>,
-                in_phase: &impl Fn(&str) -> bool,
-                visited: &mut FxHashSet<&'a str>,
-                ops: &mut Vec<InitOp<'a>>,
-            ) {
-                if !visited.insert(name) {
-                    return;
-                }
-                if let Some(refs) = decl_refs.get(name) {
-                    for r in refs {
-                        if decl_refs.contains_key(r) || init_by_decl.contains_key(r.as_str()) {
-                            visit_init(
-                                r.as_str(),
-                                info,
-                                decl_refs,
-                                zero_set,
-                                init_by_decl,
-                                init_target_names,
-                                in_phase,
-                                visited,
-                                ops,
-                            );
+    // Record static local callee edges for every declaration in this module so module
+    // initialization can initialize pure non-closed nullary globals (such as compiler-generated
+    // `___boxed__const__N` constants) before any init hook or other global that references them.
+    fn collect_block_callees(blk: &Block, callees: &[ExeName], out: &mut Vec<ExeName>) {
+        for ins in &blk.instrs {
+            if let Instr::VDecl(_, _, expr) = ins {
+                match expr {
+                    Expr::Fap(k, _) | Expr::Pap(k, _) => {
+                        if let Some(name) = callees.get(*k as usize) {
+                            out.push(name.clone());
                         }
                     }
-                }
-                if let Some(eis) = init_by_decl.get(name) {
-                    for &ei in eis {
-                        if let Some(init_fn) = info.inits[ei].init_fn.as_deref()
-                            && let Some(refs) = decl_refs.get(init_fn)
-                        {
-                            for r in refs {
-                                if decl_refs.contains_key(r) || init_by_decl.contains_key(r.as_str()) {
-                                    visit_init(
-                                        r.as_str(),
-                                        info,
-                                        decl_refs,
-                                        zero_set,
-                                        init_by_decl,
-                                        init_target_names,
-                                        in_phase,
-                                        visited,
-                                        ops,
-                                    );
-                                }
-                            }
-                        }
-                        ops.push(InitOp::Hook(ei));
-                    }
-                } else if let Some((k, &ty)) = zero_set.get_key_value(name) {
-                    if !init_target_names.contains(name) && in_phase(name) {
-                        ops.push(InitOp::Zero(k.as_str(), ty));
-                    }
+                    _ => {}
                 }
             }
-
-            let mut visited: FxHashSet<&str> = FxHashSet::default();
-            let mut ops: Vec<InitOp<'_>> = Vec::new();
-            for entry in &info.inits {
-                if in_phase(&entry.decl) && (!entry.is_builtin || is_builtin_phase) {
-                    visit_init(
-                        entry.decl.as_str(),
-                        info,
-                        &decl_refs,
-                        &zero_set,
-                        &init_by_decl,
-                        &init_target_names,
-                        &in_phase,
-                        &mut visited,
-                        &mut ops,
-                    );
-                }
-            }
-            for (gname, _) in &zero_arg_inits {
-                if !init_target_names.contains(gname.as_str()) && in_phase(gname) {
-                    visit_init(
-                        gname.as_str(),
-                        info,
-                        &decl_refs,
-                        &zero_set,
-                        &init_by_decl,
-                        &init_target_names,
-                        &in_phase,
-                        &mut visited,
-                        &mut ops,
-                    );
-                }
-            }
-
-            for op in ops {
-                match op {
-                    InitOp::Zero(gname, ret_ty) => {
-                        let val_fn = format!("@initval_{}", mangle(gname));
-                        let g = public_c_sym(world, gname);
-                        let _ = writeln!(body_out, "  %zv{step} = call i64 {val_fn}()");
-                        if ret_ty.is_obj() {
-                            let _ = writeln!(body_out, "  call void @lean_mark_persistent(i64 %zv{step})");
-                        }
-                        emit_store_c_abi(body_out, step, &format!("%zv{step}"), &ret_ty, &g);
-                        step += 1;
-                    }
-                    InitOp::Hook(ei) => {
-                        let entry = &info.inits[ei];
-                        let target_fn = entry.init_fn.as_deref().unwrap_or(entry.decl.as_str());
-                        let call_expr = if let Some(sig) = m.world.c_externs.get(target_fn) {
-                            let c_sym = match &sig.kind {
-                                ExternEntryKind::Standard(s) => s.clone(),
-                                _ => m.world.c_name(target_fn),
-                            };
-                            m.declare_c(&c_sym, &format!("declare i64 @{c_sym}()"));
-                            format!("call i64 @{c_sym}()")
-                        } else if m.world.is_stock_core_decl(target_fn) {
-                            let c_sym = m.world.c_name(target_fn);
-                            m.declare_c(&c_sym, &format!("declare i64 @{c_sym}()"));
-                            format!("call i64 @{c_sym}()")
-                        } else {
-                            if !m.defined_fns.contains(target_fn) {
-                                m.extern_fn_decls.insert((target_fn.to_owned(), 1));
-                            }
-                            format!("call i64 {}(i64 1)", fn_sym(target_fn))
-                        };
-                        let ok_lbl = format!("init_ok_{step}");
-                        let err_lbl = format!("init_err_{step}");
-                        let _ = writeln!(body_out, "  %xr{step} = {call_expr}");
-                        let _ = writeln!(body_out, "  %xp{step} = inttoptr i64 %xr{step} to ptr");
-                        let _ = writeln!(
-                            body_out,
-                            "  %xtp{step} = getelementptr i8, ptr %xp{step}, i64 {}",
-                            layout::TAG
-                        );
-                        let _ = writeln!(body_out, "  %xt{step} = load i8, ptr %xtp{step}");
-                        let _ = writeln!(body_out, "  %xok{step} = icmp eq i8 %xt{step}, 0");
-                        let _ = writeln!(body_out, "  br i1 %xok{step}, label %{ok_lbl}, label %{err_lbl}");
-                        let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %xr{step}");
-                        let _ = writeln!(body_out, "{ok_lbl}:");
-                        if entry.init_fn.is_some() {
-                            let gty = m
-                                .defined_globals
-                                .get(&entry.decl)
-                                .copied()
-                                .unwrap_or(Ty::Object);
-                            let g = public_c_sym(world, &entry.decl);
-                            let _ = writeln!(
-                                body_out,
-                                "  %xfp{step} = getelementptr i8, ptr %xp{step}, i64 {}",
-                                layout::ctor_word(0)
-                            );
-                            let _ = writeln!(body_out, "  %xv{step} = load i64, ptr %xfp{step}");
-                            if gty.is_obj() {
-                                let _ = writeln!(body_out, "  call void @lean_mark_persistent(i64 %xv{step})");
-                                emit_store_c_abi(body_out, step, &format!("%xv{step}"), &gty, &g);
-                            } else {
-                                let uv = emit_unbox_init_value(body_out, step, &format!("%xv{step}"), &gty);
-                                emit_store_c_abi(body_out, step, &uv, &gty, &g);
-                            }
-                        }
-                        let _ = writeln!(body_out, "  call void @lean_dec(i64 %xr{step})");
-                        step += 1;
-                    }
-                }
-            }
-
-            let _ = writeln!(body_out, "  br label %ret_ok");
-            emit_init_ok_return(body_out);
-        };
-
-        if info.is_module {
-            emit_phase_init(InitPhase::Runtime, &mut body_out);
-            emit_phase_init(InitPhase::Comptime, &mut body_out);
-            let all_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::All);
-            let rt_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::Runtime);
-            let ct_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::Comptime);
-            let guard_sym = format!("@_G_all_{}", mangle(&info.module_name));
-            let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
-            let _ = writeln!(body_out, "define i64 {all_sym}(i8 zeroext %builtin) uwtable {{");
-            let _ = writeln!(body_out, "entry:");
-            let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
-            let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
-            let _ = writeln!(body_out, "  br i1 %is_done, label %ret_ok, label %run");
-            let _ = writeln!(body_out, "run:");
-            let _ = writeln!(body_out, "  store i8 1, ptr {guard_sym}");
-            let mut step = 0usize;
-            for imp in &info.imports {
-                let imp_fn = init_fn_sym(&imp.module, imp.pkg.as_deref(), InitPhase::All);
-                declared_imp_inits.insert(imp_fn.clone());
-                let ok_lbl = format!("limp_ok_{step}");
-                let err_lbl = format!("limp_err_{step}");
-                let _ = writeln!(body_out, "  %lir{step} = call i64 {imp_fn}(i8 zeroext %builtin)");
-                let _ = writeln!(body_out, "  %lip{step} = inttoptr i64 %lir{step} to ptr");
-                let _ = writeln!(
-                    body_out,
-                    "  %litp{step} = getelementptr i8, ptr %lip{step}, i64 {}",
-                    layout::TAG
-                );
-                let _ = writeln!(body_out, "  %lit{step} = load i8, ptr %litp{step}");
-                let _ = writeln!(body_out, "  %liok{step} = icmp eq i8 %lit{step}, 0");
-                let _ = writeln!(body_out, "  br i1 %liok{step}, label %{ok_lbl}, label %{err_lbl}");
-                let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %lir{step}");
-                let _ = writeln!(body_out, "{ok_lbl}:\n  call void @lean_dec(i64 %lir{step})");
-                step += 1;
-            }
-            for phase_fn in [&rt_sym, &ct_sym] {
-                let ok_lbl = format!("lph_ok_{step}");
-                let err_lbl = format!("lph_err_{step}");
-                let _ = writeln!(body_out, "  %lpr{step} = call i64 {phase_fn}(i8 zeroext %builtin)");
-                let _ = writeln!(body_out, "  %lpp{step} = inttoptr i64 %lpr{step} to ptr");
-                let _ = writeln!(
-                    body_out,
-                    "  %lptp{step} = getelementptr i8, ptr %lpp{step}, i64 {}",
-                    layout::TAG
-                );
-                let _ = writeln!(body_out, "  %lpt{step} = load i8, ptr %lptp{step}");
-                let _ = writeln!(body_out, "  %lpok{step} = icmp eq i8 %lpt{step}, 0");
-                let _ = writeln!(body_out, "  br i1 %lpok{step}, label %{ok_lbl}, label %{err_lbl}");
-                let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %lpr{step}");
-                let _ = writeln!(body_out, "{ok_lbl}:\n  call void @lean_dec(i64 %lpr{step})");
-                step += 1;
-            }
-            let _ = writeln!(body_out, "  br label %ret_ok");
-            emit_init_ok_return(&mut body_out);
-        } else {
-            emit_phase_init(InitPhase::All, &mut body_out);
         }
+        if let Term::Case(_, _, _, alts) = &*blk.term {
+            for (_, _, sub) in alts {
+                collect_block_callees(sub, callees, out);
+            }
+        }
+    }
+    let mut local_deps: FxHashMap<ExeName, Vec<ExeName>> = FxHashMap::default();
+    let mut local_decl_set: FxHashSet<ExeName> = FxHashSet::default();
+    for (_, _, fname) in &fdecls {
+        local_decl_set.insert(fname.clone());
+    }
+    for (_, code, fname) in &fdecls {
+        let mut deps = Vec::new();
+        collect_block_callees(&code.body, &callees.names, &mut deps);
+        for jp in &code.jps {
+            collect_block_callees(&jp.body, &callees.names, &mut deps);
+        }
+        deps.retain(|d| local_decl_set.contains(d));
+        local_deps.insert(fname.clone(), deps);
+    }
+    let init_target_set: FxHashSet<ExeName> = info
+        .inits
+        .iter()
+        .filter(|e| e.init_fn.is_some())
+        .map(|e| e.decl.clone())
+        .collect();
+
+    // Emit exact `EmitC.lean:987-1095` module initializer(s).
+    let mut declared_imp_inits: BTreeSet<String> = BTreeSet::new();
+    let is_lean_mod = info.module_name.is_in_namespace("Lean");
+    let emit_init_ok_return = |out: &mut String| {
+        let _ = writeln!(out, "ret_ok:");
+        let _ = writeln!(out, "  %okp = call noalias ptr @lean_alloc_small_object_core(i32 16)");
+        let hdr = 1u64 | (16u64 << 32) | (1u64 << 48); // rc=1, cs_sz=16, other=1, tag=0
+        let _ = writeln!(out, "  store i64 {hdr}, ptr %okp, align 8");
+        let _ = writeln!(out, "  %ok0 = getelementptr i8, ptr %okp, i64 {}", layout::ctor_word(0));
+        let _ = writeln!(out, "  store i64 1, ptr %ok0");
+        let _ = writeln!(out, "  %ok = ptrtoint ptr %okp to i64");
+        let _ = writeln!(out, "  ret i64 %ok\n}}");
+    };
+
+    let mut emit_phase_init = |phase: InitPhase, body_out: &mut String| {
+        let init_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), phase);
+        let phase_tag = match phase {
+            InitPhase::All => "all",
+            InitPhase::Runtime => "rt",
+            InitPhase::Comptime => "ct",
+        };
+        let guard_sym = format!("@_G_{phase_tag}_{}", info.module_name.mangle(""));
+        let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
+        let _ = writeln!(body_out, "define i64 {init_sym}(i8 zeroext %builtin) uwtable {{");
+        let _ = writeln!(body_out, "entry:");
+        let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
+        let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
+        let _ = writeln!(body_out, "  br i1 %is_done, label %ret_ok, label %run");
+        let _ = writeln!(body_out, "run:");
+        let _ = writeln!(body_out, "  store i8 1, ptr {guard_sym}");
+
+        // Runtime / Lean initialization (`EmitC.lean:1027-1035`).
+        if phase != InitPhase::Comptime {
+            if info.uses_lean_pkg && !is_lean_mod {
+                let _ = writeln!(body_out, "  call void @lean_initialize()");
+            } else {
+                let _ = writeln!(body_out, "  call void @lean_initialize_runtime_module()");
+            }
+        }
+
+        let mut step = 0usize;
+        for imp in &info.imports {
+            if phase != InitPhase::All && imp.is_meta != (phase == InitPhase::Comptime) {
+                continue;
+            }
+            let imp_is_mod = world.module_is_module.get(&imp.module).copied().unwrap_or(false);
+            let imp_phase = if !imp_is_mod || phase == InitPhase::All {
+                InitPhase::All
+            } else if imp.is_meta {
+                InitPhase::Runtime
+            } else {
+                phase
+            };
+            let imp_fn = init_fn_sym(&imp.module, imp.pkg.as_deref(), imp_phase);
+            declared_imp_inits.insert(imp_fn.clone());
+            let ok_lbl = format!("imp_ok_{step}");
+            let err_lbl = format!("imp_err_{step}");
+            let _ = writeln!(body_out, "  %ir{step} = call i64 {imp_fn}(i8 zeroext %builtin)");
+            let _ = writeln!(body_out, "  %ip{step} = inttoptr i64 %ir{step} to ptr");
+            let _ = writeln!(
+                body_out,
+                "  %itp{step} = getelementptr i8, ptr %ip{step}, i64 {}",
+                layout::TAG
+            );
+            let _ = writeln!(body_out, "  %it{step} = load i8, ptr %itp{step}");
+            let _ = writeln!(body_out, "  %iok{step} = icmp eq i8 %it{step}, 0");
+            let _ = writeln!(body_out, "  br i1 %iok{step}, label %{ok_lbl}, label %{err_lbl}");
+            let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %ir{step}");
+            let _ = writeln!(body_out, "{ok_lbl}:\n  call void @lean_dec(i64 %ir{step})");
+            step += 1;
+        }
+
+        let is_builtin = phase != InitPhase::Comptime;
+        let emit_io_init_call = |target_fn: &ExeName, m: &mut ModuleEmitter<'_>| -> String {
+            if let Some(sig) = m.world.c_externs.get(target_fn) {
+                let c_sym = match &sig.kind {
+                    ExternEntryKind::Standard(s) => s.clone(),
+                    _ => m.world.c_name(target_fn),
+                };
+                m.declare_c(&c_sym, &format!("declare i64 @{c_sym}()"));
+                format!("call i64 @{c_sym}()")
+            } else if m.world.is_stock_core_decl(target_fn) {
+                let c_sym = m.world.c_name(target_fn);
+                m.declare_c(&c_sym, &format!("declare i64 @{c_sym}()"));
+                format!("call i64 @{c_sym}()")
+            } else {
+                if !m.defined_fns.contains(target_fn) {
+                    m.extern_fn_decls.insert((target_fn.clone(), 1));
+                }
+                format!("call i64 {}(i64 1)", fn_sym(target_fn))
+            }
+        };
+
+        // Emit `[builtin_init]` / `[init]` hooks in exact source order (`info.inits`, merged from
+        // `preserveOrder := true` `builtinInitAttr`/`regularInitAttr` via `declRangeExt`). Before
+        // running each hook (and for any remaining pure non-closed nullary global), DFS-initialize
+        // any pure non-closed nullary globals reachable from it so alphabetically-sorted
+        // `declMapExt` entries (e.g. `___boxed__const__1`) are always initialized before use.
+        let mut visited_pure: FxHashSet<ExeName> = FxHashSet::default();
+        let mut emitted_pure: FxHashSet<ExeName> = FxHashSet::default();
+        #[allow(clippy::too_many_arguments)]
+        fn visit_pure_globals(
+            name: &ExeName,
+            phase: InitPhase,
+            info: &ExeModuleInfo<'_>,
+            world: &ExeWorld,
+            m: &ModuleEmitter<'_>,
+            init_target_set: &FxHashSet<ExeName>,
+            local_deps: &FxHashMap<ExeName, Vec<ExeName>>,
+            visited: &mut FxHashSet<ExeName>,
+            emitted: &mut FxHashSet<ExeName>,
+            step: &mut usize,
+            body_out: &mut String,
+        ) {
+            if !visited.insert(name.clone()) {
+                return;
+            }
+            if let Some(deps) = local_deps.get(name) {
+                for dep in deps {
+                    visit_pure_globals(
+                        dep,
+                        phase,
+                        info,
+                        world,
+                        m,
+                        init_target_set,
+                        local_deps,
+                        visited,
+                        emitted,
+                        step,
+                        body_out,
+                    );
+                }
+            }
+            if phase != InitPhase::All && (phase == InitPhase::Comptime) != info.meta_decls.contains(name) {
+                return;
+            }
+            if init_target_set.contains(name)
+                || m.local_closed_terms.contains_key(name)
+                || m.static_ground.contains_key(name)
+            {
+                return;
+            }
+            let Some(&ret_ty) = m.defined_globals.get(name) else {
+                return;
+            };
+            if !emitted.insert(name.clone()) {
+                return;
+            }
+            let val_fn = format!("@initval_{}", name.mangle(""));
+            let g = public_c_sym(world, name);
+            let s = *step;
+            let _ = writeln!(body_out, "  %zv{s} = call i64 {val_fn}()");
+            if ret_ty.is_obj() {
+                let _ = writeln!(body_out, "  call void @lean_mark_persistent(i64 %zv{s})");
+            }
+            emit_store_c_abi(body_out, s, &format!("%zv{s}"), &ret_ty, &g);
+            *step += 1;
+        }
+
+        let mut emitted_inits: FxHashSet<&ExeName> = FxHashSet::default();
+        for entry in &info.inits {
+            if entry.is_builtin && !is_builtin {
+                continue;
+            }
+            if phase != InitPhase::All
+                && (phase == InitPhase::Comptime) != info.meta_decls.contains(&entry.decl)
+            {
+                continue;
+            }
+            if !emitted_inits.insert(&entry.decl) {
+                continue;
+            }
+            let target_fn = entry.init_fn.as_ref().unwrap_or(&entry.decl);
+            visit_pure_globals(
+                target_fn,
+                phase,
+                info,
+                world,
+                &m,
+                &init_target_set,
+                &local_deps,
+                &mut visited_pure,
+                &mut emitted_pure,
+                &mut step,
+                body_out,
+            );
+            let call_expr = emit_io_init_call(target_fn, &mut m);
+            let ok_lbl = format!("init_ok_{step}");
+            let err_lbl = format!("init_err_{step}");
+            let _ = writeln!(body_out, "  %xr{step} = {call_expr}");
+            let _ = writeln!(body_out, "  %xp{step} = inttoptr i64 %xr{step} to ptr");
+            let _ = writeln!(
+                body_out,
+                "  %xtp{step} = getelementptr i8, ptr %xp{step}, i64 {}",
+                layout::TAG
+            );
+            let _ = writeln!(body_out, "  %xt{step} = load i8, ptr %xtp{step}");
+            let _ = writeln!(body_out, "  %xok{step} = icmp eq i8 %xt{step}, 0");
+            let _ = writeln!(body_out, "  br i1 %xok{step}, label %{ok_lbl}, label %{err_lbl}");
+            let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %xr{step}");
+            let _ = writeln!(body_out, "{ok_lbl}:");
+            if entry.init_fn.is_some() {
+                let gty = m.defined_globals.get(&entry.decl).copied().unwrap_or(Ty::Object);
+                let g = public_c_sym(world, &entry.decl);
+                let _ = writeln!(
+                    body_out,
+                    "  %xfp{step} = getelementptr i8, ptr %xp{step}, i64 {}",
+                    layout::ctor_word(0)
+                );
+                let _ = writeln!(body_out, "  %xv{step} = load i64, ptr %xfp{step}");
+                if gty.is_obj() {
+                    let _ = writeln!(body_out, "  call void @lean_mark_persistent(i64 %xv{step})");
+                    emit_store_c_abi(body_out, step, &format!("%xv{step}"), &gty, &g);
+                } else {
+                    let uv = emit_unbox_init_value(body_out, step, &format!("%xv{step}"), &gty);
+                    emit_store_c_abi(body_out, step, &uv, &gty, &g);
+                }
+            }
+            let _ = writeln!(body_out, "  call void @lean_dec(i64 %xr{step})");
+            step += 1;
+        }
+
+        // Initialize any remaining pure non-closed nullary globals in topological dependency order.
+        for (dname, is_nullary, _) in &ordered_decls {
+            if *is_nullary {
+                visit_pure_globals(
+                    dname,
+                    phase,
+                    info,
+                    world,
+                    &m,
+                    &init_target_set,
+                    &local_deps,
+                    &mut visited_pure,
+                    &mut emitted_pure,
+                    &mut step,
+                    body_out,
+                );
+            }
+        }
+
+        let _ = writeln!(body_out, "  br label %ret_ok");
+        emit_init_ok_return(body_out);
+    };
+
+    if info.is_module {
+        emit_phase_init(InitPhase::Runtime, &mut body_out);
+        emit_phase_init(InitPhase::Comptime, &mut body_out);
+        let all_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::All);
+        let rt_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::Runtime);
+        let ct_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::Comptime);
+        let guard_sym = format!("@_G_all_{}", info.module_name.mangle(""));
+        let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
+        let _ = writeln!(body_out, "define i64 {all_sym}(i8 zeroext %builtin) uwtable {{");
+        let _ = writeln!(body_out, "entry:");
+        let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
+        let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
+        let _ = writeln!(body_out, "  br i1 %is_done, label %ret_ok, label %run");
+        let _ = writeln!(body_out, "run:");
+        let _ = writeln!(body_out, "  store i8 1, ptr {guard_sym}");
+        let mut step = 0usize;
+        for imp in &info.imports {
+            let imp_fn = init_fn_sym(&imp.module, imp.pkg.as_deref(), InitPhase::All);
+            declared_imp_inits.insert(imp_fn.clone());
+            let ok_lbl = format!("limp_ok_{step}");
+            let err_lbl = format!("limp_err_{step}");
+            let _ = writeln!(body_out, "  %lir{step} = call i64 {imp_fn}(i8 zeroext %builtin)");
+            let _ = writeln!(body_out, "  %lip{step} = inttoptr i64 %lir{step} to ptr");
+            let _ = writeln!(
+                body_out,
+                "  %litp{step} = getelementptr i8, ptr %lip{step}, i64 {}",
+                layout::TAG
+            );
+            let _ = writeln!(body_out, "  %lit{step} = load i8, ptr %litp{step}");
+            let _ = writeln!(body_out, "  %liok{step} = icmp eq i8 %lit{step}, 0");
+            let _ = writeln!(body_out, "  br i1 %liok{step}, label %{ok_lbl}, label %{err_lbl}");
+            let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %lir{step}");
+            let _ = writeln!(body_out, "{ok_lbl}:\n  call void @lean_dec(i64 %lir{step})");
+            step += 1;
+        }
+        for phase_fn in [&rt_sym, &ct_sym] {
+            let ok_lbl = format!("lph_ok_{step}");
+            let err_lbl = format!("lph_err_{step}");
+            let _ = writeln!(body_out, "  %lpr{step} = call i64 {phase_fn}(i8 zeroext %builtin)");
+            let _ = writeln!(body_out, "  %lpp{step} = inttoptr i64 %lpr{step} to ptr");
+            let _ = writeln!(
+                body_out,
+                "  %lptp{step} = getelementptr i8, ptr %lpp{step}, i64 {}",
+                layout::TAG
+            );
+            let _ = writeln!(body_out, "  %lpt{step} = load i8, ptr %lptp{step}");
+            let _ = writeln!(body_out, "  %lpok{step} = icmp eq i8 %lpt{step}, 0");
+            let _ = writeln!(body_out, "  br i1 %lpok{step}, label %{ok_lbl}, label %{err_lbl}");
+            let _ = writeln!(body_out, "{err_lbl}:\n  ret i64 %lpr{step}");
+            let _ = writeln!(body_out, "{ok_lbl}:\n  call void @lean_dec(i64 %lpr{step})");
+            step += 1;
+        }
+        let _ = writeln!(body_out, "  br label %ret_ok");
+        emit_init_ok_return(&mut body_out);
+    } else {
+        emit_phase_init(InitPhase::All, &mut body_out);
     }
 
     // Emit C `run_main` and `int main(int argc, char **argv)` matching stock `EmitC.lean:1098-1155`.
-    if !is_loader_unit
-        && let Some((arity, ret_u32)) = info.main_info
-    {
+    if let Some((arity, ret_u32)) = info.main_info {
         let root_init_phase = if info.is_module {
             InitPhase::Runtime
         } else {
             InitPhase::All
         };
         let root_init = init_fn_sym(&info.module_name, info.pkg.as_deref(), root_init_phase);
-        let main_c = public_c_sym(world, "main");
-        if !m.defined_fns.contains("main") {
+        let main_name = ExeName::from_strs(&["main"]);
+        let main_c = public_c_sym(world, &main_name);
+        if !m.defined_fns.contains(&main_name) {
             m.extern_public_c_decls.insert(main_c.clone());
         }
         // `run_main(int argc, char **argv)`
@@ -2316,7 +2144,6 @@ fn emit_exe_module_part(
     // Assemble complete LLVM IR module (prelude + declarations + globals + functions).
     let mut out = String::with_capacity(body_out.len() + 8192);
     out.push_str(&exe_prelude());
-    out.push_str("@msg.unreach = private unnamed_addr constant [12 x i8] c\"unreachable\\00\"\n");
 
     // Imported module init declarations.
     for imp_fn in &declared_imp_inits {
@@ -2364,6 +2191,7 @@ fn emit_exe_module_part(
         "lean_cstr_to_nat",
         "lean_mk_string",
         "lean_internal_panic",
+        "lean_internal_panic_unreachable",
         "lean_internal_panic_out_of_memory",
         "lean_setup_args",
         "lean_initialize",
@@ -2412,11 +2240,8 @@ fn emit_exe_module_part(
             bytes_lit(&with_nul)
         );
     }
-    // External & local static simple ground closed terms (`SimpleGroundExpr.lean` / `EmitC.lean:309`).
-    for sym in &m.extern_ground_decls {
-        let _ = writeln!(out, "{sym} = external constant i8");
-    }
-    for (_, def) in &ground_defs {
+    // Local static simple ground declarations (`SimpleGroundExpr.lean` / `EmitC.lean:309`).
+    for def in &ground_defs {
         out.push_str(def);
         out.push('\n');
     }
@@ -2452,7 +2277,7 @@ fn emit_exe_module_part(
 #[derive(Clone)]
 enum GroundArg {
     Tagged(u64),
-    Sym { decl: Option<String>, sym: String },
+    Sym { decl: Option<ExeName>, sym: String },
 }
 
 impl GroundArg {
@@ -2493,7 +2318,7 @@ enum GroundObj {
     },
     NameChain(Vec<(String, u64)>),
     Pap {
-        callee: String,
+        callee: ExeName,
         arity: u16,
         fixed: Vec<GroundArg>,
     },
@@ -2528,7 +2353,7 @@ fn ground_arg_from_ir(arg: &Arg, vars: &FxHashMap<u32, GroundVal>) -> Option<Gro
     }
 }
 
-fn ground_name_hash(arg: &GroundArg, info: &FxHashMap<String, GroundInfo>) -> Option<u64> {
+fn ground_name_hash(arg: &GroundArg, info: &FxHashMap<ExeName, GroundInfo>) -> Option<u64> {
     match arg {
         GroundArg::Tagged(0) => Some(1723),
         GroundArg::Sym { decl: Some(d), .. } => match info.get(d)? {
@@ -2542,7 +2367,7 @@ fn ground_name_hash(arg: &GroundArg, info: &FxHashMap<String, GroundInfo>) -> Op
 fn ground_str_arg<'a>(
     arg: &Arg,
     vars: &FxHashMap<u32, GroundVal>,
-    info: &'a FxHashMap<String, GroundInfo>,
+    info: &'a FxHashMap<ExeName, GroundInfo>,
 ) -> Option<(String, &'a str)> {
     let GroundArg::Sym {
         decl: Some(d),
@@ -2557,14 +2382,14 @@ fn ground_str_arg<'a>(
     }
 }
 
-/// Detect whether a nullary closed-term body matches Lean 4.37's `SimpleGroundExpr` so it can be
+/// Detect whether a nullary declaration body matches Lean 4.37's `SimpleGroundExpr` so it can be
 /// emitted directly into `.rodata` without runtime allocation, heartbeats, or once-cell overhead.
 fn try_extract_ground(
     code: &Code,
-    callees: &[String],
+    callees: &[ExeName],
     world: &ExeWorld,
-    static_ground: &FxHashMap<String, String>,
-    ground_info: &FxHashMap<String, GroundInfo>,
+    static_ground: &FxHashMap<ExeName, String>,
+    ground_info: &FxHashMap<ExeName, GroundInfo>,
 ) -> Option<GroundObj> {
     if !code.jps.is_empty() {
         return None;
@@ -2723,11 +2548,7 @@ fn try_extract_ground(
                         _ => return None,
                     },
                     Expr::Fap(k, args) => {
-                        let raw_callee = callees.get(*k as usize)?;
-                        let callee = world
-                            .implemented_by
-                            .get(raw_callee)
-                            .unwrap_or(raw_callee);
+                        let callee = callees.get(*k as usize)?;
                         if args.is_empty() {
                             let sym = static_ground.get(callee)?;
                             if is_final {
@@ -2750,135 +2571,135 @@ fn try_extract_ground(
                             i += 1;
                             continue;
                         }
-                        match callee.as_str() {
-                            "Array.mkEmpty" | "Array.emptyWithCapacity" if args.len() == 2 => {
-                                let GroundArg::Tagged(cap) = ground_arg_from_ir(&args[1], &vars)?
-                                else {
-                                    return None;
-                                };
-                                if is_final {
-                                    return (cap == 0).then(|| GroundObj::Array(Vec::new()));
-                                }
-                                vars.insert(*v, GroundVal::Arr(Vec::new(), cap as usize));
-                                i += 1;
+                        if (callee.matches_strs(&["Array", "mkEmpty"])
+                            || callee.matches_strs(&["Array", "emptyWithCapacity"]))
+                            && args.len() == 2
+                        {
+                            let GroundArg::Tagged(cap) = ground_arg_from_ir(&args[1], &vars)?
+                            else {
+                                return None;
+                            };
+                            if is_final {
+                                return (cap == 0).then(|| GroundObj::Array(Vec::new()));
                             }
-                            "Array.push" if args.len() == 3 => {
-                                let Arg::Var(arr_v) = args[1] else {
+                            vars.insert(*v, GroundVal::Arr(Vec::new(), cap as usize));
+                            i += 1;
+                        } else if callee.matches_strs(&["Array", "push"]) && args.len() == 3 {
+                            let Arg::Var(arr_v) = args[1] else {
+                                return None;
+                            };
+                            let elem = ground_arg_from_ir(&args[2], &vars)?;
+                            let GroundVal::Arr(prev, rem) = vars.get(&arr_v)? else {
+                                return None;
+                            };
+                            let mut elems = prev.clone();
+                            elems.push(elem);
+                            let next_rem = rem.saturating_sub(1);
+                            if is_final {
+                                if *rem > 1 || 24 + 8 * elems.len() > u16::MAX as usize {
                                     return None;
-                                };
-                                let elem = ground_arg_from_ir(&args[2], &vars)?;
-                                let GroundVal::Arr(prev, rem) = vars.get(&arr_v)? else {
-                                    return None;
-                                };
-                                let mut elems = prev.clone();
-                                elems.push(elem);
-                                let next_rem = rem.saturating_sub(1);
-                                if is_final {
-                                    if *rem > 1 || 24 + 8 * elems.len() > u16::MAX as usize {
-                                        return None;
-                                    }
-                                    return Some(GroundObj::Array(elems));
                                 }
-                                vars.insert(*v, GroundVal::Arr(elems, next_rem));
-                                i += 1;
+                                return Some(GroundObj::Array(elems));
                             }
-                            "ByteArray.mk" if is_final && args.len() == 1 => {
-                                let Arg::Var(arr_v) = args[0] else {
-                                    return None;
-                                };
-                                let bytes: Vec<u8> = match vars.get(&arr_v)? {
-                                    GroundVal::Arr(elems, 0) => {
-                                        let mut out = Vec::with_capacity(elems.len());
-                                        for el in elems {
-                                            let GroundArg::Tagged(b) = el else {
-                                                return None;
-                                            };
-                                            out.push(u8::try_from(*b).ok()?);
-                                        }
-                                        out
+                            vars.insert(*v, GroundVal::Arr(elems, next_rem));
+                            i += 1;
+                        } else if callee.matches_strs(&["ByteArray", "mk"]) && is_final && args.len() == 1 {
+                            let Arg::Var(arr_v) = args[0] else {
+                                return None;
+                            };
+                            let bytes: Vec<u8> = match vars.get(&arr_v)? {
+                                GroundVal::Arr(elems, 0) => {
+                                    let mut out = Vec::with_capacity(elems.len());
+                                    for el in elems {
+                                        let GroundArg::Tagged(b) = el else {
+                                            return None;
+                                        };
+                                        out.push(u8::try_from(*b).ok()?);
                                     }
-                                    GroundVal::Arg(GroundArg::Sym {
-                                        decl: Some(d), ..
-                                    }) => match ground_info.get(d)? {
-                                        GroundInfo::ByteElems(bs) => bs.clone(),
-                                        _ => return None,
-                                    },
+                                    out
+                                }
+                                GroundVal::Arg(GroundArg::Sym {
+                                    decl: Some(d), ..
+                                }) => match ground_info.get(d)? {
+                                    GroundInfo::ByteElems(bs) => bs.clone(),
                                     _ => return None,
-                                };
-                                if 24 + bytes.len() > u16::MAX as usize {
-                                    return None;
-                                }
-                                return Some(GroundObj::ByteArray(bytes));
+                                },
+                                _ => return None,
+                            };
+                            if 24 + bytes.len() > u16::MAX as usize {
+                                return None;
                             }
-                            "Lean.Name.str._override" if is_final && args.len() == 2 => {
-                                let pre = ground_arg_from_ir(&args[0], &vars)?;
-                                let pre_h = ground_name_hash(&pre, ground_info)?;
-                                let (str_sym, s) = ground_str_arg(&args[1], &vars, ground_info)?;
-                                let h = lean_rt::name::mix_hash(
-                                    pre_h,
+                            return Some(GroundObj::ByteArray(bytes));
+                        } else if callee.matches_strs(&["Lean", "Name", "str", "_override"])
+                            && is_final
+                            && args.len() == 2
+                        {
+                            let pre = ground_arg_from_ir(&args[0], &vars)?;
+                            let pre_h = ground_name_hash(&pre, ground_info)?;
+                            let (str_sym, s) = ground_str_arg(&args[1], &vars, ground_info)?;
+                            let h = lean_rt::name::mix_hash(
+                                pre_h,
+                                lean_rt::name::string_hash(s.as_bytes()),
+                            );
+                            return Some(GroundObj::Ctor {
+                                cidx: 1,
+                                objs: vec![
+                                    pre,
+                                    GroundArg::Sym {
+                                        decl: None,
+                                        sym: str_sym,
+                                    },
+                                ],
+                                usizes: Vec::new(),
+                                scalars: h.to_le_bytes().to_vec(),
+                                name_hash: Some(h),
+                            });
+                        } else if callee.matches_strs(&["Lean", "Name", "num", "_override"])
+                            && is_final
+                            && args.len() == 2
+                        {
+                            let pre = ground_arg_from_ir(&args[0], &vars)?;
+                            let pre_h = ground_name_hash(&pre, ground_info)?;
+                            let GroundArg::Tagged(num) = ground_arg_from_ir(&args[1], &vars)?
+                            else {
+                                return None;
+                            };
+                            let h = lean_rt::name::mix_hash(pre_h, num);
+                            return Some(GroundObj::Ctor {
+                                cidx: 2,
+                                objs: vec![pre, GroundArg::Tagged(num)],
+                                usizes: Vec::new(),
+                                scalars: h.to_le_bytes().to_vec(),
+                                name_hash: Some(h),
+                            });
+                        } else if (callee.matches_strs(&["Lean", "Name", "mkStr1"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr2"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr3"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr4"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr5"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr6"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr7"])
+                            || callee.matches_strs(&["Lean", "Name", "mkStr8"]))
+                            && is_final
+                            && !args.is_empty()
+                        {
+                            let mut h = 1723u64;
+                            let mut segs = Vec::with_capacity(args.len());
+                            for a in args {
+                                let (str_sym, s) = ground_str_arg(a, &vars, ground_info)?;
+                                h = lean_rt::name::mix_hash(
+                                    h,
                                     lean_rt::name::string_hash(s.as_bytes()),
                                 );
-                                return Some(GroundObj::Ctor {
-                                    cidx: 1,
-                                    objs: vec![
-                                        pre,
-                                        GroundArg::Sym {
-                                            decl: None,
-                                            sym: str_sym,
-                                        },
-                                    ],
-                                    usizes: Vec::new(),
-                                    scalars: h.to_le_bytes().to_vec(),
-                                    name_hash: Some(h),
-                                });
+                                segs.push((str_sym, h));
                             }
-                            "Lean.Name.num._override" if is_final && args.len() == 2 => {
-                                let pre = ground_arg_from_ir(&args[0], &vars)?;
-                                let pre_h = ground_name_hash(&pre, ground_info)?;
-                                let GroundArg::Tagged(num) = ground_arg_from_ir(&args[1], &vars)?
-                                else {
-                                    return None;
-                                };
-                                let h = lean_rt::name::mix_hash(pre_h, num);
-                                return Some(GroundObj::Ctor {
-                                    cidx: 2,
-                                    objs: vec![pre, GroundArg::Tagged(num)],
-                                    usizes: Vec::new(),
-                                    scalars: h.to_le_bytes().to_vec(),
-                                    name_hash: Some(h),
-                                });
-                            }
-                            "Lean.Name.mkStr1"
-                            | "Lean.Name.mkStr2"
-                            | "Lean.Name.mkStr3"
-                            | "Lean.Name.mkStr4"
-                            | "Lean.Name.mkStr5"
-                            | "Lean.Name.mkStr6"
-                            | "Lean.Name.mkStr7"
-                            | "Lean.Name.mkStr8"
-                                if is_final && !args.is_empty() =>
-                            {
-                                let mut h = 1723u64;
-                                let mut segs = Vec::with_capacity(args.len());
-                                for a in args {
-                                    let (str_sym, s) = ground_str_arg(a, &vars, ground_info)?;
-                                    h = lean_rt::name::mix_hash(
-                                        h,
-                                        lean_rt::name::string_hash(s.as_bytes()),
-                                    );
-                                    segs.push((str_sym, h));
-                                }
-                                return Some(GroundObj::NameChain(segs));
-                            }
-                            _ => return None,
+                            return Some(GroundObj::NameChain(segs));
+                        } else {
+                            return None;
                         }
                     }
                     Expr::Pap(k, args) if is_final => {
-                        let raw_callee = callees.get(*k as usize)?;
-                        let callee = world
-                            .implemented_by
-                            .get(raw_callee)
-                            .unwrap_or(raw_callee);
+                        let callee = callees.get(*k as usize)?;
                         let arity = world.arities.get(callee).copied()?;
                         if arity <= args.len()
                             || arity > u16::MAX as usize
@@ -2949,13 +2770,13 @@ fn format_ground_ctor_def(
 }
 
 fn emit_ground_ir(
-    fname: &str,
+    fname: &ExeName,
     obj: GroundObj,
-    linkage: &str,
     m: &mut ModuleEmitter<'_>,
     aux_idx: &mut usize,
 ) -> (String, GroundInfo, Vec<String>) {
-    let sym = format!("@ground.{}", mangle(fname));
+    let linkage = "internal ";
+    let sym = format!("@ground.{}", fname.mangle(""));
     match obj {
         GroundObj::Ref { sym: target, info } => (target, info, Vec::new()),
         GroundObj::String(s) => {
@@ -3106,6 +2927,7 @@ declare void @lean_mark_persistent(i64)
 declare i64 @lean_cstr_to_nat(ptr)
 declare i64 @lean_mk_string(ptr)
 declare void @lean_internal_panic(ptr) noreturn
+declare void @lean_internal_panic_unreachable() noreturn
 declare void @lean_internal_panic_out_of_memory() noreturn
 declare ptr @lean_setup_args(i32, ptr)
 declare void @lean_initialize()
@@ -3257,10 +3079,12 @@ mod tests {
         let world = ExeWorld::default();
         let mut static_ground = FxHashMap::default();
         let mut ground_info = FxHashMap::default();
-        static_ground.insert("s1".to_owned(), "@ground.s1".to_owned());
-        ground_info.insert("s1".to_owned(), GroundInfo::String("Lean".to_owned()));
-        static_ground.insert("s2".to_owned(), "@ground.s2".to_owned());
-        ground_info.insert("s2".to_owned(), GroundInfo::String("Expr".to_owned()));
+        let s1 = ExeName::from_strs(&["s1"]);
+        let s2 = ExeName::from_strs(&["s2"]);
+        static_ground.insert(s1.clone(), "@ground.s1".to_owned());
+        ground_info.insert(s1.clone(), GroundInfo::String("Lean".to_owned()));
+        static_ground.insert(s2.clone(), "@ground.s2".to_owned());
+        ground_info.insert(s2.clone(), GroundInfo::String("Expr".to_owned()));
 
         let code = Code {
             params: Vec::new(),
@@ -3275,11 +3099,7 @@ mod tests {
                 term: Box::new(Term::Ret(Arg::Var(2))),
             },
         };
-        let callees = vec![
-            "s1".to_owned(),
-            "s2".to_owned(),
-            "Lean.Name.mkStr2".to_owned(),
-        ];
+        let callees = vec![s1, s2, ExeName::from_strs(&["Lean", "Name", "mkStr2"])];
         let obj = try_extract_ground(&code, &callees, &world, &static_ground, &ground_info)
             .expect("expected Name.mkStr2 ground expr");
         let GroundObj::NameChain(segs) = obj else {

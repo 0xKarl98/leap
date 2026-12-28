@@ -7,6 +7,7 @@ on:
     branches: [main, next]
     paths:
       - leap/lean-native/**
+      - leap/lean-rt/**
       - leap/rust-toolchain.toml
       - leap/lean-meta/lean-toolchain
       - .github/workflows/direct-llvm-exe.yml
