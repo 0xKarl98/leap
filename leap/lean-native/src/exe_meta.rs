@@ -1024,22 +1024,23 @@ pub fn extract_world_deltas_from_images(images: &Images) -> Vec<(ModuleWorldDelt
     for (idx, m) in images.modules().iter().enumerate() {
         let mname = ExeName::from_lean(images.module_name(idx));
         let mut is_mod = read_is_module(m.ir.root());
-        let olean_parts = images.olean(idx).unwrap_or_default();
-        for part in &olean_parts {
+        let olean_parts = images.olean(idx).ok();
+        let olean_slice = olean_parts.as_ref().map_or(&[][..], |p| p.as_slice());
+        for part in olean_slice {
             if !is_mod {
                 is_mod = read_is_module(part.root());
             }
         }
-        let mut tables = Vec::with_capacity(1 + olean_parts.len());
+        let mut tables = Vec::with_capacity(1 + olean_slice.len());
         tables.push(m.ir.root().field(module_data::ENTRIES));
-        for part in &olean_parts {
+        for part in olean_slice {
             tables.push(part.root().field(module_data::ENTRIES));
         }
         let ir_decls: Vec<Ref<'_, IrDecl>> = Images::ir_decls(m)
             .map(|arr| arr.iter().collect())
             .unwrap_or_default();
         let mut imps = read_imports(m.ir.root(), &known, &empty_pkgs);
-        for part in &olean_parts {
+        for part in olean_slice {
             imps.extend(read_imports(part.root(), &known, &empty_pkgs));
         }
         let ul = imps.iter().any(|imp| {
