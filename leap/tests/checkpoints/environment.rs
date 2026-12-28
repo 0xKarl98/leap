@@ -9789,6 +9789,12 @@ fn a_librarys_plugins_run_as_with_lake() {
         && text.contains("baz: [1, 2, 3, 4]") && text.contains("sub: family"), "{text}");
     // Over stock's build of the plugins, which doesn't have the order of their initializers.
     let mixed = make("mixed");
+    // Modules that no cache has leap's own build of.
+    for plugin in ["DepPlugin", "DepModPlugin", "OrderPlugin"] {
+        let file = mixed.join(format!("dep/{plugin}.lean"));
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(file, format!("{text}-- {}\n", root.display())).unwrap();
+    }
     let (built, .., text) = run_with(&stock, &mixed, &["build", "Words:shared", "DepPlugin:shared", "DepModPlugin:shared", "OrderPlugin:shared"]);
     assert!(built, "{text}");
     let (built, .., text) = run_with(&leap, &mixed, &["build", "--olean-only", "dep/OrderPlugin"]);
