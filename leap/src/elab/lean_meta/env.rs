@@ -15284,13 +15284,15 @@ fn single_module_decl_entries<C: Core>(
     let arr: Option<Ref<'static>> = match src {
         Src::Image(img) => {
             let img = img as usize;
-            if data.is_some() {
+            if let Some(level) = data {
+                // By this import's own level: the module can be one that the view of the user's module doesn't have, a plugin's.
+                let private = level == OLeanLevel::Private;
                 if let Some(table) = rt.host.exts.ext_entry_meta[&i].image_table.as_deref() {
-                    visible_image_entries(rt, img, table).map(Persistent::get)
+                    table.get(img, private).map(Persistent::get)
                 } else {
                     let name = rt.host.exts.ext_entry_meta[&i].name.clone();
                     let table = image_entry_table(rt, &name)?;
-                    let res = visible_image_entries(rt, img, &table).map(Persistent::get);
+                    let res = table.get(img, private).map(Persistent::get);
                     rt.host.exts.ext_entry_meta.get_mut(&i).expect("cached ext meta").image_table = Some(table);
                     res
                 }

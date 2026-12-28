@@ -9680,18 +9680,22 @@ fn a_librarys_plugins_run_as_with_lake() {
             ("lean-toolchain", toolchain), ("dep/lean-toolchain", toolchain),
             ("lakefile.toml", "name = \"app\"\n[[require]]\nname = \"dep\"\npath = \"dep\"\n[[lean_lib]]\nname = \"Words\"\n[[lean_lib]]\nname = \"ModPlugin\"\n\
                 [[lean_lib]]\nname = \"Opts\"\nplugins = [\"Words:shared\"]\nleanOptions.plug.word = \"bar\"\n\
-                [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"Words:shared\"]\n\
+                [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"dep/DepModPlugin:shared\", \"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Imports\"\nplugins = [\"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Mod\"\nplugins = [\"+ModPlugin:dynlib\"]\n\
                 [[lean_lib]]\nname = \"TwoPlugin\"\nroots = [\"TwoPluginExtra\", \"TwoPlugin\"]\n\
                 [[lean_lib]]\nname = \"Two\"\nplugins = [\"TwoPlugin:shared\"]\n\
                 [[lean_exe]]\nname = \"runner\"\nroot = \"Runner\"\nplugins = [\"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Users\"\n"),
-            ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"DepPlugin\"\n[[lean_lib]]\nname = \"DepLib\"\nplugins = [\"DepPlugin:shared\"]\n"),
+            ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"DepPlugin\"\n[[lean_lib]]\nname = \"DepModPlugin\"\n[[lean_lib]]\nname = \"DepLib\"\nplugins = [\"DepPlugin:shared\"]\n"),
             ("dep/DepPlugin.lean", "import Lean\nopen Lean\ndef helper (n : Nat) : String := s!\"dep helper {n}\"\n\
                 initialize registerBuiltinAttribute { name := `depmark, descr := \"m\", add := fun n _ _ => logInfo m!\"{n}: {helper 1}\" }\n\
                 builtin_initialize steps : IO.Ref Nat ← IO.mkRef 1\ninitialize steps.modify (· * 10)\nbuiltin_initialize steps.modify (· + 1)\n\
                 builtin_initialize registerBuiltinAttribute { name := `depbuiltin, descr := \"m\", add := fun n _ _ => do logInfo m!\"{n}: {← steps.get} steps\" }\n"),
+            ("dep/DepModPlugin.lean", "module\npublic import Lean.Elab.Command\npublic meta import Lean.Elab.Command\nopen Lean Elab Command\n\
+                meta initialize do\n  let rest := (← lintersRef.get).any (·.name == `depRest)\n  \
+                  addLinter { run := fun stx => do if stx.isOfKind ``Lean.Parser.Command.declaration then logInfo m!\"dep mod plugin after the rest: {rest}\" }\n\
+                initialize addLinter { name := `depRest, run := fun _ => pure () }\n"),
             ("dep/DepLib.lean", "@[depmark, depbuiltin] def inDep := 1\n"),
             ("Words/Default.lean", "def defaultWord := \"foo\"\n"),
             // Its root only imports.
@@ -9749,7 +9753,7 @@ fn a_librarys_plugins_run_as_with_lake() {
         if args[0] == "build" {
             leap_args.insert(1, "--no-olean");
             // Lake 4.37 builds a plugin of several libraries more than once at the same time, which can fail.
-            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared", "TwoPlugin:shared"]);
+            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared", "DepModPlugin:shared", "TwoPlugin:shared"]);
             assert!(built, "{what}: {text}");
         }
         let (mut l, s) = (run(&ours, &leap_args), run(&theirs, args));
@@ -9770,7 +9774,8 @@ fn a_librarys_plugins_run_as_with_lake() {
     assert!(built && again.is_empty() && text.contains("two plugin: main") && text.contains("inDep: 11 steps") && text.contains("after the rest: true"), "{text}");
     // Over the plugin of the other package as it was built before.
     edit("FromDep.lean", "helper 7", "helper 8");
-    assert!(same("over a built plugin", &["build", "FromDep"]).1.iter().any(|m| m.contains("my own 8")));
+    let messages = same("over a built plugin", &["build", "FromDep"]).1;
+    assert!(["my own 8", "dep mod plugin after the rest: true"].iter().all(|text| messages.iter().any(|m| m.contains(text))), "{messages:?}");
     // In the editor.
     let messages = |app: &std::path::Path, server: &[&std::ffi::OsStr]| {
         let out = run_fixture_command(Command::new("python3").args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_plugins.py")]).arg(app).args(server)
