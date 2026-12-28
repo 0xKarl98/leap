@@ -404,27 +404,35 @@ assert listed() == (True, True) and listed() == (False, True)
 assert listed() == (True, False) and listed() == (False, False)
 print("a root that waits follows its library's other inputs")
 
-# A root of the module system goes on waiting over another build of an import, whose new theorem is private. What needs the root has it over that one.
-for m in "ABCDE":
-    (proj / "Mod").mkdir(exist_ok=True)
-    (proj / f"Mod/{m}.lean").write_text(f"module\npublic theorem {m}.t : 1 = 1 := rfl\n")
-(proj / "Mod.lean").write_text("module\n" + "".join(f"public import Mod.{m}\n" for m in "ABCDE"))
-def mod():
+# A root of the module system over other builds of its imports. `Mod.B` is between `Mod.A` and the root: taken from the cache over the
+# earlier build of `Mod.A`, it is not in the set. What needs the root has it all the same.
+(proj / "Mod").mkdir()
+for m in "ABCDEFGH":
+    imports = "public import Mod.A\n" if m == "B" else ""
+    (proj / f"Mod/{m}.lean").write_text(f"module\n{imports}public theorem {m}.t : 1 = 1 := rfl\n")
+(proj / "Mod.lean").write_text("module\n" + "".join(f"public import Mod.{m}\n" for m in "BCDEFGH"))
+(proj / "UseMod.lean").write_text("import Mod\ntheorem useMod : 1 = 1 := A.t\n#print axioms useMod\n")
+def mod(edit):
+    """What a build after `edit` of the text of `Mod.A` says of the root: whether it waits, and whether it was elaborated."""
+    file = proj / "Mod/A.lean"
+    file.write_text(edit(file.read_text()))
+    before = in_set(work / "waits").get("Mod.A")
     code, out = run(work / "waits", "build", "Mod")
-    assert code == 0, out
+    assert code == 0 and in_set(work / "waits")["Mod.A"] != before, out
     rows = {row["module"]: row for row in map(json.loads, (proj / ".lake/leap/build/status.jsonl").read_text().splitlines())}
-    return rows["Mod"].get("waiting"), "Built Mod " in out, in_set(work / "waits")["Mod.A"]
-mod()
-with (proj / "Mod/A.lean").open("a") as file: file.write("public theorem A.more : 1 = 1 := rfl\n")
-first = mod()
-assert first[:2] == (True, True), first
-with (proj / "Mod/A.lean").open("a") as file: file.write("theorem hidden : 1 = 1 := rfl\n")
-second = mod()
-assert second[:2] == (True, False) and second[2] != first[2], (first, second)
-(proj / "UseMod.lean").write_text("import Mod\ntheorem useMod : 1 = 1 := A.more\n#print axioms useMod\n")
-for command in (("env", "lean"), ("lean",)):
+    return rows["Mod"].get("waiting"), "Built Mod " in out
+mod(lambda text: text)
+for n, command in enumerate((("env", "lean"), ("lean",))):
+    assert mod(lambda text: text + f"public theorem A.more{n} : 1 = 1 := rfl\n") == (True, True)
+    # The kernel gets the same of `Mod.A`, which has moved in its file.
+    assert mod(lambda text: text.replace("module\n", "module\n\n", 1)) == (True, False) and "Mod.B" not in in_set(work / "waits")
     code, out = run(work / "waits", *command, "UseMod.lean", options=())
     assert code == 0 and "does not depend on any axioms" in out, (command, out)
-print("a root goes on waiting over a private change")
+    # A private theorem is one more for the kernel, over which `Mod.B` is checked again.
+    assert mod(lambda text: text + f"public theorem A.other{n} : 1 = 1 := rfl\n") == (True, True)
+    assert mod(lambda text: text + f"theorem hidden{n} : 1 = 1 := rfl\n")[0]
+    code, out = run(work / "waits", *command, "UseMod.lean", options=())
+    assert code == 0 and "does not depend on any axioms" in out, (command, out)
+print("a root goes on waiting over imports that changed in nothing it sees")
 print("leap-build waiting-root: pass")
 PY
