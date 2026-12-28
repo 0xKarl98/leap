@@ -508,6 +508,7 @@ pub(crate) fn ignores_imported_entries(name: &str) -> bool {
             | "Lean.exportAttr"
             | "Lean.regularInitAttr"
             | "Lean.builtinInitAttr"
+            | INIT_ORDER
             | "Lean.Server.userRpcProcedures"
             | "Lean.Meta.completionBlackListExt"
             | "Lean.Meta.congrKindsExt"
@@ -13069,7 +13070,9 @@ pub(super) fn module_export<C: Core>(rt: &mut Rt<H<C>>, is_module: bool, consts:
             let out = out.borrow();
             [out.field(0).to_owned(), out.field(1).to_owned(), out.field(2).to_owned()]
         } else {
+            // What a module exports there comes from its other extensions.
             let unmodified = !carried
+                && name_str != INIT_ORDER
                 && !by_extension.contains_key(name_str)
                 && exts_ver.is_some_and(|v| !may_have_modified_ext_state(rt, ext, v).unwrap_or(true));
             if unmodified && rt.host.exts.unmodified_export_empty.contains(&i) {
@@ -13148,6 +13151,9 @@ pub(super) fn module_export<C: Core>(rt: &mut Rt<H<C>>, is_module: bool, consts:
     };
     Ok((entries_root, cold_root, cold_exts, ir))
 }
+
+/// leap's extension of the order of a module's initializers (`Leap.initOrder`).
+const INIT_ORDER: &str = "Leap.initOrderExt";
 
 /// Lean's (private) extension of the axioms each declaration depends on, which importers' `collectAxioms` reads for
 /// imported declarations instead of their bodies.
@@ -17682,13 +17688,15 @@ fn run_image_initializers<C: Core>(
 ) -> R<Result<(), O>> {
     let mut inits = rt.host.pending_inits.remove(&image).unwrap_or_default();
     if plugin {
+        let mut builtin = Vec::new();
         for (f, init) in rt.host.builtin_inits.remove(&image).unwrap_or_default() {
             if let Some(init) = init { rt.uninitialized.insert(f, init); }
-            inits.push(f);
+            builtin.push(f);
         }
-        let names = Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns.imported_name(f as usize).to_owned()));
+        let names = |rt: &Rt<H<C>>, inits: &[u32]| Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns.imported_name(f as usize).to_owned()));
+        let (regular, builtin) = (names(rt, &inits), names(rt, &builtin));
         let idx = Obj::<lean_rt::view::Nat>::small(k);
-        let order = lean_rt::calls::native_init_order(rt, env, idx.borrow(), names)?;
+        let order = lean_rt::calls::native_init_order(rt, env, idx.borrow(), regular, builtin)?;
         inits = order.borrow().iter().map(|n| rt.find_name(n).expect("an initializer's declaration")).collect();
     }
     if inits.is_empty() { return Ok(Ok(())); }

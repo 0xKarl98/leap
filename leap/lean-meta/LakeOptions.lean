@@ -515,23 +515,27 @@ def leanDynlib? (ws : Workspace) (pkg : Package) (key : PartialBuildKey) : Optio
 
 /-- The module whose initializer Lean runs for the plugin `dynlib` (`Lean.loadPlugin`): the one that the name of the file
 stands for, which is a library's `libName`. None when a library has no such module: the plugin doesn't load. -/
-def pluginModule? : LeanLib ⊕ Lake.Module → Option Lake.Module
-  | .inr mod => some mod
+def pluginModule? : LeanLib ⊕ Lake.Module → IO (Option Lake.Module)
+  | .inr mod => return some mod
   | .inl lib => do
     let stem := (lib.libName.dropSuffix "_shared").toString
-    let name ← (#[lib.name] ++ lib.config.roots).find? fun name =>
-      lib.config.globs.any (·.matches name) && mkModuleInitializationStem name lib.pkg.id? == stem
-    return {lib, name}
+    -- The name that `stem` stands for, without the package's part, which any other stem of the package has too.
+    let package := (mkModuleInitializationStem `a lib.pkg.id?).dropSuffix (Name.mangle `a "")
+    let name := Name.demangle (stem.dropPrefix package).toString
+    let mod : Lake.Module := {lib, name}
+    let isModule := mkModuleInitializationStem name lib.pkg.id? == stem && (lib.isBuildableModule name || lib.isLocalModule name)
+    return if isModule && (← mod.leanFile.pathExists) then some mod else none
 
 /-- The plugins of library `lib`, in the order in which Lean loads them: each with its name, whether it is Lean code of the
 workspace and, when Lean loads that, the module whose initializer runs, with its file. -/
-def pluginsJ (ws : Workspace) (lib : LeanLib) : Json :=
-  Json.arr <| lib.plugins.map fun target =>
+def pluginsJ (ws : Workspace) (lib : LeanLib) : IO Json :=
+  Json.arr <$> lib.plugins.mapM fun target => do
     let dynlib := leanDynlib? ws lib.pkg target.key
-    Json.mkObj [
+    let module ← dynlib.bindM pluginModule?
+    return Json.mkObj [
       ("name", toJson (toString target.key)),
       ("lean", toJson dynlib.isSome),
-      ("module", toJson <| (dynlib >>= pluginModule?).map fun mod =>
+      ("module", toJson <| module.map fun mod =>
         Json.mkObj [("name", toJson mod.name.toString), ("file", toJson mod.leanFile.toString)])]
 
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the
@@ -708,8 +712,8 @@ unsafe def pkgConfig (installPath out lakefile optsJson : String) : IO Unit := d
   IO.FS.writeFile tmp (pkgConfigJ pkg lakeOpts).compress
   IO.FS.rename tmp (System.FilePath.mk out)
 
-def seedModJ (ws : Workspace) (frontend : OptionDecls) (mod : Lake.Module) : Json :=
-  Json.mkObj [
+def seedModJ (ws : Workspace) (frontend : OptionDecls) (mod : Lake.Module) : IO Json := do
+  return Json.mkObj [
     ("name", toJson mod.name),
     ("file", toJson mod.leanFile.toString),
     ("relFile", toJson mod.relLeanFile.toString),
@@ -727,7 +731,7 @@ def seedModJ (ws : Workspace) (frontend : OptionDecls) (mod : Lake.Module) : Jso
     ("allowNonModules", toJson mod.allowNonModules),
     ("requiresModuleSystem", toJson mod.requiresModuleSystem),
     ("hasNatives", toJson (hasNatives mod.lib)),
-    ("plugins", pluginsJ ws mod.lib),
+    ("plugins", ← pluginsJ ws mod.lib),
     -- An executable's root is of a library of the executable's name.
     ("exeInputs", toJson (mod.pkg.leanExes.any (·.name == mod.lib.name) && hasModuleInputs mod.lib)),
     ("native", libNativeSpecJ mod.lib)
@@ -1215,11 +1219,11 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
     for mod in mods do
       unless seenSeeds.contains mod.name do
         seenSeeds := seenSeeds.insert mod.name
-        seeds := seeds.push (seedModJ ws frontend mod)
+        seeds := seeds.push (← seedModJ ws frontend mod)
   for mod in rootMods do
     unless seenSeeds.contains mod.name do
       seenSeeds := seenSeeds.insert mod.name
-      seeds := seeds.push (seedModJ ws frontend mod)
+      seeds := seeds.push (← seedModJ ws frontend mod)
   -- Emit libraries and executables in exact `Workspace.findModule?`/`findTargetModule?` search order:
   -- packages forward, each package's libs/exes reversed.
   let mut optsByPkg : NameMap (NameMap String) := NameMap.empty.insert ws.root.baseName {}
@@ -1265,7 +1269,7 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
         ("allowNonModules", toJson lib.allowNonModules),
         ("requiresModuleSystem", toJson lib.requiresModuleSystem),
         ("hasNatives", toJson (hasNatives lib)),
-        ("plugins", pluginsJ ws lib),
+        ("plugins", ← pluginsJ ws lib),
         ("elabOnlyDefault", toJson (lib.defaultFacets.all (· == LeanLib.elabArtsFacet))),
         ("native", libNativeSpecJ lib)
       ]
@@ -1276,7 +1280,7 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
         ("name", toJson exe.name),
         ("file", toJson exe.file.toString),
         ("rootSrcStem", toJson (exe.root.srcPath "").toString),
-        ("root", seedModJ ws frontend exe.root),
+        ("root", ← seedModJ ws frontend exe.root),
         ("link", exeLinkSpecJ exe)
       ]
   let env := ws.augmentedEnvVars.map fun (name, value) => Json.arr #[toJson name, toJson value]

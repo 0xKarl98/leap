@@ -9680,14 +9680,19 @@ fn a_librarys_plugins_run_as_with_lake() {
             ("lean-toolchain", toolchain), ("dep/lean-toolchain", toolchain),
             ("lakefile.toml", "name = \"app\"\n[[require]]\nname = \"dep\"\npath = \"dep\"\n[[lean_lib]]\nname = \"Words\"\n[[lean_lib]]\nname = \"ModPlugin\"\n\
                 [[lean_lib]]\nname = \"Opts\"\nplugins = [\"Words:shared\"]\nleanOptions.plug.word = \"bar\"\n\
-                [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"dep/DepModPlugin:shared\", \"Words:shared\"]\n\
+                [[lean_lib]]\nname = \"FromDep\"\nplugins = [\"dep/DepPlugin:shared\", \"dep/DepModPlugin:shared\", \"dep/OrderPlugin:shared\", \"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Imports\"\nplugins = [\"Words:shared\"]\n\
                 [[lean_lib]]\nname = \"Mod\"\nplugins = [\"+ModPlugin:dynlib\"]\n\
                 [[lean_lib]]\nname = \"TwoPlugin\"\nroots = [\"TwoPluginExtra\", \"TwoPlugin\"]\n\
                 [[lean_lib]]\nname = \"Two\"\nplugins = [\"TwoPlugin:shared\"]\n\
                 [[lean_exe]]\nname = \"runner\"\nroot = \"Runner\"\nplugins = [\"Words:shared\"]\n\
+                [[lean_lib]]\nname = \"FamilyPlugin\"\nglobs = [\"FamilyPlugin.Sub\"]\nlibName = \"app_FamilyPlugin_Sub\"\n\
+                [[lean_lib]]\nname = \"OfFamily\"\nplugins = [\"FamilyPlugin:shared\"]\n\
                 [[lean_lib]]\nname = \"Users\"\n"),
-            ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"DepPlugin\"\n[[lean_lib]]\nname = \"DepModPlugin\"\n[[lean_lib]]\nname = \"DepLib\"\nplugins = [\"DepPlugin:shared\"]\n"),
+            // The library's only module, which its shared library is named for.
+            ("FamilyPlugin/Sub.lean", "import Lean\nopen Lean\ninitialize registerBuiltinAttribute { name := `submark, descr := \"m\", add := fun n _ _ => logInfo m!\"sub: {n}\" }\n"),
+            ("OfFamily.lean", "@[submark] def family := 1\n"),
+            ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"DepPlugin\"\n[[lean_lib]]\nname = \"DepModPlugin\"\n[[lean_lib]]\nname = \"OrderPlugin\"\n[[lean_lib]]\nname = \"DepLib\"\nplugins = [\"DepPlugin:shared\"]\n"),
             ("dep/DepPlugin.lean", "import Lean\nopen Lean\ndef helper (n : Nat) : String := s!\"dep helper {n}\"\n\
                 initialize registerBuiltinAttribute { name := `depmark, descr := \"m\", add := fun n _ _ => logInfo m!\"{n}: {helper 1}\" }\n\
                 builtin_initialize steps : IO.Ref Nat ← IO.mkRef 1\ninitialize steps.modify (· * 10)\nbuiltin_initialize steps.modify (· + 1)\n\
@@ -9696,6 +9701,14 @@ fn a_librarys_plugins_run_as_with_lake() {
                 meta initialize do\n  let rest := (← lintersRef.get).any (·.name == `depRest)\n  \
                   addLinter { run := fun stx => do if stx.isOfKind ``Lean.Parser.Command.declaration then logInfo m!\"dep mod plugin after the rest: {rest}\" }\n\
                 initialize addLinter { name := `depRest, run := fun _ => pure () }\n"),
+            // Two initializers of one command have one place in the source.
+            ("dep/OrderPlugin.lean", "import Lean\nopen Lean\nbuiltin_initialize trail : IO.Ref (List String) ← IO.mkRef []\n\
+                macro \"builtinFirst\" a:str b:str : command => do\n  let a ← `(command| builtin_initialize trail.modify (· ++ [$a]))\n  \
+                  let b ← `(command| initialize trail.modify (· ++ [$b]))\n  return ⟨mkNullNode #[a.raw, b.raw]⟩\n\
+                macro \"builtinLast\" a:str b:str : command => do\n  let a ← `(command| initialize trail.modify (· ++ [$a]))\n  \
+                  let b ← `(command| builtin_initialize trail.modify (· ++ [$b]))\n  return ⟨mkNullNode #[a.raw, b.raw]⟩\n\
+                builtinFirst \"1\" \"2\"\nbuiltinLast \"3\" \"4\"\n\
+                initialize registerBuiltinAttribute { name := `trailmark, descr := \"m\", add := fun n _ _ => do logInfo m!\"{n}: {← trail.get}\" }\n"),
             ("dep/DepLib.lean", "@[depmark, depbuiltin] def inDep := 1\n"),
             ("Words/Default.lean", "def defaultWord := \"foo\"\n"),
             // Its root only imports.
@@ -9721,7 +9734,7 @@ fn a_librarys_plugins_run_as_with_lake() {
             ("Opts.lean", "import Opts.Good\n@[optmark] def opts := 1\n"),
             ("Opts/Good.lean", "def foo := 2\nset_option plug.word \"foo\"\n#check 1\n"),
             // Its own `helper`, beside that of the plugin of another package.
-            ("FromDep.lean", "def helper (n : Nat) : String := s!\"my own {n}\"\n@[depmark, optmark] def baz := helper 7\n#eval baz\n"),
+            ("FromDep.lean", "def helper (n : Nat) : String := s!\"my own {n}\"\n@[depmark, optmark, trailmark] def baz := helper 7\n#eval baz\n"),
             ("Imports.lean", "import Words\n@[optmark] def fine := says 4\n#eval fine\n"),
             ("Mod.lean", "module\npublic def d := 1\n"),
             ("Users.lean", "import Opts\nimport Mod\nimport DepLib\ndef foo2 := foo + d + inDep\n#eval foo2\n"),
@@ -9734,8 +9747,8 @@ fn a_librarys_plugins_run_as_with_lake() {
     };
     let (ours, theirs) = (make("ours"), make("theirs"));
     // A command's exit status, its messages, and the modules it built.
-    let run = |app: &std::path::Path, args: &[&str]| {
-        let out = run_fixture_command(Command::new(if app == ours { &leap } else { &stock }).current_dir(app).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
+    let run_with = |bin: &std::path::Path, app: &std::path::Path, args: &[&str]| {
+        let out = run_fixture_command(Command::new(bin).current_dir(app).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan)
             .env("LEAP_BUILD_CACHE", run_cache()).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
             .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
         let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).replace(&format!("{}/", app.display()), "").replace("dep/DepLib", "DepLib");
@@ -9748,12 +9761,13 @@ fn a_librarys_plugins_run_as_with_lake() {
         built.sort();
         (out.status.success(), messages, built, text)
     };
+    let run = |app: &std::path::Path, args: &[&str]| run_with(if app == ours { &leap } else { &stock }, app, args);
     let same = |what: &str, args: &[&str]| {
         let mut leap_args = args.to_vec();
         if args[0] == "build" {
             leap_args.insert(1, "--no-olean");
             // Lake 4.37 builds a plugin of several libraries more than once at the same time, which can fail.
-            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared", "DepModPlugin:shared", "TwoPlugin:shared"]);
+            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared", "DepModPlugin:shared", "OrderPlugin:shared", "TwoPlugin:shared", "FamilyPlugin:shared"]);
             assert!(built, "{what}: {text}");
         }
         let (mut l, s) = (run(&ours, &leap_args), run(&theirs, args));
@@ -9768,10 +9782,17 @@ fn a_librarys_plugins_run_as_with_lake() {
         assert!(text.contains(from), "{file}");
         fs::write(app.join(file), text.replace(from, to)).unwrap();
     };
-    for library in ["Opts", "FromDep", "Imports", "Mod", "Two", "+Runner", "Users"] { same(library, &["build", library]); }
-    let all = ["build", "Opts", "FromDep", "Imports", "Mod", "Two", "+Runner", "Users"];
+    for library in ["Opts", "FromDep", "Imports", "Mod", "Two", "OfFamily", "+Runner", "Users"] { same(library, &["build", library]); }
+    let all = ["build", "Opts", "FromDep", "Imports", "Mod", "Two", "OfFamily", "+Runner", "Users"];
     let (built, _, again, text) = same("again", &all);
-    assert!(built && again.is_empty() && text.contains("two plugin: main") && text.contains("inDep: 11 steps") && text.contains("after the rest: true"), "{text}");
+    assert!(built && again.is_empty() && text.contains("two plugin: main") && text.contains("inDep: 11 steps") && text.contains("after the rest: true")
+        && text.contains("baz: [1, 2, 3, 4]") && text.contains("sub: family"), "{text}");
+    // Over stock's build of the plugins, which doesn't have the order of their initializers.
+    let mixed = make("mixed");
+    let (built, .., text) = run_with(&stock, &mixed, &["build", "Words:shared", "DepPlugin:shared", "DepModPlugin:shared", "OrderPlugin:shared"]);
+    assert!(built, "{text}");
+    let (built, messages, _, text) = run_with(&leap, &mixed, &["build", "FromDep"]);
+    assert_eq!((built, messages), { let (built, messages, ..) = run(&theirs, &["build", "FromDep"]); (built, messages) }, "{text}");
     // Over the plugin of the other package as it was built before.
     edit("FromDep.lean", "helper 7", "helper 8");
     let messages = same("over a built plugin", &["build", "FromDep"]).1;

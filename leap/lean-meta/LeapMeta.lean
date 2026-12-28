@@ -4747,18 +4747,59 @@ unsafe def registerPersistentExtension {α β σ : Type} (descr : PersistentEnvE
 /-- The `[init]` declarations the build's process has run. -/
 initialize ranInits : IO.Ref NameSet ← IO.mkRef {}
 
-/-- The declarations `decls` with initializers of module `modIdx` in the order in which the module's native code runs them
-(`EmitC.emitInitFn`): that of the source, in a file with a `module` header those marked `meta` after the rest
-(`EmitC.emitLegacyInitFn`). -/
-def nativeInitOrder (env : Environment) (modIdx : Nat) (decls : Array Name) : Array Name :=
+/-- The initialized declarations of the module that `env` elaborated, in the order in which its native code initializes them
+(`LCNF.emitC`, by `getImpureDeclIndices`), when it has both `[builtin_init]` and `[init]` ones: each kind's attribute has the
+order of its own. -/
+def initOrder (env : Environment) : Array Name :=
+  let (_, builtin) := builtinInitAttr.ext.getState env
+  let (_, regular) := regularInitAttr.ext.getState env
+  if builtin.isEmpty || regular.isEmpty then #[] else
+    (Compiler.LCNF.declOrderExt.getState env).1.toArray.reverse.filter fun decl => builtin.contains decl || regular.contains decl
+
+/-- What a module exports for `nativeInitOrder`: its `initOrder`. -/
+initialize initOrderExt : PersistentEnvExtension Name Name Unit ← registerPersistentEnvExtension {
+  mkInitial := pure ()
+  addImportedFn := fun _ => pure ()
+  addEntryFn := fun s _ => s
+  exportEntriesFnEx := fun env _ => .uniform (initOrder env)
+}
+
+/-- The `[init]` declarations `regular` and the `[builtin_init]` ones `builtin` of module `modIdx`, each in their attribute's
+order, in the order in which the module's native code initializes them (`initOrder`): in a file with a `module` header those
+marked `meta` after the rest (`EmitC.emitLegacyInitFn`). Stock's build of a module doesn't have that order, and theirs is by
+their places in the source. -/
+def nativeInitOrder (env : Environment) (modIdx : Nat) (regular builtin : Array Name) : Array Name := Id.run do
   let isModule := env.header.moduleData[modIdx]?.any (·.isModule)
   let marked := if isModule then metaExt.getModuleEntries env modIdx else #[]
-  let places := [OLeanLevel.exported, .server, .private].map fun level => declRangeExt.getModuleEntries (level := level) env modIdx
-  let placed := decls.zipIdx.map fun (decl, k) =>
-    let place := places.findSome? fun (entries : Array (Name × DeclarationRanges)) => entries.binSearch (decl, default) fun a b => Name.quickLt a.1 b.1
-    let (line, column) := (place.map fun (found : Name × DeclarationRanges) => (found.2.range.pos.line, found.2.range.pos.column)).getD (0, 0)
-    (#[if marked.binSearchContains decl Name.quickLt then 1 else 0, line, column, k], decl)
-  (placed.qsort fun a b => a.1.toList < b.1.toList).map (·.2)
+  let order := initOrderExt.getModuleEntries env modIdx
+  let decls := if !order.isEmpty then order.filter fun decl => builtin.contains decl || regular.contains decl
+    else if regular.isEmpty then builtin
+    else if builtin.isEmpty then regular
+    else merged (placed builtin) (placed regular)
+  let (last, first) := decls.partition fun decl => marked.binSearchContains decl Name.quickLt
+  return first ++ last
+where
+  /-- Each declaration with its place: without one, that of the one before. -/
+  placed (decls : Array Name) : Array (Name × Position) := Id.run do
+    let entries := [OLeanLevel.exported, .server, .private].map fun level => declRangeExt.getModuleEntries (level := level) env modIdx
+    let mut last : Position := ⟨0, 0⟩
+    let mut result := #[]
+    for decl in decls do
+      let found := entries.findSome? fun (entries : Array (Name × DeclarationRanges)) =>
+        entries.binSearch (decl, default) fun a b => Name.quickLt a.1 b.1
+      if let some found := found then last := found.2.range.pos
+      result := result.push (decl, last)
+    return result
+  /-- Two lists as one by the places, each in its own order. -/
+  merged (a b : Array (Name × Position)) : Array Name := Id.run do
+    let mut (i, result) := (0, #[])
+    for (decl, place) in b do
+      while h : i < a.size do
+        if place.lt a[i].2 then break
+        result := result.push a[i].1
+        i := i + 1
+      result := result.push decl
+    return result ++ (a.extract i a.size).map (·.1)
 
 /-- Lean's `runInitAttrForMod` for a module of the build that `env` imports as `mod` (at `modIdx`), in the build's one
 process: each `[init]` declaration at most once (`interpretedModInits`, per declaration since each module's importers
@@ -4769,8 +4810,10 @@ unsafe def runModuleInits (env : Environment) (opts : Options) (mod : EffectiveI
   let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
   let modEntries := modEntries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!modEntries.contains ·)
   let modEntries := if !plugin then modEntries else
-    let modEntries := modEntries ++ builtinInitAttr.ext.getModuleEntries env modIdx
-    (nativeInitOrder env modIdx (modEntries.map (·.1))).filterMap fun decl => modEntries.find? (·.1 == decl)
+    let builtinEntries := builtinInitAttr.ext.getModuleEntries env modIdx
+    let order := nativeInitOrder env modIdx (modEntries.map (·.1)) (builtinEntries.map (·.1))
+    let modEntries := modEntries ++ builtinEntries
+    order.filterMap fun decl => modEntries.find? (·.1 == decl)
   for (decl, initDecl) in modEntries do
     if !initRuntime && getIRPhases env decl == .runtime then continue
     if (← ranInits.get).contains decl then continue

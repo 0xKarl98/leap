@@ -5825,6 +5825,16 @@ pub struct StockImages {
 }
 
 impl StockImages {
+    /// Whether the module has both `[builtin_init]` and `[init]` declarations, whose common order stock's files don't have.
+    pub fn mixes_initializers(&self) -> bool {
+        let private = self.olean.root(self.parts - 1).downcast::<lean_rt::views::ModuleData>().expect("a part `stock::read` checked");
+        ["builtinInitAttr", "regularInitAttr"].iter().all(|attribute| {
+            let ext = Obj::<lean::Name>::of_str("Lean");
+            let ext = lean_rt::name::mk_str(ext, attribute);
+            [private, self.ir_view].iter().any(|data| data.entries().iter().any(|pair| pair.fst().eq(ext.borrow()) && pair.snd().len() > 0))
+        })
+    }
+
     /// Populate `ir_uses`, `own_ir`, and `compiler_uses` on `stock` after `begin_stand_in_module` has prepared the
     /// module's `Environment`, avoiding a redundant `env::environment` build before `options::prepare_import`.
     pub fn populate_mixing<C: Core>(&self, e: &mut Elab<C>, stock: &mut stock::StockModule) -> Result<(), String> {
