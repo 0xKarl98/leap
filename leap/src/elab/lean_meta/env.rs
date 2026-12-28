@@ -16084,14 +16084,13 @@ pub(super) fn persistent_state_default_in<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'
 
 /// Whether `exts` and `env`'s extension version `v` share the module's live parser scope state
 /// (as opposed to a frozen LSP snapshot, checked view, realization context, live-read checkpoint,
-/// forwarded command, non-frame record-layer selection, hidden scope op, or Lean-side scope edit).
-/// Rolled-back non-scope record layers (such as `#eval`'s temporary `_eval` declaration) do not affect
+/// forwarded command, hidden scope op, or Lean-side scope edit). Rolled-back non-scope record layers
+/// and read selections over them (such as `#eval`'s temporary `_eval` declaration) do not affect
 /// `parserExtension` and stay on the native path.
 fn parser_version_matches_live_scope(exts: &Exts, v: usize) -> bool {
     if exts.live_reads
         || exts.forwarded_exts.is_some()
         || exts.realizations.active() != 0
-        || exts.record_layers.frame_selection.is_some()
         || exts.scope_log.iter().any(|s| !s.visible)
         || exts.scope_changes(v).is_some_and(|c| !c.is_empty())
     {
