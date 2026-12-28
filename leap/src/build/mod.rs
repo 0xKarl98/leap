@@ -151,10 +151,12 @@ pub struct Targets<'a> {
     pub no_user_cache: bool,
     /// `--load-dynlib FILE`: extra dynamic libraries loaded globally before elaboration (`lean --setup`).
     pub dynlibs: Vec<std::path::PathBuf>,
+    /// `--check-only`: elaborate and kernel-check standalone targets without encoding or writing `.oleap` artifacts.
+    pub check_only: bool,
 }
 
 pub fn targets(rest: &[String]) -> Targets<'_> {
-    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, no_user_cache: false, dynlibs: Vec::new() };
+    let mut t = Targets { only: Vec::new(), parser_bootstrap: None, lake_workspace: None, toolchain: false, header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, no_user_cache: false, dynlibs: Vec::new(), check_only: false };
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -169,6 +171,7 @@ pub fn targets(rest: &[String]) -> Targets<'_> {
             "--json-messages" => { t.json_messages = Some(rest[i + 1].as_str()); i += 2; }
             "--no-user-cache" => { t.no_user_cache = true; i += 1; }
             "--load-dynlib" => { t.dynlibs.push(std::path::PathBuf::from(&rest[i + 1])); i += 2; }
+            "--check-only" => { t.check_only = true; i += 1; }
             "--targets-file" => {
                 let text = std::fs::read_to_string(&rest[i + 1])
                     .unwrap_or_else(|e| panic!("{}: {e}", rest[i + 1]));
