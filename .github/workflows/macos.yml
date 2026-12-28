@@ -37,7 +37,7 @@ jobs:
       - name: kernel and leap-sys tests
         run: |
           (cd kernel && cargo test --release --locked)
-          (cd leap/leap-sys && cargo test --release --locked --lib)
+          (cd leap/leap-sys && cargo test --release --locked --lib -- --test-threads=1)
       - name: lean-native's and lean-rt's tests
         run: |
           (cd leap && cargo test --release -p lean-native)
