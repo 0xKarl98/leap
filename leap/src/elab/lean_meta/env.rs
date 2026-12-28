@@ -6972,7 +6972,7 @@ impl Exts {
     }
 }
 
-fn lean_module_idx<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> R<Option<usize>> {
+pub(super) fn lean_module_idx<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> R<Option<usize>> {
     let module = rt.elab().module;
     let persistent = !n.is_scalar() && n.is_persistent();
     {
@@ -14000,7 +14000,10 @@ pub(super) fn start_plugins<C: Core>(rt: &mut Rt<H<C>>, plugins: Option<Name>) -
     let scope = realize::capture_enclosing_scope(rt).expect("a module that begins");
     rt.host.exts.push_enclosing_scope(scope);
     rt.elab().module = plugins;
-    let ran = run_initializers(rt, plugins);
+    let ran = run_initializers(rt, plugins).and_then(|ran| {
+        if ran.is_ok() { super::options::declare_plugin_options(rt)?; }
+        Ok(ran)
+    });
     rt.elab().module = module;
     rt.host.exts.pop_enclosing_scope();
     rt.host.exts.plugins = Some(Plugins { module: plugins, starting: false });
