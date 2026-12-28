@@ -264,12 +264,7 @@ fn write_dep_digests_file(path: &std::path::Path, cache_key: &Hash, digests: &[M
         buf.extend_from_slice(&md.trans_d.all_hash);
         buf.extend_from_slice(&md.trans_d.legacy_hash);
     }
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let tmp = path.with_extension(format!("tmp.{}", leap_sys::fs::unique_name()));
     if std::fs::write(&tmp, &buf).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false;
@@ -377,7 +372,7 @@ fn hash_str_slice(h: &mut blake3::Hasher, items: &[String]) {
 /// Whether `rec` is invisible to a `module` importer without `import all`.
 /// `DeclRanges` lives in `.olean.server` only; `ExtraModUse { exported: false, .. }` is private; records keyed by a
 /// private name that is NOT exported (`private_in_public`) are hidden by `Modules::sees_entry`.
-fn record_is_private_only(names: &Names, rec: &Record, exported_names: &FxHashSet<Name>) -> bool {
+pub(super) fn record_is_private_only(names: &Names, rec: &Record, exported_names: &FxHashSet<Name>) -> bool {
     let priv_unexported = |n: Name| names.is_private(n) && !exported_names.contains(&n);
     match rec {
         Record::DeclRanges { .. } => true,
@@ -483,7 +478,7 @@ fn original_kind_tag(kind: &Kind) -> u8 {
     }
 }
 
-fn lookup_name_json(names: &Names, v: &serde_json::Value) -> Option<Name> {
+pub(super) fn lookup_name_json(names: &Names, v: &serde_json::Value) -> Option<Name> {
     let arr = v.as_array()?;
     let mut cur = Name::ANON;
     for comp in arr {

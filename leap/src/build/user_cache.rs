@@ -20,13 +20,12 @@ use lean_rt::prims::io::ObservedRead;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock, atomic::{AtomicU64, Ordering}};
+use std::sync::{Mutex, RwLock};
 
 const STAMP_MAGIC: &[u8; 8] = b"LFSC0003";
 const STAMP_ENTRY_BYTES: usize = 128;
 const MAX_STAMP_ENTRIES: usize = 65_536;
 const MAX_STAMP_WORKSPACES: usize = 16;
-static STAMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VerifiedFile {
@@ -193,8 +192,7 @@ impl FileStampStore {
             return;
         }
         let out = encode_stamp_entries(&merged);
-        let seq = STAMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging = self.path.with_extension(format!("bin.tmp-{}-{seq}", std::process::id()));
+        let staging = self.path.with_extension(format!("bin.tmp-{}", leap_sys::fs::unique_name()));
         if std::fs::write(&staging, &out).is_ok() {
             if std::fs::rename(&staging, &self.path).is_err() {
                 let _ = std::fs::remove_file(&staging);
@@ -237,6 +235,8 @@ pub(crate) struct UserCache {
     staged: Option<PathBuf>,
     /// The file `lean` checks ([`UserCache::for_lean_file`]).
     lean_file: Option<PathBuf>,
+    /// Whether lookups for [`UserCache::lean_file`] must always miss (e.g. `--load-dynlib`, which is not in the cache key).
+    bypass_lean_file: bool,
     /// The dependency set the lookups are over ([`UserCache::over`]).
     set: Mutex<Option<LookupSet>>,
 }
@@ -772,6 +772,7 @@ impl UserCache {
             file_stamps: RwLock::new(None),
             staged: None,
             lean_file: None,
+            bypass_lean_file: false,
             set: Mutex::new(None),
         }
     }
@@ -803,6 +804,13 @@ impl UserCache {
     /// that was observed. Nor is it stock's.
     pub(crate) fn for_lean_file(mut self, file: Option<&Path>) -> UserCache {
         self.lean_file = file.map(normalize_source);
+        self
+    }
+
+    /// Force cache lookups for [`UserCache::lean_file`] to miss while keeping normal caching for its imports
+    /// (used when `--load-dynlib` is passed for the checked file).
+    pub(crate) fn bypass_lean_file(mut self, bypass: bool) -> UserCache {
+        self.bypass_lean_file = bypass;
         self
     }
 
@@ -892,8 +900,21 @@ impl UserCache {
         native_key: Option<&str>,
         canon_ws: &Path,
     ) -> Option<Hash> {
+        self.module_and_source_key(path, base, module, settings, native_key, canon_ws).map(|(_, key)| key)
+    }
+
+    /// The digest of the source `path`, and [`Self::module_key_for_file`] of it.
+    pub(crate) fn module_and_source_key(
+        &self,
+        path: &Path,
+        base: &Hash,
+        module: &str,
+        settings: &str,
+        native_key: Option<&str>,
+        canon_ws: &Path,
+    ) -> Option<(Hash, Hash)> {
         let source_digest = self.digest_for_file(path, Some(canon_ws))?;
-        Some(Self::module_key_with_natives_from_digest(base, module, &source_digest, settings, native_key))
+        Some((source_digest, Self::module_key_with_natives_from_digest(base, module, &source_digest, settings, native_key)))
     }
 
     /// The module key of module `module`, built over the toolchain's set `base` (its identity), with source `source` and
@@ -1013,6 +1034,9 @@ impl UserCache {
     ) -> Option<Entry> {
         let canon_ws = canonical_path(workspace);
         let norm_src = normalize_source(source);
+        if self.bypass_lean_file && self.is_lean_file(&norm_src) {
+            return None;
+        }
         let real_src = canonical_path(&norm_src);
         self.lookup_in_precomputed(key, &norm_src, &real_src, &canon_ws, leap_only, preferred_stand_in, inputs)
     }
@@ -1029,6 +1053,9 @@ impl UserCache {
         preferred_stand_in: Option<&Hash>,
         inputs: Option<&str>,
     ) -> Option<Entry> {
+        if self.bypass_lean_file && self.is_lean_file(norm_src) {
+            return None;
+        }
         let mut stand_in_checked = false;
         if !leap_only
             && let Some(pref) = preferred_stand_in
@@ -1092,6 +1119,9 @@ impl UserCache {
         preferred_stand_in: Option<&Hash>,
         inputs: Option<&str>,
     ) -> Option<CandidateEntry> {
+        if self.bypass_lean_file && self.is_lean_file(norm_src) {
+            return None;
+        }
         let mut other_stand_in = None;
         let mut stand_in_checked = false;
         if !leap_only
@@ -1183,6 +1213,9 @@ impl UserCache {
     ) -> Option<String> {
         let canon_ws = canonical_path(workspace);
         let norm_src = normalize_source(source);
+        if self.bypass_lean_file && self.is_lean_file(&norm_src) {
+            return None;
+        }
         let real_src = canonical_path(&norm_src);
         let ckey = check_only_key(key, &canon_ws, &norm_src, &real_src);
         let (_, entry) = self.read_index_typed(&ckey)?;
@@ -1380,6 +1413,9 @@ impl UserCache {
     #[cfg(test)]
     pub(crate) fn lookup(&self, key: &Hash, source: &Path) -> Option<Entry> {
         let norm_src = normalize_source(source);
+        if self.bypass_lean_file && self.is_lean_file(&norm_src) {
+            return None;
+        }
         self.lookup_with_workspace_precomputed(key, &norm_src, None, None, None, self.is_lean_file(&norm_src))
     }
 
@@ -1816,7 +1852,7 @@ impl UserCache {
     fn write_index(&self, key: &Hash, entry: &serde_json::Value) {
         if output::skip_cache_writes() { return; }
         let path = self.index.join(crate::artifact::hex(key));
-        let staging = path.with_extension(format!("{}.tmp", std::process::id()));
+        let staging = path.with_extension(format!("{}.tmp", leap_sys::fs::unique_name()));
         if let Err(e) = std::fs::write(&staging, entry.to_string()).and_then(|()| std::fs::rename(&staging, &path)) {
             let _ = std::fs::remove_file(&staging);
             output::cache_failure(&path, e);
@@ -2124,9 +2160,7 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         _ => return Err(link_err),
     }
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staging = to.with_extension(format!("{}-{n}.whole", std::process::id()));
+    let staging = to.with_extension(format!("{}.whole", leap_sys::fs::unique_name()));
     let made = std::fs::hard_link(from, &staging).or_else(|e| match e.kind() {
         std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied => std::fs::copy(from, &staging).map(|_| ()),
         _ => Err(e),
@@ -2851,6 +2885,7 @@ mod tests {
                 file_stamps: std::sync::RwLock::new(None),
                 staged: None,
                 lean_file: None,
+                bypass_lean_file: false,
                 set: std::sync::Mutex::new(None),
             };
             uc.preload_stamps(&ws);
@@ -2918,6 +2953,7 @@ mod tests {
             file_stamps: std::sync::RwLock::new(None),
             staged: None,
             lean_file: None,
+            bypass_lean_file: false,
             set: std::sync::Mutex::new(None),
         };
         let build = root.join("build");
@@ -2994,6 +3030,7 @@ mod tests {
             file_stamps: std::sync::RwLock::new(None),
             staged: None,
             lean_file: None,
+            bypass_lean_file: false,
             set: std::sync::Mutex::new(None),
         };
         for d in [&ws.join("Pkg"), &build, &cache.store, &cache.index, &cache.modules] {

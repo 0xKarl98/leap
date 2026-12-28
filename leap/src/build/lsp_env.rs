@@ -368,22 +368,43 @@ fn partition_dependency_set(
 }
 
 /// Where Lean looks for the `.olean` of `module`, whether it is there or not (`findOLean`).
-pub(crate) fn find_olean(module: &str, search_path: &[String], built: &[String]) -> Option<PathBuf> {
-    let dir = find_root(crate::name::module_parts(module).next().unwrap_or(module), search_path, built)?;
+/// Where Lean looks for a module with extension `ext` (`Lean/Util/Path.lean:findWithExt` — used by both
+/// `findOLean` and `findLean`): the first directory of `search_path` containing `root/` or `root.{ext}`,
+/// or listed in `built` (leap's virtual `.olean` roots), joined with the module's relative path whether or
+/// not the target file itself exists.
+pub(crate) fn find_with_ext(module: &str, ext: &str, search_path: &[String], built: &[String]) -> Option<PathBuf> {
+    let dir = find_root_with_ext(crate::name::module_parts(module).next().unwrap_or(module), ext, search_path, built)?;
     // Lean's `/` on paths: an entry that ends in one keeps it.
-    Some(PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, "olean").display())))
+    Some(PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, ext).display())))
 }
 
-/// Where Lean looks for the modules of the root `root` (`findRootWithExt`): the first directory of `search_path` that has anything of
-/// it, or would have, were leap's builds in `.olean` files (`built`).
+pub(crate) fn find_olean(module: &str, search_path: &[String], built: &[String]) -> Option<PathBuf> {
+    find_with_ext(module, "olean", search_path, built)
+}
+
+/// Where Lean looks for the modules of the root `root` with extension `ext` (`findRootWithExt`): the first
+/// directory of `search_path` that has anything of it, or would have, were leap's builds in `.olean` files (`built`).
+pub(crate) fn find_root_with_ext<'a>(root: &str, ext: &str, search_path: &'a [String], built: &[String]) -> Option<&'a str> {
+    search_path.iter().map(String::as_str).find(|dir| {
+        // Match Lean's `System.FilePath.join`: an empty `LEAN_PATH` entry joins as `/{name}`, never relative to CWD.
+        let join = |name: &str| {
+            if dir.is_empty() {
+                PathBuf::from(format!("/{name}"))
+            } else {
+                Path::new(dir).join(name)
+            }
+        };
+        join(root).is_dir() || join(&format!("{root}.{ext}")).exists() || built.iter().any(|b| b == dir)
+    })
+}
+
 pub(crate) fn find_root<'a>(root: &str, search_path: &'a [String], built: &[String]) -> Option<&'a str> {
-    search_path.iter().map(String::as_str)
-        .find(|dir| Path::new(dir).join(root).is_dir() || Path::new(dir).join(format!("{root}.olean")).exists() || built.iter().any(|b| b == dir))
+    find_root_with_ext(root, "olean", search_path, built)
 }
 
 /// Compute the Lake `leanLibDir` entries of workspace packages that have a module under `root`
-/// built in leap's dependency set (`modules.txt`). Called only on the missing-import error path.
-fn built_root_dirs(ws_roots: Option<&WorkspaceRootIndex>, root: &str) -> Vec<String> {
+/// built in leap's dependency set (`modules.txt`).
+pub(crate) fn built_root_dirs(ws_roots: Option<&WorkspaceRootIndex>, root: &str) -> Vec<String> {
     let Some(ws) = ws_roots else { return Vec::new() };
     let Ok(modules_txt) = std::fs::read_to_string(ws.ws_set_dir.join("modules.txt")) else {
         return Vec::new();
@@ -427,7 +448,7 @@ pub(crate) fn format_import_not_found(first: &str, search_path: &[String], built
 
 /// The fatal error of a file importing the modules `missing`, which its dependency set lacks:
 /// reports at `HeaderSyntax.startPos`, matching stock Lean's `processHeaderCore` and `findOLean`.
-fn unknown_imports(
+pub(crate) fn unknown_imports(
     text: &str,
     search_path: &[String],
     ws_roots: Option<&WorkspaceRootIndex>,
@@ -963,18 +984,18 @@ impl LspBase {
         crate::elab::return_freed_memory();
     }
 
-    /// Open a session of the base's kernel at the abstract socket `name`, for the worker about to be forked.
-    pub(crate) fn fork_kernel(&mut self, name: &str) -> Result<(), String> {
+    /// Open a pre-connected session of the base's kernel for the worker about to be forked.
+    pub(crate) fn fork_kernel(&mut self) -> Result<Option<std::os::unix::net::UnixStream>, String> {
         match self.cx.e.m.kernel.as_mut() {
-            Some(kernel) => kernel.fork(name, 1).map(drop),
-            None => Ok(()),
+            Some(kernel) => kernel.fork(1).map(|(_, stream)| Some(stream)),
+            None => Ok(None),
         }
     }
 
     /// In a worker forked from the base's template: layers of its own over the state it shares with the template, as a
-    /// build's lane takes them, what it learns recorded ([`LspSession::save_learned`]), and the kernel session the
-    /// template opened for it at `kernel` ([`LspBase::fork_kernel`]).
-    pub(crate) fn after_fork(&mut self, kernel: &str) -> Result<(), String> {
+    /// build's lane takes them, what it learns recorded ([`LspSession::save_learned`]), and the pre-connected kernel
+    /// session the template opened for it ([`LspBase::fork_kernel`]).
+    pub(crate) fn after_fork(&mut self, kernel: Option<std::os::unix::net::UnixStream>) -> Result<(), String> {
         crate::instr::after_fork();
         lean_rt::obj::after_fork();
         crate::elab::allocator_after_fork();
@@ -990,12 +1011,14 @@ impl LspBase {
         cx.ps.layer_for_lane();
         lean_meta::layer_for_lane(&mut cx.e);
         lean_meta::begin_learning();
-        // The template's kernel stays the template's: close its inherited pipe fds in this worker
-        // and connect to the session the template opened on that worker.
+        // The template's kernel stays the template's: close its inherited pipe/control fds in this worker
+        // and adopt the pre-connected session opened on that worker.
         if let Some(template_kernel) = cx.e.m.kernel.take() {
             let worker_pid = template_kernel.worker_pid().expect("the template kernel's PID");
+            let cancel = template_kernel.cancel_pipe();
             template_kernel.close_inherited_in_fork();
-            cx.e.m.kernel = Some(crate::kernel::worker::BuildKernel::connect(kernel, worker_pid)?);
+            let stream = kernel.expect("a forked kernel session stream");
+            cx.e.m.kernel = Some(crate::kernel::worker::BuildKernel::from_stream(stream, worker_pid, cancel)?);
         }
         Ok(())
     }

@@ -472,7 +472,7 @@ pub(crate) const SPEC_CACHE_EXT: &str = "_private.Lean.Compiler.LCNF.Specialize.
 /// and whose imported entries are only ever read through `getModuleEntries` / `getModuleIREntries` /
 /// `declaration_entry` / `compiler::lookup` (all overridden natively in O(1)), so `build_state` in file builds can
 /// skip `collect_project_entries` (avoiding cold-entries / IR mmaps across all imports) and `lean_entries`.
-fn ignores_imported_entries(name: &str) -> bool {
+pub(crate) fn ignores_imported_entries(name: &str) -> bool {
     matches!(
         name,
         "_private.Lean.DocString.Extension.0.Lean.moduleDocExt"
@@ -1857,6 +1857,8 @@ pub struct Exts {
     /// The environment layers of native work Lean code entered that took records Lean code can still drop, each
     /// with the constants epoch of the Lean environment it is in (`bind_record_layer`).
     pub(super) record_layers: Shared<RecordLayers>,
+    /// The layers entered and not yet bound to an environment or dropped: the module's states have their records.
+    open_record_layers: Vec<RecordLayer>,
     /// The last layer made, and the last one whose records are the module's (`settle_record_layers`).
     last_record_layer: RecordLayer,
     /// While a logged message's live environment is current (`LiveEnvironment::with`): its reads see the record
@@ -1866,7 +1868,7 @@ pub struct Exts {
     /// For each extension taking the module's records (`applied`), its state before it took up the first record of
     /// a layer not yet settled, with the revision of the latest of the module's records and how many scope changes it
     /// had taken up then (`catch_up`): what it goes back to when Lean code drops such a layer.
-    layered_bases: Shared<FxHashMap<usize, (State, usize, usize)>>,
+    layered_bases: Shared<FxHashMap<usize, LayeredBase>>,
     /// The records that left the module's log (Lean code going back to an earlier environment, a native rollback)
     /// while an environment that saw them can live on (`retire_records`), in the order they left.
     retired: Vec<Retired>,
@@ -3996,6 +3998,19 @@ pub(super) fn hidden<C: Core>(rt: &Rt<H<C>>, env: Env<'_>, n: Name) -> bool {
         || (env.scope() == 0 && e.hidden_by_realization(n))
 }
 
+/// Whether the current branch has constant `n` from an earlier declaration's proof, and `env` is from before it got it.
+pub(super) fn before_reuse<C: Core>(rt: &Rt<H<C>>, env: Env<'_>, n: Name) -> bool {
+    if !rt.host.has_elab() { return false; }
+    let e = rt.host.elab_ref();
+    e.reused_at.get(&n).is_some_and(|reuses| !reuses.iter().any(|&at| rt.host.exts.sees_epoch(env.epoch(), at)))
+        && e.branch_realized.contains(&n) && e.command.async_realized.contains(&n)
+}
+
+/// Whether Lean's `containsOnBranch` does not find the realized constant `n` in `env`, whose branch asks for it.
+pub(super) fn off_branch<C: Core>(rt: &Rt<H<C>>, env: Env<'_>, n: Name) -> bool {
+    hidden(rt, env, n) || before_reuse(rt, env, n)
+}
+
 /// Changing the local constants never changes the imported half of the map.
 fn imported_projection(env: Env<'_>) -> State {
     if env.engine() { constants_ref(env.constants()).imported.clone() } else { State::of(env.constants().field(0)) }
@@ -4081,7 +4096,7 @@ fn is_running_state<C: Core>(rt: &Rt<H<C>>, state: CoreRef<'_>) -> bool {
 /// Core state `state` at it, as Lean's `addDecl` sets the environment it adds to; the epoch at which the
 /// environment has them.
 pub fn added_constants<C: Core>(rt: &mut Rt<H<C>>, names: &[Name], state: CoreRef<'_>) -> R<Option<usize>> {
-    bind_constants(rt, names.iter().copied().map(|name| (name, true)), state)
+    bind_constants(rt, names.iter().copied().map(|name| (name, true)), state, false)
 }
 
 /// Replay the constants and records of a memoized realization into the Lean caller's environment.
@@ -4089,9 +4104,17 @@ pub fn replayed_constants<C: Core>(rt: &mut Rt<H<C>>, names: &[Name], state: Cor
     if names.is_empty() { return Ok(()); }
     let replays: Vec<_> = names.iter().copied().filter(|&n| {
         rt.elab().command.realized_by.get(&n).is_some_and(|r| !r.records.is_empty())
-            && (rt.elab().command.held_realizations.contains_key(&n) || state.with_value(rt, |st| hidden(rt, Env::lean(st.env()), n)))
+            && (rt.elab().command.held_realizations.contains_key(&n) || state.with_value(rt, |st| off_branch(rt, Env::lean(st.env()), n)))
     }).collect();
-    bind_constants(rt, names.iter().copied().map(|name| (name, false)), state)?;
+    // What an earlier declaration's proof realized is new to this branch, though its binding is there already.
+    let reused: Vec<Name> = names.iter().copied().filter(|&n| {
+        let e = rt.elab();
+        e.command.async_realized.contains(&n)
+            && (!e.branch_realized.contains(&n) || state.with_value(rt, |st| before_reuse(rt, Env::lean(st.env()), n)))
+    }).collect();
+    bind_constants(rt, names.iter().copied().map(|name| (name, false)), state, !reused.is_empty())?;
+    let at = state_epoch(rt, state);
+    for n in reused { rt.elab().reused_at.entry(n).or_default().push(at); }
     for &n in names {
         rt.elab().restore_realization(n);
     }
@@ -4114,6 +4137,7 @@ pub(super) fn replayed_natively<C: Core>(rt: &mut Rt<H<C>>, names: &[Name]) -> R
         return Ok(());
     }
     for &n in names {
+        rt.elab().reused_at.remove(&n);
         rt.elab().restore_held_realization(n);
     }
     bind_replayed(rt, names);
@@ -4134,7 +4158,8 @@ pub(super) fn bind_replayed<C: Core>(rt: &mut Rt<H<C>>, names: &[Name]) {
     rt.host.exts.enter_constants_epoch_with_ownership(module, epoch, installations.into_iter().map(|(n, at)| (n, false, at)));
 }
 
-fn bind_constants<C: Core>(rt: &mut Rt<H<C>>, names: impl ExactSizeIterator<Item = (Name, bool)>, state: CoreRef<'_>) -> R<Option<usize>> {
+/// With `anew`, the environment gets an epoch of its own even when it has all of them.
+fn bind_constants<C: Core>(rt: &mut Rt<H<C>>, names: impl ExactSizeIterator<Item = (Name, bool)>, state: CoreRef<'_>, anew: bool) -> R<Option<usize>> {
     if names.len() == 0 {
         return Ok(None);
     }
@@ -4145,7 +4170,7 @@ fn bind_constants<C: Core>(rt: &mut Rt<H<C>>, names: impl ExactSizeIterator<Item
     let exts = &rt.host.exts;
     let bound: Option<Vec<usize>> = names.iter()
         .map(|(n, _)| exts.added_at.get(&n.0).filter(|b| exts.sees_epoch(parent, b.epoch)).map(|b| b.epoch)).collect();
-    if let Some(epochs) = bound {
+    if !anew && let Some(epochs) = bound {
         return Ok(epochs.into_iter().max());
     }
     let module = rt.elab().module;
@@ -4571,7 +4596,7 @@ pub struct ForwardedStart {
     applied: Shared<realize::Applied>,
     carried: Shared<rustc_hash::FxHashSet<usize>>,
     scope_seen: Shared<FxHashMap<usize, usize>>,
-    layered_bases: Shared<FxHashMap<usize, (State, usize, usize)>>,
+    layered_bases: Shared<FxHashMap<usize, LayeredBase>>,
 }
 
 pub fn forwarded_start<C: Core>(rt: &Rt<H<C>>) -> ForwardedStart {
@@ -4610,12 +4635,29 @@ pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
 
 /// A layer of its own for the records of native work Lean code entered.
 pub(super) fn new_record_layer<C: Core>(rt: &mut Rt<H<C>>) -> RecordLayer {
-    rt.host.exts.last_record_layer += 1;
-    rt.host.exts.last_record_layer
+    let exts = &mut rt.host.exts;
+    exts.last_record_layer += 1;
+    exts.open_record_layers.push(exts.last_record_layer);
+    exts.last_record_layer
+}
+
+/// The layer `layer` is bound to an environment, or dropped.
+pub(super) fn close_record_layer(exts: &mut Exts, layer: RecordLayer) {
+    exts.open_record_layers.retain(|&open| open != layer);
+}
+
+/// The layer `layer` took no record and no scope change.
+pub(super) fn close_unused_record_layer(exts: &mut Exts, layer: RecordLayer) {
+    close_record_layer(exts, layer);
+    let left = |layered: &LayeredBase| layered.left.iter().any(|(layers, _)| layers.contains(&layer));
+    if exts.layered_bases.values().any(left) {
+        for layered in exts.layered_bases.values_mut() { layered.close_unused(layer); }
+    }
 }
 
 /// The records of `layer` are in the Lean environments at constants epoch `epoch`.
 pub(super) fn bind_record_layer_at<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer, epoch: usize) {
+    close_record_layer(&mut rt.host.exts, layer);
     rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: None, visible: true });
 }
 
@@ -4657,6 +4699,7 @@ pub(super) fn bind_record_layer<C: Core, S: EnvState>(rt: &mut Rt<H<C>>, layer: 
     let module = rt.elab().module;
     let epoch = rt.host.exts.enter_constants_epoch(module, parent, &[]);
     set_state_epoch(rt, state, epoch)?;
+    close_record_layer(&mut rt.host.exts, layer);
     rt.host.exts.record_layers.bind(BoundRecordLayer { layer, epoch, caller: Some(State::of(state.erase())), visible: true });
     Ok(())
 }
@@ -4708,46 +4751,164 @@ pub(super) fn reselect_record_layers<C: Core>(rt: &mut Rt<H<C>>, visibility: &[(
     changed
 }
 
-/// Rewind module extension states that have passed records, or scope changes from `first_scope_op` on, whose layer selection
-/// changed.
-pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, removed: &[std::sync::Arc<super::Logged>], resumed: &[std::sync::Arc<super::Logged>],
-    first_scope_op: Option<usize>) {
-    if removed.is_empty() && resumed.is_empty() && first_scope_op.is_none() { return; }
-    if !removed.is_empty() || !resumed.is_empty() {
-        for c in rt.host.exts.pinned_catch_ups.values_mut() { c.with_records = None; }
+/// An extension's module state with how far it has taken up the module's records and scope changes: the revision of the
+/// latest record, and how much of the scope log.
+#[derive(Clone)]
+struct TakenState {
+    state: State,
+    taken: usize,
+    seen: usize,
+}
+
+/// What an extension's module state goes back to when a selection of record layers changes.
+#[derive(Clone)]
+struct LayeredBase {
+    /// The state before the first record or scope change of a layer not yet settled.
+    base: TakenState,
+    /// The extension's states from Lean code (`Exts::carried`), by the layers whose records the module's states had then
+    /// (`Exts::present_layers`): the records and scope changes do not make what Lean code changed in them.
+    left: Vec<(std::sync::Arc<[RecordLayer]>, TakenState)>,
+}
+
+impl LayeredBase {
+    fn new(state: State, taken: usize, seen: usize) -> Self {
+        LayeredBase { base: TakenState { state, taken, seen }, left: Vec::new() }
     }
-    let exts = &mut rt.host.exts;
-    if exts.layered_bases.is_empty() { return; }
-    // A state can have passed a suspended record without ever encoding it.
-    let earliest_resumed = resumed.iter().map(|r| r.id as usize).min();
-    let mut names = FxHashSet::default();
-    let mut entries = Vec::new();
-    for rec in removed {
-        let Some(es) = cached_record_entries(exts, rec) else { continue; };
-        for k in 0..es.ref_handle().array_size() {
-            names.insert(name_key(es.ref_handle().array_get(k).field(0)));
+
+    fn leave(&mut self, present: &std::sync::Arc<[RecordLayer]>, state: TakenState) {
+        match self.left.iter_mut().find(|(layers, _)| layers == present) {
+            Some((_, left)) => *left = state,
+            None => self.left.push((present.clone(), state)),
         }
-        // The names stay theirs while the set holds them.
-        entries.push(es);
     }
-    let restored: Vec<_> = exts.layered_bases.iter()
-        .filter(|(i, _)| exts.applied.get(i).is_some_and(|(p, taken)| {
+
+    /// The state left at the layers `present`, of which `open` are not bound yet. One left without some of the open layers
+    /// is from before those were entered: it takes up their records and scope changes when read. The latest of these has
+    /// the most layers.
+    fn left_at(&self, present: &[RecordLayer], open: &[RecordLayer]) -> Option<&TakenState> {
+        self.left.iter()
+            .filter(|(layers, _)| layers.iter().all(|layer| present.contains(layer))
+                && present.iter().all(|layer| layers.contains(layer) || open.contains(layer)))
+            .max_by_key(|(layers, _)| layers.len()).map(|(_, state)| state)
+    }
+
+    /// The layer `unused` closed without records or scope changes: the states left with it are those without it.
+    fn close_unused(&mut self, unused: RecordLayer) {
+        for (layers, state) in self.left.extract_if(.., |(layers, _)| layers.contains(&unused)).collect::<Vec<_>>() {
+            self.leave(&layers.iter().copied().filter(|&layer| layer != unused).collect(), state);
+        }
+    }
+}
+
+impl Exts {
+    /// The layers whose records the module's states have, before the visibility of the layers `changed` changed: the
+    /// visible ones, and those still open.
+    fn present_layers(&self, changed: &[(RecordLayer, usize, bool)]) -> std::sync::Arc<[RecordLayer]> {
+        let mut layers: Vec<RecordLayer> = self.record_layers.bound.iter()
+            .filter(|b| b.visible != changed.iter().any(|&(layer, ..)| layer == b.layer)).map(|b| b.layer)
+            .chain(self.open_record_layers.iter().copied()).collect();
+        layers.sort_unstable();
+        layers.into()
+    }
+
+    /// The module state of extension `i`, if it has one.
+    fn taken_state(&self, i: usize) -> Option<TakenState> {
+        Some(TakenState {
+            state: self.base.get(&i)?.clone(),
+            taken: self.applied.get(&i).map_or(0, |&(_, taken)| taken),
+            seen: self.scope_seen.get(&i).copied().unwrap_or(0),
+        })
+    }
+
+    /// The extensions with a layered base whose module state has passed one of the records `removed` from the log or
+    /// `resumed` into it, or the scope change at `first_scope_op`.
+    fn passed_layers(&mut self, removed: &[std::sync::Arc<super::Logged>], resumed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) -> Vec<usize> {
+        if removed.is_empty() && resumed.is_empty() && first_scope_op.is_none() { return Vec::new(); }
+        // A state can have passed a suspended record without ever encoding it.
+        let earliest_resumed = resumed.iter().map(|r| r.id as usize).min();
+        let mut names = FxHashSet::default();
+        let mut entries = Vec::new();
+        for rec in removed {
+            let Some(es) = cached_record_entries(self, rec) else { continue; };
+            for k in 0..es.ref_handle().array_size() {
+                names.insert(name_key(es.ref_handle().array_get(k).field(0)));
+            }
+            // The names stay theirs while the set holds them.
+            entries.push(es);
+        }
+        self.layered_bases.keys().copied().filter(|i| self.applied.get(i).is_some_and(|(p, taken)| {
             earliest_resumed.is_some_and(|id| id <= *taken) || names.contains(&name_key(p.ref_handle().field(1)))
-        }) || first_scope_op.is_some_and(|first| exts.scope_seen.get(i).is_some_and(|&seen| seen > first)))
-        .map(|(&i, (s, n, seen))| (i, s.clone(), *n, *seen)).collect();
-    if restored.is_empty() { return; }
-    for (i, s, n, seen) in restored {
-        if let Some((p, _)) = exts.applied.get(&i).cloned() { exts.applied.insert(i, (p, n)); }
-        exts.base.insert(i, s);
-        exts.scope_seen.insert(i, seen);
+        }) || first_scope_op.is_some_and(|first| self.scope_seen.get(i).is_some_and(|&seen| seen > first))).collect()
     }
-    exts.clear_envs();
+
+    fn put_back(&mut self, states: Vec<(usize, TakenState)>) {
+        if states.is_empty() { return; }
+        for (i, to) in states {
+            if let Some((p, _)) = self.applied.get(&i).cloned() { self.applied.insert(i, (p, to.taken)); }
+            self.base.insert(i, to.state);
+            self.scope_seen.insert(i, to.seen);
+        }
+        self.clear_envs();
+    }
+
+    /// The module's extension states after the visibility of the record layers `changed` changed, which took the records
+    /// `removed` out of the log and `resumed` back into it, and changed the scope log from `first_scope_op` on. A state
+    /// that has passed any of these goes back to its layered base. A state that Lean code changed is kept for the
+    /// selection it is left at, and comes back with it.
+    pub(super) fn reselect_layered_states(&mut self, changed: &[(RecordLayer, usize, bool)], removed: &[std::sync::Arc<super::Logged>],
+        resumed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) {
+        if self.layered_bases.is_empty() { return; }
+        let passed = self.passed_layers(removed, resumed, first_scope_op);
+        let (before, now) = (self.present_layers(changed), self.present_layers(&[]));
+        let mut states = Vec::new();
+        let mut left = Vec::new();
+        for (&i, layered) in self.layered_bases.iter() {
+            let back = layered.left_at(&now, &self.open_record_layers);
+            if back.is_some() || passed.contains(&i) {
+                states.push((i, back.unwrap_or(&layered.base).clone()));
+            }
+            // Also one that stays now: a later selection can take it back, and then this one can return.
+            if self.carried.contains(&i) && let Some(state) = self.taken_state(i) { left.push((i, state)); }
+        }
+        for (i, state) in left {
+            self.layered_bases.get_mut(&i).expect("a layered base").leave(&before, state);
+        }
+        self.put_back(states);
+    }
+
+    /// The module's extension states after a layer was dropped that was never bound, with its records `removed` and its
+    /// scope changes from `first_scope_op` on. The selection stays. A state that took any of these goes back to the one
+    /// Lean code left at this selection or to its layered base; none is kept, since it has what was dropped.
+    pub(super) fn drop_from_layered_states(&mut self, removed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) {
+        if self.layered_bases.is_empty() { return; }
+        let now = self.present_layers(&[]);
+        let states = self.passed_layers(removed, &[], first_scope_op).into_iter().map(|i| {
+            let layered = &self.layered_bases[&i];
+            (i, layered.left_at(&now, &self.open_record_layers).unwrap_or(&layered.base).clone())
+        }).collect();
+        self.put_back(states);
+    }
+
+    /// Lean code's state of extension `i` is the module's now, in place of those it had at other selections.
+    fn carry_layered_state(&mut self, i: usize) {
+        if !self.layered_bases.contains_key(&i) { return; }
+        let (present, state) = (self.present_layers(&[]), self.taken_state(i).expect("the carried state"));
+        let layered = self.layered_bases.get_mut(&i).expect("a layered base");
+        layered.left.clear();
+        layered.leave(&present, state);
+    }
+
+    /// Diagnostics that pin a module state take the log's records again, since some left it or came back.
+    pub(super) fn forget_pinned_records(&mut self) {
+        for c in self.pinned_catch_ups.values_mut() { c.with_records = None; }
+    }
 }
 
 /// The records of the layers made so far are the module's: no Lean code drops them any more.
 pub(super) fn settle_record_layers<C: Core>(rt: &mut Rt<H<C>>) -> bool {
     let exts = &mut rt.host.exts;
     exts.settled_record_layer = exts.last_record_layer;
+    exts.open_record_layers.clear();
     let suspended = exts.record_layers.bound.iter().any(|b| !b.visible);
     if !exts.record_layers.bound.is_empty() { exts.record_layers = Default::default(); }
     if !exts.layered_bases.is_empty() { exts.layered_bases = Default::default(); }
@@ -6601,6 +6762,8 @@ fn contains_in_named<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>, n:
     }
     if e.projected_realization(n) && !e.branch_realized.contains(&n)
         && !e.command.main_projections.contains(&n) { return Ok(0); }
+    if before_reuse(rt, env, n) { return Ok(0); }
+    let e = rt.elab();
     // The exported environment has a private realization only in `allRealizations`, which this lookup skips.
     if env.exporting() && e.is_private_realization(n) { return Ok(0); }
     contains_any_named(rt, env, name, n)
@@ -9483,7 +9646,7 @@ fn catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     let settled = rt.host.exts.settled_record_layer;
     if !rt.host.exts.layered_bases.contains_key(&i) && recs.iter().any(|r| r.layer > settled && (super::records::record_bucket_mask(&r.record) & bucket_bit) != 0) {
         let seen = rt.host.exts.scope_seen.get(&i).copied().unwrap_or(0);
-        rt.host.exts.layered_bases.insert(i, (s.clone(), taken, seen));
+        rt.host.exts.layered_bases.insert(i, LayeredBase::new(s.clone(), taken, seen));
     }
     let st = add_record_entries(rt, &p, s.ref_handle().field(1).to_owned(), env_root.ref_handle(), &recs, Some(bucket_bit))?;
     let out = if st.borrow().same(s.ref_handle().field(1)) {
@@ -12607,6 +12770,7 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
         }
         rt.host.exts.scope_seen.insert(i, rt.host.exts.scope_log.len());
         rt.host.exts.carried.insert(i);
+        rt.host.exts.carry_layered_state(i);
     }
     Ok(())
 }
@@ -12699,7 +12863,7 @@ fn scope_catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     // The state before the first scope change of a layer Lean code can still drop, as `catch_up` keeps it for records.
     if !exts.layered_bases.contains_key(&i) && exts.scope_log[seen..].iter().any(|logged| logged.layer > exts.settled_record_layer) {
         let taken = exts.applied.get(&i).map_or(0, |&(_, taken)| taken);
-        exts.layered_bases.insert(i, (s.clone(), taken, seen));
+        exts.layered_bases.insert(i, LayeredBase::new(s.clone(), taken, seen));
     }
     let pending = pending_scope_ops(visible_scope_ops(&exts.scope_log[seen..]));
     exts.scope_seen.insert(i, n);
@@ -15943,10 +16107,34 @@ pub(super) fn persistent_state_default_in<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'
     persistent_state_in(rt, ext, env, async_mode)
 }
 
-/// Whether `env`'s parser state matches the live `Elab::parser_frontend` (no rolled-back record layers, no
-/// non-engine environment, no uncommitted Lean-side changes to `Lean.Parser.parserExtension`, and no pending
-/// native parser registrations; pending scope-only `ParserEffect`s from `open ... in` / `namespace` are
-/// applied transiently by `CommandParser::pretty_print_category`).
+/// Whether `exts` and `env`'s extension version `v` share the module's live parser scope state
+/// (as opposed to a frozen LSP snapshot, checked view, realization context, live-read checkpoint,
+/// forwarded command, hidden scope op, or Lean-side scope edit). Rolled-back non-scope record layers
+/// and read selections over them (such as `#eval`'s temporary `_eval` declaration) do not affect
+/// `parserExtension` and stay on the native path.
+fn parser_version_matches_live_scope(exts: &Exts, v: usize) -> bool {
+    if exts.live_reads
+        || exts.forwarded_exts.is_some()
+        || exts.realizations.active() != 0
+        || exts.scope_log.iter().any(|s| !s.visible)
+        || exts.scope_changes(v).is_some_and(|c| !c.is_empty())
+    {
+        return false;
+    }
+    if v == 0 {
+        return true;
+    }
+    !(v & realize::FROZEN != 0
+        || exts.checked_views.contains_key(&v)
+        || exts.frozen_lsp_versions.contains(&v)
+        || exts.version_scopes[v - 1] != 0)
+}
+
+/// Whether `env`'s parser state matches the live `Elab::parser_frontend` (no rolled-back or hidden scope layers,
+/// no non-engine environment, no uncommitted Lean-side changes to `Lean.Parser.parserExtension`, no frozen/checked/
+/// realization/live-read/forwarded view whose scope can differ from the frontend, and no pending native parser
+/// registrations; pending scope-only `ParserEffect`s from `open ... in` / `namespace` are applied transiently by
+/// `CommandParser::pretty_print_category`).
 pub(super) fn parser_state_matches_frontend<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>) -> R<bool> {
     if !env.engine() || lean_states(env.exts()) || super::layers::selects_for_read(rt, env) {
         return Ok(false);
@@ -15957,11 +16145,11 @@ pub(super) fn parser_state_matches_frontend<C: Core>(rt: &mut Rt<H<C>>, env: Env
         return Ok(false);
     }
     let v = exts_version(env.exts())?;
+    if !parser_version_matches_live_scope(&rt.host.exts, v) {
+        return Ok(false);
+    }
     if v == 0 {
         return Ok(true);
-    }
-    if v & realize::FROZEN != 0 {
-        return Ok(false);
     }
     let idx = if let Some(idx) = rt.host.exts.parser_ext_idx {
         idx
@@ -18421,7 +18609,7 @@ fn check_staged_add_decl<C: Core>(
         retained = Some(d.name);
     }
     if let Some(name) = retained {
-        bind_constants(rt, std::iter::once((name, true)), call.state)?;
+        bind_constants(rt, std::iter::once((name, true)), call.state, false)?;
     }
     let error = match refusal {
         StagedRefusal::DeclarationTerm(name, kind, term) =>
@@ -18797,7 +18985,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         }
         bindings.push((name, owns_installation));
     }
-    bind_constants(rt, bindings.into_iter(), call.state)?;
+    bind_constants(rt, bindings.into_iter(), call.state, false)?;
     Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)))
 }
 
@@ -19121,7 +19309,7 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     let n = super::syntax::native_name_ref(&mut rt.host, call.const_name);
     let core_state = call.core_state;
     // On the caller's branch already (Lean's `containsOnBranch`): nothing to realize or report.
-    if !rt.elab().realizes_native(n) && !core_state.with_value(rt, |st| hidden(rt, Env::lean(st.env()), n)) {
+    if !rt.elab().realizes_native(n) && !core_state.with_value(rt, |st| off_branch(rt, Env::lean(st.env()), n)) {
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
     }
     // The memoized realization, replayed into the caller's environment: its constants and records are the ones the
