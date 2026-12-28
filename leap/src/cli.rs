@@ -3143,8 +3143,8 @@ fn restrict_plan_to_module(plan: &mut Plan, target_name: &str, keep_external_dep
             continue;
         }
         keep[i] = true;
-        for imp in &plan.modules[i].imports {
-            if let Some(&j) = by_name.get(imp.module.as_str())
+        for name in plan.modules[i].dependencies() {
+            if let Some(&j) = by_name.get(name)
                 && !keep[j]
             {
                 stack.push(j);

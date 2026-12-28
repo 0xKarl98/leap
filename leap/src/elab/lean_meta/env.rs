@@ -1857,6 +1857,9 @@ pub struct Exts {
     /// The environment layers of native work Lean code entered that took records Lean code can still drop, each
     /// with the constants epoch of the Lean environment it is in (`bind_record_layer`).
     pub(super) record_layers: Shared<RecordLayers>,
+    /// The module that imports the plugins of the current module's library, whose functions run when what the plugins
+    /// registered does.
+    pub(super) plugins: Option<Name>,
     /// The layers entered and not yet bound to an environment or dropped: the module's states have their records.
     open_record_layers: Vec<RecordLayer>,
     /// The last layer made, and the last one whose records are the module's (`settle_record_layers`).
@@ -13915,7 +13918,7 @@ fn rebind_multi_owner_fns<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 /// The IR declaration named `n` (borrowed) exported by a colliding dependency image imported by the current module
-/// (or by an enclosing elaboration scope when running inside an isolated scope).
+/// (or by an enclosing elaboration scope when running inside an isolated scope, or by a plugin of its library).
 pub fn visible_dep_ir_decl<C: Core>(rt: &mut Rt<H<C>>, f: u32, n: Ref<'_>) -> Option<Ref<'static>> {
     let owners = rt.host.exts.dep_dup_owners.get(&f)?.clone();
     let cur = rt.host.has_elab().then(|| rt.elab().module).filter(|&m| m != Name::ANON);
@@ -13932,6 +13935,10 @@ pub fn visible_dep_ir_decl<C: Core>(rt: &mut Rt<H<C>>, f: u32, n: Ref<'_>) -> Op
             rt.host.exts.enclosing_scopes.iter().rev().find_map(|scope| {
                 owners.iter().copied().find(|&i| rt.host.exts.scope_sees_image(scope, i))
             })
+        })
+        .or_else(|| {
+            let plugins = rt.host.exts.headers.get(&rt.host.exts.plugins?.0)?;
+            owners.iter().copied().find(|i| plugins.image_pos.contains_key(i))
         })?;
     let decls = Images::ir_decls(&rt.host.im.modules()[img])?;
     lookup_ir_decl(decls.erase(), n)
@@ -13980,7 +13987,7 @@ pub fn unambiguous_build_ir_decl<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Opti
 
 /// The IR declaration named `n` (borrowed) exported by a finished build module imported by the current module
 /// (or by the just-restored module itself during zygote warming, or by an enclosing elaboration scope when
-/// running inside an isolated scope).
+/// running inside an isolated scope, or by a plugin of the current module's library).
 pub fn visible_build_ir_decl<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<Ref<'static>> {
     let cur = rt.host.has_elab().then(|| rt.elab().module).filter(|&m| m != Name::ANON);
     let self_mod = restored_current_module_id(rt);
@@ -14018,6 +14025,9 @@ pub fn visible_build_ir_decl<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<R
                     out.push(id);
                 }
             }
+        }
+        if let Some(plugins) = rt.host.exts.plugins.and_then(|m| rt.host.exts.headers.get(&m.0)) {
+            out.extend(owner_ids.iter().copied().filter(|id| plugins.build_pos.contains_key(id) && !out.contains(id)).collect::<Vec<_>>());
         }
         out
     } else if let Some(sm) = self_mod && owner_ids.contains(&sm) {

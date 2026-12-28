@@ -1346,6 +1346,8 @@ pub fn apply_cli_defines(module: &mut Module, defines: &[(String, String)]) {
 /// classification (`Plan::settings` emits `"package": null` and `"rawLean": true`), and apply only explicit
 /// CLI `-D` overrides.
 pub fn apply_raw_lean(module: &mut Module, defines: &[(String, String)]) {
+    // `lean` loads the plugins of its own command line alone.
+    module.plugins.clear();
     module.raw_lean = true;
     module.settings = RawValue::from_string("[]".to_owned()).expect("empty settings");
     module.precompile = false;

@@ -5105,6 +5105,7 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
         .and_then(|()| traces::begin_profile(rt))
         .and_then(|()| {
             // `runFrontend` loads the plugins before it processes the header.
+            rt.host.exts.plugins = plugins;
             if let Some(plugins) = plugins {
                 // Lean code finds the plugins' entries and functions by the current module's imports.
                 rt.elab().module = plugins;
