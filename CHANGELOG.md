@@ -13,6 +13,7 @@
 - `leap cache get` in a project that depends on Mathlib uses less time and memory: it no longer resolves each dependency on its own (#1330).
 - An executable no longer takes the native libraries of another package that has a module named like the executable's root, such as `Main` (#1344).
 - `leap cache get` refuses a downloaded package in which the entry of one module names the build of another (#1332).
+- `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 
 ## 4.37-0.16, 4.36-0.16
 
