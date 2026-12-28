@@ -877,6 +877,11 @@ fn formatter_concat_preserves_structure_and_state() {
     check_project(&[("Aeneas", include_str!("../fixtures/formatter_concat.lean"))]);
 }
 
+#[test]
+fn pp_category_native_matches_stock() {
+    check_project(&[("Aeneas", include_str!("../fixtures/pp_category_native.lean"))]);
+}
+
 /// A checked compiler result affects both the next compilation and any
 /// command that executes the generated code. Exercise both consumers
 /// across a switch to an in-place command, with the same closed terms.
@@ -2769,12 +2774,23 @@ fn lean_stdin_matches_stock() {
     assert_eq!((lc, lerr.as_str()), (0, ""), "nested --stdin failed: stdout={lout}\nstderr={lerr}");
     assert_eq!(lout, "leaked=none\nnested=0:777\n\n");
 
-    // Direct `lean` shim (`lean --stdin`) outside a workspace.
+    // Direct `lean` shim (`lean --stdin`) outside a workspace, plus a repeat `--json` run on a standalone file whose
+    // message carries a tag (exercises the standalone `--check-only` cache lookup path).
     let empty = root.join("empty");
     fs::create_dir_all(&empty).unwrap();
     let (sc, sout, _) = run_piped(&stock_lean, &empty, &["--stdin"], b"#check (1 : Nat)\n", false);
     let (lc, lout, lerr) = run_piped(&leap_lean, &empty, &["--stdin"], b"#check (1 : Nat)\n", true);
     assert_eq!((lc, lout, lerr), (sc, sout, String::new()));
+
+    let standalone_warn = empty.join("StandaloneWarn.lean");
+    fs::write(&standalone_warn, "set_option linter.unusedVariables true\ndef sw (x : Nat) := 1\n").unwrap();
+    let (sc, sout, _) = run_piped(&stock_lean, &empty, &["--json", "StandaloneWarn.lean"], b"", false);
+    assert!(sout.contains("\"kind\":\"linter.unusedVariables\""), "expected tagged JSON from stock: {sout}");
+    for run in ["1st", "2nd"] {
+        let (lc, lout, lerr) = run_piped(&leap_lean, &empty, &["--json", "StandaloneWarn.lean"], b"", true);
+        assert_eq!((lc, &lout), (sc, &sout), "standalone warn --json ({run}): stderr={lerr}");
+        assert!(lerr.is_empty(), "standalone warn --json ({run}) unexpected stderr: {lerr}");
+    }
 
     // Error & edge cases: >1 positional fails, `--stdin --version` exits 0, `--run --stdin` treats `--stdin` as file.
     let (lc, _, _) = run_piped(&leap, &ws_leap, &["env", "lean", "--stdin", "a.lean", "b.lean"], b"#check 1\n", true);

@@ -3140,6 +3140,9 @@ fn run_standalone_plan_build(
     for lib in dynlibs {
         build.arg("--load-dynlib").arg(lib);
     }
+    if !cfg.olean_only {
+        build.arg("--check-only");
+    }
     build
         .arg(module_name)
         .env("LEAP_BUILD_LANES", cfg.jobs.unwrap_or(1).to_string());
@@ -5628,12 +5631,13 @@ impl Workspace {
             base_dir
         };
         let base = base_dir;
-        let mut built_raw = if update_set || cfg.output == OutputMode::LakeThenRun { built_modules(&run_out) } else { Vec::new() };
+        let (mut built_raw, mut left_out) = if update_set || cfg.output == OutputMode::LakeThenRun { built_modules(&run_out) } else { Default::default() };
         if !update_set {
             // `leap lean`: the imports it built stay, as the `.olean` files of `lake lean` do, and the file, which it checked and
             // did not build, goes. A dependency's own overrides are in no shared set.
             built_raw.retain(|(m, _)| !modules.contains(m));
-            if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); }
+            left_out.retain(|m| !modules.contains(m));
+            if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); left_out.clear(); }
         }
         if update_set || !built_raw.is_empty() {
             let _set_lock = lock_file(&self.state.join(".set.lock"), true)
@@ -5673,7 +5677,7 @@ impl Workspace {
                 let mut sources = self.sources.take();
                 sources.add(plan.modules.iter().map(|m| (m.name.as_str(), m.file.as_path())));
                 crate::build::found::record(&set_dir, &earlier, &crate::build::found::Made { dir: &self.dir, workspace: &plan.workspace, sources: &sources,
-                    names: &made, begun: *COMMAND_BEGUN }).unwrap_or_else(|e| fail(&e));
+                    names: &made, left_out: &left_out, begun: *COMMAND_BEGUN }).unwrap_or_else(|e| fail(&e));
             }
         }
         // The modules converted from stock's `.olean` files, in this build's own output directory.
@@ -9341,7 +9345,12 @@ impl Workspace {
         let mut baseline = None;
         imports.iter().position(|import| {
             if found.has(import) || found.stock(import).is_some_and(|olean| olean.is_file()) { return false; }
-            if !plan.modules.iter().any(|m| m.name == *import && m.package != plan.root) { return true; }
+            // The workspace's set loses a build once an import has another: the command makes it again, or finds it in the cache.
+            let Some(module) = plan.modules.iter().find(|m| m.name == *import) else { return true };
+            if module.package == plan.root {
+                let package = plan.workspace.owners([(import.as_str(), Some(module.file.as_path()))])[0];
+                return !package.is_some_and(|k| found.has_lost(import, &plan.workspace.packages[k].lean_lib_dir));
+            }
             if let Some(set) = baseline.get_or_insert_with(|| self.baseline_set(plan).map(|dir| load_manifest(&dir))) {
                 return !set.names().any(|name| name == import);
             }
@@ -12940,7 +12949,8 @@ fn program_set_cached(base: &Path, kind: &str, module: &str, source: &str) -> bo
 /// Keep a nested cache failure distinct until the caller can decide how to recover.
 /// The CLI propagates the status to its retry loop. The template notifies the watchdog.
 enum ProgramError {
-    Cache(String),
+    /// The message, and whether it is recorded for the command that runs this one again, which then tells it (`partial::EVICT_VAR`).
+    Cache { message: String, is_recorded: bool },
     /// Lean's errors in the program: all of the module's `messages` (and optional `json_messages`), as its build recorded them in `work`, the directory it leaves.
     Rejected { module: String, work: PathBuf, messages: String, json_messages: Option<String> },
     Other(String),
@@ -12953,12 +12963,12 @@ impl From<String> for ProgramError {
 impl ProgramError {
     /// Leave the build's directory `work`, whose log the error names.
     fn keep_log(&self, work: &mut TempPath) {
-        if !matches!(self, Self::Cache(_)) { work.disarm(); }
+        if !matches!(self, Self::Cache { .. }) { work.disarm(); }
     }
 
     fn message(self) -> String {
         match self {
-            Self::Cache(message) | Self::Other(message) => message,
+            Self::Cache { message, .. } | Self::Other(message) => message,
             Self::Rejected { module, work, messages, .. } =>
                 format!("leap's build of {module} failed (log: {}):\n{}", work.join("build.log").display(), messages.trim()),
         }
@@ -12969,8 +12979,8 @@ impl ProgramError {
         match self {
             rejected @ Self::Rejected { .. } => fail(&rejected.message()),
             Self::Other(message) => fail(&message),
-            Self::Cache(message) => {
-                if std::env::var_os(crate::build::partial::EVICT_VAR).is_none() {
+            Self::Cache { message, is_recorded } => {
+                if !is_recorded {
                     clear_any_transient();
                     eprintln!("error: {message}");
                 }
@@ -13105,7 +13115,7 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     if !status.success() || !out.join("status.jsonl").is_file() {
         return Err(error_with_log(&format!("the build ended with {status}"), &log).into());
     }
-    let built = built_modules(&out);
+    let built = built_modules(&out).0;
     if built.is_empty() {
         let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default();
         let json_out = json_messages
@@ -13345,24 +13355,32 @@ fn check_cache_failure(code: Option<i32>, log: &Path) -> Result<(), ProgramError
     use crate::build::partial;
     if code != Some(partial::EXIT) { return Ok(()); }
     let log = std::fs::read_to_string(log).unwrap_or_default();
-    let message = partial::failure_in(&log).map(str::to_owned).or_else(|| {
+    let recorded = || {
         let file = std::env::var_os(partial::EVICT_VAR)?;
         partial::read_failures(Path::new(&file), false).ok()?.pop().map(|f| f.message)
-    }).unwrap_or_else(|| "the leap cache: an artifact could not be completed".into());
-    Err(ProgramError::Cache(message.trim_start_matches("error: ").to_owned()))
+    };
+    let (message, is_recorded) = match partial::failure_in(&log) {
+        Some(message) => (message.to_owned(), false),
+        None => match recorded() {
+            Some(message) => (message, true),
+            // The command that runs this one again knows of it, or says that it ended.
+            None => ("the leap cache: an artifact could not be completed".into(), std::env::var_os(partial::EVICT_VAR).is_some()),
+        },
+    };
+    Err(ProgramError::Cache { message: message.trim_start_matches("error: ").to_owned(), is_recorded })
 }
 
 /// The modules the build in `out` built, in build order, with their artifacts: those with an artifact, whose imports
-/// have one too.
-fn built_modules(out: &Path) -> Vec<(String, crate::artifact::Hash)> {
-    std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status").lines().filter_map(|l| {
-        let row: serde_json::Value = serde_json::from_str(l).expect("a status row");
-        if row["ifaceHit"] == true {
-            return None;
-        }
-        let hash = crate::artifact::of_hex(row["artifact"].as_str()?).expect("an artifact hash");
-        Some((row["module"].as_str().expect("a status row's module").to_owned(), hash))
-    }).collect()
+/// have one too. Then those whose artifact is over an earlier build of an import, to which the later one is the same.
+fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_hash::FxHashSet<String>) {
+    let (mut built, mut earlier) = (Vec::new(), rustc_hash::FxHashSet::default());
+    for line in std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status").lines() {
+        let row: serde_json::Value = serde_json::from_str(line).expect("a status row");
+        let Some(artifact) = row["artifact"].as_str() else { continue };
+        let module = row["module"].as_str().expect("a status row's module").to_owned();
+        if row["ifaceHit"] == true { earlier.insert(module); } else { built.push((module, crate::artifact::of_hex(artifact).expect("an artifact hash"))); }
+    }
+    (built, earlier)
 }
 
 /// `cmd`, a build of leap's own that this process starts, as a build of its own: without the variables that make a
@@ -13476,6 +13494,52 @@ fn run_resolver_interactive(
     res
 }
 
+/// Watches for a `--run-main` child actively replaying a dependency kernel image and emits a single
+/// progress notice on stderr once the replay has been running for at least [`Self::DELAY`]. Normal
+/// cached/projected starts and short replays emit nothing.
+struct ReplayNotice {
+    path: PathBuf,
+    seen_since: Option<std::time::Instant>,
+    announced: bool,
+}
+
+impl ReplayNotice {
+    const DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn new(path: PathBuf) -> Self {
+        Self { path, seen_since: None, announced: false }
+    }
+
+    fn poll(&mut self, now: std::time::Instant) -> Option<String> {
+        if self.announced {
+            return None;
+        }
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let start = *self.seen_since.get_or_insert(now);
+                if now.duration_since(start) >= Self::DELAY {
+                    self.announced = true;
+                    let count = text.trim().parse::<usize>().ok().filter(|&n| n > 0);
+                    return Some(Self::format(count));
+                }
+                None
+            }
+            Err(_) => {
+                self.seen_since = None;
+                None
+            }
+        }
+    }
+
+    fn format(count: Option<usize>) -> String {
+        match count {
+            Some(1) => "leap: preparing kernel cache for 1 dependency module (one-time for this dependency set)...".to_owned(),
+            Some(n) => format!("leap: preparing kernel cache for {n} dependency modules (one-time for this dependency set)..."),
+            None => "leap: preparing kernel cache for dependencies (one-time for this dependency set)...".to_owned(),
+        }
+    }
+}
+
 /// [`run_main`]'s run, with the streams `io`.
 fn run_program(set: &Path, module: &str, args: &[String], app: &Path, cwd: &Path, env: &[(String, Option<String>)], io: ProgramIo)
     -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>)
@@ -13556,7 +13620,17 @@ fn run_program_core(
         .map_err(|e| format!("pass the standard streams to {module}: {e}"))?;
     if let Some(streams) = &attached { streams.name_to(&mut build); }
     let log = dir.join("build.log");
-    let status = quiet_build_with_poll(build.current_dir(cwd).stdin(stdin), &log, follow, attached.is_some(), on_poll)?;
+    let mut replay_notice = (attached.is_some() && std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .then(|| ReplayNotice::new(out.join(crate::build::driver::REPLAY_NOTICE_FILE)));
+    let mut on_poll = on_poll;
+    let status = quiet_build_with_poll(build.current_dir(cwd).stdin(stdin), &log, follow, attached.is_some(), |stdin| {
+        on_poll(stdin);
+        if let Some(notice) = replay_notice.as_mut()
+            && let Some(line) = notice.poll(std::time::Instant::now())
+        {
+            eprintln!("{line}");
+        }
+    })?;
     if !status.success() || !out.join("status.jsonl").is_file() {
         return Err(error_with_log(&format!("the build ended with {status}"), &log).into());
     }
@@ -17757,7 +17831,11 @@ package dep
         std::fs::write(log.path(), "other output\nerror: the leap cache: missing proof\n").unwrap();
         assert!(super::check_cache_failure(Some(1), log.path()).is_ok());
         let err = super::check_cache_failure(Some(crate::build::partial::EXIT), log.path()).unwrap_err();
-        assert!(matches!(err, super::ProgramError::Cache(message) if message == "the leap cache: missing proof"));
+        assert!(matches!(err, super::ProgramError::Cache { message, is_recorded: false } if message == "the leap cache: missing proof"));
+        // A limit that the helper could not record, as at the limit on open files, is told by this process.
+        std::fs::write(log.path(), "other output\nerror: leap reached a limit of this system: Too many open files\n").unwrap();
+        let err = super::check_cache_failure(Some(crate::build::partial::EXIT), log.path()).unwrap_err();
+        assert!(matches!(err, super::ProgramError::Cache { message, is_recorded: false } if message == "leap reached a limit of this system: Too many open files"));
     }
 
     #[test]
@@ -20992,5 +21070,34 @@ package dep
         assert_eq!(cached_leap_only.get("DepA"), Some(&h_built));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_notice_waits_for_delay_and_announces_once() {
+        let dir = super::TempDir::new("leap-replay-notice");
+        let path = dir.path().join("kernel-replay");
+        let mut notice = super::ReplayNotice::new(path.clone());
+        let t0 = std::time::Instant::now();
+
+        // No status file: silent regardless of elapsed time.
+        assert_eq!(notice.poll(t0), None);
+        assert_eq!(notice.poll(t0 + std::time::Duration::from_secs(10)), None);
+
+        // Short replay (< DELAY) that finishes before the delay: silent and resets timer.
+        std::fs::write(&path, "517\n").unwrap();
+        assert_eq!(notice.poll(t0 + std::time::Duration::from_secs(10)), None);
+        assert_eq!(notice.poll(t0 + std::time::Duration::from_secs(11)), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(notice.poll(t0 + std::time::Duration::from_secs(15)), None);
+
+        // Long replay (>= DELAY): announces once with the module count, then stays silent.
+        std::fs::write(&path, "3311\n").unwrap();
+        let t1 = t0 + std::time::Duration::from_secs(20);
+        assert_eq!(notice.poll(t1), None);
+        assert_eq!(
+            notice.poll(t1 + super::ReplayNotice::DELAY),
+            Some("leap: preparing kernel cache for 3311 dependency modules (one-time for this dependency set)...".to_owned()),
+        );
+        assert_eq!(notice.poll(t1 + std::time::Duration::from_secs(30)), None);
     }
 }
