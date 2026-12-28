@@ -67,6 +67,8 @@ def check(record, data, binaries):
         has_decoder = any(line.startswith("body\t") and line.split("\t", 2)[1].endswith(
             "::build::leanchecker_stream::decode_child_main") for line in stream)
     decoder = 'Some("--leanchecker-decode-child")'
+    require(has_decoder == any(p["mode"] == "--leanchecker-decode-child" for p in sites["processArguments"]),
+            "decoder body and process argument disagree")
     expected_root_modes = sorted(cli_dispatchers | command_patterns | ({decoder} if has_decoder else set()))
     root_modes_list = sites.get("rootModes")
     require(isinstance(root_modes_list, list) and root_modes_list == expected_root_modes,

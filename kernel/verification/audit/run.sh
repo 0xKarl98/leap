@@ -30,6 +30,7 @@ fi
 cmp -s lean-toolchain ../metalean/lean-toolchain || fail "Proof toolchains differ" 2
 toolchain=$(cat lean-toolchain) || fail "Cannot read lean-toolchain" 2
 [[ $toolchain == leanprover/lean4:v* ]] || fail "Expected a pinned Lean release" 2
+unset LD_LIBRARY_PATH LD_PRELOAD
 export ELAN_TOOLCHAIN="$toolchain"
 lean=$(elan which lean) || fail "Cannot resolve $toolchain with elan" 2
 [[ $lean == /*/bin/lean ]] || fail "Expected an absolute toolchain path" 2
@@ -42,7 +43,7 @@ export PATH="$stock:$PATH" LEAN_SYSROOT="${stock%/bin}" LEAN="$lean" LAKE="$stoc
 {
   echo "$toolchain" &&
   "$lean" --version &&
-  sha256sum "$stock"/{lean,lake,leanchecker}
+  sha256sum "$stock"/{lean,lake,leanchecker} "$LEAN_SYSROOT"/lib/lean/{libInit_shared,libLake_shared,libleanshared*}.so
 } >"$out/build/toolchain.log" || fail "Cannot record stock tools" 2
 
 message=$(bash ../audit/prebuild.sh "$out/build")
@@ -88,7 +89,7 @@ python3 ../audit/premises.py "$log" "$out" "$previous" || fail "Incomplete premi
 if grep -Eq '^warning: (audit|layered|models|src|generated|theory)/' "$log"; then
   fail "Refinement emitted a warning" 1
 fi
-python3 -I ../audit/fixtures/pages-rel.py >"$out/build/pages-rel.log" 2>&1 ||
+"$stock/lake" env /usr/bin/env PATH="$PATH" python3 -I ../audit/fixtures/pages-rel.py "$lean" >"$out/build/pages-rel.log" 2>&1 ||
   fail "Page-relation generator output differs from the committed files; see build/pages-rel.log" 1
 "$stock/lake" env /usr/bin/env PATH="$PATH" python3 -B ../audit/fixtures/check.py "$out/build/fixtures" >"$out/build/fixtures.log" 2>&1 ||
   fail "Release-audit fixture failed" 1
