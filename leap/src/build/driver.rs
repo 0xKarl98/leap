@@ -5727,7 +5727,12 @@ fn from_olean(cx: &mut Cx, m: &str, k: usize, olean: &std::path::Path, file: &st
     let revision = cx.e.m.env.revision();
     let stand_in_mod = enter_stand_in(cx, m, start);
     let attempt = (|| -> Result<(String, Vec<(std::path::PathBuf, crate::artifact::Hash)>), OleanError> {
-        let files = crate::elab::lean_meta::StockFiles::of(olean).map_err(OleanError::retryable)?;
+        let files = if file == olean {
+            crate::elab::lean_meta::StockFiles::of_or_untraced(olean)
+        } else {
+            crate::elab::lean_meta::StockFiles::of(olean)
+        }
+        .map_err(OleanError::retryable)?;
         olean_fault("read", m);
         let (mut stock, regions, images, consumed) = crate::elab::lean_meta::stock_module(&mut cx.e, m, &files, stand_in_mod).map_err(OleanError::retryable)?;
         olean_fault("decode", m);

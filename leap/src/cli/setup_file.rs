@@ -763,6 +763,61 @@ fn verify_setup_import_arts(
     Ok((ordered, source_set.map(|(_, ds)| ds)))
 }
 
+/// Resolve imports absent from `available` (`base_set ∪ setup.importArts`) by searching `LEAN_PATH`
+/// for stock `.olean` files (matching `Lean/Environment.lean:2633-2645`), recursively resolving
+/// their transitive `.olean` imports in topological order so `leap build` converts and kernel-checks
+/// each fallback `.olean` before elaborating the target file.
+fn resolve_lean_path_fallback_oleans(
+    root_imports: &[Import],
+    available: &FxHashSet<&str>,
+    lean_path_dirs: &[String],
+) -> Result<Vec<crate::build::plan::Module>, String> {
+    fn visit(
+        name: &str,
+        available: &FxHashSet<&str>,
+        lean_path_dirs: &[String],
+        visiting: &mut FxHashSet<String>,
+        visited: &mut FxHashSet<String>,
+        out: &mut Vec<crate::build::plan::Module>,
+    ) -> Result<(), String> {
+        if available.contains(name) || visited.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_owned()) {
+            return Err(format!("cyclic import involving `{name}` while resolving LEAN_PATH fallback"));
+        }
+        let olean = crate::build::lsp_env::find_olean(name, lean_path_dirs, &[])
+            .filter(|p| p.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "unknown module `{name}` (not present in setup importArts, toolchain, or LEAN_PATH)"
+                )
+            })?;
+        let (is_module, imports) = crate::elab::lean_meta::stock_header_or_untraced(&olean)
+            .map_err(|e| format!("failed to read LEAN_PATH fallback `{}` ({}): {e}", name, olean.display()))?;
+        for imp in &imports {
+            visit(&imp.module, available, lean_path_dirs, visiting, visited, out)?;
+        }
+        visiting.remove(name);
+        visited.insert(name.to_owned());
+        let mut m = file_module(name, &olean, is_module, imports);
+        m.olean = Some(olean.clone());
+        m.olean_as_is = Some(olean);
+        m.raw_lean = false;
+        m.skip_stock_olean = false;
+        out.push(m);
+        Ok(())
+    }
+
+    let mut visiting = FxHashSet::default();
+    let mut visited = FxHashSet::default();
+    let mut out = Vec::new();
+    for imp in root_imports {
+        visit(&imp.module, available, lean_path_dirs, &mut visiting, &mut visited, &mut out)?;
+    }
+    Ok(out)
+}
+
 /// `bin/lean --setup <setup.json> [--load-dynlib ...] [--plugin ...] [-D ...] <file>`.
 pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     if !args.plugins.is_empty() {
@@ -863,23 +918,37 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
         }
     };
 
-    // Every direct import of the file must exist in `base_set ∪ ordered_extra`.
+    // Imports present in `base_set ∪ ordered_extra` are loaded from the verified setup set; any
+    // remaining imports fall back to stock `.olean` files on `LEAN_PATH` (matching stock Lean's
+    // `Lean/Environment.lean:2633-2645`), which `leap build` converts and checks through Leap's kernel.
     let available: FxHashSet<&str> = base_set
         .names()
         .chain(ordered_extra.iter().map(|(n, _)| n.as_str()))
         .collect();
-    for imp in &imports {
-        if !available.contains(imp.module.as_str()) {
-            eprintln!("error: unknown module `{}` (not present in setup importArts or toolchain)", imp.module);
-            return 1;
+    let fallback_modules = if imports.iter().any(|imp| !available.contains(imp.module.as_str())) {
+        let shown = super::plan_olean_search_path(None, None);
+        let lp_count = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
+        match resolve_lean_path_fallback_oleans(&imports, &available, &shown[..lp_count]) {
+            Ok(mods) => mods,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
         }
-    }
+    } else {
+        Vec::new()
+    };
+    let all_available: FxHashSet<&str> = available
+        .iter()
+        .copied()
+        .chain(fallback_modules.iter().map(|m| m.name.as_str()))
+        .collect();
 
     let module_name = if setup.name.is_empty() {
-        super::raw_lean_module_name(&file_lex, |n| available.contains(n))
+        super::raw_lean_module_name(&file_lex, |n| all_available.contains(n))
     } else {
-        if available.contains(setup.name.as_str()) {
-            eprintln!("error: setup module `{}` cannot also appear in its own importArts", setup.name);
+        if all_available.contains(setup.name.as_str()) {
+            eprintln!("error: setup module `{}` cannot also appear in its own imports", setup.name);
             return 1;
         }
         setup.name
@@ -905,7 +974,12 @@ pub(super) fn run_lean_with_setup(args: &LeanShimArgs, cwd: &Path) -> i32 {
     module.raw_lean = false;
     module.skip_stock_olean = true;
 
-    let plan: Plan = file_plan(module, false, false);
+    let mut plan: Plan = file_plan(module, false, false);
+    if !fallback_modules.is_empty() {
+        let target = plan.modules.pop().expect("target module");
+        plan.modules = fallback_modules;
+        plan.modules.push(target);
+    }
     let mut all_dynlibs: Vec<PathBuf> = args.dynlibs.clone();
     for d in setup.dynlibs {
         if !all_dynlibs.contains(&d) {
@@ -990,5 +1064,22 @@ mod tests {
         assert_eq!(h.imports.len(), 2);
         assert!(!h.imports[0].import_all && h.imports[0].is_exported && !h.imports[0].is_meta);
         assert!(h.imports[1].import_all && !h.imports[1].is_exported && !h.imports[1].is_meta);
+    }
+
+    #[test]
+    fn lean_path_fallback_reports_unknown_module_when_absent() {
+        let imps = vec![Import {
+            module: "Missing.Mod".into(),
+            import_all: false,
+            is_exported: true,
+            is_meta: false,
+        }];
+        let avail: FxHashSet<&str> = ["Init"].into_iter().collect();
+        let err = match resolve_lean_path_fallback_oleans(&imps, &avail, &[]) {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing module error"),
+        };
+        assert!(err.contains("unknown module `Missing.Mod`"), "{err}");
+        assert!(err.contains("LEAN_PATH"), "{err}");
     }
 }

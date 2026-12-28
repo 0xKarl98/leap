@@ -2839,7 +2839,7 @@ fn run_standalone_plan_build(
         .arg(&out)
         .arg("--lean-file")
         .arg(file_abs);
-    if no_user_cache {
+    if no_user_cache || !dynlibs.is_empty() {
         build.arg("--no-user-cache");
     }
     for lib in dynlibs {
@@ -5285,10 +5285,13 @@ impl Workspace {
         let (mut built_raw, mut left_out) = if update_set || cfg.output == OutputMode::LakeThenRun { built_modules(&run_out) } else { Default::default() };
         if !update_set {
             // `leap lean`: the imports it built stay, as the `.olean` files of `lake lean` do, and the file, which it checked and
-            // did not build, goes. A dependency's own overrides are in no shared set.
+            // did not build, goes. A dependency's own overrides and `--load-dynlib` builds are in no shared set.
             built_raw.retain(|(m, _)| !modules.contains(m));
             left_out.retain(|m| !modules.contains(m));
-            if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); left_out.clear(); }
+            if !dynlibs.is_empty() || plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) {
+                built_raw.clear();
+                left_out.clear();
+            }
         }
         if update_set || !built_raw.is_empty() {
             let _set_lock = lock_file(&self.state.join(".set.lock"), true)
@@ -5636,7 +5639,13 @@ impl Workspace {
             self.prior_stand_ins(is_deps)
         };
         let prior_set = (!is_deps).then(|| self.set());
-        let hits = cached_prefix(&cache, base_view, &unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins);
+        let hits = if dynlibs.is_empty() {
+            cached_prefix(&cache, base_view, &unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins)
+        } else {
+            // `--load-dynlib` libraries are not part of the user cache key; bypass cached hits so
+            // dynlib and non-dynlib invocations never replay each other's artifacts.
+            Vec::new()
+        };
         let any_required_iface_hit = match exact_set {
             ExactSet::None => false,
             ExactSet::All => hits.iter().any(|(_, _, _, is_iface)| *is_iface),
@@ -5846,6 +5855,7 @@ impl Workspace {
             own_build(&mut build);
             build.arg("build").arg("--plan").arg(run_plan_guard.path()).arg(&build_base).arg(out);
             if let Some(file) = checked { build.arg("--lean-file").arg(file); }
+            if !dynlibs.is_empty() { build.arg("--no-user-cache"); }
             for lib in dynlibs { build.arg("--load-dynlib").arg(lib); }
             if targets.len() > 16 {
                 let targets_file = out.with_extension("targets");

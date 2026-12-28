@@ -495,5 +495,81 @@ else
   fi
 fi
 
+# 3i. `--load-dynlib` cache key isolation (#1231): a build with `--load-dynlib` must never be replayed
+#     without it (and vice versa).
+DYN_HOME="$TMP/dyn-home"
+mkdir -p "$DYN_HOME"
+cat > "$TMP/dynprobe.c" <<'EOF'
+#include <stdint.h>
+uint64_t leap_dynprobe_val(void) { return 42; }
+EOF
+cc -shared -fPIC "$TMP/dynprobe.c" -o "$TMP/libdynprobe.so"
+cat > "$TMP/DynProbe.lean" <<'EOF'
+@[extern "leap_dynprobe_val"] opaque dynprobeVal : Unit → UInt64
+#eval dynprobeVal ()
+EOF
+set +e
+(cd "$TMP" && env HOME="$DYN_HOME" ELAN_HOME="$ELAN_DIR" "$LEAP_LEAN" --load-dynlib "$TMP/libdynprobe.so" DynProbe.lean) >"$TMP/dyn-with.out" 2>"$TMP/dyn-with.err"
+DYN_WITH_RC=$?
+(cd "$TMP" && env HOME="$DYN_HOME" ELAN_HOME="$ELAN_DIR" "$LEAP_LEAN" DynProbe.lean) >"$TMP/dyn-without.out" 2>"$TMP/dyn-without.err"
+DYN_WITHOUT_RC=$?
+set -e
+if [ "$DYN_WITH_RC" = 0 ] && [[ "$(cat "$TMP/dyn-with.out")" == *"42"* ]] && [ "$DYN_WITHOUT_RC" != 0 ]; then
+  ok "load-dynlib-does-not-poison-cache-for-plain-run"
+else
+  fail "load-dynlib-does-not-poison-cache-for-plain-run (with=$DYN_WITH_RC out='$(cat "$TMP/dyn-with.out")' err='$(cat "$TMP/dyn-with.err")'; without=$DYN_WITHOUT_RC out='$(cat "$TMP/dyn-without.out")')"
+fi
+
+# Reverse direction: warm cache on a plain file, then pass a nonexistent `--load-dynlib` — must not replay cache.
+cat > "$TMP/DynPlain.lean" <<'EOF'
+def plainVal : Nat := 7
+#eval plainVal
+EOF
+set +e
+(cd "$TMP" && env HOME="$DYN_HOME" ELAN_HOME="$ELAN_DIR" "$LEAP_LEAN" DynPlain.lean) >"$TMP/dp1.out" 2>"$TMP/dp1.err"
+DP1_RC=$?
+(cd "$TMP" && env HOME="$DYN_HOME" ELAN_HOME="$ELAN_DIR" "$LEAP_LEAN" --load-dynlib "$TMP/no-such-lib.so" DynPlain.lean) >"$TMP/dp2.out" 2>"$TMP/dp2.err"
+DP2_RC=$?
+set -e
+if [ "$DP1_RC" = 0 ] && [ "$DP2_RC" != 0 ]; then
+  ok "plain-cache-not-replayed-when-load-dynlib-given"
+else
+  fail "plain-cache-not-replayed-when-load-dynlib-given (plain=$DP1_RC dyn=$DP2_RC err='$(cat "$TMP/dp2.err")')"
+fi
+
+# 3j. `lean --setup` LEAN_PATH fallback for modules absent from `setup.importArts` (#1231)
+LP_DIR="$TMP/lp-mods"
+mkdir -p "$LP_DIR"
+printf 'leanprover/lean4:v4.37.0\n' > "$LP_DIR/lean-toolchain"
+cat > "$LP_DIR/LpA.lean" <<'EOF'
+def lpAVal : Nat := 19
+EOF
+cat > "$LP_DIR/LpB.lean" <<'EOF'
+import LpA
+def lpBVal : Nat := lpAVal + 23
+EOF
+cat > "$LP_DIR/LpUse.lean" <<'EOF'
+import LpB
+#eval lpBVal
+EOF
+cat > "$LP_DIR/lp-partial.json" <<'EOF'
+{"dynlibs":[],"importArts":{},"isModule":false,"name":"LpUse","options":{},"plugins":[]}
+EOF
+(cd "$LP_DIR" && env ELAN_HOME="$ELAN_DIR" "$STOCK_LEAN" -o "$LP_DIR/LpA.olean" LpA.lean)
+(cd "$LP_DIR" && env ELAN_HOME="$ELAN_DIR" LEAN_PATH="$LP_DIR" "$STOCK_LEAN" -o "$LP_DIR/LpB.olean" LpB.lean)
+set +e
+(cd "$LP_DIR" && env ELAN_HOME="$ELAN_DIR" LEAN_PATH="$LP_DIR" "$STOCK_LEAN" --setup "$LP_DIR/lp-partial.json" LpUse.lean) >"$TMP/lpu-s.out" 2>"$TMP/lpu-s.err"
+LPU_S_RC=$?
+(cd "$LP_DIR" && env ELAN_HOME="$ELAN_DIR" LEAN_PATH="$LP_DIR" "$LEAP_LEAN" --setup "$LP_DIR/lp-partial.json" LpUse.lean) >"$TMP/lpu-l.out" 2>"$TMP/lpu-l.err"
+LPU_L_RC=$?
+(cd "$LP_DIR" && env ELAN_HOME="$ELAN_DIR" LEAN_PATH="" "$LEAP_LEAN" --setup "$LP_DIR/lp-partial.json" LpUse.lean) >"$TMP/lpu-miss.out" 2>"$TMP/lpu-miss.err"
+LPU_MISS_RC=$?
+set -e
+if [ "$LPU_S_RC" = 0 ] && [ "$LPU_L_RC" = 0 ] && [ "$(cat "$TMP/lpu-s.out")" = "$(cat "$TMP/lpu-l.out")" ] && [ "$LPU_MISS_RC" != 0 ] && [[ "$(cat "$TMP/lpu-miss.err")" == *"unknown module"* ]]; then
+  ok "lean-setup-lean-path-fallback-matches-stock"
+else
+  fail "lean-setup-lean-path-fallback-matches-stock (stock=$LPU_S_RC:'$(cat "$TMP/lpu-s.out")' leap=$LPU_L_RC:'$(cat "$TMP/lpu-l.out")' err='$(cat "$TMP/lpu-l.err")' miss=$LPU_MISS_RC:'$(cat "$TMP/lpu-miss.err")')"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
