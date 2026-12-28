@@ -1554,8 +1554,8 @@ fn child_discover_topo(
         return Err(e);
     }
 
-    // Kahn's wave-level topological sort: detects cycles and groups independent modules at the same DAG wave
-    // adjacent to each other (sorted by `(is_module, import_all_key, name)`) for high-efficiency view batching.
+    // Kahn's wave-level topological sort: detects cycles and orders modules deterministically by DAG wave
+    // (tie-broken by `(is_module, import_all_key, name)`).
     let mut all_names: Vec<String> = metas.keys().cloned().collect();
     all_names.sort_unstable();
     let n_all = all_names.len();
