@@ -36,6 +36,8 @@ name = "Other"
 [[lean_lib]]
 name = "Above"
 [[lean_lib]]
+name = "Mod"
+[[lean_lib]]
 name = "Listed"
 needs = ["data"]
 [[input_file]]
@@ -101,6 +103,21 @@ def whole_again():
 code, out = run(work / "waits", "lean", "Use.lean")
 assert code == 0 and "does not depend on any axioms" in out, out
 whole_again()
+
+# A module below the root is built again and says something else, which is nothing to what imports it: the root waits as before.
+(proj / "say").write_text("one\n")
+write("M10", source["M10"].replace("theorem", "import Lean\nopen Lean Elab Command\nrun_cmd do logInfo (← IO.FS.readFile \"say\")\ntheorem", 1))
+rows, out = build()
+assert rows["Proj"].get("waiting") and not rows["Proj"].get("cached") and "one" in out, (rows["Proj"], out)
+(proj / "say").write_text("two\n")
+rows, out = build()
+assert rows["Proj"].get("waiting") and rows["Proj"].get("cached") and "two" in out and "Built Proj.M10" in out and "Built Proj " not in out, (rows["Proj"], out)
+rows, out = build()
+assert rows["Proj"].get("waiting") and all(row.get("cached") for row in rows.values()), (rows, out)
+code, out = run(work / "waits", "lean", "Use.lean")
+assert code == 0 and "does not depend on any axioms" in out, out
+whole_again()
+print("a root goes on waiting when nothing changed that it sees")
 
 # What takes the workspace's build as it is: `lake env lean`, and the export, which prints nothing else.
 edit("M5", "more")
@@ -386,5 +403,28 @@ assert listed() == (True, True) and listed() == (False, True)
 (proj / "data.txt").write_text("2\n")
 assert listed() == (True, False) and listed() == (False, False)
 print("a root that waits follows its library's other inputs")
+
+# A root of the module system goes on waiting over another build of an import, whose new theorem is private. What needs the root has it over that one.
+for m in "ABCDE":
+    (proj / "Mod").mkdir(exist_ok=True)
+    (proj / f"Mod/{m}.lean").write_text(f"module\npublic theorem {m}.t : 1 = 1 := rfl\n")
+(proj / "Mod.lean").write_text("module\n" + "".join(f"public import Mod.{m}\n" for m in "ABCDE"))
+def mod():
+    code, out = run(work / "waits", "build", "Mod")
+    assert code == 0, out
+    rows = {row["module"]: row for row in map(json.loads, (proj / ".lake/leap/build/status.jsonl").read_text().splitlines())}
+    return rows["Mod"].get("waiting"), "Built Mod " in out, in_set(work / "waits")["Mod.A"]
+mod()
+with (proj / "Mod/A.lean").open("a") as file: file.write("public theorem A.more : 1 = 1 := rfl\n")
+first = mod()
+assert first[:2] == (True, True), first
+with (proj / "Mod/A.lean").open("a") as file: file.write("theorem hidden : 1 = 1 := rfl\n")
+second = mod()
+assert second[:2] == (True, False) and second[2] != first[2], (first, second)
+(proj / "UseMod.lean").write_text("import Mod\ntheorem useMod : 1 = 1 := A.more\n#print axioms useMod\n")
+for command in (("env", "lean"), ("lean",)):
+    code, out = run(work / "waits", *command, "UseMod.lean", options=())
+    assert code == 0 and "does not depend on any axioms" in out, (command, out)
+print("a root goes on waiting over a private change")
 print("leap-build waiting-root: pass")
 PY

@@ -2800,6 +2800,50 @@ impl<'a> Zygote<'a> {
         }
     }
 
+    /// The cache lacks `k`, whose imports are all published: it is to be built, unless it is a root that waits and goes on waiting.
+    fn miss(&mut self, k: usize) {
+        if self.keep_waiting(k) { return; }
+        self.uncached[k] = true;
+        self.uncached_count += 1;
+    }
+
+    /// Publish the root `k` as it waits since an earlier build, if its imports are to it what they were then, whatever else changed in
+    /// them, and their names let it wait: as an ordinary module's artifact is taken from the cache by its imports' interfaces.
+    fn keep_waiting(&mut self, k: usize) -> bool {
+        if !self.cx.artifacts.waiting[k] { return false; }
+        let (layout, name) = (self.layout, &self.layout.names[k]);
+        let dir = PathBuf::from(std::env::var_os(DEFER_ROOTS).expect("the records of the roots"));
+        let Some((_, kept)) = fs::read(of_root(&dir, name, "over")).ok().and_then(|record| serde_json::from_slice::<(String, Waits)>(&record).ok()) else { return false };
+        let Some(module) = self.module_keys[k] else { return false };
+        let mut edges = Vec::with_capacity(layout.imports[k].len());
+        for (j, flags) in &layout.imports[k] {
+            let Some(digests) = self.published_digests(*j) else { return false };
+            edges.push((super::interface::ImportEdge { module: &layout.names[*j], public: flags.contains('p'), all: flags.contains('a'), meta: flags.contains('m') }, digests));
+        }
+        let (trace, _) = super::interface::compute_import_and_trans(layout.module[k], edges);
+        let key = super::user_cache::UserCache::interface_key(&module, layout.module[k], &trace);
+        let interface = waiting_interface(&key, self.cache.as_ref().and_then(|c| c.inputs(name)));
+        if kept.module != *name || kept.interface.as_ref() != Some(&interface) { return false; }
+        let mut closure = Vec::new();
+        for j in self.cx.artifacts.imports_below(k) {
+            let Some(artifact) = self.published_artifact(j) else { return false };
+            closure.push((layout.names[j].as_str(), artifact));
+        }
+        let stores = self.cx.artifacts.stores();
+        if !super::closure_names::may_wait(&of_root(&dir, name, "names"), &closure, |hash| super::artifacts::open_in(&stores, hash)).unwrap_or(false) { return false; }
+        let on_stand_ins = layout.imports[k].iter().any(|&(j, _)| self.published_module_on_stand_ins(j));
+        let artifacts: FxHashMap<&str, crate::artifact::Hash> = closure.into_iter().collect();
+        let imports: Vec<_> = layout.imports[k].iter().map(|(j, _)| (&layout.names[*j], crate::artifact::hex(&artifacts[layout.names[*j].as_str()]))).collect();
+        let row = serde_json::json!({"module": name, "status": "built", "cached": true, "waiting": true, "onStandIns": on_stand_ins, "source": kept.source,
+            "imports": imports, "interface": interface});
+        self.stripe.publish_cached(&[(k, row.clone())]);
+        self.published_on_stand_ins[k] = Some(on_stand_ins);
+        self.published[k] = Some(None);
+        self.published_rows[k] = Some(row);
+        self.lane.set_published(k);
+        true
+    }
+
     /// Publish the modules the user's cache has among those ready (unpublished, unclaimed, their imports published), as
     /// a lane that took one from the cache would: its artifact in the store, its messages and its row, keyed by its
     /// imports' published artifacts, none of them installed. Only the modules to build then fork a lane; those the
@@ -2854,10 +2898,7 @@ impl<'a> Zygote<'a> {
                     changed = true;
                 }
                 self.publish_hit_batch(hits_batch);
-                for k in misses {
-                    self.uncached[k] = true;
-                    self.uncached_count += 1;
-                }
+                for k in misses { self.miss(k); }
                 self.lane.newly_ready.extend(unevaluated);
                 continue;
             }
@@ -3007,8 +3048,7 @@ impl<'a> Zygote<'a> {
                         deferred_misses.push(k);
                     } else {
                         changed = true;
-                        self.uncached[k] = true;
-                        self.uncached_count += 1;
+                        self.miss(k);
                     }
                 }
                 if !invalidated.is_empty() {
@@ -3094,17 +3134,16 @@ impl<'a> Zygote<'a> {
             } else {
                 super::par::map(&ready.iter().zip(&imports).collect::<Vec<_>>(), |&(&k, imp)| lookup_one(k, imp))
             };
-            let mut hits_batch = Vec::new();
+            let (mut hits_batch, mut misses) = (Vec::new(), Vec::new());
             for (k, hit) in ready.into_iter().zip(entries) {
                 changed = true;
-                if let Some(h) = hit {
-                    hits_batch.push((k, h));
-                } else {
-                    self.uncached[k] = true;
-                    self.uncached_count += 1;
+                match hit {
+                    Some(h) => hits_batch.push((k, h)),
+                    None => misses.push(k),
                 }
             }
             self.publish_hit_batch(hits_batch);
+            for k in misses { self.miss(k); }
         }
     }
 
@@ -6684,10 +6723,20 @@ pub(crate) struct Waits {
     pub imports: Vec<(String, String)>,
     /// The digest of the source it was elaborated from.
     pub source: String,
+    /// What its imports were to it ([`waiting_interface`]).
+    pub interface: Option<String>,
     /// The plan's row of it, by which it can be built again.
     pub planned: Option<super::plan::Module>,
     /// Where it was built.
     pub place: Option<super::found::Place>,
+}
+
+/// What a waiting root was elaborated over, as an importer sees it: its key in the cache by its imports' interfaces, `key`, and what its
+/// library takes besides its modules ([`super::plan::NativeKey::inputs`]), which the cache's entries hold.
+pub(super) fn waiting_interface(key: &crate::artifact::Hash, inputs: Option<&str>) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("leap waiting root: interface");
+    hasher.update(key).update(&[u8::from(inputs.is_some())]).update(inputs.unwrap_or_default().as_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 impl Waits {

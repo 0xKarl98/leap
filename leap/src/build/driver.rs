@@ -1417,6 +1417,8 @@ fn build_with(
         // Whether the module came from the user's cache, and whether from stock's `.olean` of it.
         let mut from_cache = false;
         let mut from_olean_module = false;
+        // What the imports are to a root that waits.
+        let mut interface = None;
         let prior_fault = failure.and_then(|f| f.build.as_ref().or(f.stand_in.as_ref()));
         let cached_stand_in = cached.as_ref().filter(|r| r["standIn"] == true);
         let s = if let Some(j) = blocker {
@@ -1630,7 +1632,10 @@ fn build_with(
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, &mut stages);
-                if cx.artifacts.waiting[k] { set_waiting_root(&mut cx, None); }
+                if cx.artifacts.waiting[k] {
+                    set_waiting_root(&mut cx, None);
+                    interface = iface_key.map(|key| super::checkpoint::waiting_interface(&key, native_keys.get(m).and_then(|n| n.inputs.as_deref())));
+                }
                 let mut reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 let looked_outside = reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || !reads.linter_files.is_empty() || reads.untracked || reads.path_observed || reads.dynamic_imports.is_some());
                 // Built in place of stock's file, which was not usable: another there may be.
@@ -1746,7 +1751,7 @@ fn build_with(
                     "artifact": crate::artifact::hex(&cx.artifacts.hash(k))})
             }
             Status::Waiting { source } => json!({"module": m, "status": "built", "waiting": true, "source": source.map(|s| crate::artifact::hex(&s)),
-                "imports": cx.artifacts.imported(layout.imports[k].iter().map(|&(j, _)| j))}),
+                "imports": cx.artifacts.imported(layout.imports[k].iter().map(|&(j, _)| j)), "interface": interface}),
             Status::Built { compared: None } => json!({"module": m, "status": "built", "artifact": cx.artifacts.artifact(k).map(|h| crate::artifact::hex(&h))}),
             Status::Incompatible { first_difference } => {
                 json!({"module": m, "status": "built", "compatible": false, "firstDifference": first_difference, "irCompatible": null, "irDifference": null})

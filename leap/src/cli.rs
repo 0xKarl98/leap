@@ -9565,8 +9565,9 @@ enum ExactSet {
 /// elaborated, and committed by a kernel when something first needs it. Until then it has no artifact and is in no set.
 ///
 /// For each root there is a record beside the workspace's set of what it was elaborated over, if that gave no messages and
-/// depended on nothing else ([`crate::build`]'s rows say so): a build over the same has nothing to do for it. It vouches
-/// for nothing that a kernel checks.
+/// depended on nothing else ([`crate::build`]'s rows say so): a build over the same has nothing to do for it. A build that
+/// has other modules to do keeps the root as well if its imports are the same to an importer. The record vouches for nothing
+/// that a kernel checks.
 struct WaitingRoots {
     /// Of the records, and the indexes of names that the build keeps.
     dir: PathBuf,
@@ -9591,7 +9592,7 @@ fn waiting_rows(status: &str) -> Vec<serde_json::Value> {
 
 /// The root of the status row `row`, which waits.
 fn waiting_row(row: &serde_json::Value) -> crate::build::Waits {
-    serde_json::from_value(serde_json::json!({"module": row["module"], "imports": row["imports"], "source": row["source"]})).expect("a waiting root's row")
+    serde_json::from_value(serde_json::json!({"module": row["module"], "imports": row["imports"], "source": row["source"], "interface": row["interface"]})).expect("a waiting root's row")
 }
 
 /// What a workspace's builds keep of its roots ([`crate::build::of_root`]).
@@ -9639,7 +9640,7 @@ impl WaitingRoots {
         use std::io::Write;
         let path = out.join("status.jsonl");
         let mut rows = String::new();
-        for root in roots { rows += &format!("{}\n", serde_json::json!({"module": root.module, "status": "built", "cached": true, "waiting": true, "source": root.source, "imports": root.imports})); }
+        for root in roots { rows += &format!("{}\n", serde_json::json!({"module": root.module, "status": "built", "cached": true, "waiting": true, "source": root.source, "imports": root.imports, "interface": root.interface})); }
         std::fs::File::options().append(true).open(&path).and_then(|mut file| file.write_all(rows.as_bytes()))
             .unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
     }
