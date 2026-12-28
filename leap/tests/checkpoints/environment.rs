@@ -2089,6 +2089,21 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
         assert_eq!(run_in(&other, &leap, &["env", "lean", "Same.lean"]), theirs, "{extension}");
     }
     fs::remove_dir_all(other.join(".lake/build/lib/lean")).unwrap();
+    // An import that needs only the IR of a module does without its data.
+    let lib = other.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    assert!(Command::new("cp").arg("-as").arg(own.join("Std")).arg(&lib).status().unwrap().success());
+    let basic = lib.join("Std/Data/HashMap/Basic.olean");
+    for (gone, error) in [(&["olean.private"][..], "Basic.olean.private': No such file or directory"), (&["olean.server", "olean"], no_data)] {
+        for extension in gone { fs::remove_file(basic.with_extension(extension)).unwrap(); }
+        for (header, error) in [("module\nmeta import Lean.ConstTrie", ""), ("import Lean.ConstTrie", error)] {
+            fs::write(other.join("Same.lean"), format!("{header}\n#check Nat\n")).unwrap();
+            let theirs = run_in(&other, &stock, &["env", "lean", "Same.lean"]);
+            assert!(theirs.0 == Some(if error.is_empty() { 0 } else { 1 }) && theirs.1.contains(error), "{gone:?} {header}: {theirs:?}");
+            assert_eq!(run_in(&other, &leap, &["env", "lean", "Same.lean"]), theirs, "{gone:?} {header}");
+        }
+    }
+    fs::remove_dir_all(&lib).unwrap();
     // Each root of the toolchain's set is one of Lean's own. leap's meta layer is not.
     let modules = fs::read_to_string(toolchain_set().join("modules.txt")).unwrap();
     let mut roots = std::collections::BTreeMap::new();

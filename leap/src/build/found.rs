@@ -576,13 +576,16 @@ impl Elsewhere {
         // Lean's `/` on paths, as in [`super::lsp_env::find_olean`].
         let file = |extension: &str| PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, extension).display()));
         let olean = file("olean");
-        if !olean.exists() { return Some(Presence::Missing); }
+        if !olean.exists() {
+            let has_ir = ["ir.sig", "ir"].iter().all(|extension| file(extension).exists());
+            return Some(if has_ir { Presence::NoData(super::lsp_env::format_unknown_import(module, &self.search_path, None)) } else { Presence::Missing });
+        }
         let Some(own) = self.file_of_lean(&olean, module) else { return Some(Presence::Replaced) };
         // Lean reads all files of a `module`'s data.
         for extension in ["olean.server", "olean.private"] {
             let (file, own) = (file(extension), own.with_extension(extension));
             if !own.exists() || is_same_file(&file, &own) { continue; }
-            return Some(if file.exists() { Presence::Replaced } else { Presence::Cut(file) });
+            return Some(if file.exists() { Presence::Replaced } else { Presence::NoData(format!("failed to open file '{}': No such file or directory", file.display())) });
         }
         Some(Presence::Found)
     }
@@ -617,7 +620,7 @@ impl Elsewhere {
         match broken {
             Broken::Data(module) => Some(super::lsp_env::format_unknown_import(&text(module), &self.search_path, None)),
             Broken::Ir(module) => Some(format!("missing data file for module {}", text(module))),
-            Broken::Cut(file) => Some(format!("failed to open file '{}': No such file or directory", file.display())),
+            Broken::NoData(error) => Some(error),
             Broken::Replaced(module) => {
                 let module = text(module);
                 Some(format!("{} has a `{module}` before Lean's own, and leap has only Lean's own", self.roots[root_of(&module)]))
@@ -663,7 +666,7 @@ mod tests {
         for extension in ["olean.server", "olean.private"] { std::fs::write(lib.join(&file).with_extension(extension), extension).unwrap(); }
         for extension in ["olean.server", "olean.private"] {
             let part = own.join(&file).with_extension(extension);
-            assert!(matches!(presence("Lean's"), Presence::Cut(file) if file == part));
+            assert!(matches!(presence("Lean's"), Presence::NoData(error) if error.contains(&*part.to_string_lossy())));
             std::fs::write(&part, extension).unwrap();
         }
         assert!(matches!(presence("Lean's"), Presence::Found));
