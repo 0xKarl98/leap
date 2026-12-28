@@ -15,7 +15,132 @@ use lean_rt::region::module_data;
 use lean_rt::view::Str;
 use lean_rt::views::{IrDecl, Name, NameView};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write};
+
+mod ty_serde {
+    use lean_rt::ir::Ty;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn to_u8(ty: Ty) -> u8 {
+        match ty {
+            Ty::Float => 0,
+            Ty::U8 => 1,
+            Ty::U16 => 2,
+            Ty::U32 => 3,
+            Ty::U64 => 4,
+            Ty::USize => 5,
+            Ty::Erased => 6,
+            Ty::Object => 7,
+            Ty::TObject => 8,
+            Ty::Float32 => 9,
+            Ty::Struct => 10,
+            Ty::Union => 11,
+            Ty::Tagged => 12,
+            Ty::Void => 13,
+        }
+    }
+
+    fn from_u8(v: u8) -> Result<Ty, String> {
+        match v {
+            0 => Ok(Ty::Float),
+            1 => Ok(Ty::U8),
+            2 => Ok(Ty::U16),
+            3 => Ok(Ty::U32),
+            4 => Ok(Ty::U64),
+            5 => Ok(Ty::USize),
+            6 => Ok(Ty::Erased),
+            7 => Ok(Ty::Object),
+            8 => Ok(Ty::TObject),
+            9 => Ok(Ty::Float32),
+            10 => Ok(Ty::Struct),
+            11 => Ok(Ty::Union),
+            12 => Ok(Ty::Tagged),
+            13 => Ok(Ty::Void),
+            _ => Err(format!("invalid IR Ty tag {v}")),
+        }
+    }
+
+    pub fn serialize<S: Serializer>(ty: &Ty, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(to_u8(*ty))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Ty, D::Error> {
+        let v = u8::deserialize(d)?;
+        from_u8(v).map_err(serde::de::Error::custom)
+    }
+
+    pub mod vec {
+        use super::*;
+        use serde::ser::SerializeSeq;
+
+        pub fn serialize<S: Serializer>(tys: &[Ty], s: S) -> Result<S::Ok, S::Error> {
+            let mut seq = s.serialize_seq(Some(tys.len()))?;
+            for &ty in tys {
+                seq.serialize_element(&to_u8(ty))?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Ty>, D::Error> {
+            let raw = Vec::<u8>::deserialize(d)?;
+            raw.into_iter()
+                .map(|v| from_u8(v).map_err(serde::de::Error::custom))
+                .collect()
+        }
+    }
+
+    pub mod sig_map {
+        use super::*;
+        use crate::exe_meta::ExeName;
+        use rustc_hash::FxHashMap;
+
+        #[derive(Serialize, Deserialize)]
+        struct Entry(ExeName, #[serde(with = "super::vec")] Vec<Ty>, #[serde(with = "super")] Ty);
+
+        pub fn serialize<S: Serializer>(
+            map: &FxHashMap<ExeName, (Vec<Ty>, Ty)>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            let entries: Vec<Entry> = map
+                .iter()
+                .map(|(k, (ps, r))| Entry(k.clone(), ps.clone(), *r))
+                .collect();
+            entries.serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<FxHashMap<ExeName, (Vec<Ty>, Ty)>, D::Error> {
+            let entries = Vec::<Entry>::deserialize(d)?;
+            Ok(entries.into_iter().map(|Entry(k, ps, r)| (k, (ps, r))).collect())
+        }
+    }
+
+    pub mod ty_map {
+        use super::*;
+        use crate::exe_meta::ExeName;
+        use rustc_hash::FxHashMap;
+
+        pub fn serialize<S: Serializer>(
+            map: &FxHashMap<ExeName, Ty>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            let entries: Vec<(ExeName, u8)> = map.iter().map(|(k, &v)| (k.clone(), to_u8(v))).collect();
+            entries.serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<FxHashMap<ExeName, Ty>, D::Error> {
+            let entries = Vec::<(ExeName, u8)>::deserialize(d)?;
+            entries
+                .into_iter()
+                .map(|(k, v)| Ok((k, from_u8(v).map_err(serde::de::Error::custom)?)))
+                .collect()
+        }
+    }
+}
 
 // ============================================================================
 // 1. Verbatim Lean 4.37.0 `Lean/Compiler/NameMangling.lean` & `ModPkgExt.lean`
@@ -30,14 +155,14 @@ pub enum InitPhase {
 
 /// An exact component of a Lean `Name` (`Name.str` vs `Name.num`), preserving embedded dots and
 /// distinguishing numeric components from digit-only string components.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NameSeg {
     Str(String),
     Num(u64),
 }
 
 /// Exact, thread-safe representation of a Lean `Name` (root-to-leaf segments).
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ExeName(pub Vec<NameSeg>);
 
 impl ExeName {
@@ -301,7 +426,7 @@ pub struct ExeImport {
     pub is_all: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternEntryKind {
     Standard(String),
     Inline(String),
@@ -309,26 +434,29 @@ pub enum ExternEntryKind {
     Opaque,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitEntry {
     pub decl: ExeName,
     pub init_fn: Option<ExeName>,
     pub is_builtin: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CExternSig {
     pub kind: ExternEntryKind,
+    #[serde(with = "ty_serde::vec")]
     pub params: Vec<Ty>,
+    #[serde(with = "ty_serde")]
     pub ret: Ty,
 }
 
 /// Global compiler decisions shared across all modules of an executable build.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExeWorld {
     /// Total IR parameter arity of every known declaration (for `Pap` emission).
     pub arities: FxHashMap<ExeName, usize>,
     /// Exact IR `(params, ret)` signature of every known declaration (for void/erased filtering).
+    #[serde(with = "ty_serde::sig_map")]
     pub decl_sigs: FxHashMap<ExeName, (Vec<Ty>, Ty)>,
     /// Owning package (`modPkgExt`) of every known declaration (for `getSymbolStem`).
     pub decl_pkg: FxHashMap<ExeName, Option<String>>,
@@ -339,6 +467,7 @@ pub struct ExeWorld {
     /// Lean names of declarations backed by C extern entries (including empty/inline externs).
     pub c_externs: FxHashMap<ExeName, CExternSig>,
     /// All known nullary declarations (`params.isEmpty()`) and their IR return type.
+    #[serde(with = "ty_serde::ty_map")]
     pub nullary_types: FxHashMap<ExeName, Ty>,
     /// Set of declarations that are compiler-extracted closed terms (lazy once cells).
     pub closed_terms: FxHashSet<ExeName>,
@@ -351,7 +480,101 @@ pub struct ExeWorld {
     pub stock_core_modules: FxHashSet<ExeName>,
 }
 
+/// Serializable IR declaration signature summary for `ModuleWorldDelta`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IrDeclSummary {
+    pub name: ExeName,
+    #[serde(with = "ty_serde::vec")]
+    pub params: Vec<Ty>,
+    #[serde(with = "ty_serde")]
+    pub ret: Ty,
+    pub first_ext_sym: Option<String>,
+}
+
+/// Serializable per-module contribution to `ExeWorld`, used to cache module summaries across
+/// incremental executable builds without re-opening unchanged `.oleap` artifacts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModuleWorldDelta {
+    pub module_name: ExeName,
+    pub pkg: Option<String>,
+    pub is_module: bool,
+    pub decl_export: Vec<(ExeName, String)>,
+    pub extern_attrs: Vec<(ExeName, ExternEntryKind)>,
+    pub ir_decls: Vec<IrDeclSummary>,
+}
+
 impl ExeWorld {
+    /// Merge a module's world delta into `self`, marking it as a stock core module when `is_stock_core` is true.
+    pub fn apply_delta(&mut self, delta: &ModuleWorldDelta, is_stock_core: bool) {
+        self.module_pkgs
+            .insert(delta.module_name.clone(), delta.pkg.clone());
+        self.module_is_module
+            .insert(delta.module_name.clone(), delta.is_module);
+        if is_stock_core {
+            self.stock_core_modules.insert(delta.module_name.clone());
+        }
+        for (d, s) in &delta.decl_export {
+            self.decl_export.insert(d.clone(), s.clone());
+        }
+        let mut local_externs: FxHashMap<&ExeName, &ExternEntryKind> = FxHashMap::default();
+        for (d, k) in &delta.extern_attrs {
+            local_externs.insert(d, k);
+        }
+        for IrDeclSummary {
+            name: fname,
+            params: ptys,
+            ret,
+            first_ext_sym,
+        } in &delta.ir_decls
+        {
+            self.arities.insert(fname.clone(), ptys.len());
+            self.decl_sigs.insert(fname.clone(), (ptys.clone(), *ret));
+            self.decl_pkg.insert(fname.clone(), delta.pkg.clone());
+            self.decl_module
+                .insert(fname.clone(), delta.module_name.clone());
+            if ptys.is_empty() {
+                self.nullary_types.insert(fname.clone(), *ret);
+                if fname.is_closed_term() {
+                    self.closed_terms.insert(fname.clone());
+                }
+            }
+            if first_ext_sym.is_some() || local_externs.contains_key(fname) {
+                let kind = match (local_externs.get(fname).copied(), first_ext_sym.as_deref()) {
+                    (Some(ExternEntryKind::Adhoc), Some(c_sym)) => {
+                        ExternEntryKind::Standard(c_sym.to_owned())
+                    }
+                    (Some(k), _) => k.clone(),
+                    (None, Some(c_sym)) => ExternEntryKind::Standard(c_sym.to_owned()),
+                    (None, None) => ExternEntryKind::Opaque,
+                };
+                self.c_externs.insert(
+                    fname.clone(),
+                    CExternSig {
+                        kind,
+                        params: ptys.clone(),
+                        ret: *ret,
+                    },
+                );
+            }
+        }
+        for (fname, kind) in &delta.extern_attrs {
+            if !self.c_externs.contains_key(fname) {
+                let (ptys, ret) = self
+                    .decl_sigs
+                    .get(fname)
+                    .cloned()
+                    .unwrap_or_else(|| (Vec::new(), Ty::Object));
+                self.c_externs.insert(
+                    fname.clone(),
+                    CExternSig {
+                        kind: kind.clone(),
+                        params: ptys,
+                        ret,
+                    },
+                );
+            }
+        }
+    }
     /// Compute the canonical C-ABI symbol name (`EmitC.toCName`) for `decl_name`.
     pub fn c_name(&self, decl_name: &ExeName) -> String {
         let export = self.decl_export.get(decl_name).map(String::as_str);
@@ -469,15 +692,41 @@ impl ExeModuleInfo<'_> {
 }
 
 // ============================================================================
-// 3. Environment Extension Extraction from `lean_rt::images::Images`
+// 3. Environment Extension Extraction from `ModuleData` or raw `.oleap` entries
 // ============================================================================
 
-/// Read `Lean.modPkgExt` (`Array (Option String)`) from a `ModuleData` root.
-/// In Lean 4.37 (`Lean/Compiler/ModPkgExt.lean`), `modPkgExt` is a private extension in a `module`
-/// file (`_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt`); older builds use `Lean.modPkgExt`.
-pub fn read_mod_pkg(root: Ref<'_>) -> Option<String> {
-    let es = Images::entries(root, "_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt")
-        .or_else(|| Images::entries(root, "Lean.modPkgExt"))?;
+/// Find an extension's entry array inside a raw `Array (Name × Array EnvExtensionEntry)` table
+/// (both `ModuleData.entries` and `.oleap` `Section::Ir` / `Section::Entries` parts).
+pub fn lookup_entries_in_array<'a>(entries: Ref<'a>, ext_name: &str) -> Option<Ref<'a>> {
+    for i in 0..entries.array_size() {
+        let pair = entries.array_get(i);
+        if let Ok(n) = pair.field(0).downcast::<Name>()
+            && name_string(n) == ext_name
+        {
+            return Some(pair.field(1));
+        }
+    }
+    None
+}
+
+/// Extract `Lean.IR.declMapExt` declarations from a raw `Array (Name × Array EnvExtensionEntry)` table.
+pub fn extract_ir_decls_from_entries<'a>(entries: Ref<'a>) -> Vec<Ref<'a, IrDecl>> {
+    let Some(arr) = lookup_entries_in_array(entries, "Lean.IR.declMapExt") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.array_size());
+    for i in 0..arr.array_size() {
+        if let Ok(d) = arr.array_get(i).downcast::<IrDecl>() {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Read `Lean.modPkgExt` (`Array (Option String)`) from a raw entries array.
+pub fn read_mod_pkg_from_entries(entries: Ref<'_>) -> Option<String> {
+    let es = lookup_entries_in_array(entries, "_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt")
+        .or_else(|| lookup_entries_in_array(entries, "Lean.modPkgExt"))?;
     if es.array_size() == 0 {
         return None;
     }
@@ -493,9 +742,19 @@ pub fn read_mod_pkg(root: Ref<'_>) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Read `(line, column)` declaration start positions from `Lean.declRangeExt` (`MapDeclarationExtension DeclarationRanges`).
-fn read_decl_positions(root: Ref<'_>, out: &mut FxHashMap<ExeName, (usize, usize)>) {
-    let Some(es) = Images::entries(root, "Lean.declRangeExt") else {
+/// Read `Lean.modPkgExt` (`Array (Option String)`) from a `ModuleData` root.
+/// In Lean 4.37 (`Lean/Compiler/ModPkgExt.lean`), `modPkgExt` is a private extension in a `module`
+/// file (`_private.Lean.Compiler.ModPkgExt.0.Lean.modPkgExt`); older builds use `Lean.modPkgExt`.
+pub fn read_mod_pkg(root: Ref<'_>) -> Option<String> {
+    read_mod_pkg_from_entries(root.field(module_data::ENTRIES))
+}
+
+/// Read `(line, column)` declaration start positions from `Lean.declRangeExt` in a raw entries array.
+pub fn read_decl_positions_from_entries(
+    entries: Ref<'_>,
+    out: &mut FxHashMap<ExeName, (usize, usize)>,
+) {
+    let Some(es) = lookup_entries_in_array(entries, "Lean.declRangeExt") else {
         return;
     };
     for i in 0..es.array_size() {
@@ -522,6 +781,11 @@ fn read_decl_positions(root: Ref<'_>, out: &mut FxHashMap<ExeName, (usize, usize
                 .or_insert((line_obj.unbox(), col_obj.unbox()));
         }
     }
+}
+
+/// Read `(line, column)` declaration start positions from `Lean.declRangeExt` (`MapDeclarationExtension DeclarationRanges`).
+fn read_decl_positions(root: Ref<'_>, out: &mut FxHashMap<ExeName, (usize, usize)>) {
+    read_decl_positions_from_entries(root.field(module_data::ENTRIES), out);
 }
 
 /// Read `ModuleData.isModule` (scalar byte 0 after the 7 object fields of `ModuleData`).
@@ -565,8 +829,13 @@ pub fn read_imports(
     out
 }
 
-pub fn read_init_attr(root: Ref<'_>, ext: &str, is_builtin: bool, out: &mut Vec<InitEntry>) {
-    let Some(es) = Images::entries(root, ext) else {
+pub fn read_init_attr_from_entries(
+    entries: Ref<'_>,
+    ext: &str,
+    is_builtin: bool,
+    out: &mut Vec<InitEntry>,
+) {
+    let Some(es) = lookup_entries_in_array(entries, ext) else {
         return;
     };
     for i in 0..es.array_size() {
@@ -592,8 +861,12 @@ pub fn read_init_attr(root: Ref<'_>, ext: &str, is_builtin: bool, out: &mut Vec<
     }
 }
 
-pub fn read_export_attr(root: Ref<'_>) -> Vec<(ExeName, String)> {
-    let Some(es) = Images::entries(root, "Lean.exportAttr") else {
+pub fn read_init_attr(root: Ref<'_>, ext: &str, is_builtin: bool, out: &mut Vec<InitEntry>) {
+    read_init_attr_from_entries(root.field(module_data::ENTRIES), ext, is_builtin, out);
+}
+
+pub fn read_export_attr_from_entries(entries: Ref<'_>) -> Vec<(ExeName, String)> {
+    let Some(es) = lookup_entries_in_array(entries, "Lean.exportAttr") else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -609,14 +882,18 @@ pub fn read_export_attr(root: Ref<'_>) -> Vec<(ExeName, String)> {
     out
 }
 
-pub fn read_meta_ext(root: Ref<'_>, out: &mut FxHashSet<ExeName>) {
+pub fn read_export_attr(root: Ref<'_>) -> Vec<(ExeName, String)> {
+    read_export_attr_from_entries(root.field(module_data::ENTRIES))
+}
+
+pub fn read_meta_ext_from_entries(entries: Ref<'_>, out: &mut FxHashSet<ExeName>) {
     // Match `EmitC.lean:1051` (`isMarkedMeta`): ONLY `metaExt` (never `declMetaExt`, which is a
     // superset containing runtime declarations transitively used by `meta` code).
     for ext_name in [
         "_private.Lean.Compiler.MetaAttr.0.Lean.metaExt",
         "Lean.metaExt",
     ] {
-        let Some(es) = Images::entries(root, ext_name) else {
+        let Some(es) = lookup_entries_in_array(entries, ext_name) else {
             continue;
         };
         for i in 0..es.array_size() {
@@ -628,10 +905,17 @@ pub fn read_meta_ext(root: Ref<'_>, out: &mut FxHashSet<ExeName>) {
     }
 }
 
+pub fn read_meta_ext(root: Ref<'_>, out: &mut FxHashSet<ExeName>) {
+    read_meta_ext_from_entries(root.field(module_data::ENTRIES), out);
+}
+
 /// Decode `Lean.ExternAttrData` from `Lean.externAttr` entries (`(declName, { entries : List ExternEntry })`),
 /// taking the **first** entry whose backend is `all` or `c` (`ExternAttr.lean:getExternEntryForAux`).
-pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<ExeName, ExternEntryKind>) {
-    let Some(es) = Images::entries(root, "Lean.externAttr") else {
+pub fn read_extern_attr_from_entries(
+    entries: Ref<'_>,
+    out: &mut FxHashMap<ExeName, ExternEntryKind>,
+) {
+    let Some(es) = lookup_entries_in_array(entries, "Lean.externAttr") else {
         return;
     };
     for i in 0..es.array_size() {
@@ -696,6 +980,79 @@ pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<ExeName, ExternEntryK
         // `| some .opaque | none` emits an ordinary Lean call).
         let kind = chosen.unwrap_or(ExternEntryKind::Opaque);
         out.insert(ExeName::from_lean(decl_n), kind);
+    }
+}
+
+pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<ExeName, ExternEntryKind>) {
+    read_extern_attr_from_entries(root.field(module_data::ENTRIES), out);
+}
+
+/// Merge `preserveOrder := true` `builtinInitAttr` and `regularInitAttr` lists into source order
+/// using `Lean.declRangeExt` start positions (builtin first when positions are equal or absent).
+pub fn merge_init_entries(
+    builtin_inits: Vec<InitEntry>,
+    regular_inits: Vec<InitEntry>,
+    decl_positions: &FxHashMap<ExeName, (usize, usize)>,
+) -> Vec<InitEntry> {
+    let mut inits = Vec::with_capacity(builtin_inits.len() + regular_inits.len());
+    let (mut bi, mut ri) = (0usize, 0usize);
+    while bi < builtin_inits.len() && ri < regular_inits.len() {
+        let bpos = decl_positions.get(&builtin_inits[bi].decl);
+        let rpos = decl_positions.get(&regular_inits[ri].decl);
+        let take_regular = matches!((bpos, rpos), (Some(bp), Some(rp)) if rp < bp);
+        if take_regular {
+            inits.push(regular_inits[ri].clone());
+            ri += 1;
+        } else {
+            inits.push(builtin_inits[bi].clone());
+            bi += 1;
+        }
+    }
+    inits.extend(builtin_inits.into_iter().skip(bi));
+    inits.extend(regular_inits.into_iter().skip(ri));
+    inits
+}
+
+/// Extract a serializable `ModuleWorldDelta` from a module's raw entries tables (`.oleap`
+/// `Section::Ir` and `Section::Entries` parts) and decoded IR declarations.
+pub fn extract_world_delta(
+    module_name: ExeName,
+    is_module: bool,
+    entry_tables: &[Ref<'_>],
+    ir_decls: &[Ref<'_, IrDecl>],
+) -> ModuleWorldDelta {
+    let mut pkg = None;
+    let mut export_map: FxHashMap<ExeName, String> = FxHashMap::default();
+    let mut extern_map: FxHashMap<ExeName, ExternEntryKind> = FxHashMap::default();
+    for &tbl in entry_tables {
+        if pkg.is_none() {
+            pkg = read_mod_pkg_from_entries(tbl);
+        }
+        for (d, s) in read_export_attr_from_entries(tbl) {
+            export_map.insert(d, s);
+        }
+        read_extern_attr_from_entries(tbl, &mut extern_map);
+    }
+    let mut decls = Vec::with_capacity(ir_decls.len());
+    for &d in ir_decls {
+        let head = decode_head(d);
+        let fname = ExeName::from_lean(head.name());
+        let ptys: Vec<Ty> = head.params.iter().map(|p| p.ty).collect();
+        let first_ext_sym = head.ext.and_then(|v| v.into_iter().next());
+        decls.push(IrDeclSummary {
+            name: fname,
+            params: ptys,
+            ret: head.ret,
+            first_ext_sym,
+        });
+    }
+    ModuleWorldDelta {
+        module_name,
+        pkg,
+        is_module,
+        decl_export: export_map.into_iter().collect(),
+        extern_attrs: extern_map.into_iter().collect(),
+        ir_decls: decls,
     }
 }
 
@@ -924,27 +1281,7 @@ pub fn extract_exe_program<'a>(
                 collect(part.root());
             }
         }
-        // Both `builtinInitAttr` and `regularInitAttr` set `preserveOrder := true` (`InitAttr.lean:69`),
-        // so each list is already in exact declaration order. Merge them by source position from
-        // `Lean.declRangeExt` so mixed `builtin_initialize` and `initialize` blocks run in the same
-        // source order as stock's `EmitC` (`declOrderExt`). Where a position is missing or two are
-        // equal, the builtin hook goes first.
-        let mut inits = Vec::with_capacity(builtin_inits.len() + regular_inits.len());
-        let (mut bi, mut ri) = (0usize, 0usize);
-        while bi < builtin_inits.len() && ri < regular_inits.len() {
-            let bpos = decl_positions.get(&builtin_inits[bi].decl);
-            let rpos = decl_positions.get(&regular_inits[ri].decl);
-            let take_regular = matches!((bpos, rpos), (Some(bp), Some(rp)) if rp < bp);
-            if take_regular {
-                inits.push(regular_inits[ri].clone());
-                ri += 1;
-            } else {
-                inits.push(builtin_inits[bi].clone());
-                bi += 1;
-            }
-        }
-        inits.extend(builtin_inits.into_iter().skip(bi));
-        inits.extend(regular_inits.into_iter().skip(ri));
+        let inits = merge_init_entries(builtin_inits, regular_inits, &decl_positions);
 
         let mut closed_terms = FxHashSet::default();
         for &d in &decls {

@@ -7,7 +7,7 @@
 //!   `tailcc` for wide arities with AArch64 even stack-arg padding and `@leap.exe.tshim.N`).
 //! - Calls into stock prebuilt core archives, C `@[extern]`s, `@[export]`s, module initializers,
 //!   and closure entries use stock's C ABI (`ccc` with `zeroext` on `uint8_t`/`uint16_t`/`bool`,
-//!   `uwtable` without `nounwind` for C++ exception unwinding).
+//!   C-ABI (`zeroext`/`signext`, `dso_local`, `nounwind uwtable` matching stock `leanc` C mode).
 //! - Allocation, deallocation, sticky RC (`LEAN_RC_STICKY`, `LEAN_RC_INC_MAX`), once cells,
 //!   static simple ground terms, `initialize_*`, and `main`/`run_main` match stock Lean 4.37
 //!   `lean.h`, `SimpleGroundExpr.lean`, and `EmitC.lean`.
@@ -161,6 +161,18 @@ fn exe_tail_shimmed(nparams: usize) -> bool {
     cfg!(target_arch = "aarch64") && nparams > 8
 }
 
+/// LLVM return type for an internal `@t_*` function. Non-wide functions (`1 <= nparams <= 6`)
+/// use their exact scalar LLVM type (`i8`/`i16`/`i32`/`float`/`double`) so LLVM's `TailCallElim`
+/// can turn associative accumulator recursion (e.g. `1 + check l + check r` returning `UInt32`)
+/// into a loop without `trunc`/`zext` wrappers hiding the recurrence. Nullary init thunks and
+/// wide `tailcc` functions (`nparams > 6`) keep uniform `i64`.
+fn exe_fn_ret_ty(nparams: usize, ret: &Ty) -> &'static str {
+    if nparams == 0 || nparams > 6 {
+        return "i64";
+    }
+    c_abi_ty(ret)
+}
+
 fn tail_shim_def(words: usize) -> String {
     let params: String = (0..words).map(|i| format!(", i64 %a{i}")).collect();
     let args: String = (0..words)
@@ -168,7 +180,7 @@ fn tail_shim_def(words: usize) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "define linkonce_odr hidden i64 @leap.exe.tshim.{words}(ptr %f{params}) noinline uwtable {{\n  %r = notail call tailcc i64 %f({args})\n  ret i64 %r\n}}\n"
+        "define linkonce_odr dso_local hidden i64 @leap.exe.tshim.{words}(ptr %f{params}) noinline nounwind uwtable {{\n  %r = notail call tailcc i64 %f({args})\n  ret i64 %r\n}}\n"
     )
 }
 
@@ -206,6 +218,7 @@ impl Resolve for Callees {
 struct ModuleEmitter<'a> {
     world: &'a ExeWorld,
     defined_fns: FxHashSet<ExeName>,
+    local_ret_tys: FxHashMap<ExeName, Ty>,
     defined_globals: FxHashMap<ExeName, Ty>,
     local_closed_terms: FxHashMap<ExeName, Ty>,
     static_ground: FxHashMap<ExeName, String>,
@@ -228,6 +241,7 @@ impl<'a> ModuleEmitter<'a> {
         Self {
             world,
             defined_fns: FxHashSet::default(),
+            local_ret_tys: FxHashMap::default(),
             defined_globals: FxHashMap::default(),
             local_closed_terms: FxHashMap::default(),
             static_ground: FxHashMap::default(),
@@ -266,10 +280,22 @@ impl<'a> ModuleEmitter<'a> {
         id
     }
 
+    fn fn_ret_ty(&self, name: &ExeName) -> Ty {
+        self.local_ret_tys
+            .get(name)
+            .or_else(|| self.world.decl_sigs.get(name).map(|(_, r)| r))
+            .copied()
+            .unwrap_or(Ty::Object)
+    }
+
     fn declare_c(&mut self, sym: &str, decl: &str) {
-        self.extern_c_decls
-            .entry(sym.to_owned())
-            .or_insert_with(|| decl.to_owned());
+        self.extern_c_decls.entry(sym.to_owned()).or_insert_with(|| {
+            if decl.ends_with("nounwind") {
+                decl.to_owned()
+            } else {
+                format!("{decl} nounwind")
+            }
+        });
     }
 
     /// Resolve the `ccc` function symbol to place inside a `lean_closure_object` for `callee`.
@@ -311,6 +337,7 @@ pub(crate) struct ExeFun<'a, 'b> {
     callees: &'a [ExeName],
     code: &'a Code,
     nparams: usize,
+    ret_ty: Ty,
     out: String,
     tmp: u32,
     label: u32,
@@ -440,8 +467,23 @@ impl ExeFun<'_, '_> {
             self.begin(&done);
         }
     }
+    pub(crate) fn inc_ref_n(&mut self, o: &str, n: u32) {
+        if n == 0 {
+            return;
+        }
+        if n <= LEAN_RC_INC_MAX {
+            self.line(&format!("call void @lean_inc_ref(i64 {o}, i32 {n})"));
+        } else {
+            let p = self.t();
+            self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
+            self.line(&format!("call void @lean_inc_ref_huge_n(ptr {p}, i64 {n})"));
+        }
+    }
     pub(crate) fn dec_obj(&mut self, o: &str) {
         self.line(&format!("call void @lean_dec(i64 {o})"));
+    }
+    pub(crate) fn dec_ref(&mut self, o: &str) {
+        self.line(&format!("call void @lean_dec_ref(i64 {o})"));
     }
     fn fill_buf(&mut self, vs: &[String]) {
         if vs.len() > self.buf {
@@ -479,11 +521,11 @@ impl ExeFun<'_, '_> {
             self.line("unreachable");
             self.begin(&ok);
         }
-        let hdr = 1u64
-            | (sz << 32)
-            | (((objs as u64) & 0xff) << 48)
-            | (((tag as u64) & 0xff) << 56);
-        self.line(&format!("store i64 {hdr}, ptr {p}, align 8"));
+        self.line(&format!("store i32 1, ptr {p}, align 4"));
+        let upper = (sz as u32) | ((objs & 0xff) << 16) | ((tag & 0xff) << 24);
+        let p4 = self.t();
+        self.line(&format!("{p4} = getelementptr inbounds i8, ptr {p}, i64 4"));
+        self.line(&format!("store i32 {upper}, ptr {p4}, align 4"));
         let tail_words = (sz - 8 - 8 * (objs as u64)) / 8;
         let base_off = 8 + 8 * (objs as u64);
         if tail_words <= 4 {
@@ -605,7 +647,7 @@ impl ExeFun<'_, '_> {
                     c_args.push(format!("{pty} {cv}"));
                 }
                 let ret_decl = c_abi_ret_ty(&sig.ret);
-                let decl = format!("declare {ret_decl} @{c_sym}({})", param_tys.join(", "));
+                let decl = format!("declare {ret_decl} @{c_sym}({}) nounwind", param_tys.join(", "));
                 self.m.declare_c(c_sym, &decl);
                 let raw = self.t();
                 self.line(&format!(
@@ -704,7 +746,7 @@ impl ExeFun<'_, '_> {
         if boxed_wide {
             let words: Vec<String> = non_void.iter().map(|(v, _)| v.clone()).collect();
             self.fill_buf(&words);
-            let decl = format!("declare {ret_decl} @{c_sym}(ptr)");
+            let decl = format!("declare {ret_decl} @{c_sym}(ptr) nounwind");
             self.m.declare_c(&c_sym, &decl);
             let raw = self.t();
             self.line(&format!("{raw} = call {ret_decl} @{c_sym}(ptr %buf)"));
@@ -718,7 +760,7 @@ impl ExeFun<'_, '_> {
                 let cv = self.narrow_for_c_abi(v, ty);
                 c_args.push(format!("{pty} {cv}"));
             }
-            let decl = format!("declare {ret_decl} @{c_sym}({})", param_tys.join(", "));
+            let decl = format!("declare {ret_decl} @{c_sym}({}) nounwind", param_tys.join(", "));
             self.m.declare_c(&c_sym, &decl);
             let raw = self.t();
             self.line(&format!(
@@ -740,20 +782,29 @@ impl ExeFun<'_, '_> {
         }
         let callee_cc = exe_fn_cc(vs.len());
         let caller_cc = exe_fn_cc(self.nparams);
-        let r = self.t();
+        let ret = self.m.fn_ret_ty(name);
+        let rty = exe_fn_ret_ty(vs.len(), &ret);
+        let raw = self.t();
         if !tail && exe_tail_shimmed(args.len()) {
             self.m.shims.insert(args.len());
             self.line(&format!(
-                "{r} = call i64 @leap.exe.tshim.{}(ptr {sym}, {})",
+                "{raw} = call i64 @leap.exe.tshim.{}(ptr {sym}, {})",
                 args.len(),
                 args.join(", ")
             ));
-        } else {
-            self.wide_tail |= exe_tail_shimmed(args.len());
-            let kw = if tail && callee_cc == caller_cc { "tail " } else { "" };
-            self.line(&format!("{r} = {kw}call {callee_cc}i64 {sym}({})", args.join(", ")));
+            return raw;
         }
-        r
+        self.wide_tail |= exe_tail_shimmed(args.len());
+        let kw = if tail && callee_cc == caller_cc { "tail " } else { "" };
+        self.line(&format!(
+            "{raw} = {kw}call {callee_cc}{rty} {sym}({})",
+            args.join(", ")
+        ));
+        if rty == "i64" {
+            raw
+        } else {
+            self.widen_from_c_abi(&raw, &ret)
+        }
     }
 
     fn eval_expr(&mut self, e: &Expr, ty: &Ty, tail: bool) -> String {
@@ -768,19 +819,16 @@ impl ExeFun<'_, '_> {
                 }
             }
             Expr::Reset(n, y) => {
+                // Match `EmitC.lean:591-600`: `Reset` is always emitted on a heap object.
                 let o = self.rd(*y);
-                let pre = self.cur();
-                let sc = self.is_scalar(&o);
-                let (check_rc, excl, shared, done) = (self.l(), self.l(), self.l(), self.l());
-                self.line(&format!("br i1 {sc}, label %{done}, label %{check_rc}, !prof !0"));
-                self.begin(&check_rc);
                 let p = self.t();
                 self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
                 let rc = self.t();
-                self.line(&format!("{rc} = load atomic i32, ptr {p} monotonic, align 4"));
+                self.line(&format!("{rc} = load i32, ptr {p}, align 4"));
                 let c = self.t();
                 self.line(&format!("{c} = icmp eq i32 {rc}, 1"));
-                self.line(&format!("br i1 {c}, label %{excl}, label %{shared}"));
+                let (excl, shared, done) = (self.l(), self.l(), self.l());
+                self.line(&format!("br i1 {c}, label %{excl}, label %{shared}, !prof !2"));
                 self.begin(&excl);
                 for i in 0..*n {
                     let f = self.load("i64", &o, layout::ctor_word(i as u64));
@@ -789,21 +837,17 @@ impl ExeFun<'_, '_> {
                 let excl_end = self.cur();
                 self.line(&format!("br label %{done}"));
                 self.begin(&shared);
-                self.dec_obj(&o);
+                self.dec_ref(&o);
                 let shared_end = self.cur();
                 self.line(&format!("br label %{done}"));
                 self.begin(&done);
-                let r = self.t();
-                self.line(&format!(
-                    "{r} = phi i64 [ 1, %{pre} ], [ {o}, %{excl_end} ], [ 1, %{shared_end} ]"
-                ));
-                r
+                self.phi((&o, &excl_end), ("1", &shared_end))
             }
             Expr::Reuse(y, info, upd, ys) => {
                 let o = self.rd(*y);
                 let s = self.is_scalar(&o);
                 let (fresh, keep, done) = (self.l(), self.l(), self.l());
-                self.line(&format!("br i1 {s}, label %{fresh}, label %{keep}"));
+                self.line(&format!("br i1 {s}, label %{fresh}, label %{keep}, !prof !0"));
                 self.begin(&fresh);
                 let n = self.alloc_ctor(info.cidx, info.size, 8 * info.usize + info.ssize);
                 let fresh_end = self.cur();
@@ -1025,23 +1069,17 @@ impl ExeFun<'_, '_> {
             }
             Expr::Lit(Lit::Str(s)) => self.static_str_ptr(s.as_str()),
             Expr::IsShared(x) => {
+                // Match `EmitC.lean:693`: `!lean_is_exclusive(x)` (always a heap object).
                 let o = self.rd(*x);
-                let pre = self.cur();
-                let sc = self.is_scalar(&o);
-                let (chk, done) = (self.l(), self.l());
-                self.line(&format!("br i1 {sc}, label %{done}, label %{chk}, !prof !0"));
-                self.begin(&chk);
                 let p = self.t();
                 self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
                 let rc = self.t();
-                self.line(&format!("{rc} = load atomic i32, ptr {p} monotonic, align 4"));
+                self.line(&format!("{rc} = load i32, ptr {p}, align 4"));
                 let ne1 = self.t();
                 self.line(&format!("{ne1} = icmp ne i32 {rc}, 1"));
                 let v = self.t();
                 self.line(&format!("{v} = zext i1 {ne1} to i64"));
-                self.line(&format!("br label %{done}"));
-                self.begin(&done);
-                self.phi(("1", &pre), (&v, &chk))
+                v
             }
         }
     }
@@ -1098,34 +1136,43 @@ impl ExeFun<'_, '_> {
                         &v,
                     );
                 }
-                Instr::Inc(x, cnt, _) => {
+                Instr::Inc(x, cnt, check) => {
                     let o = self.rd(*x);
-                    self.inc_n(&o, *cnt);
+                    if *check {
+                        self.inc_n(&o, *cnt);
+                    } else {
+                        self.inc_ref_n(&o, *cnt);
+                    }
                 }
-                Instr::Dec(x, cnt, _) => {
+                Instr::Dec(x, cnt, check) => {
                     let o = self.rd(*x);
                     for _ in 0..*cnt {
-                        self.dec_obj(&o);
+                        if *check {
+                            self.dec_obj(&o);
+                        } else {
+                            self.dec_ref(&o);
+                        }
                     }
                 }
                 Instr::Del(x) => {
                     let o = self.rd(*x);
-                    let s = self.is_scalar(&o);
-                    let (del, done) = (self.l(), self.l());
-                    self.line(&format!("br i1 {s}, label %{done}, label %{del}, !prof !0"));
-                    self.begin(&del);
                     let p = self.t();
                     self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
                     self.line(&format!("call void @mi_free(ptr {p})"));
-                    self.line(&format!("br label %{done}"));
-                    self.begin(&done);
                 }
             }
         }
         match &*b.term {
             Term::Ret(a) => {
                 let v = self.arg(a);
-                self.line(&format!("ret i64 {v}"));
+                let ret_ty = self.ret_ty;
+                let rty = exe_fn_ret_ty(self.nparams, &ret_ty);
+                if rty == "i64" {
+                    self.line(&format!("ret i64 {v}"));
+                } else {
+                    let rv = self.narrow_for_c_abi(&v, &ret_ty);
+                    self.line(&format!("ret {rty} {rv}"));
+                }
             }
             Term::Jmp(j, ys) => {
                 let vs: Vec<String> = ys.iter().map(|a| self.arg(a)).collect();
@@ -1156,6 +1203,9 @@ impl ExeFun<'_, '_> {
                 } else {
                     v
                 };
+                // Match `EmitC.lean:874-891`: an exhaustive `Case` (no explicit default arm) uses
+                // its last arm as the `switch` default so 2-arm cases lower to a single compare
+                // without an unreachable panic block.
                 let mut default_lbl = None;
                 let mut cases = Vec::new();
                 let mut alt_blocks = Vec::new();
@@ -1168,8 +1218,15 @@ impl ExeFun<'_, '_> {
                     }
                     alt_blocks.push((lbl, blk));
                 }
-                let def = default_lbl.unwrap_or_else(|| self.l());
-                let has_explicit_default = alts.iter().any(|(c, _, _)| c.is_none());
+                let mut emit_unreachable_def = false;
+                let def = if let Some(d) = default_lbl {
+                    d
+                } else if let Some((_, last_lbl)) = cases.pop() {
+                    last_lbl
+                } else {
+                    emit_unreachable_def = true;
+                    self.l()
+                };
                 let mut sw = format!("switch i64 {tag}, label %{def} [");
                 for (c, lbl) in &cases {
                     let _ = write!(sw, " i64 {c}, label %{lbl}");
@@ -1180,7 +1237,7 @@ impl ExeFun<'_, '_> {
                     self.begin(&lbl);
                     self.emit_block(blk);
                 }
-                if !has_explicit_default {
+                if emit_unreachable_def {
                     self.begin(&def);
                     self.line("call void @lean_internal_panic_unreachable()");
                     self.line("unreachable");
@@ -1196,7 +1253,7 @@ impl ExeFun<'_, '_> {
 /// - Uses `ptr %_args` (`lean_object**`) strictly when `c_ps.len() > 16 && is_boxed_name(decl_name)`;
 ///   unboxed 17+ arg `@[export]`s receive all parameters directly via C ABI.
 /// - Applies `zeroext` to `i8`/`i16` parameters and return values (required by clang callees and
-///   Apple AArch64 ABI) and emits `uwtable` without `nounwind`.
+///   Apple AArch64 ABI) and emits `dso_local` + `nounwind uwtable` matching stock `leanc` C mode.
 fn emit_public_c_wrapper(
     body_out: &mut String,
     shims: &mut BTreeSet<usize>,
@@ -1219,7 +1276,7 @@ fn emit_public_c_wrapper(
 
     let mut call_args: Vec<String> = vec!["i64 1".to_owned(); n];
     if boxed_wide {
-        let _ = writeln!(body_out, "define {ret_decl} @{c_sym_name}(ptr %_args) uwtable {{");
+        let _ = writeln!(body_out, "define dso_local {ret_decl} @{c_sym_name}(ptr %_args) nounwind uwtable {{");
         for (ci, (pi, _)) in c_ps.iter().enumerate() {
             let _ = writeln!(body_out, "  %ap{ci} = getelementptr i64, ptr %_args, i64 {ci}");
             let _ = writeln!(body_out, "  %a{ci} = load i64, ptr %ap{ci}");
@@ -1232,7 +1289,7 @@ fn emit_public_c_wrapper(
             .map(|(ci, (_, ty))| format!("{} %ca{ci}", c_abi_param_ty(ty)))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(body_out, "define {ret_decl} @{c_sym_name}({cparams}) uwtable {{");
+        let _ = writeln!(body_out, "define dso_local {ret_decl} @{c_sym_name}({cparams}) nounwind uwtable {{");
         for (ci, (pi, ty)) in c_ps.iter().enumerate() {
             let w = match ty {
                 Ty::U8 | Ty::U16 | Ty::U32 => {
@@ -1257,6 +1314,7 @@ fn emit_public_c_wrapper(
         call_args.push("i64 0".into());
     }
     let cc = exe_fn_cc(n);
+    let inner_rty = exe_fn_ret_ty(n, &head.ret);
     if exe_tail_shimmed(call_args.len()) {
         shims.insert(call_args.len());
         let _ = writeln!(
@@ -1266,18 +1324,17 @@ fn emit_public_c_wrapper(
             call_args.join(", ")
         );
     } else {
-        let tail_kw = if cc.is_empty()
-            && !matches!(head.ret, Ty::U8 | Ty::U16 | Ty::U32 | Ty::Float | Ty::Float32)
-        {
-            "tail "
-        } else {
-            ""
-        };
+        let direct_ret = inner_rty == ret_ct;
+        let tail_kw = if cc.is_empty() && direct_ret { "tail " } else { "" };
         let _ = writeln!(
             body_out,
-            "  %r = {tail_kw}call {cc}i64 {sym}({})",
+            "  %r = {tail_kw}call {cc}{inner_rty} {sym}({})",
             call_args.join(", ")
         );
+        if direct_ret {
+            let _ = writeln!(body_out, "  ret {ret_ct} %r\n}}");
+            return;
+        }
     }
     match head.ret {
         Ty::U8 | Ty::U16 | Ty::U32 => {
@@ -1358,6 +1415,13 @@ fn emit_unbox_init_value(body_out: &mut String, step: usize, boxed: &str, ty: &T
 
 /// Emit standalone LLVM IR for one module.
 pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
+    emit_exe_module_with_refs(info, world).0
+}
+
+/// Emit standalone LLVM IR for one module along with the sorted, deduplicated public C symbol
+/// names (`world.c_name`) of all external IR declarations referenced by this module (matching
+/// `EmitC`'s `references` list for `abi.tsv` / `loaders.tsv` validation).
+pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> (String, Vec<String>) {
     let mut m = ModuleEmitter::new(world);
     let mut callees = Callees::default();
     let mut fdecls: Vec<(DeclHead, Code, ExeName)> = Vec::new();
@@ -1453,6 +1517,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
             }
         } else {
             m.defined_fns.insert(fname.clone());
+            m.local_ret_tys.insert(fname.clone(), head.ret);
         }
         fdecls.push((head, code, fname));
     }
@@ -1523,6 +1588,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
             callees: &callees.names,
             code,
             nparams,
+            ret_ty: head.ret,
             out: String::from("start:\n"),
             tmp: 0,
             label: 0,
@@ -1543,16 +1609,17 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
         } else {
             fn_sym(fname)
         };
-        let linkage = if nparams == 0 { "internal " } else { "" };
+        let linkage = if nparams == 0 { "internal " } else { "dso_local hidden " };
         let noinline = if wide_tail { "noinline " } else { "" };
         let mut params: Vec<String> = (0..nparams).map(|i| format!("i64 %a{i}")).collect();
         if exe_tail_padded(nparams) {
             params.push("i64 %pad".into());
         }
         let cc = exe_fn_cc(nparams);
+        let rty = exe_fn_ret_ty(nparams, &head.ret);
         let _ = writeln!(
             body_out,
-            "define {linkage}{cc}i64 {sym}({}) {noinline}uwtable {{\nentry:",
+            "define {linkage}{cc}{rty} {sym}({}) {noinline}nounwind uwtable {{\nentry:",
             params.join(", ")
         );
         for v in 0..code.nvars {
@@ -1573,7 +1640,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
             let mang = fname.mangle("");
             let ct = c_abi_ty(&head.ret);
             let ret_decl = c_abi_ret_ty(&head.ret);
-            let _ = writeln!(body_out, "define internal {ret_decl} @closed.{mang}.init() uwtable {{");
+            let _ = writeln!(body_out, "define internal {ret_decl} @closed.{mang}.init() nounwind uwtable {{");
             let _ = writeln!(body_out, "  %r = call i64 {sym}()");
             match head.ret {
                 Ty::U8 | Ty::U16 | Ty::U32 => {
@@ -1633,14 +1700,16 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
                     .map(|i| format!("i64 %a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) uwtable {{");
+                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) nounwind uwtable {{");
             } else {
-                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) uwtable {{");
+                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) nounwind uwtable {{");
                 for i in 0..arity {
                     let _ = writeln!(body_out, "  %p{i} = getelementptr i64, ptr %args, i64 {i}");
                     let _ = writeln!(body_out, "  %a{i} = load i64, ptr %p{i}");
                 }
             }
+            let callee_ret = m.fn_ret_ty(&callee);
+            let rty = exe_fn_ret_ty(arity, &callee_ret);
             if exe_tail_shimmed(tail_args.len()) {
                 m.shims.insert(tail_args.len());
                 let _ = writeln!(
@@ -1649,16 +1718,26 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
                     tail_args.len(),
                     tail_args.join(", ")
                 );
+                body_out.push_str("  ret i64 %r\n}\n");
             } else {
                 let cc = exe_fn_cc(arity);
-                let tail_kw = if cc.is_empty() { "tail " } else { "" };
+                let tail_kw = if cc.is_empty() && rty == "i64" { "tail " } else { "" };
                 let _ = writeln!(
                     body_out,
-                    "  %r = {tail_kw}call {cc}i64 {sym}({})",
+                    "  %r = {tail_kw}call {cc}{rty} {sym}({})",
                     tail_args.join(", ")
                 );
+                match rty {
+                    "i8" | "i16" | "i32" => {
+                        let _ = writeln!(body_out, "  %rw = zext {rty} %r to i64\n  ret i64 %rw\n}}");
+                    }
+                    "float" => body_out.push_str(
+                        "  %rb = bitcast float %r to i32\n  %rw = zext i32 %rb to i64\n  ret i64 %rw\n}\n",
+                    ),
+                    "double" => body_out.push_str("  %rw = bitcast double %r to i64\n  ret i64 %rw\n}\n"),
+                    _ => body_out.push_str("  ret i64 %r\n}\n"),
+                }
             }
-            body_out.push_str("  ret i64 %r\n}\n");
         } else if let Some(sig) = world.c_externs.get(&callee).cloned() {
             let mut f = ExeFun {
                 m: &mut m,
@@ -1666,6 +1745,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
                 callees: &[],
                 code: &empty_code,
                 nparams: arity,
+                ret_ty: Ty::Object,
                 out: String::new(),
                 tmp: 0,
                 label: 0,
@@ -1678,12 +1758,12 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
                     .map(|i| format!("i64 %a{i}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) uwtable {{\nentry:");
+                let _ = writeln!(body_out, "define internal i64 {csym}({cparams}) nounwind uwtable {{\nentry:");
                 for i in 0..arity {
                     vs.push(format!("%a{i}"));
                 }
             } else {
-                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) uwtable {{\nentry:");
+                let _ = writeln!(body_out, "define internal i64 {csym}(ptr %args) nounwind uwtable {{\nentry:");
                 for i in 0..arity {
                     let _ = writeln!(body_out, "  %p{i} = getelementptr i64, ptr %args, i64 {i}");
                     let _ = writeln!(body_out, "  %a{i} = load i64, ptr %p{i}");
@@ -1766,7 +1846,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
         };
         let guard_sym = format!("@_G_{phase_tag}_{}", info.module_name.mangle(""));
         let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
-        let _ = writeln!(body_out, "define i64 {init_sym}(i8 zeroext %builtin) uwtable {{");
+        let _ = writeln!(body_out, "define dso_local i64 {init_sym}(i8 zeroext %builtin) nounwind uwtable {{");
         let _ = writeln!(body_out, "entry:");
         let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
         let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
@@ -1822,11 +1902,11 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
                     ExternEntryKind::Standard(s) => s.clone(),
                     _ => m.world.c_name(target_fn),
                 };
-                m.declare_c(&c_sym, &format!("declare i64 @{c_sym}()"));
+                m.declare_c(&c_sym, &format!("declare i64 @{c_sym}() nounwind"));
                 format!("call i64 @{c_sym}()")
             } else if m.world.is_stock_core_decl(target_fn) {
                 let c_sym = m.world.c_name(target_fn);
-                m.declare_c(&c_sym, &format!("declare i64 @{c_sym}()"));
+                m.declare_c(&c_sym, &format!("declare i64 @{c_sym}() nounwind"));
                 format!("call i64 @{c_sym}()")
             } else {
                 if !m.defined_fns.contains(target_fn) {
@@ -1997,7 +2077,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
         let ct_sym = init_fn_sym(&info.module_name, info.pkg.as_deref(), InitPhase::Comptime);
         let guard_sym = format!("@_G_all_{}", info.module_name.mangle(""));
         let _ = writeln!(body_out, "{guard_sym} = internal global i8 0, align 1");
-        let _ = writeln!(body_out, "define i64 {all_sym}(i8 zeroext %builtin) uwtable {{");
+        let _ = writeln!(body_out, "define dso_local i64 {all_sym}(i8 zeroext %builtin) nounwind uwtable {{");
         let _ = writeln!(body_out, "entry:");
         let _ = writeln!(body_out, "  %done = load i8, ptr {guard_sym}");
         let _ = writeln!(body_out, "  %is_done = icmp ne i8 %done, 0");
@@ -2061,7 +2141,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
             m.extern_public_c_decls.insert(main_c.clone());
         }
         // `run_main(int argc, char **argv)`
-        let _ = writeln!(body_out, "define internal i64 @run_main(i32 %argc, ptr %argv) uwtable {{");
+        let _ = writeln!(body_out, "define internal i64 @run_main(i32 %argc, ptr %argv) nounwind uwtable {{");
         let _ = writeln!(body_out, "entry:");
         if arity == 2 {
             // Build `List String` in reverse from `argv[argc - 1]` down to `argv[1]`.
@@ -2095,7 +2175,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
         }
 
         // `int main(int argc, char **argv)`
-        let _ = writeln!(body_out, "define i32 @main(i32 %argc, ptr %argv) uwtable {{");
+        let _ = writeln!(body_out, "define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable {{");
         let _ = writeln!(body_out, "entry:");
         let _ = writeln!(body_out, "  %argv1 = call ptr @lean_setup_args(i32 %argc, ptr %argv)");
         let _ = writeln!(body_out, "  %res0 = call i64 {root_init}(i8 zeroext 1)");
@@ -2147,7 +2227,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
 
     // Imported module init declarations.
     for imp_fn in &declared_imp_inits {
-        let _ = writeln!(out, "declare i64 {imp_fn}(i8 zeroext)");
+        let _ = writeln!(out, "declare i64 {imp_fn}(i8 zeroext) nounwind");
     }
     // External compiled Lean function declarations.
     for (name, arity) in &m.extern_fn_decls {
@@ -2156,7 +2236,13 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
             ps.push("i64");
         }
         let cc = exe_fn_cc(*arity);
-        let _ = writeln!(out, "declare {cc}i64 {}({})", fn_sym(name), ps.join(", "));
+        let rty = exe_fn_ret_ty(*arity, &m.fn_ret_ty(name));
+        let _ = writeln!(
+            out,
+            "declare dso_local hidden {cc}{rty} {}({}) nounwind",
+            fn_sym(name),
+            ps.join(", ")
+        );
     }
     // External public C-ABI declarations (not already declared with exact signature in `extern_c_decls`).
     for sym in &m.extern_public_c_decls {
@@ -2164,7 +2250,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
         if defined_c_syms.contains(bare) || m.extern_c_decls.contains_key(bare) {
             continue;
         }
-        let _ = writeln!(out, "declare i64 {sym}(...)");
+        let _ = writeln!(out, "declare i64 {sym}(...) nounwind");
     }
     // External global data declarations.
     for (sym, ct) in &m.extern_global_decls {
@@ -2259,7 +2345,7 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
         let _ = writeln!(out, "@nat.val.{id} = private global i64 0, align 8");
         let _ = writeln!(
             out,
-            "define internal i64 @nat.init.{id}() uwtable {{\n  %r = call i64 @lean_cstr_to_nat(ptr @nat.str.{id})\n  ret i64 %r\n}}"
+            "define internal i64 @nat.init.{id}() nounwind uwtable {{\n  %r = call i64 @lean_cstr_to_nat(ptr @nat.str.{id})\n  ret i64 %r\n}}"
         );
     }
     // Static persistent 0-capture `lean_closure_object`s (`m_rc = 0, m_cs_sz = 24, m_tag = 245, fixed = 0`).
@@ -2271,7 +2357,15 @@ pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
     }
 
     out.push_str(&body_out);
-    out
+    let mut ir_refs: Vec<String> = callees
+        .names
+        .iter()
+        .filter(|n| !local_decl_set.contains(*n))
+        .map(|n| world.c_name(n))
+        .collect();
+    ir_refs.sort();
+    ir_refs.dedup();
+    (out, ir_refs)
 }
 
 #[derive(Clone)]
@@ -2917,35 +3011,35 @@ fn exe_prelude() -> String {
 declare noalias ptr @mi_malloc_small(i64) nounwind
 declare noalias ptr @mi_malloc(i64) nounwind
 declare void @mi_free(ptr) nounwind
-declare noalias ptr @lean_alloc_small_object_core(i32)
-declare i64 @lean_alloc_object(i64)
-declare void @lean_free_object(ptr)
+declare noalias ptr @lean_alloc_small_object_core(i32) nounwind
+declare i64 @lean_alloc_object(i64) nounwind
+declare void @lean_free_object(ptr) nounwind
 declare void @lean_inc_heartbeat() nounwind
-declare void @lean_inc_ref_huge_n(ptr, i64) nounwind
-declare void @lean_dec_ref_cold(ptr)
-declare void @lean_mark_persistent(i64)
-declare i64 @lean_cstr_to_nat(ptr)
-declare i64 @lean_mk_string(ptr)
-declare void @lean_internal_panic(ptr) noreturn
-declare void @lean_internal_panic_unreachable() noreturn
-declare void @lean_internal_panic_out_of_memory() noreturn
-declare ptr @lean_setup_args(i32, ptr)
-declare void @lean_initialize()
-declare void @lean_initialize_runtime_module()
-declare void @lean_io_mark_end_initialization()
-declare void @lean_init_task_manager()
-declare i64 @lean_run_main(ptr, i32, ptr)
-declare void @lean_finalize_task_manager()
-declare void @lean_io_result_show_error(i64)
-declare i64 @lean_obj_once_cold(ptr, ptr, ptr)
-declare zeroext i8 @lean_uint8_once_cold(ptr, ptr, ptr)
-declare zeroext i16 @lean_uint16_once_cold(ptr, ptr, ptr)
-declare i32 @lean_uint32_once_cold(ptr, ptr, ptr)
-declare i64 @lean_uint64_once_cold(ptr, ptr, ptr)
-declare i64 @lean_usize_once_cold(ptr, ptr, ptr)
-declare float @lean_float32_once_cold(ptr, ptr, ptr)
-declare double @lean_float_once_cold(ptr, ptr, ptr)
-declare i64 @lean_apply_n(i64, i32, ptr nocapture readonly)
+declare void @lean_inc_ref_huge_n(ptr, i64) cold nounwind
+declare void @lean_dec_ref_cold(ptr) cold nounwind
+declare void @lean_mark_persistent(i64) nounwind
+declare i64 @lean_cstr_to_nat(ptr) nounwind
+declare i64 @lean_mk_string(ptr) nounwind
+declare void @lean_internal_panic(ptr) cold noreturn nounwind
+declare void @lean_internal_panic_unreachable() cold noreturn nounwind
+declare void @lean_internal_panic_out_of_memory() cold noreturn nounwind
+declare ptr @lean_setup_args(i32, ptr) nounwind
+declare void @lean_initialize() nounwind
+declare void @lean_initialize_runtime_module() nounwind
+declare void @lean_io_mark_end_initialization() nounwind
+declare void @lean_init_task_manager() nounwind
+declare i64 @lean_run_main(ptr, i32, ptr) nounwind
+declare void @lean_finalize_task_manager() nounwind
+declare void @lean_io_result_show_error(i64) nounwind
+declare i64 @lean_obj_once_cold(ptr, ptr, ptr) cold nounwind
+declare zeroext i8 @lean_uint8_once_cold(ptr, ptr, ptr) cold nounwind
+declare zeroext i16 @lean_uint16_once_cold(ptr, ptr, ptr) cold nounwind
+declare i32 @lean_uint32_once_cold(ptr, ptr, ptr) cold nounwind
+declare i64 @lean_uint64_once_cold(ptr, ptr, ptr) cold nounwind
+declare i64 @lean_usize_once_cold(ptr, ptr, ptr) cold nounwind
+declare float @lean_float32_once_cold(ptr, ptr, ptr) cold nounwind
+declare double @lean_float_once_cold(ptr, ptr, ptr) cold nounwind
+declare i64 @lean_apply_n(i64, i32, ptr nocapture readonly) nounwind
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nounwind
 declare double @llvm.fabs.f64(double) nounwind
 declare double @llvm.sqrt.f64(double) nounwind
@@ -2954,7 +3048,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) nounwind
     );
     for k in 1..=16 {
         let ps = vec!["i64"; k + 1].join(", ");
-        let _ = writeln!(s, "declare i64 @lean_apply_{k}({ps})");
+        let _ = writeln!(s, "declare i64 @lean_apply_{k}({ps}) nounwind");
     }
     // Exact Lean 4.37 `lean.h:713-747` inline RC protocol:
     // - `lean_inc(o, n)` (for compile-time `n <= LEAN_RC_INC_MAX`):
@@ -2965,18 +3059,14 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64) nounwind
     let _ = write!(
         s,
         r#"
-define internal void @lean_inc(i64 %o, i32 %n) alwaysinline nounwind {{
-  %s = and i64 %o, 1
-  %c = icmp ne i64 %s, 0
-  br i1 %c, label %done, label %obj
-obj:
+define internal void @lean_inc_ref(i64 %o, i32 %n) alwaysinline nounwind {{
   %p = inttoptr i64 %o to ptr
-  %rc = load atomic i32, ptr %p monotonic, align 4
+  %rc = load i32, ptr %p, align 4
   %st = icmp sgt i32 %rc, 0
   br i1 %st, label %bump, label %not_st, !prof !2
 bump:
   %rc1 = add i32 %rc, %n
-  store i32 %rc1, ptr %p
+  store i32 %rc1, ptr %p, align 4
   br label %done
 not_st:
   %mt = icmp ugt i32 %rc, {LEAN_RC_STICKY_I32}
@@ -2988,24 +3078,42 @@ done:
   ret void
 }}
 
-define internal void @lean_dec(i64 %o) alwaysinline uwtable {{
+define internal void @lean_inc(i64 %o, i32 %n) alwaysinline nounwind {{
   %s = and i64 %o, 1
   %c = icmp ne i64 %s, 0
   br i1 %c, label %done, label %obj
 obj:
+  call void @lean_inc_ref(i64 %o, i32 %n)
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @lean_dec_ref(i64 %o) alwaysinline nounwind uwtable {{
   %p = inttoptr i64 %o to ptr
-  %rc = load atomic i32, ptr %p monotonic, align 4
+  %rc = load i32, ptr %p, align 4
   %many = icmp sgt i32 %rc, 1
   br i1 %many, label %drop, label %cold, !prof !2
 drop:
   %rc1 = sub i32 %rc, 1
-  store i32 %rc1, ptr %p
+  store i32 %rc1, ptr %p, align 4
   br label %done
 cold:
   %nz = icmp ne i32 %rc, 0
   br i1 %nz, label %call_cold, label %done, !prof !0
 call_cold:
   call void @lean_dec_ref_cold(ptr %p)
+  br label %done
+done:
+  ret void
+}}
+
+define internal void @lean_dec(i64 %o) alwaysinline nounwind uwtable {{
+  %s = and i64 %o, 1
+  %c = icmp ne i64 %s, 0
+  br i1 %c, label %done, label %obj
+obj:
+  call void @lean_dec_ref(i64 %o)
   br label %done
 done:
   ret void
@@ -3024,18 +3132,18 @@ mod tests {
         let ir = exe_prelude();
         // Exact Lean 4.37 sticky RC protocol: no `@lean_inc_ref_cold`, uses sticky threshold + `lean_inc_ref_huge_n`.
         assert!(!ir.contains("@lean_inc_ref_cold"));
-        assert!(ir.contains("declare void @lean_inc_ref_huge_n(ptr, i64) nounwind"));
-        assert!(ir.contains("declare void @lean_dec_ref_cold(ptr)\n"));
+        assert!(ir.contains("declare void @lean_inc_ref_huge_n(ptr, i64) cold nounwind"));
+        assert!(ir.contains("declare void @lean_dec_ref_cold(ptr) cold nounwind\n"));
         assert!(ir.contains(&format!("icmp ugt i32 %rc, {LEAN_RC_STICKY_I32}")));
         assert!(ir.contains("atomicrmw sub ptr %p, i32 %n monotonic, align 4"));
-        // Non-leaf calls and `lean_dec` must allow C++ exception unwinding (`uwtable`, not `nounwind`).
-        assert!(ir.contains("define internal void @lean_dec(i64 %o) alwaysinline uwtable"));
-        assert!(ir.contains("declare i64 @lean_apply_1(i64, i64)\n"));
+        // Lean-generated functions and runtime helpers match stock `leanc` C mode (`nounwind uwtable`).
+        assert!(ir.contains("define internal void @lean_dec(i64 %o) alwaysinline nounwind uwtable"));
+        assert!(ir.contains("declare i64 @lean_apply_1(i64, i64) nounwind\n"));
         assert!(ir.contains("declare i64 @lean_apply_16("));
-        assert!(ir.contains("declare i64 @lean_apply_n(i64, i32, ptr nocapture readonly)\n"));
+        assert!(ir.contains("declare i64 @lean_apply_n(i64, i32, ptr nocapture readonly) nounwind\n"));
         // Narrow C-ABI returns carry `zeroext`.
-        assert!(ir.contains("declare zeroext i8 @lean_uint8_once_cold(ptr, ptr, ptr)"));
-        assert!(ir.contains("declare zeroext i16 @lean_uint16_once_cold(ptr, ptr, ptr)"));
+        assert!(ir.contains("declare zeroext i8 @lean_uint8_once_cold(ptr, ptr, ptr) cold nounwind"));
+        assert!(ir.contains("declare zeroext i16 @lean_uint16_once_cold(ptr, ptr, ptr) cold nounwind"));
     }
 
     #[test]

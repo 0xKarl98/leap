@@ -2713,7 +2713,7 @@ fn run_exe(ws: &Workspace, name: &str, rest: &[String], cfg: BuildCfg, reuse_nat
         let (files, verified) = ws.available_natives(&plan);
         let keys = plan.native_fingerprints(&files, &verified);
         let empty_cached_deps = rustc_hash::FxHashMap::default();
-        let programs = executable::Programs::prepare(ws, &plan, std::slice::from_ref(&exe.root), &keys, &empty_cached_deps, cfg, true);
+        let programs = executable::Programs::prepare(ws, &plan, &[&exe], &keys, &empty_cached_deps, cfg, true);
         if programs.publish(ws, &exe, cfg, true) {
             use std::os::unix::process::CommandExt;
             clear_any_transient();
@@ -5406,8 +5406,9 @@ impl Workspace {
             self.take_oleans_as_is(plan, &own, &cached, over.map(|over| over.stock));
         }
         let programs = (!roots.is_empty()).then(|| {
+            let exes: Vec<&crate::build::plan::Exe> = plan.targets.iter().filter_map(|t| t.exe.as_ref()).collect();
             let cached_deps = self.cached_dep_artifacts(plan, &dep_match, &native_keys, &roots, cfg.no_olean);
-            executable::Programs::prepare(self, plan, &roots, &native_keys, &cached_deps, cfg, false)
+            executable::Programs::prepare(self, plan, &exes, &native_keys, &cached_deps, cfg, false)
         });
         let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
         // Reclaim abandoned per-invocation build directories and workspace kernel staging files from

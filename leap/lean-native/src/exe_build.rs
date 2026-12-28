@@ -134,15 +134,32 @@ pub fn compile_exe_modules(
     ))
 }
 
+/// Compile in-memory LLVM IR text directly to a relocatable object file `obj` via bundled `opt`/`llc`,
+/// writing atomically through a temporary file next to `obj`.
+pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path) -> Result<(), String> {
+    let bin = crate::tools();
+    if let Some(parent) = obj.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let tid = std::thread::current().id();
+    let suffix = format!("{}.{:?}", std::process::id(), tid).replace(['(', ')', ' '], "_");
+    let ll = obj.with_extension(format!("ll.tmp.{suffix}"));
+    std::fs::write(&ll, ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
+    compile_ll_to_o(&bin, &ll, obj)
+}
+
 fn compile_ll_to_o(bin: &Path, ll: &Path, obj: &Path) -> Result<(), String> {
     let bc = ll.with_extension("bc");
-    let tmp = obj.with_extension(format!("o.tmp{}", std::process::id()));
-    crate::run(Command::new(bin.join("opt")).args(EXE_OPT).arg(ll).arg("-o").arg(&bc))?;
-    crate::run(Command::new(bin.join("llc")).args(EXE_LLC).arg(&bc).arg("-o").arg(&tmp))?;
-    std::fs::rename(&tmp, obj).map_err(|e| e.to_string())?;
+    let tmp = ll.with_extension("o.tmp");
+    let res = crate::run(Command::new(bin.join("opt")).args(EXE_OPT).arg(ll).arg("-o").arg(&bc))
+        .and_then(|()| crate::run(Command::new(bin.join("llc")).args(EXE_LLC).arg(&bc).arg("-o").arg(&tmp)))
+        .and_then(|()| std::fs::rename(&tmp, obj).map_err(|e| e.to_string()));
     let _ = std::fs::remove_file(&bc);
     let _ = std::fs::remove_file(ll);
-    Ok(())
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn linux_dyn_linker() -> &'static str {
