@@ -1,10 +1,9 @@
 module
-public import CompPoly.Bivariate.Bytes
 public import Mathlib.Util.Notation3
 @[expose] public section
 
 -- `notation3` makes the rule of a local notation with a command in a `set_option … in` section. The rule stays in force
--- after the command's linter has read the environments from before it.
+-- after Mathlib's linters (`declTypeLinter`) have read the environments of the command's info trees, with it and without.
 
 class Marked (K : Type _) where
   mark : K

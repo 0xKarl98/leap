@@ -4723,8 +4723,8 @@ struct LayeredBase {
     /// The state before the first record or scope change of a layer not yet settled.
     base: TakenState,
     /// The states that a selection left while the module had the extension's state from Lean code (`Exts::carried`),
-    /// by the layers hidden then: the records and scope changes do not make what Lean code changed in them.
-    left: Vec<(Vec<RecordLayer>, TakenState)>,
+    /// by the layers visible then: the records and scope changes do not make what Lean code changed in them.
+    left: Vec<(std::sync::Arc<[RecordLayer]>, TakenState)>,
 }
 
 impl LayeredBase {
@@ -4732,15 +4732,15 @@ impl LayeredBase {
         LayeredBase { base: TakenState { state, taken, seen }, left: Vec::new() }
     }
 
-    fn leave(&mut self, hidden: &[RecordLayer], state: TakenState) {
-        match self.left.iter_mut().find(|(layers, _)| layers == hidden) {
+    fn leave(&mut self, visible: &std::sync::Arc<[RecordLayer]>, state: TakenState) {
+        match self.left.iter_mut().find(|(layers, _)| layers == visible) {
             Some((_, left)) => *left = state,
-            None => self.left.push((hidden.to_vec(), state)),
+            None => self.left.push((visible.clone(), state)),
         }
     }
 
-    fn left_at(&self, hidden: &[RecordLayer]) -> Option<&TakenState> {
-        self.left.iter().find_map(|(layers, state)| (layers == hidden).then_some(state))
+    fn left_at(&self, visible: &[RecordLayer]) -> Option<&TakenState> {
+        self.left.iter().find_map(|(layers, state)| (**layers == *visible).then_some(state))
     }
 }
 
@@ -4750,7 +4750,6 @@ impl LayeredBase {
 /// that it was left at.
 pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, changed: &[(RecordLayer, usize, bool)], removed: &[std::sync::Arc<super::Logged>],
     resumed: &[std::sync::Arc<super::Logged>], first_scope_op: Option<usize>) {
-    if removed.is_empty() && resumed.is_empty() && first_scope_op.is_none() { return; }
     if !removed.is_empty() || !resumed.is_empty() {
         for c in rt.host.exts.pinned_catch_ups.values_mut() { c.with_records = None; }
     }
@@ -4769,26 +4768,31 @@ pub(super) fn restore_layered_states<C: Core>(rt: &mut Rt<H<C>>, changed: &[(Rec
         entries.push(es);
     }
     let bound = &exts.record_layers.bound;
-    let hidden: Vec<RecordLayer> = bound.iter().filter(|b| !b.visible).map(|b| b.layer).collect();
-    let hidden_before: Vec<RecordLayer> = bound.iter()
-        .filter(|b| b.visible == changed.iter().any(|&(layer, ..)| layer == b.layer)).map(|b| b.layer).collect();
+    let visible: Vec<RecordLayer> = bound.iter().filter(|b| b.visible).map(|b| b.layer).collect();
+    let visible_before: std::sync::Arc<[RecordLayer]> = bound.iter()
+        .filter(|b| b.visible != changed.iter().any(|&(layer, ..)| layer == b.layer)).map(|b| b.layer).collect();
     let mut restored = Vec::new();
+    let mut left = Vec::new();
     for (&i, layered) in exts.layered_bases.iter() {
         let passed = exts.applied.get(&i).is_some_and(|(p, taken)| {
             earliest_resumed.is_some_and(|id| id <= *taken) || names.contains(&name_key(p.ref_handle().field(1)))
         }) || first_scope_op.is_some_and(|first| exts.scope_seen.get(&i).is_some_and(|&seen| seen > first));
-        let left = layered.left_at(&hidden);
-        if passed || left.is_some() {
-            restored.push((i, passed, left.unwrap_or(&layered.base).clone()));
+        let back = layered.left_at(&visible);
+        if passed || back.is_some() {
+            restored.push((i, back.unwrap_or(&layered.base).clone()));
         }
-    }
-    if restored.is_empty() { return; }
-    for (i, passed, to) in restored {
-        if passed && exts.carried.contains(&i) && let Some(state) = exts.base.get(&i).cloned() {
+        // Also one that stays now: a later selection can take it back, and then this one can return.
+        if exts.carried.contains(&i) && let Some(state) = exts.base.get(&i).cloned() {
             let taken = exts.applied.get(&i).map_or(0, |&(_, taken)| taken);
             let seen = exts.scope_seen.get(&i).copied().unwrap_or(0);
-            exts.layered_bases.get_mut(&i).expect("a layered base").leave(&hidden_before, TakenState { state, taken, seen });
+            left.push((i, TakenState { state, taken, seen }));
         }
+    }
+    for (i, state) in left {
+        exts.layered_bases.get_mut(&i).expect("a layered base").leave(&visible_before, state);
+    }
+    if restored.is_empty() { return; }
+    for (i, to) in restored {
         if let Some((p, _)) = exts.applied.get(&i).cloned() { exts.applied.insert(i, (p, to.taken)); }
         exts.base.insert(i, to.state);
         exts.scope_seen.insert(i, to.seen);
