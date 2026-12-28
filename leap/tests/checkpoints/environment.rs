@@ -9748,6 +9748,9 @@ fn a_librarys_plugins_run_as_with_lake() {
     let all = ["build", "Opts", "FromDep", "Imports", "Mod", "Users"];
     let (built, _, again, text) = same("again", &all);
     assert!(built && again.is_empty(), "{text}");
+    // Over the plugin of the other package as it was built before.
+    edit("FromDep.lean", "helper 7", "helper 8");
+    assert!(same("over a built plugin", &["build", "FromDep"]).1.iter().any(|m| m.contains("my own 8")));
     // In the editor.
     let messages = |app: &std::path::Path, server: &[&std::ffi::OsStr]| {
         let out = run_fixture_command(Command::new("python3").args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_plugins.py")]).arg(app).args(server)

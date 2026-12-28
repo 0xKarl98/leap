@@ -17221,7 +17221,7 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
     let mut own: Vec<Obj<lean::IrDecl>> = Vec::new();
     // The runtime's function table keeps the names.
     let n = n.lasting();
-    if rt.host.exts.code_left {
+    if rt.host.exts.code_left || rt.host.exts.plugins.is_some() {
         return match changed_reachable(rt, env, module_env.ref_handle(), n)? {
             Some(own) => scope_reachable(rt, n, own).map(Some),
             None => Ok(None),
@@ -17242,12 +17242,11 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
                 return Ok(None);
             }
         }
-        let changed = match &decl {
-            Some(d) => rt.host.exts.resolved_ir.get(&f).is_some_and(|&prev| prev != d.borrow().addr())
-                || (rt.fns.quick_decl_addr(f as usize).is_some_and(|prev| prev != d.borrow().addr())
-                    && (is_multi_owner_fun(rt, f, m.erase()) || runs_a_plugins_code(rt, env, m)?)),
-            None => false,
-        };
+        let changed = decl.as_ref().is_some_and(|d| {
+            rt.host.exts.resolved_ir.get(&f).is_some_and(|&prev| prev != d.borrow().addr())
+                || (is_multi_owner_fun(rt, f, m.erase())
+                    && rt.fns.quick_decl_addr(f as usize).is_some_and(|prev| prev != d.borrow().addr()))
+        });
         // An import cannot refer to this evaluation's local declarations. Stop at
         // that edge unless the runtime holds another environment's definition.
         // Look up each direct callee once, whether its code has run yet or not.
@@ -17290,7 +17289,7 @@ fn boxed_version<C: Core>(rt: &mut Rt<H<C>>, d: Ref<'_, lean::IrDecl>) -> Option
     }
 }
 
-/// `load_reachable` once code has left the environment: the declarations that `n` reaches in `env` which the runtime's
+/// `load_reachable` once code has left the environment, or beside a loaded plugin's: the declarations that `n` reaches in `env` which the runtime's
 /// functions of their names cannot run, because the functions have other code or use one that has. The others are
 /// installed. `None` as `load_reachable`'s.
 fn changed_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, module_env: Ref<'_>, n: Ref<'static, lean::Name>) -> R<Option<Vec<Obj<lean::IrDecl>>>> {
