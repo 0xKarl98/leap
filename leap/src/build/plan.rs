@@ -3147,7 +3147,7 @@ fn find_target_module<'a>(
 }
 
 /// The module `mod_name` of the package `package` ([`find_target_module`]), when nothing else of the workspace may have one of the name:
-/// no other package, nor both an executable and a library of this one.
+/// no other package, nor two libraries or executables of this one, of which a target of the package may have built either's.
 fn only_target_module<'a>(
     catalog: &'a WorkspaceCatalog,
     parsed_libs: &[ParsedLib<'a>],
@@ -3155,13 +3155,9 @@ fn only_target_module<'a>(
     mod_name: &str,
 ) -> Option<(String, SeedModuleMeta)> {
     let parts = split_lean_name(mod_name);
-    let of_exes = catalog.exes.iter().filter(|e| e.root.name == mod_name).map(|e| (&e.pkg_base_name, true));
-    // Libraries of one package that have the module are one: the first has it, for a target as for an import.
-    let mut of: Vec<(&String, bool)> = parsed_libs.iter().filter(|l| l.is_buildable_module(&parts)).map(|l| (&l.lib.pkg_base_name, false)).collect();
-    of.sort();
-    of.dedup();
-    of.extend(of_exes);
-    let [(owner, _)] = of[..] else { return None };
+    let mut of = parsed_libs.iter().filter(|l| l.is_buildable_module(&parts)).map(|l| &l.lib.pkg_base_name)
+        .chain(catalog.exes.iter().filter(|e| e.root.name == mod_name).map(|e| &e.pkg_base_name));
+    let (Some(owner), None) = (of.next(), of.next()) else { return None };
     let mut packages = catalog.packages.iter().filter(|pkg| pkg.base_name == *owner);
     let pkg = packages.next().filter(|pkg| pkg.base_name == package || pkg.key_name == package);
     if pkg.is_none() || packages.next().is_some() { return None; }
@@ -4718,14 +4714,17 @@ mod tests {
         };
         let base = ("Dep.Base".to_string(), "dep".to_string());
         assert_eq!(of(&catalog, "@dep/+Dep.Base").unwrap(), std::slice::from_ref(&base));
-        assert_eq!(of(&catalog, "@ws/+Foo.Bar").unwrap(), [("Foo.Bar".to_string(), "ws".to_string())]);
-        for spec in ["@ws/+Dep.Base", "@dep/+Foo.Bar", "@dep/+Dep.Base:olean", "@none/+Dep.Base", "@dep", "@ws/+SharedMain"] {
+        // Two libraries of `ws` have Foo.Bar: its default target builds the one's, and the name alone means the other's.
+        for spec in ["@ws/+Foo.Bar", "@ws/+Dep.Base", "@dep/+Foo.Bar", "@dep/+Dep.Base:olean", "@none/+Dep.Base", "@dep", "@ws/+SharedMain"] {
             assert!(of(&catalog, spec).is_none(), "expected Fallback for `{spec}`");
         }
         // `dep` has an executable of a root that the workspace's library has a module of, and a module that imports it.
         std::fs::write(tmp.join("dep/Dep/Uses.lean"), "import Foo.Sibling\n").unwrap();
-        assert!(of(&catalog, "@dep/+Dep.Uses").unwrap().contains(&("Foo.Sibling".to_string(), "ws".to_string())));
         let mut two = catalog.clone();
+        two.root = Some("other".into());
+        two.libs.remove(1);
+        assert_eq!(of(&two, "@ws/+Foo.Bar").unwrap(), [("Foo.Bar".to_string(), "ws".to_string())]);
+        assert!(of(&two, "@dep/+Dep.Uses").unwrap().contains(&("Foo.Sibling".to_string(), "ws".to_string())));
         let mut exe = two.exes[0].clone();
         (exe.pkg_base_name, exe.pkg_key_name, exe.root.name) = ("dep".into(), "dep".into(), "Foo.Sibling".into());
         (exe.root.pkg_id, exe.root.pkg_base_name, exe.root.pkg_key_name) = (Some("dep".into()), "dep".into(), "dep".into());
@@ -4739,10 +4738,10 @@ mod tests {
             CatalogResolve::Resolved { plan, .. } => assert!(plan.modules.iter().any(|m| m.name == "Foo.Sibling" && m.package.as_deref() == Some("dep")) && plan.natives.is_empty()),
             _ => panic!("expected depexe resolution"),
         }
-        // Of the workspace's own modules none enters the cache: a dependency's import of one is no reason to ask Lake.
-        assert!(of(&two, "@dep/+Dep.Uses").is_some());
-        two.root = Some("other".into());
         assert!(of(&two, "@dep/+Dep.Uses").is_none(), "an import that two packages have");
+        // Of the workspace's own modules none enters the cache: a dependency's import of one is no reason to ask Lake.
+        two.root = Some("ws".into());
+        assert!(of(&two, "@dep/+Dep.Uses").is_some());
 
         // Remove `srcB/Foo/Bar.lean`'s import of `Dep.Base` so `Dep.Base` is kept ONLY if `exeFirst` seeds `SharedMain`.
         std::fs::write(tmp.join("srcB/Foo/Bar.lean"), "def fromB := 2\n").unwrap();

@@ -603,6 +603,46 @@ grep -q "^downloaded pone (2 modules" "$work/pair-get.log" && ! grep -q "warning
 leap build Root > "$work/pair-build.log" 2>&1 || { cat "$work/pair-build.log" >&2; fail "pair: the build failed"; }
 grep -q "Built Root" "$work/pair-build.log" && ! grep -q "Built \(Pone\|Main\)" "$work/pair-build.log" || { cat "$work/pair-build.log" >&2; fail "pair: the build made a module of pone's again"; }
 settle
+# A package with two modules of one name: its default library's, and the root of an executable that no default target builds, which imports
+# a library whose own target fails. The name alone means the executable's to Lake; the archive has the library's. A plan of Lake's for the
+# name, kept from before, is not the archive's either.
+mkdir -p "$pair/rthree/tool" "$pair/ws3"
+printf 'import Lake\nopen Lake DSL\n\npackage rthree\n\n@[default_target]\nlean_lib Rthree where\n  roots := #[`Rthree, `Main]\n\nlean_exe tool where\n  srcDir := "tool"\n  root := `Main\n\ntarget other pkg : Unit := do\n  if ← System.FilePath.pathExists "%s" then error "other does not build"\n  return .nil\n\nlean_lib Other where\n  needs := #[other]\n' "$pair/broken" > "$pair/rthree/lakefile.lean"
+printf 'def Rthree.three : Nat := 3\n' > "$pair/rthree/Rthree.lean"
+printf 'import Rthree\n\ntheorem Rthree.is : Rthree.three = 3 := rfl\n' > "$pair/rthree/Main.lean"
+printf 'def Other.four : Nat := 4\n' > "$pair/rthree/Other.lean"
+printf 'import Other\n\ndef main : IO Unit := IO.println Other.four\n' > "$pair/rthree/tool/Main.lean"
+cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/rthree/"
+git -C "$pair/rthree" init -q -b main
+git -C "$pair/rthree" add -A
+git -C "$pair/rthree" -c user.name=t -c user.email=t@t commit -qm rthree
+cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/ws3/"
+printf 'import Lake\nopen Lake DSL\n\npackage three\n\nrequire rthree from git "%s" @ "main"\n\n@[default_target]\nlean_lib Root\n' "$pair/rthree" > "$pair/ws3/lakefile.lean"
+printf 'import Rthree\n\ntheorem Root.three : Rthree.three = 3 := rfl\n' > "$pair/ws3/Root.lean"
+export HOME=$pair/producer
+cp -r "$pair/ws3" "$pair/producer-ws3"
+cd "$pair/producer-ws3"
+rm "$pair/broken"
+(exec -a lake "$leap" update) > "$work/three-update.log" 2>&1 || { cat "$work/three-update.log" >&2; fail "three: lake update failed"; }
+{ leap build @rthree --no-cache && leap build Root --no-cache && leap cache pack "$work/served" rthree; } > "$work/three-pack.log" 2>&1 || { cat "$work/three-pack.log" >&2; fail "three: building and packing rthree failed"; }
+grep -q "^packed rthree (2 modules" "$work/three-pack.log" || { cat "$work/three-pack.log" >&2; fail "three: rthree's archive does not hold its library's two modules"; }
+for plan in cold warm; do
+  export HOME=$pair/home-$plan
+  home "$HOME"
+  cp -r "$pair/ws3" "$pair/three-$plan"
+  cd "$pair/three-$plan"
+  cp "$pair/producer-ws3/lake-manifest.json" .
+  rm -f "$pair/broken"
+  if [ $plan = warm ]; then
+    leap build --no-cache @rthree/+Main > "$work/three-warm.log" 2>&1 || { cat "$work/three-warm.log" >&2; fail "three: the build of the name failed"; }
+    grep -q "Built Other" "$work/three-warm.log" || { cat "$work/three-warm.log" >&2; fail "three: the name did not mean the executable's root to Lake"; }
+    rm -rf "$HOME/.cache/leap/index"
+  fi
+  touch "$pair/broken"
+  leap cache get > "$work/three-get.log" 2>&1 || { cat "$work/three-get.log" >&2; fail "three: leap cache get failed ($plan)"; }
+  grep -q "^downloaded rthree (2 modules" "$work/three-get.log" && ! grep -q "warning:\|other does not build" "$work/three-get.log" || { cat "$work/three-get.log" >&2; fail "three: rthree did not come whole, or with a warning ($plan)"; }
+  settle
+done
 stop
 export HOME=$before_pair
 cd "$work/$consumer-ws"

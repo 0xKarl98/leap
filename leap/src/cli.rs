@@ -4601,56 +4601,16 @@ impl Workspace {
         self.headers.get() == crate::build::plan::Headers::Sources
     }
 
-    /// The build plan of `targets` as far as it takes no run of Lake's resolver: the cached one, or one made of the workspace's
-    /// configuration, which an earlier run left or `lakefile.toml` holds. None when it takes one.
-    fn plan_here(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Option<Result<Plan, PlanError>> {
+    /// The build plan of `targets` made here of the workspace's configuration, which an earlier run of Lake's resolver left or
+    /// `lakefile.toml` holds, and not taken from the plans kept: none when it takes a run of Lake's resolver.
+    fn plan_of_configuration(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Option<Result<Plan, PlanError>> {
         let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
         let leap = std::env::current_exe().expect("this executable");
         let resolver = self.resolver_path();
         let given = resolver_given(&resolver, &self.base);
         let entry = self.state.join("plans").join(plan_cache::key(&resolver, &leap, &self.dir, &self.prefix, targets));
-        let cached = if cfg.reconfigure || !self.keeps_plans() { None } else { plan_cache::lookup_with_hash(&entry, &given) }
-            .filter(|(plan, _)| *announced_resolving || Self::check_git_checkouts(&plan.git_checkouts, cfg));
-        self.cached_plan.set(cached.is_some());
-        *self.inline_natives.borrow_mut() = None;
-        *self.inline_custom_targets.borrow_mut() = None;
-        *self.plan_entry.borrow_mut() = cached.as_ref().map(|(_, h)| (entry.clone(), *h));
         let is_no_targets = targets == [NO_TARGETS_SPEC];
-        if let Some((mut plan, plan_hash)) = cached {
-            plan.source_hash = Some(plan_hash);
-            // Write-only diagnostic snapshot for external scripts (`plan-cache.sh`, `mathlib-cold.sh`); never read back.
-            // Hard-link the cache entry's existing `plan.json` (skipping if already linked to the same inode) to avoid
-            // re-serializing multi-megabyte JSON on every cached invocation.
-            if !is_no_targets {
-                let cached_plan = entry.join("plan.json");
-                let same_inode = {
-                    use std::os::unix::fs::MetadataExt;
-                    std::fs::metadata(&cached_plan).ok().zip(std::fs::metadata(&diag_plan_path).ok())
-                        .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
-                };
-                if !same_inode {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if let Ok(m) = std::fs::metadata(&cached_plan)
-                            && m.permissions().mode() & 0o222 != 0
-                        {
-                            let _ = std::fs::set_permissions(&cached_plan, std::fs::Permissions::from_mode(0o444));
-                        }
-                    }
-                    if publish_cached_plan(&cached_plan, &diag_plan_path).is_err()
-                        && let Ok(json) = serde_json::to_vec(&plan)
-                    {
-                        let _ = write_atomic(&diag_plan_path, &json);
-                    }
-                }
-            }
-            if !*announced_resolving {
-                log_progress(cfg, "Using cached workspace plan.");
-            }
-            return Some(Ok(plan));
-        }
         if !cfg.reconfigure
             && let Some(res) = self.try_plan_from_catalog(
                 &resolver,
@@ -4702,14 +4662,54 @@ impl Workspace {
         }
         // A plan with no job in it; what is needed of them runs with the build ([`Workspace::natives`]).
         let cfg = BuildCfg { olean_only: cfg.olean_only || !self.runs_jobs(), ..cfg };
-        if let Some(planned) = self.plan_here(targets, cfg, announced_resolving) { return planned; }
         let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
         let leap = std::env::current_exe().expect("this executable");
         let resolver = self.resolver_path();
         let given = resolver_given(&resolver, &self.base);
         let entry = self.state.join("plans").join(plan_cache::key(&resolver, &leap, &self.dir, &self.prefix, targets));
+        let cached = if cfg.reconfigure || !self.keeps_plans() { None } else { plan_cache::lookup_with_hash(&entry, &given) }
+            .filter(|(plan, _)| *announced_resolving || Self::check_git_checkouts(&plan.git_checkouts, cfg));
+        self.cached_plan.set(cached.is_some());
+        *self.inline_natives.borrow_mut() = None;
+        *self.inline_custom_targets.borrow_mut() = None;
+        *self.plan_entry.borrow_mut() = cached.as_ref().map(|(_, h)| (entry.clone(), *h));
         let is_no_targets = targets == [NO_TARGETS_SPEC];
+        if let Some((mut plan, plan_hash)) = cached {
+            plan.source_hash = Some(plan_hash);
+            // Write-only diagnostic snapshot for external scripts (`plan-cache.sh`, `mathlib-cold.sh`); never read back.
+            // Hard-link the cache entry's existing `plan.json` (skipping if already linked to the same inode) to avoid
+            // re-serializing multi-megabyte JSON on every cached invocation.
+            if !is_no_targets {
+                let cached_plan = entry.join("plan.json");
+                let same_inode = {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata(&cached_plan).ok().zip(std::fs::metadata(&diag_plan_path).ok())
+                        .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+                };
+                if !same_inode {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(m) = std::fs::metadata(&cached_plan)
+                            && m.permissions().mode() & 0o222 != 0
+                        {
+                            let _ = std::fs::set_permissions(&cached_plan, std::fs::Permissions::from_mode(0o444));
+                        }
+                    }
+                    if publish_cached_plan(&cached_plan, &diag_plan_path).is_err()
+                        && let Ok(json) = serde_json::to_vec(&plan)
+                    {
+                        let _ = write_atomic(&diag_plan_path, &json);
+                    }
+                }
+            }
+            if !*announced_resolving {
+                log_progress(cfg, "Using cached workspace plan.");
+            }
+            return Ok(plan);
+        }
+        if let Some(planned) = self.plan_of_configuration(targets, cfg, announced_resolving) { return planned; }
         let resolver = self.prepared_resolver(cfg);
         if !*announced_resolving {
             log_progress(cfg, "Resolving workspace...");
@@ -8077,12 +8077,13 @@ impl Workspace {
     }
 
     /// [`Workspace::package_plan`] of the modules `modules` of dependency packages, each with its package: none when the plan would take a
-    /// run of Lake's resolver, as it does when another package may have a module of one's name.
+    /// run of Lake's resolver, as it does when something else of the workspace may have a module of one's name. A plan kept for the same
+    /// targets may be one of Lake's, which tells them apart in another way than the archives' packages were built.
     fn modules_plan(&self, modules: &std::collections::BTreeSet<(&str, &str)>, cfg: BuildCfg) -> Option<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>)> {
         // The workspace's configuration, which a plan that Lake's resolver made keeps on a thread of its own.
         self.plan_store.borrow_mut().join();
         let targets: Vec<String> = modules.iter().map(|(package, module)| format!("@{package}/+{module}")).collect();
-        Some(self.with_natives(self.plan_here(&targets, cfg, &mut true)?.ok()?, cfg))
+        Some(self.with_natives(self.plan_of_configuration(&targets, cfg, &mut true)?.ok()?, cfg))
     }
 
     /// `plan` with the native libraries that its dependency modules take built, and their native fingerprints.
