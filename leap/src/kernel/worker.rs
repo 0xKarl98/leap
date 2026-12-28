@@ -696,14 +696,25 @@ impl RootOpener {
                     RequestError::Refused(s) | RequestError::Irreversible(s) => s,
                 };
                 let mut s = stream.try_clone().map_err(|e| format!("kernel root clone: {e}"))?;
-                send(&mut s, &Request::OpenRoot)?;
-                let ack: Response = receive(&mut s)?;
-                ack.result.map_err(err_msg)?;
-                leap_sys::process::send_fd(&s, &[0u8], worker_end.as_fd())
-                    .map_err(|e| format!("kernel root send fd: {e}"))?;
-                drop(worker_end);
-                let reply: Response = receive(&mut s)?;
-                let id = EndpointId::from_bytes(&reply.result.map_err(err_msg)?)?;
+                let exchange = (|| -> Result<EndpointId, String> {
+                    send(&mut s, &Request::OpenRoot)?;
+                    let ack: Response = receive(&mut s)?;
+                    ack.result.map_err(err_msg)?;
+                    leap_sys::process::send_fd(&s, &[0u8], worker_end.as_fd())
+                        .map_err(|e| format!("kernel root send fd: {e}"))?;
+                    drop(worker_end);
+                    let reply: Response = receive(&mut s)?;
+                    EndpointId::from_bytes(&reply.result.map_err(err_msg)?)
+                })();
+                let id = match exchange {
+                    Ok(id) => id,
+                    Err(e) => {
+                        // Fail closed: poison the shared session stream so the parked parent cannot
+                        // resume on a half-framed `OpenRoot` / `recv_fd` exchange.
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        return Err(e);
+                    }
+                };
                 if id.pid != *expected_pid {
                     return Err(format!("kernel root endpoint pid {} mismatch (expected {expected_pid})", id.pid));
                 }
@@ -988,51 +999,14 @@ impl BuildKernel {
     /// spawning a new process or using any socket namespace. Works on both the base worker (over its inherited
     /// control socketpair) and forked lane sessions (over their session socketpair via `Request::OpenRoot`).
     pub fn open_root_session(&mut self) -> Result<Self, String> {
-        use std::os::fd::AsFd;
-        let Self::Background(w) = self else {
-            return Self::start();
-        };
-        let expected_pid = w.endpoint.pid;
-        let cancel = w.cancel_w.clone();
-        let (client_end, worker_end) = std::os::unix::net::UnixStream::pair()
-            .map_err(|e| format!("kernel root socketpair: {e}"))?;
-        if let Some(ctrl) = w.ctrl.clone() {
-            let mut stream = ctrl.lock().unwrap();
-            leap_sys::process::send_fd(&stream, &[CTRL_OPEN_ROOT], worker_end.as_fd())
-                .map_err(|e| format!("kernel root write: {e}"))?;
-            drop(worker_end);
-            let mut tag = [0u8; 1];
-            stream.read_exact(&mut tag).map_err(|e| format!("kernel root read: {e}"))?;
-            if tag[0] == 0 {
-                let mut buf = [0u8; 16];
-                stream.read_exact(&mut buf).map_err(|e| format!("kernel root read: {e}"))?;
-                let id = EndpointId::from_bytes(&buf)?;
-                if id.pid != expected_pid {
-                    return Err(format!("kernel root endpoint pid {} mismatch (expected {expected_pid})", id.pid));
-                }
-            } else {
-                let mut len_buf = [0u8; 4];
-                stream.read_exact(&mut len_buf).map_err(|e| format!("kernel root err len: {e}"))?;
-                let len = u32::from_le_bytes(len_buf) as usize;
-                let mut err = vec![0u8; len];
-                stream.read_exact(&mut err).map_err(|e| format!("kernel root err msg: {e}"))?;
-                return Err(String::from_utf8_lossy(&err).into_owned());
-            }
-        } else if let Some(session_stream) = w.session_stream.as_ref().and_then(|s| s.try_clone().ok()) {
-            w.finish_pending()?;
-            w.request(&Request::OpenRoot);
-            w.answer()??;
-            leap_sys::process::send_fd(&session_stream, &[0u8], worker_end.as_fd())
-                .map_err(|e| format!("kernel root send fd: {e}"))?;
-            drop(worker_end);
-            let id = EndpointId::from_bytes(&w.answer()??)?;
-            if id.pid != expected_pid {
-                return Err(format!("kernel root endpoint pid {} mismatch (expected {expected_pid})", id.pid));
-            }
-        } else {
-            return Err("kernel connection cannot open a root session".into());
+        match self {
+            Self::Background(_) => match self.root_opener()? {
+                Some(opener) => opener.open(),
+                None => Err("kernel connection cannot open a root session".into()),
+            },
+            #[cfg(test)]
+            Self::Local(_) => Self::start(),
         }
-        Self::from_stream(client_end, expected_pid, cancel)
     }
 
     /// Have this kernel's worker open a pre-connected session for another process, which adopts it with
@@ -2448,27 +2422,36 @@ impl BuildKernel {
         }
     }
 
+    /// Whether this kernel is a lazy import root whose worker session has not opened yet.
+    pub(crate) fn is_unopened_root(&self) -> bool {
+        matches!(self, Self::Background(slot) if slot.worker.get().is_none())
+    }
+
     /// Borrow a lazy capability to open a read-only import-root session on `self`'s kernel worker without
     /// spawning a new process or using any socket namespace. For forked lane sessions (no `ctrl` socket),
     /// flushes any pending requests first so the session stream is aligned on a message boundary if a root
-    /// later opens while `self` is parked in `RealizationRoots::waiting`.
-    pub(crate) fn root_opener(&mut self) -> Option<RootOpener> {
-        let Self::Background(slot) = self else { return None };
-        let w = slot.worker.get_mut()?;
+    /// later opens while `self` is parked in `RealizationRoots::waiting`. Propagates flush/clone errors
+    /// instead of silently falling back to a fresh worker process.
+    pub(crate) fn root_opener(&mut self) -> Result<Option<RootOpener>, String> {
+        let Self::Background(slot) = self else { return Ok(None) };
+        let Some(w) = slot.worker.get_mut() else { return Ok(None) };
         if let Some(ctrl) = w.ctrl.clone() {
-            return Some(RootOpener::Ctrl {
+            return Ok(Some(RootOpener::Ctrl {
                 ctrl,
                 expected_pid: w.endpoint.pid,
                 cancel: w.cancel_w.clone(),
-            });
+            }));
         }
-        let stream = w.session_stream.as_ref()?.try_clone().ok()?;
-        w.finish_pending().ok()?;
-        Some(RootOpener::Session {
+        let Some(session_stream) = w.session_stream.as_ref() else {
+            return Err("kernel connection cannot open a root session".into());
+        };
+        let stream = session_stream.try_clone().map_err(|e| format!("kernel root clone: {e}"))?;
+        w.finish_pending()?;
+        Ok(Some(RootOpener::Session {
             stream: std::sync::Arc::new(stream),
             expected_pid: w.endpoint.pid,
             cancel: w.cancel_w.clone(),
-        })
+        }))
     }
 
     fn into_open_worker(self) -> Worker {
@@ -8885,7 +8868,7 @@ mod tests {
         drop(unused);
 
         let mut parent = BuildKernel::start().unwrap();
-        let mut kernel = BuildKernel::import_root(parent.root_opener(), &sources, 1, root);
+        let mut kernel = BuildKernel::import_root(parent.root_opener().unwrap(), &sources, 1, root.clone());
         let mut st = Store::empty();
         let ax = Const { name: st.names.of("first_use"), lparams: vec![], ty: st.prop(), kind: Kind::Axiom, unsafe_: false };
         let mut env = Env::new(Vec::new());
@@ -8894,6 +8877,18 @@ mod tests {
         assert_eq!(kernel.worker_pid(), parent.worker_pid());
         assert!(kernel.declared(&st, ax.name));
         assert!(!parent.declared(&st, ax.name));
+        drop(kernel);
+
+        // Also exercise lazy `import_root` on a forked lane session (`RootOpener::Session`).
+        let (_, _, lane_stream) = parent.fork_async(1).unwrap();
+        let mut lane = BuildKernel::from_stream(lane_stream, parent.worker_pid().unwrap(), None).unwrap();
+        let mut lane_root = BuildKernel::import_root(lane.root_opener().unwrap(), &sources, 2, root);
+        assert!(lane_root.is_unopened_root());
+        lane_root.check(&st, &env, &[&ax]).unwrap();
+        assert!(!lane_root.is_unopened_root());
+        assert_eq!(lane_root.worker_pid(), parent.worker_pid());
+        assert!(lane_root.declared(&st, ax.name));
+        assert!(!lane.declared(&st, ax.name));
     }
 
     #[test]
