@@ -6168,8 +6168,8 @@ fn pid_holds_flock_on(holder_pid: u32, lock: &std::fs::File) -> bool {
     let Ok(meta) = lock.metadata() else { return false };
     let (dev, ino) = (meta.dev(), meta.ino());
     // Linux gnu_dev_major / gnu_dev_minor encoding matching `/proc/locks` `%02x:%02x:%lu`.
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let major = ((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32);
+    let minor = (dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12);
     let dev_ino = format!("{major:02x}:{minor:02x}:{ino}");
     if let Ok(locks) = std::fs::read_to_string("/proc/locks")
         && proc_locks_has_flock_write(&locks, holder_pid, &dev_ino)
