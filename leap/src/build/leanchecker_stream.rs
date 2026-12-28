@@ -6703,4 +6703,43 @@ mod tests {
             Err(e) => panic!("expected omitted import proof to be accepted: {e}"),
         }
     }
+
+    #[test]
+    fn part_consistency_rejects_mismatched_body() {
+        let mut arena = ModArena::new();
+        let f = arena.intern_name(ModName::Str(0, "f".into()));
+        let l0 = arena.push_level(ModLevel::Zero);
+        let prop = arena.push_expr(ModExpr::Sort(l0));
+        let v1 = arena.push_expr(ModExpr::NatLit(1));
+        let v2 = arena.push_expr(ModExpr::NatLit(2));
+        let priv_c = ModConst {
+            name: f,
+            lparams: vec![],
+            ty: prop,
+            kind: ModKind::Def { value: v2, hints: ModHints::Opaque, all: vec![f], partial: false },
+            unsafe_: false,
+            used_consts: vec![],
+        };
+        let exp_mismatch = ModConst {
+            name: f,
+            lparams: vec![],
+            ty: prop,
+            kind: ModKind::Def { value: v1, hints: ModHints::Opaque, all: vec![f], partial: false },
+            unsafe_: false,
+            used_consts: vec![],
+        };
+        let exp_stub = ModConst {
+            name: f,
+            lparams: vec![],
+            ty: prop,
+            kind: ModKind::Axiom,
+            unsafe_: false,
+            used_consts: vec![],
+        };
+        let mut priv_map = FxHashMap::default();
+        priv_map.insert(f, &priv_c);
+
+        assert!(verify_mod_part_constant(&arena, "M", "exported", &exp_stub, &priv_map).is_ok());
+        assert!(verify_mod_part_constant(&arena, "M", "exported", &exp_mismatch, &priv_map).is_err());
+    }
 }
