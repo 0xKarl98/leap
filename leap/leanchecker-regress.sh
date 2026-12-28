@@ -558,5 +558,71 @@ check "multi-target-module-sibling-clash" bash -c '
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$MULTI_LP"'" "'"$LEAP_LC"'" Multi.Base Multi.ExeA Multi.ExeB Multi.ExeC Multi.Extra >"'"$TMP/mc_l.out"'" 2>"'"$TMP/mc_l.err"'"
 '
 
+# 7b. Non-leaf sibling clash with downstream consumers (`isolated_mods`, exact leaders),
+# plus batched diamond restart (A+A' batched under one leader, B' clashes with A', D imports A and B'
+# without A', exercising `RetryUnbatched` + `-v` deduplication) and direct own-clash restart.
+DIAM="$TMP/diam_clash"
+mkdir -p "$DIAM/Diam"
+printf '%s\n' "$TOOLCHAIN" > "$DIAM/lean-toolchain"
+cat > "$DIAM/lakefile.toml" << 'EOF'
+name = "diam"
+defaultTargets = ["Diam"]
+[[lean_lib]]
+name = "Diam"
+EOF
+cat > "$DIAM/Diam/A.lean" << 'EOF'
+module
+@[expose] public def aVal : Nat := 1
+EOF
+cat > "$DIAM/Diam/APrime.lean" << 'EOF'
+module
+@[expose] public def clashDef : Nat := 10
+EOF
+cat > "$DIAM/Diam/BPrime.lean" << 'EOF'
+module
+@[expose] public def clashDef : Nat := 20
+EOF
+cat > "$DIAM/Diam/UseAPrime.lean" << 'EOF'
+module
+public import Diam.APrime
+public theorem useAPrimeOk : clashDef = 10 := rfl
+EOF
+cat > "$DIAM/Diam/UseBPrime.lean" << 'EOF'
+module
+public import Diam.BPrime
+public theorem useBPrimeOk : clashDef = 20 := rfl
+EOF
+cat > "$DIAM/Diam/D.lean" << 'EOF'
+module
+public import Diam.A
+public import Diam.BPrime
+public theorem diamDOk : aVal + clashDef = 21 := rfl
+EOF
+cat > "$DIAM/Diam/OwnClash.lean" << 'EOF'
+module
+public import Diam.A
+@[expose] public def clashDef : Nat := 30
+public theorem ownClashOk : aVal + clashDef = 31 := rfl
+EOF
+(cd "$DIAM" && "$STOCK_BIN/lake" build Diam.A Diam.APrime Diam.BPrime Diam.UseAPrime Diam.UseBPrime Diam.D Diam.OwnClash >"$TMP/diam_lake.log" 2>&1) || { cat "$TMP/diam_lake.log" >&2; exit 1; }
+DIAM_LP="$DIAM/.lake/build/lib/lean:$STOCK_LIB"
+
+check "multi-target-nonleaf-sibling-clash" bash -c '
+  LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.UseBPrime >"'"$TMP/nl_s.out"'" 2>"'"$TMP/nl_s.err"'" &&
+  HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.UseBPrime >"'"$TMP/nl_l.out"'" 2>"'"$TMP/nl_l.err"'"
+'
+
+check "multi-target-batched-diamond-restart" bash -c '
+  LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" -v Diam.UseAPrime Diam.D >"'"$TMP/dm_s.out"'" 2>"'"$TMP/dm_s.err"'" &&
+  HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" -v Diam.UseAPrime Diam.D >"'"$TMP/dm_l.out"'" 2>"'"$TMP/dm_l.err"'" &&
+  [ "$(grep -c "^replaying Diam\.D$" "'"$TMP/dm_l.out"'")" -eq 1 ] &&
+  [ "$(grep -c "^replaying Diam\.UseAPrime$" "'"$TMP/dm_l.out"'")" -eq 1 ]
+'
+
+check "multi-target-batched-own-clash-restart" bash -c '
+  LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_s.out"'" 2>"'"$TMP/oc_s.err"'" &&
+  HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_l.out"'" 2>"'"$TMP/oc_l.err"'"
+'
+
 echo "=== leanchecker-regress: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

@@ -5310,6 +5310,13 @@ fn kill_child(mut child: std::process::Child) {
     let _ = child.wait();
 }
 
+enum ViewsOutcome {
+    Done(bool),
+    /// Cross-module batching merged a non-imported sibling into a leader that collided with a later module
+    /// or its selected leaders. Caller drops the first attempt's state before retrying with `allow_batching = false`.
+    RetryUnbatched,
+}
+
 /// Isolated per-module view path (used when an `is_module` target hides unexposed import definitions or
 /// when a non-theorem sibling collision occurs). Skips empty non-cone import modules so large Mathlib
 /// closures only open/commit the small active cone.
@@ -5319,7 +5326,16 @@ fn replay_views_isolated(
     silent: bool,
     k_threads: std::num::NonZeroUsize,
 ) -> Result<bool, String> {
-    replay_views_isolated_mode(req, verbose, silent, k_threads, true)
+    let mut already_logged: FxHashSet<String> = FxHashSet::default();
+    match replay_views_isolated_mode(req, verbose, silent, k_threads, &mut already_logged, true)? {
+        ViewsOutcome::Done(used_core) => Ok(used_core),
+        ViewsOutcome::RetryUnbatched => {
+            match replay_views_isolated_mode(req, verbose, silent, k_threads, &mut already_logged, false)? {
+                ViewsOutcome::Done(used_core) => Ok(used_core),
+                ViewsOutcome::RetryUnbatched => unreachable!("unbatched views replay cannot request retry"),
+            }
+        }
+    }
 }
 
 fn replay_views_isolated_mode(
@@ -5327,8 +5343,9 @@ fn replay_views_isolated_mode(
     verbose: bool,
     silent: bool,
     k_threads: std::num::NonZeroUsize,
+    already_logged: &mut FxHashSet<String>,
     allow_batching: bool,
-) -> Result<bool, String> {
+) -> Result<ViewsOutcome, String> {
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
     let (child, mut reader) = spawn_decoder_child(req)?;
@@ -5349,6 +5366,7 @@ fn replay_views_isolated_mode(
         t_total,
         emit_timing,
         k_threads,
+        already_logged,
         allow_batching,
     )
 }
@@ -5364,8 +5382,9 @@ fn replay_views_isolated_from(
     t_total: Instant,
     emit_timing: bool,
     k_threads: std::num::NonZeroUsize,
+    already_logged: &mut FxHashSet<String>,
     allow_batching: bool,
-) -> Result<bool, String> {
+) -> Result<ViewsOutcome, String> {
     let mut input = Input::new(k_threads);
     let mut k_names: Vec<kt::Name> = vec![0];
     let mut k_levels: Vec<kt::Level> = vec![input.level(KUniv::Zero)];
@@ -5426,6 +5445,7 @@ fn replay_views_isolated_from(
     let toolchain = crate::artifact::toolchain();
     let mut committed_leaders: Vec<KImport> = Vec::new();
     let mut committed_owner: Vec<Option<u32>> = vec![None; n_mods];
+    let mut leader_members: Vec<Vec<u32>> = vec![Vec::new(); n_mods];
     let mut section_hashes: Vec<Option<[u8; 32]>> = vec![None; n_mods];
     // Non-leaf modules committed outside `committed_leaders` (because of a non-visible name clash or
     // transitive import of one); any consumer importing them builds exact `trans_imports` leaders.
@@ -5467,6 +5487,7 @@ fn replay_views_isolated_from(
                           header: &PipeHeader,
                           committed_leaders: &mut Vec<KImport>,
                           committed_owner: &mut [Option<u32>],
+                          leader_members: &mut [Vec<u32>],
                           section_hashes: &mut [Option<[u8; 32]>],
                           isolated_mods: &mut ModBitSet,
                           exposable_batches: &mut Vec<(u32, u32)>,
@@ -5525,12 +5546,13 @@ fn replay_views_isolated_from(
                 if !batch.isolated {
                     committed_leaders.push(KImport { module: batch.leader_idx, hash: section.hash });
                 }
-                for m_idx in batch.members {
+                for &m_idx in &batch.members {
                     committed_owner[m_idx as usize] = Some(batch.leader_idx);
                     if batch.isolated {
                         isolated_mods.insert(m_idx);
                     }
                 }
+                leader_members[batch.leader_idx as usize] = batch.members;
             }
         }
         Ok(())
@@ -5641,6 +5663,7 @@ fn replay_views_isolated_from(
                     &header,
                     &mut committed_leaders,
                     &mut committed_owner,
+                    &mut leader_members,
                     &mut section_hashes,
                     &mut isolated_mods,
                     &mut exposable_batches,
@@ -5663,7 +5686,7 @@ fn replay_views_isolated_from(
                     }
                 }
                 // If an earlier non-leaf batch merged a clashing sibling with a real dependency of `idx`,
-                // retry once without cross-module batching so every Lean module has its own kernel module.
+                // return `RetryUnbatched` so this attempt's `Input` and tables drop before retrying unbatched.
                 if allow_batching && has_non_visible_clash {
                     let batch_merged_clash = pm.consts.iter().any(|c| {
                         !c.unsafe_
@@ -5678,7 +5701,7 @@ fn replay_views_isolated_from(
                     });
                     if batch_merged_clash {
                         kill_child(child);
-                        return replay_views_isolated_mode(req, verbose, silent, k_threads, false);
+                        return Ok(ViewsOutcome::RetryUnbatched);
                     }
                 }
                 imps
@@ -5699,6 +5722,18 @@ fn replay_views_isolated_from(
                 Ok(cp) => cp,
                 Err(e) => {
                     kill_child(child);
+                    // A selected leader may carry an unimported sibling batched alongside a real dependency
+                    // that conflicts with another selected leader (e.g. `A`+`A'` batched, `B'` clashes with `A'`,
+                    // `D` imports `A` and `B'`). Retry unbatched so exact per-module views decide.
+                    let batch_has_extra_member = allow_batching
+                        && direct_k_imports.iter().any(|imp| {
+                            leader_members[imp.module as usize]
+                                .iter()
+                                .any(|&m_idx| !trans_imports[idx].contains(m_idx))
+                        });
+                    if batch_has_extra_member {
+                        return Ok(ViewsOutcome::RetryUnbatched);
+                    }
                     if m.is_target {
                         eprintln!("leanchecker found a problem in {}", m.name);
                     }
@@ -5728,12 +5763,12 @@ fn replay_views_isolated_from(
             });
         }
 
-        if m.is_target {
-            if verbose {
+        if verbose && already_logged.insert(m.name.clone()) {
+            if m.is_target {
                 println_unless_silent(&format!("replaying {}", m.name), silent);
+            } else {
+                eprintln!("leanchecker: rechecking import {}", m.name);
             }
-        } else if verbose {
-            eprintln!("leanchecker: rechecking import {}", m.name);
         }
 
         let b = open_batch.as_mut().expect("open batch");
@@ -5797,6 +5832,7 @@ fn replay_views_isolated_from(
                 &header,
                 &mut committed_leaders,
                 &mut committed_owner,
+                &mut leader_members,
                 &mut section_hashes,
                 &mut isolated_mods,
                 &mut exposable_batches,
@@ -5817,6 +5853,7 @@ fn replay_views_isolated_from(
             &header,
             &mut committed_leaders,
             &mut committed_owner,
+            &mut leader_members,
             &mut section_hashes,
             &mut isolated_mods,
             &mut exposable_batches,
@@ -5866,7 +5903,7 @@ fn replay_views_isolated_from(
         );
     }
 
-    Ok(header.used_release_core)
+    Ok(ViewsOutcome::Done(header.used_release_core))
 }
 
 /// Result of `run_isolated_check_for_lake_check` (`leap check` / `lake check` over `.oleap` / `.olean`).
@@ -6239,7 +6276,8 @@ fn run_isolated_check_inner(
         && any_module_target
         && (total_imports == 0 || n_mods <= 32 || any_legacy_import || any_target_hides_target)
     {
-        let used_core = replay_views_isolated_from(
+        let mut already_logged: FxHashSet<String> = FxHashSet::default();
+        let used_core = match replay_views_isolated_from(
             child,
             reader,
             header,
@@ -6249,8 +6287,17 @@ fn run_isolated_check_inner(
             t_total,
             emit_timing,
             k_threads,
+            &mut already_logged,
             true,
-        )?;
+        )? {
+            ViewsOutcome::Done(used_core) => used_core,
+            ViewsOutcome::RetryUnbatched => {
+                match replay_views_isolated_mode(req, verbose, silent, k_threads, &mut already_logged, false)? {
+                    ViewsOutcome::Done(used_core) => used_core,
+                    ViewsOutcome::RetryUnbatched => unreachable!("unbatched views replay cannot request retry"),
+                }
+            }
+        };
         return Ok(AxiomCheckResult {
             used_release_core: used_core,
             used_axioms: Vec::new(),
