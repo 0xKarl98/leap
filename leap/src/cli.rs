@@ -259,9 +259,9 @@ Run a command in the workspace environment, or print the environment when no com
     );
 }
 
-fn print_lean_shim_help(patch: &lean_rt::patches::LeanPatch) {
+fn lean_shim_help_text(patch: &lean_rt::patches::LeanPatch) -> String {
     let tag = lean_version_tag(patch);
-    println!(
+    format!(
         "\
 Usage: lean [OPTIONS] [FILE]
 
@@ -278,8 +278,33 @@ Options:
   --run [FILE] [ARG...] Elaborate and run FILE (or stdin with --stdin)
   --stdin               Take input from stdin
   --json                Report Lean messages as JSON (one per line)
+  -c, --c=fname         Write C output file
+  -i, --i=iname         Write .ilean file
+  -R, --root=dir        Set root directory for module name calculation
+  --deps                Print .olean dependencies of a Lean input
+  --src-deps            Print .lean dependency sources of a Lean input
+  -q, --quiet           Do not print verbose messages
+  -j, --threads=num     Number of threads used to process Lean files
+  -M, --memory=num      Maximum memory option in MiB (accepted; sets `max_memory` without runtime cap)
+  -T, --timeout=num     Maximum heartbeats option in thousands (accepted; sets `timeout` without runtime cap)
+  -s, --tstack=num      Thread stack size option in KiB (accepted without effect)
+  -t, --trust=num       Trust level (accepted; leap's kernel always checks)
   -D name=value         Set a configuration option for FILE"
-    );
+    )
+}
+
+fn print_lean_shim_help(patch: &lean_rt::patches::LeanPatch) {
+    println!("{}", lean_shim_help_text(patch));
+}
+
+fn fail_lean_shim_arg(err: &str, dir: &Path) -> i32 {
+    if err == "Expected exactly one file name" {
+        let patch = resolve_lean_patch_for_dir(dir).unwrap_or_else(|_| lean_rt::patches::newest());
+        eprintln!("{err}\n{}", lean_shim_help_text(patch));
+    } else {
+        eprintln!("error: {err}");
+    }
+    1
 }
 
 /// Diagnostic and output log level, ordered from least to most severe (`Lake.LogLevel`).
@@ -788,7 +813,7 @@ pub(super) enum LeanShimQuery {
     PrintLibdir,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LeanShimInvocation {
     pub(super) defines: Vec<(String, String)>,
     pub(super) setup: Option<PathBuf>,
@@ -796,6 +821,13 @@ pub(super) struct LeanShimInvocation {
     pub(super) plugins: Vec<PathBuf>,
     pub(super) stdin: bool,
     pub(super) json: bool,
+    pub(super) only_deps: bool,
+    pub(super) only_src_deps: bool,
+    pub(super) olean: Option<String>,
+    pub(super) emit_c: Option<String>,
+    pub(super) emit_ilean: Option<String>,
+    pub(super) root_dir: Option<String>,
+    pub(super) threads: Option<u32>,
     pub(super) run: Option<Vec<String>>,
     pub(super) file: Option<String>,
 }
@@ -804,13 +836,87 @@ pub(super) const STDIN_DISPLAY_NAME: &str = "<stdin>";
 const STDIN_FILE_VAR: &str = "LEAP_STDIN_FILE";
 
 /// Module name for `--stdin`, matching stock `Lean/Shell.lean`: when a virtual filename is supplied,
-/// derive the module name from it via `raw_lean_module_name` (canonicalized under cwd, falling back
-/// to `_stdin` if it does not exist or lies outside cwd); otherwise use `_stdin`.
-pub(super) fn stdin_module_name(virtual_name: Option<&str>, taken: impl Fn(&str) -> bool) -> String {
+/// derive the module name from it via `lean_module_name_under` (canonicalized under `root_dir` or cwd,
+/// falling back to `_stdin` if it does not exist or lies outside root); otherwise use `_stdin`.
+pub(super) fn stdin_module_name(virtual_name: Option<&str>, root_dir: Option<&Path>, taken: impl Fn(&str) -> bool) -> String {
     match virtual_name {
-        Some(name) if name != STDIN_DISPLAY_NAME => raw_lean_module_name(Path::new(name), taken),
+        Some(name) if name != STDIN_DISPLAY_NAME => {
+            let root = root_dir.map(Path::to_path_buf).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            lean_module_name_under(&root, Path::new(name), taken)
+        }
         _ => free_module_name(&[UNNAMED_MODULE], taken),
     }
+}
+
+/// Strict `Lean.moduleNameOfFileName` (`Lean/Util/Path.lean:176-190`), used when `-c` is set and a
+/// filename was supplied: errors with stock's message if the file is outside `root_dir` (or cwd).
+fn strict_module_name_under(root_dir: Option<&Path>, file: &Path) -> Result<String, String> {
+    let fname = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let root = match root_dir {
+        Some(r) => std::fs::canonicalize(r).map_err(|e| format!("{}: {e}", r.display()))?,
+        None => std::fs::canonicalize(std::env::current_dir().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?,
+    };
+    let mut root_str = root.to_string_lossy().into_owned();
+    if !root_str.ends_with(std::path::MAIN_SEPARATOR) {
+        root_str.push(std::path::MAIN_SEPARATOR);
+    }
+    let fname_str = fname.to_string_lossy();
+    if !fname_str.starts_with(&root_str) {
+        return Err(format!("input file '{fname_str}' must be contained in root directory ({root_str})"));
+    }
+    let rel = Path::new(&fname_str[root_str.len()..]).with_extension("");
+    let parts: Option<Vec<&str>> = rel.iter().map(|p| p.to_str()).collect();
+    parts
+        .and_then(|ps| crate::build::plan::module_name(&ps))
+        .ok_or_else(|| format!("input file '{fname_str}' must be contained in root directory ({root_str})"))
+}
+
+fn take_shim_opt_arg(args: &[String], i: &mut usize, short: &str, long: &str) -> Result<Option<String>, String> {
+    let a = args[*i].as_str();
+    let short_name = short.trim_start_matches('-');
+    if a == short || a == long {
+        if *i + 1 >= args.len() {
+            return Err(format!("argument missing for option '-{short_name}'"));
+        }
+        let val = args[*i + 1].clone();
+        *i += 2;
+        return Ok(Some(val));
+    }
+    if let Some(rest) = a.strip_prefix(long).and_then(|r| r.strip_prefix('=')) {
+        *i += 1;
+        return Ok(Some(rest.to_owned()));
+    }
+    if short.len() == 2 && a.len() > 2 && a.starts_with(short) {
+        *i += 1;
+        return Ok(Some(a[2..].to_owned()));
+    }
+    Ok(None)
+}
+
+fn parse_shim_nat(short: &str, arg: &str) -> Result<(), String> {
+    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("expected numeric argument for option '-{short}'"));
+    }
+    Ok(())
+}
+
+fn parse_shim_u32(short: &str, arg: &str) -> Result<u32, String> {
+    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("expected numeric argument for option '-{short}'"));
+    }
+    arg.parse::<u32>()
+        .map_err(|_| format!("argument value for '-{short}' is too large"))
+}
+
+fn parse_shim_tstack(arg: &str) -> Result<usize, String> {
+    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected numeric argument for option '-s'".into());
+    }
+    let n = arg.parse::<usize>().map_err(|_| "argument value for '-s' is too large".to_owned())?;
+    (n / 4)
+        .checked_mul(4 * 1024)
+        .ok_or_else(|| "argument value for '-s' is too large".to_owned())
 }
 
 fn args_without(args: &[String], skip: usize) -> Vec<String> {
@@ -820,25 +926,20 @@ fn args_without(args: &[String], skip: usize) -> Vec<String> {
     rest
 }
 
-/// Parse `lean` / `lake env lean` / `leap env lean` arguments, matching stock `src/shell/lean.cpp`:
+/// Parse `lean` / `lake env lean` / `leap env lean` arguments, matching stock `Lean/Shell.lean`:
 /// - `--server` / `--worker` hand the remaining arguments to the LSP server/worker.
 /// - Query flags (`--help`/`-h`, `--version`/`-v`, `--githash`/`-g`, `--print-prefix`, `--print-libdir`)
 ///   take effect immediately when seen before `--` and `--run` (including alongside `--stdin`).
-/// - `--stdin`, `--json`, `--setup`, `--load-dynlib`, `--plugin`, and `-D name=value` may appear in any order
-///   before `--` / `--run`.
+/// - Supported options (`--stdin`, `--json`, `--setup`, `--load-dynlib`, `--plugin`, `-D`, `-o`/`--o`,
+///   `-i`/`--i`, `-c`/`--c`, `-R`/`--root`, `--deps`, `--src-deps`, `-q`/`--quiet`, `-j`/`--threads`,
+///   `-M`/`--memory`, `-T`/`--timeout`, `-s`/`--tstack`, `-t`/`--trust`) may appear in any order before `--` / `--run`.
 /// - `--run` terminates option parsing: remaining arguments are `[FILE [ARG...]]` (`FILE` optional under `--stdin`).
-/// - Returns `Ok(None)` when an unsupported option is encountered (or no input and no `--stdin`).
+/// - Returns `Ok(None)` when an unsupported option is encountered.
 pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAction>, String> {
     if args.is_empty() {
         return Ok(Some(LeanShimAction::Query(LeanShimQuery::Help)));
     }
-    let mut defines = Vec::new();
-    let mut setup: Option<PathBuf> = None;
-    let mut dynlibs = Vec::new();
-    let mut plugins = Vec::new();
-    let mut stdin = false;
-    let mut json = false;
-    let mut file: Option<String> = None;
+    let mut inv = LeanShimInvocation::default();
     let mut i = 0;
     let mut end_opts = false;
     while i < args.len() {
@@ -857,12 +958,27 @@ pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAct
                 "--print-prefix" => return Ok(Some(LeanShimAction::Query(LeanShimQuery::PrintPrefix))),
                 "--print-libdir" => return Ok(Some(LeanShimAction::Query(LeanShimQuery::PrintLibdir))),
                 "--stdin" => {
-                    stdin = true;
+                    inv.stdin = true;
                     i += 1;
                     continue;
                 }
                 "--json" => {
-                    json = true;
+                    inv.json = true;
+                    i += 1;
+                    continue;
+                }
+                "--deps" => {
+                    inv.only_deps = true;
+                    i += 1;
+                    continue;
+                }
+                "--src-deps" => {
+                    inv.only_src_deps = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    inv.defines.push(("verbose".into(), "false".into()));
                     i += 1;
                     continue;
                 }
@@ -870,7 +986,7 @@ pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAct
                     let Some(v) = args.get(i + 1) else {
                         return Err("expected a setup JSON file after `--setup`".to_owned());
                     };
-                    setup = Some(PathBuf::from(v));
+                    inv.setup = Some(PathBuf::from(v));
                     i += 2;
                     continue;
                 }
@@ -878,7 +994,7 @@ pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAct
                     let Some(v) = args.get(i + 1) else {
                         return Err("expected a library path after `--load-dynlib`".to_owned());
                     };
-                    dynlibs.push(PathBuf::from(v));
+                    inv.dynlibs.push(PathBuf::from(v));
                     i += 2;
                     continue;
                 }
@@ -886,7 +1002,7 @@ pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAct
                     let Some(v) = args.get(i + 1) else {
                         return Err("expected a plugin path after `--plugin`".to_owned());
                     };
-                    plugins.push(PathBuf::from(v));
+                    inv.plugins.push(PathBuf::from(v));
                     i += 2;
                     continue;
                 }
@@ -894,70 +1010,88 @@ pub(super) fn parse_lean_shim_args(args: &[String]) -> Result<Option<LeanShimAct
                     let rest = &args[i + 1..];
                     let (run_file, run_args) = if let Some((first, tail)) = rest.split_first() {
                         (Some(first.clone()), tail.to_vec())
-                    } else if stdin {
+                    } else if inv.stdin {
                         (None, Vec::new())
                     } else {
                         return Err("Expected exactly one file name".into());
                     };
-                    return Ok(Some(LeanShimAction::Check(LeanShimInvocation {
-                        defines,
-                        setup,
-                        dynlibs,
-                        plugins,
-                        stdin,
-                        json,
-                        run: Some(run_args),
-                        file: run_file,
-                    })));
+                    inv.file = run_file;
+                    inv.run = Some(run_args);
+                    return Ok(Some(LeanShimAction::Check(inv)));
                 }
                 _ => {}
             }
             if let Some(v) = args[i].strip_prefix("--setup=") {
-                setup = Some(PathBuf::from(v));
+                inv.setup = Some(PathBuf::from(v));
                 i += 1;
                 continue;
             }
             if let Some(v) = args[i].strip_prefix("--load-dynlib=") {
-                dynlibs.push(PathBuf::from(v));
+                inv.dynlibs.push(PathBuf::from(v));
                 i += 1;
                 continue;
             }
             if let Some(v) = args[i].strip_prefix("--plugin=") {
-                plugins.push(PathBuf::from(v));
+                inv.plugins.push(PathBuf::from(v));
                 i += 1;
                 continue;
             }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-o", "--o")? {
+                inv.olean = Some(val);
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-c", "--c")? {
+                inv.emit_c = Some(val);
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-i", "--i")? {
+                inv.emit_ilean = Some(val);
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-R", "--root")? {
+                inv.root_dir = Some(val);
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-j", "--threads")? {
+                inv.threads = Some(parse_shim_u32("j", &val)?);
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-M", "--memory")? {
+                let _ = parse_shim_nat("M", &val)?;
+                inv.defines.push(("max_memory".into(), val));
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-T", "--timeout")? {
+                let _ = parse_shim_nat("T", &val)?;
+                inv.defines.push(("timeout".into(), val));
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-s", "--tstack")? {
+                let _ = parse_shim_tstack(&val)?;
+                continue;
+            }
+            if let Some(val) = take_shim_opt_arg(args, &mut i, "-t", "--trust")? {
+                let _ = parse_shim_u32("t", &val)?;
+                continue;
+            }
             if let Some(def) = parse_one_define(args, &mut i)? {
-                defines.push(def);
+                inv.defines.push(def);
                 continue;
             }
             if args[i].starts_with('-') && args[i] != "-" {
                 return Ok(None);
             }
         }
-        if file.is_some() {
-            return if stdin {
-                Err("Expected exactly one file name".into())
-            } else {
-                Ok(None)
-            };
+        if inv.file.is_some() {
+            return Err("Expected exactly one file name".into());
         }
-        file = Some(args[i].clone());
+        inv.file = Some(args[i].clone());
         i += 1;
     }
-    if stdin || file.is_some() {
-        Ok(Some(LeanShimAction::Check(LeanShimInvocation {
-            defines,
-            setup,
-            dynlibs,
-            plugins,
-            stdin,
-            json,
-            run: None,
-            file,
-        })))
+    if inv.stdin || inv.file.is_some() || inv.olean.is_some() {
+        Ok(Some(LeanShimAction::Check(inv)))
     } else {
-        Ok(None)
+        Err("Expected exactly one file name".into())
     }
 }
 
@@ -1602,7 +1736,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            run_leap_lean(&workspace, workspace_explicit, Some(file), None, cfg, &defines, &[], false, LeanInvocationMode::LakeSetup)
+            run_leap_lean(&workspace, workspace_explicit, &[], Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
         }
         "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
@@ -1653,50 +1787,13 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             if prog == "lean" {
                 match parse_lean_shim_args(prog_args) {
                     Ok(Some(LeanShimAction::Check(inv))) => {
-                        if !inv.plugins.is_empty() {
-                            eprintln!(
-                                "error: `--plugin` ({}) is not supported by leap (leap compiles precompiled Lean modules against its own runtime)",
-                                inv.plugins[0].display()
-                            );
-                            return 1;
-                        }
-                        // A file or script, which may read a dependency's deferred part, runs past the cache's failures.
-                        if std::env::var_os(crate::build::partial::EVICT_VAR).is_none() {
-                            return rerun_past_cache_misses_with_stdin(inv.stdin);
-                        }
-                        let stdin_src = inv.stdin.then(take_stdin_source);
-                        if inv.setup.is_some() {
-                            return setup_file::run_lean_with_setup(&inv, stdin_src.as_ref(), &workspace);
-                        }
-                        if let Some(run_args) = inv.run {
-                            init_lean_patch_for_dir(&workspace).unwrap_or_else(|e| fail(&e));
-                            return run_lean_script(
-                                Some(&workspace),
-                                inv.file.as_deref(),
-                                stdin_src.as_ref(),
-                                &inv.defines,
-                                inv.json,
-                                &run_args,
-                            );
-                        }
-                        let cfg = BuildCfg::new(LogStream::Other, &opts);
-                        return run_leap_lean(
-                            &workspace,
-                            workspace_explicit,
-                            inv.file.as_deref(),
-                            stdin_src.as_ref(),
-                            cfg,
-                            &inv.defines,
-                            &inv.dynlibs,
-                            inv.json,
-                            LeanInvocationMode::RawLean,
-                        );
+                        return run_lean_shim_check(inv, Some((&workspace, workspace_explicit, &opts)), &workspace);
                     }
                     Ok(Some(LeanShimAction::Server(_) | LeanShimAction::Worker(_) | LeanShimAction::Query(_))) => {
                         return lean_main_in(prog_args, &workspace);
                     }
                     Ok(None) => {}
-                    Err(e) => fail(&e),
+                    Err(e) => return fail_lean_shim_arg(&e, &workspace),
                 }
             }
             let env_vars = resolve_lake_env(&workspace, &opts);
@@ -2767,7 +2864,7 @@ fn run_exe(ws: &Workspace, name: &str, rest: &[String], cfg: BuildCfg, reuse_nat
         let (files, verified) = ws.available_natives(&plan);
         let keys = plan.native_fingerprints(&files, &verified);
         let empty_cached_deps = rustc_hash::FxHashMap::default();
-        let programs = executable::Programs::prepare(ws, &plan, std::slice::from_ref(&exe.root), &keys, &empty_cached_deps, cfg, true);
+        let programs = executable::Programs::prepare(ws, &plan, &[&exe], &keys, &empty_cached_deps, cfg, true);
         if programs.publish(ws, &exe, cfg, true) {
             use std::os::unix::process::CommandExt;
             clear_any_transient();
@@ -2873,9 +2970,16 @@ fn lean_module_name_under(dir: &Path, file: &Path, taken: impl Fn(&str) -> bool)
 
 /// The name of `file`, no module of a library, built over the modules named by `taken`.
 fn invocation_module_name(file: &Path, mode: LeanInvocationMode, taken: impl Fn(&str) -> bool) -> String {
+    invocation_module_name_under(None, file, mode, taken)
+}
+
+fn invocation_module_name_under(root_dir: Option<&Path>, file: &Path, mode: LeanInvocationMode, taken: impl Fn(&str) -> bool) -> String {
     match mode {
         LeanInvocationMode::LakeSetup => free_module_name(&[EXTERNAL_MODULE], taken),
-        LeanInvocationMode::RawLean => raw_lean_module_name(file, taken),
+        LeanInvocationMode::RawLean => match root_dir {
+            Some(root) => lean_module_name_under(root, file, taken),
+            None => raw_lean_module_name(file, taken),
+        },
     }
 }
 
@@ -3078,6 +3182,12 @@ fn run_standalone_plan_build(
     if let Some(lf) = lean_file && lf.json {
         build.arg("--json-messages").arg(lf.name);
     }
+    if let Some(path) = lean_file.and_then(|lf| lf.emit_c) {
+        build.arg("--emit-c").arg(path);
+    }
+    if let Some(path) = lean_file.and_then(|lf| lf.emit_ilean) {
+        build.arg("--emit-ilean").arg(path);
+    }
     if no_user_cache {
         build.arg("--no-user-cache");
     }
@@ -3132,10 +3242,11 @@ fn build_standalone_file(
     root_lean_args: &[String],
 ) -> i32 {
     let base_set = load_manifest(base);
+    let root_dir = lean_file.and_then(|lf| lf.root_dir);
     let module_name = if let Some(vname) = lean_file.and_then(|lf| lf.file_name_override) {
-        stdin_module_name(Some(vname), |name| base_set.names().any(|n| n == name))
+        stdin_module_name(Some(vname), root_dir, |name| base_set.names().any(|n| n == name))
     } else {
-        invocation_module_name(file_abs, mode, |name| base_set.names().any(|n| n == name))
+        invocation_module_name_under(root_dir, file_abs, mode, |name| base_set.names().any(|n| n == name))
     };
     let mut module = file_module(&module_name, file_abs, is_module, imports.to_vec());
     if let Some(options) = root_lean_options { module.settings = options.to_owned(); }
@@ -3222,16 +3333,25 @@ fn restrict_plan_to_module(plan: &mut Plan, target_name: &str, keep_external_dep
     }];
 }
 
+/// Optional output paths and root override for `lean` invocations (`-c`, `-i`, `-R`).
+#[derive(Clone, Copy, Default)]
+struct LeanCheckOutputs<'a> {
+    emit_c: Option<&'a Path>,
+    emit_ilean: Option<&'a Path>,
+    root_dir: Option<&'a Path>,
+}
 #[allow(clippy::too_many_arguments)]
 fn run_leap_lean(
     workspace: &Path,
     workspace_explicit: bool,
+    lake_env: &[(String, Option<String>)],
     file: Option<&str>,
     stdin_src: Option<&StdinSource>,
     mut cfg: BuildCfg,
     defines: &[(String, String)],
     dynlibs: &[PathBuf],
     json: bool,
+    outputs: LeanCheckOutputs<'_>,
     mode: LeanInvocationMode,
 ) -> i32 {
     let (raw_max_errors, include_end_pos) = if mode == LeanInvocationMode::RawLean {
@@ -3280,6 +3400,9 @@ fn run_leap_lean(
         include_end_pos,
         json,
         file_name_override: is_stdin.then_some(lean_name.as_str()),
+        emit_c: outputs.emit_c,
+        emit_ilean: outputs.emit_ilean,
+        root_dir: outputs.root_dir,
     });
     let ws_lex = clean_lexical_path(workspace);
     let ws_abs = std::fs::canonicalize(workspace).unwrap_or_else(|e| fail(&format!("{}: {e}", workspace.display())));
@@ -3335,27 +3458,46 @@ fn run_leap_lean(
     // the module itself unless it has the same name: the name it goes by.
     let named_by_lean = |ws: &Workspace, plan: &mut Plan, module: String| -> String {
         let of_dependency = plan.modules.iter().any(|m| m.name == module && m.package != plan.root);
-        if mode != LeanInvocationMode::RawLean || !of_dependency { return module; }
+        if mode != LeanInvocationMode::RawLean || (!of_dependency && outputs.root_dir.is_none()) { return module; }
         let name = {
             let base = load_manifest(&ws.base);
-            invocation_module_name(&file_in_ws, mode, |name| plan.modules.iter().any(|m| m.name == name && name != module) || base.names().any(|n| n == name))
+            invocation_module_name_under(outputs.root_dir, &file_in_ws, mode, |name| plan.modules.iter().any(|m| m.name == name && name != module) || base.names().any(|n| n == name))
         };
         plan.rename_as_own(&module, &name);
         name
     };
 
+    // Lean's own modules that `lean` looks for elsewhere than in the toolchain.
+    let elsewhere = |base: &Path| raw_header.as_ref().and_then(|_| elsewhere_of_lean(base, lake_env));
+    let level = |is_module| crate::modules::OLeanLevel::of_file(is_module, is_in_server(defines));
+    let misses_own = |base: &Path, elsewhere: &crate::build::found::Elsewhere| {
+        let (is_module, imports) = raw_header.as_ref().expect("a file that `lean` checks");
+        let Some(message) = missing_of_lean(base, elsewhere, level(*is_module), imports) else { return false };
+        let source = lean_source(&file_in_ws);
+        let (line, col) = crate::build::plan::line_col(&source, crate::parse::module::raw_header_start_pos(&source));
+        print_raw_lean_error(&lean_name, line, col, None, include_end_pos, json, &message);
+        true
+    };
+
     if has_lakefile(&ws_abs) {
         let ws = Workspace::new(ws_abs.clone());
         ws.allow(ProjectWork::None);
+        let elsewhere = elsewhere(&ws.base);
+        if elsewhere.as_ref().is_some_and(|elsewhere| misses_own(&ws.base, elsewhere)) { return 1; }
         if mode == LeanInvocationMode::RawLean {
             ws.headers.set(crate::build::plan::Headers::SourcesElseBuilds);
             if !has_manifest(&ws_abs) { ws.make_manifest(cfg); }
         }
         // The file over the builds of its imports that `lean` finds, whatever their sources are, else its error: when one of these is gone.
-        let over_builds = |is_module: bool, imports: &[crate::build::plan::Import]| match ws.over_builds(imports, false, cfg) {
+        let over_builds = |is_module: bool, imports: &[crate::build::plan::Import]| match ws.over_builds(imports, level(is_module), false, cfg) {
             Ok(set) => build_standalone_file(&set, &file_in_ws, &ws.dir, lean_file, is_module, imports, cfg, defines, dynlibs, mode, None, &[]),
             Err(error) => ws.report(&error, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg, json),
         };
+        // Which of Lean's own modules the imports need depends on what the project's import.
+        if elsewhere.is_some() && let Some((is_module, header)) = &raw_header {
+            let base = load_manifest(&ws.base);
+            if header.iter().any(|i| !base.names().any(|name| name == i.module)) { return over_builds(*is_module, header); }
+        }
         // Whether only the builds have what the file imports: a source is gone, or the workspace has a package or library no more.
         let has_gap = |plan: &Plan| mode == LeanInvocationMode::RawLean && (plan.modules.iter().any(|m| m.file.extension().is_some_and(|e| e == "olean"))
             || raw_header.as_ref().is_some_and(|(_, header)| ws.dropped_import(plan, &header.iter().map(|i| i.module.clone()).collect::<Vec<_>>()).is_some()));
@@ -3499,11 +3641,11 @@ fn run_leap_lean(
         let base_set = load_manifest(&ws.base);
         let baseline = ws.baseline_modules();
         let synth_name = if is_stdin {
-            stdin_module_name(file, |name| {
+            stdin_module_name(file, outputs.root_dir, |name| {
                 plan.modules.iter().any(|m| m.name == name) || base_set.names().any(|n| n == name) || baseline.iter().any(|n| n == name)
             })
         } else {
-            invocation_module_name(&file_in_ws, mode, |name| {
+            invocation_module_name_under(outputs.root_dir, &file_in_ws, mode, |name| {
                 plan.modules.iter().any(|m| m.name == name) || base_set.names().any(|n| n == name) || baseline.iter().any(|n| n == name)
             })
         };
@@ -3525,6 +3667,7 @@ fn run_leap_lean(
     let Some((is_module, imports)) = standalone_header(&file_lex) else { return 1; };
     let base = toolchain_set();
     use_toolchain(&base);
+    if elsewhere(&base).is_some_and(|elsewhere| misses_own(&base, &elsewhere)) { return 1; }
     let base_set = load_manifest(&base);
     let base_names: rustc_hash::FxHashSet<&str> = base_set.names().collect();
     if let Some(missing) = imports.iter().find(|i| !base_names.contains(i.module.as_str())) {
@@ -3542,6 +3685,24 @@ fn run_leap_lean(
         ));
     }
     build_standalone_file(&base, &file_lex, &ws_lex, lean_file, is_module, &imports, cfg, defines, dynlibs, mode, None, &[])
+}
+
+/// The roots of Lean's own modules, of the toolchain's set `base`, that `lean` looks for in another directory: one before the toolchain's on
+/// the search path has something of them. `lake_env` is what `lake env` changes in the environment.
+fn elsewhere_of_lean(base: &Path, lake_env: &[(String, Option<String>)]) -> Option<crate::build::found::Elsewhere> {
+    crate::build::found::Elsewhere::new(olean_search_path(Some(lake_env), None), |_| &[], &toolchain_libs(), load_manifest(base).names())
+}
+
+/// The error of `lean` for the imports `imports` of a file when it misses one of Lean's own modules, of the toolchain's set `base`, that
+/// those of them need that come before a project's.
+fn missing_of_lean(base: &Path, elsewhere: &crate::build::found::Elsewhere, level: crate::modules::OLeanLevel, imports: &[crate::build::plan::Import]) -> Option<String> {
+    let broken = elsewhere.walk(&load_set(base), level, crate::build::found::edges(imports), |_| None).err()?;
+    elsewhere.message(broken, |module| module)
+}
+
+/// Whether the options `-D` of a file are those of the language server (`Elab.inServer`).
+fn is_in_server(defines: &[(String, String)]) -> bool {
+    defines.iter().rev().find(|(name, _)| name == "Elab.inServer").is_some_and(|(_, value)| value == "true")
 }
 
 /// A set of a command's own ([`Workspace::own_set`]).
@@ -3577,6 +3738,8 @@ struct Over<'a> {
 enum NoBuilds {
     /// It does not find one.
     Missing(Box<MissingImport>),
+    /// It misses one of Lean's own modules, with this error.
+    Own(String),
     /// It finds this module's of leap over another one's of stock, which that was not built over. Leap has no such builds together.
     Apart(String),
     /// It finds stock's of this module, which leap has built since, and leap has that build no more.
@@ -5473,8 +5636,9 @@ impl Workspace {
             self.take_oleans_as_is(plan, &own, &cached, over.map(|over| over.stock));
         }
         let programs = (!roots.is_empty()).then(|| {
+            let exes: Vec<&crate::build::plan::Exe> = plan.targets.iter().filter_map(|t| t.exe.as_ref()).collect();
             let cached_deps = self.cached_dep_artifacts(plan, &dep_match, &native_keys, &roots, cfg.no_olean);
-            executable::Programs::prepare(self, plan, &roots, &native_keys, &cached_deps, cfg, false)
+            executable::Programs::prepare(self, plan, &exes, &native_keys, &cached_deps, cfg, false)
         });
         let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
         // Reclaim abandoned per-invocation build directories and workspace kernel staging files from
@@ -5938,7 +6102,7 @@ impl Workspace {
         let prior_set = (!is_deps).then(|| self.set());
         let virtual_target: Option<&str> = scope
             .lean_file
-            .filter(|lf| lf.file_name_override.is_some())
+            .filter(|lf| lf.file_name_override.is_some() || lf.emit_c.is_some() || lf.emit_ilean.is_some())
             .and_then(|_| requested.first().map(String::as_str));
         let cacheable_unbuilt: Vec<&crate::build::plan::Module> = if let Some(vt) = virtual_target {
             unbuilt.iter().copied().filter(|m| m.name != vt).collect()
@@ -6193,6 +6357,12 @@ impl Workspace {
             }
             if let Some(lf) = scope.lean_file && lf.json {
                 build.arg("--json-messages").arg(lf.name);
+            }
+            if let Some(path) = scope.lean_file.and_then(|lf| lf.emit_c) {
+                build.arg("--emit-c").arg(path);
+            }
+            if let Some(path) = scope.lean_file.and_then(|lf| lf.emit_ilean) {
+                build.arg("--emit-ilean").arg(path);
             }
             for lib in dynlibs { build.arg("--load-dynlib").arg(lib); }
             if targets.len() > 16 {
@@ -9186,8 +9356,11 @@ impl Workspace {
 
     /// A set of the builds that `lean` finds of `imports`, which a file imports, and of all they import ([`Workspace::choose_builds`]). It is
     /// this command's own, and the workspace's is left as it is, which another command may replace meanwhile. With `is_run`, for a script,
-    /// it has every build of leap's that `lean` finds: the script can load a module by name.
-    fn over_builds(&self, imports: &[crate::build::plan::Import], is_run: bool, cfg: BuildCfg) -> Result<PathBuf, NoBuilds> {
+    /// it has every build of leap's that `lean` finds: the script can load a module by name. The import is at `level`.
+    fn over_builds(
+        &self, imports: &[crate::build::plan::Import], level: crate::modules::OLeanLevel, is_run: bool, cfg: BuildCfg,
+    ) -> Result<PathBuf, NoBuilds> {
+        use crate::build::{found, plan::Module};
         let toolchain = load_set(&self.base);
         let below: rustc_hash::FxHashSet<&str> = toolchain.names().collect();
         if !is_run && imports.iter().all(|i| below.contains(i.module.as_str())) { return Ok(self.base.clone()); }
@@ -9200,9 +9373,30 @@ impl Workspace {
             (found, set)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
-        let hidden = found.hidden_of_toolchain(&toolchain, &try_toolchain_prefix().unwrap_or_else(|e| fail(&e)).join("lib/lean"));
-        let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.contains(m.as_str())).collect();
-        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
+        let mut hidden = found.hidden_of_toolchain(&toolchain, &toolchain_libs());
+        let elsewhere = hidden.elsewhere.take();
+        let edges = found::edges(imports);
+        let of_set: rustc_hash::FxHashMap<&str, &crate::artifact::Header> = set.iter().filter(|_| elsewhere.is_some()).flat_map(|set| &set.modules)
+            .map(|m| (m.header.module.as_str(), &m.header)).collect();
+        // `lean`'s import, as far as it is known what the project's modules import: also those of `planned`.
+        let walk = |planned: &rustc_hash::FxHashMap<String, Module>| elsewhere.as_ref().map(|elsewhere| elsewhere.walk(&toolchain, level, edges.clone(), |module| {
+            if found.has(module) { return of_set.get(module).map(|header| found::edges_of(header)); }
+            if let Some(root) = found.waiting().iter().find(|root| root.module == module) { return root.planned.as_ref().map(|m| found::edges(&m.imports)); }
+            if let Some(olean) = found.stock(module).filter(|olean| is_stock_build(olean)) {
+                return crate::elab::lean_meta::stock_header_or_untraced(&olean).ok().map(|(_, imports)| found::edges(&imports));
+            }
+            planned.get(module).map(|m| found::edges(&m.imports))
+        }));
+        let error = |broken| elsewhere.as_ref()?.message(broken, |module| module);
+        // What a file needs of Lean's modules depends on how it imports them.
+        match walk(&Default::default()) {
+            Some(Ok(reached)) => for module in &reached { hidden.modules.remove(module.as_str()); },
+            Some(Err(broken)) => if let Some(message) = error(broken) { return Err(NoBuilds::Own(message)); },
+            None => {}
+        }
+        let misses = |planned: &rustc_hash::FxHashMap<String, Module>| error(walk(planned)?.err()?);
+        let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.modules.contains(m.as_str())).collect();
+        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden.modules, &misses, cfg)?;
         // The part of the workspace's set, over which the others are.
         self.own_set();
         let part = self.own_set.borrow().as_ref().expect("a set of its own").dir.path().join("part");
@@ -9232,10 +9426,11 @@ impl Workspace {
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
     /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again. With `is_run`, also every other of
     /// leap's that is over none but such ones. The roots that wait for the kernel are built here, of the source they were
-    /// elaborated from. The toolchain's modules `hidden` are not found.
+    /// elaborated from. The toolchain's modules `hidden` are not found, or are over such ones: `misses` tells `lean`'s error for the file's
+    /// imports, with what is planned of them.
     #[allow(clippy::too_many_arguments)]
     fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
-        hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
+        hidden: &rustc_hash::FxHashSet<&str>, misses: &dyn Fn(&rustc_hash::FxHashMap<String, crate::build::plan::Module>) -> Option<String>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
         type Map<K, V> = rustc_hash::FxHashMap<K, V>;
@@ -9298,7 +9493,7 @@ impl Workspace {
             if whole.contains(name.as_str()) { taken.insert(name); continue; }
             // `lean` looks for this one of Lean's own modules where it is not, and the set would have Lean's.
             if hidden.contains(name.as_str()) {
-                return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: name, plan: packages.clone() })));
+                match misses(&planned.modules) { Some(message) => return Err(NoBuilds::Own(message)), None => continue }
             }
             let has_leap = of_leap.contains_key(name.as_str());
             let waits = found.waiting().iter().find(|root| root.module == name);
@@ -9359,6 +9554,11 @@ impl Workspace {
     fn report(&self, error: &NoBuilds, file: &str, source: &str, hint: &str, cfg: BuildCfg, json: bool) -> i32 {
         match error {
             NoBuilds::Missing(missing) => self.unknown_import(missing, file, source, hint, cfg, json),
+            NoBuilds::Own(message) => {
+                let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
+                print_raw_lean_error(file, line, col, None, false, json, message);
+                1
+            }
             NoBuilds::Apart(_) | NoBuilds::Lost(_) | NoBuilds::Waits(_) => {
                 let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
                 let what = match error {
@@ -10009,6 +10209,12 @@ struct LeanFile<'a> {
     json: bool,
     /// Virtual `Core.Context.fileName` passed to `leap-elab build --file-name` for `--stdin`.
     file_name_override: Option<&'a str>,
+    /// `-c FILE`: emit C source for the target module upon clean elaboration.
+    emit_c: Option<&'a Path>,
+    /// `-i FILE`: emit `.ilean` v6 JSON for the target module upon clean elaboration.
+    emit_ilean: Option<&'a Path>,
+    /// `-R DIR`: override root directory for module name calculation.
+    root_dir: Option<&'a Path>,
 }
 
 /// User-requested target scope for diagnostic reporting and failure gating, kept distinct from
@@ -13181,6 +13387,7 @@ fn program_set(base: &Path, kind: &str, module: &str, source: &str, env: &[(&str
 /// The set of the base set `base` and leap's build of the script `file` as `module`, as `lean` elaborates a file by itself, with
 /// its messages. The build is the user's cache's when what it read outside the process is as it was, else a new one; a set is
 /// kept for each artifact, in `~/.cache/leap/lean-run/KEY`.
+#[allow(clippy::too_many_arguments)]
 fn script_set(
     base: &Path,
     module: &str,
@@ -13190,6 +13397,7 @@ fn script_set(
     defines: &[(String, String)],
     file_name_override: Option<&str>,
     json_file: Option<&str>,
+    emit_ilean: Option<&Path>,
 ) -> Result<(PathBuf, String, Option<String>), ProgramError> {
     let base_set = load_set(base);
     let file = std::path::absolute(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -13198,7 +13406,7 @@ fn script_set(
     let plan = file_plan(row, true, false);
     let place = |artifact: &crate::artifact::Hash|
         crate::elab::lean_meta::cache_dir().join("lean-run").join(program_set_key(&base_set, module, &crate::artifact::hex(artifact)));
-    let hit = if file_name_override.is_some() || json_file.is_some() {
+    let hit = if file_name_override.is_some() || json_file.is_some() || emit_ilean.is_some() {
         None
     } else {
         let cache = crate::build::user_cache::UserCache::open().for_lean_file(Some(&file));
@@ -13212,7 +13420,7 @@ fn script_set(
         None => {
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
             let plan = serde_json::to_value(&plan).expect("a script's plan");
-            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, &plan, &[]).inspect_err(|e| e.keep_log(&mut cleanup))?;
+            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, emit_ilean, &plan, &[]).inspect_err(|e| e.keep_log(&mut cleanup))?;
             let msgs = std::fs::read_to_string(work.join("build").join(format!("{module}.messages"))).unwrap_or_default();
             let jmsgs = json_file.and_then(|_| std::fs::read_to_string(work.join("build").join(format!("{module}.messages.json"))).ok());
             (built, msgs, jmsgs)
@@ -13238,7 +13446,7 @@ fn build_program_set(
         "isExported": i.is_exported, "isMeta": i.is_meta})).collect();
     let plan = serde_json::json!({"targets": [], "env": [], "natives": [], "leanVersion": lean_ver, "modules": [{"name": module, "file": file, "package": null, "module": is_module,
         "imports": imports, "settings": [], "precompile": false}]});
-    let built = build_program(&base_set.dir, &work, module, None, None, None, &plan, env).inspect_err(|e| e.keep_log(&mut cleanup))?;
+    let built = build_program(&base_set.dir, &work, module, None, None, None, None, &plan, env).inspect_err(|e| e.keep_log(&mut cleanup))?;
     write_program_set(base_set, &work, &built, dir)?;
     Ok(dir.join("set"))
 }
@@ -13253,7 +13461,7 @@ fn write_program_set(base_set: &crate::build::deps::DependencySet, work: &Path, 
 
 /// Build `module`, the one of `plan`, over the set `base` into `work`/build: its artifact. `script` is its source when `lean` runs it.
 #[allow(clippy::too_many_arguments)]
-fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, plan: &serde_json::Value, env: &[(&str, String)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
+fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, emit_ilean: Option<&Path>, plan: &serde_json::Value, env: &[(&str, String)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
     let plan_path = work.join("plan.json");
     std::fs::write(&plan_path, plan.to_string()).map_err(|e| format!("{}: {e}", plan_path.display()))?;
     let out = work.join("build");
@@ -13276,6 +13484,7 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     if let Some(file) = script { build.arg("--lean-file").arg(file); }
     if let Some(name) = file_name_override { build.arg("--file-name").arg(name); }
     if let Some(name) = json_messages { build.arg("--json-messages").arg(name); }
+    if let Some(path) = emit_ilean { build.arg("--emit-ilean").arg(path); }
     build.arg(module).envs(env.iter().map(|(k, v)| (k, v))).env_remove("LEAP_LEAN_PATH");
     let log = work.join("build.log");
     let status = quiet_build_with_poll(build.stdin(Stdio::null()), &log, None, false, |_| {})?;
@@ -14043,15 +14252,20 @@ fn cxx_runtime(objects: &[PathBuf]) -> Vec<&'static str> {
     }
 }
 
-/// `lean --run [FILE] [ARG…]` (with or without `--stdin`, `--json`, `-D`): build the script over the toolchain's
-/// set, or in a workspace that is built over the workspace's, print its messages as `lean` does, and run its `main`
-/// unless one is an error. Its exit status; an import the set lacks is Lean's error.
+/// `lean --run [FILE] [ARG…]` (with or without `--stdin`, `--json`, `-D`, `-R`, `-i`): build the script over the
+/// toolchain's set, or in a workspace that is built over the workspace's, print its messages as `lean` does, and run
+/// its `main` unless one is an error. Its exit status; an import the set lacks is Lean's error. `lake_env` is what `lake env`
+/// changes in the environment, for the script as it runs.
+#[allow(clippy::too_many_arguments)]
 fn run_lean_script(
     workspace: Option<&Path>,
+    lake_env: &[(String, Option<String>)],
     file: Option<&str>,
     stdin_src: Option<&StdinSource>,
     defines: &[(String, String)],
     json: bool,
+    root_dir: Option<&Path>,
+    emit_ilean: Option<&Path>,
     rest: &[String],
 ) -> i32 {
     let (_raw_max_errors, include_end_pos) = match parse_raw_lean_define_flags(defines) {
@@ -14107,6 +14321,10 @@ fn run_lean_script(
         Ok(header) => header,
         Err((pos, message)) => return error_at(pos, &message),
     };
+    let level = crate::modules::OLeanLevel::of_file(is_module, is_in_server(defines));
+    if let Some(message) = elsewhere_of_lean(&toolchain, lake_env).and_then(|elsewhere| missing_of_lean(&toolchain, &elsewhere, level, &imports)) {
+        return error_at(crate::parse::module::raw_header_start_pos(&source), &message);
+    }
     // With a read-only home cache, a workspace's set is what the project could have written: the script runs over the
     // toolchain alone.
     let workspace = workspace.filter(|_| crate::elab::lean_meta::cache_base_dir().is_none());
@@ -14122,7 +14340,7 @@ fn run_lean_script(
         }
         (_, workspace) => {
             let ws = opened.get_or_insert_with(|| open(workspace.expect("the workspace")));
-            match ws.over_builds(&imports, true, cfg) {
+            match ws.over_builds(&imports, level, true, cfg) {
                 Ok(set) => set,
                 Err(error) => return ws.report(&error, &display_name, &source, "Hint: `leap build` builds the workspace's modules.", cfg, json),
             }
@@ -14131,12 +14349,14 @@ fn run_lean_script(
     let base_set = load_set(&base);
     let in_base = |name: &str| base_set.names().any(|n| n == name);
     let module = if is_stdin {
-        stdin_module_name(file, in_base)
+        stdin_module_name(file, root_dir, in_base)
+    } else if let Some(root) = root_dir {
+        lean_module_name_under(root, &disk_path, in_base)
     } else {
         raw_lean_module_name(&disk_path, in_base)
     };
     let file_name_override = is_stdin.then_some(display_name.as_str());
-    let lean_file = LeanFile { name: &display_name, include_end_pos, json, file_name_override };
+    let lean_file = LeanFile { name: &display_name, include_end_pos, json, file_name_override, emit_c: None, emit_ilean, root_dir };
     let print = |messages: &str, json_messages: Option<&str>| {
         if json && let Some(jtext) = json_messages {
             print!("{jtext}");
@@ -14146,7 +14366,7 @@ fn run_lean_script(
         std::io::Write::flush(&mut std::io::stdout()).expect("print the file's messages");
     };
     let json_file = json.then_some(display_name.as_str());
-    let (set, messages, json_messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override, json_file) {
+    let (set, messages, json_messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override, json_file, emit_ilean) {
         Ok(built) => built,
         Err(ProgramError::Rejected { work, messages, json_messages, .. }) => {
             remove_temp_path(&work);
@@ -14157,7 +14377,219 @@ fn run_lean_script(
     };
     print(&messages, json_messages.as_deref());
     let leap = std::env::current_exe().expect("this executable");
-    run_main_attached(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), &[])
+    run_main_attached(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), lake_env)
+}
+
+/// `lean --deps` / `lean --src-deps`, matching `Lean.Elab.printImports` / `printImportSrcs`
+/// (`Lean/Elab/Import.lean:193-204`, `Lean/Util/Path.lean:141-173`).
+fn run_lean_deps(
+    workspace: Option<(&Path, bool, &CliOptions)>,
+    file: Option<&str>,
+    stdin_src: Option<&StdinSource>,
+    src_deps: bool,
+    dir: &Path,
+) -> i32 {
+    let start = if let Some((ws, _, _)) = workspace {
+        ws.to_path_buf()
+    } else {
+        file.filter(|_| stdin_src.is_none())
+            .and_then(|f| Path::new(f).parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.to_path_buf())
+    };
+    init_lean_patch_for_dir(&start).unwrap_or_else(|e| fail(&e));
+
+    let bytes = if let Some(src) = stdin_src {
+        std::fs::read(&src.path).unwrap_or_else(|e| fail(&format!("reading stdin spool {}: {e}", src.path.display())))
+    } else {
+        let f = file.expect("file path when not reading stdin");
+        let resolved = match workspace {
+            Some((ws, explicit, _)) => resolve_lean_file(f, ws, explicit),
+            None => PathBuf::from(f),
+        };
+        match std::fs::read(&resolved) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{f}: {e}");
+                return 1;
+            }
+        }
+    };
+    let decoded = crate::build::driver::decode_lossy_utf8(&bytes);
+    let source = crate::lsp::file_map::crlf_to_lf(&decoded);
+    // Match `Lean.Elab.printImports` / `printImportSrcs`: drop header parse errors and print parsed imports.
+    let imports = crate::build::plan::parse_imports_lossy(&source);
+
+    let env_and_roots = workspace.and_then(|(ws, _, opts)| has_lakefile(ws).then(|| resolve_lake_env_and_roots(ws, opts)));
+    let env_vars = env_and_roots.as_ref().map(|(vars, _)| vars);
+    let ws_roots = env_and_roots.as_ref().and_then(|(_, roots)| roots.as_ref());
+    let env_lookup = |key: &str| -> Option<String> {
+        if let Some(vars) = env_vars {
+            if let Some((_, v)) = vars.iter().rev().find(|(k, _)| k == key) {
+                return v.clone();
+            }
+        }
+        std::env::var(key).ok()
+    };
+
+    let ext = if src_deps { "lean" } else { "olean" };
+    let mut search_path: Vec<String> = Vec::new();
+    if src_deps {
+        if let Some(val) = env_lookup("LEAN_SRC_PATH") {
+            for entry in val.split(':') {
+                search_path.push(entry.to_owned());
+            }
+        }
+        if let Ok(pref) = try_toolchain_prefix() {
+            let pref = std::fs::canonicalize(&pref).unwrap_or(pref);
+            // Match stock `getSrcSearchPath` (`appDir / ".." / "src" / "lean"`, preserving `bin/..`).
+            let src_path = format!("{}/bin/../src/lean", pref.display());
+            search_path.push(format!("{src_path}/lake"));
+            search_path.push(src_path);
+        }
+    } else {
+        if let Some(val) = env_lookup("LEAN_PATH") {
+            for entry in val.split(':') {
+                search_path.push(entry.to_owned());
+            }
+        }
+        if let Ok(pref) = try_toolchain_prefix() {
+            let pref = std::fs::canonicalize(&pref).unwrap_or(pref);
+            search_path.push(format!("{}/lib/lean", pref.display()));
+        }
+    }
+
+    for imp in &imports {
+        let pkg = crate::name::module_parts(&imp.module).next().unwrap_or(&imp.module);
+        let built = if src_deps {
+            Vec::new()
+        } else {
+            crate::build::lsp_env::built_root_dirs(ws_roots, pkg)
+        };
+        match crate::build::lsp_env::find_with_ext(&imp.module, ext, &search_path, &built) {
+            Some(path) => println!("{}", path.display()),
+            None => {
+                eprintln!(
+                    "unknown module prefix '{pkg}'\n\nNo directory '{pkg}' or file '{pkg}.{ext}' in the search path entries:\n{}",
+                    search_path.join("\n")
+                );
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+/// Shared execution path for `leap env lean`, `lake env lean`, and the `lean` shim (`LeanShimAction::Check`).
+fn run_lean_shim_check(
+    inv: LeanShimInvocation,
+    ws_ctx: Option<(&Path, bool, &CliOptions)>,
+    dir: &Path,
+) -> i32 {
+    if !inv.plugins.is_empty() {
+        eprintln!(
+            "error: `--plugin` ({}) is not supported by leap (leap compiles precompiled Lean modules against its own runtime)",
+            inv.plugins[0].display()
+        );
+        return 1;
+    }
+    if inv.olean.is_some() {
+        eprintln!("error: leap does not write '.olean' files (`-o`/`--o`); `leap build` keeps project build results in its own cache");
+        return 1;
+    }
+    if inv.only_deps || inv.only_src_deps {
+        let stdin_src = inv.stdin.then(take_stdin_source);
+        return run_lean_deps(ws_ctx, inv.file.as_deref(), stdin_src.as_ref(), inv.only_src_deps, dir);
+    }
+    let root_dir_abs = inv.root_dir.as_deref().map(|r| {
+        std::path::absolute(Path::new(r)).unwrap_or_else(|e| fail(&format!("{r}: {e}")))
+    });
+    let emit_c_abs = inv.emit_c.as_deref().map(|p| {
+        std::path::absolute(Path::new(p)).unwrap_or_else(|e| fail(&format!("{p}: {e}")))
+    });
+    let emit_ilean_abs = inv.emit_ilean.as_deref().map(|p| {
+        std::path::absolute(Path::new(p)).unwrap_or_else(|e| fail(&format!("{p}: {e}")))
+    });
+    // Match `Lean/Shell.lean:522-527`: when `-c` is requested and a file name is given, fail early if
+    // `moduleNameOfFileName` fails (e.g. file outside `-R`/cwd), before elaborating or writing output.
+    if inv.run.is_none()
+        && emit_c_abs.is_some()
+        && let Some(f) = inv.file.as_deref()
+    {
+        let check_path = match ws_ctx {
+            Some((ws, explicit, _)) if !inv.stdin => resolve_lean_file(f, ws, explicit),
+            _ => PathBuf::from(f),
+        };
+        if inv.stdin || check_path.is_file() {
+            if let Err(msg) = strict_module_name_under(root_dir_abs.as_deref(), &check_path) {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    }
+    // A file or script, which may read a dependency's deferred part, runs past the cache's failures.
+    if std::env::var_os(crate::build::partial::EVICT_VAR).is_none() {
+        return rerun_past_cache_misses_with_stdin(inv.stdin);
+    }
+    let stdin_src = inv.stdin.then(take_stdin_source);
+    if inv.setup.is_some() {
+        let setup_cwd = ws_ctx.map(|(ws, _, _)| ws).unwrap_or(dir);
+        return setup_file::run_lean_with_setup(&inv, stdin_src.as_ref(), setup_cwd);
+    }
+    let lake_env = ws_ctx.map_or_else(Vec::new, |(ws, _, opts)| resolve_lake_env(ws, opts));
+    if let Some(run_args) = inv.run {
+        let start = if let Some((ws, _, _)) = ws_ctx {
+            ws.to_path_buf()
+        } else {
+            inv.file
+                .as_deref()
+                .filter(|_| !inv.stdin)
+                .and_then(|f| Path::new(f).parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.to_path_buf())
+        };
+        init_lean_patch_for_dir(&start).unwrap_or_else(|e| fail(&e));
+        return run_lean_script(
+            ws_ctx.map(|(ws, _, _)| ws),
+            &lake_env,
+            inv.file.as_deref(),
+            stdin_src.as_ref(),
+            &inv.defines,
+            inv.json,
+            root_dir_abs.as_deref(),
+            emit_ilean_abs.as_deref(),
+            &run_args,
+        );
+    }
+    let default_opts = CliOptions::default();
+    let (workspace, workspace_explicit, opts) = match ws_ctx {
+        Some((ws, explicit, o)) => (ws.to_path_buf(), explicit, o),
+        None => (std::env::current_dir().expect("cwd"), false, &default_opts),
+    };
+    let mut cfg = BuildCfg::new(LogStream::Other, opts);
+    if let Some(j) = inv.threads {
+        cfg.jobs = Some((j as usize).max(1));
+    }
+    let outputs = LeanCheckOutputs {
+        emit_c: emit_c_abs.as_deref(),
+        emit_ilean: emit_ilean_abs.as_deref(),
+        root_dir: root_dir_abs.as_deref(),
+    };
+    run_leap_lean(
+        &workspace,
+        workspace_explicit,
+        &lake_env,
+        inv.file.as_deref(),
+        stdin_src.as_ref(),
+        cfg,
+        &inv.defines,
+        &inv.dynlibs,
+        inv.json,
+        outputs,
+        LeanInvocationMode::RawLean,
+    )
 }
 
 /// Entry point when invoked under the name `lean`:
@@ -14206,58 +14638,12 @@ fn lean_main_in(args: &[String], dir: &Path) -> i32 {
             }
         },
         Ok(Some(LeanShimAction::Check(inv))) => {
-            if !inv.plugins.is_empty() {
-                eprintln!(
-                    "error: `--plugin` ({}) is not supported by leap (leap compiles precompiled Lean modules against its own runtime)",
-                    inv.plugins[0].display()
-                );
-                return 1;
-            }
-            // A file or script, which may read a dependency's deferred part, runs past the cache's failures.
-            if std::env::var_os(crate::build::partial::EVICT_VAR).is_none() {
-                return rerun_past_cache_misses_with_stdin(inv.stdin);
-            }
-            let stdin_src = inv.stdin.then(take_stdin_source);
-            if inv.setup.is_some() {
-                return setup_file::run_lean_with_setup(&inv, stdin_src.as_ref(), dir);
-            }
-            if let Some(run_args) = inv.run {
-                let start = inv.file
-                    .as_deref()
-                    .filter(|_| !inv.stdin)
-                    .and_then(|f| Path::new(f).parent())
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| dir.to_path_buf());
-                init_lean_patch_for_dir(&start).unwrap_or_else(|e| fail(&e));
-                return run_lean_script(
-                    None,
-                    inv.file.as_deref(),
-                    stdin_src.as_ref(),
-                    &inv.defines,
-                    inv.json,
-                    &run_args,
-                );
-            }
-            let workspace = std::env::current_dir().expect("cwd");
-            let opts = CliOptions::default();
-            let cfg = BuildCfg::new(LogStream::Other, &opts);
-            return run_leap_lean(
-                &workspace,
-                false,
-                inv.file.as_deref(),
-                stdin_src.as_ref(),
-                cfg,
-                &inv.defines,
-                &inv.dynlibs,
-                inv.json,
-                LeanInvocationMode::RawLean,
-            );
+            return run_lean_shim_check(inv, None, dir);
         }
         Ok(None) => {}
-        Err(e) => fail(&e),
+        Err(e) => return fail_lean_shim_arg(&e, dir),
     }
-    fail("expected `--server`, `--version`, `--githash`, `--help`, `--print-prefix`, `--print-libdir`, `[--stdin] [--json] [-D name=value]... --run [FILE] [ARG…]`, or `[--stdin] [--json] [--setup FILE] [-D name=value]... [FILE]`")
+    fail("expected `--server`, `--version`, `--githash`, `--help`, `--print-prefix`, `--print-libdir`, or supported `lean` options (`--stdin`, `--json`, `--setup`, `--load-dynlib`, `--run`, `-c`, `-i`, `-R`, `--deps`, `--src-deps`, `-q`, `-j`, `-M`, `-T`, `-s`, `-t`, `-D`)")
 }
 
 fn caller_lean_githash(patch: &lean_rt::patches::LeanPatch) -> String {
@@ -14394,6 +14780,13 @@ fn normalize_workspace_env(
 /// inside a Lake workspace, loads the workspace (fetching missing dependencies and creating a missing
 /// manifest as needed) and returns `ws.augmentedEnvVars`; outside, returns `Lake.Env.vars`.
 fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<String>)> {
+    resolve_lake_env_and_roots(workspace, opts).0
+}
+
+fn resolve_lake_env_and_roots(
+    workspace: &Path,
+    opts: &CliOptions,
+) -> (Vec<(String, Option<String>)>, Option<crate::build::lsp_env::WorkspaceRootIndex>) {
     let root = exe_root();
     let in_workspace = has_lakefile(workspace);
     let patch = if in_workspace {
@@ -14401,13 +14794,17 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
     } else {
         resolve_lean_patch_for_dir(workspace).unwrap_or_else(|e| fail(&e))
     };
-    let (mut vars, prefix) = if in_workspace {
+    let (mut vars, prefix, ws_roots) = if in_workspace {
         let ws = Workspace::new(workspace.to_path_buf());
         ws.allow(ProjectWork::None);
         let mut cfg = BuildCfg::new(LogStream::Other, opts);
         cfg.output = OutputMode::LakeThenRun;
         let plan = ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
-        (plan.env, ws.prefix)
+        let ws_roots = (!plan.workspace.is_empty()).then(|| crate::build::lsp_env::WorkspaceRootIndex {
+            ws_set_dir: ws.set(),
+            layout: plan.workspace,
+        });
+        (plan.env, ws.prefix, ws_roots)
     } else {
         let caller_githash = caller_lean_githash(patch);
         let patch_toolchain = patch.toolchain();
@@ -14421,10 +14818,10 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
             &patch_toolchain,
         )
         .unwrap_or_else(|e| fail(&e));
-        (vars, prefix)
+        (vars, prefix, None)
     };
     normalize_workspace_env(&mut vars, &prefix, patch, opts.no_cache);
-    vars
+    (vars, ws_roots)
 }
 
 /// The exit status of a program run with the streams `io`, 128 plus the signal that ended it as a shell gives it, and its
@@ -14557,10 +14954,14 @@ fn plan_src_search_path(plan: Option<&Plan>) -> String {
 /// raw `LEAN_PATH` entries (`SearchPath.parse`, preserving empty entries) from `Plan::env` when in
 /// a Lake workspace (or the process environment otherwise), followed by `<toolchain>/lib/lean`.
 fn plan_olean_search_path(plan: Option<&Plan>, prefix: Option<&Path>) -> Vec<String> {
+    olean_search_path(plan.map(|p| &p.env[..]), prefix)
+}
+
+/// [`plan_olean_search_path`] with the changes `env` of the environment.
+fn olean_search_path(env: Option<&[(String, Option<String>)]>, prefix: Option<&Path>) -> Vec<String> {
     let mut dirs = Vec::new();
-    let lean_path = match plan {
-        Some(p) => p
-            .env
+    let lean_path = match env {
+        Some(env) => env
             .iter()
             .rev()
             .find(|(k, _)| k == "LEAN_PATH")
@@ -14593,6 +14994,11 @@ fn elan_toolchain(version: &str) -> PathBuf {
 fn toolchain_prefixes(version: &str) -> Vec<PathBuf> {
     let bundled = exe_root().map(|root| root.join("elan/toolchains").join(toolchain_name_for(version)));
     bundled.into_iter().chain([elan_toolchain(version)]).filter(|prefix| prefix.is_dir()).collect()
+}
+
+/// Where the installations of the toolchain in use have its modules ([`toolchain_prefixes`]): the one of leap's release has no files there.
+pub(crate) fn toolchain_libs() -> Vec<PathBuf> {
+    toolchain_prefixes(lean_rt::patches::active().version).iter().map(|prefix| crate::build::lean_path::real_path(&prefix.join("lib/lean"))).collect()
 }
 
 fn try_toolchain_prefix_for(version: &str) -> Result<PathBuf, String> {
@@ -14671,10 +15077,10 @@ fn lsp_project(
     let shown = plan_olean_search_path(None, None);
     let entries = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
     let dirs = lean_path::directories(&shown[..entries]);
-    let libs: Vec<PathBuf> = toolchain_prefixes(lean_rt::patches::active().version).iter().map(|p| lean_path::real_path(&p.join("lib/lean"))).collect();
+    let libs = toolchain_libs();
     let toolchain = valid_set_modules(base).unwrap_or_default();
     let of_projects = !imports.iter().all(|m| toolchain.contains(m));
-    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs) { return alone(own); }
+    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs, &toolchain) { return alone(own); }
     // Where a project has its modules needs no plan of them: one that doesn't concern the file can be broken.
     let mut open = |dir: &Path| {
         let ws = lsp_open_workspace(dir, base)?;
@@ -17963,7 +18369,7 @@ package dep
         let non_lean: Vec<String> = ["-DmaxHeartbeats=20000"].into_iter().map(String::from).collect();
         let mut i = 0;
         assert!(opts.parse_one(&non_lean, &mut i).unwrap_err().contains("unknown option"));
-        // Shim parser handles `-D`, `--setup`, `--load-dynlib`, `--plugin`, `--stdin`, `--json`, and `--run` matching stock `lean`.
+        // Shim parser handles `-D`, `--setup`, `--load-dynlib`, `--plugin`, `--stdin`, `--json`, `--run`, `-o`, `-c`, `-i`, `-R`, `--deps`, `--src-deps`, `-q`, `-j`, `-M`, `-T`, `-s`, `-t` matching stock `lean`.
         let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| (*x).to_owned()).collect() };
         assert_eq!(
             super::parse_lean_shim_args(&s(&["-DmaxHeartbeats=20000", "-D", "autoImplicit=false", "Foo.lean"])).unwrap(),
@@ -17972,79 +18378,112 @@ package dep
                     ("maxHeartbeats".to_string(), "20000".to_string()),
                     ("autoImplicit".to_string(), "false".to_string()),
                 ],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
-                stdin: false,
-                json: false,
-                run: None,
                 file: Some("Foo.lean".to_string()),
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--stdin"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
                 stdin: true,
-                json: false,
-                run: None,
-                file: None,
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--json", "-D", "pp.all=true", "--stdin", "Foo/Bar.lean"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
                 defines: vec![("pp.all".to_string(), "true".to_string())],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
                 stdin: true,
                 json: true,
-                run: None,
                 file: Some("Foo/Bar.lean".to_string()),
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--json", "--stdin", "--run"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
                 stdin: true,
                 json: true,
                 run: Some(vec![]),
-                file: None,
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--stdin", "--run", "v.lean", "--json", "arg2"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
                 stdin: true,
-                json: false,
                 run: Some(vec!["--json".to_string(), "arg2".to_string()]),
                 file: Some("v.lean".to_string()),
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--run", "--stdin"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
-                stdin: false,
-                json: false,
                 run: Some(vec![]),
                 file: Some("--stdin".to_string()),
+                ..Default::default()
             }))
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&[
+                "-q", "-j4", "--threads=8", "-M", "4096", "-T2000", "-s", "8192", "-t", "0",
+                "-R", "src", "-c", "out.c", "--i=out.ilean", "--deps", "Foo.lean",
+            ])).unwrap(),
+            Some(super::LeanShimAction::Check(super::LeanShimInvocation {
+                defines: vec![
+                    ("verbose".to_string(), "false".to_string()),
+                    ("max_memory".to_string(), "4096".to_string()),
+                    ("timeout".to_string(), "2000".to_string()),
+                ],
+                only_deps: true,
+                emit_c: Some("out.c".to_string()),
+                emit_ilean: Some("out.ilean".to_string()),
+                root_dir: Some("src".to_string()),
+                threads: Some(8),
+                file: Some("Foo.lean".to_string()),
+                ..Default::default()
+            }))
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-o", "Foo.olean", "Foo.lean"])).unwrap(),
+            Some(super::LeanShimAction::Check(super::LeanShimInvocation {
+                olean: Some("Foo.olean".to_string()),
+                file: Some("Foo.lean".to_string()),
+                ..Default::default()
+            }))
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-j", "abc", "Foo.lean"])).unwrap_err(),
+            "expected numeric argument for option '-j'"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-M", "abc", "Foo.lean"])).unwrap_err(),
+            "expected numeric argument for option '-M'"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-T", "abc", "Foo.lean"])).unwrap_err(),
+            "expected numeric argument for option '-T'"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-s", "abc", "Foo.lean"])).unwrap_err(),
+            "expected numeric argument for option '-s'"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-t", "abc", "Foo.lean"])).unwrap_err(),
+            "expected numeric argument for option '-t'"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-j", "999999999999", "Foo.lean"])).unwrap_err(),
+            "argument value for '-j' is too large"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-t", "999999999999", "Foo.lean"])).unwrap_err(),
+            "argument value for '-t' is too large"
+        );
+        assert_eq!(
+            super::parse_lean_shim_args(&s(&["-R"])).unwrap_err(),
+            "argument missing for option '-R'"
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--stdin", "--version"])).unwrap(),
@@ -18065,27 +18504,17 @@ package dep
         assert_eq!(
             super::parse_lean_shim_args(&s(&["Foo.lean", "--run", "a.lean", "b"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
-                stdin: false,
-                json: false,
                 run: Some(vec!["b".to_string()]),
                 file: Some("a.lean".to_string()),
+                ..Default::default()
             }))
         );
         assert_eq!(
             super::parse_lean_shim_args(&s(&["--stdin", "Foo.lean", "--run"])).unwrap(),
             Some(super::LeanShimAction::Check(super::LeanShimInvocation {
-                defines: vec![],
-                setup: None,
-                dynlibs: vec![],
-                plugins: vec![],
                 stdin: true,
-                json: false,
                 run: Some(vec![]),
-                file: None,
+                ..Default::default()
             }))
         );
         assert_eq!(
@@ -18614,8 +19043,8 @@ package dep
         assert!(filtered.needed.contains("App.UsesA"));
         let scope_a = super::ReportScope::new(&plan, &req_a, None).for_stream(&files);
         let scope_b = super::ReportScope::new(&plan, &req_b, None);
-        let scope_a_raw = super::ReportScope::new(&plan, &req_a, Some(super::LeanFile { name: "./App/UsesA.lean", include_end_pos: false, json: false, file_name_override: None }));
-        let scope_b_raw = super::ReportScope::new(&plan, &req_b, Some(super::LeanFile { name: "/tmp/App/UsesB.lean", include_end_pos: false, json: false, file_name_override: None }));
+        let scope_a_raw = super::ReportScope::new(&plan, &req_a, Some(super::LeanFile { name: "./App/UsesA.lean", include_end_pos: false, json: false, file_name_override: None, emit_c: None, emit_ilean: None, root_dir: None }));
+        let scope_b_raw = super::ReportScope::new(&plan, &req_b, Some(super::LeanFile { name: "/tmp/App/UsesB.lean", include_end_pos: false, json: false, file_name_override: None, emit_c: None, emit_ilean: None, root_dir: None }));
         let emit_captured = |row, msg, idx, total, cfg, is_deps, scope| -> (Vec<String>, String, String) {
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
