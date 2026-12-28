@@ -2636,17 +2636,22 @@ fn lake_build_inside_lake_env_with_stripped_env_matches_stock() {
 
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let path_with_shims = format!("{}:{base_path}", shims.display());
+    let leap_lake = shims.join("lake");
 
     // 1. Nested `lake build` inside `lake env` with only PATH, HOME and LEAN_ABORT_ON_PANIC passed through.
-    let mut nested = Command::new(shims.join("lake"));
+    // Invoke leap's `lake` shim explicitly so PATH normalization cannot redirect to stock `lake`.
+    // Also place a sentinel inside `.lake/leap/run-cache` before the nested build and verify it survives,
+    // confirming the nested build joined its ancestor's run instead of deadlocking or wiping `.lake/leap`.
+    let ancestor_sentinel = ws.join(".lake/leap/run-cache/ancestor-sentinel");
+    let nested_script = format!(
+        "touch \"{sentinel}\" && env -i PATH=\"$PATH\" HOME=\"$HOME\" LEAN_ABORT_ON_PANIC=1 \"{lake}\" build && test -f \"{sentinel}\"",
+        sentinel = ancestor_sentinel.display(),
+        lake = leap_lake.display(),
+    );
+    let mut nested = Command::new(&leap_lake);
     nested
         .current_dir(&ws)
-        .args([
-            "env",
-            "bash",
-            "-c",
-            "env -i PATH=\"$PATH\" HOME=\"$HOME\" LEAN_ABORT_ON_PANIC=1 lake build",
-        ])
+        .args(["env", "bash", "-c", &nested_script])
         .env("HOME", &leap_home)
         .env("PATH", &path_with_shims)
         .env("ELAN_HOME", &elan)
