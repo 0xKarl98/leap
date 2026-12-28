@@ -1687,7 +1687,8 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            run_leap_lean(&workspace, workspace_explicit, &[], Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
+            let env = resolve_lake_env(&workspace, &opts);
+            run_leap_lean(&workspace, workspace_explicit, &env, Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
         }
         "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
@@ -1750,16 +1751,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let env_vars = resolve_lake_env(&workspace, &opts);
             let mut command = std::process::Command::new(prog);
             command.args(prog_args);
-            for (var, val) in &env_vars {
-                match val {
-                    Some(v) => {
-                        command.env(var, v);
-                    }
-                    None => {
-                        command.env_remove(var);
-                    }
-                }
-            }
+            change_env(&mut command, &env_vars);
             let status = command
                 .status()
                 .unwrap_or_else(|e| fail(&format!("{prog}: {e}")));
@@ -2820,9 +2812,7 @@ fn run_exe(ws: &Workspace, name: &str, rest: &[String], cfg: BuildCfg, reuse_nat
             use std::os::unix::process::CommandExt;
             clear_any_transient();
             let mut command = std::process::Command::new(&file);
-            for (name, value) in &env {
-                if let Some(value) = value { command.env(name, value); } else { command.env_remove(name); }
-            }
+            change_env(&mut command, &env);
             let err = command.args(rest).exec();
             fail(&format!("{}: {err}", file.display()));
         }
@@ -3139,6 +3129,7 @@ fn run_standalone_plan_build(
     if let Some(path) = lean_file.and_then(|lf| lf.emit_ilean) {
         build.arg("--emit-ilean").arg(path);
     }
+    if let Some(lf) = lean_file { change_env(&mut build, lf.env); }
     if no_user_cache {
         build.arg("--no-user-cache");
     }
@@ -3354,6 +3345,7 @@ fn run_leap_lean(
         emit_c: outputs.emit_c,
         emit_ilean: outputs.emit_ilean,
         root_dir: outputs.root_dir,
+        env: lake_env,
     });
     let ws_lex = clean_lexical_path(workspace);
     let ws_abs = std::fs::canonicalize(workspace).unwrap_or_else(|e| fail(&format!("{}: {e}", workspace.display())));
@@ -6315,6 +6307,7 @@ impl Workspace {
             if let Some(path) = scope.lean_file.and_then(|lf| lf.emit_ilean) {
                 build.arg("--emit-ilean").arg(path);
             }
+            if let Some(lf) = scope.lean_file { change_env(&mut build, lf.env); }
             for lib in dynlibs { build.arg("--load-dynlib").arg(lib); }
             if targets.len() > 16 {
                 let targets_file = out.with_extension("targets");
@@ -10159,6 +10152,8 @@ struct LeanFile<'a> {
     emit_ilean: Option<&'a Path>,
     /// `-R DIR`: override root directory for module name calculation.
     root_dir: Option<&'a Path>,
+    /// What `lake env` or `lake lean` changes in the environment, which the file's commands see.
+    env: &'a [(String, Option<String>)],
 }
 
 /// User-requested target scope for diagnostic reporting and failure gating, kept distinct from
@@ -13329,7 +13324,7 @@ fn program_set(base: &Path, kind: &str, module: &str, source: &str, env: &[(&str
 }
 
 /// The set of the base set `base` and leap's build of the script `file` as `module`, as `lean` elaborates a file by itself, with
-/// its messages. The build is the user's cache's when what it read outside the process is as it was, else a new one; a set is
+/// its messages. Its commands see the changes `lake_env` of the environment. The build is the user's cache's when what it read outside the process is as it was, else a new one; a set is
 /// kept for each artifact, in `~/.cache/leap/lean-run/KEY`.
 #[allow(clippy::too_many_arguments)]
 fn script_set(
@@ -13342,6 +13337,7 @@ fn script_set(
     file_name_override: Option<&str>,
     json_file: Option<&str>,
     emit_ilean: Option<&Path>,
+    lake_env: &[(String, Option<String>)],
 ) -> Result<(PathBuf, String, Option<String>), ProgramError> {
     let base_set = load_set(base);
     let file = std::path::absolute(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -13364,7 +13360,7 @@ fn script_set(
         None => {
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
             let plan = serde_json::to_value(&plan).expect("a script's plan");
-            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, emit_ilean, &plan, &[]).inspect_err(|e| e.keep_log(&mut cleanup))?;
+            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, emit_ilean, &plan, lake_env).inspect_err(|e| e.keep_log(&mut cleanup))?;
             let msgs = std::fs::read_to_string(work.join("build").join(format!("{module}.messages"))).unwrap_or_default();
             let jmsgs = json_file.and_then(|_| std::fs::read_to_string(work.join("build").join(format!("{module}.messages.json"))).ok());
             (built, msgs, jmsgs)
@@ -13390,7 +13386,8 @@ fn build_program_set(
         "isExported": i.is_exported, "isMeta": i.is_meta})).collect();
     let plan = serde_json::json!({"targets": [], "env": [], "natives": [], "leanVersion": lean_ver, "modules": [{"name": module, "file": file, "package": null, "module": is_module,
         "imports": imports, "settings": [], "precompile": false}]});
-    let built = build_program(&base_set.dir, &work, module, None, None, None, None, &plan, env).inspect_err(|e| e.keep_log(&mut cleanup))?;
+    let env: Vec<(String, Option<String>)> = env.iter().map(|(name, value)| ((*name).to_owned(), Some(value.clone()))).collect();
+    let built = build_program(&base_set.dir, &work, module, None, None, None, None, &plan, &env).inspect_err(|e| e.keep_log(&mut cleanup))?;
     write_program_set(base_set, &work, &built, dir)?;
     Ok(dir.join("set"))
 }
@@ -13405,7 +13402,7 @@ fn write_program_set(base_set: &crate::build::deps::DependencySet, work: &Path, 
 
 /// Build `module`, the one of `plan`, over the set `base` into `work`/build: its artifact. `script` is its source when `lean` runs it.
 #[allow(clippy::too_many_arguments)]
-fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, emit_ilean: Option<&Path>, plan: &serde_json::Value, env: &[(&str, String)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
+fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, emit_ilean: Option<&Path>, plan: &serde_json::Value, env: &[(String, Option<String>)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
     let plan_path = work.join("plan.json");
     std::fs::write(&plan_path, plan.to_string()).map_err(|e| format!("{}: {e}", plan_path.display()))?;
     let out = work.join("build");
@@ -13429,7 +13426,8 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     if let Some(name) = file_name_override { build.arg("--file-name").arg(name); }
     if let Some(name) = json_messages { build.arg("--json-messages").arg(name); }
     if let Some(path) = emit_ilean { build.arg("--emit-ilean").arg(path); }
-    build.arg(module).envs(env.iter().map(|(k, v)| (k, v))).env_remove("LEAP_LEAN_PATH");
+    change_env(&mut build, env);
+    build.arg(module).env_remove("LEAP_LEAN_PATH");
     let log = work.join("build.log");
     let status = quiet_build_with_poll(build.stdin(Stdio::null()), &log, None, false, |_| {})?;
     if !status.success() || !out.join("status.jsonl").is_file() {
@@ -13702,6 +13700,16 @@ fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_has
     (built, earlier)
 }
 
+/// Start `cmd` with the changes `env` of the environment: a variable's value, or none for one to remove.
+fn change_env(cmd: &mut Command, env: &[(String, Option<String>)]) {
+    for (name, value) in env {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+}
+
 /// `cmd`, a build of leap's own that this process starts, as a build of its own: without the variables that make a
 /// process a lane of a build (`recovery::LANE_VARIABLES`), which this process may have, as a lane or as a build over a
 /// dependency run's checkpoint store, and which would make the started build join that build, and without the leave to let
@@ -13911,12 +13919,7 @@ fn run_program_core(
         .env_remove("LEAP_NATIVES_CHILD_PATH")
         .env_remove("LEAP_NATIVES_CHILD_NO_CACHE")
         .env_remove("LEAP_NATIVES_CHILD_TOOLCHAIN");
-    for (k, v) in env {
-        match v {
-            Some(v) => { build.env(k, v); }
-            None => { build.env_remove(k); }
-        }
-    }
+    change_env(&mut build, env);
     if isolate_lake_config {
         // Structurally isolate Leap's internal LakeOptions resolver from stock Lake's `.lake/config`: every internal
         // resolver invocation uses Leap's own `LEAN_GITHASH` and redirects `<ws>/.lake/config` into
@@ -14300,7 +14303,7 @@ fn run_lean_script(
         raw_lean_module_name(&disk_path, in_base)
     };
     let file_name_override = is_stdin.then_some(display_name.as_str());
-    let lean_file = LeanFile { name: &display_name, include_end_pos, json, file_name_override, emit_c: None, emit_ilean, root_dir };
+    let lean_file = LeanFile { name: &display_name, include_end_pos, json, file_name_override, emit_c: None, emit_ilean, root_dir, env: lake_env };
     let print = |messages: &str, json_messages: Option<&str>| {
         if json && let Some(jtext) = json_messages {
             print!("{jtext}");
@@ -14310,7 +14313,7 @@ fn run_lean_script(
         std::io::Write::flush(&mut std::io::stdout()).expect("print the file's messages");
     };
     let json_file = json.then_some(display_name.as_str());
-    let (set, messages, json_messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override, json_file, emit_ilean) {
+    let (set, messages, json_messages) = match script_set(&base, &module, &disk_path, is_module, imports, defines, file_name_override, json_file, emit_ilean, lake_env) {
         Ok(built) => built,
         Err(ProgramError::Rejected { work, messages, json_messages, .. }) => {
             remove_temp_path(&work);
@@ -14477,11 +14480,11 @@ fn run_lean_shim_check(
         return rerun_past_cache_misses_with_stdin(inv.stdin);
     }
     let stdin_src = inv.stdin.then(take_stdin_source);
+    let lake_env = ws_ctx.map_or_else(Vec::new, |(ws, _, opts)| resolve_lake_env(ws, opts));
     if inv.setup.is_some() {
         let setup_cwd = ws_ctx.map(|(ws, _, _)| ws).unwrap_or(dir);
-        return setup_file::run_lean_with_setup(&inv, stdin_src.as_ref(), setup_cwd);
+        return setup_file::run_lean_with_setup(&inv, &lake_env, stdin_src.as_ref(), setup_cwd);
     }
-    let lake_env = ws_ctx.map_or_else(Vec::new, |(ws, _, opts)| resolve_lake_env(ws, opts));
     if let Some(run_args) = inv.run {
         let start = if let Some((ws, _, _)) = ws_ctx {
             ws.to_path_buf()
@@ -18987,8 +18990,8 @@ package dep
         assert!(filtered.needed.contains("App.UsesA"));
         let scope_a = super::ReportScope::new(&plan, &req_a, None).for_stream(&files);
         let scope_b = super::ReportScope::new(&plan, &req_b, None);
-        let scope_a_raw = super::ReportScope::new(&plan, &req_a, Some(super::LeanFile { name: "./App/UsesA.lean", include_end_pos: false, json: false, file_name_override: None, emit_c: None, emit_ilean: None, root_dir: None }));
-        let scope_b_raw = super::ReportScope::new(&plan, &req_b, Some(super::LeanFile { name: "/tmp/App/UsesB.lean", include_end_pos: false, json: false, file_name_override: None, emit_c: None, emit_ilean: None, root_dir: None }));
+        let scope_a_raw = super::ReportScope::new(&plan, &req_a, Some(super::LeanFile { name: "./App/UsesA.lean", include_end_pos: false, json: false, file_name_override: None, emit_c: None, emit_ilean: None, root_dir: None, env: &[] }));
+        let scope_b_raw = super::ReportScope::new(&plan, &req_b, Some(super::LeanFile { name: "/tmp/App/UsesB.lean", include_end_pos: false, json: false, file_name_override: None, emit_c: None, emit_ilean: None, root_dir: None, env: &[] }));
         let emit_captured = |row, msg, idx, total, cfg, is_deps, scope| -> (Vec<String>, String, String) {
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
