@@ -1381,6 +1381,16 @@ pub fn parse_imports(input: &str) -> Result<(bool, Vec<Import>), (usize, String)
     })
 }
 
+/// Imports parsed from a module header, ignoring trailing header parse errors (matching stock
+/// `Lean.Elab.printImports` / `printImportSrcs`, which discard `parseImports`'s `MessageLog`).
+pub fn parse_imports_lossy(input: &str) -> Vec<Import> {
+    let s = HeaderState::read_raw(input, true, |parts, import_all, is_exported, is_meta| {
+        let module = module_name(parts).expect("an identifier's part has no closing quote");
+        Import { module, import_all, is_exported, is_meta }
+    });
+    s.imports
+}
+
 /// Only the explicit `import` statements of a module header (without implicit `Init`), matching
 /// `Lean.Server.collectImports` (`headerToImports headerStx (includeInit := false)`).
 pub fn parse_explicit_imports(input: &str) -> Result<Vec<Import>, (usize, String)> {

@@ -284,9 +284,9 @@ Options:
   --src-deps            Print .lean dependency sources of a Lean input
   -q, --quiet           Do not print verbose messages
   -j, --threads=num     Number of threads used to process Lean files
-  -M, --memory=num      Maximum memory option (in megabytes)
-  -T, --timeout=num     Maximum heartbeats option (in thousands)
-  -s, --tstack=num      Thread stack size option (in KiB)
+  -M, --memory=num      Maximum memory option in MiB (accepted; sets `max_memory` without runtime cap)
+  -T, --timeout=num     Maximum heartbeats option in thousands (accepted; sets `timeout` without runtime cap)
+  -s, --tstack=num      Thread stack size option in KiB (accepted without effect)
   -t, --trust=num       Trust level (accepted; leap's kernel always checks)
   -D name=value         Set a configuration option for FILE"
     )
@@ -893,12 +893,11 @@ fn take_shim_opt_arg(args: &[String], i: &mut usize, short: &str, long: &str) ->
     Ok(None)
 }
 
-fn parse_shim_nat(short: &str, arg: &str) -> Result<u64, String> {
+fn parse_shim_nat(short: &str, arg: &str) -> Result<(), String> {
     if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("expected numeric argument for option '-{short}'"));
     }
-    arg.parse::<u64>()
-        .map_err(|_| format!("argument value for '-{short}' is too large"))
+    Ok(())
 }
 
 fn parse_shim_u32(short: &str, arg: &str) -> Result<u32, String> {
@@ -14298,19 +14297,14 @@ fn run_lean_deps(
     };
     let decoded = crate::build::driver::decode_lossy_utf8(&bytes);
     let source = crate::lsp::file_map::crlf_to_lf(&decoded);
-    let (_, imports) = match crate::build::plan::parse_imports(&source) {
-        Ok(h) => h,
-        Err((pos, msg)) => {
-            let (line, col) = crate::build::plan::line_col(&source, pos);
-            let name = file.unwrap_or(STDIN_DISPLAY_NAME);
-            eprintln!("{name}:{line}:{col}: error: {msg}");
-            return 1;
-        }
-    };
+    // Match `Lean.Elab.printImports` / `printImportSrcs`: drop header parse errors and print parsed imports.
+    let imports = crate::build::plan::parse_imports_lossy(&source);
 
-    let env_vars = workspace.and_then(|(ws, _, opts)| has_lakefile(ws).then(|| resolve_lake_env(ws, opts)));
+    let env_and_roots = workspace.and_then(|(ws, _, opts)| has_lakefile(ws).then(|| resolve_lake_env_and_roots(ws, opts)));
+    let env_vars = env_and_roots.as_ref().map(|(vars, _)| vars);
+    let ws_roots = env_and_roots.as_ref().and_then(|(_, roots)| roots.as_ref());
     let env_lookup = |key: &str| -> Option<String> {
-        if let Some(vars) = &env_vars {
+        if let Some(vars) = env_vars {
             if let Some((_, v)) = vars.iter().rev().find(|(k, _)| k == key) {
                 return v.clone();
             }
@@ -14319,50 +14313,45 @@ fn run_lean_deps(
     };
 
     let ext = if src_deps { "lean" } else { "olean" };
-    let mut search_path: Vec<PathBuf> = Vec::new();
+    let mut search_path: Vec<String> = Vec::new();
     if src_deps {
         if let Some(val) = env_lookup("LEAN_SRC_PATH") {
             for entry in val.split(':') {
-                search_path.push(PathBuf::from(entry));
+                search_path.push(entry.to_owned());
             }
         }
         if let Ok(pref) = try_toolchain_prefix() {
             let pref = std::fs::canonicalize(&pref).unwrap_or(pref);
-            let src_path = pref.join("src/lean");
-            search_path.push(src_path.join("lake"));
+            // Match stock `getSrcSearchPath` (`appDir / ".." / "src" / "lean"`, preserving `bin/..`).
+            let src_path = format!("{}/bin/../src/lean", pref.display());
+            search_path.push(format!("{src_path}/lake"));
             search_path.push(src_path);
         }
     } else {
         if let Some(val) = env_lookup("LEAN_PATH") {
             for entry in val.split(':') {
-                search_path.push(PathBuf::from(entry));
+                search_path.push(entry.to_owned());
             }
         }
         if let Ok(pref) = try_toolchain_prefix() {
             let pref = std::fs::canonicalize(&pref).unwrap_or(pref);
-            search_path.push(pref.join("lib/lean"));
+            search_path.push(format!("{}/lib/lean", pref.display()));
         }
     }
 
     for imp in &imports {
-        let pkg = imp.module.split('.').next().unwrap_or(&imp.module);
-        let found = search_path.iter().find_map(|root| {
-            let cand = crate::build::plan::mod_to_file_path(root, &imp.module, ext);
-            if src_deps {
-                cand.is_file().then_some(cand)
-            } else {
-                let pkg_dir = root.join(pkg);
-                let pkg_file = root.join(format!("{pkg}.{ext}"));
-                (pkg_dir.is_dir() || pkg_file.is_file()).then_some(cand)
-            }
-        });
-        match found {
+        let pkg = crate::name::module_parts(&imp.module).next().unwrap_or(&imp.module);
+        let built = if src_deps {
+            Vec::new()
+        } else {
+            crate::build::lsp_env::built_root_dirs(ws_roots, pkg)
+        };
+        match crate::build::lsp_env::find_with_ext(&imp.module, ext, &search_path, &built) {
             Some(path) => println!("{}", path.display()),
             None => {
-                let entries: Vec<String> = search_path.iter().map(|p| p.display().to_string()).collect();
                 eprintln!(
                     "unknown module prefix '{pkg}'\n\nNo directory '{pkg}' or file '{pkg}.{ext}' in the search path entries:\n{}",
-                    entries.join("\n")
+                    search_path.join("\n")
                 );
                 return 1;
             }
@@ -14667,6 +14656,13 @@ fn normalize_workspace_env(
 /// inside a Lake workspace, loads the workspace (fetching missing dependencies and creating a missing
 /// manifest as needed) and returns `ws.augmentedEnvVars`; outside, returns `Lake.Env.vars`.
 fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<String>)> {
+    resolve_lake_env_and_roots(workspace, opts).0
+}
+
+fn resolve_lake_env_and_roots(
+    workspace: &Path,
+    opts: &CliOptions,
+) -> (Vec<(String, Option<String>)>, Option<crate::build::lsp_env::WorkspaceRootIndex>) {
     let root = exe_root();
     let in_workspace = has_lakefile(workspace);
     let patch = if in_workspace {
@@ -14674,13 +14670,17 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
     } else {
         resolve_lean_patch_for_dir(workspace).unwrap_or_else(|e| fail(&e))
     };
-    let (mut vars, prefix) = if in_workspace {
+    let (mut vars, prefix, ws_roots) = if in_workspace {
         let ws = Workspace::new(workspace.to_path_buf());
         ws.allow(ProjectWork::None);
         let mut cfg = BuildCfg::new(LogStream::Other, opts);
         cfg.output = OutputMode::LakeThenRun;
         let plan = ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
-        (plan.env, ws.prefix)
+        let ws_roots = (!plan.workspace.is_empty()).then(|| crate::build::lsp_env::WorkspaceRootIndex {
+            ws_set_dir: ws.set(),
+            layout: plan.workspace,
+        });
+        (plan.env, ws.prefix, ws_roots)
     } else {
         let caller_githash = caller_lean_githash(patch);
         let patch_toolchain = patch.toolchain();
@@ -14694,10 +14694,10 @@ fn resolve_lake_env(workspace: &Path, opts: &CliOptions) -> Vec<(String, Option<
             &patch_toolchain,
         )
         .unwrap_or_else(|e| fail(&e));
-        (vars, prefix)
+        (vars, prefix, None)
     };
     normalize_workspace_env(&mut vars, &prefix, patch, opts.no_cache);
-    vars
+    (vars, ws_roots)
 }
 
 /// The exit status of a program run with the streams `io`, 128 plus the signal that ended it as a shell gives it, and its

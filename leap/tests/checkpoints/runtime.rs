@@ -3158,7 +3158,7 @@ fn lean_cli_options_match_stock() {
     assert_eq!((lc, lerr.trim()), (sc, serr.trim()));
     assert!(!out_c_bad_root.exists());
 
-    // 4. `-c` and `-i`: match stock's emitted C and `.ilean` v6 JSON; do not write on error.
+    // 4. `-c` and `-i`: match stock's emitted C and `.ilean` v6 bytes; neither writes on error.
     let sc_path = root.join("stock_Bar.c");
     let lc_path = root.join("leap_Bar.c");
     let si_path = root.join("stock_Bar.ilean");
@@ -3167,35 +3167,68 @@ fn lean_cli_options_match_stock() {
     let (lc, lout, lerr) = run(&leap_lean, root, &["-R", src_s, "-c", lc_path.to_str().unwrap(), "-i", li_path.to_str().unwrap(), bar_s], None, true);
     assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr));
     assert_eq!(fs::read_to_string(&lc_path).unwrap(), fs::read_to_string(&sc_path).unwrap(), "-c output differs from stock");
-    let si_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&si_path).unwrap()).unwrap();
-    let li_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&li_path).unwrap()).unwrap();
-    assert_eq!(li_json, si_json, "-i .ilean JSON differs from stock");
+    assert_eq!(fs::read_to_string(&li_path).unwrap(), fs::read_to_string(&si_path).unwrap(), "-i .ilean bytes differ from stock");
 
-    let err_c = root.join("err.c");
-    let err_i = root.join("err.ilean");
-    let (lc, _, _) = run(&leap_lean, root, &["-R", src_s, "-c", err_c.to_str().unwrap(), "-i", err_i.to_str().unwrap(), bad_s], None, true);
-    assert_eq!(lc, 1);
-    assert!(!err_c.exists() && !err_i.exists(), "-c/-i must not write output on elaboration error");
+    let serr_c = root.join("stock_err.c");
+    let serr_i = root.join("stock_err.ilean");
+    let lerr_c = root.join("leap_err.c");
+    let lerr_i = root.join("leap_err.ilean");
+    let (sc, _, _) = run(&stock_lean, root, &["-R", src_s, "-c", serr_c.to_str().unwrap(), "-i", serr_i.to_str().unwrap(), bad_s], None, false);
+    let (lc, _, _) = run(&leap_lean, root, &["-R", src_s, "-c", lerr_c.to_str().unwrap(), "-i", lerr_i.to_str().unwrap(), bad_s], None, true);
+    assert_eq!((lc, sc), (1, 1));
+    assert!(!serr_c.exists() && !serr_i.exists(), "stock wrote output on elaboration error");
+    assert!(!lerr_c.exists() && !lerr_i.exists(), "-c/-i must not write output on elaboration error");
 
-    // 5. `--deps` and `--src-deps` (file, prelude, missing import) match stock.
+    // 5. `--deps` and `--src-deps` (file, prelude, unparseable header, root-present nonexistent file, missing root, workspace) match stock bytes.
     let (sc, sout, serr) = run(&stock_lean, root, &["--deps", bar_s], None, false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--deps", bar_s], None, true);
     assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--deps file mismatch");
 
     let (sc, sout, serr) = run(&stock_lean, root, &["--src-deps", bar_s], None, false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--src-deps", bar_s], None, true);
-    let canon_lines = |s: &str| -> Vec<std::path::PathBuf> {
-        s.lines().map(|l| fs::canonicalize(l).unwrap_or_else(|_| std::path::PathBuf::from(l))).collect()
-    };
-    assert_eq!((lc, canon_lines(&lout), &lerr), (sc, canon_lines(&sout), &serr), "--src-deps file mismatch");
+    assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--src-deps file bytes mismatch");
 
     let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--deps"], Some(b"prelude\n"), false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--deps"], Some(b"prelude\n"), true);
     assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--deps prelude mismatch");
 
+    let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--deps"], Some(b"public import Init.Data.List.Basic\n"), false);
+    let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--deps"], Some(b"public import Init.Data.List.Basic\n"), true);
+    assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--deps unparseable header mismatch");
+
+    let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--src-deps"], Some(b"import Init.NoSuchFileXYZ\n"), false);
+    let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--src-deps"], Some(b"import Init.NoSuchFileXYZ\n"), true);
+    assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--src-deps existing-root missing-file mismatch");
+
     let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--deps"], Some(b"import NoSuchModuleXYZ\n"), false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--deps"], Some(b"import NoSuchModuleXYZ\n"), true);
     assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--deps missing import mismatch");
+
+    // Workspace `lake env lean --deps` resolves built workspace modules via leap's virtual `.olean` roots.
+    let ws_stock = root.join("ws_stock");
+    let ws_leap = root.join("ws_leap");
+    for ws in [&ws_stock, &ws_leap] {
+        fs::create_dir_all(ws.join("MyPkg")).unwrap();
+        fs::write(ws.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+        fs::write(ws.join("lakefile.toml"), "name = \"mypkg\"\n[[lean_lib]]\nname = \"MyPkg\"\n").unwrap();
+        fs::write(ws.join("MyPkg/Helper.lean"), "def myHelper : Nat := 1\n").unwrap();
+        fs::write(ws.join("MyPkg/Main.lean"), "import MyPkg.Helper\ndef myMain : Nat := myHelper\n").unwrap();
+    }
+    let stock_lake = stock_bin.join("lake");
+    let (sc, _, serr) = run(&stock_lake, &ws_stock, &["build", "MyPkg.Helper"], None, false);
+    assert_eq!(sc, 0, "stock lake build failed: {serr}");
+    let (lc, _, lerr) = run(&leap, &ws_leap, &["build", "MyPkg.Helper"], None, true);
+    assert_eq!(lc, 0, "leap build failed: {lerr}");
+    let (sc, sout, serr) = run(&stock_lake, &ws_stock, &["env", "lean", "--deps", "MyPkg/Main.lean"], None, false);
+    let (lc, lout, lerr) = run(&leap, &ws_leap, &["env", "lean", "--deps", "MyPkg/Main.lean"], None, true);
+    let norm_ws = |s: &str, ws: &std::path::Path| s.replace(ws.to_str().unwrap(), "<WS>");
+    assert_eq!((lc, norm_ws(&lout, &ws_leap), &lerr), (sc, norm_ws(&sout, &ws_stock), &serr), "workspace --deps mismatch");
+
+    // Large (>64-bit) Nat values for `-M` and `-T` are accepted like stock `String.toNat?`.
+    let big = "99999999999999999999999";
+    let (sc, sout, serr) = run(&stock_lean, root, &["-M", big, "-T", big, opts_s], None, false);
+    let (lc, lout, lerr) = run(&leap_lean, root, &["-M", big, "-T", big, opts_s], None, true);
+    assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), ">64-bit -M/-T mismatch");
 
     // 6. Invalid numeric/overflow arguments match stock's exact error message and exit code.
     for bad_args in [
