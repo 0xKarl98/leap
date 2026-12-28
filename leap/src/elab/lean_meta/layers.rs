@@ -79,7 +79,7 @@ fn discard_layer<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer) -> Result<(), S
         env::rewind_versions(&mut rt.host.exts, first);
     }
     let first_scope_op = env::select_scope_ops(&mut rt.host.exts, &visibility);
-    env::restore_layered_states(rt, &removed, &[], first_scope_op);
+    env::restore_layered_states(rt, &[], &removed, &[], first_scope_op);
     rt.elab().select_syntax_layers(&visibility)
 }
 
@@ -138,7 +138,7 @@ fn apply_selection<C: Core>(rt: &mut Rt<H<C>>, layers: &[(RecordLayer, usize, bo
     }
     super::resume_logged(&module, &restored);
     let first_scope_op = env::select_scope_ops(&mut rt.host.exts, &visibility);
-    env::restore_layered_states(rt, &removed, &restored, first_scope_op);
+    env::restore_layered_states(rt, layers, &removed, &restored, first_scope_op);
     env::retire_dropped(rt, removed, layers);
     rt.elab().select_syntax_layers(&visibility)
 }
