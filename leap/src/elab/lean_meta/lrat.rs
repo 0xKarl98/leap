@@ -380,56 +380,86 @@ fn serialize(actions: Ref<Proof>) -> Obj<Str> {
 // 2. Native LRAT trimmer (`Lean.Meta.Tactic.BVDecide.LRAT.trim`)
 // ---------------------------------------------------------------------------
 
-/// Exact port of `Lean.Meta.Tactic.BVDecide.LRAT.trim` (`Lean/Meta/Tactic/BVDecide/LRAT/Trim.lean`).
-fn trim_lean_proof(proof: Ref<'_, Proof>) -> Result<Obj<Proof>, &'static str> {
+enum TrimOutcome {
+    Ok(Obj<Proof>),
+    Err(&'static str),
+    Fallback,
+}
+
+/// Exact port of `Lean.Meta.Tactic.BVDecide.LRAT.trim` (`Lean/Meta/Tactic/BVDecide/LRAT/Trim.lean`),
+/// returning [`TrimOutcome::Fallback`] on oversized IDs or malformed step references so Lean's own
+/// implementation handles every edge case without aborting.
+fn trim_lean_proof(proof: Ref<'_, Proof>) -> TrimOutcome {
     let n = proof.len();
     let mut initial_id: Option<usize> = None;
     for i in 0..n {
         let act = proof.get(i).unwrap();
-        match act.view() {
-            LratActionView::AddEmpty(a) => { initial_id = Some(a.id_().small().expect("LRAT step id fits usize")); break; }
-            LratActionView::AddRup(a) => { initial_id = Some(a.id_().small().expect("LRAT step id fits usize")); break; }
-            LratActionView::AddRat(a) => { initial_id = Some(a.id_().small().expect("LRAT step id fits usize")); break; }
-            LratActionView::Del(_) => {}
+        let id = match act.view() {
+            LratActionView::AddEmpty(a) => Some(a.id_()),
+            LratActionView::AddRup(a) => Some(a.id_()),
+            LratActionView::AddRat(a) => Some(a.id_()),
+            LratActionView::Del(_) => None,
+        };
+        if let Some(id) = id {
+            let Some(v) = id.small() else { return TrimOutcome::Fallback; };
+            initial_id = Some(v);
+            break;
         }
     }
-    let initial_id = initial_id.ok_or("LRAT proof doesn't contain a proper first proof step.")?;
+    let Some(initial_id) = initial_id else {
+        return TrimOutcome::Err("LRAT proof doesn't contain a proper first proof step.");
+    };
 
     let mut empty_id: Option<usize> = None;
     for i in (0..n).rev() {
         if let LratActionView::AddEmpty(a) = proof.get(i).unwrap().view() {
-            empty_id = Some(a.id_().small().expect("LRAT empty id fits usize"));
+            let Some(v) = a.id_().small() else { return TrimOutcome::Fallback; };
+            empty_id = Some(v);
             break;
         }
     }
-    let empty_id = empty_id.ok_or("LRAT proof doesn't contain the empty clause.")?;
+    let Some(empty_id) = empty_id else {
+        return TrimOutcome::Err("LRAT proof doesn't contain the empty clause.");
+    };
+    if empty_id < initial_id {
+        return TrimOutcome::Fallback;
+    }
 
     // Build `id -> index in proof` map (later overwrites earlier, matching `HashMap.insert`).
     let mut by_id: FxHashMap<usize, usize> = FxHashMap::with_capacity_and_hasher(n, Default::default());
     for i in 0..n {
         let act = proof.get(i).unwrap();
         let step_id = match act.view() {
-            LratActionView::AddEmpty(a) => Some(a.id_().small().expect("LRAT step id")),
-            LratActionView::AddRup(a) => Some(a.id_().small().expect("LRAT step id")),
-            LratActionView::AddRat(a) => Some(a.id_().small().expect("LRAT step id")),
+            LratActionView::AddEmpty(a) => Some(a.id_()),
+            LratActionView::AddRup(a) => Some(a.id_()),
+            LratActionView::AddRat(a) => Some(a.id_()),
             LratActionView::Del(_) => None,
         };
-        if let Some(sid) = step_id {
+        if let Some(id) = step_id {
+            let Some(sid) = id.small() else { return TrimOutcome::Fallback; };
             by_id.insert(sid, i);
         }
     }
     let proof_count = by_id.len();
+    let Some(last_use_len) = initial_id.checked_add(proof_count).filter(|&len| len <= DENSE_LIMIT) else {
+        return TrimOutcome::Fallback;
+    };
+    if empty_id - initial_id >= proof_count || proof_count > DENSE_LIMIT {
+        return TrimOutcome::Fallback;
+    }
     let mut used = vec![false; proof_count];
-    let mut last_use = vec![-1i64; initial_id.saturating_add(proof_count)];
+    let mut last_use = vec![-1i64; last_use_len];
     let mut mapped = vec![0usize; proof_count];
 
-    let update_last_use = |last_use: &mut [i64], hint: usize, user: usize| {
-        if let Some(slot) = last_use.get_mut(hint) {
-            let u = user as i64;
-            if u > *slot {
-                *slot = u;
-            }
+    let update_last_use = |last_use: &mut [i64], hint: usize, user: usize| -> bool {
+        let Some(slot) = last_use.get_mut(hint) else {
+            return false;
+        };
+        let u = user as i64;
+        if u > *slot {
+            *slot = u;
         }
+        true
     };
 
     // DFS use-def analysis from `empty_id`.
@@ -439,59 +469,74 @@ fn trim_lean_proof(proof: Ref<'_, Proof>) -> Result<Obj<Proof>, &'static str> {
         if used.get(idx).copied().unwrap_or(false) {
             continue;
         }
-        if cur_id >= initial_id
-            && let Some(slot) = used.get_mut(idx)
-        {
+        if cur_id >= initial_id {
+            let Some(slot) = used.get_mut(idx) else {
+                return TrimOutcome::Fallback;
+            };
             *slot = true;
         }
         let Some(&pos) = by_id.get(&cur_id) else {
+            if cur_id >= initial_id {
+                return TrimOutcome::Fallback;
+            }
             continue;
         };
         match proof.get(pos).unwrap().view() {
             LratActionView::AddEmpty(a) => {
                 for h in a.rup_hints().iter() {
-                    let hv = h.small().expect("hint id");
-                    update_last_use(&mut last_use, hv, cur_id);
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    if !update_last_use(&mut last_use, hv, cur_id) {
+                        return TrimOutcome::Fallback;
+                    }
                     worklist.push(hv);
                 }
             }
             LratActionView::AddRup(a) => {
                 for h in a.rup_hints().iter() {
-                    let hv = h.small().expect("hint id");
-                    update_last_use(&mut last_use, hv, cur_id);
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    if !update_last_use(&mut last_use, hv, cur_id) {
+                        return TrimOutcome::Fallback;
+                    }
                     worklist.push(hv);
                 }
             }
             LratActionView::AddRat(a) => {
                 let mut rat_flat = Vec::new();
                 for h in a.rup_hints().iter() {
-                    let hv = h.small().expect("hint id");
-                    update_last_use(&mut last_use, hv, cur_id);
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    if !update_last_use(&mut last_use, hv, cur_id) {
+                        return TrimOutcome::Fallback;
+                    }
                 }
                 for rh in a.rat_hints().iter() {
-                    let a_id = rh.fst().small().expect("rat hint id");
-                    update_last_use(&mut last_use, a_id, cur_id);
+                    let Some(a_id) = rh.fst().small() else { return TrimOutcome::Fallback; };
+                    if !update_last_use(&mut last_use, a_id, cur_id) {
+                        return TrimOutcome::Fallback;
+                    }
                     rat_flat.push(a_id);
                     for h in rh.snd().iter() {
-                        let hv = h.small().expect("rat subhint id");
-                        update_last_use(&mut last_use, hv, cur_id);
+                        let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                        if !update_last_use(&mut last_use, hv, cur_id) {
+                            return TrimOutcome::Fallback;
+                        }
                         rat_flat.push(hv);
                     }
                 }
                 worklist.extend(rat_flat);
                 for h in a.rup_hints().iter() {
-                    worklist.push(h.small().expect("hint id"));
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    worklist.push(hv);
                 }
             }
             LratActionView::Del(_) => {}
         }
     }
 
-    let map_ident = |mapped: &[usize], ident: usize| -> usize {
+    let map_ident = |mapped: &[usize], ident: usize| -> Option<usize> {
         if ident < initial_id {
-            ident
+            Some(ident)
         } else {
-            mapped.get(ident - initial_id).copied().unwrap_or(0)
+            mapped.get(ident - initial_id).copied()
         }
     };
 
@@ -509,54 +554,61 @@ fn trim_lean_proof(proof: Ref<'_, Proof>) -> Result<Obj<Proof>, &'static str> {
         if let Some(slot) = mapped.get_mut(idx) {
             *slot = next_mapped;
         }
-        let pos = by_id.remove(&cur_id).expect("used step exists in proof map");
+        let Some(pos) = by_id.remove(&cur_id) else {
+            return TrimOutcome::Fallback;
+        };
         let step = proof.get(pos).unwrap();
         del_buf.clear();
         let new_step = match step.view() {
             LratActionView::AddEmpty(a) => {
                 rup_buf.clear();
                 for h in a.rup_hints().iter() {
-                    let hv = h.small().expect("hint id");
-                    rup_buf.push(Obj::small(map_ident(&mapped, hv)));
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    let Some(mh) = map_ident(&mapped, hv) else { return TrimOutcome::Fallback; };
+                    rup_buf.push(Obj::small(mh));
                 }
                 Obj::add_empty(Obj::small(next_mapped), finish(&mut rup_buf))
             }
             LratActionView::AddRup(a) => {
                 rup_buf.clear();
                 for h in a.rup_hints().iter() {
-                    let hv = h.small().expect("hint id");
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    let Some(mh) = map_ident(&mapped, hv) else { return TrimOutcome::Fallback; };
                     if cur_id != empty_id && last_use.get(hv).copied().unwrap_or(-1) == cur_id as i64 {
-                        del_buf.push(Obj::small(map_ident(&mapped, hv)));
+                        del_buf.push(Obj::small(mh));
                     }
-                    rup_buf.push(Obj::small(map_ident(&mapped, hv)));
+                    rup_buf.push(Obj::small(mh));
                 }
                 Obj::add_rup(Obj::small(next_mapped), a.c().to_owned(), finish(&mut rup_buf))
             }
             LratActionView::AddRat(a) => {
                 rup_buf.clear();
                 for h in a.rup_hints().iter() {
-                    let hv = h.small().expect("hint id");
+                    let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                    let Some(mh) = map_ident(&mapped, hv) else { return TrimOutcome::Fallback; };
                     if cur_id != empty_id && last_use.get(hv).copied().unwrap_or(-1) == cur_id as i64 {
-                        del_buf.push(Obj::small(map_ident(&mapped, hv)));
+                        del_buf.push(Obj::small(mh));
                     }
-                    rup_buf.push(Obj::small(map_ident(&mapped, hv)));
+                    rup_buf.push(Obj::small(mh));
                 }
                 let rup_arr = finish(&mut rup_buf);
                 rat_buf.clear();
                 for rh in a.rat_hints().iter() {
-                    let a_id = rh.fst().small().expect("rat hint id");
+                    let Some(a_id) = rh.fst().small() else { return TrimOutcome::Fallback; };
+                    let Some(ma) = map_ident(&mapped, a_id) else { return TrimOutcome::Fallback; };
                     if cur_id != empty_id && last_use.get(a_id).copied().unwrap_or(-1) == cur_id as i64 {
-                        del_buf.push(Obj::small(map_ident(&mapped, a_id)));
+                        del_buf.push(Obj::small(ma));
                     }
                     rup_buf.clear();
                     for h in rh.snd().iter() {
-                        let hv = h.small().expect("rat subhint id");
+                        let Some(hv) = h.small() else { return TrimOutcome::Fallback; };
+                        let Some(mh) = map_ident(&mapped, hv) else { return TrimOutcome::Fallback; };
                         if cur_id != empty_id && last_use.get(hv).copied().unwrap_or(-1) == cur_id as i64 {
-                            del_buf.push(Obj::small(map_ident(&mapped, hv)));
+                            del_buf.push(Obj::small(mh));
                         }
-                        rup_buf.push(Obj::small(map_ident(&mapped, hv)));
+                        rup_buf.push(Obj::small(mh));
                     }
-                    rat_buf.push(Obj::pair(Obj::small(map_ident(&mapped, a_id)), finish(&mut rup_buf)));
+                    rat_buf.push(Obj::pair(Obj::small(ma), finish(&mut rup_buf)));
                 }
                 Obj::add_rat(
                     Obj::small(next_mapped),
@@ -566,7 +618,7 @@ fn trim_lean_proof(proof: Ref<'_, Proof>) -> Result<Obj<Proof>, &'static str> {
                     finish(&mut rat_buf),
                 )
             }
-            LratActionView::Del(_) => unreachable!(),
+            LratActionView::Del(_) => return TrimOutcome::Fallback,
         };
         new_proof.push(new_step);
         if !del_buf.is_empty() {
@@ -574,7 +626,7 @@ fn trim_lean_proof(proof: Ref<'_, Proof>) -> Result<Obj<Proof>, &'static str> {
         }
         next_mapped += 1;
     }
-    Ok(finish(&mut new_proof))
+    TrimOutcome::Ok(finish(&mut new_proof))
 }
 
 // ---------------------------------------------------------------------------
@@ -697,7 +749,7 @@ struct FlatProof {
 
 impl FlatProof {
     fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > u32::MAX as usize {
+        if bytes.is_empty() || bytes.len() > u32::MAX as usize {
             return None;
         }
         let mut out = FlatProof {
@@ -706,9 +758,6 @@ impl FlatProof {
             hints: Vec::with_capacity(bytes.len() / 4 + 16),
             rat_pairs: Vec::new(),
         };
-        if bytes.is_empty() {
-            return Some(out);
-        }
         if matches!(bytes[0], b'a' | b'd') {
             out.parse_binary(bytes)?;
         } else {
@@ -837,13 +886,12 @@ impl FlatProof {
         loop {
             while pos < len && bytes[pos] == b'c' {
                 pos += 1;
-                while pos < len && bytes[pos] != b'\n' {
+                while pos < len && !matches!(bytes[pos], b'\r' | b'\n') {
                     pos += 1;
                 }
-                if pos >= len {
+                if !eat_eol(bytes, &mut pos) {
                     return None;
                 }
-                pos += 1;
             }
             if pos >= len {
                 return Some(());
@@ -1308,11 +1356,12 @@ lean_rt::prim! {
 }
 
 lean_rt::prim! {
-    fn trim_proof[C: Core](_rt: MetaHost<C>) for lean_rt::overrides::TrimLratProof => (proof) -> Obj<Except<Str, Proof>> {
-        Ok(match trim_lean_proof(proof) {
-            Ok(trimmed) => Obj::<Except<Str, Proof>>::ok(trimmed),
-            Err(msg) => Obj::<Except<Str, Proof>>::error(Obj::string_of(msg)),
-        })
+    fn trim_proof[C: Core](rt: MetaHost<C>) for lean_rt::overrides::TrimLratProof => (proof) -> Obj<Except<Str, Proof>> {
+        match trim_lean_proof(proof) {
+            TrimOutcome::Ok(trimmed) => Ok(Obj::<Except<Str, Proof>>::ok(trimmed)),
+            TrimOutcome::Err(msg) => Ok(Obj::<Except<Str, Proof>>::error(Obj::string_of(msg))),
+            TrimOutcome::Fallback => rt.fallback_fn((proof,)),
+        }
     }
 }
 
@@ -1478,12 +1527,17 @@ mod tests {
         // Clauses 1..=4 are CNF; step 5 is unused; step 6 derives (2) from 1,2; step 7 derives empty from 6,3,4
         let raw = "5 1 0 1 3 0\n6 2 0 1 2 0\n7 0 6 3 4 0\n";
         let proof = parse(raw.as_bytes()).unwrap();
-        let trimmed = trim_lean_proof(proof.borrow()).unwrap();
+        let TrimOutcome::Ok(trimmed) = trim_lean_proof(proof.borrow()) else { panic!("expected Ok") };
         // Step 6 -> id 5 (deletes 1 and 2 after last use), step 7 -> id 6 (uses remapped 5, 3, 4)
         assert_eq!(
             serialize(trimmed.borrow()).borrow().as_str(),
             "5 2 0 1 2 0\n1 d 1 2 0\n6 0 5 3 4 0\n"
         );
+        // Missing step reference and oversized ID decline to Lean fallback instead of panicking.
+        let missing = parse(b"5 2 0 1 2 0\n7 0 6 3 4 0\n").unwrap();
+        assert!(matches!(trim_lean_proof(missing.borrow()), TrimOutcome::Fallback));
+        let big = parse(b"184467440737095516160 0 1 0\n").unwrap();
+        assert!(matches!(trim_lean_proof(big.borrow()), TrimOutcome::Fallback));
     }
 
     #[test]
@@ -1505,5 +1559,9 @@ mod tests {
             flat_trimmed.format_to_string().borrow().as_str(),
             "5 2 0 1 2 0\n1 d 1 2 0\n6 0 5 3 4 0\n"
         );
+        // Empty input and comments with lone CR decline to Lean fallback (matching stock parse errors).
+        assert!(FlatProof::parse(b"").is_none());
+        assert!(FlatProof::parse(b"c bad\rcomment\n1 0 0\n").is_none());
+        assert!(FlatProof::parse(b"c ok\r\n1 0 0\r\n").is_some());
     }
 }
