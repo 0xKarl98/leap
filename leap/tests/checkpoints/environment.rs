@@ -9688,7 +9688,9 @@ fn a_librarys_plugins_run_as_with_lake() {
                 initialize registerBuiltinAttribute { name := `depmark, descr := \"m\", add := fun n _ _ => logInfo m!\"{n}: {helper 1}\" }\n"),
             ("dep/DepLib.lean", "@[depmark] def inDep := 1\n"),
             ("Words/Default.lean", "def defaultWord := \"foo\"\n"),
-            ("Words.lean", "import Lean.Elab.Command\nimport Words.Default\nopen Lean Elab Command\n\
+            // Its root only imports.
+            ("Words.lean", "import Words.Linter\n"),
+            ("Words/Linter.lean", "import Lean.Elab.Command\nimport Words.Default\nopen Lean Elab Command\n\
                 register_option plug.word : String := { defValue := defaultWord }\n\
                 def says (n : Nat) : String := s!\"words {n}\"\n\
                 def wordLinter : Linter where\n  run := fun stx => do\n    let w := (plug.word.get (← getOptions)).toName\n    \
@@ -9769,7 +9771,7 @@ fn a_librarys_plugins_run_as_with_lake() {
     assert!(!same("lean", &["env", "lean", "Opts/Good.lean"]).1.iter().any(|m| m.contains("words 1")));
     // A function of the plugin alone, in a module that it imports, and in the plugin.
     edit("Opts/Good.lean", "bar := 2\n", "bat := 2\n");
-    edit("Words.lean", "s!\"words {n}\"", "s!\"WORDS {n}\"");
+    edit("Words/Linter.lean", "s!\"words {n}\"", "s!\"WORDS {n}\"");
     let (built, messages, _, text) = same("the plugin edited", &all);
     assert!(built && messages.iter().any(|m| m.contains("WORDS 2: opts")), "{text}");
     edit("Words/Default.lean", "\"foo\"", "\"fine\"");
