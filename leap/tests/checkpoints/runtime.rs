@@ -2590,3 +2590,167 @@ fn programs_have_the_callers_standard_streams() {
         }
     }
 }
+
+/// A `lake build` started inside `lake env` with `$HOME/.cache/leap` read-only and leap's environment variables
+/// stripped (passing only `PATH`, `HOME` and `LEAN_ABORT_ON_PANIC`, as in a sandbox) joins its ancestor's run
+/// instead of deadlocking on `.lake/leap/run.lock`, while an independent concurrent run still waits (#1323).
+#[test]
+fn lake_build_inside_lake_env_with_stripped_env_matches_stock() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let fixture = Project::temporary("nested_run_lock");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    // `env -i` strips `ELAN_HOME`, so make `$HOME/.elan` point at the test's elan directory.
+    std::os::unix::fs::symlink(&elan, leap_home.join(".elan")).unwrap();
+    let shims = root.join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    for name in ["lean", "lake"] {
+        std::os::unix::fs::symlink(&leap, shims.join(name)).unwrap();
+    }
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+    fs::write(
+        ws.join("lakefile.toml"),
+        "name = \"app\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n",
+    ).unwrap();
+    fs::write(ws.join("Lib.lean"), "def nestedVal : Nat := 42\n").unwrap();
+
+    // Make `$HOME/.cache/leap` read-only so `lake env` claims `.lake/leap/run.lock` and uses `.lake/leap/run-cache`.
+    let ro_cache = leap_home.join(".cache/leap");
+    let orig_mode = fs::metadata(&ro_cache).unwrap().permissions().mode();
+    let _restore = {
+        struct Restore(PathBuf, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+        fs::set_permissions(&ro_cache, fs::Permissions::from_mode(0o555)).unwrap();
+        Restore(ro_cache.clone(), orig_mode)
+    };
+
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let path_with_shims = format!("{}:{base_path}", shims.display());
+
+    // 1. Nested `lake build` inside `lake env` with only PATH, HOME and LEAN_ABORT_ON_PANIC passed through.
+    let mut nested = Command::new(shims.join("lake"));
+    nested
+        .current_dir(&ws)
+        .args([
+            "env",
+            "bash",
+            "-c",
+            "env -i PATH=\"$PATH\" HOME=\"$HOME\" LEAN_ABORT_ON_PANIC=1 lake build",
+        ])
+        .env("HOME", &leap_home)
+        .env("PATH", &path_with_shims)
+        .env("ELAN_HOME", &elan)
+        .env("LAKE_NO_CACHE", "1")
+        .env("LEAP_NATIVE", "off")
+        .env("LEAP_NO_INSTR", "1")
+        .env_remove("LEAP_RUN_CACHE_DIR")
+        .env_remove("LEAP_BUILD_CACHE")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAP_LEAN_PATH")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = nested.spawn().expect("spawn nested lake env");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "nested `lake build` inside `lake env` deadlocked:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        status.success(),
+        "nested `lake build` inside `lake env` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. An independent concurrent run in the same workspace still waits for the first run's lock to release.
+    let marker = ws.join(".lake/leap/run-cache/holder-sentinel");
+    let ready_file = root.join("holder-ready");
+    let mut holder = Command::new(shims.join("lake"));
+    holder
+        .current_dir(&ws)
+        .args([
+            "env",
+            "bash",
+            "-c",
+            &format!(
+                "touch \"{}\" && touch \"{}\" && sleep 1.5 && test -f \"{}\"",
+                marker.display(),
+                ready_file.display(),
+                marker.display()
+            ),
+        ])
+        .env("HOME", &leap_home)
+        .env("PATH", &path_with_shims)
+        .env("ELAN_HOME", &elan)
+        .env("LAKE_NO_CACHE", "1")
+        .env("LEAP_NATIVE", "off")
+        .env("LEAP_NO_INSTR", "1")
+        .env_remove("LEAP_RUN_CACHE_DIR")
+        .env_remove("LEAP_BUILD_CACHE")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAP_LEAN_PATH")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let holder_child = holder.spawn().expect("spawn independent holder");
+    let wait_ready = Instant::now() + Duration::from_secs(30);
+    while !ready_file.exists() {
+        assert!(Instant::now() < wait_ready, "holder did not become ready in time");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut second = Command::new(shims.join("lake"));
+    second
+        .current_dir(&ws)
+        .args(["env", "true"])
+        .env("HOME", &leap_home)
+        .env("PATH", &path_with_shims)
+        .env("ELAN_HOME", &elan)
+        .env("LAKE_NO_CACHE", "1")
+        .env("LEAP_NATIVE", "off")
+        .env("LEAP_NO_INSTR", "1")
+        .env_remove("LEAP_RUN_CACHE_DIR")
+        .env_remove("LEAP_BUILD_CACHE")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAP_LEAN_PATH");
+    let second_out = second.output().expect("run second independent lake env");
+    let holder_out = holder_child.wait_with_output().expect("wait independent holder");
+    assert!(
+        holder_out.status.success(),
+        "holder failed (independent run disturbed its run-cache?):\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&holder_out.stdout),
+        String::from_utf8_lossy(&holder_out.stderr)
+    );
+    assert!(
+        second_out.status.success(),
+        "second independent run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&second_out.stdout),
+        String::from_utf8_lossy(&second_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&second_out.stderr).contains("waiting for another leap run"),
+        "expected independent run to wait on run.lock, got stderr={}",
+        String::from_utf8_lossy(&second_out.stderr)
+    );
+}
