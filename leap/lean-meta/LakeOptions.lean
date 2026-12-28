@@ -513,25 +513,39 @@ def leanDynlib? (ws : Workspace) (pkg : Package) (key : PartialBuildKey) : Optio
   | .facet (.module mod) `dynlib => .inr <$> ws.findModule? mod
   | _ => none
 
+/-- Whether the shared library of `lib` has its module `name`: one of its globs' modules, or one that those import
+(`LeanLib.recCollectLocalModules`). -/
+def isLinked (ws : Workspace) (lib : LeanLib) (name : Name) : IO Bool := do
+  let mut todo ← lib.getModuleArray
+  let mut seen : NameSet := {}
+  while let some mod := todo.back? do
+    todo := todo.pop
+    if seen.contains mod.name then continue
+    if mod.name == name then return true
+    seen := seen.insert mod.name
+    -- A module that can't be read is an error of its own build.
+    let some header ← (some <$> do parseImports' (← IO.FS.readFile mod.leanFile) mod.leanFile.toString) <|> pure none | continue
+    todo := todo ++ (header.imports.filterMap (ws.findModule? ·.module)).filter (·.lib.name == lib.name)
+  return false
+
 /-- The module whose initializer Lean runs for the plugin `dynlib` (`Lean.loadPlugin`): the one that the name of the file
 stands for, which is a library's `libName`. None when a library has no such module: the plugin doesn't load. -/
-def pluginModule? : LeanLib ⊕ Lake.Module → IO (Option Lake.Module)
+def pluginModule? (ws : Workspace) : LeanLib ⊕ Lake.Module → IO (Option Lake.Module)
   | .inr mod => return some mod
   | .inl lib => do
     let stem := (lib.libName.dropSuffix "_shared").toString
     -- The name that `stem` stands for, without the package's part, which any other stem of the package has too.
     let package := (mkModuleInitializationStem `a lib.pkg.id?).dropSuffix (Name.mangle `a "")
     let name := Name.demangle (stem.dropPrefix package).toString
-    let mod : Lake.Module := {lib, name}
-    let isModule := mkModuleInitializationStem name lib.pkg.id? == stem && (lib.isBuildableModule name || lib.isLocalModule name)
-    return if isModule && (← mod.leanFile.pathExists) then some mod else none
+    if mkModuleInitializationStem name lib.pkg.id? != stem then return none
+    return if ← isLinked ws lib name then some {lib, name} else none
 
 /-- The plugins of library `lib`, in the order in which Lean loads them: each with its name, whether it is Lean code of the
 workspace and, when Lean loads that, the module whose initializer runs, with its file. -/
 def pluginsJ (ws : Workspace) (lib : LeanLib) : IO Json :=
   Json.arr <$> lib.plugins.mapM fun target => do
     let dynlib := leanDynlib? ws lib.pkg target.key
-    let module ← dynlib.bindM pluginModule?
+    let module ← dynlib.bindM (pluginModule? ws)
     return Json.mkObj [
       ("name", toJson (toString target.key)),
       ("lean", toJson dynlib.isSome),

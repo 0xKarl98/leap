@@ -5825,14 +5825,26 @@ pub struct StockImages {
 }
 
 impl StockImages {
-    /// Whether the module has both `[builtin_init]` and `[init]` declarations, whose common order stock's files don't have.
-    pub fn mixes_initializers(&self) -> bool {
+    /// Whether the places in the source tell the order of the module's initializers, which stock's files don't have: when it has both
+    /// `[builtin_init]` and `[init]` declarations, each has a place of its own, and each kind is in the order of its places.
+    pub fn orders_initializers(&self) -> bool {
+        use lean_native::exe_meta::{read_decl_positions_from_entries, read_init_attr_from_entries};
         let private = self.olean.root(self.parts - 1).downcast::<lean_rt::views::ModuleData>().expect("a part `stock::read` checked");
-        ["builtinInitAttr", "regularInitAttr"].iter().all(|attribute| {
-            let ext = Obj::<lean::Name>::of_str("Lean");
-            let ext = lean_rt::name::mk_str(ext, attribute);
-            [private, self.ir_view].iter().any(|data| data.entries().iter().any(|pair| pair.fst().eq(ext.borrow()) && pair.snd().len() > 0))
-        })
+        let tables = [private, self.ir_view].map(|data| data.entries().erase());
+        let of_kind = |attribute: &str, is_builtin: bool| {
+            let mut inits = Vec::new();
+            for table in tables { read_init_attr_from_entries(table, attribute, is_builtin, &mut inits); }
+            let mut seen = rustc_hash::FxHashSet::default();
+            inits.retain(|init| seen.insert(init.decl.clone()));
+            inits
+        };
+        let kinds = [of_kind("Lean.builtinInitAttr", true), of_kind("Lean.regularInitAttr", false)];
+        if kinds.iter().any(Vec::is_empty) { return true; }
+        let mut positions = Default::default();
+        for table in tables { read_decl_positions_from_entries(table, &mut positions); }
+        let places = kinds.map(|inits| inits.iter().map(|init| positions.get(&init.decl).copied()).collect::<Option<Vec<_>>>());
+        let [Some(builtin), Some(regular)] = places else { return false };
+        [&builtin, &regular].iter().all(|places| places.is_sorted()) && !builtin.iter().any(|place| regular.contains(place))
     }
 
     /// Populate `ir_uses`, `own_ir`, and `compiler_uses` on `stock` after `begin_stand_in_module` has prepared the

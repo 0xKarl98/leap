@@ -9791,6 +9791,10 @@ fn a_librarys_plugins_run_as_with_lake() {
     let mixed = make("mixed");
     let (built, .., text) = run_with(&stock, &mixed, &["build", "Words:shared", "DepPlugin:shared", "DepModPlugin:shared", "OrderPlugin:shared"]);
     assert!(built, "{text}");
+    for (plugin, has_order) in [("dep/DepPlugin", true), ("dep/OrderPlugin", false)] {
+        let (built, .., text) = run_with(&leap, &mixed, &["build", "--olean-only", plugin]);
+        assert!(built == has_order && text.contains("don't tell the order") != has_order, "{plugin}: {text}");
+    }
     let (built, messages, _, text) = run_with(&leap, &mixed, &["build", "FromDep"]);
     assert_eq!((built, messages), { let (built, messages, ..) = run(&theirs, &["build", "FromDep"]); (built, messages) }, "{text}");
     // Over the plugin of the other package as it was built before.
@@ -9838,7 +9842,8 @@ fn a_library_builds_without_what_leap_does_not_load() {
     for lakefile in [
         ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \"dep\"\n\
             [[lean_lib]]\nname = \"Plugin\"\n[[lean_lib]]\nname = \"Extra\"\n[[lean_lib]]\nname = \"Other\"\nroots = [\"Extra\"]\n\
-            [[lean_lib]]\nname = \"Warned\"\nplugins = [\"dep/Plugin:shared\", \"Other:shared\"]\n\
+            [[lean_lib]]\nname = \"Warned\"\nplugins = [\"dep/Plugin:shared\", \"Other:shared\", \"Apart:shared\"]\n\
+            [[lean_lib]]\nname = \"Apart\"\nlibName = \"app_Apart_Sub\"\n\
             [[lean_lib]]\nname = \"Absent\"\n[[lean_lib]]\nname = \"OfAbsent\"\nplugins = [\"Absent:shared\"]\n\
             [[lean_lib]]\nname = \"Broken\"\n[[lean_lib]]\nname = \"OfBroken\"\nplugins = [\"Broken:shared\"]\n\
             [[lean_lib]]\nname = \"App\"\ndynlibs = [\"app/Extra:shared\", \"+Plugin.Words:dynlib\"]\n"),
@@ -9852,13 +9857,15 @@ fn a_library_builds_without_what_leap_does_not_load() {
             @[default_target]\nlean_lib App where\n  plugins := #[native]\n  dynlibs := #[`@app/Extra:shared, `@/Extra:other, `@/+Plugin.Words:dynlib, native]\n"),
     ] {
         let app = root.join(lakefile.0.replace('.', "-"));
-        for dir in ["Plugin", "dep"] { fs::create_dir_all(app.join(dir)).unwrap(); }
+        for dir in ["Plugin", "Apart", "dep"] { fs::create_dir_all(app.join(dir)).unwrap(); }
         for (file, text) in [
             ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
             lakefile,
             ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"Plugin\"\n"),
             ("dep/Plugin.lean", "#eval (throw (IO.userError \"built\") : IO Unit)\n"),
             ("Warned.lean", "def warned := 1\n"),
+            // The library doesn't link the module that its name stands for.
+            ("Apart.lean", "def apart := 1\n"), ("Apart/Sub.lean", "def sub := missing\n"),
             ("Broken.lean", "def broken := missing\n"),
             ("OfAbsent.lean", "def ofAbsent := \"checked\"\n#eval ofAbsent ++ \" alone\"\n"),
             ("OfBroken.lean", "def ofBroken := \"checked\"\n#eval ofBroken ++ \" alone\"\n"),
@@ -9897,7 +9904,7 @@ fn a_library_builds_without_what_leap_does_not_load() {
         if lakefile.0 == "lakefile.toml" {
             // Another package's module has the name of the plugin's, and a library whose name is none of its modules'.
             let (built, text) = run(&["Warned"]);
-            for why in ["`dep/Plugin:shared`, whose module `Plugin` has the name of another", "`Other:shared`, a Lean library without a module"] {
+            for why in ["`dep/Plugin:shared`, whose module `Plugin` has the name of another", "`Other:shared`, a Lean library without a module", "`Apart:shared`, a Lean library without a module"] {
                 assert!(built && text.contains(why), "{why}: {text}");
             }
             // `lean` itself loads no plugin of the file's library, whether a plan with it was kept or not.
