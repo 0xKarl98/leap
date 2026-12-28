@@ -5234,6 +5234,7 @@ fn lsp_references_of_unopened_files_built_by_leap() {
         "public def pubModFn (n : Nat) : Nat := modBaseHelper n\n",
         "private def privModFn (n : Nat) : Nat := modBasePriv n\n",
     );
+    let mod_top_src = "module\n\npublic import App.ModBase\npublic def modTop (n : Nat) : Nat := modBaseHelper n + 1\n";
     let main_src = concat!(
         "import App.Dep\n",
         "import App.Mod\n\n",
@@ -5252,7 +5253,8 @@ fn lsp_references_of_unopened_files_built_by_leap() {
         fs::write(deppkg.join("DepPkg.lean"), "import DepPkg.Lib\n").unwrap();
         fs::write(deppkg.join("DepPkg/Lib.lean"), lib_src).unwrap();
         fs::write(app.join("lakefile.toml"), app_pkg_toml).unwrap();
-        fs::write(app.join("App.lean"), "import App.Main\n").unwrap();
+        fs::write(app.join("App.lean"), "import App.Main\nimport App.ModTop\n").unwrap();
+        fs::write(app.join("App/ModTop.lean"), mod_top_src).unwrap();
         fs::write(app.join("App/Dep.lean"), dep_src).unwrap();
         fs::write(app.join("App/ModBase.lean"), mod_base_src).unwrap();
         fs::write(app.join("App/Mod.lean"), mod_src).unwrap();
@@ -5289,7 +5291,7 @@ fn lsp_references_of_unopened_files_built_by_leap() {
         zstd::decode_all(&bytes[word(end - 48)..][..word(end - 40)]).unwrap()
     };
     let same = |when: &str| for (module, file) in [("App.Dep", "app/.lake/build/lib/lean/App/Dep"), ("App.ModBase", "app/.lake/build/lib/lean/App/ModBase"),
-        ("App.Mod", "app/.lake/build/lib/lean/App/Mod"), ("App.Main", "app/.lake/build/lib/lean/App/Main"), ("DepPkg.Lib", "deppkg/custom_build/lib/lean/DepPkg/Lib")]
+        ("App.Mod", "app/.lake/build/lib/lean/App/Mod"), ("App.ModTop", "app/.lake/build/lib/lean/App/ModTop"), ("App.Main", "app/.lake/build/lib/lean/App/Main"), ("DepPkg.Lib", "deppkg/custom_build/lib/lean/DepPkg/Lib")]
     {
         let stock = fs::read_to_string(root.join("stock").join(file).with_extension("ilean")).unwrap();
         assert_eq!(String::from_utf8(kept(module)).unwrap(), stock, "{when}: {module}");
@@ -5323,15 +5325,14 @@ fn lsp_references_of_unopened_files_built_by_leap() {
     assert_eq!(open, stock, "an edit built beside the open server");
     same("an edit");
     assert_eq!(ask(&leap_app, &leap, &[]), stock, "an edit");
-    // An edit that the module's importers do not see: their artifacts are written again over the new one, not built.
+    // An edit that an importer does not see: its artifact is written again over the new one, not built.
     for app in [&stock_app, &leap_app] {
-        let file = app.join("App/Dep.lean");
-        fs::write(&file, fs::read_to_string(&file).unwrap().replace("-- other lines", "\n\n-- other lines")).unwrap();
+        fs::write(app.join("App/ModBase.lean"), mod_base_src.replace("n + 4", "n + 5")).unwrap();
     }
     stock_build();
     let built = leap_build();
-    assert!(built.contains("Built App.Dep") && !built.contains("Built App.Main"), "{built}");
-    same("blank lines below");
+    assert!(built.contains("Built App.ModBase") && !built.contains("Built App.ModTop"), "{built}");
+    same("another private definition below");
 }
 
 /// Linter `Try this:` / hint code actions (unused variable rename), tactic `Try this:` (`simp?`),

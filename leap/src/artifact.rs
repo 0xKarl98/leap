@@ -149,6 +149,9 @@ const FILE_ORDER: [Section; 9] = [
     Section::Constants, Section::Kernel, Section::ColdEntries, Section::Ilean,
 ];
 
+/// Whether `section` follows the cut of a partial artifact whole (`build::partial`).
+fn is_deferred(section: Section) -> bool { file_position(section) > file_position(Section::Constants) }
+
 /// Where `section` lies in [`FILE_ORDER`].
 fn file_position(section: Section) -> usize {
     FILE_ORDER.iter().position(|&s| s == section).expect("a section in the file order")
@@ -741,7 +744,7 @@ impl Artifact {
     /// Check `bytes`, the prefix up to `cut` of the artifact named `hash` (`build::partial`): its header and directory
     /// hash to `hash`, every section that ends by the cut has its directory hash, the cut is at the Constants section's
     /// first theorem-proof node (`proof_at`: where in a Constants section of the given length, of which the bytes are
-    /// a prefix holding the node tables, the proof nodes begin), and only the Kernel and ColdEntries sections follow.
+    /// a prefix holding the node tables, the proof nodes begin), and only sections that [`is_deferred`] names follow.
     pub fn check_prefix(bytes: &[u8], hash: &Hash, cut: usize, proof_at: impl Fn(&[u8], usize) -> Result<usize, String>) -> Result<(), String> {
         if bytes.len() != cut { return Err(format!("{} bytes, not the cut {cut}", bytes.len())); }
         let (_, _, header_len) = Self::read_head(bytes)?;
@@ -762,7 +765,7 @@ impl Artifact {
                 if blake3::hash(&bytes[e.offset..end]).as_bytes() != &e.hash { return Err(format!("section {:?} is not its directory's", e.section)); }
             } else if e.offset < cut && e.section != Section::Constants {
                 return Err(format!("the cut falls in section {:?}", e.section));
-            } else if e.offset >= cut && !matches!(e.section, Section::Kernel | Section::ColdEntries) {
+            } else if e.offset >= cut && !is_deferred(e.section) {
                 return Err(format!("section {:?} after the cut", e.section));
             }
         }
@@ -1114,11 +1117,11 @@ impl Directory {
     }
 
     /// Whether `cut` may end a partial artifact of this directory: within its Constants section, every section after
-    /// that the Kernel's, the ColdEntries' or the Ilean's.
+    /// that a deferred one ([`is_deferred`]).
     fn cut_at(&self, cut: usize) -> bool {
         let Ok(c) = self.entry(Section::Constants) else { return false };
         c.offset < cut && cut <= c.offset + c.len
-            && self.entries.iter().all(|e| e.offset + e.len <= c.offset + c.len || matches!(e.section, Section::Kernel | Section::ColdEntries | Section::Ilean))
+            && self.entries.iter().all(|e| e.offset + e.len <= c.offset + c.len || is_deferred(e.section))
     }
 
     /// Whether the bytes of `section`, which the artifact has, lie within the file's first `readable` bytes
