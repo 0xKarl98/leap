@@ -567,7 +567,7 @@ pub(crate) struct Store {
     /// Keep the mark with the store, including across clears that retain
     /// signatures or native decisions.
     pub(crate) speculative: bool,
-    /// Capacity of the discarded first pass, charged at job completion.
+    /// Peak capacity of discarded passes, charged at job completion.
     first_pass: usize,
     /// Support belongs to one declaration, including its native retries.
     wide: Option<Box<WideReads>>,
@@ -1412,6 +1412,16 @@ enum Step {
     Unfolded(V, V),
 }
 
+/// How an attempt compares arguments of equally headed definitions.
+/// Only a bounded comparison can request a full comparison on a new pass.
+#[derive(Clone, Copy)]
+enum SpineSearch {
+    Pooled,
+    Bounded,
+    Exhausted,
+    Full,
+}
+
 pub(crate) struct Engine<'a> {
     pub t: Terms,
     /// The frozen packed terms, indexed directly; later terms are read through `t`.
@@ -1472,7 +1482,7 @@ pub(crate) struct Engine<'a> {
     /// reused after rollback receives its new key before any evacuation.
     region_subst_keys: FxHashMap<u32, u64>,
     closures: FxHashMap<(bool, Expr, EnvId, Expr), V>,
-    pool_probes: bool,
+    spine_search: SpineSearch,
     /// Last argument pair to exhaust its local probe, and the steps
     /// available for a repeated pair in this attempt. Never a verdict.
     retry: Option<(V, V, u32)>,
@@ -2082,7 +2092,7 @@ impl<'a> Engine<'a> {
             dropped_whnf_fps: FxHashMap::default(),
             region_subst_keys: FxHashMap::default(),
             closures: FxHashMap::default(),
-            pool_probes: false,
+            spine_search: SpineSearch::Bounded,
             retry: None,
             probe: None,
             aborted: false,
@@ -2139,7 +2149,15 @@ impl<'a> Engine<'a> {
     /// Only for a declaration pass whose limit refusals are retried from
     /// scratch. Both the allowance and stopping early can affect that limit.
     pub(crate) fn enable_probe_pool(&mut self) {
-        self.pool_probes = true;
+        self.spine_search = SpineSearch::Pooled;
+    }
+
+    pub(crate) fn compare_full_spines(&mut self) {
+        self.spine_search = SpineSearch::Full;
+    }
+
+    pub(crate) fn spine_probe_exhausted(&self) -> bool {
+        matches!(self.spine_search, SpineSearch::Exhausted)
     }
 
     pub(crate) fn limit_recursion(&mut self, max_rec_depth: u32) {
@@ -4683,6 +4701,11 @@ impl<'a> Engine<'a> {
         self.heartbeat()?;
         if let Some(left) = self.probe {
             if left == 0 {
+                // Refusing a charge is distinct from completing on the last
+                // step or abandoning a cyclic reduction.
+                if matches!(self.spine_search, SpineSearch::Bounded) {
+                    self.spine_search = SpineSearch::Exhausted;
+                }
                 self.aborted = true;
                 return Err(self.fail(Error::Unsupported("argument probe exhausted".into())));
             }
@@ -4846,8 +4869,12 @@ impl<'a> Engine<'a> {
         if probed {
             self.probe = Some(PROBE_BUDGET);
         }
+        let search = self.spine_search;
         let operands = self.native_operands(op, n, arg0, arg1, whnf);
         if probed {
+            // This allowance belonged to the operation, not an enclosing
+            // argument comparison.
+            self.spine_search = search;
             self.probe = None;
             if std::mem::take(&mut self.aborted) {
                 self.failure = None;
@@ -7127,7 +7154,9 @@ impl<'a> Engine<'a> {
     /// only when every pair is decided equal. Inside a probe, the spines are
     /// compared under the probe's remaining budget.
     fn probe_spines(&mut self, x: V, y: V) -> Result<bool> {
-        if self.probe.is_some() {
+        if self.probe.is_some()
+            || (matches!(self.spine_search, SpineSearch::Full) && self.view().delta_rank(self.context, x).0 == 1)
+        {
             return self.conv_spines(x, y);
         }
         let ((_, sx), (_, sy)) = (self.view().spine(x), self.view().spine(y));
@@ -7178,7 +7207,7 @@ impl<'a> Engine<'a> {
             let exhausted = self.probe.take() == Some(0);
             if std::mem::take(&mut self.aborted) {
                 self.failure = None;
-                if !self.pool_probes {
+                if !matches!(self.spine_search, SpineSearch::Pooled) {
                     decided = false;
                     continue;
                 }

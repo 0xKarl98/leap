@@ -124,6 +124,18 @@ mod tests {
             assert!(matches!(error.exception(), KernelException::DeepRecursion), "{error:?}");
         }
     }
+
+    #[test]
+    fn compare_arguments_before_reducing_deep_subtraction() {
+        let export = crate::fixtures::text!("tests/limits/probe-depth");
+        std::thread::Builder::new().stack_size(crate::parse::STACK_BYTES).spawn(move || {
+            let input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
+            let (result, _) = with_limits(1_000_000_000, 6300, &UNSET, || {
+                input.read_and_check(export.as_bytes(), None)
+            });
+            result.unwrap();
+        }).unwrap().join().unwrap();
+    }
 }
 
 #[test]
