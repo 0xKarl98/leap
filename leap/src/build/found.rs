@@ -11,7 +11,8 @@
 //!
 //! `lean` goes on to stock's build else. One that leap has built the module after is not what `lean` would find, though, when the set has
 //! lost leap's, as it does once an import of the module, or another package's module of its name, is built ([`FoundBuilds::is_superseded`]).
-//! That a module was built counts all the same ([`FoundBuilds::has_lost`]).
+//! That a module was built counts all the same ([`FoundBuilds::has_lost`]), and of the source that it was built of, which is recorded, it can be
+//! built again ([`FoundBuilds::source_of_lost`]).
 //!
 //! What a build was made in is recorded beside the set that has it ([`Places`]), and [`FoundBuilds`] alone decides by it.
 #![forbid(unsafe_code)]
@@ -25,6 +26,8 @@ use std::time::{Duration, SystemTime};
 /// The record's files in a set: of its base, the dependencies, which most builds leave as they are, and of its other modules.
 const BASE_PLACES: &str = "base-places.bin";
 const PLACES: &str = "places.bin";
+/// What the files hold, a part of what they are tied to: a leap that writes other ones doesn't read these, nor this one those.
+const FORM: &[u8] = b"package, files and source of each module";
 
 /// The file by which leap knows a package's directory again, relative to it. It is not in Lake's build directory, whose presence
 /// keeps Lake from fetching a release's build.
@@ -58,6 +61,8 @@ struct Row {
     package: u32,
     /// Stock's files of it there before.
     files: Files,
+    /// The hash of its source, but of a module of the set's base, and of one that was written to while it was built.
+    source: Option<Hash>,
 }
 
 /// One of the record's files.
@@ -164,10 +169,10 @@ impl Manifest {
     /// The lines of its base, and the others.
     fn parts(&self) -> (&str, &str) { self.text.split_at(self.base_len) }
 
-    /// What the record's files are tied to: the base's to its lines, the other to all.
+    /// What the record's files are tied to, besides their form: the base's to its lines, the other to all.
     fn keys(&self) -> (Hash, Hash) {
         let (base, own) = self.parts();
-        let base = *blake3::hash(base.as_bytes()).as_bytes();
+        let base = *blake3::Hasher::new().update(FORM).update(base.as_bytes()).finalize().as_bytes();
         (base, *blake3::Hasher::new().update(&base).update(own.as_bytes()).finalize().as_bytes())
     }
 }
@@ -201,6 +206,13 @@ fn make_package_id(dir: &Path) -> Option<String> {
     let _ = std::fs::hard_link(&staged, &file);
     let _ = std::fs::remove_file(&staged);
     package_id(dir)
+}
+
+/// The hash of the source at `file`: none when it cannot be read, or has changed after `before`.
+fn source_of(file: &Path, before: SystemTime) -> Option<Hash> {
+    let source = std::fs::read(file).ok()?;
+    identity([file], Some(before))?;
+    Some(*blake3::hash(&source).as_bytes())
 }
 
 /// Which files those at `paths` are: none when one cannot be looked at, or has changed after `before`.
@@ -330,10 +342,12 @@ pub(crate) fn record(set: &Path, earlier: &Earlier, made: &Made<'_>) -> Result<(
             Some(position(&mut packages, Package { id: make_package_id(&made.dir.join(&p.dir))?, lib: relative(made.dir, &p.lean_lib_dir).to_path_buf() }))
         }).collect();
         let libs: Vec<PathBuf> = made.workspace.packages.iter().map(|p| made.dir.join(&p.lean_lib_dir)).collect();
-        let owned: Vec<(&str, usize, usize)> = modules.iter().zip(owners).filter_map(|((m, _, row), k)| Some((*m, *row, k?))).collect();
-        let files = files_of_all(&owned.iter().map(|(m, _, k)| (*m, libs[*k].as_path())).collect::<Vec<_>>(), Some(made.begun));
-        for ((_, row, k), files) in owned.into_iter().zip(files) {
-            rows[row] = index[k].zip(files).map(|(package, files)| Row { package, files });
+        let owned: Vec<(&str, &Path, usize, usize)> = modules.iter().zip(owners).filter_map(|((m, file, row), k)| Some((*m, *file, *row, k?))).collect();
+        let files = files_of_all(&owned.iter().map(|(m, _, _, k)| (*m, libs[*k].as_path())).collect::<Vec<_>>(), Some(made.begun));
+        // The set doesn't lose one of its base.
+        let sources = super::par::map(&owned, |(_, file, row, _)| if first + row < manifest.base { None } else { source_of(file, made.begun) });
+        for (((_, _, row, k), files), source) in owned.into_iter().zip(files).zip(sources) {
+            rows[row] = index[k].zip(files).map(|(package, files)| Row { package, files, source });
         }
     }
     // A build that the set has no more, or has of another package's module of the name. Most are where they were.
@@ -357,22 +371,23 @@ pub(crate) fn record(set: &Path, earlier: &Earlier, made: &Made<'_>) -> Result<(
     if !left_out.is_empty() {
         let owners = made.workspace.owners(left_out.iter().map(|(m, file)| (*m, Some(*file))));
         let libs: Vec<PathBuf> = made.workspace.packages.iter().map(|p| made.dir.join(&p.lean_lib_dir)).collect();
-        let owned: Vec<(&str, usize)> = left_out.iter().zip(owners).filter_map(|((m, _), k)| Some((*m, k?))).collect();
-        let files = files_of_all(&owned.iter().map(|(m, k)| (*m, libs[*k].as_path())).collect::<Vec<_>>(), None);
+        let owned: Vec<(&str, &Path, usize)> = left_out.iter().zip(owners).filter_map(|((m, file), k)| Some((*m, *file, k?))).collect();
+        let files = files_of_all(&owned.iter().map(|(m, _, k)| (*m, libs[*k].as_path())).collect::<Vec<_>>(), None);
+        let sources = super::par::map(&owned, |(_, file, _)| source_of(file, made.begun));
         let mut index: FxHashMap<usize, Option<u32>> = FxHashMap::default();
         let had: FxHashMap<(&str, u32), usize> = lost.iter().enumerate().map(|(k, (m, row))| ((m.as_str(), row.package), k)).collect();
-        let mut now: Vec<(Option<usize>, &str, u32)> = Vec::new();
-        for ((module, k), files) in owned.into_iter().zip(files) {
+        let mut now: Vec<(Option<usize>, &str, u32, Option<Hash>)> = Vec::new();
+        for (((module, _, k), files), source) in owned.into_iter().zip(files).zip(sources) {
             if files != Some(Files::default()) { continue; }
             let package = *index.entry(k).or_insert_with(|| {
                 let p = &made.workspace.packages[k];
                 Some(position(&mut packages, Package { id: make_package_id(&made.dir.join(&p.dir))?, lib: relative(made.dir, &p.lean_lib_dir).to_path_buf() }))
             });
             let Some(package) = package else { continue };
-            now.push((had.get(&(module, package)).copied(), module, package));
+            now.push((had.get(&(module, package)).copied(), module, package, source));
         }
-        for (k, module, package) in now {
-            let row = Row { package, files: Files::default() };
+        for (k, module, package, source) in now {
+            let row = Row { package, files: Files::default(), source };
             match k {
                 Some(k) => lost[k].1 = row,
                 None => lost.push((module.to_owned(), row)),
@@ -408,8 +423,8 @@ pub(crate) struct FoundBuilds {
     /// The modules that leap has built after stock did and whose build the set has lost, each with stock's directory.
     superseded: rustc_hash::FxHashSet<(String, PathBuf)>,
     /// The modules that leap was the last to build and whose build the set has lost, each with the directory of the search path where that
-    /// would be, if `lean` looks for the module there.
-    lost: rustc_hash::FxHashSet<(String, String)>,
+    /// would be, if `lean` looks for the module there, and the hash of the source it was made of.
+    lost: FxHashMap<String, (String, Option<Hash>)>,
     search_path: Vec<String>,
 }
 
@@ -451,19 +466,20 @@ impl FoundBuilds {
         let last: Vec<(String, Row)> = places.lost.into_iter().filter(|(_, row)| now[row.package as usize].is_some()).collect();
         let files = files_of_all(&last.iter().map(|(m, row)| (m.as_str(), libs[row.package as usize].as_path())).collect::<Vec<_>>(), None);
         let lib = |row: &Row| now[row.package as usize].expect("a package of the workspace").lean_lib_dir.clone();
-        let last = last.into_iter().zip(files).filter(|((_, row), files)| *files == Some(row.files)).map(|((module, row), _)| (module, lib(&row), row.files));
-        let gone = gone.into_iter().map(|(root, lib)| (root.module, lib, root.place.expect("a place").files));
-        let last: Vec<(String, String, Files)> = last.chain(gone).collect();
-        let superseded = last.iter().filter(|(_, _, files)| *files != Files::default()).map(|(module, lib, _)| (module.clone(), dir.join(lib))).collect();
+        let last = last.into_iter().zip(files).filter(|((_, row), files)| *files == Some(row.files)).map(|((module, row), _)| (module, lib(&row), row.files, row.source));
+        let gone = gone.into_iter().map(|(root, lib)| (root.module, lib, root.place.expect("a place").files, crate::artifact::of_hex(&root.source).ok()));
+        let last: Vec<(String, String, Files, Option<Hash>)> = last.chain(gone).collect();
+        let superseded = last.iter().filter(|(_, _, files, _)| *files != Files::default()).map(|(module, lib, ..)| (module.clone(), dir.join(lib))).collect();
         // In stock's place these would be files too, by which `lean` finds the directory of a root.
         let mut made = roots.clone();
-        for (module, lib, _) in &last {
+        for (module, lib, ..) in &last {
             let of_root = made.entry(root_of(module).to_owned()).or_default();
             if !of_root.contains(lib) { of_root.push(lib.clone()); }
         }
         let mut looks: FxHashMap<&str, Option<&str>> = FxHashMap::default();
         for (module, ..) in &last { looks.entry(root_of(module)).or_insert_with_key(|root| super::lsp_env::find_root(root, &search_path, &made[*root])); }
-        let lost = last.iter().filter(|(module, lib, _)| looks[root_of(module)] == Some(lib.as_str())).map(|(module, lib, _)| (module.clone(), lib.clone())).collect();
+        let lost = last.iter().filter(|(module, lib, ..)| looks[root_of(module)] == Some(lib.as_str()))
+            .map(|(module, lib, _, source)| (module.clone(), (lib.clone(), *source))).collect();
         FoundBuilds { builds, roots, made, waiting, superseded, lost, search_path }
     }
 
@@ -495,7 +511,13 @@ impl FoundBuilds {
 
     /// Whether `lean` would find leap's build of `module` in the package with the directory `lib` (`leanLibDir`), had the set not lost it.
     pub fn has_lost(&self, module: &str, lib: &str) -> bool {
-        self.lost.iter().any(|(m, l)| m == module && l == lib)
+        self.lost.get(module).is_some_and(|(l, _)| l == lib)
+    }
+
+    /// The hash of the source of leap's build of `module` that `lean` would find, had the set not lost it: none when it would find no such build,
+    /// or when that isn't known.
+    pub fn source_of_lost(&self, module: &str) -> Option<Hash> {
+        self.lost.get(module)?.1
     }
 
     /// The toolchain's modules, of its set `toolchain`, that `lean` does not find: it looks for a root in one directory, and one before the
@@ -686,6 +708,21 @@ mod tests {
         // The set has it again.
         f.build(&ws, &["Lib.C"], 2);
         assert!(f.has(&ws, "Lib.C") && !lost("Lib.C") && lost("Lib.A"));
+        // What it was made of, by which it can be made again: not known where the source was written to meanwhile.
+        let source_of_lost = |module: &str| {
+            let manifest = std::fs::read_to_string(set.join("modules.txt")).unwrap();
+            FoundBuilds::read(&set, &manifest, &f.dir.join("ws"), &ws, vec![f.lib("ws").display().to_string()], Vec::new()).source_of_lost(module)
+        };
+        let file = f.dir.join("ws/E.lean");
+        std::fs::write(&file, "theorem e : 1 = 1 := rfl\n").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(1);
+        f.build_plan(&ws, vec![("Lib.E", &file)], 3, later);
+        assert!(source_of_lost("Lib.E").is_none(), "the set has it");
+        drop("Lib.E");
+        assert_eq!(source_of_lost("Lib.E"), Some(*blake3::hash(b"theorem e : 1 = 1 := rfl\n").as_bytes()));
+        f.build_plan(&ws, vec![("Lib.F", &file)], 4, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        drop("Lib.F");
+        assert!(source_of_lost("Lib.F").is_none());
         // Stock's build since is the one that counts, and one of before may be the last of a module that is left out.
         f.stock("ws", "Lib/A.olean", "one");
         assert!(!lost("Lib.A"));

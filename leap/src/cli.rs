@@ -3534,6 +3534,8 @@ enum NoBuilds {
     Lost(String),
     /// It finds leap's of this root, which waits for the kernel, and the root's source is another now.
     Waits(String),
+    /// Leap has built this module last, and it has that build no more and its source is another now.
+    Changed(String),
     /// Taking in stock's failed, with messages.
     Failed,
 }
@@ -9181,7 +9183,8 @@ impl Workspace {
 
     /// Which build `lean` finds of each of `imports` and of all they import, as it comes to them, whatever the sources are by now: leap's in
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
-    /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again. With `is_run`, also every other of
+    /// dependency that has neither, leap's in the user's cache will do. One of leap's that the set has lost, as an import of it has another build
+    /// since, comes from the cache or is made again, of the source that it was made of. Nothing else decides on it again. With `is_run`, also every other of
     /// leap's that is over none but such ones. The roots that wait for the kernel are built here, of the source they were
     /// elaborated from. The toolchain's modules `hidden` are not found.
     #[allow(clippy::too_many_arguments)]
@@ -9262,6 +9265,17 @@ impl Workspace {
                 others.insert(name, module);
                 continue;
             }
+            // `lean` would take the build that the set has lost. leap makes one over the imports as they are now, but of no other source.
+            if let Some(source) = found.source_of_lost(&name).filter(|_| !has_leap) {
+                if !planned.modules.contains_key(&name) { plan(std::slice::from_ref(&name), &mut planned); }
+                if let Some(module) = planned.modules.get(&name).filter(|m| m.file.extension().is_some_and(|e| e == "lean")) {
+                    if !std::fs::read(&module.file).is_ok_and(|now| *blake3::hash(&now).as_bytes() == source) { return Err(NoBuilds::Changed(name)); }
+                    todo.push((name.clone(), true));
+                    todo.extend(module.imports.iter().rev().map(|i| (i.module.clone(), false)));
+                    others.insert(name, module.clone());
+                    continue;
+                }
+            }
             let olean = (!has_leap).then(|| found.stock(&name)).flatten().filter(|olean| is_stock_build(olean));
             if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean)) { return Err(NoBuilds::Lost(name)); }
             if !has_leap && olean.is_none() && !planned.modules.contains_key(&name) { plan(std::slice::from_ref(&name), &mut planned); }
@@ -9310,12 +9324,13 @@ impl Workspace {
     fn report(&self, error: &NoBuilds, file: &str, source: &str, hint: &str, cfg: BuildCfg, json: bool) -> i32 {
         match error {
             NoBuilds::Missing(missing) => self.unknown_import(missing, file, source, hint, cfg, json),
-            NoBuilds::Apart(_) | NoBuilds::Lost(_) | NoBuilds::Waits(_) => {
+            NoBuilds::Apart(_) | NoBuilds::Lost(_) | NoBuilds::Waits(_) | NoBuilds::Changed(_) => {
                 let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
                 let what = match error {
                     NoBuilds::Lost(module) => format!("Lake's build of {module} is older than leap's, which leap no longer has"),
                     NoBuilds::Apart(module) => format!("leap's build of {module} is over a build that Lake has replaced since"),
                     NoBuilds::Waits(module) => format!("{module} has changed since leap's last build, which left it to be finished when something needs it"),
+                    NoBuilds::Changed(module) => format!("{module} has changed since leap built it, and leap no longer has that build"),
                     _ => unreachable!(),
                 };
                 let msg = format!("{what}\n\nHint: `leap build` builds the workspace's modules.");
