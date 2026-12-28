@@ -6594,34 +6594,6 @@ impl Signature for LratProofToString {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), ) }
 }
 
-/// `Std.Tactic.BVDecide.LRAT.Internal.check : Array Std.Tactic.BVDecide.LRAT.IntAction → Std.Sat.CNF Nat → Bool`
-pub enum CheckLratProof {}
-
-impl ParamAt<0> for CheckLratProof { type T = Array<LratAction<Array<Any>, Nat>>; }
-impl ParamAt<1> for CheckLratProof { type T = Array<CnfClause<Nat>>; }
-impl Signature for CheckLratProof {
-    const NAME: &'static str = "Std.Tactic.BVDecide.LRAT.Internal.check";
-    const SIG: &'static Sig = &Sig { params: &[<Ref<'static, Array<LratAction<Array<Any>, Nat>>> as Param>::PASS, <Obj<Array<CnfClause<Nat>>> as Param>::PASS], result: <bool as Give>::PASS };
-    type Params<'a> = (Ref<'a, Array<LratAction<Array<Any>, Nat>>>, Obj<Array<CnfClause<Nat>>>, );
-    type Result = bool;
-    #[inline(always)]
-    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), ) }
-}
-
-/// `Std.Tactic.BVDecide.Reflect.verifyCert : Std.Sat.CNF Nat → String → Bool`
-pub enum VerifyLratCert {}
-
-impl ParamAt<0> for VerifyLratCert { type T = Array<CnfClause<Nat>>; }
-impl ParamAt<1> for VerifyLratCert { type T = Str; }
-impl Signature for VerifyLratCert {
-    const NAME: &'static str = "Std.Tactic.BVDecide.Reflect.verifyCert";
-    const SIG: &'static Sig = &Sig { params: &[<Obj<Array<CnfClause<Nat>>> as Param>::PASS, <Obj<Str> as Param>::PASS], result: <bool as Give>::PASS };
-    type Params<'a> = (Obj<Array<CnfClause<Nat>>>, Obj<Str>, );
-    type Result = bool;
-    #[inline(always)]
-    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), ) }
-}
-
 /// `Lean.Meta.Tactic.BVDecide.LRAT.trim : Array Std.Tactic.BVDecide.LRAT.IntAction → Except String (Array Std.Tactic.BVDecide.LRAT.IntAction)`
 pub enum TrimLratProof {}
 
