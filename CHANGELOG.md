@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `leap env lean --run` runs a script again when a module below its imports has got another build. Before, it said that the object file of an import does not exist, although the import was built, and for files with the module system another `leap build` didn't help. When the import itself has changed since, leap now says so (#1312).
+- `leap env lean --run` runs a script again when a module below its imports has got another build that its imports don't see the difference of, as after an edit of a proof in a file with the module system. Before, it said that the object file of an import does not exist, and another `leap build` didn't help. When the imports have to be built again, the error now says that and names `leap build` (#1312).
 
 ## 4.37-0.17, 4.36-0.17
 

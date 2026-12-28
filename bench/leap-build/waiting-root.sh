@@ -246,7 +246,8 @@ assert rows["Root"].get("waiting"), rows["Root"]
 assert mixed_script() == (0, "1\n"), mixed_script()
 (mixed / "proj/Lib/M0.lean").write_text("def m0 := 2\n")
 mixed_build("Lib")
-assert mixed_script() == (0, "2\n"), mixed_script()
+code, out = mixed_script()
+assert code == 1 and "Lake's build of Root is older than leap's, which leap no longer has" in out, out
 mixed_build("Lib", "Root")
 assert mixed_script() == (0, "2\n"), mixed_script()
 # The same when Lake has built all the others since: its build of the root is the old one still, which has `root`.

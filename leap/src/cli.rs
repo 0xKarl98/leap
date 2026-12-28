@@ -3633,6 +3633,8 @@ struct Chosen {
     others: Vec<crate::build::plan::Module>,
     /// Of these, stock's builds.
     stock: rustc_hash::FxHashMap<String, PathBuf>,
+    /// Those of the others that the set has lost, each with the artifact that it was.
+    lost: std::collections::BTreeMap<String, crate::artifact::Hash>,
     /// What the others' libraries take more than their modules.
     natives: Vec<crate::build::plan::Natives>,
     /// Whether no plan of Lake's has one of the others.
@@ -3656,10 +3658,17 @@ enum NoBuilds {
     Lost(String),
     /// It finds leap's of this root, which waits for the kernel, and the root's source is another now.
     Waits(String),
-    /// Leap has built this module last, and it has that build no more and its source is another now.
-    Changed(String),
+    /// It would find leap's of this module, over a build that leap has replaced since. Leap has no such builds together either, and the cache not
+    /// the same build over the present one.
+    Replaced(String),
     /// Taking in stock's failed, with messages.
     Failed,
+}
+
+/// `module`, whose build of leap's `lean` would find, had the set not lost it, has no such build now: `lean` may find an older one of stock's.
+fn replaced(found: &crate::build::found::FoundBuilds, module: String) -> NoBuilds {
+    let is_superseded = found.stock(&module).is_some_and(|olean| is_stock_build(&olean) && found.is_superseded(&module, &olean));
+    if is_superseded { NoBuilds::Lost(module) } else { NoBuilds::Replaced(module) }
 }
 
 /// The first import of a file that `lean` does not find.
@@ -4082,6 +4091,9 @@ struct Workspace {
     sources: std::cell::RefCell<crate::build::found::Sources>,
     /// The plan's rows of the roots that the command's builds may leave waiting ([`WaitingRoots`]).
     may_wait: std::cell::RefCell<Vec<crate::build::plan::Module>>,
+    /// The modules that the command takes from the cache and never elaborates, each with the artifact that it was, and the first of them that the
+    /// cache turned out not to have ([`Workspace::over_builds`]).
+    only_cached: std::cell::RefCell<(std::collections::BTreeMap<String, crate::artifact::Hash>, Option<String>)>,
     /// Scoped read-only Git query memoization across this command's plan, catalog, and `natives-check` lookups.
     /// Declared after `plan_store` so any background plan store joins before the query scope drops.
     _query_scope: plan_cache::QueryScope,
@@ -4146,7 +4158,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -5563,7 +5575,8 @@ impl Workspace {
         let mut run_out_guard = TempPath::new(run_out.clone());
         let mut run_log_guard = TempPath::new(run_out.with_extension("log"));
         let _run_targets_guard = TempPath::new(run_out.with_extension("targets"));
-        let exact_set = if std::env::var_os("LEAP_EXACT_SET").is_some_and(|v| v == "1") {
+        // A module that is only taken from the cache has to be in the set, checked over the present builds of its imports.
+        let exact_set = if std::env::var_os("LEAP_EXACT_SET").is_some_and(|v| v == "1") || !self.only_cached.borrow().0.is_empty() {
             ExactSet::All
         } else if link_exes {
             let exe_roots: Vec<String> = plan.targets.iter()
@@ -5656,7 +5669,7 @@ impl Workspace {
             // `leap lean`: the imports it built stay, as the `.olean` files of `lake lean` do, and the file, which it checked and
             // did not build, goes. A dependency's own overrides are in no shared set.
             built_raw.retain(|(m, _)| !modules.contains(m));
-            left_out.retain(|m| !modules.contains(m));
+            left_out.retain(|m, _| !modules.contains(m));
             if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); left_out.clear(); }
         }
         if update_set || !built_raw.is_empty() {
@@ -6027,6 +6040,19 @@ impl Workspace {
         if scope.lean_file.is_some_and(|lf| lf.json) {
             hits.retain(|(m, _, entry, _)| !scope.targets.contains(m.as_str()) || entry.messages.is_empty());
         }
+        let missing = {
+            let only_cached = self.only_cached.borrow();
+            let stores = [cache.store().to_path_buf(), self.set().join("artifacts")];
+            unbuilt.iter().find(|m| only_cached.0.get(&m.name).is_some_and(|was| !hits.iter().any(|(name, _, entry, _)| *name == m.name
+                && crate::build::artifacts::is_same_elaboration(&stores, was, &entry.artifact)))).map(|m| m.name.clone())
+        };
+        if let Some(missing) = missing {
+            self.only_cached.borrow_mut().1 = Some(missing.clone());
+            // It ends as a build that made nothing.
+            std::fs::create_dir_all(out).and_then(|()| std::fs::write(out.join("status.jsonl"), "")).unwrap_or_else(|e| fail(&format!("{}: {e}", out.display())));
+            dep_failed.push(missing);
+            return dep_failed;
+        }
         let any_required_iface_hit = match exact_set {
             ExactSet::None => false,
             ExactSet::All => hits.iter().any(|(_, _, _, is_iface)| *is_iface),
@@ -6314,6 +6340,8 @@ impl Workspace {
                 }
             }
             if let Some(waiting) = &waiting { build.env(crate::build::DEFER_ROOTS, &waiting.dir); }
+            let only_cached: Vec<String> = self.only_cached.borrow().0.keys().cloned().collect();
+            if !only_cached.is_empty() { build.env(crate::build::ONLY_CACHED, serde_json::to_string(&only_cached).expect("names")); }
             let stand_ins_spill = if !preferred_stand_ins.is_empty() {
                 let path = out.with_extension("stand-ins");
                 let mut text = String::with_capacity(preferred_stand_ins.len() * 80);
@@ -8884,7 +8912,7 @@ impl Workspace {
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(ProjectWork::None),
-            headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
+            headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         };
         apart.try_plan_inner(&[], quiet, &mut false, false)
@@ -9283,13 +9311,15 @@ impl Workspace {
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
         let hidden = found.hidden_of_toolchain(&toolchain, &try_toolchain_prefix().unwrap_or_else(|e| fail(&e)).join("lib/lean"));
         let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.contains(m.as_str())).collect();
-        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
+        let Chosen { of_leap, mut others, stock, lost, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
         // The part of the workspace's set, over which the others are.
         self.own_set();
         let part = self.own_set.borrow().as_ref().expect("a set of its own").dir.path().join("part");
+        let mut digests = None;
         let base = match set {
             Some(mut set) if !of_leap.is_empty() => {
                 set.write_part(&part, &toolchain, &of_leap).unwrap_or_else(|e| fail(&e));
+                if !lost.is_empty() { digests = Some(set.own_digests(&of_leap).unwrap_or_else(|e| fail(&e))); }
                 // The workspace's set keeps the artifacts that this one reads, whatever another command makes of it.
                 if let Some(own) = self.own_set.borrow_mut().as_mut() { own._lease = set.reader_lease.take(); }
                 part
@@ -9297,6 +9327,8 @@ impl Workspace {
             _ => self.base.clone(),
         };
         if others.is_empty() { return Ok(base); }
+        // By the digests of the workspace's own modules the build sees which of the others are the same over them.
+        if let Some(digests) = digests { crate::build::deps::WsSetMeta::write_atomic(&base, &digests).unwrap_or_else(|e| fail(&format!("{}: {e}", base.display()))); }
         // Dependencies have a set of their own, over the toolchain alone and of Lake's plans.
         if !of_leap.is_empty() || is_undeclared {
             for m in &mut others { m.package = packages.root.clone(); }
@@ -9304,7 +9336,18 @@ impl Workspace {
         let targets: Vec<String> = others.iter().map(|m| m.name.clone()).collect();
         let mut plan = Plan { modules: others, natives, source_hash: None, ..packages };
         self.allow(ProjectWork::MissingModules);
-        if self.build_inner(&mut plan, &targets, cfg, true, false, None, Some(Over { base: &base, stock: &stock }), &[]) { return Err(NoBuilds::Failed); }
+        self.only_cached.replace((lost, None));
+        let failed = self.build_inner(&mut plan, &targets, cfg, true, false, None, Some(Over { base: &base, stock: &stock }), &[]);
+        let (lost, mut gone) = self.only_cached.take();
+        if gone.is_none() && !lost.is_empty() {
+            // What the build made of them has to be what they were.
+            let dir = self.built_set();
+            let made: rustc_hash::FxHashMap<String, crate::artifact::Hash> = if failed { Default::default() } else { load_set(&dir).modules.iter().map(|m| (m.header.module.clone(), m.hash)).collect() };
+            let stores = [dir.join("artifacts"), base.join("artifacts"), self.base.join("artifacts"), crate::build::user_cache::UserCache::open().store().to_path_buf(), self.set().join("artifacts")];
+            gone = lost.into_iter().find(|(name, was)| !made.get(name).is_some_and(|made| crate::build::artifacts::is_same_elaboration(&stores, was, made))).map(|(name, _)| name);
+        }
+        if let Some(name) = gone { return Err(replaced(&found, name)); }
+        if failed { return Err(NoBuilds::Failed); }
         release_loaded_sets();
         Ok(self.built_set())
     }
@@ -9312,7 +9355,7 @@ impl Workspace {
     /// Which build `lean` finds of each of `imports` and of all they import, as it comes to them, whatever the sources are by now: leap's in
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
     /// dependency that has neither, leap's in the user's cache will do. One of leap's that the set has lost, as an import of it has another build
-    /// since, comes from the cache or is made again, of the source that it was made of. Nothing else decides on it again. With `is_run`, also every other of
+    /// since, is taken if the cache has the same one over that build. Nothing else decides on it again. With `is_run`, also every other of
     /// leap's that is over none but such ones. The roots that wait for the kernel are built here, of the source they were
     /// elaborated from. The toolchain's modules `hidden` are not found.
     #[allow(clippy::too_many_arguments)]
@@ -9339,7 +9382,8 @@ impl Workspace {
             /// The dependencies that the user's cache has as their sources are.
             cached: Set<String>,
         }
-        let mut planned = Planned::default();
+        // With the imports that `lean` would find, and with those that the sources have.
+        let (mut planned, mut of_sources) = (Planned::default(), Planned::default());
         let plan = |targets: &[String], planned: &mut Planned| {
             let Ok(plan) = self.try_plan_inner(targets, cfg, &mut false, false) else { return };
             if plan.modules.iter().any(|m| m.package != plan.root) && self.is_dependency_built(&plan, cfg) {
@@ -9371,7 +9415,8 @@ impl Workspace {
         let to_plan: Vec<String> = imports.iter().filter(|i| !found.waiting().iter().any(|root| root.module == **i)).cloned().collect();
         if !to_plan.iter().all(|i| whole.contains(i.as_str())) { plan(&to_plan, &mut planned); }
         let (mut taken, mut others, mut stock, mut is_undeclared): (Set<String>, Map<String, Module>, Map<String, PathBuf>, bool) = Default::default();
-        let mut apart = None;
+        let (mut apart, mut lost) = (None, std::collections::BTreeMap::new());
+        let stores = [self.set().join("artifacts"), crate::build::user_cache::UserCache::open().store().to_path_buf()];
         // As `lean` comes to them, and each again after all that it imports.
         let (mut order, mut todo): (Vec<String>, Vec<(String, bool)>) = (Vec::new(), imports.iter().rev().map(|i| (i.clone(), false)).collect());
         while let Some((name, is_after)) = todo.pop() {
@@ -9393,14 +9438,24 @@ impl Workspace {
                 others.insert(name, module);
                 continue;
             }
-            // `lean` would take the build that the set has lost. leap makes one over the imports as they are now, but of no other source.
-            if let Some(source) = found.source_of_lost(&name).filter(|_| !has_leap) {
-                if !planned.modules.contains_key(&name) { plan(std::slice::from_ref(&name), &mut planned); }
-                if let Some(module) = planned.modules.get(&name).filter(|m| m.file.extension().is_some_and(|e| e == "lean")) {
-                    if !std::fs::read(&module.file).is_ok_and(|now| *blake3::hash(&now).as_bytes() == source) { return Err(NoBuilds::Changed(name)); }
+            // `lean` would take the build that the set has lost: here the same one, of the same imports, over their present builds. It is not made
+            // again, which could give another one, and do again what its commands do.
+            if let Some(was) = found.lost(&name).filter(|_| !has_leap) {
+                // Stock's older build of it may have other imports, which can be gone.
+                if !of_sources.modules.contains_key(&name) {
+                    let headers = self.headers.replace(crate::build::plan::Headers::Sources);
+                    plan(std::slice::from_ref(&name), &mut of_sources);
+                    self.headers.set(headers);
+                }
+                if !of_sources.cached.contains(&name) {
+                    let Some(artifact) = was.and_then(|was| crate::build::artifacts::open_in(&stores, &was).ok()) else { return Err(replaced(found, name)) };
+                    let Some(module) = of_sources.modules.get(&name) else { return Err(replaced(found, name)) };
+                    let imports = artifact.header.direct.iter().map(|i| crate::build::plan::Import { module: i.module.clone(), import_all: i.all, is_exported: i.public, is_meta: i.meta }).collect();
+                    let module = Module { imports, ..module.clone() };
+                    lost.insert(name.clone(), artifact.hash);
                     todo.push((name.clone(), true));
                     todo.extend(module.imports.iter().rev().map(|i| (i.module.clone(), false)));
-                    others.insert(name, module.clone());
+                    others.insert(name, module);
                     continue;
                 }
             }
@@ -9438,12 +9493,15 @@ impl Workspace {
         for m in set.iter().flat_map(|set| set.modules.iter().rev()) {
             if taken.contains(&m.header.module) { taken.extend(m.header.direct.iter().map(|i| i.module.clone()).filter(|i| !toolchain.contains(i.as_str()))); }
         }
+        for n in of_sources.natives {
+            if !planned.natives.iter().any(|had| (&had.package, &had.library) == (&n.package, &n.library)) { planned.natives.push(n); }
+        }
         for n in &mut planned.natives { n.modules.retain(|m| others.contains_key(m)); }
         planned.natives.retain(|n| !n.modules.is_empty());
         Ok(Chosen {
             of_leap: set.iter().flat_map(|set| &set.modules).filter(|m| taken.contains(&m.header.module)).map(|m| (m.header.module.clone(), m.hash)).collect(),
             others: order.into_iter().map(|name| others.remove(&name).expect("a chosen module")).collect(),
-            stock, natives: planned.natives, is_undeclared,
+            stock, lost, natives: planned.natives, is_undeclared,
         })
     }
 
@@ -9452,13 +9510,13 @@ impl Workspace {
     fn report(&self, error: &NoBuilds, file: &str, source: &str, hint: &str, cfg: BuildCfg, json: bool) -> i32 {
         match error {
             NoBuilds::Missing(missing) => self.unknown_import(missing, file, source, hint, cfg, json),
-            NoBuilds::Apart(_) | NoBuilds::Lost(_) | NoBuilds::Waits(_) | NoBuilds::Changed(_) => {
+            NoBuilds::Apart(_) | NoBuilds::Lost(_) | NoBuilds::Waits(_) | NoBuilds::Replaced(_) => {
                 let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
                 let what = match error {
                     NoBuilds::Lost(module) => format!("Lake's build of {module} is older than leap's, which leap no longer has"),
                     NoBuilds::Apart(module) => format!("leap's build of {module} is over a build that Lake has replaced since"),
                     NoBuilds::Waits(module) => format!("{module} has changed since leap's last build, which left it to be finished when something needs it"),
-                    NoBuilds::Changed(module) => format!("{module} has changed since leap built it, and leap no longer has that build"),
+                    NoBuilds::Replaced(module) => format!("leap's build of {module} is over a build that leap has replaced since"),
                     _ => unreachable!(),
                 };
                 let msg = format!("{what}\n\nHint: `leap build` builds the workspace's modules.");
@@ -13641,13 +13699,14 @@ fn check_cache_failure(code: Option<i32>, log: &Path) -> Result<(), ProgramError
 
 /// The modules the build in `out` built, in build order, with their artifacts: those with an artifact, whose imports
 /// have one too. Then those whose artifact is over an earlier build of an import, to which the later one is the same.
-fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_hash::FxHashSet<String>) {
-    let (mut built, mut earlier) = (Vec::new(), rustc_hash::FxHashSet::default());
+fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_hash::FxHashMap<String, crate::artifact::Hash>) {
+    let (mut built, mut earlier) = (Vec::new(), rustc_hash::FxHashMap::default());
     for line in std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status").lines() {
         let row: serde_json::Value = serde_json::from_str(line).expect("a status row");
         let Some(artifact) = row["artifact"].as_str() else { continue };
         let module = row["module"].as_str().expect("a status row's module").to_owned();
-        if row["ifaceHit"] == true { earlier.insert(module); } else { built.push((module, crate::artifact::of_hex(artifact).expect("an artifact hash"))); }
+        let artifact = crate::artifact::of_hex(artifact).expect("an artifact hash");
+        if row["ifaceHit"] == true { earlier.insert(module, artifact); } else { built.push((module, artifact)); }
     }
     (built, earlier)
 }
@@ -13655,10 +13714,10 @@ fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_has
 /// `cmd`, a build of leap's own that this process starts, as a build of its own: without the variables that make a
 /// process a lane of a build (`recovery::LANE_VARIABLES`), which this process may have, as a lane or as a build over a
 /// dependency run's checkpoint store, and which would make the started build join that build, and without the leave to let
-/// roots wait ([`crate::build::DEFER_ROOTS`]).
+/// roots wait ([`crate::build::DEFER_ROOTS`]) or the names of modules that it must not elaborate ([`crate::build::ONLY_CACHED`]).
 fn own_build(cmd: &mut Command) {
     for v in crate::build::recovery::LANE_VARIABLES { cmd.env_remove(v); }
-    cmd.env_remove(crate::build::DEFER_ROOTS);
+    cmd.env_remove(crate::build::DEFER_ROOTS).env_remove(crate::build::ONLY_CACHED);
 }
 
 /// Module `module`'s `main` run from the dependency set `set` with the arguments `args` in the directory `cwd`, as its
@@ -14999,7 +15058,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -17787,7 +17846,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -20624,7 +20683,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {
@@ -21334,7 +21393,7 @@ package dep
             headers: Default::default(),
             own_set: Default::default(),
             sources: Default::default(),
-            may_wait: Default::default(),
+            may_wait: Default::default(), only_cached: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let native_keys = std::collections::HashMap::new();

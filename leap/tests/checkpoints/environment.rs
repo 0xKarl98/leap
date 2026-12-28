@@ -2058,7 +2058,7 @@ fn lean_runs_over_the_builds_that_are_there() {
     // Stock's builds of libraries that the lakefile has no more.
     write("p/lakefile.toml", "name = \"p\"\n");
     for bin in [&stock, &leap] { assert_eq!(run(bin, &["env", "lean", "--run", "Levels.lean"]), levels(1), "{}", bin.display()); }
-    // A build is what it was over its imports then: one over a build that Lake has replaced is not made again, not from the cache either.
+    // A build is what it was over its imports then: none is made again over another one of these, not from the cache either.
     write("p/lakefile.toml", "name = \"p\"\n[[lean_lib]]\nname = \"Word\"\n[[lean_lib]]\nname = \"Says\"\n");
     write("p/Says.lean", "import Word\ndef says : Nat := word\n");
     write("p/OfWord.lean", "import Says\ndef main : IO Unit := IO.println (word, says)\n");
@@ -2088,9 +2088,8 @@ fn lean_runs_over_the_builds_that_are_there() {
         builds(&stock, "Word");
         for bin in [&stock, &leap] { assert_eq!(run(bin, &["env", "lean", "--run", "OfWord.lean"]), (Some(0), printed.to_owned(), String::new()), "{}", bin.display()); }
     }
-    // Lake's build of a module is not taken for leap's later one, which leap no longer has once an import of it is built again. It is made
-    // again of the same source over the new import, where stock's `lean` would go on with the build over the old one: `(2, 1)`.
-    let ran = {
+    // Lake's build of a module is not taken for leap's later one, which leap no longer has once an import of it is built again.
+    let (code, out, err) = {
         word(0);
         builds(&stock, "Says");
         word(1);
@@ -2099,7 +2098,8 @@ fn lean_runs_over_the_builds_that_are_there() {
         builds(&leap, "Word");
         run(&leap, &["env", "lean", "--run", "OfWord.lean"])
     };
-    assert_eq!(ran, (Some(0), "(2, 2)\n".to_owned(), String::new()));
+    assert!(code == Some(1) && out.starts_with("OfWord.lean:1:0: error: Lake's build of Says is older than leap's, which leap no longer has\n"),
+        "{code:?}\n{out}\n{err}");
     builds(&leap, "Says");
     assert_eq!(run(&leap, &["env", "lean", "--run", "OfWord.lean"]), (Some(0), "(2, 2)\n".to_owned(), String::new()));
     // Of a module that two packages have, the build is that of the one it was built for.
