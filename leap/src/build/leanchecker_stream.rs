@@ -6789,8 +6789,9 @@ mod tests {
             assert!(err.contains("unsafe flag set on theorem or quotient"), "{err}");
         }
 
-        // 2. `.oleap` ConstSection raw decoders (full, cone index, and subset) reject a crafted
-        //    theorem or quotient record carrying the unsafe bit.
+        // 2. `.oleap` ConstSection raw decoders (full, cone index, and subset) reject a theorem
+        //    or quotient record whose serialized flags word carries bit 8 (`unsafe`), constructed
+        //    by flipping bit 8 directly in the serialized section bytes.
         let mut st = crate::env::Store::new();
         let env = crate::env::Env::new();
         let prop = st.prop();
@@ -6801,24 +6802,34 @@ mod tests {
             lparams: vec![],
             ty: prop,
             kind: crate::env::Kind::Thm { value: crate::env::LazyExpr::ready(prop), all: crate::env::Block::Alone },
-            unsafe_: true,
+            unsafe_: false,
         };
         let bad_quot = crate::env::Const {
             name: bad_quot_name,
             lparams: vec![],
             ty: prop,
             kind: crate::env::Kind::Quot(0),
-            unsafe_: true,
+            unsafe_: false,
         };
         for (label, c) in [("thm", &bad_thm), ("quot", &bad_quot)] {
-            let bytes = crate::build::const_section::write(&st, &[c], &env);
+            let mut bytes = crate::build::const_section::write(&st, &[c], &env);
+            // Flip bit 8 (`1 << 8`) in constant 0's flags word.
+            let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+            let off_const_offsets = u32_at(&bytes, 8 + 20 * 4);
+            let off_const_records = u32_at(&bytes, 8 + 21 * 4);
+            let rec_off = off_const_records + u32_at(&bytes, off_const_offsets);
+            let n_lparams = u32_at(&bytes, rec_off + 4);
+            let flags_off = rec_off + 8 + (n_lparams + 1) * 4;
+            let new_flags = u32::from_le_bytes(bytes[flags_off..flags_off + 4].try_into().unwrap()) | (1 << 8);
+            bytes[flags_off..flags_off + 4].copy_from_slice(&new_flags.to_le_bytes());
+
             let sec = crate::build::const_section::ConstSection::parse(&bytes).unwrap();
             let err_raw = sec.raw_const(0).err().expect("raw_const must reject unsafe flag");
             assert!(err_raw.contains("unsafe flag"), "{label}: {err_raw}");
             let err_idx = sec.raw_const_index_entry(0).err().expect("raw_const_index_entry must reject unsafe flag");
             assert!(err_idx.contains("unsafe flag"), "{label}: {err_idx}");
 
-            // Store as a real `.oleap` artifact and run `decode_oleap_module` + `scan_oleap_index_from_art`.
+            // Store as a real `.oleap` artifact and run full, index, and subset decoders.
             let tmp = std::env::temp_dir().join(format!(
                 "leap-unsafe-{label}-{}-{}",
                 std::process::id(),
@@ -6835,6 +6846,12 @@ mod tests {
             let art = crate::artifact::Artifact::open(&tmp, &hash).unwrap();
             assert!(decode_oleap_module("BadMod", &art, false, false).is_err(), "{label}: decode_oleap_module must fail");
             assert!(scan_oleap_index_from_art("BadMod", &art).is_err(), "{label}: scan_oleap_index_from_art must fail");
+            let src = ChildModSource::Oleap { path: crate::artifact::path(&tmp, &hash), hash };
+            let mut pool = OleanBufPool::default();
+            assert!(
+                decode_subset_child("BadMod", &src, &[0], false, None, &mut pool).is_err(),
+                "{label}: decode_subset_child must fail"
+            );
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }

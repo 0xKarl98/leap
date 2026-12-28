@@ -1146,7 +1146,9 @@ impl<'a> ConstSection<'a> {
             }
             2 => {
                 if unsafe_ {
-                    return Err("constants section: theorem record cannot have unsafe flag set".into());
+                    return Err(
+                        "constants section: theorem record carries unsupported unsafe flag (rebuild with a current Leap)".into(),
+                    );
                 }
                 let value = read_u32(&mut at)?;
                 let all = read_u32s(&mut at)?;
@@ -1159,7 +1161,9 @@ impl<'a> ConstSection<'a> {
             }
             4 => {
                 if unsafe_ {
-                    return Err("constants section: quotient record cannot have unsafe flag set".into());
+                    return Err(
+                        "constants section: quotient record carries unsupported unsafe flag (rebuild with a current Leap)".into(),
+                    );
                 }
                 RawConstKind::Quot(((flags >> 16) & 0xff) as u8)
             }
@@ -1240,7 +1244,9 @@ impl<'a> ConstSection<'a> {
         let kind_tag = flags & 0xff;
         let unsafe_ = (flags & (1 << 8)) != 0;
         if unsafe_ && matches!(kind_tag, 2 | 4) {
-            return Err(format!("constants section: unsafe flag set on kind {kind_tag} record"));
+            return Err(format!(
+                "constants section: record kind {kind_tag} carries unsupported unsafe flag (rebuild with a current Leap)"
+            ));
         }
         if unsafe_ {
             return Ok(None);
