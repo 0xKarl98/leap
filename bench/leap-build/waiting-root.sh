@@ -400,6 +400,13 @@ def listed():
 listed()
 edit("M5", "listed")
 assert listed() == (True, True) and listed() == (False, True)
+# It is a build by which `lean` finds the directory of a module beside it.
+(proj / "Listed").mkdir()
+(proj / "Listed/Missing.lean").write_text("theorem missing : 1 = 1 := rfl\n")
+(proj / "UseMissing.lean").write_text("import Listed.Missing\n")
+code, out = run(work / "waits", "env", "lean", "UseMissing.lean", options=())
+assert code == 1 and "lib/lean/Listed/Missing.olean' of module Listed.Missing does not exist" in out, out
+shutil.rmtree(proj / "Listed")
 (proj / "data.txt").write_text("2\n")
 assert listed() == (True, False) and listed() == (False, False)
 print("a root that waits follows its library's other inputs")

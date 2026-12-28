@@ -3296,15 +3296,6 @@ struct Over<'a> {
     stock: &'a rustc_hash::FxHashMap<String, PathBuf>,
 }
 
-/// The roots waiting for the kernel whose last build `lean` would find ([`Workspace::found_waiting`]).
-#[derive(Default)]
-struct FoundWaiting {
-    /// Those over the builds that the workspace's set has.
-    roots: Vec<crate::build::Waits>,
-    /// The names of the others: what they were built over is gone. Stock's older build of one is not its last either.
-    gone: rustc_hash::FxHashSet<String>,
-}
-
 /// Why there is no set of the builds that `lean` finds for a file ([`Workspace::over_builds`]).
 enum NoBuilds {
     /// It does not find one.
@@ -8830,22 +8821,9 @@ impl Workspace {
     }
 
     /// The builds of the workspace's set as `lean` finds them with the plan `plan`, and the roots that wait.
-    fn found_builds(&self, plan: &Plan) -> (crate::build::found::FoundBuilds, FoundWaiting) {
-        let manifest = self.set_manifest();
-        let found = crate::build::found::FoundBuilds::read(&self.set(), &manifest, &self.dir, &plan.workspace, plan_olean_search_path(Some(plan), None));
-        let waiting = self.found_waiting(plan, &found, &manifest);
-        (found, waiting)
-    }
-
-    /// The roots waiting for the kernel ([`crate::build::Waits`]) where `lean` looks for them. `manifest` is the workspace's set's. They count
-    /// for themselves, also when `lean` finds none of the set's builds.
-    fn found_waiting(&self, plan: &Plan, found: &crate::build::found::FoundBuilds, manifest: &str) -> FoundWaiting {
-        let mut waiting = crate::build::Waits::all(&waiting_dir(&self.state));
-        waiting.retain(|root| root.place.as_ref().is_some_and(|place| found.has_at(&root.module, place, &self.dir, &plan.workspace)));
-        if waiting.is_empty() { return FoundWaiting::default(); }
-        let artifacts: rustc_hash::FxHashMap<&str, &str> = manifest.lines().filter_map(|line| line.rsplit_once(' ')).collect();
-        let (roots, gone): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|root| root.is_over(|module| crate::artifact::of_hex(artifacts.get(module)?).ok()));
-        FoundWaiting { roots, gone: gone.into_iter().map(|root| root.module).collect() }
+    fn found_builds(&self, plan: &Plan) -> crate::build::found::FoundBuilds {
+        crate::build::found::FoundBuilds::read(&self.set(), &self.set_manifest(), &self.dir, &plan.workspace, plan_olean_search_path(Some(plan), None),
+            crate::build::Waits::all(&waiting_dir(&self.state)))
     }
 
     /// The set that takes in what the command builds: the workspace's, or its own over stock's build.
@@ -8875,16 +8853,16 @@ impl Workspace {
         if !is_run && imports.iter().all(|i| below.contains(i.module.as_str())) { return Ok(self.base.clone()); }
         self.headers.set(crate::build::plan::Headers::Builds);
         let packages = self.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
-        let (found, set, waiting) = {
+        let (found, set) = {
             let _reading = self.read_set();
-            let (found, waiting) = self.found_builds(&packages);
+            let found = self.found_builds(&packages);
             let set = (!found.is_empty()).then(|| crate::build::deps::DependencySet::load(&self.set()));
-            (found, set, waiting)
+            (found, set)
         };
         if set.as_ref().is_some_and(|set| set.reader_lease.is_none()) { fail(&format!("{}: its readers cannot be locked", self.set().display())); }
         let hidden = found.hidden_of_toolchain(&toolchain, &try_toolchain_prefix().unwrap_or_else(|e| fail(&e)).join("lib/lean"));
         let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.contains(m.as_str())).collect();
-        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &waiting, &hidden, cfg)?;
+        let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden, cfg)?;
         // The part of the workspace's set, over which the others are.
         self.own_set();
         let part = self.own_set.borrow().as_ref().expect("a set of its own").dir.path().join("part");
@@ -8913,11 +8891,11 @@ impl Workspace {
     /// Which build `lean` finds of each of `imports` and of all they import, as it comes to them, whatever the sources are by now: leap's in
     /// the workspace's set `set`, which has its imports, or stock's, when that is the last one ([`crate::build::found`]). For a
     /// dependency that has neither, leap's in the user's cache will do. Nothing else decides on it again. With `is_run`, also every other of
-    /// leap's that is over none but such ones. The roots `waiting` for the kernel ([`Workspace::found_waiting`]) are built here, of the source
-    /// they were elaborated from. The toolchain's modules `hidden` are not found.
+    /// leap's that is over none but such ones. The roots that wait for the kernel are built here, of the source they were
+    /// elaborated from. The toolchain's modules `hidden` are not found.
     #[allow(clippy::too_many_arguments)]
     fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
-        waiting: &FoundWaiting, hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
+        hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
         type Map<K, V> = rustc_hash::FxHashMap<K, V>;
@@ -8958,7 +8936,7 @@ impl Workspace {
         // The roots that wait as they were planned when they were built, those whose source is what it was: a copy of it, which stays so.
         // They have no code of their own to compile. A script can load each by name too.
         let mut as_built: Map<&str, Module> = Default::default();
-        for root in waiting.roots.iter().filter(|root| (is_run || imports.contains(&root.module)) && is_over_whole(root, &whole)) {
+        for root in found.waiting().iter().filter(|root| (is_run || imports.contains(&root.module)) && is_over_whole(root, &whole)) {
             let Some(planned) = &root.planned else { continue };
             let Ok(source) = std::fs::read(&planned.file) else { continue };
             if crate::artifact::hex(blake3::hash(&source).as_bytes()) != root.source { continue; }
@@ -8968,7 +8946,7 @@ impl Workspace {
         }
         let by_name: Vec<String> = as_built.keys().filter(|root| !imports.iter().any(|i| i == *root)).map(|root| (*root).to_owned()).collect();
         let imports: &[String] = &[imports, &by_name].concat();
-        let to_plan: Vec<String> = imports.iter().filter(|i| !waiting.roots.iter().any(|root| root.module == **i)).cloned().collect();
+        let to_plan: Vec<String> = imports.iter().filter(|i| !found.waiting().iter().any(|root| root.module == **i)).cloned().collect();
         if !to_plan.iter().all(|i| whole.contains(i.as_str())) { plan(&to_plan, &mut planned); }
         let (mut taken, mut others, mut stock, mut is_undeclared): (Set<String>, Map<String, Module>, Map<String, PathBuf>, bool) = Default::default();
         let mut apart = None;
@@ -8983,7 +8961,7 @@ impl Workspace {
                 return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: name, plan: packages.clone() })));
             }
             let has_leap = of_leap.contains_key(name.as_str());
-            let waits = waiting.roots.iter().find(|root| root.module == name);
+            let waits = found.waiting().iter().find(|root| root.module == name);
             if let Some(root) = waits.filter(|_| !has_leap) {
                 // It is over leap's builds of its imports.
                 if !is_over_whole(root, &whole) { return Err(NoBuilds::Apart(name)); }
@@ -8994,7 +8972,7 @@ impl Workspace {
                 continue;
             }
             let olean = (!has_leap).then(|| found.stock(&name)).flatten().filter(|olean| is_stock_build(olean));
-            if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean) || waiting.gone.contains(&name)) { return Err(NoBuilds::Lost(name)); }
+            if olean.as_ref().is_some_and(|olean| found.is_superseded(&name, olean)) { return Err(NoBuilds::Lost(name)); }
             if !has_leap && olean.is_none() && !planned.modules.contains_key(&name) { plan(std::slice::from_ref(&name), &mut planned); }
             let module = match (planned.modules.get(&name), &olean) {
                 // To build it again, of whatever source, is no way out: what it is depends on what it imports. `lean` may miss something
@@ -9083,16 +9061,14 @@ impl Workspace {
     /// would read under `lake env`: leap's in the workspace's set, stock's `.olean` on the search path, or one in a complete set
     /// of its package's modules it imports, or in the baseline the workspace selected. It need not be up to date.
     fn unbuilt_import(&self, plan: &Plan, imports: &[String], cfg: BuildCfg) -> Option<usize> {
-        let (found, waiting) = {
+        let found = {
             let _reading = self.read_set();
             self.found_builds(plan)
         };
         // One of all the plan's dependencies.
         let mut baseline = None;
         imports.iter().position(|import| {
-            // One that waits for the kernel counts, also when what it was built over is gone.
-            if waiting.roots.iter().any(|root| root.module == *import) || waiting.gone.contains(import) { return false; }
-            if found.has(import) || found.stock(import).is_some_and(|olean| olean.is_file()) { return false; }
+            if found.has(import) || found.waiting().iter().any(|root| root.module == *import) || found.stock(import).is_some_and(|olean| olean.is_file()) { return false; }
             // The workspace's set loses a build once an import has another: the command makes it again, or finds it in the cache.
             let Some(module) = plan.modules.iter().find(|m| m.name == *import) else { return true };
             if module.package == plan.root {
@@ -9183,7 +9159,7 @@ impl Workspace {
         let same = |name: &&str| root(name) == root(&missing.import);
         let dir = |name: &str| missing.plan.workspace.module_lean_lib_dir(name).map(str::to_owned);
         let baseline = self.baseline_modules();
-        let mut dirs = { let _reading = self.read_set(); self.found_builds(&missing.plan).0 }.dirs_with_root_of(&missing.import).to_vec();
+        let mut dirs = { let _reading = self.read_set(); self.found_builds(&missing.plan) }.dirs_made_with_root_of(&missing.import).to_vec();
         dirs.extend(missing.built.iter().chain(&baseline).map(String::as_str).filter(same).filter_map(dir));
         // Else those of the workspace's dependencies, when they are all there. This is about the error's words alone: whatever is
         // wrong with the default targets, or not there yet, is not the file's error.
