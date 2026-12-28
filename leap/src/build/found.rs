@@ -578,11 +578,11 @@ impl Elsewhere {
         let olean = file("olean");
         if !olean.exists() { return Some(Presence::Missing); }
         let Some(own) = self.file_of_lean(&olean, module) else { return Some(Presence::Replaced) };
-        // The other files of a `module`: Lean reads all of its data's, and leap has the IR as well.
-        for extension in ["olean.server", "olean.private", "ir.sig", "ir"] {
+        // Lean reads all files of a `module`'s data.
+        for extension in ["olean.server", "olean.private"] {
             let (file, own) = (file(extension), own.with_extension(extension));
             if !own.exists() || is_same_file(&file, &own) { continue; }
-            return Some(if extension.starts_with("olean") && !file.exists() { Presence::Cut(file) } else { Presence::Replaced });
+            return Some(if file.exists() { Presence::Replaced } else { Presence::Cut(file) });
         }
         Some(Presence::Found)
     }
@@ -660,15 +660,11 @@ mod tests {
         assert!(matches!(presence("Lean's"), Presence::Found));
         assert!(matches!(presence("another"), Presence::Replaced));
         // A `module` has more files, each of which counts.
-        for extension in ["olean.server", "olean.private", "ir.sig", "ir"] { std::fs::write(lib.join(&file).with_extension(extension), extension).unwrap(); }
+        for extension in ["olean.server", "olean.private"] { std::fs::write(lib.join(&file).with_extension(extension), extension).unwrap(); }
         for extension in ["olean.server", "olean.private"] {
             let part = own.join(&file).with_extension(extension);
             assert!(matches!(presence("Lean's"), Presence::Cut(file) if file == part));
             std::fs::write(&part, extension).unwrap();
-        }
-        for extension in ["ir.sig", "ir"] {
-            assert!(matches!(presence("Lean's"), Presence::Replaced));
-            std::fs::write(own.join(&file).with_extension(extension), extension).unwrap();
         }
         assert!(matches!(presence("Lean's"), Presence::Found));
     }
