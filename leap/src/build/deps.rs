@@ -321,6 +321,23 @@ fn index_origin(byte: u8) -> Option<crate::artifact::Origin> {
     }
 }
 
+/// Where an index's payload begins: after its version, toolchain, manifest hash and count of modules, and the payload's checksum.
+const INDEX_PAYLOAD: usize = 76 + 32;
+
+/// Write the checksum of the index `bytes`' payload, over what comes before it too.
+fn seal_index(bytes: &mut [u8]) {
+    let checksum = index_checksum(bytes);
+    bytes[76..INDEX_PAYLOAD].copy_from_slice(&checksum);
+}
+
+/// The checksum that the index `bytes` has when it is whole: a changed bit may leave it well formed, and name other extensions than an
+/// artifact's cold entries are of, which nobody would then read.
+fn index_checksum(bytes: &[u8]) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&bytes[..76]).update(&bytes[INDEX_PAYLOAD..]);
+    *hasher.finalize().as_bytes()
+}
+
 /// The index of a set of the modules of `base` and then `modules`.
 fn encode_set_index(toolchain: &Hash, manifest_hash: &Hash, base: &IndexBase, modules: &[IndexRow]) -> Vec<u8> {
     let names = || modules.iter().flat_map(|(_, header, _, cold)| {
@@ -344,13 +361,14 @@ fn encode_set_index(toolchain: &Hash, manifest_hash: &Hash, base: &IndexBase, mo
         });
     }
     let total_direct: usize = modules.iter().map(|(_, header, ..)| header.direct.len()).sum();
-    let est = 76 + 8 + str_blob.len() + str_ends.len() + base.entries.len() + modules.len() * 340 + total_direct * 5;
+    let est = INDEX_PAYLOAD + 8 + str_blob.len() + str_ends.len() + base.entries.len() + modules.len() * 340 + total_direct * 5;
     let mut out = Vec::with_capacity(est);
     // Prefix matches `set_index_header_matches`: version (u32 LE) + toolchain (32) + manifest_hash (32) + modules.len (u64 LE).
     out.extend_from_slice(&SET_INDEX_VERSION.to_le_bytes());
     out.extend_from_slice(toolchain);
     out.extend_from_slice(manifest_hash);
     out.extend_from_slice(&((base.at.len() + modules.len()) as u64).to_le_bytes());
+    out.extend_from_slice(&[0; 32]);
     out.extend_from_slice(&((str_ends.len() / 4) as u32).to_le_bytes());
     out.extend_from_slice(&(str_blob.len() as u32).to_le_bytes());
     out.extend_from_slice(&str_blob);
@@ -372,6 +390,7 @@ fn encode_set_index(toolchain: &Hash, manifest_hash: &Hash, base: &IndexBase, mo
         out.extend_from_slice(&cold_exts.as_ref().map_or(0, |c| c.len() as u32 + 1).to_le_bytes());
         for ext in cold_exts.iter().flat_map(|c| c.iter()) { out.extend_from_slice(&intern[ext.as_str()].to_le_bytes()); }
     }
+    seal_index(&mut out);
     out
 }
 
@@ -393,6 +412,7 @@ fn decode_set_index<'a>(bytes: &'a [u8], toolchain: &Hash, manifest_hash: &Hash,
     if version != SET_INDEX_VERSION || tc != *toolchain || mh != *manifest_hash || n_mods != expected_len || base_len > n_mods {
         return None;
     }
+    if take(&mut cur, 32)? != index_checksum(bytes) { return None; }
     let n_strings = read_u32(&mut cur)? as usize;
     let blob_len = read_u32(&mut cur)? as usize;
     let blob = std::str::from_utf8(take(&mut cur, blob_len)?).ok()?;
@@ -3164,9 +3184,15 @@ mod tests {
         assert!(decode_set_index(&bytes[..bytes.len() - 1], &tc, &mh, 2).is_none());
         assert!(decode_set_index(&bytes[..40], &tc, &mh, 2).is_none());
 
-        let n_strings = u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize;
-        let blob_len = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
-        let entries_start = 84 + blob_len + n_strings * 4;
+        // What follows is damage under a checksum that is right for it.
+        let decode_set_index = |bytes: &[u8], tc: &Hash, mh: &Hash, n: usize| {
+            let mut bytes = bytes.to_vec();
+            seal_index(&mut bytes);
+            decode_set_index(&bytes, tc, mh, n)
+        };
+        let n_strings = u32::from_le_bytes(bytes[INDEX_PAYLOAD..INDEX_PAYLOAD + 4].try_into().unwrap()) as usize;
+        let blob_len = u32::from_le_bytes(bytes[INDEX_PAYLOAD + 4..INDEX_PAYLOAD + 8].try_into().unwrap()) as usize;
+        let entries_start = INDEX_PAYLOAD + 8 + blob_len + n_strings * 4;
         let origin0_off = entries_start + 32 + 4;
         assert_eq!(bytes[origin0_off], crate::artifact::Origin::Bootstrap as u8);
         let mut bad_origin = bytes.clone();
@@ -3191,6 +3217,10 @@ mod tests {
         let mut bad_name = bytes.clone();
         bad_name[names_off..names_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_set_index(&bad_name, &tc, &mh, 2).is_none());
+        // Another name of the index is well formed: only the checksum tells it.
+        bad_name[names_off..names_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_set_index(&bad_name, &tc, &mh, 2).is_some());
+        for base_len in 0..=2 { assert!(super::decode_set_index(&bad_name, &tc, &mh, 2, base_len).is_none()); }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
