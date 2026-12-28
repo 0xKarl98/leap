@@ -258,9 +258,9 @@ Run a command in the workspace environment, or print the environment when no com
     );
 }
 
-fn print_lean_shim_help(patch: &lean_rt::patches::LeanPatch) {
+fn lean_shim_help_text(patch: &lean_rt::patches::LeanPatch) -> String {
     let tag = lean_version_tag(patch);
-    println!(
+    format!(
         "\
 Usage: lean [OPTIONS] [FILE]
 
@@ -289,7 +289,21 @@ Options:
   -s, --tstack=num      Thread stack size option (in KiB)
   -t, --trust=num       Trust level (accepted; leap's kernel always checks)
   -D name=value         Set a configuration option for FILE"
-    );
+    )
+}
+
+fn print_lean_shim_help(patch: &lean_rt::patches::LeanPatch) {
+    println!("{}", lean_shim_help_text(patch));
+}
+
+fn fail_lean_shim_arg(err: &str, dir: &Path) -> i32 {
+    if err == "Expected exactly one file name" {
+        let patch = resolve_lean_patch_for_dir(dir).unwrap_or_else(|_| lean_rt::patches::newest());
+        eprintln!("{err}\n{}", lean_shim_help_text(patch));
+    } else {
+        eprintln!("error: {err}");
+    }
+    1
 }
 
 /// Diagnostic and output log level, ordered from least to most severe (`Lake.LogLevel`).
@@ -1726,7 +1740,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                         return lean_main_in(prog_args, &workspace);
                     }
                     Ok(None) => {}
-                    Err(e) => fail(&e),
+                    Err(e) => return fail_lean_shim_arg(&e, &workspace),
                 }
             }
             let env_vars = resolve_lake_env(&workspace, &opts);
@@ -14177,7 +14191,7 @@ fn lean_main_in(args: &[String], dir: &Path) -> i32 {
             return run_lean_shim_check(inv, None, dir);
         }
         Ok(None) => {}
-        Err(e) => fail(&e),
+        Err(e) => return fail_lean_shim_arg(&e, dir),
     }
     fail("expected `--server`, `--version`, `--githash`, `--help`, `--print-prefix`, `--print-libdir`, or supported `lean` options (`--stdin`, `--json`, `--setup`, `--load-dynlib`, `--run`, `-c`, `-i`, `-R`, `--deps`, `--src-deps`, `-q`, `-j`, `-M`, `-T`, `-s`, `-t`, `-D`)")
 }

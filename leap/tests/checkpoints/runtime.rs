@@ -2936,4 +2936,12 @@ fn lean_cli_options_match_stock() {
         let (lc, _, lerr) = run(&leap_lean, root, bad_args, None, true);
         assert_eq!((lc, lerr.trim()), (sc, serr.trim()), "bad args {bad_args:?}");
     }
+
+    // 7. File-count errors print stock's exact first line (no `error:` prefix) plus usage text on stderr.
+    for bad_args in [&[bar_s, opts_s][..], &["--run"][..]] {
+        let (sc, sout, serr) = run(&stock_lean, root, bad_args, None, false);
+        let (lc, lout, lerr) = run(&leap_lean, root, bad_args, None, true);
+        assert_eq!((lc, &lout, lerr.lines().next()), (sc, &sout, serr.lines().next()), "usage error {bad_args:?}");
+        assert!(lerr.lines().count() > 5, "expected usage text on stderr for {bad_args:?}: {lerr}");
+    }
 }
