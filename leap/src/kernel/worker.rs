@@ -5157,10 +5157,11 @@ fn in_session() -> bool {
 
 /// Take cancellations ([`EndpointId::cancel`]) from the inherited cancellation pipe on a thread of their own.
 fn listen_for_cancels() -> Result<(), String> {
-    let raw = std::env::var("LEAP_KERNEL_CANCEL_FD")
-        .map_err(|_| "missing LEAP_KERNEL_CANCEL_FD".to_string())?
-        .parse::<std::os::fd::RawFd>()
-        .map_err(|e| format!("invalid LEAP_KERNEL_CANCEL_FD: {e}"))?;
+    let raw = match std::env::var("LEAP_KERNEL_CANCEL_FD") {
+        Ok(v) => v.parse::<std::os::fd::RawFd>().map_err(|e| format!("invalid LEAP_KERNEL_CANCEL_FD: {e}"))?,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(e) => return Err(format!("invalid LEAP_KERNEL_CANCEL_FD: {e}")),
+    };
     let owned = leap_sys::process::claim_inherited_fd(raw)
         .map_err(|e| format!("claim kernel cancellation pipe fd {raw}: {e}"))?;
     let mut pipe = std::io::PipeReader::from(owned);
@@ -5281,10 +5282,11 @@ fn write_ctrl_err(stream: &mut std::os::unix::net::UnixStream, msg: &str) {
 /// (`LEAP_KERNEL_CTRL_FD`): non-blocking module session forks (`CTRL_FORK_FROZEN`), import-root sessions
 /// (`CTRL_OPEN_ROOT`), and restage trust handoff (`CTRL_EXPORT_TRUST`).
 fn listen_for_forks() -> Result<(), String> {
-    let raw = std::env::var("LEAP_KERNEL_CTRL_FD")
-        .map_err(|_| "missing LEAP_KERNEL_CTRL_FD".to_string())?
-        .parse::<std::os::fd::RawFd>()
-        .map_err(|e| format!("invalid LEAP_KERNEL_CTRL_FD: {e}"))?;
+    let raw = match std::env::var("LEAP_KERNEL_CTRL_FD") {
+        Ok(v) => v.parse::<std::os::fd::RawFd>().map_err(|e| format!("invalid LEAP_KERNEL_CTRL_FD: {e}"))?,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(e) => return Err(format!("invalid LEAP_KERNEL_CTRL_FD: {e}")),
+    };
     let owned = leap_sys::process::claim_inherited_fd(raw)
         .map_err(|e| format!("claim kernel control fd {raw}: {e}"))?;
     let mut stream = std::os::unix::net::UnixStream::from(owned);

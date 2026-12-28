@@ -340,7 +340,7 @@ fn run_worker_loop(worker: &mut Command, out: &Path, work: &Path, striped: bool)
         let status_len = striped.then(|| file_len_if_present(&out.join("status.jsonl")));
         let trace_len = striped.then(|| file_len_if_present(&out.join("trace.jsonl")));
         let oom_at_spawn = oom_tracker.as_mut().and_then(|t| { t.sync_idle(); t.snapshot() });
-        let result = worker.status()?;
+        let result = output::spawn_inheriting_error_fd(worker)?.wait()?;
         output::check();
         let oom_evidence = result.signal() == Some(libc::SIGKILL)
             && oom_tracker.as_mut().is_some_and(|t| t.consume_since(oom_at_spawn));
