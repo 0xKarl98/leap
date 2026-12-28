@@ -2045,6 +2045,57 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
         assert!(theirs.0 == Some(if error.is_empty() { 0 } else { 1 }) && format!("{}{}", theirs.1, theirs.2).contains(error), "{args:?}: {theirs:?}");
         for bin in [&leap, &release] { assert_eq!(run_in(&other, bin, &[&["env", "lean"], args].concat()), theirs, "{bin:?} {args:?} {is_hidden}"); }
     }
+    // A project's modules with names of Lean's own: `lean` has those, and leap has only Lean's.
+    for (file, text) in [
+        ("lakefile.toml", "name = \"q\"\n[[lean_lib]]\nname = \"Own\"\nroots = [\"Lake.Util.Name\", \"Lake.Util.Cli\", \"Bar\"]\n"), ("Bar.lean", "def bar := 1\n"),
+        ("Lake/Util/Name.lean", "def mine := 42\n"), ("Lake/Util/Cli.lean", "def mycli := 123\n"),
+    ] {
+        fs::create_dir_all(other.join(file).parent().unwrap()).unwrap();
+        fs::write(other.join(file), text).unwrap();
+    }
+    let (code, out, err) = run_in(&other, &stock, &["build", "Own"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    fs::remove_file(other.join(".lake/build/lib/lean/Bar.trace")).unwrap();
+    for (imports, shown) in [("import Lake.Util.Name", "mine"), ("import Lake.Util.Cli", "mycli"), ("import Bar\nimport Lake.Util.Cli", "bar")] {
+        fs::write(other.join("Same.lean"), format!("{imports}\n#check {shown}\ndef main : IO Unit := IO.println {shown}\n")).unwrap();
+        for args in [&["env", "lean", "Same.lean"][..], &["env", "lean", "--run", "Same.lean"]] {
+            let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, args));
+            assert!(theirs.0 == Some(0) && theirs.1.starts_with(&format!("{shown} : Nat\n")), "{theirs:?}");
+            assert!(ours.0 == Some(1) && ours.1.contains("before Lean's own, and leap has only Lean's own"), "{ours:?}");
+        }
+    }
+    fs::write(other.join("Same.lean"), "import Bar\nimport Lake.Util.Casing\n").unwrap();
+    let missing = run_in(&other, &stock, &["env", "lean", "Same.lean"]);
+    assert!(missing.0 == Some(1) && missing.1.contains("of module Lake.Util.Casing does not exist"), "{missing:?}");
+    assert_eq!(run_in(&other, &leap, &["env", "lean", "Same.lean"]), missing);
+    // Lean's own files are Lean's own, as links and as copies.
+    for is_link in [true, false] {
+        for name in ["Name", "Cli"] {
+            for file in fs::read_dir(own.join("Lake/Util")).unwrap().map(|file| file.unwrap().path()).filter(|file| file.file_name().unwrap().to_str().unwrap().split('.').next() == Some(name)) {
+                let link = other.join(".lake/build/lib/lean/Lake/Util").join(file.file_name().unwrap());
+                let _ = fs::remove_file(&link);
+                if is_link { std::os::unix::fs::symlink(file, link).unwrap(); } else { fs::copy(file, link).unwrap(); }
+            }
+        }
+        fs::write(other.join("Same.lean"), "module\npublic import Lake.Util.Cli\n#check Lake.ArgList\n").unwrap();
+        let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, &["env", "lean", "Same.lean"]));
+        assert_eq!(ours, theirs, "{is_link}");
+    }
+    fs::remove_dir_all(other.join(".lake/build/lib/lean")).unwrap();
+    // Each root of the toolchain's set is one of Lean's own. leap's meta layer is not.
+    let modules = fs::read_to_string(toolchain_set().join("modules.txt")).unwrap();
+    let mut roots = std::collections::BTreeMap::new();
+    for module in modules.lines().map(|line| line.split(' ').next().unwrap()) { roots.entry(module.split('.').next().unwrap()).or_insert(module); }
+    roots.remove("LeapMeta");
+    let lib = other.join(".lake/build/lib/lean");
+    for (root, module) in &roots {
+        fs::create_dir_all(lib.join(root)).unwrap();
+        fs::write(other.join("Root.lean"), format!("prelude\nimport {module}\n")).unwrap();
+        let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, &["env", "lean", "Root.lean"]));
+        assert!(theirs.0 == Some(1) && theirs.1.contains(&format!("of module {module} does not exist")), "{theirs:?}");
+        assert_eq!(ours, theirs, "{module}");
+        fs::remove_dir(lib.join(root)).unwrap();
+    }
     // Over leap's builds after stock's.
     built(&leap);
     for ((args, _), (ours, theirs)) in cases.iter().zip(ran(&leap).iter().zip(&theirs)) { assert_eq!(ours, theirs, "{args:?}"); }

@@ -3641,8 +3641,7 @@ fn run_leap_lean(
 /// The roots of Lean's own modules, of the toolchain's set `base`, that `lean` looks for in another directory: one before the toolchain's on
 /// the search path has something of them. `lake_env` is what `lake env` changes in the environment.
 fn elsewhere_of_lean(base: &Path, lake_env: &[(String, Option<String>)]) -> Option<crate::build::found::Elsewhere> {
-    let own = || load_manifest(base).names().map(str::to_owned).collect();
-    crate::build::found::Elsewhere::new(olean_search_path(Some(lake_env), None), |_| &[], &toolchain_libs(), own)
+    crate::build::found::Elsewhere::new(olean_search_path(Some(lake_env), None), |_| &[], &toolchain_libs(), load_manifest(base).names())
 }
 
 /// The error of `lean` for the imports `imports` of a file when it misses one of Lean's own modules, of the toolchain's set `base`, that
@@ -9327,18 +9326,25 @@ impl Workspace {
         let mut hidden = found.hidden_of_toolchain(&toolchain, &toolchain_libs());
         let elsewhere = hidden.elsewhere.take();
         let edges = found::edges(imports);
+        let of_set: rustc_hash::FxHashMap<&str, &crate::artifact::Header> = set.iter().filter(|_| elsewhere.is_some()).flat_map(|set| &set.modules)
+            .map(|m| (m.header.module.as_str(), &m.header)).collect();
         // `lean`'s import, as far as it is known what the project's modules import: also those of `planned`.
         let walk = |planned: &rustc_hash::FxHashMap<String, Module>| elsewhere.as_ref().map(|elsewhere| elsewhere.walk(&toolchain, level, edges.clone(), |module| {
-            if found.has(module) { return set.as_ref()?.modules.iter().find(|m| m.header.module == module).map(|m| found::edges_of(&m.header)); }
+            if found.has(module) { return of_set.get(module).map(|header| found::edges_of(header)); }
             if let Some(root) = found.waiting().iter().find(|root| root.module == module) { return root.planned.as_ref().map(|m| found::edges(&m.imports)); }
             if let Some(olean) = found.stock(module).filter(|olean| is_stock_build(olean)) {
-                return crate::elab::lean_meta::stock_header(&olean).ok().map(|(_, imports)| found::edges(&imports));
+                return crate::elab::lean_meta::stock_header_or_untraced(&olean).ok().map(|(_, imports)| found::edges(&imports));
             }
             planned.get(module).map(|m| found::edges(&m.imports))
         }));
+        let error = |broken| elsewhere.as_ref()?.message(broken, |module| module);
         // What a file needs of Lean's modules depends on how it imports them.
-        if let Some(Ok(reached)) = walk(&Default::default()) { for module in &reached { hidden.modules.remove(module.as_str()); } }
-        let misses = |planned: &rustc_hash::FxHashMap<String, Module>| elsewhere.as_ref()?.message(walk(planned)?.err()?, |module| module);
+        match walk(&Default::default()) {
+            Some(Ok(reached)) => for module in &reached { hidden.modules.remove(module.as_str()); },
+            Some(Err(broken)) => if let Some(message) = error(broken) { return Err(NoBuilds::Own(message)); },
+            None => {}
+        }
+        let misses = |planned: &rustc_hash::FxHashMap<String, Module>| error(walk(planned)?.err()?);
         let imports: Vec<String> = imports.iter().map(|i| i.module.clone()).filter(|m| !below.contains(m.as_str()) || hidden.modules.contains(m.as_str())).collect();
         let Chosen { of_leap, mut others, stock, natives, is_undeclared } = self.choose_builds(&imports, is_run, &packages, set.as_ref(), &found, &hidden.modules, &misses, cfg)?;
         // The part of the workspace's set, over which the others are.
@@ -15024,7 +15030,7 @@ fn lsp_project(
     let libs = toolchain_libs();
     let toolchain = valid_set_modules(base).unwrap_or_default();
     let of_projects = !imports.iter().all(|m| toolchain.contains(m));
-    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs) { return alone(own); }
+    if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs, &toolchain) { return alone(own); }
     // Where a project has its modules needs no plan of them: one that doesn't concern the file can be broken.
     let mut open = |dir: &Path| {
         let ws = lsp_open_workspace(dir, base)?;
