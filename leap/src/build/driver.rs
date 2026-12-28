@@ -102,6 +102,13 @@ fn publish_messages(out: &std::path::Path, top: &std::path::Path, module: &str, 
     if top != out { write_messages(&top.join(file), messages); }
 }
 
+fn publish_json_messages(out: &std::path::Path, top: &std::path::Path, module: &str, messages: &str) {
+    if messages.is_empty() { return; }
+    let file = format!("{module}.messages.json");
+    write_messages(&out.join(&file), messages);
+    if top != out { write_messages(&top.join(file), messages); }
+}
+
 /// The stages of a module's build, with their user instructions.
 #[derive(Default)]
 pub(super) struct Stages {
@@ -292,11 +299,25 @@ fn lookup_check_only_hit(
     inputs: Option<&str>,
     reject_stand_in: bool,
     pref: Option<&crate::artifact::Hash>,
+    file_name_override: bool,
+    json_messages: bool,
 ) -> Option<String> {
+    if file_name_override {
+        return None;
+    }
     if let Some(messages) = cache.lookup_check_only(key, source, workspace, inputs) {
+        // Under `--json`, a cached entry with no messages has empty JSON output and hits the cache;
+        // one with messages needs elaboration so `SerialMessage` metadata (`kind`, `caption`,
+        // `keepFullRange`) is exact.
+        if json_messages && !messages.is_empty() {
+            return None;
+        }
         return Some(messages);
     }
     let entry = cache.lookup_in_prefer(key, source, workspace, leap_only, pref, inputs)?;
+    if json_messages && !entry.messages.is_empty() {
+        return None;
+    }
     if !super::executable::accepts(m, &entry.artifact) { return None; }
     if reject_stand_in && super::user_cache::stand_in(cache, &entry) { return None; }
     Some(entry.messages)
@@ -317,9 +338,9 @@ fn build_with(
         Option<(super::plan::Plan, super::plan::RunPlanMeta)>,
     )>,
 ) -> Option<i32> {
-    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, no_user_cache, dynlibs, check_only } = targets;
-    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, no_user_cache, check_only) =
-        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *no_user_cache, *check_only);
+    let super::Targets { only, parser_bootstrap, lake_workspace, toolchain, header_references, startup_only, run_main, app_path, lean_file, file_name, json_messages, no_user_cache, dynlibs, check_only } = targets;
+    let (only, parser_bootstrap, lake_workspace, toolchain, header_references, run_main, app_path, file_name, json_messages, no_user_cache, check_only) =
+        (only.as_slice(), *parser_bootstrap, *lake_workspace, *toolchain, *header_references, *run_main, *app_path, *file_name, *json_messages, *no_user_cache, *check_only);
     let check_only = check_only
         && matches!(inputs, super::Inputs::Plan { .. })
         && !toolchain
@@ -517,6 +538,7 @@ fn build_with(
             let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
             let reject_stand_in = native_keys.get(m).is_some_and(|n| n.is_unverified()) && layout.oleans[k].is_none();
             let pref = (!reject_stand_in).then(|| preferred_stand_ins.get(m)).flatten();
+            let is_only_target = only.first().is_some_and(|t| t == m);
             let hit_messages = lookup_check_only_hit(
                 cache_ref,
                 &key,
@@ -527,6 +549,8 @@ fn build_with(
                 inputs,
                 reject_stand_in,
                 pref,
+                file_name.is_some() && is_only_target,
+                json_messages.is_some() && is_only_target,
             );
             if let Some(messages) = hit_messages {
                 let line = json!({
@@ -1565,8 +1589,12 @@ fn build_with(
             Status::Failed { stage: "stand-in", command: None, line: None, kind: None, reason: "a probe's import without source: stock's".into() }
         } else {
             let settings = settings.remove(m);
+            let is_only_target = only.first().is_some_and(|t| t == m);
+            let display_name = file_name.filter(|_| is_only_target);
+            let json_file = json_messages.filter(|_| is_only_target);
+            let mod_cache = if display_name.is_some() { None } else { cache.as_ref() };
             // The module's module key and key in the user's cache, and the cache's artifact of it.
-            let module_key = cache.as_ref().map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(|n| n.key.as_str())));
+            let module_key = mod_cache.map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(|n| n.key.as_str())));
             // When any direct import is restored on a kernel-equivalent baseline substitute (`V_0` for `V_1`), `key`
             // names the baseline closure rather than the present imports, so entries marked `no_interface` (dynamic
             // `Lean.importModules`) must not reuse an exact-key hit over that baseline.
@@ -1580,19 +1608,31 @@ fn build_with(
                 && only.iter().any(|t| t == m)
                 && !(full_deps..layout.names.len()).any(|j| j != k && layout.imports[j].iter().any(|&(imp, _)| imp == k));
             let check_only_hit = if module_check_only
-                && let (Some(cache), Some(key)) = (&cache, &key)
+                && let (Some(cache), Some(key)) = (mod_cache, &key)
             {
                 let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
                 let reject_stand_in = native_keys.get(m).is_some_and(|n| n.is_unverified()) && layout.oleans[k].is_none();
                 let pref = (!reject_stand_in).then(|| preferred_stand_ins.get(m)).flatten();
-                lookup_check_only_hit(cache, key, m, &layout.files[k], &workspace, leap_only, inputs, reject_stand_in, pref)
+                lookup_check_only_hit(
+                    cache,
+                    key,
+                    m,
+                    &layout.files[k],
+                    &workspace,
+                    leap_only,
+                    inputs,
+                    reject_stand_in,
+                    pref,
+                    display_name.is_some(),
+                    json_file.is_some(),
+                )
             } else {
                 None
             };
             let hit = if check_only_hit.is_some() {
                 None
             } else {
-                cache.as_ref().and_then(|cache| {
+                mod_cache.and_then(|cache| {
                     let reject_stand_in = native_keys.get(m).is_some_and(|k| k.is_unverified())
                         && layout.oleans[k].is_none();
                     let pref = (!reject_stand_in)
@@ -1601,6 +1641,12 @@ fn build_with(
                     let inputs = native_keys.get(m).and_then(|n| n.inputs.as_deref());
                     let try_key = |lookup_key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
                         let entry = cache.lookup_in_prefer(lookup_key, &layout.files[k], &workspace, leap_only, pref, inputs)?;
+                        // Under `--json`, a cached entry with no messages has empty JSON output and hits the cache;
+                        // one with messages needs elaboration so `SerialMessage` metadata (`kind`, `caption`,
+                        // `keepFullRange`) is exact.
+                        if json_file.is_some() && !entry.messages.is_empty() {
+                            return None;
+                        }
                         // Under `--olean-only`, never serve a cached stock `.olean` stand-in for a module with unverified
                         // native libraries once stock Lake no longer considers that `.olean` up to date (e.g. after a C edit).
                         if !super::executable::accepts(m, &entry.artifact) { return None; }
@@ -1627,7 +1673,7 @@ fn build_with(
                     recovery.enter(m, Phase::Restore);
                     let res = super::checkpoint::restore_artifact_from_cache_with_repack(
                         &mut cx,
-                        cache.as_ref().expect("user cache").store(),
+                        mod_cache.expect("user cache").store(),
                         k,
                         m,
                         &entry.artifact,
@@ -1636,7 +1682,7 @@ fn build_with(
                     recovery.leave();
                     let (_, repacked) = res?;
                     if let (Some(new_hash), Some(cache), Some(module), Some(exact), Some(ik)) =
-                        (repacked, &cache, &module_key, &key, &iface_key)
+                        (repacked, mod_cache, &module_key, &key, &iface_key)
                     {
                         cache.record_repacked(module, exact, ik, &entry.artifact, &new_hash, &layout.files[k], &workspace, &cx.artifacts.dir, leap_only);
                     }
@@ -1776,7 +1822,7 @@ fn build_with(
                 recovery.enter(m, Phase::Build);
                 // Messages Lean code logged outside a module's commands are not the module's.
                 drop(cx.e.take_module_messages());
-                if cache.is_some() && !dynlib_target { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
+                if mod_cache.is_some() && !dynlib_target { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
                 let drop_export_after_start = !recovery::in_lane()
                     && run_main.is_none()
                     && (in_process_single || stripe.is_none() || lane.is_none())
@@ -1787,18 +1833,22 @@ fn build_with(
                     && run_main.is_none()
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
-                let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, module_check_only, &mut stages);
-                let mut reads = if cache.is_some() && !dynlib_target { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
+                let s = module(&mut cx, &layout.files[k], display_name, m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, module_check_only, &mut stages);
+                let mut reads = if mod_cache.is_some() && !dynlib_target { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 // Built in place of stock's file, which was not usable: another there may be.
                 if settings.as_deref().is_some_and(super::plan::is_as_is) { reads = None; }
                 if !(forget_lane_state && matches!(s, Status::Built { .. })) {
                     cx.e.leave_local_simp_scope(0);
                 }
                 // The module's messages (`M.messages`, `line:column: severity: text`), as Lean's build prints them.
-                let msgs = cx.e.take_module_messages();
+                let (msgs, json_msgs) = cx.e.take_module_messages_with_json(json_file);
                 let messages = if msgs.is_empty() { String::new() } else { msgs.join("\n") + "\n" };
                 publish_messages(&cx.out, top_out, m, &messages);
-                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (&cache, &module_key, &key, &reads, &s) {
+                if let Some(jmsgs) = json_msgs && !jmsgs.is_empty() {
+                    let jtext = jmsgs.join("\n") + "\n";
+                    publish_json_messages(&cx.out, top_out, m, &jtext);
+                }
+                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (mod_cache, &module_key, &key, &reads, &s) {
                     // A module it imported dynamically outside its imports is one of the set's: no other is loaded. The
                     // toolchain's are in every key.
                     let toolchain_end = set.layers.map_or(set_hashes.len(), |l| l.toolchain).min(layout.deps);
@@ -4242,7 +4292,7 @@ pub(super) fn enter_module_lean_meta(cx: &Cx) {
 /// Build module `m` of the project: its header, then each command parsed with the parser state the commands
 /// before it left, elaborated, and its constants checked; then its output written and compared with stock's.
 #[allow(clippy::too_many_arguments)]
-fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, check_only: bool, stages: &mut Stages) -> Status {
+fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, check_only: bool, stages: &mut Stages) -> Status {
     use crate::parse::module::Frontend;
     use crate::parse::parsers::Src;
     let mut mod_phase = crate::instr::raw();
@@ -4282,10 +4332,11 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     cx.e.file_text = fe.file.src.clone();
     (*cx.e.file_lines).clone_from(&fe.file.lines);
     let e = &mut cx.e;
+    let display = display_name.map(std::borrow::Cow::Borrowed).unwrap_or_else(|| file.to_string_lossy());
     // Lean.Language.parseHeader stops at a malformed header before processing
     // imports or commands. Retain the file map for the parser's diagnostics.
     if !fe.file.errors.is_empty() {
-        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(e, &file.to_string_lossy(), &text) {
+        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(e, &display, &text) {
             return Status::Failed { stage: "parse", command: None, line: None, kind: None, reason };
         }
         for (pos, end, msg) in std::mem::take(&mut fe.file.errors) {
@@ -4304,7 +4355,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     // have no commands to elaborate: prepare header options without building the environment or running
     // imported initializers in the parent, so both happen once inside the forked program process.
     if defer_program_inits && cx.reference.is_none() && fe.file.pos as usize >= text.len() {
-        if let Err(reason) = crate::elab::lean_meta::prepare_program_module(&mut cx.e, &file.to_string_lossy(), &text, settings) {
+        if let Err(reason) = crate::elab::lean_meta::prepare_program_module(&mut cx.e, &display, &text, settings) {
             return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
         }
         return Status::Built { compared: None };
@@ -4334,7 +4385,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     // Lean's frontend stops at a header whose parse logged errors: they are the module's messages, and neither its
     // imports nor its commands are processed. The messages are positioned in the file without importing anything.
     if !fe.file.errors.is_empty() {
-        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(&mut cx.e, &file.to_string_lossy(), &text) {
+        if let Err(reason) = crate::elab::lean_meta::diagnostic_file(&mut cx.e, &display, &text) {
             drain_pending_begin(cx);
             return Status::Failed { stage: "parse", command: None, line: None, kind: None, reason };
         }
@@ -4354,7 +4405,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         drain_pending_begin(cx);
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }
-    if let Err(reason) = crate::elab::lean_meta::begin_module(&mut cx.e, &file.to_string_lossy(), &text, settings) {
+    if let Err(reason) = crate::elab::lean_meta::begin_module(&mut cx.e, &display, &text, settings) {
         drain_pending_begin(cx);
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }
