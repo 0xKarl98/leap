@@ -3692,8 +3692,8 @@ mod tests {
             f.out
         };
 
-        // 1. Heap Case arm (objs = 2) -> `dec_ref_known` inlines 2 field loads + `lean_free_object`;
-        //    Default arm -> plain `lean_dec_ref` with no `lean_free_object`.
+        // 1. Multi-arm scoping: two heap arms with different counts (2 and 3) plus a scalar arm,
+        //    each decrementing the scrutinee (`Dec(0, 1, false)`).
         let code_case = Code {
             params: vec![0, 1],
             nvars: 3,
@@ -3714,7 +3714,15 @@ mod tests {
                             },
                         ),
                         (
-                            None,
+                            Some(1),
+                            Some(3),
+                            Block {
+                                instrs: vec![Instr::Dec(0, 1, false)],
+                                term: Box::new(Term::Ret(Arg::Var(1))),
+                            },
+                        ),
+                        (
+                            Some(2),
                             None,
                             Block {
                                 instrs: vec![Instr::Dec(0, 1, false)],
@@ -3726,9 +3734,136 @@ mod tests {
             },
         };
         let ir_case = make_fun(&mut m, &code_case);
-        assert_eq!(ir_case.matches("call void @lean_free_object").count(), 1, "{ir_case}");
-        assert_eq!(ir_case.matches("call void @lean_dec(ptr ").count(), 2, "{ir_case}");
+        assert_eq!(ir_case.matches("call void @lean_free_object").count(), 2, "{ir_case}");
+        assert_eq!(ir_case.matches("call void @lean_dec(ptr ").count(), 5, "{ir_case}");
+        // Two `dec_ref_known` fallbacks plus one plain `lean_dec_ref` in the scalar arm.
+        assert_eq!(ir_case.matches("call void @lean_dec_ref(ptr ").count(), 3, "{ir_case}");
         assert!(ir_case.contains(r#"call void @llvm.assume(i1 true) [ "align"(ptr "#), "{ir_case}");
+
+        // 1b. Join-point scoping: a `Dec` in a join-point body jumped to from a heap arm must
+        //     not inherit the arm's known object count and must emit plain `lean_dec_ref`.
+        let code_jp = Code {
+            params: vec![0, 1],
+            nvars: 3,
+            jps: vec![JoinPoint {
+                params: Vec::new(),
+                body: Block {
+                    instrs: vec![Instr::Dec(0, 1, false)],
+                    term: Box::new(Term::Ret(Arg::Var(1))),
+                },
+            }],
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Case(
+                    Obj::<lean_rt::views::Name>::anonymous_impl(),
+                    0,
+                    Ty::Object,
+                    vec![
+                        (
+                            Some(0),
+                            Some(2),
+                            Block {
+                                instrs: Vec::new(),
+                                term: Box::new(Term::Jmp(0, Vec::new())),
+                            },
+                        ),
+                        (
+                            None,
+                            None,
+                            Block {
+                                instrs: Vec::new(),
+                                term: Box::new(Term::Ret(Arg::Var(1))),
+                            },
+                        ),
+                    ],
+                )),
+            },
+        };
+        let mut f_jp = ExeFun {
+            m: &mut m,
+            me_name: &me,
+            callees: &callees,
+            code: &code_jp,
+            var_is_ptr: vec![true; code_jp.nvars as usize],
+            known_ctor_objs: vec![None; code_jp.nvars as usize],
+            nparams: 2,
+            ret_ty: Ty::Object,
+            out: String::from("start:\n"),
+            cur_block: String::from("start"),
+            tmp: 0,
+            label: 0,
+            buf: 0,
+            wide_tail: false,
+        };
+        f_jp.emit_block(&code_jp.body);
+        for (j, jp) in code_jp.jps.iter().enumerate() {
+            f_jp.known_ctor_objs.fill(None);
+            f_jp.begin(&format!("jp{j}"));
+            f_jp.emit_block(&jp.body);
+        }
+        let jp_ir = f_jp.out.split("jp0:\n").nth(1).expect("jp0 label");
+        assert_eq!(jp_ir.matches("call void @lean_free_object").count(), 0, "{jp_ir}");
+        assert_eq!(jp_ir.matches("call void @lean_dec_ref(ptr ").count(), 1, "{jp_ir}");
+
+        // 1c. Nested `Case` scoping: an inner arm that rebinds the scrutinee's count (to 4) must
+        //     restore the outer arm's count (2) for sibling arms inside the outer arm.
+        let code_nested = Code {
+            params: vec![0, 1],
+            nvars: 3,
+            jps: Vec::new(),
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Case(
+                    Obj::<lean_rt::views::Name>::anonymous_impl(),
+                    0,
+                    Ty::Object,
+                    vec![
+                        (
+                            Some(0),
+                            Some(2),
+                            Block {
+                                instrs: Vec::new(),
+                                term: Box::new(Term::Case(
+                                    Obj::<lean_rt::views::Name>::anonymous_impl(),
+                                    0,
+                                    Ty::Object,
+                                    vec![
+                                        (
+                                            Some(0),
+                                            Some(4),
+                                            Block {
+                                                instrs: vec![Instr::Dec(0, 1, false)],
+                                                term: Box::new(Term::Ret(Arg::Var(1))),
+                                            },
+                                        ),
+                                        (
+                                            None,
+                                            None,
+                                            Block {
+                                                instrs: vec![Instr::Dec(0, 1, false)],
+                                                term: Box::new(Term::Ret(Arg::Var(1))),
+                                            },
+                                        ),
+                                    ],
+                                )),
+                            },
+                        ),
+                        (
+                            None,
+                            None,
+                            Block {
+                                instrs: Vec::new(),
+                                term: Box::new(Term::Ret(Arg::Var(1))),
+                            },
+                        ),
+                    ],
+                )),
+            },
+        };
+        let ir_nested = make_fun(&mut m, &code_nested);
+        assert_eq!(ir_nested.matches("call void @lean_free_object").count(), 2, "{ir_nested}");
+        // Inner arm 0 decrements 4 fields; inner default restores outer arm's 2 fields (4 + 2 = 6).
+        assert_eq!(ir_nested.matches("call void @lean_dec(ptr ").count(), 6, "{ir_nested}");
 
         // 2. Heap Ctor followed by `Dec(y, 1, false)` uses `dec_ref_known`, while `Reset` clears it,
         //    and `check=true` or `cnt=2` never uses `dec_ref_known`.
