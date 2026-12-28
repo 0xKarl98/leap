@@ -23,7 +23,6 @@ use std::fs::File;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How many entries a workspace keeps: the most recently used.
 const KEEP: usize = 8;
@@ -3046,6 +3045,7 @@ pub(crate) fn merge_with_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     /// A directory of its own for test `name`, removed when dropped.
     struct Dir(PathBuf);

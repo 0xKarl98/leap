@@ -20,7 +20,7 @@ use lean_rt::prims::io::ObservedRead;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock, atomic::{AtomicU64, Ordering}};
+use std::sync::{Mutex, RwLock};
 
 const STAMP_MAGIC: &[u8; 8] = b"LFSC0003";
 const STAMP_ENTRY_BYTES: usize = 128;
