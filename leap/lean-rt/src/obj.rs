@@ -1300,7 +1300,8 @@ impl Obj {
     /// A string object for `s`.
     #[inline(always)]
     pub fn string(s: &str) -> Obj {
-        Obj(alloc_string_cap(s.as_bytes(), s.len() + 1, s.chars().count()), std::marker::PhantomData)
+        let chars = if s.is_ascii() { s.len() } else { s.chars().count() };
+        Obj(alloc_string_cap(s.as_bytes(), s.len() + 1, chars), std::marker::PhantomData)
     }
     /// A big-number object (`MPZ`) holding `v`.
     #[inline(always)]
@@ -5092,9 +5093,9 @@ impl Obj<crate::view::Str> {
         out
     }
 
-    /// Build a Lean string from a known-ASCII byte slice without re-counting Unicode scalar values.
+    /// Build a Lean string from an ASCII byte slice without re-counting Unicode scalar values.
     pub fn string_of_ascii(bytes: &[u8]) -> Self {
-        debug_assert!(bytes.is_ascii());
+        assert!(bytes.is_ascii(), "string_of_ascii requires ASCII bytes");
         assert!(bytes.len() < isize::MAX as usize - std::mem::size_of::<StringHeader>());
         Obj(alloc_string_cap(bytes, bytes.len() + 1, bytes.len()), std::marker::PhantomData)
     }

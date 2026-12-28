@@ -2623,6 +2623,13 @@ pub fn run_interruptible_process<H: Host>(
     if crate::tasks::event_callback_epoch(rt).is_some() {
         return Ok(InterruptibleOutcome::Fallback);
     }
+    {
+        let cfg = spawn_args.borrow().field(0);
+        let modes = [0, 1, 2].map(|k| stdio(cfg.scalar_field::<u8>(0, k)));
+        if modes != [leap_sys::process::Stdio::Null, leap_sys::process::Stdio::Piped, leap_sys::process::Stdio::Piped] {
+            return Ok(InterruptibleOutcome::Fallback);
+        }
+    }
     let spawned = spawn_inner(rt, spawn_args)?;
     if spawned.borrow().obj_tag() != 0 {
         return Ok(InterruptibleOutcome::SpawnFailed);
@@ -2631,10 +2638,20 @@ pub fn run_interruptible_process<H: Host>(
     let child_ref = child_obj.borrow();
     let p = process(child_ref);
     let Some((out_fp, out_cap)) = pipe_stream_and_cap(child_ref.field(1)) else {
-        return Ok(InterruptibleOutcome::Fallback);
+        let _ = p.child.kill(false);
+        let c = p.child.clone();
+        if let Ok(exit) = crate::tasks::blocking(rt, move || c.wait())? {
+            let _ = reaped(rt, p, exit);
+        }
+        return Ok(InterruptibleOutcome::IoError(io_error(libc::EIO, None)));
     };
     let Some((err_fp, err_cap)) = pipe_stream_and_cap(child_ref.field(2)) else {
-        return Ok(InterruptibleOutcome::Fallback);
+        let _ = p.child.kill(false);
+        let c = p.child.clone();
+        if let Ok(exit) = crate::tasks::blocking(rt, move || c.wait())? {
+            let _ = reaped(rt, p, exit);
+        }
+        return Ok(InterruptibleOutcome::IoError(io_error(libc::EIO, None)));
     };
     let out_handle = std::thread::spawn(move || drain_pipe_to_end(out_fp, out_cap));
     let err_handle = std::thread::spawn(move || drain_pipe_to_end(err_fp, err_cap));

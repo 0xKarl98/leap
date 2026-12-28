@@ -2461,21 +2461,25 @@ impl FlatProof {
     }
 }
 
-/// Check `Lean.isTracingEnabledFor` for `Meta.Tactic.sat` directly in `Core.Context.options`.
+/// Check whether `LratCert.load`'s `withTraceNode` / `trace[Meta.Tactic.sat]` would record anything.
 fn sat_trace_enabled(opts: Ref<'_, lean_rt::views::Options>) -> bool {
     if !opts.has_trace() {
         return false;
     }
     thread_local! {
-        static SAT_TRACE_KEYS: [Obj<lean_rt::views::Name>; 4] = {
+        static SAT_TRACE_KEYS: ([Obj<lean_rt::views::Name>; 4], Obj<lean_rt::views::Name>) = {
             let n0 = Obj::<lean_rt::views::Name>::of_str("trace");
             let n1 = Obj::<lean_rt::views::Name>::str(n0.borrow().to_owned(), Obj::string_of("Meta"));
             let n2 = Obj::<lean_rt::views::Name>::str(n1.borrow().to_owned(), Obj::string_of("Tactic"));
             let n3 = Obj::<lean_rt::views::Name>::str(n2.borrow().to_owned(), Obj::string_of("sat"));
-            [n3, n2, n1, n0]
+            let prof = Obj::<lean_rt::views::Name>::str(n0.borrow().to_owned(), Obj::string_of("profiler"));
+            ([n3, n2, n1, n0], prof)
         };
     }
-    SAT_TRACE_KEYS.with(|keys| {
+    SAT_TRACE_KEYS.with(|(keys, prof)| {
+        if super::options::bool_in(opts, prof.borrow(), false) {
+            return true;
+        }
         for key in keys {
             if super::options::bool_in(opts, key.borrow(), false) {
                 return true;
