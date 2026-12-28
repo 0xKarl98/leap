@@ -234,7 +234,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Fast path for a positive decimal integer (`<= 18` digits, fits in `u64`) followed immediately
+    /// Fast path for a positive decimal integer (`<= 17` digits, fits in `u64`) followed immediately
     /// by `' '`. Leaves `self.pos` unchanged and returns `None` on anything else so the exact slow
     /// path handles big integers, zero terminators, and parse errors identically to stock Lean.
     #[inline(always)]
@@ -269,7 +269,7 @@ impl Parser<'_> {
         None
     }
 
-    /// Fast path for a signed nonzero decimal literal (`<= 9` digits, always fits in a small `i32`
+    /// Fast path for a signed nonzero decimal literal (`<= 8` digits, always fits in a small `i32`
     /// `Int`) followed immediately by `' '`. Leaves `self.pos` unchanged on any fallback case.
     #[inline(always)]
     fn fast_lit_space(&mut self) -> Option<Obj<Any>> {
@@ -1654,6 +1654,10 @@ mod tests {
         assert_eq!(parse(b"1 00 0\n").err().as_deref(), Some("offset 3: expected: '32'"));
         assert_eq!(parse(b"1 -0 0\n").err().as_deref(), Some("offset 2: expected: '48'"));
         assert_eq!(parse(b"1 0 00\n").err().as_deref(), Some("offset 5: expected byte 13, got 48"));
+        // Binary varint with a zero continuation byte must be declined by FlatProof and rejected by Parser.
+        let bad_bin = [b'a', 0x82, 0x00, 0x00, 0x00];
+        assert!(FlatProof::parse(&bad_bin).is_none());
+        assert_eq!(parse(&bad_bin).err().as_deref(), Some("offset 3: Invalid zero byte in literal"));
     }
 
     #[test]
