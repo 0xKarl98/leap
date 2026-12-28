@@ -9727,15 +9727,19 @@ fn a_librarys_plugins_run_as_with_lake() {
             let name = l.split_once("Built ").or_else(|| l.split_once("Building "))?.1.split(' ').next()?;
             (!name.contains(':') && name.chars().next().is_some_and(char::is_uppercase)).then(|| name.to_owned())
         }).collect();
-        // Lake can build a module of a plugin twice at once, for the plugin and for an import.
         built.sort();
-        built.dedup();
         (out.status.success(), messages, built, text)
     };
     let same = |what: &str, args: &[&str]| {
         let mut leap_args = args.to_vec();
-        if args[0] == "build" { leap_args.insert(1, "--no-olean"); }
-        let (l, s) = (run(&ours, &leap_args), run(&theirs, args));
+        if args[0] == "build" {
+            leap_args.insert(1, "--no-olean");
+            // Lake 4.37 builds a plugin of several libraries more than once at the same time, which can fail.
+            let (built, .., text) = run(&theirs, &["build", "Words:shared", "+ModPlugin:dynlib", "DepPlugin:shared"]);
+            assert!(built, "{what}: {text}");
+        }
+        let (mut l, s) = (run(&ours, &leap_args), run(&theirs, args));
+        l.2.retain(|m| !m.contains("Plugin") && !m.starts_with("Words"));
         assert_eq!((l.0, &l.1), (s.0, &s.1), "{what}:\n{}\n{}", l.3, s.3);
         assert!(!l.1.is_empty() || l.0, "{what}: {}", l.3);
         if args[0] == "build" { assert_eq!(l.2, s.2, "{what}:\n{}\n{}", l.3, s.3); }
