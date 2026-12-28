@@ -128,6 +128,16 @@ open ScopedTokenEscape in
   let exprFmt ← PrettyPrinter.ppExpr (← getConstInfo ``Nat.add_assoc).type
   IO.println s!"scoped_tok|inside={inside.pretty}|expr={exprFmt.pretty}"
 
+open ScopedTokenEscape in
+#eval show Elab.Command.CommandElabM Unit from do
+  let idScoped : TSyntax `term := ⟨mkIdent `myScopedPpTok⟩
+  let idFwd : TSyntax `term := ⟨mkIdent `myForwardedPpTok⟩
+  let before ← Elab.Command.liftCoreM <| PrettyPrinter.ppTerm idFwd
+  Elab.Command.elabCommand (← `(command| local notation "myForwardedPpTok" => Nat.zero))
+  let afterFwd ← Elab.Command.liftCoreM <| PrettyPrinter.ppTerm idFwd
+  let afterScoped ← Elab.Command.liftCoreM <| PrettyPrinter.ppTerm idScoped
+  IO.println s!"scoped_fwd|before={before.pretty}|after={afterFwd.pretty}|scoped={afterScoped.pretty}"
+
 -- Verify `ppExprWithInfos` preserves deep `SubExpr.Pos` tags (> 2^32) identically to stock.
 private def deepNestedType (depth : Nat) : Expr :=
   match depth with
