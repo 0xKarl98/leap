@@ -1031,22 +1031,25 @@ pub fn shares_vm(pid: u32, parent: u32) -> io::Result<bool> {
     }
 }
 
-/// Set an environment variable when no concurrent worker threads are running.
-pub fn set_env_var(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
-    assert_no_extra_threads("updating environment variables");
+fn modify_env_var(what: &str, key: &OsStr, value: Option<&OsStr>) {
+    assert_no_extra_threads(what);
     // SAFETY: verified no concurrent worker threads exist (at most the parked main thread in `stack::run`).
     unsafe {
-        std::env::set_var(key, value);
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
     }
+}
+
+/// Set an environment variable when no concurrent worker threads are running.
+pub fn set_env_var(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
+    modify_env_var("updating environment variables", key.as_ref(), Some(value.as_ref()));
 }
 
 /// Remove an environment variable when no concurrent worker threads are running.
 pub fn remove_env_var(key: impl AsRef<OsStr>) {
-    assert_no_extra_threads("removing environment variables");
-    // SAFETY: verified no concurrent worker threads exist (at most the parked main thread in `stack::run`).
-    unsafe {
-        std::env::remove_var(key);
-    }
+    modify_env_var("removing environment variables", key.as_ref(), None);
 }
 
 /// The resolver can be waiting for a batch of concurrent checkouts. Each has
