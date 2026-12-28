@@ -568,7 +568,7 @@ pub(crate) struct Store {
     /// signatures or native decisions.
     pub(crate) speculative: bool,
     /// Peak capacity of discarded passes, charged at job completion.
-    first_pass: usize,
+    discarded_peak: usize,
     /// Support belongs to one declaration, including its native retries.
     wide: Option<Box<WideReads>>,
     /// Live allocation and the high-water mark over this job.
@@ -664,7 +664,7 @@ impl Default for Store {
             complete_envs: Default::default(),
             sparse_bytes: 0,
             speculative: false,
-            first_pass: 0,
+            discarded_peak: 0,
             wide: None,
             support: wide::Usage::default(),
             lists: Default::default(),
@@ -720,8 +720,8 @@ impl Default for Store {
 
 impl Store {
     pub(crate) fn finish_job_size(&mut self) -> usize {
-        let bytes = self.size().max(self.first_pass);
-        self.first_pass = 0;
+        let bytes = self.size().max(self.discarded_peak);
+        self.discarded_peak = 0;
         self.support = wide::Usage::default();
         bytes
     }
@@ -748,7 +748,7 @@ impl Store {
             complete_envs,
             sparse_bytes,
             speculative: _,
-            first_pass,
+            discarded_peak,
             wide,
             support,
             lists,
@@ -812,7 +812,7 @@ impl Store {
         sparse_keys.clear();
         complete_envs.clear();
         *sparse_bytes = 0;
-        *first_pass = 0;
+        *discarded_peak = 0;
         *wide = None;
         *support = wide::Usage::default();
         lists.clear();
@@ -901,8 +901,8 @@ impl Store {
         self.seed
     }
 
-    pub(crate) fn record_first_pass(&mut self, capacity: usize) {
-        self.first_pass = capacity;
+    pub(crate) fn record_discarded_peak(&mut self, capacity: usize) {
+        self.discarded_peak = capacity;
     }
 
     /// A fresh store holding `verdicts`, checked with the engine-known names `known`.
@@ -1022,7 +1022,7 @@ impl Store {
             complete_envs,
             sparse_bytes,
             speculative: _,
-            first_pass: _,
+            discarded_peak: _,
             wide: _,
             support,
             lists,
@@ -1167,7 +1167,7 @@ impl Store {
             complete_envs,
             sparse_bytes,
             speculative: _,
-            first_pass: _,
+            discarded_peak: _,
             wide: _,
             support,
             lists,
@@ -1489,8 +1489,7 @@ pub(crate) struct Engine<'a> {
     /// Remaining conversion and reduction steps of the current argument
     /// probe.
     probe: Option<u32>,
-    /// Whether the current probe ran out of steps inside a reduction, which
-    /// it then abandons with an error.
+    /// Whether the current probe abandoned reduction due to a cycle or its step limit.
     aborted: bool,
     /// The failure payload recorded by the most recent `Err(Fail)` return.
     failure: Option<Failure>,
@@ -7150,9 +7149,9 @@ impl<'a> Engine<'a> {
     }
 
     /// Compare the spines of two equally headed terms before deciding to
-    /// unfold them, each pair of arguments under its own step budget: true
-    /// only when every pair is decided equal. Inside a probe, the spines are
-    /// compared under the probe's remaining budget.
+    /// unfold them. Each pair gets a local step budget except for regular
+    /// definitions in the recovery pass. A surrounding probe's remaining
+    /// budget always applies. Only equality of every relevant pair suffices.
     fn probe_spines(&mut self, x: V, y: V) -> Result<bool> {
         if self.probe.is_some()
             || (matches!(self.spine_search, SpineSearch::Full) && self.view().delta_rank(self.context, x).0 == 1)
@@ -7269,9 +7268,8 @@ impl<'a> Engine<'a> {
         }
         // Equally headed definitions: compare the arguments first, as equal
         // arguments make equal applications. Arguments of the same structure
-        // are found without reducing them; regular definitions, which may be
-        // costly to unfold, then have their arguments compared in full, both
-        // under a budget.
+        // are found without reducing them. For the remaining pairs, the
+        // argument search decides whether to impose a local step bound.
         let same = self.same_head(x, y);
         let rank = self.view().delta_rank(self.context, x).0;
         let mut budget = PROBE_BUDGET;

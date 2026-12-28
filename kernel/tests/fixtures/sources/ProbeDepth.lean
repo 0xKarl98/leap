@@ -7,3 +7,7 @@ def offset (x : Nat) := x - 1400
 theorem depthControl (x y : Nat) :
     Nat.sub (offset x + y + 7 * 0) 107100 = Nat.sub (offset x + y) 107100 :=
   Eq.refl (Nat.sub (offset x + y) 107100)
+
+theorem depthControlSwapped (x y : Nat) :
+    Nat.sub (offset x + y) 107100 = Nat.sub (offset x + y + 7 * 0) 107100 :=
+  Eq.refl (Nat.sub (offset x + y + 7 * 0) 107100)

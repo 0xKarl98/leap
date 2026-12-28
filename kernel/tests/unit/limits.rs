@@ -127,13 +127,21 @@ mod tests {
 
     #[test]
     fn compare_arguments_before_reducing_deep_subtraction() {
+        static CANCELLED: AtomicBool = AtomicBool::new(true);
         let export = crate::fixtures::text!("tests/limits/probe-depth");
         std::thread::Builder::new().stack_size(crate::parse::STACK_BYTES).spawn(move || {
-            let input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
-            let (result, _) = with_limits(1_000_000_000, 6300, &UNSET, || {
-                input.read_and_check(export.as_bytes(), None)
-            });
-            result.unwrap();
+            let check = |beats, cancel| {
+                let input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
+                with_limits(beats, 6300, cancel, || input.read_and_check(export.as_bytes(), None).0)
+            };
+            // Unfolding hits the depth limit with the larger allowance and
+            // the heartbeat limit with the smaller one.
+            check(1_000_000_000, &UNSET).unwrap();
+            check(75_000, &UNSET).unwrap();
+            let timeout = check(1_000, &UNSET).unwrap_err();
+            assert!(matches!(timeout.exception(), KernelException::DeterministicTimeout), "{timeout:?}");
+            let interrupted = check(75_000, &CANCELLED).unwrap_err();
+            assert!(matches!(interrupted.exception(), KernelException::Interrupted), "{interrupted:?}");
         }).unwrap().join().unwrap();
     }
 }

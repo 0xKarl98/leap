@@ -74,7 +74,7 @@ pub(crate) fn check_declaration(
                 let frames = en.budget.frames_exhausted();
                 (t, store) = en.into_parts();
                 let Err(error) = r else { break Ok(()) };
-                if discarded.is_none() {
+                let next_refusal = if discarded.is_none() {
                     // A speculative check can reach a hard error on a discarded argument.
                     if !retry_limit(&error, frames)
                         && (!store.speculative || matches!(error.exception(), KernelException::Interrupted))
@@ -82,47 +82,35 @@ pub(crate) fn check_declaration(
                         break Err(error);
                     }
                     drop(error);
+                    None
                 } else if refusal.is_none() && exhausted && retry_limit(&error, frames) {
                     // Only resource diagnostics survive rewinding the term arena.
-                    refusal = Some(error);
+                    Some(error)
                 } else {
                     break Err(error);
-                }
-                exhausted = false;
-                discarded = Some(store.size().max(discarded.unwrap_or(0)));
-                let seed = store.into_seed();
-                t.rewind(base);
-                store = match seed {
-                    Some(seed) => Store::pooled(None, seed),
-                    None => Store::default(),
-                }.for_context(context);
-                if let Err(interrupted) = crate::limits::Budget::from(limits).check_cancel() {
+                };
+                let (clean, peak, poll) = rewind_pass(&mut t, base, store, context, limits, discarded);
+                store = clean;
+                discarded = Some(peak);
+                if let Err(interrupted) = poll {
                     break Err(interrupted);
                 }
+                refusal = next_refusal;
+                exhausted = false;
             }
         }
     };
     let r = if let Some(ordinary) = refusal {
-        let verdict = match r {
-            Ok(()) => Ok(()),
-            Err(e) if matches!(e.exception(), KernelException::Interrupted) => Err(e),
-            Err(_) => Err(ordinary),
-        };
-        // Full comparison may populate different caches. Keep only the image
-        // seed for later jobs, and charge this attempt's capacity as well.
-        discarded = Some(store.size().max(discarded.unwrap_or(0)));
-        let seed = store.into_seed();
-        t.rewind(base);
-        store = match seed {
-            Some(seed) => Store::pooled(None, seed),
-            None => Store::default(),
-        }.for_context(context);
-        crate::limits::Budget::from(limits).check_cancel().and(verdict)
+        // A later job must not see the recovery pass's caches.
+        let (clean, peak, poll) = rewind_pass(&mut t, base, store, context, limits, discarded);
+        store = clean;
+        discarded = Some(peak);
+        recovery_result(ordinary, r, poll)
     } else {
         r
     };
     if let Some(capacity) = discarded {
-        store.record_first_pass(capacity);
+        store.record_discarded_peak(capacity);
     }
     let r = match r {
         Ok(()) => Ok(()),
@@ -133,6 +121,36 @@ pub(crate) fn check_declaration(
         }
     };
     (t, store, r)
+}
+
+/// Discard all pass-local data before reusing term identifiers. Keep the
+/// image seed and account for the largest store, including native retries.
+#[cold]
+fn rewind_pass(
+    t: &mut Terms,
+    base: TermsCheckpoint,
+    store: Store,
+    context: &crate::synthetic::Context,
+    limits: crate::limits::Limits,
+    discarded: Option<usize>,
+) -> (Store, usize, Result<()>) {
+    let peak = store.size().max(discarded.unwrap_or(0));
+    let seed = store.into_seed();
+    t.rewind(base);
+    let clean = match seed {
+        Some(seed) => Store::pooled(None, seed),
+        None => Store::default(),
+    }.for_context(context);
+    (clean, peak, crate::limits::Budget::from(limits).check_cancel())
+}
+
+fn recovery_result(ordinary: Error, recovery: Result<()>, poll: Result<()>) -> Result<()> {
+    poll?;
+    match recovery {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.exception(), KernelException::Interrupted) => Err(e),
+        Err(_) => Err(ordinary),
+    }
 }
 
 fn retry_limit(error: &Error, frames: bool) -> bool {
