@@ -7272,7 +7272,7 @@ fn finish(cx: &mut Cx, m: &str, k: usize, stock: usize, start: usize, consts: &[
 /// Commit module `m` and store its artifact. Only pre-commit failures return to in-process recovery.
 #[allow(clippy::too_many_arguments)]
 fn commit_module(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate::env::Const], records: &[crate::record::Record], parser: &crate::parse::state::Module,
-    our_parser: &serde_json::Value, our_visibility: &serde_json::Value, region: Option<crate::elab::lean_meta::ExportedRegions>, terminal_single: bool, stages: &mut Stages) -> Result<(), Status> {
+    our_parser: &serde_json::Value, our_visibility: &serde_json::Value, region: Option<crate::elab::lean_meta::ExportedRegions>, ilean_section: Option<&[u8]>, terminal_single: bool, stages: &mut Stages) -> Result<(), Status> {
     if cx.artifacts.waiting[k] {
         return Err(Status::Waiting { source: None });
     }
