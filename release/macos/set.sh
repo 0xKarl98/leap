@@ -36,8 +36,23 @@ for part in ('core', 'lean'):
 PY
 echo "$(date -u +%T) leap"
 mkdir -p "$out/leap"
-bash bench/lanes/leap-seed.sh "$out/leap-work" "$out/lean/set" > "$out/leap.out" 2>&1 ||
-  { tail -n 80 "$out/leap.out" | cut -c1-400; echo "release/macos/set.sh: leap failed" >&2; exit 1; }
+if ! command -v nproc > /dev/null 2>&1; then
+  mkdir -p "$out/bin"
+  printf '#!/bin/sh\nsysctl -n hw.ncpu\n' > "$out/bin/nproc"
+  chmod +x "$out/bin/nproc"
+  export PATH="$out/bin:$PATH"
+fi
+bash bench/lanes/leap-seed.sh "$out/leap-work" "$out/lean/set" > "$out/leap.out" 2>&1 || {
+  tail -n 80 "$out/leap.out" | cut -c1-400
+  for log in "$out/leap-work/leapmeta.log" "$out/leap-work/cadical.log" "$out/leap-work/native.log"; do
+    if [ -s "$log" ]; then
+      echo "--- $(basename "$log") ---"
+      tail -n 60 "$log" | cut -c1-400
+    fi
+  done
+  echo "release/macos/set.sh: leap failed" >&2
+  exit 1
+}
 cp -a "$out/leap-work/leapmeta/set" "$out/leap/set"
 rm -rf "$out/leap-work"
 echo "$(date -u +%T) done"
