@@ -639,12 +639,67 @@ check "multi-target-batched-own-clash-restart" bash -c '
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_l.out"'" 2>"'"$TMP/oc_l.err"'"
 '
 
-# 7c. Transitive closure clash: Diam.APrime commits in batch L1, Diam.Mid (different expose_private_vec
-# via `import all Diam.MidBase`) commits in a separate batch L2 whose `committed_leaders` prefix includes L1;
-# Diam.TransClash imports only Diam.Mid (not Diam.APrime) and defines `clashDef`, pulling in L1 via L2's closure.
+# 7c. Transitive closure clash: Diam.APrime, Diam.Mid (import all Diam.MidBase), and Diam.TransClash.
 check "multi-target-transitive-closure-restart" bash -c '
   LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_s.out"'" 2>"'"$TMP/tc_s.err"'" &&
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_l.out"'" 2>"'"$TMP/tc_l.err"'"
+'
+
+# 8. Tampered `.oleap` theorem record carrying bit 8 (`unsafe`) must be rejected by both default and `--fresh` `leanchecker`.
+ln -sf "$LEAP_ELAB" "$TMP/bin/leap"
+UTHM="$TMP/unsafe_thm_oleap"
+mkdir -p "$UTHM"
+printf '%s\n' "$TOOLCHAIN" > "$UTHM/lean-toolchain"
+cat > "$UTHM/lakefile.toml" << 'EOF'
+name = "unsafe_thm_oleap"
+defaultTargets = ["UThm"]
+
+[[lean_lib]]
+name = "UThm"
+EOF
+cat > "$UTHM/UThm.lean" << 'EOF'
+theorem uThm : True := trivial
+EOF
+(cd "$UTHM" && HOME="$LEAP_HOME" LEAP_NATIVE=off "$TMP/bin/leap" build UThm >"$TMP/uthm_build.log" 2>&1) || { cat "$TMP/uthm_build.log" >&2; exit 1; }
+python3 - "$UTHM" << 'PY'
+import json, struct, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+art_path = None
+for d in (root / ".lake/leap").iterdir():
+    st = d / "status.jsonl"
+    if st.is_file():
+        for line in st.read_text().splitlines():
+            row = json.loads(line)
+            if row.get("module") == "UThm":
+                art_path = d / "artifacts" / f"{row['artifact']}.oleap"
+                break
+assert art_path and art_path.is_file(), f"missing UThm .oleap under {root}"
+data = bytearray(art_path.read_bytes())
+pos = data.find(b"leapcst\0")
+assert pos >= 0, "leapcst magic not found in .oleap"
+u32 = lambda off: struct.unpack_from("<I", data, pos + off)[0]
+num_consts = u32(8 + 1 * 4)
+off_const_offsets = u32(8 + 20 * 4)
+off_const_records = u32(8 + 21 * 4)
+flipped = 0
+for i in range(num_consts):
+    rec_off = off_const_records + u32(off_const_offsets + i * 4)
+    n_lparams = u32(rec_off + 4)
+    flags_off = pos + rec_off + 8 + (n_lparams + 1) * 4
+    flags = struct.unpack_from("<I", data, flags_off)[0]
+    if (flags & 0xff) == 2:  # Thm
+        struct.pack_into("<I", data, flags_off, flags | (1 << 8))
+        flipped += 1
+assert flipped >= 1, "no theorem record found in UThm .oleap"
+art_path.write_bytes(data)
+PY
+
+check "oleap-unsafe-theorem-rejected" bash -c '
+  ! (cd "'"$UTHM"'" && HOME="'"$LEAP_HOME"'" "'"$LEAP_LC"'" UThm >"'"$TMP/uthm_d.out"'" 2>"'"$TMP/uthm_d.err"'") &&
+  grep -q "unsafe flag" "'"$TMP/uthm_d.err"'" &&
+  ! (cd "'"$UTHM"'" && HOME="'"$LEAP_HOME"'" "'"$LEAP_LC"'" --fresh UThm >"'"$TMP/uthm_f.out"'" 2>"'"$TMP/uthm_f.err"'") &&
+  grep -q "unsafe flag" "'"$TMP/uthm_f.err"'"
 '
 
 echo "=== leanchecker-regress: $pass passed, $fail failed ==="

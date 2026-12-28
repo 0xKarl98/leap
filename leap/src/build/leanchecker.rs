@@ -986,9 +986,6 @@ fn replay_consts(
                 // Replay dependencies of every type and constructor in the mutual block first.
                 for (t, cs) in block_types.iter().zip(&ctor_lists) {
                     for d in const_used_names(st, t) {
-                        if !by_name.contains_key(&d) && visible_imports.is_some_and(|vi| !vi.contains(d)) {
-                            return Err(format!("unknown constant '{}'", st.names.display(d)));
-                        }
                         replay_one(
                             d,
                             st,
@@ -1001,17 +998,12 @@ fn replay_consts(
                             postponed_ctors,
                             postponed_recs,
                             postponed_quots,
-                            dup_view_thms,
-                            visible_imports,
                             quot_declared,
                             eq_name,
                         )?;
                     }
                     for cc in cs {
                         for d in const_used_names(st, cc) {
-                            if !by_name.contains_key(&d) && visible_imports.is_some_and(|vi| !vi.contains(d)) {
-                                return Err(format!("unknown constant '{}'", st.names.display(d)));
-                            }
                             replay_one(
                                 d,
                                 st,
@@ -1024,8 +1016,6 @@ fn replay_consts(
                                 postponed_ctors,
                                 postponed_recs,
                                 postponed_quots,
-                                dup_view_thms,
-                                visible_imports,
                                 quot_declared,
                                 eq_name,
                             )?;
@@ -1074,8 +1064,6 @@ fn replay_consts(
                     postponed_ctors,
                     postponed_recs,
                     postponed_quots,
-                    dup_view_thms,
-                    visible_imports,
                     quot_declared,
                     eq_name,
                 )?;
@@ -1123,8 +1111,6 @@ fn replay_consts(
             &mut postponed_ctors,
             &mut postponed_recs,
             &mut postponed_quots,
-            &mut dup_view_thms,
-            visible_imports,
             &mut quot_declared,
             eq_name,
         )?;

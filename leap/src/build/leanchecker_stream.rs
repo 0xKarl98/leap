@@ -4598,9 +4598,6 @@ impl ModBitSet {
         let i = idx as usize;
         self.0.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
     }
-    fn intersects(&self, other: &Self) -> bool {
-        self.0.iter().zip(&other.0).any(|(&a, &b)| (a & b) != 0)
-    }
     fn to_vec(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for (wi, &w) in self.0.iter().enumerate() {
@@ -5319,42 +5316,16 @@ fn kill_child(mut child: std::process::Child) {
     let _ = child.wait();
 }
 
-enum ViewsOutcome {
-    Done(bool),
-    /// Cross-module batching merged a non-imported sibling into a leader that collided with a later module
-    /// or its selected leaders. Caller drops the first attempt's state before retrying with `allow_batching = false`.
-    RetryUnbatched,
-}
-
 /// Isolated per-module view path (used when an `is_module` target hides unexposed import definitions or
 /// when a non-theorem sibling collision occurs). Skips empty non-cone import modules so large Mathlib
-/// closures only open/commit the small active cone.
+/// closures only open/commit the small active cone, passing each active module's minimal direct active
+/// import frontier to `begin_module_artifact` so kernel views match Lean's exact import closure.
 fn replay_views_isolated(
     req: &DecodeRequest,
     verbose: bool,
     silent: bool,
     k_threads: std::num::NonZeroUsize,
 ) -> Result<bool, String> {
-    let mut already_logged: FxHashSet<String> = FxHashSet::default();
-    match replay_views_isolated_mode(req, verbose, silent, k_threads, &mut already_logged, true)? {
-        ViewsOutcome::Done(used_core) => Ok(used_core),
-        ViewsOutcome::RetryUnbatched => {
-            match replay_views_isolated_mode(req, verbose, silent, k_threads, &mut already_logged, false)? {
-                ViewsOutcome::Done(used_core) => Ok(used_core),
-                ViewsOutcome::RetryUnbatched => unreachable!("unbatched views replay cannot request retry"),
-            }
-        }
-    }
-}
-
-fn replay_views_isolated_mode(
-    req: &DecodeRequest,
-    verbose: bool,
-    silent: bool,
-    k_threads: std::num::NonZeroUsize,
-    already_logged: &mut FxHashSet<String>,
-    allow_batching: bool,
-) -> Result<ViewsOutcome, String> {
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
     let (child, mut reader) = spawn_decoder_child(req)?;
@@ -5365,19 +5336,7 @@ fn replay_views_isolated_mode(
             return Err(e);
         }
     };
-    replay_views_isolated_from(
-        child,
-        reader,
-        header,
-        req,
-        verbose,
-        silent,
-        t_total,
-        emit_timing,
-        k_threads,
-        already_logged,
-        allow_batching,
-    )
+    replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing, k_threads)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5391,9 +5350,7 @@ fn replay_views_isolated_from(
     t_total: Instant,
     emit_timing: bool,
     k_threads: std::num::NonZeroUsize,
-    already_logged: &mut FxHashSet<String>,
-    allow_batching: bool,
-) -> Result<ViewsOutcome, String> {
+) -> Result<bool, String> {
     let mut input = Input::new(k_threads);
     let mut k_names: Vec<kt::Name> = vec![0];
     let mut k_levels: Vec<kt::Level> = vec![input.level(KUniv::Zero)];
@@ -5433,7 +5390,6 @@ fn replay_views_isolated_from(
         import_all_closure[idx] = imp_all;
     }
     let mut ever_hidden: Vec<bool> = vec![false; n_mods];
-    let mut ia_consumers: Vec<ModBitSet> = vec![ModBitSet::new(n_mods); n_mods];
     let mut ever_exposed_via_ia: Vec<bool> = vec![false; n_mods];
     for idx in 0..n_mods {
         if !header.mods[idx].is_module {
@@ -5442,7 +5398,6 @@ fn replay_views_isolated_from(
         for j in trans_imports[idx].to_vec() {
             if import_all_closure[idx].contains(j) {
                 ever_exposed_via_ia[j as usize] = true;
-                ia_consumers[j as usize].insert(idx as u32);
             } else {
                 ever_hidden[j as usize] = true;
             }
@@ -5452,119 +5407,16 @@ fn replay_views_isolated_from(
     let small_nats = make_small_nats();
     let mut uargs = UArgsCache::default();
     let toolchain = crate::artifact::toolchain();
-    let mut committed_leaders: Vec<KImport> = Vec::new();
-    let mut committed_owner: Vec<Option<u32>> = vec![None; n_mods];
     let mut section_hashes: Vec<Option<[u8; 32]>> = vec![None; n_mods];
-    // Non-leaf modules committed outside `committed_leaders` (because of a non-visible name clash or
-    // transitive import of one); any consumer importing them builds exact `trans_imports` leaders.
-    let mut isolated_mods = ModBitSet::new(n_mods);
-    // `(leader_idx, unexp_mod_idx)` for committed batches whose `unexposed_defs` may be exposed via `import all`.
-    let mut exposable_batches: Vec<(u32, u32)> = Vec::new();
+    // For skipped empty non-cone modules, the minimal frontier of committed active modules in their
+    // transitive import closure so downstream modules keep the exact same kernel closure with few imports.
+    let mut active_frontier: Vec<Vec<u32>> = vec![Vec::new(); n_mods];
+    // Committed modules whose `unexposed_defs` may be exposed via `import all` to some later `module`.
+    let mut exposable_mods: Vec<u32> = Vec::new();
 
     let mut owners = FlatOwners::default();
     let mut timings = ParentTimings::default();
     let mut active_mods = 0usize;
-    let mut n_batches = 0usize;
-
-    struct OpenBatch {
-        leader_idx: u32,
-        direct_k_imports: Vec<KImport>,
-        expose_all: bool,
-        expose_private_vec: Vec<u32>,
-        cp: leap_kernel::parse::artifact::ModuleCheckpoint,
-        post: PostChecks,
-        quot_declared: bool,
-        members: Vec<u32>,
-        declared_names: FxHashSet<u32>,
-        unexp_mods: Vec<u32>,
-        unexp_knames: Vec<kt::Name>,
-        has_import_alled_unexp: bool,
-        exposable_rep: Option<u32>,
-        all_leaf: bool,
-        isolated: bool,
-        all_leaf_targets: bool,
-        first_target_name: Option<String>,
-        n_decls: usize,
-    }
-
-    let mut open_batch: Option<OpenBatch> = None;
-
-    let finalize_batch = |batch: OpenBatch,
-                          allow_rollback: bool,
-                          input: &mut Input,
-                          header: &PipeHeader,
-                          committed_leaders: &mut Vec<KImport>,
-                          committed_owner: &mut [Option<u32>],
-                          section_hashes: &mut [Option<[u8; 32]>],
-                          isolated_mods: &mut ModBitSet,
-                          exposable_batches: &mut Vec<(u32, u32)>,
-                          timings: &mut ParentTimings,
-                          n_batches: &mut usize|
-     -> Result<(), String> {
-        *n_batches += 1;
-        let t_fl = emit_timing.then(Instant::now);
-        let mut res = input.flush().map_err(|e| e.to_string());
-        if let Some(t) = t_fl {
-            timings.flush += t.elapsed();
-        }
-        if res.is_ok() {
-            let t_p = emit_timing.then(Instant::now);
-            res = verify_post_checks(input, &batch.post);
-            if let Some(t) = t_p {
-                timings.post += t.elapsed();
-            }
-        }
-        if let Err(e) = res {
-            let _ = input.rollback_module_artifact(batch.cp);
-            if let Some(ref tname) = batch.first_target_name {
-                eprintln!("leanchecker found a problem in {tname}");
-            }
-            return Err(e);
-        }
-        // Only roll back on the final batch: rolling back an earlier batch pops `Input`'s name/level arenas and
-        // would invalidate stream-global `k_names`/`k_levels` interned before `finalize_batch`.
-        if allow_rollback && batch.all_leaf_targets {
-            input.rollback_module_artifact(batch.cp).map_err(|e| e.to_string())?;
-        } else {
-            let k_mod = KModule {
-                index: batch.leader_idx,
-                name: &header.mods[batch.leader_idx as usize].name,
-                toolchain,
-                imports: &batch.direct_k_imports,
-                partial_axioms: &[],
-                expose_all: batch.expose_all,
-                expose_private_of: &batch.expose_private_vec,
-            };
-            let section = input
-                .commit_module_artifact(batch.cp, &k_mod, Provenance::StandIn)
-                .map_err(|e| e.to_string())?;
-            if !batch.unexp_knames.is_empty() {
-                input
-                    .register_unexposed_defs(batch.leader_idx, &batch.unexp_knames)
-                    .map_err(|e| format!("{}: {e}", header.mods[batch.leader_idx as usize].name))?;
-                if let Some(rep) = batch.exposable_rep {
-                    exposable_batches.push((batch.leader_idx, rep));
-                }
-            }
-            // Leaf batches have no dependents and are never imported; isolated non-leaf batches stay out of
-            // `committed_leaders` so unrelated modules never pull in conflicting sibling declarations.
-            if !batch.all_leaf {
-                section_hashes[batch.leader_idx as usize] = Some(section.hash);
-                if !batch.isolated {
-                    committed_leaders.push(KImport { module: batch.leader_idx, hash: section.hash });
-                }
-                for m_idx in batch.members {
-                    committed_owner[m_idx as usize] = Some(batch.leader_idx);
-                    if batch.isolated {
-                        isolated_mods.insert(m_idx);
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-
-    const MAX_BATCH_DECLS: usize = 12_000;
 
     for idx in 0..n_mods {
         let m = &header.mods[idx];
@@ -5582,7 +5434,23 @@ fn replay_views_isolated_from(
             }
         };
 
+        let mut direct_active: Vec<u32> = Vec::new();
+        for &(j, _) in &m.imports {
+            if section_hashes[j as usize].is_some() {
+                direct_active.push(j);
+            } else {
+                direct_active.extend_from_slice(&active_frontier[j as usize]);
+            }
+        }
+        direct_active.sort_unstable();
+        direct_active.dedup();
+        if direct_active.len() > 1 {
+            let snapshot = direct_active.clone();
+            direct_active.retain(|&u| !snapshot.iter().any(|&v| v != u && trans_imports[v as usize].contains(u)));
+        }
+
         if !m.is_target && pm.consts.is_empty() {
+            active_frontier[idx] = direct_active;
             if let Some(t) = t_r {
                 timings.read_and_deps += t.elapsed();
             }
@@ -5596,155 +5464,43 @@ fn replay_views_isolated_from(
         }
 
         let expose_all = !m.is_module;
-        let is_leaf = !has_dependent[idx];
-        let is_leaf_target = m.is_target && is_leaf;
-        let has_non_visible_clash = pm.consts.iter().any(|c| {
-            !c.unsafe_
-                && !matches!(c.kind, ModKind::Def { partial: true, .. })
-                && owners.owners.contains_key(&k_names[c.name as usize])
-                && !owners.visible_in(k_names[c.name as usize], &trans_imports[idx])
-        });
-        let imports_isolated = trans_imports[idx].intersects(&isolated_mods);
-        let needs_isolated = has_non_visible_clash || imports_isolated || !allow_batching;
-
-        let compute_expose_priv = |exposable: &[(u32, u32)]| -> Vec<u32> {
-            if expose_all {
-                Vec::new()
-            } else {
-                exposable
-                    .iter()
-                    .filter_map(|&(leader, u)| import_all_closure[idx].contains(u).then_some(leader))
-                    .collect()
-            }
-        };
-
-        // Only modules whose unexposed defs are actually hidden from some later `module` importer need
-        // `register_unexposed_defs`; leaf modules and modules only ever `import all`'d never hide defs.
-        let cur_has_unexp = !pm.unexposed_defs.is_empty() && ever_hidden[idx];
-        let cur_import_alled = cur_has_unexp && ever_exposed_via_ia[idx];
-
-        let can_join = if needs_isolated {
-            false
-        } else if let Some(ref b) = open_batch {
-            let exp_priv = compute_expose_priv(&exposable_batches);
-            let no_name_clash = pm.consts.iter().all(|c| !b.declared_names.contains(&c.name));
-            let no_hidden_intra_unexp = b
-                .unexp_mods
-                .iter()
-                .all(|&u| !trans_imports[idx].contains(u) || import_all_closure[idx].contains(u));
-            // Two modules with hidden unexposed defs can share a batch iff every future `module` consumer
-            // either `import all`s both or neither (exact `ia_consumers` equality).
-            let unexp_owner_ok = if cur_has_unexp {
-                if cur_import_alled {
-                    match b.exposable_rep {
-                        Some(rep) => !b.unexp_mods.is_empty()
-                            && b.has_import_alled_unexp
-                            && ia_consumers[idx].0 == ia_consumers[rep as usize].0,
-                        None => b.unexp_mods.is_empty(),
-                    }
-                } else {
-                    !b.has_import_alled_unexp
-                }
-            } else {
-                true
-            };
-            b.n_decls < MAX_BATCH_DECLS
-                && b.all_leaf == is_leaf
-                && !b.isolated
-                && b.expose_all == expose_all
-                && b.expose_private_vec == exp_priv
-                && no_name_clash
-                && no_hidden_intra_unexp
-                && unexp_owner_ok
+        let expose_private_vec: Vec<u32> = if expose_all {
+            Vec::new()
         } else {
-            false
+            exposable_mods
+                .iter()
+                .copied()
+                .filter(|&u| import_all_closure[idx].contains(u))
+                .collect()
+        };
+        let direct_k_imports: Vec<KImport> = direct_active
+            .iter()
+            .map(|&u| KImport {
+                module: u,
+                hash: section_hashes[u as usize].expect("active import section hash"),
+            })
+            .collect();
+        let k_mod = KModule {
+            index: idx as u32,
+            name: &m.name,
+            toolchain,
+            imports: &direct_k_imports,
+            partial_axioms: &[],
+            expose_all,
+            expose_private_of: &expose_private_vec,
+        };
+        let cp = match input.begin_module_artifact(&k_mod) {
+            Ok(cp) => cp,
+            Err(e) => {
+                kill_child(child);
+                if m.is_target {
+                    eprintln!("leanchecker found a problem in {}", m.name);
+                }
+                return Err(e.to_string());
+            }
         };
 
-        if !can_join {
-            if let Some(prev) = open_batch.take() {
-                if let Err(e) = finalize_batch(
-                    prev,
-                    false,
-                    &mut input,
-                    &header,
-                    &mut committed_leaders,
-                    &mut committed_owner,
-                    &mut section_hashes,
-                    &mut isolated_mods,
-                    &mut exposable_batches,
-                    &mut timings,
-                    &mut n_batches,
-                ) {
-                    kill_child(child);
-                    return Err(e);
-                }
-            }
-            let direct_k_imports: Vec<KImport> = if needs_isolated {
-                let mut seen: FxHashSet<u32> = FxHashSet::default();
-                let mut imps = Vec::new();
-                for j in trans_imports[idx].to_vec() {
-                    if let Some(leader) = committed_owner[j as usize]
-                        && seen.insert(leader)
-                    {
-                        let sh = section_hashes[leader as usize].expect("committed leader hash");
-                        imps.push(KImport { module: leader, hash: sh });
-                    }
-                }
-                imps
-            } else {
-                committed_leaders.clone()
-            };
-            let expose_private_vec = compute_expose_priv(&exposable_batches);
-            let k_mod = KModule {
-                index: idx as u32,
-                name: &m.name,
-                toolchain,
-                imports: &direct_k_imports,
-                partial_axioms: &[],
-                expose_all,
-                expose_private_of: &expose_private_vec,
-            };
-            let cp = match input.begin_module_artifact(&k_mod) {
-                Ok(cp) => cp,
-                Err(e) => {
-                    kill_child(child);
-                    // While cross-module batching is active, a selected leader (directly or via an
-                    // ordinary batch's `committed_leaders` prefix closure) may carry an unimported
-                    // sibling that conflicts in `views::select`. Drop this attempt and retry unbatched
-                    // so exact per-module views decide.
-                    if allow_batching {
-                        return Ok(ViewsOutcome::RetryUnbatched);
-                    }
-                    if m.is_target {
-                        eprintln!("leanchecker found a problem in {}", m.name);
-                    }
-                    return Err(e.to_string());
-                }
-            };
-            let quot_declared = input.get_decl(input.visible_constant(quot_name)).is_ok();
-            open_batch = Some(OpenBatch {
-                leader_idx: idx as u32,
-                direct_k_imports,
-                expose_all,
-                expose_private_vec,
-                cp,
-                post: PostChecks::default(),
-                quot_declared,
-                members: Vec::new(),
-                declared_names: FxHashSet::default(),
-                unexp_mods: Vec::new(),
-                unexp_knames: Vec::new(),
-                has_import_alled_unexp: false,
-                exposable_rep: None,
-                all_leaf: is_leaf,
-                isolated: needs_isolated,
-                all_leaf_targets: is_leaf_target,
-                first_target_name: m.is_target.then(|| m.name.clone()),
-                n_decls: 0,
-            });
-        }
-
-        if verbose && already_logged.insert(m.name.clone()) {
+        if verbose {
             if m.is_target {
                 println_unless_silent(&format!("replaying {}", m.name), silent);
             } else {
@@ -5752,10 +5508,8 @@ fn replay_views_isolated_from(
             }
         }
 
-        let b = open_batch.as_mut().expect("open batch");
-        if b.first_target_name.is_none() && m.is_target {
-            b.first_target_name = Some(m.name.clone());
-        }
+        let mut post = PostChecks::default();
+        let mut quot_declared = input.get_decl(input.visible_constant(quot_name)).is_ok();
         let feed_res = feed_module_flat(
             idx as u32,
             &pm,
@@ -5764,11 +5518,11 @@ fn replay_views_isolated_from(
             &small_nats,
             &mut uargs,
             &mut input,
-            &mut b.post,
+            &mut post,
             &mut owners,
             Some(&trans_imports[idx]),
             None,
-            &mut b.quot_declared,
+            &mut quot_declared,
             str_of_list,
             char_of_nat,
             eq_name,
@@ -5778,75 +5532,63 @@ fn replay_views_isolated_from(
             &mut timings,
         );
         if let Err(e) = feed_res {
-            let b = open_batch.take().unwrap();
-            let _ = input.rollback_module_artifact(b.cp);
+            let _ = input.rollback_module_artifact(cp);
             kill_child(child);
-            // A non-visible sibling pulled in through a batched leader's closure (either same batch
-            // or an earlier leader in its `committed_leaders` prefix) produces `FALLBACK_SENTINEL`
-            // on declaration collision. Drop this attempt and retry unbatched.
-            if allow_batching && e == FALLBACK_SENTINEL {
-                return Ok(ViewsOutcome::RetryUnbatched);
-            }
             if m.is_target {
                 eprintln!("leanchecker found a problem in {}", m.name);
             }
             return Err(e);
         }
-        b.members.push(idx as u32);
-        b.all_leaf_targets &= is_leaf_target;
-        b.n_decls += pm.consts.len();
-        for c in &pm.consts {
-            b.declared_names.insert(c.name);
+
+        let t_fl = emit_timing.then(Instant::now);
+        let mut res = input.flush().map_err(|e| e.to_string());
+        if let Some(t) = t_fl {
+            timings.flush += t.elapsed();
         }
-        if cur_has_unexp {
-            b.unexp_mods.push(idx as u32);
-            if cur_import_alled {
-                b.has_import_alled_unexp = true;
-                if b.exposable_rep.is_none() {
-                    b.exposable_rep = Some(idx as u32);
+        if res.is_ok() {
+            let t_p = emit_timing.then(Instant::now);
+            res = verify_post_checks(&mut input, &post);
+            if let Some(t) = t_p {
+                timings.post += t.elapsed();
+            }
+        }
+        if let Err(e) = res {
+            let _ = input.rollback_module_artifact(cp);
+            kill_child(child);
+            if m.is_target {
+                eprintln!("leanchecker found a problem in {}", m.name);
+            }
+            return Err(e);
+        }
+
+        // Only roll back on the final leaf target: rolling back an earlier module pops `Input`'s name/level
+        // arenas and would invalidate stream-global `k_names`/`k_levels` interned before it.
+        if idx + 1 == n_mods && m.is_target && !has_dependent[idx] {
+            if let Err(e) = input.rollback_module_artifact(cp) {
+                kill_child(child);
+                return Err(e.to_string());
+            }
+        } else {
+            let section = match input.commit_module_artifact(cp, &k_mod, Provenance::StandIn) {
+                Ok(s) => s,
+                Err(e) => {
+                    kill_child(child);
+                    return Err(e.to_string());
+                }
+            };
+            if has_dependent[idx] {
+                section_hashes[idx] = Some(section.hash);
+                if !pm.unexposed_defs.is_empty() && ever_hidden[idx] {
+                    let unexp_knames: Vec<kt::Name> = pm.unexposed_defs.iter().map(|&gid| k_names[gid as usize]).collect();
+                    if let Err(e) = input.register_unexposed_defs(idx as u32, &unexp_knames) {
+                        kill_child(child);
+                        return Err(format!("{}: {e}", m.name));
+                    }
+                    if ever_exposed_via_ia[idx] {
+                        exposable_mods.push(idx as u32);
+                    }
                 }
             }
-            for &gid in &pm.unexposed_defs {
-                b.unexp_knames.push(k_names[gid as usize]);
-            }
-        }
-        if needs_isolated {
-            let prev = open_batch.take().unwrap();
-            if let Err(e) = finalize_batch(
-                prev,
-                false,
-                &mut input,
-                &header,
-                &mut committed_leaders,
-                &mut committed_owner,
-                &mut section_hashes,
-                &mut isolated_mods,
-                &mut exposable_batches,
-                &mut timings,
-                &mut n_batches,
-            ) {
-                kill_child(child);
-                return Err(e);
-            }
-        }
-    }
-
-    if let Some(prev) = open_batch.take() {
-        if let Err(e) = finalize_batch(
-            prev,
-            true,
-            &mut input,
-            &header,
-            &mut committed_leaders,
-            &mut committed_owner,
-            &mut section_hashes,
-            &mut isolated_mods,
-            &mut exposable_batches,
-            &mut timings,
-            &mut n_batches,
-        ) {
-            kill_child(child);
-            return Err(e);
         }
     }
 
@@ -5872,7 +5614,7 @@ fn replay_views_isolated_from(
         let parent_rss_mib = current_vm_hwm_kib() as f64 / 1024.0;
         let child_rss_mib = child_rss_kib as f64 / 1024.0;
         eprintln!(
-            "leanchecker-timing: mode=views mods={n_mods} active_mods={active_mods} batches={n_batches} decls={} thms_full={} thms_omitted={} \
+            "leanchecker-timing: mode=views mods={n_mods} active_mods={active_mods} decls={} thms_full={} thms_omitted={} \
              total_ms={} child_discover_ms={discover_ms} child_decode_ms={decode_ms} \
              parent_read_ms={} parent_translate_ms={} parent_declare_ms={} parent_flush_ms={} parent_post_ms={} \
              parent_hwm_mib={parent_rss_mib:.1} child_hwm_mib={child_rss_mib:.1}",
@@ -5888,7 +5630,7 @@ fn replay_views_isolated_from(
         );
     }
 
-    Ok(ViewsOutcome::Done(header.used_release_core))
+    Ok(header.used_release_core)
 }
 
 /// Result of `run_isolated_check_for_lake_check` (`leap check` / `lake check` over `.oleap` / `.olean`).
@@ -6080,11 +5822,11 @@ pub(super) fn run_isolated_check(
 }
 
 /// Parallel sharding for multi-target default-mode runs (e.g. `leanchecker Init`, `leanchecker Std`,
-/// or multi-module `module`-system projects): distributes sorted targets in striped 4-module
-/// namespace runs across `n_workers` independent isolated decoder+kernel pairs (4 workers × 2
-/// threads on an 8-thread run) so heavy namespaces balance evenly while shared base imports are
-/// only replayed `n_workers` times. Every target module is checked in full in exactly one shard;
-/// non-owned imports use cone-pruning with imported theorem proofs omitted (matching stock).
+/// or multi-module `module`-system projects): distributes sorted targets round-robin across
+/// `n_workers` independent isolated decoder+kernel pairs so heavy namespaces balance evenly while
+/// shared base imports are only replayed `n_workers` times. Every target module is checked in full
+/// in exactly one shard; non-owned imports use cone-pruning with imported theorem proofs omitted
+/// (matching stock).
 fn run_isolated_check_sharded(
     req: &DecodeRequest,
     verbose: bool,
@@ -6104,7 +5846,7 @@ fn run_isolated_check_sharded(
 
     let mut buckets: Vec<Vec<String>> = (0..n_workers).map(|_| Vec::new()).collect();
     for (i, m) in sorted.into_iter().enumerate() {
-        buckets[(i / 4) % n_workers].push(m);
+        buckets[i % n_workers].push(m);
     }
     buckets.retain(|b| !b.is_empty());
     let num_chunks = buckets.len();
@@ -6158,7 +5900,9 @@ fn run_isolated_check_sharded(
                             return;
                         }
                     }
-                    leap_sys::allocator::collect(true);
+                    if !queue.lock().unwrap().is_empty() {
+                        leap_sys::allocator::collect(true);
+                    }
                 }
             });
         }
@@ -6261,8 +6005,7 @@ fn run_isolated_check_inner(
         && any_module_target
         && (total_imports == 0 || n_mods <= 32 || any_legacy_import || any_target_hides_target)
     {
-        let mut already_logged: FxHashSet<String> = FxHashSet::default();
-        let used_core = match replay_views_isolated_from(
+        let used_core = replay_views_isolated_from(
             child,
             reader,
             header,
@@ -6272,17 +6015,7 @@ fn run_isolated_check_inner(
             t_total,
             emit_timing,
             k_threads,
-            &mut already_logged,
-            true,
-        )? {
-            ViewsOutcome::Done(used_core) => used_core,
-            ViewsOutcome::RetryUnbatched => {
-                match replay_views_isolated_mode(req, verbose, silent, k_threads, &mut already_logged, false)? {
-                    ViewsOutcome::Done(used_core) => used_core,
-                    ViewsOutcome::RetryUnbatched => unreachable!("unbatched views replay cannot request retry"),
-                }
-            }
-        };
+        )?;
         return Ok(AxiomCheckResult {
             used_release_core: used_core,
             used_axioms: Vec::new(),
@@ -6719,13 +6452,13 @@ mod tests {
         let f = arena.intern_name(ModName::Str(0, "f".into()));
         let l0 = arena.push_level(ModLevel::Zero);
         let prop = arena.push_expr(ModExpr::Sort(l0));
-        let v1 = arena.push_expr(ModExpr::NatLit(1));
-        let v2 = arena.push_expr(ModExpr::NatLit(2));
+        let v1 = arena.push_expr(ModExpr::Nat(1));
+        let v2 = arena.push_expr(ModExpr::Nat(2));
         let priv_c = ModConst {
             name: f,
             lparams: vec![],
             ty: prop,
-            kind: ModKind::Def { value: v2, hints: ModHints::Opaque, all: vec![f], partial: false },
+            kind: ModKind::Def { value: v2, hints: Hints::Opaque, all: vec![f], partial: false },
             unsafe_: false,
             used_consts: vec![],
         };
@@ -6733,7 +6466,7 @@ mod tests {
             name: f,
             lparams: vec![],
             ty: prop,
-            kind: ModKind::Def { value: v1, hints: ModHints::Opaque, all: vec![f], partial: false },
+            kind: ModKind::Def { value: v1, hints: Hints::Opaque, all: vec![f], partial: false },
             unsafe_: false,
             used_consts: vec![],
         };
@@ -6792,11 +6525,11 @@ mod tests {
         // 2. `.oleap` ConstSection raw decoders (full, cone index, and subset) reject a theorem
         //    or quotient record whose serialized flags word carries bit 8 (`unsafe`), constructed
         //    by flipping bit 8 directly in the serialized section bytes.
-        let mut st = crate::env::Store::new();
-        let env = crate::env::Env::new();
+        let mut st = crate::env::Store::empty();
+        let env = crate::env::Env::new(Vec::new());
         let prop = st.prop();
-        let bad_thm_name = st.names.str(crate::env::Name::ANON, "BadThm");
-        let bad_quot_name = st.names.str(crate::env::Name::ANON, "BadQuot");
+        let bad_thm_name = st.names.of("BadThm");
+        let bad_quot_name = st.names.of("BadQuot");
         let bad_thm = crate::env::Const {
             name: bad_thm_name,
             lparams: vec![],
@@ -6824,29 +6557,37 @@ mod tests {
             bytes[flags_off..flags_off + 4].copy_from_slice(&new_flags.to_le_bytes());
 
             let sec = crate::build::const_section::ConstSection::parse(&bytes).unwrap();
-            let err_raw = sec.raw_const(0).err().expect("raw_const must reject unsafe flag");
+            let err_raw = sec.raw_const_record(0).err().expect("raw_const_record must reject unsafe flag");
             assert!(err_raw.contains("unsafe flag"), "{label}: {err_raw}");
             let err_idx = sec.raw_const_index_entry(0).err().expect("raw_const_index_entry must reject unsafe flag");
             assert!(err_idx.contains("unsafe flag"), "{label}: {err_idx}");
 
-            // Store as a real `.oleap` artifact and run full, index, and subset decoders.
+            // Store as a real `.oleap` set (`modules.txt` + `artifacts/<hash>.oleap`) and run
+            // full, index, subset decoders plus end-to-end `run_isolated_check` and
+            // `run_isolated_check_for_lake_check` via the real sandboxed child.
             let tmp = std::env::temp_dir().join(format!(
                 "leap-unsafe-{label}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
             ));
-            std::fs::create_dir_all(&tmp).unwrap();
+            let arts = tmp.join("artifacts");
+            std::fs::create_dir_all(&arts).unwrap();
             let hdr = crate::artifact::Header {
                 module: "BadMod".into(),
                 origin: crate::artifact::Origin::Built,
                 base: [0; 32],
                 direct: Vec::new(),
             };
-            let hash = crate::artifact::store(&tmp, &hdr, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
-            let art = crate::artifact::Artifact::open(&tmp, &hash).unwrap();
-            assert!(decode_oleap_module("BadMod", &art, false, false).is_err(), "{label}: decode_oleap_module must fail");
+            let hash = crate::artifact::store(&arts, &hdr, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
+            std::fs::write(tmp.join("modules.txt"), format!("BadMod {}\n", crate::artifact::hex(&hash))).unwrap();
+            let art_path = crate::artifact::path(&arts, &hash);
+            let art = crate::artifact::Artifact::open(&arts, &hash).unwrap();
+            assert!(
+                decode_oleap_mod_direct("BadMod", &art_path, &hash, false).is_err(),
+                "{label}: decode_oleap_mod_direct must fail"
+            );
             assert!(scan_oleap_index_from_art("BadMod", &art).is_err(), "{label}: scan_oleap_index_from_art must fail");
-            let src = ChildModSource::Oleap { path: crate::artifact::path(&tmp, &hash), hash };
+            let src = ChildModSource::Oleap { path: art_path, hash };
             let mut pool = OleanBufPool::default();
             assert!(
                 decode_subset_child("BadMod", &src, &[0], false, None, &mut pool).is_err(),
