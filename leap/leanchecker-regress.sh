@@ -520,7 +520,7 @@ name = "Multi"
 EOF
 cat > "$MULTI/Multi/Base.lean" << 'EOF'
 module
-public def baseVal (n : Nat) : Nat := n + 1
+@[expose] public def baseVal (n : Nat) : Nat := n + 1
 EOF
 cat > "$MULTI/Multi/ExeA.lean" << 'EOF'
 module
