@@ -10,11 +10,11 @@ use crate::artifact::{Artifact, DirectImport, Hash, Section, hex};
 use crate::build::const_section::ConstSection;
 use crate::build::deps::SetManifest;
 use crate::expr::E;
-use lean_native::exe::emit_exe_module_with_refs;
+use lean_native::exe::emit_exe_module_with_refs_in_closure;
 use lean_native::exe_build::compile_ll_str_to_obj;
 use lean_native::exe_meta::{
     ExeImport, ExeModuleInfo, ExeName, ExeWorld, FlatBaseWorld, InitEntry, ModuleWorldDelta,
-    extract_ir_decls_from_entries, extract_world_delta, has_postponed_compile_entries,
+    extract_ir_decls_from_entries, extract_world_delta_with_borrow, has_postponed_compile_entries,
     merge_init_entries, read_decl_positions_from_entries, read_export_attr_from_entries,
     read_init_attr_from_entries, read_meta_ext_from_entries,
 };
@@ -121,21 +121,27 @@ impl MappedSections {
 }
 
 /// Load or build the cached zero-deserialization `FlatBaseWorld` for the toolchain's base set
-/// (`Init`, `Std`, `Lean`, `Lake`). Cached globally by `(LEAP_BUILD_ID, base_key)` under
-/// `~/.cache/leap/` (~5 MB flat binary, loaded in ~1.5 ms with zero hash-map allocations).
+/// (`Init`, `Std`, `Lean`, `Lake`). Cached globally by `(LEAP_BUILD_ID, exe_compiler_id, base_key)`
+/// under `~/.cache/leap/`.
 pub(super) fn load_base_world(
     ws_base: &Path,
     base_key: &Hash,
-    jobs: usize,
+    _jobs: usize,
 ) -> Result<ExeWorld, String> {
+    let compiler_id = lean_native::exe_build::exe_compiler_id();
+    let mut key_h = blake3::Hasher::new();
+    key_h.update(base_key);
+    key_h.update(&compiler_id);
+    let eff_base_key: [u8; 32] = *key_h.finalize().as_bytes();
+
     let cache_dir = crate::elab::lean_meta::cache_dir();
     let cache_path = cache_dir.join(format!(
-        "exe-world-base-v2-{}-{}.bin",
+        "exe-world-base-v3-{}-{}.bin",
         env!("LEAP_BUILD_ID"),
-        hex(base_key)
+        hex(&eff_base_key)
     ));
     if let Ok(bytes) = std::fs::read(&cache_path)
-        && let Ok(flat) = FlatBaseWorld::from_bytes(bytes, env!("LEAP_BUILD_ID"), base_key)
+        && let Ok(flat) = FlatBaseWorld::from_bytes(bytes, env!("LEAP_BUILD_ID"), &eff_base_key)
     {
         return Ok(ExeWorld::with_base(flat));
     }
@@ -143,40 +149,16 @@ pub(super) fn load_base_world(
     let manifest = SetManifest::load(ws_base);
     let artifacts_dir = ws_base.join("artifacts");
     let modules = &manifest.modules;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = jobs.min(modules.len()).max(1);
-    let mut per_mod: Vec<Option<Result<(ModuleWorldDelta, Vec<DirectImport>), String>>> =
-        (0..modules.len()).map(|_| None).collect();
 
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(s.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= modules.len() {
-                        break;
-                    }
-                    let (name, hash) = &modules[idx];
-                    let path = crate::artifact::path(&artifacts_dir, hash);
-                    let res = extract_delta_from_artifact(&path, hash, name);
-                    local.push((idx, res));
-                }
-                local
-            }));
-        }
-        for h in handles {
-            for (idx, res) in h.join().expect("base world worker panicked") {
-                per_mod[idx] = Some(res);
-            }
-        }
-    });
-
+    // Extract base deltas in topological import order so `FnExcl` and `closed_pap` summaries
+    // propagate cleanly across stock core modules (`Init` -> `Std` -> `Lean` -> `Lake`).
     let mut entries: Vec<(ModuleWorldDelta, bool)> = Vec::with_capacity(modules.len());
     let mut uses_lean: FxHashMap<ExeName, bool> = FxHashMap::default();
-    for item in per_mod.into_iter().flatten() {
-        let (delta, direct) = item?;
+    let mut world = ExeWorld::default();
+    for (name, hash) in modules {
+        let path = crate::artifact::path(&artifacts_dir, hash);
+        let (delta, direct) =
+            extract_delta_from_artifact(&path, hash, name, &world, None, true)?;
         let mname = delta.module_name.clone();
         let ul = direct.iter().any(|imp| {
             if imp.meta {
@@ -186,27 +168,36 @@ pub(super) fn load_base_world(
             im.is_in_namespace("Lean") || uses_lean.get(&im).copied().unwrap_or(false)
         });
         uses_lean.insert(mname, ul);
+        world.apply_delta(&delta, true);
         entries.push((delta, ul));
     }
 
-    let flat = FlatBaseWorld::build(env!("LEAP_BUILD_ID"), base_key, &entries)?;
+    let flat = FlatBaseWorld::build(env!("LEAP_BUILD_ID"), &eff_base_key, &entries)?;
     let _ = crate::cli::write_atomic(&cache_path, flat.as_bytes());
     Ok(ExeWorld::with_base(flat))
 }
 
+const CACHED_DELTA_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
-struct CachedModuleDelta {
+pub(super) struct CachedModuleDelta {
+    version: u32,
     build_id: String,
+    compiler_id: [u8; 32],
     artifact_hash: Hash,
-    delta_hash: Hash,
-    delta: ModuleWorldDelta,
-    direct: Vec<DirectImport>,
+    pub(super) import_world_hash: Hash,
+    pub(super) delta_hash: Hash,
+    pub(super) delta: ModuleWorldDelta,
+    pub(super) direct: Vec<DirectImport>,
 }
 
 fn extract_delta_from_artifact(
     path: &Path,
     hash: &Hash,
     module_name: &str,
+    world: &ExeWorld,
+    allowed_mods: Option<&FxHashSet<ExeName>>,
+    is_stock_core: bool,
 ) -> Result<(ModuleWorldDelta, Vec<DirectImport>), String> {
     let (header, _) = Artifact::header(path, hash)?;
     let artifact = Artifact::map(path, hash)?;
@@ -214,41 +205,82 @@ fn extract_delta_from_artifact(
     let mapped = MappedSections::open(&artifact)?;
     let tables = mapped.tables();
     let ir_decls = mapped.ir_decls();
-    let delta = extract_world_delta(parse_module_name(module_name), is_module, &tables, &ir_decls);
+    let delta = extract_world_delta_with_borrow(
+        parse_module_name(module_name),
+        is_module,
+        &tables,
+        &ir_decls,
+        world,
+        allowed_mods,
+        is_stock_core,
+    );
     Ok((delta, header.direct))
 }
 
-/// Load a workspace/dependency module's `ModuleWorldDelta`, direct imports, and delta hash from its
-/// cached sidecar (`<o_path>.o.world`) when its artifact hash matches, or extract from `.oleap`.
-pub(super) fn load_or_extract_module_delta(
+/// Fast-path probe of a module's cached sidecar (`<o_path>.o.world`) and direct imports: returns
+/// `(Some(cached), direct)` if `version`, `build_id`, `compiler_id`, and `artifact_hash` all match
+/// (caller still validates `import_world_hash` in topological order), or `(None, header.direct)`
+/// reading only the tiny `.oleap` header.
+pub(super) fn probe_module_delta_and_imports(
+    artifact_path: &Path,
+    hash: &Hash,
+    compiler_id: &[u8; 32],
+    cache_path: &Path,
+) -> Result<(Option<CachedModuleDelta>, Vec<DirectImport>), String> {
+    if let Ok(bytes) = std::fs::read(cache_path)
+        && let Ok(cached) = bincode::deserialize::<CachedModuleDelta>(&bytes)
+        && cached.version == CACHED_DELTA_VERSION
+        && cached.build_id == env!("LEAP_BUILD_ID")
+        && cached.compiler_id == *compiler_id
+        && cached.artifact_hash == *hash
+    {
+        let direct = cached.direct.clone();
+        return Ok((Some(cached), direct));
+    }
+    let (header, _) = Artifact::header(artifact_path, hash)?;
+    Ok((None, header.direct))
+}
+
+/// Extract a finalized `ModuleWorldDelta` (including `ownership::check`-verified borrow workers)
+/// against `world` restricted to `allowed_mods`, hash it, and write `<o_path>.o.world` atomically.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_and_cache_module_delta(
     artifact_path: &Path,
     hash: &Hash,
     module_name: &str,
+    compiler_id: &[u8; 32],
+    import_world_hash: Hash,
+    world: &ExeWorld,
+    allowed_mods: &FxHashSet<ExeName>,
     cache_path: &Path,
-) -> Result<(ModuleWorldDelta, Vec<DirectImport>, Hash), String> {
-    if let Ok(bytes) = std::fs::read(cache_path)
-        && let Ok(cached) = bincode::deserialize::<CachedModuleDelta>(&bytes)
-        && cached.build_id == env!("LEAP_BUILD_ID")
-        && cached.artifact_hash == *hash
-    {
-        return Ok((cached.delta, cached.direct, cached.delta_hash));
-    }
-    let (delta, direct) = extract_delta_from_artifact(artifact_path, hash, module_name)?;
-    let delta_bytes = bincode::serialize(&delta).map_err(|e| format!("serializing world delta: {e}"))?;
+) -> Result<(ModuleWorldDelta, Hash), String> {
+    let (delta, direct) = extract_delta_from_artifact(
+        artifact_path,
+        hash,
+        module_name,
+        world,
+        Some(allowed_mods),
+        false,
+    )?;
+    let delta_bytes =
+        bincode::serialize(&delta).map_err(|e| format!("serializing world delta: {e}"))?;
     let delta_hash: Hash = blake3::hash(&delta_bytes).into();
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(bytes) = bincode::serialize(&CachedModuleDelta {
+        version: CACHED_DELTA_VERSION,
         build_id: env!("LEAP_BUILD_ID").to_owned(),
+        compiler_id: *compiler_id,
         artifact_hash: *hash,
+        import_world_hash,
         delta_hash,
         delta: delta.clone(),
-        direct: direct.clone(),
+        direct,
     }) {
         let _ = crate::cli::write_atomic(cache_path, &bytes);
     }
-    Ok((delta, direct, delta_hash))
+    Ok((delta, delta_hash))
 }
 
 pub(super) enum CompileArtifact {
@@ -259,12 +291,14 @@ pub(super) enum CompileArtifact {
 /// Emit LLVM IR from a checked `.oleap` artifact, compile it to relocatable object `o_tmp`, and
 /// return the external IR symbol names (`world.c_name`) referenced by the module (or a launcher
 /// refusal if a non-`module` file left declarations deferred under `compiler.postponeCompile`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_module_from_artifact(
     artifact_path: &Path,
     hash: &Hash,
     module_name: &str,
     direct: &[DirectImport],
     uses_lean_pkg: bool,
+    allowed_mods: &FxHashSet<ExeName>,
     world: &ExeWorld,
     o_tmp: &Path,
 ) -> Result<CompileArtifact, String> {
@@ -408,7 +442,7 @@ pub(super) fn compile_module_from_artifact(
         fingerprint: *hash,
     };
 
-    let (ll, ir_refs) = emit_exe_module_with_refs(&info, world);
+    let (ll, ir_refs) = emit_exe_module_with_refs_in_closure(&info, world, Some(allowed_mods));
     compile_ll_str_to_obj(&ll, o_tmp)?;
     Ok(CompileArtifact::Compiled(ir_refs))
 }

@@ -1717,15 +1717,13 @@ impl Programs {
             });
         }
 
-        // Load or extract each module's `ModuleWorldDelta` in parallel so we can fold transitive
-        // import world hashes into each object's cache key (`o_inputs_hash`).
-        type LoadedDelta = (
-            lean_native::exe_meta::ModuleWorldDelta,
+        // Phase 1: probe cached `.o.world` sidecars (or tiny `.oleap` headers) in parallel.
+        type ProbedDelta = (
+            Option<llvm::CachedModuleDelta>,
             Vec<crate::artifact::DirectImport>,
-            Hash,
         );
         let next_delta = AtomicUsize::new(0);
-        let mut loaded_deltas: Vec<Option<Result<LoadedDelta, String>>> =
+        let mut probed: Vec<Option<Result<ProbedDelta, String>>> =
             (0..tasks.len()).map(|_| None).collect();
         std::thread::scope(|s| {
             let worker_count = jobs.min(tasks.len()).max(1);
@@ -1739,10 +1737,10 @@ impl Programs {
                             break;
                         }
                         let t = &tasks[idx];
-                        let res = llvm::load_or_extract_module_delta(
+                        let res = llvm::probe_module_delta_and_imports(
                             &t.art_path,
                             &t.art_hash,
-                            t.name,
+                            &compiler_id,
                             &t.world_path,
                         );
                         local.push((idx, res));
@@ -1751,8 +1749,8 @@ impl Programs {
                 }));
             }
             for h in handles {
-                for (idx, res) in h.join().expect("world delta worker panicked") {
-                    loaded_deltas[idx] = Some(res);
+                for (idx, res) in h.join().expect("world delta probe worker panicked") {
+                    probed[idx] = Some(res);
                 }
             }
         });
@@ -1764,7 +1762,10 @@ impl Programs {
             .map(|(n, _)| n.as_str())
             .collect();
 
-        // Topological order: dependencies (`needed[1..]`) before root (`needed[0]`).
+        // Phase 2: topological finalization (dependencies `needed[1..]` before root `needed[0]`).
+        // Computes each module's `import_world_hash` and transitive import closure; reuses cached
+        // `.o.world` sidecars when `(version, build_id, compiler_id, artifact_hash, import_world_hash)`
+        // all match, and lazily loads `FlatBaseWorld` only on a `.o.world` cache miss or dirty `.o`.
         let mut topo_indices: Vec<usize> = (1..tasks.len()).collect();
         if !tasks.is_empty() {
             topo_indices.push(0);
@@ -1773,13 +1774,21 @@ impl Programs {
             (0..tasks.len()).map(|_| None).collect();
         let mut direct_imports: Vec<Vec<crate::artifact::DirectImport>> =
             (0..tasks.len()).map(|_| Vec::new()).collect();
+        let mut import_closures: Vec<rustc_hash::FxHashSet<lean_native::exe_meta::ExeName>> =
+            (0..tasks.len()).map(|_| rustc_hash::FxHashSet::default()).collect();
+        let mut closures_by_name: FxHashMap<
+            lean_native::exe_meta::ExeName,
+            rustc_hash::FxHashSet<lean_native::exe_meta::ExeName>,
+        > = FxHashMap::default();
         let mut mod_world_hash: FxHashMap<&str, Hash> = FxHashMap::default();
         let mut dirty_indices: Vec<usize> = Vec::new();
+        let mut lazy_world: Option<lean_native::exe_meta::ExeWorld> = None;
+        let mut world_applied_up_to: usize = 0;
 
-        for &idx in &topo_indices {
-            let (delta, direct, delta_hash) = loaded_deltas[idx]
+        for (topo_pos, &idx) in topo_indices.iter().enumerate() {
+            let (cached_opt, direct) = probed[idx]
                 .take()
-                .expect("delta computed")
+                .expect("probed")
                 .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
             let import_world_hash = compute_import_world_hash(
                 &self.base_key,
@@ -1789,6 +1798,46 @@ impl Programs {
                 &base_modules,
             )
             .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+
+            let mut closure: rustc_hash::FxHashSet<lean_native::exe_meta::ExeName> =
+                rustc_hash::FxHashSet::default();
+            for imp in &direct {
+                let im = llvm::parse_module_name(&imp.module);
+                closure.insert(im.clone());
+                if let Some(sub) = closures_by_name.get(&im) {
+                    closure.extend(sub.iter().cloned());
+                }
+            }
+
+            let (delta, delta_hash) = if let Some(cached) = cached_opt
+                && cached.import_world_hash == import_world_hash
+            {
+                (cached.delta, cached.delta_hash)
+            } else {
+                let world = lazy_world.get_or_insert_with(|| {
+                    llvm::load_base_world(&ws.base, &self.base_key, jobs)
+                        .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())))
+                });
+                while world_applied_up_to < topo_pos {
+                    let prev_idx = topo_indices[world_applied_up_to];
+                    if let Some(prev_delta) = &deltas[prev_idx] {
+                        world.apply_delta(prev_delta, false);
+                    }
+                    world_applied_up_to += 1;
+                }
+                let t = &tasks[idx];
+                llvm::finalize_and_cache_module_delta(
+                    &t.art_path,
+                    &t.art_hash,
+                    t.name,
+                    &compiler_id,
+                    import_world_hash,
+                    world,
+                    &closure,
+                    &t.world_path,
+                )
+                .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())))
+            };
 
             let mut mh = blake3::Hasher::new();
             mh.update(&delta_hash);
@@ -1816,6 +1865,8 @@ impl Programs {
                 dirty_indices.push(idx);
             }
 
+            closures_by_name.insert(delta.module_name.clone(), closure.clone());
+            import_closures[idx] = closure;
             deltas[idx] = Some(delta);
             direct_imports[idx] = direct;
         }
@@ -1829,12 +1880,14 @@ impl Programs {
         }
 
         if !dirty_indices.is_empty() {
-            let mut world = llvm::load_base_world(&ws.base, &self.base_key, jobs)
-                .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+            let mut world = lazy_world.unwrap_or_else(|| {
+                llvm::load_base_world(&ws.base, &self.base_key, jobs)
+                    .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())))
+            });
             let mut uses_lean: FxHashMap<lean_native::exe_meta::ExeName, bool> = FxHashMap::default();
 
             let mut mod_uses_lean: Vec<bool> = vec![false; tasks.len()];
-            for &idx in &topo_indices {
+            for (topo_pos, &idx) in topo_indices.iter().enumerate() {
                 let delta = deltas[idx].take().expect("delta stored");
                 let mname = delta.module_name.clone();
                 let ul = direct_imports[idx].iter().any(|imp| {
@@ -1850,7 +1903,9 @@ impl Programs {
                 });
                 uses_lean.insert(mname, ul);
                 mod_uses_lean[idx] = ul;
-                world.apply_delta(&delta, false);
+                if topo_pos >= world_applied_up_to {
+                    world.apply_delta(&delta, false);
+                }
             }
 
             enum LlvmOutcome {
@@ -1888,6 +1943,7 @@ impl Programs {
                                 t.name,
                                 &direct_imports[idx],
                                 mod_uses_lean[idx],
+                                &import_closures[idx],
                                 world_ref,
                                 &o_tmp,
                             ) {

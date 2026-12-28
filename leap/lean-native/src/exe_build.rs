@@ -2,9 +2,10 @@
 //! `rust-lld`) against stock Lean's runtime and core archives (`#![forbid(unsafe_code)]`).
 #![forbid(unsafe_code)]
 
-use crate::exe::emit_exe_module;
-use crate::exe_meta::{ExeModuleInfo, ExeWorld};
+use crate::exe::emit_exe_module_with_refs_in_closure;
+use crate::exe_meta::{ExeModuleInfo, ExeName, ExeWorld};
 use lean_rt::native::hex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,6 +43,7 @@ const EXE_LLC: &[&str] = &[
 pub fn exe_compiler_id() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(include_bytes!("exe.rs"));
+    h.update(include_bytes!("exe_borrow.rs"));
     h.update(include_bytes!("exe_lean_h.rs"));
     h.update(include_bytes!("exe_build.rs"));
     h.update(include_bytes!("exe_meta.rs"));
@@ -82,8 +84,25 @@ pub fn compile_exe_modules(
     world.hash_global_abi(&mut world_abi_hasher);
     let world_abi_hash = *world_abi_hasher.finalize().as_bytes();
 
+    let mut mod_imports: FxHashMap<&ExeName, Vec<&ExeName>> = FxHashMap::default();
     for m in modules {
-        let ll = emit_exe_module(m, world);
+        mod_imports.insert(
+            &m.module_name,
+            m.imports.iter().map(|imp| &imp.module).collect(),
+        );
+    }
+
+    for m in modules {
+        let mut closure: FxHashSet<ExeName> = FxHashSet::default();
+        let mut stack: Vec<&ExeName> = m.imports.iter().map(|imp| &imp.module).collect();
+        while let Some(cur) = stack.pop() {
+            if closure.insert(cur.clone())
+                && let Some(imps) = mod_imports.get(cur)
+            {
+                stack.extend(imps.iter().copied());
+            }
+        }
+        let ll = emit_exe_module_with_refs_in_closure(m, world, Some(&closure)).0;
         total_ll_bytes += ll.len();
         let mut h = blake3::Hasher::new();
         h.update(&id);
