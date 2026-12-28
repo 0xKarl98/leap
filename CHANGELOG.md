@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A script that runs with `leap env lean --run FILE` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env`. Before, a script that looked for `.olean` files through them found none (#1108).
+- A file or script that runs with `leap env lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 
 ## 4.37-0.17, 4.36-0.17
