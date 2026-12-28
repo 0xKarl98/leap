@@ -1687,7 +1687,8 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            run_leap_lean(&workspace, workspace_explicit, &[], Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
+            let env = resolve_lake_env(&workspace, &opts);
+            run_leap_lean(&workspace, workspace_explicit, &env, Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
         }
         "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
@@ -10164,8 +10165,7 @@ struct LeanFile<'a> {
     emit_ilean: Option<&'a Path>,
     /// `-R DIR`: override root directory for module name calculation.
     root_dir: Option<&'a Path>,
-    /// What `lake env` changes in the environment, which the file's commands see. For `lake lean` it has nothing: its result is the module's
-    /// build.
+    /// What `lake env` or `lake lean` changes in the environment, which the file's commands see.
     env: &'a [(String, Option<String>)],
 }
 

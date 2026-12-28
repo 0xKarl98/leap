@@ -1891,6 +1891,8 @@ fn build_with(
                 let looked_outside = reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || !reads.linter_files.is_empty() || reads.untracked || reads.path_observed || reads.dynamic_imports.is_some());
                 // Built in place of stock's file, which was not usable: another there may be.
                 if settings.as_deref().is_some_and(super::plan::is_as_is) { reads = None; }
+                // What a checked file saw of Lake's variables is not what the module's own build sees.
+                if is_only_target && !lean_env.is_empty() && reads.as_ref().is_some_and(|reads| reads.untracked) { reads = None; }
                 if !(forget_lane_state && matches!(s, Status::Built { .. })) {
                     cx.e.leave_local_simp_scope(0);
                 }
