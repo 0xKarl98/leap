@@ -212,17 +212,23 @@ def myNestedCat.parenthesizer : CategoryParenthesizer := fun _ => do
     return decide (n > 0)
   IO.println s!"format_trace={hasTrace}"
 
--- Deferred message logged inside `open ... in` and formatted after `in` pops (`#guard_msgs`), plus nested
--- `open ... in` and `withEnv` after a forwarded `open` command.
+-- Nested `open ... in`, `withEnv` after a forwarded `open` command, and `#guard_msgs` formatting deferred
+-- syntax messages captured before and after a forwarded `open` (`LiveEnvironment::with` / `live_reads`).
 namespace ScopedTokenEscape2
   scoped notation "myScopedPpTok2" => Nat.zero
 end ScopedTokenEscape2
 
-/-- info: «myScopedPpTok» -/
+/--
+info: «myScopedPpTok2»
+---
+info: myScopedPpTok2
+-/
 #guard_msgs in
-open ScopedTokenEscape in
 #eval show Elab.Command.CommandElabM Unit from do
-  logInfo (MessageData.ofSyntax (mkIdent `myScopedPpTok))
+  let saved ← getEnv
+  Elab.Command.elabCommand (← `(command| open ScopedTokenEscape2))
+  logInfo (MessageData.ofSyntax (mkIdent `myScopedPpTok2))
+  Elab.Command.liftCoreM <| withEnv saved <| logInfo (MessageData.ofSyntax (mkIdent `myScopedPpTok2))
 
 open ScopedTokenEscape in
 open ScopedTokenEscape2 in
