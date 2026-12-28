@@ -960,7 +960,7 @@ pub(crate) mod tests {
             let a = Artifact::map(&path, &hash).unwrap();
             assert!(a.is_partial());
             assert_eq!(a.section(Section::Records).unwrap(), b"records");
-            for s in [Section::Constants, Section::Kernel, Section::ColdEntries] {
+            for s in [Section::Constants, Section::Kernel, Section::ColdEntries, Section::Ilean] {
                 assert!(a.section(s).is_err() && a.section_lazy(s).is_err(), "{s:?}");
             }
             let (offset, _, _) = a.place(Section::Constants).unwrap();
