@@ -607,7 +607,7 @@ settle
 # a library whose own target fails. The name alone means the executable's to Lake; the archive has the library's. A plan of Lake's for the
 # name, kept from before, is not the archive's either.
 mkdir -p "$pair/rthree/tool" "$pair/ws3"
-printf 'import Lake\nopen Lake DSL\n\npackage rthree\n\n@[default_target]\nlean_lib Rthree where\n  roots := #[`Rthree, `Main]\n\nlean_exe tool where\n  srcDir := "tool"\n  root := `Main\n\ntarget other pkg : Unit := do\n  if ← System.FilePath.pathExists "%s" then error "other does not build"\n  return .nil\n\nlean_lib Other where\n  needs := #[other]\n' "$pair/broken" > "$pair/rthree/lakefile.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage rthree\n\n@[default_target]\nlean_lib Rthree where\n  roots := #[`Rthree, `Main]\n\nlean_exe tool where\n  srcDir := "tool"\n  root := `Main\n\ntarget other pkg : Unit := do\n  if ← System.FilePath.pathExists "%s" then error "other does not build"\n  return pure ()\n\nlean_lib Other where\n  needs := #[other]\n' "$pair/broken" > "$pair/rthree/lakefile.lean"
 printf 'def Rthree.three : Nat := 3\n' > "$pair/rthree/Rthree.lean"
 printf 'import Rthree\n\ntheorem Rthree.is : Rthree.three = 3 := rfl\n' > "$pair/rthree/Main.lean"
 printf 'def Other.four : Nat := 4\n' > "$pair/rthree/Other.lean"
