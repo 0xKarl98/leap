@@ -1153,7 +1153,11 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                                     socket: socket.clone(),
                                 });
                             };
-                            let mut stream = match UnixStream::connect_addr(&super::template::address(&socket)) {
+                            let addr = match super::template::address(&socket) {
+                                Ok(a) => a,
+                                Err(e) => { fail_ev(template_ended(&socket, e)); return; }
+                            };
+                            let mut stream = match UnixStream::connect_addr(&addr) {
                                 Ok(s) => s,
                                 Err(e) => { fail_ev(template_ended(&socket, format!("connect to the language server's template: {e}"))); return; }
                             };
