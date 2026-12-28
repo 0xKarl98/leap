@@ -768,14 +768,15 @@ impl BuildKernel {
             command.env_remove("LEAP_KERNEL_PREDECESSOR_FD");
         }
         let err_fd = crate::build::output::error_write_fd();
-        if let Some(fd) = err_fd {
+        if let Some(fd) = &err_fd {
             command.env("LEAP_BUILD_ERROR_FD", fd.as_raw_fd().to_string());
-            inherited.push(fd);
+            inherited.push(fd.as_fd());
         } else {
             command.env_remove("LEAP_BUILD_ERROR_FD");
         }
         let mut child = leap_sys::process::spawn_with_inherited_fds(&mut command, &inherited)
             .map_err(|e| format!("start kernel worker: {e}"))?;
+        drop(err_fd);
         drop(ctrl_worker);
         drop(cancel_r);
         drop(panics);
@@ -2188,15 +2189,25 @@ impl BuildKernel {
             Ok(new)
         })();
         let _ = std::fs::remove_file(image);
-        let Self::Background(mut new) = replacement? else { unreachable!("a started kernel worker") };
+        let mut new = match replacement {
+            Ok(Self::Background(new)) => new,
+            #[cfg(test)]
+            Ok(Self::Local(_)) => unreachable!("a started kernel worker"),
+            Err(e) => {
+                // Restage was abandoned before retirement: clear the old worker's successor handoff
+                // channel so subsequent commits stay local and a later restage can still proceed.
+                old.abort_trust_handoff();
+                return Err(e);
+            }
+        };
         old.unexposed.clear();
         let _ = old.finish_pending();
         old.request(&Request::Retire);
         let _ = old.answer();
         old.ended = true;
         // `new.registered` already holds `pending` (the modules registered on `new` outside `snapshot`).
-        // Keep exited retired predecessors unreaped until `Worker::drop` so their PIDs cannot be recycled
-        // while `new` (or a later successor) still trusts its predecessor's PID.
+        // Transfer retired predecessors to the live worker so `has_retired_alive` and `Worker::drop`
+        // reap them once their remaining sessions finish.
         new.retired = std::mem::take(&mut old.retired);
         new.trust_log = old.trust_log.take();
         new.owns_trust_log = std::mem::replace(&mut old.owns_trust_log, false);
@@ -3315,6 +3326,15 @@ impl Worker {
         }
     }
 
+    fn abort_trust_handoff(&mut self) {
+        let Some(ctrl) = self.ctrl.clone() else { return };
+        let mut stream = ctrl.lock().unwrap();
+        if stream.write_all(&[CTRL_ABORT_TRUST_EXPORT]).is_ok() && stream.flush().is_ok() {
+            let mut ack = [0u8; 1];
+            let _ = stream.read_exact(&mut ack);
+        }
+    }
+
     fn wire_module(&mut self, module: NativeModule) -> WireModule {
         self.wire_axioms.encode(module)
     }
@@ -4382,6 +4402,7 @@ fn works_for(thread: Option<&str>) -> super::running::At {
 const CTRL_FORK_FROZEN: u8 = 0;
 const CTRL_OPEN_ROOT: u8 = 1;
 const CTRL_EXPORT_TRUST: u8 = 2;
+const CTRL_ABORT_TRUST_EXPORT: u8 = 3;
 const CTRL_FORWARD_COMMIT: u8 = 4;
 
 /// The base kernel's latest frozen snapshot and how many `ImportSection`s since `LoadBootstrapImage` it includes.
@@ -5149,6 +5170,10 @@ fn listen_for_forks() -> Result<(), String> {
                         Ok(()) => { let _ = stream.write_all(&[0u8]); }
                         Err(msg) => write_ctrl_err(&mut stream, &msg),
                     }
+                }
+                CTRL_ABORT_TRUST_EXPORT => {
+                    process_trust().lock().unwrap().successor = None;
+                    let _ = stream.write_all(&[0u8]);
                 }
                 _ => {}
             }
@@ -11812,6 +11837,76 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "retired worker did not exit");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+
+        drop(base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abandoned_restage_leaves_live_worker_able_to_commit() {
+        let exe = std::env::current_exe().unwrap();
+        let bin = exe.ancestors().map(|d| d.join("leap-elab")).find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("no leap-elab binary above {}", exe.display()));
+        let dir = std::env::temp_dir().join(format!("leap-abandoned-restage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut st = Store::empty();
+        let prop = st.prop();
+        let c1 = Const { name: st.names.of("AbandonA"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
+        let c2 = Const { name: st.names.of("AbandonB"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
+        let env = crate::env::Env::new(Vec::new());
+
+        let mut base = BuildKernel::start_bin_with_trust(&bin, None, None, false, None).unwrap();
+        base.register_modules(&[(0, "M0".into()), (1, "M1".into())]).unwrap();
+        base.publish_frozen().unwrap();
+
+        // 1. Spawn fails after `open_trust_handoff`: old worker must reset `successor` and keep committing.
+        let pred1 = base.open_trust_handoff().unwrap();
+        let err = base.restage_with(
+            || { drop(pred1); Err("simulated spawn failure".into()) },
+            &dir.join("missing1.image"),
+            vec![],
+            &[],
+            &[],
+        ).unwrap_err();
+        assert!(err.contains("simulated spawn failure"), "{err}");
+
+        let m0 = NativeModule { index: 0, name: "M0".into(), imports: Vec::new(), partial_axioms: Vec::new(), expose_all: true, expose_private_of: Vec::new(), unexposed_defs: Default::default() };
+        base.begin_module(m0).unwrap();
+        base.check(&st, &env, &[&c1]).unwrap();
+        let (h0, _) = base.commit_module(Provenance::Source).unwrap();
+
+        // 2. Successor starts, then fails `load_bootstrap_image`: old worker must reset `successor`,
+        //    keep committing, and still succeed on a subsequent real restage.
+        let pred2 = base.open_trust_handoff().unwrap();
+        let bad_img = dir.join("missing2.image");
+        assert!(base.restage_with(
+            || BuildKernel::start_bin_with_trust(&bin, Some(pred2), None, false, None),
+            &bad_img,
+            vec![(0, h0)],
+            &[],
+            &[],
+        ).is_err());
+
+        let m1 = NativeModule { index: 1, name: "M1".into(), imports: Vec::new(), partial_axioms: Vec::new(), expose_all: true, expose_private_of: Vec::new(), unexposed_defs: Default::default() };
+        base.begin_module(m1).unwrap();
+        base.check(&st, &env, &[&c2]).unwrap();
+        let _ = base.commit_module(Provenance::Source).unwrap();
+
+        let good_img = dir.join("good.image");
+        let snap = base.start_restage(&good_img).unwrap();
+        base.await_restage(&good_img).unwrap();
+        let pred3 = base.open_trust_handoff().unwrap();
+        base.restage_with(
+            || BuildKernel::start_bin_with_trust(&bin, Some(pred3), None, false, None),
+            &good_img,
+            snap,
+            &[],
+            &[],
+        ).unwrap();
+        assert!(base.declared(&st, c1.name));
+        assert!(base.declared(&st, c2.name));
 
         drop(base);
         let _ = std::fs::remove_dir_all(&dir);
