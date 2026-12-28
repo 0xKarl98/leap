@@ -9,6 +9,7 @@ mod census;
 pub(crate) mod check;
 mod checkpoint;
 mod closure_names;
+mod columns;
 pub(crate) use checkpoint::{commit_root, of_root, Waits, DEFER_ROOTS};
 pub(crate) use checkpoint::covers_workspace_hits;
 pub(crate) use driver::{ONLY_CACHED, ONLY_CACHED_STAGE};
