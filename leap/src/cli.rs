@@ -9772,8 +9772,8 @@ fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash
         if !visited.insert(m.name.as_str()) {
             continue;
         }
-        for imp in &m.imports {
-            if let Some(&j) = by_name.get(imp.module.as_str())
+        for name in m.dependencies() {
+            if let Some(&j) = by_name.get(name)
                 && !visited.contains(plan.modules[j].name.as_str())
             {
                 stack.push(j);
@@ -10772,8 +10772,8 @@ fn lake_fresh_for(
     let mut seen: rustc_hash::FxHashSet<&str> = live_targets.iter().map(|m| m.name.as_str()).collect();
     let mut stack: Vec<&crate::build::plan::Module> = live_targets.clone();
     while let Some(m) = stack.pop() {
-        for imp in &m.imports {
-            if let Some(&dep) = by_name.get(imp.module.as_str())
+        for name in m.dependencies() {
+            if let Some(&dep) = by_name.get(name)
                 && seen.insert(dep.name.as_str())
             {
                 closure.push(dep);
@@ -11609,6 +11609,7 @@ fn dep_memo_inputs(
             inputs.update(&[0u8]);
         }
         for i in &m.imports { inputs.update(i.module.as_bytes()).update(i.flags().as_bytes()).update(b"\0"); }
+        for p in &m.plugins { inputs.update(b"plugin").update(p.as_bytes()).update(b"\0"); }
         inputs.update(&[u8::from(m.module)]);
     });
     inputs.update(&evictions.to_le_bytes());

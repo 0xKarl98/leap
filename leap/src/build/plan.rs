@@ -2771,6 +2771,12 @@ fn resolve_from_meta_with_kept(
                 visit(&imp.module, false, meta, parsed_libs, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
             }
         }
+        for p in plugins.iter().filter(|p| p.roots.is_none()) {
+            let library = match mref { ModRef::Seed(i) => &meta.seed_modules[i].lib_name, ModRef::Lib(i) => &meta.libs[i].name };
+            let warning = format!("warning: {library}: leap can't load the plugin `{}`, which is no Lean library or module of the workspace; the library is built without it", p.name);
+            // Once for the library, at the first of its modules.
+            if !rows.iter().any(|m| m.warnings.contains(&warning)) { warnings.push(warning); }
+        }
         let plugins: Vec<String> = plugin_roots(plugins).cloned().collect();
         for root in &plugins {
             visit(root, false, meta, parsed_libs, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
