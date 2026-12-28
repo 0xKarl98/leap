@@ -68,8 +68,8 @@ def build(text, module="A"):
     artifact = dict(l.rsplit(" ", 1) for l in (proj / ".lake/leap/set/modules.txt").read_text().splitlines())[module]
     return next(p for p in (work / "home/.cache/leap/artifacts" / f"{artifact}.oleap", proj / f".lake/leap/set/artifacts/{artifact}.oleap") if p.exists())
 
-def compare(pairs, command="artifact-changes"):
-    done = subprocess.run([leap, command], input="".join(f"{a} {b}\n" for a, b in pairs), capture_output=True, text=True, env={**os.environ, "HOME": str(work / "home")})
+def compare(pairs, *command):
+    done = subprocess.run([leap, *(command or ("artifact-changes",))], input="".join(f"{a} {b}\n" for a, b in pairs), capture_output=True, text=True, env={**os.environ, "HOME": str(work / "home")})
     assert done.returncode == 0, done.stderr
     return [json.loads(line) for line in done.stdout.splitlines()]
 
@@ -112,7 +112,7 @@ first, whole = closure(0), closure(1, top=files["Top"].replace("import Mid", "im
 private, public = ({"Mid": files["Mid"].replace("import Dep\n", f"import Dep\n{how}import New\n")} for how in ("", "public "))
 pairs = [(first, closure(2, private)), (first, closure(3, public)), (whole, closure(4, private, files["Top"].replace("import Mid", "import Mid\nimport all Mid"))),
     (first, closure(5, {"Dep": files["Dep"] + "public theorem more : 1 = 1 := rfl\ntheorem hidden : 1 = 1 := rfl\n"}))]
-found = compare(pairs, "import-changes")
+found = compare(pairs, "import-changes", os.path.realpath(work / "home/.cache/leap/toolchains" / os.environ["LEAN_ELAN"]))
 mid = found[0].get("below", {}).get("Mid")
 if mid != {**none, "imports": True} or len(found[0]["below"]) != 1: bad.append(f"a private import below: {json.dumps(found[0])}")
 if found[1] != {"view": "New is new"}: bad.append(f"a public import below: {json.dumps(found[1])}")

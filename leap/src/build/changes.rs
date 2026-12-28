@@ -181,18 +181,6 @@ impl Build {
         Ok(Build { artifact, header, tables: found })
     }
 
-    pub(crate) fn header(&self) -> &crate::artifact::Header { &self.header }
-
-    /// The artifacts of all that it imports, each after its own imports.
-    pub(crate) fn imports(&self) -> Result<crate::artifact::Manifest, String> { self.artifact.manifest() }
-
-    fn module_data(&self) -> super::module_data::ModuleData {
-        crate::json::from_slice_deep(self.artifact.section(Section::Module).expect("module data")).expect("module data")
-    }
-
-    /// Whether its file is in the module system.
-    pub(crate) fn is_module(&self) -> bool { self.module_data().visibility["module"] == true }
-
     /// The tables that an importer has at `level`. One that it doesn't have is empty.
     fn seen(&self, level: Level) -> Vec<Tables> {
         self.tables.iter().enumerate().map(|(k, t)| if level == Level::All || matches!(k, 0 | 1 | 4) { t.clone() } else { Vec::new() }).collect()
@@ -450,7 +438,11 @@ pub(crate) fn shown(old: &Build, new: &Build, level: Level) -> Value {
 /// `artifact-changes`: for each line `OLD NEW` of the input, two artifacts of a module, a line of JSON: at each [`Level`] what differs
 /// ([`shown`]). `interface` says whether the artifacts name the same digest of that level ([`super::interface::SelfDigests`]).
 pub(crate) fn command() {
-    let digests = |build: &Build| { let digests = build.module_data().self_digests.expect("digests"); [digests.meta_hash, digests.all_hash] };
+    let digests = |build: &Build| {
+        let module: super::module_data::ModuleData = crate::json::from_slice_deep(build.artifact.section(Section::Module).expect("module data")).expect("module data");
+        let digests = module.self_digests.expect("digests");
+        [digests.meta_hash, digests.all_hash]
+    };
     for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
         let (old, new) = pair.split_once(' ').expect("two artifacts");
         let [old, new] = [old, new].map(|path| Build::open(Path::new(path)).expect("an artifact"));
