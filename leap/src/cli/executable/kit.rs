@@ -2,7 +2,7 @@
 //! digest, so a failed update cannot disturb a running compiler or linker.
 #![forbid(unsafe_code)]
 use crate::artifact::{Hash, hex};
-use crate::cli::{TOOLCHAIN, TempPath, distribution_root, fail, lock_file, release_tag, unique_suffix};
+use crate::cli::{TOOLCHAIN, TempPath, distribution_root, fail, lock_file, release_tag};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
