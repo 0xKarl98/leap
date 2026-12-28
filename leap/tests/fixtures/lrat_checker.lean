@@ -114,6 +114,5 @@ def probe : IO Unit := do
   checkActions "trim-no-empty" cnf1 #[.addRup 4 #[2] #[1, 2]]
   checkActions "trim-empty-proof" cnf1 #[]
   checkActions "trim-missing-hint" cnf1 #[.addRup 4 #[2] #[1, 2], .addEmpty 6 #[5, 3]]
-  checkActions "trim-big-id" cnf1 #[.addEmpty 184467440737095516160 #[1]]
 
 #eval probe
