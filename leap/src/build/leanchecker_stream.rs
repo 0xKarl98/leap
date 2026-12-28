@@ -2665,41 +2665,53 @@ enum CachedMod {
 }
 
 const MAX_OPEN_MOD_CACHE: usize = 1024;
+const MAX_CACHED_OLEAN_BYTES: usize = 128 << 20;
+
+#[derive(Default)]
+struct OpenModCache {
+    map: FxHashMap<u32, Arc<CachedMod>>,
+    olean_bytes: usize,
+}
 
 fn open_cached_mod(
     m: u32,
     module: &str,
     src: &ChildModSource,
     need_full_proof: bool,
-    cache: &Mutex<FxHashMap<u32, Arc<CachedMod>>>,
+    cache: &Mutex<OpenModCache>,
 ) -> Result<Arc<CachedMod>, String> {
     {
         let g = cache.lock().unwrap();
-        if let Some(entry) = g.get(&m) {
+        if let Some(entry) = g.map.get(&m) {
             let needs_upgrade = matches!(entry.as_ref(), CachedMod::Oleap(art) if need_full_proof && art.is_partial());
             if !needs_upgrade {
                 return Ok(Arc::clone(entry));
             }
         }
     }
-    let opened = match src {
+    let (opened, add_bytes) = match src {
         ChildModSource::Oleap { path, hash } => {
             let mut art = open_regular_artifact(module, path, hash)?;
             if need_full_proof && art.is_partial() {
                 art = super::partial::whole_artifact(art)
                     .map_err(|e| format!("{module}: complete partial artifact: {e}"))?;
             }
-            Arc::new(CachedMod::Oleap(art))
+            (Arc::new(CachedMod::Oleap(art)), 0usize)
         }
-        ChildModSource::Olean(olean) => Arc::new(CachedMod::Olean(SafeOlean::open_lazy_parts(
-            olean,
-            true,
-            &STOCK_TOOLCHAIN,
-        )?)),
+        ChildModSource::Olean(olean) => {
+            let img = SafeOlean::open_lazy_parts(olean, true, &STOCK_TOOLCHAIN)?;
+            let sz = img.byte_len();
+            (Arc::new(CachedMod::Olean(img)), sz)
+        }
     };
     let mut g = cache.lock().unwrap();
-    if g.contains_key(&m) || g.len() < MAX_OPEN_MOD_CACHE {
-        g.insert(m, Arc::clone(&opened));
+    if g.map.contains_key(&m)
+        || (g.map.len() < MAX_OPEN_MOD_CACHE && g.olean_bytes.saturating_add(add_bytes) <= MAX_CACHED_OLEAN_BYTES)
+    {
+        if !g.map.contains_key(&m) {
+            g.olean_bytes = g.olean_bytes.saturating_add(add_bytes);
+        }
+        g.map.insert(m, Arc::clone(&opened));
     }
     Ok(opened)
 }
@@ -2942,7 +2954,7 @@ fn collect_refs_subset_child(
     wanted_cis: &[u32],
     skip_thm_proofs: bool,
     full_proof_cis: Option<&FxHashSet<u32>>,
-    cache: &Mutex<FxHashMap<u32, Arc<CachedMod>>>,
+    cache: &Mutex<OpenModCache>,
     out: &mut Vec<NameKey>,
 ) -> Result<(), String> {
     if wanted_cis.is_empty() {
@@ -3388,7 +3400,7 @@ fn run_decode_child_cone<W: Write>(
 
     // Step 4: iterative BFS cone expansion (batched per round, parallel across touched modules),
     // caching opened handles across rounds and into Step 5 so active modules are opened once.
-    let open_cache: Mutex<FxHashMap<u32, Arc<CachedMod>>> = Mutex::new(FxHashMap::default());
+    let open_cache: Mutex<OpenModCache> = Mutex::new(OpenModCache::default());
     let mut all_wanted: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
     while !worklist.is_empty() {
         let mut round_new: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
@@ -6870,5 +6882,109 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    /// Synthesize a minimal valid single-part `.olean` image with zero imports and zero constants,
+    /// matching `SafeOlean`'s exact header, alignment, DAG-order, and trailer checks.
+    fn make_minimal_olean(is_module: bool) -> Vec<u8> {
+        const BASE: u64 = 0x1000_0000;
+        const HEADER: usize = 88;
+        const DATA_OFFSET: usize = HEADER + 8;
+        // Layout inside data region (starts at DATA_OFFSET):
+        //   +0..+8:   root ptr -> ModuleData at offset DATA_OFFSET + 32
+        //   +8..+32:  empty Array (24 bytes: header 8 + size 8 + cap 8)
+        //   +32..+104: ModuleData ctor (72 bytes: header 8 + 7 obj ptrs 56 + 1 scalar byte + 7 pad)
+        let arr_off: usize = DATA_OFFSET + 8;
+        let root_off: usize = DATA_OFFSET + 32;
+        let data_size: usize = 104;
+        let total = DATA_OFFSET + data_size + 8;
+        let mut buf = vec![0u8; total];
+        buf[0..5].copy_from_slice(b"olean");
+        buf[5] = 4; // VERSION
+        buf[6] = 1; // GMP
+        let ver = STOCK_TOOLCHAIN.version.as_bytes();
+        buf[7..7 + ver.len()].copy_from_slice(ver);
+        buf[40..80].copy_from_slice(STOCK_TOOLCHAIN.githash.as_bytes());
+        buf[80..88].copy_from_slice(&BASE.to_le_bytes());
+        buf[HEADER..DATA_OFFSET].copy_from_slice(&(data_size as u64).to_le_bytes());
+        // Root pointer
+        buf[DATA_OFFSET..DATA_OFFSET + 8].copy_from_slice(&(BASE + root_off as u64).to_le_bytes());
+        // Empty Array at arr_off: rc=0, cs_sz=0, other=0, tag=246 (ARRAY_TAG), size=0, cap=0
+        buf[arr_off + 7] = 246;
+        // ModuleData at root_off: rc=0, cs_sz=72, objs=7, tag=0
+        buf[root_off + 4..root_off + 6].copy_from_slice(&72u16.to_le_bytes());
+        buf[root_off + 6] = 7;
+        buf[root_off + 7] = 0;
+        let arr_ptr = (BASE + arr_off as u64).to_le_bytes();
+        for f in 0..7 {
+            let p = root_off + 8 + f * 8;
+            buf[p..p + 8].copy_from_slice(&arr_ptr);
+        }
+        buf[root_off + 8 + 7 * 8] = u8::from(is_module);
+        // Trailer (num_closures=0, num_libs=0) is already zeroed.
+        buf
+    }
+
+    #[test]
+    fn safe_olean_copy_isolates_from_on_disk_mutation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "leap-olean-copy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let olean = tmp.join("Snap.olean");
+        std::fs::write(&olean, make_minimal_olean(false)).unwrap();
+
+        let src = ChildModSource::Olean(olean.clone());
+        let cache = Mutex::new(OpenModCache::default());
+        let opened = open_cached_mod(0, "Snap", &src, false, &cache).unwrap();
+
+        // Corrupt the on-disk `.olean` file after loading into the owned copy.
+        std::fs::write(&olean, b"corrupted-after-open").unwrap();
+
+        // Cached snapshot still sees the exact original unmutated image.
+        let again = open_cached_mod(0, "Snap", &src, false, &cache).unwrap();
+        let CachedMod::Olean(ref img) = *again else { panic!("expected SafeOlean") };
+        let (is_mod, cs) = img.module_constants(0).unwrap();
+        assert!(!is_mod);
+        assert_eq!(img.array_len(cs).unwrap(), 0);
+        drop(opened);
+        drop(again);
+
+        // An uncached Step 5 open (after cache eviction / fresh open) sees the corruption and rejects it.
+        assert!(
+            SafeOlean::open_lazy_parts(&olean, true, &STOCK_TOOLCHAIN).is_err(),
+            "uncached open must reject on-disk corruption"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cone_step5_rejects_on_disk_mutation_between_bfs_and_final_decode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "leap-cone-toctou-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let olean = tmp.join("Mut.olean");
+        std::fs::write(&olean, make_minimal_olean(false)).unwrap();
+
+        // Run Step 4 BFS ref walk on the valid file with a full (0-remaining) cache so Step 5 re-reads.
+        let src = ChildModSource::Olean(olean.clone());
+        let full_cache = Mutex::new(OpenModCache { map: FxHashMap::default(), olean_bytes: MAX_CACHED_OLEAN_BYTES });
+        let mut refs = Vec::new();
+        collect_refs_subset_child(0, "Mut", &src, &[], true, None, &full_cache, &mut refs).unwrap();
+
+        // Mutate the file on disk between Step 4 and Step 5.
+        std::fs::write(&olean, b"tampered-between-passes").unwrap();
+
+        // Step 5 re-opens and rejects the tampered file instead of trusting Step 4.
+        assert!(
+            open_cached_mod(0, "Mut", &src, false, &full_cache).is_err(),
+            "Step 5 must reject file mutated on disk after Step 4"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

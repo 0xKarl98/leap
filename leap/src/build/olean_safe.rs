@@ -11,7 +11,7 @@
 
 use lean_rt::verified::Toolchain;
 use num_bigint::BigUint;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 const HEADER: usize = 88;
@@ -25,7 +25,7 @@ const MPZ_TAG: u8 = 250;
 const THUNK_TAG: u8 = 251;
 
 struct SafePart {
-    map: memmap2::Mmap,
+    bytes: Vec<u8>,
     base: usize,
     data_end: usize,
     root: usize,
@@ -34,7 +34,7 @@ struct SafePart {
 impl SafePart {
     #[inline(always)]
     fn bytes(&self) -> &[u8] {
-        &self.map
+        &self.bytes
     }
 }
 
@@ -87,9 +87,9 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-fn map_regular_file(path: &Path) -> Result<Option<memmap2::Mmap>, String> {
+fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+    let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -98,16 +98,12 @@ fn map_regular_file(path: &Path) -> Result<Option<memmap2::Mmap>, String> {
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    let len = meta.len() as usize;
-    if len < DATA_OFFSET + 16 || len % 8 != 0 {
-        return Err(format!("{}: {len} bytes, not an image", path.display()));
-    }
-    let map = leap_sys::mmap::try_map_immutable(&f).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(map))
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.read_to_end(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(buf))
 }
 
-fn parse_part(map: memmap2::Mmap, path: &Path, toolchain: &Toolchain<'_>, earlier: &[SafePart]) -> Result<SafePart, String> {
-    let bytes: &[u8] = &map;
+fn parse_part(bytes: Vec<u8>, path: &Path, toolchain: &Toolchain<'_>, earlier: &[SafePart]) -> Result<SafePart, String> {
     let at = |what: String| format!("{}: {what}", path.display());
     let len = bytes.len();
     if len < DATA_OFFSET + 16 || len % 8 != 0 {
@@ -134,16 +130,16 @@ fn parse_part(map: memmap2::Mmap, path: &Path, toolchain: &Toolchain<'_>, earlie
             toolchain.githash
         )));
     }
-    let base = read_u64(bytes, 80) as usize;
-    let data_size = read_u64(bytes, HEADER) as usize;
+    let base = read_u64(&bytes, 80) as usize;
+    let data_size = read_u64(&bytes, HEADER) as usize;
     if data_size < 8 || data_size % 8 != 0 {
         return Err(at(format!("data_size {data_size:#x}")));
     }
     let Some(data_end) = DATA_OFFSET.checked_add(data_size).filter(|&end| end + 8 == len) else {
         return Err(at(format!("data_size {data_size:#x} does not match image length {len:#x}")));
     };
-    let num_closures = read_u32(bytes, data_end);
-    let num_libs = read_u32(bytes, data_end + 4);
+    let num_closures = read_u32(&bytes, data_end);
+    let num_libs = read_u32(&bytes, data_end + 4);
     if num_closures != 0 || num_libs != 0 {
         return Err(at(format!("image trailer has {num_closures} closures and {num_libs} libs")));
     }
@@ -156,38 +152,43 @@ fn parse_part(map: memmap2::Mmap, path: &Path, toolchain: &Toolchain<'_>, earlie
     if data_end > u32::MAX as usize {
         return Err(at(format!("{data_end} bytes, more than a part holds")));
     }
-    let root = read_u64(bytes, DATA_OFFSET) as usize;
-    Ok(SafePart { map, base, data_end, root })
+    let root = read_u64(&bytes, DATA_OFFSET) as usize;
+    Ok(SafePart { bytes, base, data_end, root })
 }
 
 impl SafeOlean {
-    /// Open `olean` read-only via `mmap`, plus `.server`/`.private` when `load_extra_if_module` is true
-    /// and part 0 has `is_module = true`.
+    /// Read `olean` into an owned immutable buffer, plus `.server`/`.private` when `load_extra_if_module`
+    /// is true and part 0 has `is_module = true`. Copying into private buffers avoids any TOCTOU if
+    /// another process modifies an `.olean` file on disk between validation and replay.
     pub(super) fn open_lazy_parts(
         olean: &Path,
         load_extra_if_module: bool,
         toolchain: &Toolchain<'_>,
     ) -> Result<SafeOlean, String> {
-        let map0 = map_regular_file(olean)?.ok_or_else(|| format!("{}: file not found", olean.display()))?;
-        let p0 = parse_part(map0, olean, toolchain, &[])?;
+        let b0 = read_regular_file(olean)?.ok_or_else(|| format!("{}: file not found", olean.display()))?;
+        let p0 = parse_part(b0, olean, toolchain, &[])?;
         let mut olean_img = SafeOlean { parts: Vec::with_capacity(3) };
         olean_img.parts.push(p0);
         if load_extra_if_module {
             let (is_module, _) = olean_img.module_header(0)?;
             if is_module {
                 let s_file = super::leanchecker::adjust_olean_level(olean, ".server");
-                if let Some(map1) = map_regular_file(&s_file)? {
-                    let p1 = parse_part(map1, &s_file, toolchain, &olean_img.parts)?;
+                if let Some(b1) = read_regular_file(&s_file)? {
+                    let p1 = parse_part(b1, &s_file, toolchain, &olean_img.parts)?;
                     olean_img.parts.push(p1);
                     let p_file = super::leanchecker::adjust_olean_level(olean, ".private");
-                    if let Some(map2) = map_regular_file(&p_file)? {
-                        let p2 = parse_part(map2, &p_file, toolchain, &olean_img.parts)?;
+                    if let Some(b2) = read_regular_file(&p_file)? {
+                        let p2 = parse_part(b2, &p_file, toolchain, &olean_img.parts)?;
                         olean_img.parts.push(p2);
                     }
                 }
             }
         }
         Ok(olean_img)
+    }
+
+    pub(super) fn byte_len(&self) -> usize {
+        self.parts.iter().map(|p| p.bytes.len()).sum()
     }
 
     pub(super) fn num_parts(&self) -> usize {
