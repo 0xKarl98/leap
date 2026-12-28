@@ -66,11 +66,11 @@ impl RootKernels {
             return kernel;
         }
         let root = key.expect("the module's kernel waits while a root's runs");
-        let parent_pid = self.waiting.get(&None).and_then(|k| k.worker_pid());
         let Root { name, imports, partial_axioms, expose_all, expose_private_of, sections, own_from } = &self.roots[&root];
+        let parent = self.waiting.get_mut(&None);
         crate::kernel::worker::BuildKernel::open_root_with(
-            || match parent_pid {
-                Some(pid) => crate::kernel::worker::BuildKernel::open_session_on(pid),
+            || match parent {
+                Some(parent) => parent.open_root_session(),
                 None => crate::kernel::worker::BuildKernel::start(),
             },
             &self.sources,
