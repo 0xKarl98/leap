@@ -1899,5 +1899,5 @@ run_meta do
 /// the next request takes a number from the name generator again.
 #[test]
 fn restored_states_forget_reused_realizations() {
-    check_project(&[("CompPoly", include_str!("../fixtures/reused_realizations_after_restore.lean"))]);
+    check_project(&[("AeneasMeta", include_str!("../fixtures/reused_realizations_after_restore.lean"))]);
 }
