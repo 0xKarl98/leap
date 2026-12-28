@@ -5482,7 +5482,7 @@ impl Workspace {
         } else {
             // A file's jobs are those of what it imports. The plan's other libraries, whose modules it keeps when they are built, have the
             // native parts linked last: to ask Lake whether these are up to date runs their jobs.
-            let of_file = lean_file.map(|_| {
+            let of_file = (lean_file.is_some() && !plan.natives.is_empty()).then(|| {
                 let mut own = plan.clone();
                 retain_modules_below(&mut own, modules, |_| false);
                 own

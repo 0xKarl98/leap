@@ -437,6 +437,7 @@ rebuilt "$work/gap.log" "\(Dep\|Base\)"
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
 # is built either.
 consumer gap-file
+rm -f "$work/gen-ran"
 printf '\nrequire dep2 from git "%s" @ "main"\n' "$work/dep2" >> lakefile.lean
 mkdir Root
 printf 'import Dep2\nimport Root.Plain\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
