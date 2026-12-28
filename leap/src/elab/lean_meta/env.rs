@@ -472,7 +472,7 @@ pub(crate) const SPEC_CACHE_EXT: &str = "_private.Lean.Compiler.LCNF.Specialize.
 /// and whose imported entries are only ever read through `getModuleEntries` / `getModuleIREntries` /
 /// `declaration_entry` / `compiler::lookup` (all overridden natively in O(1)), so `build_state` in file builds can
 /// skip `collect_project_entries` (avoiding cold-entries / IR mmaps across all imports) and `lean_entries`.
-fn ignores_imported_entries(name: &str) -> bool {
+pub(crate) fn ignores_imported_entries(name: &str) -> bool {
     matches!(
         name,
         "_private.Lean.DocString.Extension.0.Lean.moduleDocExt"
