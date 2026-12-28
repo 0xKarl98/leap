@@ -3225,45 +3225,34 @@ fn find_cached_exe_target<'a>(plan: &'a Plan, name: &str) -> Option<&'a crate::b
     })
 }
 
+/// Keep of `plan`'s modules `targets`, what they import, and those that `keeps` says, and of its native parts those of a module kept. Whether
+/// any module went.
+fn retain_modules_below(plan: &mut Plan, targets: &[String], keeps: impl Fn(&crate::build::plan::Module) -> bool) -> bool {
+    let by_name: rustc_hash::FxHashMap<&str, usize> = plan.modules.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
+    let mut stack: Vec<usize> = targets.iter().filter_map(|t| by_name.get(t.as_str()).copied()).collect();
+    let mut below = vec![false; plan.modules.len()];
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut below[i], true) { continue; }
+        stack.extend(plan.modules[i].imports.iter().filter_map(|imp| by_name.get(imp.module.as_str()).copied()).filter(|&j| !below[j]));
+    }
+    let before = plan.modules.len();
+    let mut below = below.into_iter();
+    plan.modules.retain(|m| below.next().expect("a mark for each module") || keeps(m));
+    plan.source_hash = None;
+    let kept: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+    for n in &mut plan.natives { n.modules.retain(|m| kept.contains(m.as_str())); }
+    plan.natives.retain(|n| !n.modules.is_empty());
+    plan.modules.len() < before
+}
+
 /// Restrict `plan` to a single module (`target_name`) and its transitive import closure, also keeping all
 /// external dependency modules when `keep_external_deps` is true (preserving the workspace's shared
 /// dependency set). Drops unrelated custom targets, executables, native libraries, stale `native_files` and the
 /// requested module facets.
 fn restrict_plan_to_module(plan: &mut Plan, target_name: &str, keep_external_deps: bool) {
-    let by_name: rustc_hash::FxHashMap<&str, usize> = plan
-        .modules
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.name.as_str(), i))
-        .collect();
-    let Some(&root_idx) = by_name.get(target_name) else { return };
-    let mut keep: Vec<bool> = plan
-        .modules
-        .iter()
-        .map(|m| keep_external_deps && m.package != plan.root)
-        .collect();
-    let mut stack = vec![root_idx];
-    while let Some(i) = stack.pop() {
-        if keep[i] {
-            continue;
-        }
-        keep[i] = true;
-        for imp in &plan.modules[i].imports {
-            if let Some(&j) = by_name.get(imp.module.as_str())
-                && !keep[j]
-            {
-                stack.push(j);
-            }
-        }
-    }
-    let mut keep_iter = keep.into_iter();
-    plan.modules.retain(|_| keep_iter.next().unwrap_or(false));
-    plan.source_hash = None;
-    let kept_names: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
-    for n in &mut plan.natives {
-        n.modules.retain(|m| kept_names.contains(m.as_str()));
-    }
-    plan.natives.retain(|n| !n.modules.is_empty());
+    if !plan.modules.iter().any(|m| m.name == target_name) { return; }
+    let root = plan.root.clone();
+    retain_modules_below(plan, &[target_name.to_owned()], |m| keep_external_deps && m.package != root);
     plan.custom_targets.clear();
     plan.elab_only_targets.clear();
     plan.native_files = None;
@@ -5523,10 +5512,22 @@ impl Workspace {
         let (native_files, verified_natives) = if cfg.olean_only || !self.runs_jobs() {
             self.available_natives(plan)
         } else {
-            let nf = self.natives(plan, cfg);
+            // A file's jobs are those of what it imports. The plan's other libraries, whose modules it keeps when they are built, have the
+            // native parts linked last: to ask Lake whether these are up to date runs their jobs.
+            let of_file = (lean_file.is_some() && !plan.natives.is_empty()).then(|| {
+                let mut own = plan.clone();
+                retain_modules_below(&mut own, modules, |_| false);
+                own
+            });
+            let mut nf = self.natives(of_file.as_ref().unwrap_or(plan), cfg);
             self.custom_targets(plan, cfg);
-            let verified: rustc_hash::FxHashSet<(String, String)> =
+            let mut verified: rustc_hash::FxHashSet<(String, String)> =
                 nf.iter().map(|r| (r.package.clone(), r.library.clone())).collect();
+            if of_file.is_some() {
+                let (linked, verified_linked) = self.natives_as_linked(plan);
+                nf.extend(linked.into_iter().filter(|r| !verified.contains(&(r.package.clone(), r.library.clone()))));
+                verified.extend(verified_linked);
+            }
             (nf, verified)
         };
         let mut native_keys = plan.native_fingerprints(&native_files, &verified_natives);
@@ -5534,12 +5535,17 @@ impl Workspace {
             return finish_report(&[], cfg);
         }
         let has_ad_hoc = plan.modules.iter().any(|m| m.is_ad_hoc_override());
-        let dep_count = plan.dependencies_unordered().len();
         let mut failed: Vec<String> = Vec::new();
         let roots: Vec<_> = if link_exes && !cfg.olean_only {
             plan.targets.iter().filter_map(|t| t.exe.as_ref().map(|e| e.root.clone())).collect()
         } else { Vec::new() };
         let mut dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.map(|_| cfg));
+        // A file takes the set of all the workspace's dependencies, which serves the next file too, when they are built. It has none built
+        // that it does not import.
+        if lean_file.is_some() && !matches!(dep_match, DependencySetMatch::Complete(_)) && retain_modules_below(plan, modules, |_| false) {
+            dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.map(|_| cfg));
+        }
+        let dep_count = plan.dependencies_unordered().len();
         if !cfg.no_cache && !cfg.olean_only {
             if over.is_some() && dep_count == 0 {
                 // What it takes is there.
