@@ -9725,7 +9725,9 @@ fn a_librarys_plugins_run_as_with_lake() {
             let name = l.split_once("Built ").or_else(|| l.split_once("Building "))?.1.split(' ').next()?;
             (!name.contains(':') && name.chars().next().is_some_and(char::is_uppercase)).then(|| name.to_owned())
         }).collect();
+        // Lake can build a module of a plugin twice at once, for the plugin and for an import.
         built.sort();
+        built.dedup();
         (out.status.success(), messages, built, text)
     };
     let same = |what: &str, args: &[&str]| {
