@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench/lsp"))
 from diff import LspClient
 
 FILES = {"Opts.lean": "def bar := 3\n", "Opts/Good.lean": "def bar := 3\n", "FromDep.lean": "def foo := 3\n", "Imports.lean": "def foo := 3\n",
-         "Mod.lean": "def e := 1\n", "Words.lean": "def foo := 3\n"}
+         "Mod.lean": "def e := 1\n", "Words/Default.lean": "def foo := 3\n"}
 
 root = Path(sys.argv[1]).resolve()
 client = LspClient(sys.argv[2:], root, {k: v for k, v in os.environ.items() if k != "LEAN_PATH"})

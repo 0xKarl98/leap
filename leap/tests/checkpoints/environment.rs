@@ -9767,7 +9767,7 @@ fn a_librarys_plugins_run_as_with_lake() {
     };
     let (l, s) = (messages(&ours, &[leap.as_ref(), "serve".as_ref()]), messages(&theirs, &[stock.as_ref(), "serve".as_ref()]));
     assert_eq!(l, s);
-    assert!(l["Opts.lean"].to_string().contains("words 1: bar") && l["Words.lean"].as_array().unwrap().is_empty(), "{l}");
+    assert!(l["Opts.lean"].to_string().contains("words 1: bar") && l["Words/Default.lean"].as_array().unwrap().is_empty(), "{l}");
     // The plugin's error stops the module, and what `lean` is not told of does nothing.
     edit("Opts/Good.lean", "foo := 2", "bar := 2\ndef foo := 2");
     assert!(!same("a linter's error", &["build", "Opts"]).0);
