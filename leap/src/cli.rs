@@ -1553,7 +1553,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            run_leap_lean(&workspace, workspace_explicit, Some(file), None, cfg, &defines, &[], false, LeanInvocationMode::LakeSetup)
+            run_leap_lean(&workspace, workspace_explicit, &[], Some(file), None, cfg, &defines, &[], false, LeanInvocationMode::LakeSetup)
         }
         "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
@@ -1619,10 +1619,12 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                         if inv.setup.is_some() {
                             return setup_file::run_lean_with_setup(&inv, stdin_src.as_ref(), &workspace);
                         }
+                        let lake_env = resolve_lake_env(&workspace, &opts);
                         if let Some(run_args) = inv.run {
                             init_lean_patch_for_dir(&workspace).unwrap_or_else(|e| fail(&e));
                             return run_lean_script(
                                 Some(&workspace),
+                                &lake_env,
                                 inv.file.as_deref(),
                                 stdin_src.as_ref(),
                                 &inv.defines,
@@ -1634,6 +1636,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                         return run_leap_lean(
                             &workspace,
                             workspace_explicit,
+                            &lake_env,
                             inv.file.as_deref(),
                             stdin_src.as_ref(),
                             cfg,
@@ -3177,6 +3180,7 @@ fn restrict_plan_to_module(plan: &mut Plan, target_name: &str, keep_external_dep
 fn run_leap_lean(
     workspace: &Path,
     workspace_explicit: bool,
+    lake_env: &[(String, Option<String>)],
     file: Option<&str>,
     stdin_src: Option<&StdinSource>,
     mut cfg: BuildCfg,
@@ -3295,9 +3299,18 @@ fn run_leap_lean(
         name
     };
 
+    // Whether `lean` misses one of its own modules, and then its error.
+    let misses_own = |base: &Path| raw_header.as_ref().and_then(|(_, imports)| missing_of_lean(base, imports, lake_env)).is_some_and(|message| {
+        let source = lean_source(&file_in_ws);
+        let (line, col) = crate::build::plan::line_col(&source, crate::parse::module::raw_header_start_pos(&source));
+        print_raw_lean_error(&lean_name, line, col, None, include_end_pos, json, &message);
+        true
+    });
+
     if has_lakefile(&ws_abs) {
         let ws = Workspace::new(ws_abs.clone());
         ws.allow(ProjectWork::None);
+        if misses_own(&ws.base) { return 1; }
         if mode == LeanInvocationMode::RawLean {
             ws.headers.set(crate::build::plan::Headers::SourcesElseBuilds);
             if !has_manifest(&ws_abs) { ws.make_manifest(cfg); }
@@ -3476,6 +3489,7 @@ fn run_leap_lean(
     let Some((is_module, imports)) = standalone_header(&file_lex) else { return 1; };
     let base = toolchain_set();
     use_toolchain(&base);
+    if misses_own(&base) { return 1; }
     let base_set = load_manifest(&base);
     let base_names: rustc_hash::FxHashSet<&str> = base_set.names().collect();
     if let Some(missing) = imports.iter().find(|i| !base_names.contains(i.module.as_str())) {
@@ -3493,6 +3507,18 @@ fn run_leap_lean(
         ));
     }
     build_standalone_file(&base, &file_lex, &ws_lex, lean_file, is_module, &imports, cfg, defines, dynlibs, mode, None, &[])
+}
+
+/// The error of `lean` for the imports `imports` of a file when it doesn't find one of Lean's own modules, of the toolchain's set `base`,
+/// that they need: a directory before the toolchain's on the search path has something of its root. `lake_env` is what `lake env`
+/// changes in the environment.
+fn missing_of_lean(base: &Path, imports: &[crate::build::plan::Import], lake_env: &[(String, Option<String>)]) -> Option<String> {
+    use crate::build::found;
+    let search_path = olean_search_path(Some(lake_env), None);
+    let roots = found::roots_elsewhere(&search_path, |_| &[], &try_toolchain_prefix().ok()?.join("lib/lean"));
+    if roots.is_empty() { return None; }
+    let missing = found::first_missing_of(&load_set(base), &roots, imports.iter().map(|i| i.module.as_str()))?;
+    Some(crate::build::lsp_env::format_unknown_import(&missing, &search_path, None))
 }
 
 /// A set of a command's own ([`Workspace::own_set`]).
@@ -9186,7 +9212,7 @@ impl Workspace {
     /// elaborated from. The toolchain's modules `hidden` are not found.
     #[allow(clippy::too_many_arguments)]
     fn choose_builds(&self, imports: &[String], is_run: bool, packages: &Plan, set: Option<&crate::build::deps::DependencySet>, found: &crate::build::found::FoundBuilds,
-        hidden: &rustc_hash::FxHashSet<&str>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
+        hidden: &crate::build::found::Hidden<'_>, cfg: BuildCfg) -> Result<Chosen, NoBuilds>
     {
         use crate::build::plan::{Module, Natives};
         type Map<K, V> = rustc_hash::FxHashMap<K, V>;
@@ -9249,7 +9275,7 @@ impl Workspace {
             if whole.contains(name.as_str()) { taken.insert(name); continue; }
             // `lean` looks for this one of Lean's own modules where it is not, and the set would have Lean's.
             if hidden.contains(name.as_str()) {
-                return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: name, plan: packages.clone() })));
+                return Err(NoBuilds::Missing(Box::new(MissingImport { known: false, built: Vec::new(), import: hidden.first_missing(&name), plan: packages.clone() })));
             }
             let has_leap = of_leap.contains_key(name.as_str());
             let waits = found.waiting().iter().find(|root| root.module == name);
@@ -13996,9 +14022,11 @@ fn cxx_runtime(objects: &[PathBuf]) -> Vec<&'static str> {
 
 /// `lean --run [FILE] [ARG…]` (with or without `--stdin`, `--json`, `-D`): build the script over the toolchain's
 /// set, or in a workspace that is built over the workspace's, print its messages as `lean` does, and run its `main`
-/// unless one is an error. Its exit status; an import the set lacks is Lean's error.
+/// unless one is an error. Its exit status; an import the set lacks is Lean's error. `lake_env` is what `lake env` changes in the
+/// environment, for the script as it runs.
 fn run_lean_script(
     workspace: Option<&Path>,
+    lake_env: &[(String, Option<String>)],
     file: Option<&str>,
     stdin_src: Option<&StdinSource>,
     defines: &[(String, String)],
@@ -14058,6 +14086,7 @@ fn run_lean_script(
         Ok(header) => header,
         Err((pos, message)) => return error_at(pos, &message),
     };
+    if let Some(message) = missing_of_lean(&toolchain, &imports, lake_env) { return error_at(crate::parse::module::raw_header_start_pos(&source), &message); }
     // With a read-only home cache, a workspace's set is what the project could have written: the script runs over the
     // toolchain alone.
     let workspace = workspace.filter(|_| crate::elab::lean_meta::cache_base_dir().is_none());
@@ -14108,7 +14137,7 @@ fn run_lean_script(
     };
     print(&messages, json_messages.as_deref());
     let leap = std::env::current_exe().expect("this executable");
-    run_main_attached(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), &[])
+    run_main_attached(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), lake_env)
 }
 
 /// Entry point when invoked under the name `lean`:
@@ -14183,6 +14212,7 @@ fn lean_main_in(args: &[String], dir: &Path) -> i32 {
                 init_lean_patch_for_dir(&start).unwrap_or_else(|e| fail(&e));
                 return run_lean_script(
                     None,
+                    &[],
                     inv.file.as_deref(),
                     stdin_src.as_ref(),
                     &inv.defines,
@@ -14196,6 +14226,7 @@ fn lean_main_in(args: &[String], dir: &Path) -> i32 {
             return run_leap_lean(
                 &workspace,
                 false,
+                &[],
                 inv.file.as_deref(),
                 stdin_src.as_ref(),
                 cfg,
@@ -14508,10 +14539,14 @@ fn plan_src_search_path(plan: Option<&Plan>) -> String {
 /// raw `LEAN_PATH` entries (`SearchPath.parse`, preserving empty entries) from `Plan::env` when in
 /// a Lake workspace (or the process environment otherwise), followed by `<toolchain>/lib/lean`.
 fn plan_olean_search_path(plan: Option<&Plan>, prefix: Option<&Path>) -> Vec<String> {
+    olean_search_path(plan.map(|p| &p.env[..]), prefix)
+}
+
+/// [`plan_olean_search_path`] with the changes `env` of the environment.
+fn olean_search_path(env: Option<&[(String, Option<String>)]>, prefix: Option<&Path>) -> Vec<String> {
     let mut dirs = Vec::new();
-    let lean_path = match plan {
-        Some(p) => p
-            .env
+    let lean_path = match env {
+        Some(env) => env
             .iter()
             .rev()
             .find(|(k, _)| k == "LEAN_PATH")

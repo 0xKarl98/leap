@@ -498,25 +498,19 @@ impl FoundBuilds {
         self.lost.iter().any(|(m, l)| m == module && l == lib)
     }
 
-    /// The toolchain's modules, of its set `toolchain`, that `lean` does not find: it looks for a root in one directory, and one before the
-    /// toolchain's, `lib`, has something else of theirs, or of what they import.
-    pub fn hidden_of_toolchain<'a>(&self, toolchain: &'a super::deps::DependencySet, lib: &Path) -> rustc_hash::FxHashSet<&'a str> {
-        let mut is_hidden: FxHashMap<&str, bool> = FxHashMap::default();
-        for module in toolchain.names() {
-            is_hidden.entry(root_of(module)).or_insert_with_key(|root| {
-                let dir = super::lsp_env::find_root(root, &self.search_path, self.dirs_with_root_of(root));
-                dir.is_some_and(|dir| !has_root_of_lean(Path::new(dir), root, lib))
-            });
-        }
-        let mut hidden = rustc_hash::FxHashSet::default();
-        if is_hidden.values().any(|hidden| *hidden) {
+    /// Lean's own modules, of the toolchain's set `toolchain`, that `lean` does not find: it looks for a root in one directory, and one
+    /// before the toolchain's, `lib`, has something else of theirs, or of what they import.
+    pub fn hidden_of_toolchain<'a>(&self, toolchain: &'a super::deps::DependencySet, lib: &Path) -> Hidden<'a> {
+        let roots = roots_elsewhere(&self.search_path, |root| self.dirs_with_root_of(root), lib);
+        let mut modules = rustc_hash::FxHashSet::default();
+        if !roots.is_empty() {
             // Each comes after what it imports.
             for m in &toolchain.modules {
                 let name = m.header.module.as_str();
-                if is_hidden[root_of(name)] || m.header.direct.iter().any(|i| hidden.contains(i.module.as_str())) { hidden.insert(name); }
+                if roots.contains(root_of(name)) || m.header.direct.iter().any(|i| modules.contains(i.module.as_str())) { modules.insert(name); }
             }
         }
-        hidden
+        Hidden { toolchain, roots, modules }
     }
 
     /// The directories of the search path that have builds of the set of the root of `module`.
@@ -528,6 +522,56 @@ impl FoundBuilds {
     pub fn dirs_made_with_root_of(&self, module: &str) -> &[String] {
         self.made.get(root_of(module)).map_or(&[], Vec::as_slice)
     }
+}
+
+/// Lean's own modules that `lean` does not find ([`FoundBuilds::hidden_of_toolchain`]).
+pub(crate) struct Hidden<'a> {
+    toolchain: &'a super::deps::DependencySet,
+    /// The roots that it looks for elsewhere, and the modules of these and over them.
+    roots: rustc_hash::FxHashSet<String>,
+    modules: rustc_hash::FxHashSet<&'a str>,
+}
+
+impl Hidden<'_> {
+    pub fn contains(&self, module: &str) -> bool { self.modules.contains(module) }
+
+    /// The one that `lean` misses as it comes to the hidden `module`.
+    pub fn first_missing(&self, module: &str) -> String {
+        first_missing_of(self.toolchain, &self.roots, [module]).expect("a hidden module")
+    }
+}
+
+/// Lean's own module roots, those that the toolchain's `lib` has, that `lean` looks for in another directory of `search_path`, which has
+/// something else of theirs: files, or builds of leap's (`built`).
+pub(crate) fn roots_elsewhere<'a>(search_path: &[String], built: impl Fn(&str) -> &'a [String], lib: &Path) -> rustc_hash::FxHashSet<String> {
+    let files = std::fs::read_dir(lib).into_iter().flatten().flatten();
+    files.filter_map(|file| file.file_name().to_str()?.strip_suffix(".olean").map(str::to_owned)).filter(|root| {
+        super::lsp_env::find_root(root, search_path, built(root)).is_some_and(|dir| !has_root_of_lean(Path::new(dir), root, lib))
+    }).collect()
+}
+
+/// The first module of the roots `roots` that `lean` comes to from `imports`: it reads a module, then what that imports.
+pub(crate) fn first_missing<M: Clone + Eq + std::hash::Hash>(
+    roots: &rustc_hash::FxHashSet<String>, imports: Vec<M>, mut name: impl FnMut(&M) -> String, mut direct: impl FnMut(&M) -> Vec<M>,
+) -> Option<String> {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut todo: Vec<M> = imports.into_iter().rev().collect();
+    while let Some(module) = todo.pop() {
+        if !seen.insert(module.clone()) { continue; }
+        let text = name(&module);
+        if roots.contains(root_of(&text)) { return Some(text); }
+        todo.extend(direct(&module).into_iter().rev());
+    }
+    None
+}
+
+/// [`first_missing`] through the modules of the toolchain's set `toolchain`.
+pub(crate) fn first_missing_of<'a>(
+    toolchain: &'a super::deps::DependencySet, roots: &rustc_hash::FxHashSet<String>, imports: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let headers: FxHashMap<&str, &crate::artifact::Header> = toolchain.modules.iter().map(|m| (m.header.module.as_str(), &m.header)).collect();
+    first_missing(roots, imports.into_iter().collect(), |m| (*m).to_owned(),
+        |m| headers.get(m).into_iter().flat_map(|header| header.direct.iter().map(|i| i.module.as_str())).collect())
 }
 
 fn root_of(module: &str) -> &str {

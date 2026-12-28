@@ -1978,12 +1978,19 @@ fn lean_runs_over_the_builds_that_are_there() {
     write("p/OfLake.lean", "import Lake.Util.Name\ndef ofLake := 5\n");
     write("p/Above.lean", "import OfLake\ndef above := ofLake\n");
     write("p/Static.lean", "import Above\ndef main : IO Unit := IO.println above\n");
+    write("p/OfLean.lean", "import Lake.Util.Name\n#eval 1\ndef main : IO Unit := IO.println 2\n");
+    write("p/OfStd.lean", "import Lean\n#eval 1\ndef main : IO Unit := IO.println 2\n");
     for bin in [&stock, &leap] { builds(bin, "Above"); }
     for (name, has) in [("OfLake", "[true, false]\n"), ("Above", "[true, true]\n")] {
         for bin in [&stock, &leap] {
             assert_eq!(run(bin, &["env", "lean", "--run", "Load.lean", name, "ofLake", "above"]), (Some(0), has.to_owned(), String::new()), "{bin:?} {name}");
         }
     }
+    // A script has the environment of `lake env`.
+    write("p/Env.lean", "def main (names : List String) : IO Unit := do for name in names do IO.println s!\"{name}={← IO.getEnv name}\"\n");
+    let [theirs, ours] = [&stock, &leap].map(|bin| run(bin, &["env", "lean", "--run", "Env.lean", "LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "ELAN_TOOLCHAIN"]));
+    assert!(theirs.1.contains(".lake/build/lib/lean:"), "{theirs:?}");
+    assert_eq!(ours, theirs);
     // The directory may have another root of Lean's own, which is found there.
     let lib = dir.join(".lake/build/lib/lean");
     fs::create_dir_all(lib.join("Lake")).unwrap();
@@ -2003,7 +2010,22 @@ fn lean_runs_over_the_builds_that_are_there() {
         });
         assert!(refused[0].0 == Some(1) && refused[0].1.contains("Lake/Util/Name.olean' of module Lake.Util.Name does not exist"), "{refused:?}");
         assert_eq!(refused[1], refused[0], "{has_init}");
+        // Lean's own modules by themselves: loaded by name, imported by a file and by a script.
+        for args in [&["--run", "Load.lean", "Lake.Util.Name", "Nat"][..], &["--run", "Load.lean", "Lake", "Nat"], &["--run", "Load.lean", "Lean", "Nat"],
+                     &["OfLean.lean"], &["--run", "OfLean.lean"]] {
+            let [theirs, ours] = [&stock, &leap].map(|bin| run(bin, &[&["env", "lean"], args].concat()));
+            assert_eq!(ours, theirs, "{args:?} {has_init}");
+            assert_eq!(theirs.0, Some(if args[1..].contains(&"Lean") { 0 } else { 1 }), "{args:?} {has_init}: {theirs:?}");
+        }
     }
+    // One that another of Lean's own modules needs, which `lean` comes to first.
+    fs::create_dir(lib.join("Std")).unwrap();
+    for args in [&["OfStd.lean"][..], &["--run", "OfStd.lean"], &["OfLean.lean"]] {
+        let [theirs, ours] = [&stock, &leap].map(|bin| run(bin, &[&["env", "lean"], args].concat()));
+        assert!(theirs.0 == Some(1) && format!("{theirs:?}").contains("does not exist"), "{args:?}: {theirs:?}");
+        assert_eq!(ours, theirs, "{args:?}");
+    }
+    fs::remove_dir(lib.join("Std")).unwrap();
     // Links to all of a root's files are the root.
     fs::remove_dir(lib.join("Lake")).unwrap();
     std::os::unix::fs::symlink(own.join("Lake"), lib.join("Lake")).unwrap();
