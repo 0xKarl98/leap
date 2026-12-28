@@ -4589,6 +4589,9 @@ impl ModBitSet {
         let i = idx as usize;
         self.0.get(i / 64).is_some_and(|&w| (w & (1u64 << (i % 64))) != 0)
     }
+    fn intersects(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).any(|(&a, &b)| (a & b) != 0)
+    }
     fn to_vec(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for (wi, &w) in self.0.iter().enumerate() {
@@ -5316,6 +5319,16 @@ fn replay_views_isolated(
     silent: bool,
     k_threads: std::num::NonZeroUsize,
 ) -> Result<bool, String> {
+    replay_views_isolated_mode(req, verbose, silent, k_threads, true)
+}
+
+fn replay_views_isolated_mode(
+    req: &DecodeRequest,
+    verbose: bool,
+    silent: bool,
+    k_threads: std::num::NonZeroUsize,
+    allow_batching: bool,
+) -> Result<bool, String> {
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
     let (child, mut reader) = spawn_decoder_child(req)?;
@@ -5326,7 +5339,18 @@ fn replay_views_isolated(
             return Err(e);
         }
     };
-    replay_views_isolated_from(child, reader, header, req, verbose, silent, t_total, emit_timing, k_threads)
+    replay_views_isolated_from(
+        child,
+        reader,
+        header,
+        req,
+        verbose,
+        silent,
+        t_total,
+        emit_timing,
+        k_threads,
+        allow_batching,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5340,6 +5364,7 @@ fn replay_views_isolated_from(
     t_total: Instant,
     emit_timing: bool,
     k_threads: std::num::NonZeroUsize,
+    allow_batching: bool,
 ) -> Result<bool, String> {
     let mut input = Input::new(k_threads);
     let mut k_names: Vec<kt::Name> = vec![0];
@@ -5402,6 +5427,9 @@ fn replay_views_isolated_from(
     let mut committed_leaders: Vec<KImport> = Vec::new();
     let mut committed_owner: Vec<Option<u32>> = vec![None; n_mods];
     let mut section_hashes: Vec<Option<[u8; 32]>> = vec![None; n_mods];
+    // Non-leaf modules committed outside `committed_leaders` (because of a non-visible name clash or
+    // transitive import of one); any consumer importing them builds exact `trans_imports` leaders.
+    let mut isolated_mods = ModBitSet::new(n_mods);
     // `(leader_idx, unexp_mod_idx)` for committed batches whose `unexposed_defs` may be exposed via `import all`.
     let mut exposable_batches: Vec<(u32, u32)> = Vec::new();
 
@@ -5424,6 +5452,8 @@ fn replay_views_isolated_from(
         unexp_knames: Vec<kt::Name>,
         has_import_alled_unexp: bool,
         exposable_rep: Option<u32>,
+        all_leaf: bool,
+        isolated: bool,
         all_leaf_targets: bool,
         first_target_name: Option<String>,
         n_decls: usize,
@@ -5438,6 +5468,7 @@ fn replay_views_isolated_from(
                           committed_leaders: &mut Vec<KImport>,
                           committed_owner: &mut [Option<u32>],
                           section_hashes: &mut [Option<[u8; 32]>],
+                          isolated_mods: &mut ModBitSet,
                           exposable_batches: &mut Vec<(u32, u32)>,
                           timings: &mut ParentTimings,
                           n_batches: &mut usize|
@@ -5487,10 +5518,19 @@ fn replay_views_isolated_from(
                     exposable_batches.push((batch.leader_idx, rep));
                 }
             }
-            section_hashes[batch.leader_idx as usize] = Some(section.hash);
-            committed_leaders.push(KImport { module: batch.leader_idx, hash: section.hash });
-            for m_idx in batch.members {
-                committed_owner[m_idx as usize] = Some(batch.leader_idx);
+            // Leaf batches have no dependents and are never imported; isolated non-leaf batches stay out of
+            // `committed_leaders` so unrelated modules never pull in conflicting sibling declarations.
+            if !batch.all_leaf {
+                section_hashes[batch.leader_idx as usize] = Some(section.hash);
+                if !batch.isolated {
+                    committed_leaders.push(KImport { module: batch.leader_idx, hash: section.hash });
+                }
+                for m_idx in batch.members {
+                    committed_owner[m_idx as usize] = Some(batch.leader_idx);
+                    if batch.isolated {
+                        isolated_mods.insert(m_idx);
+                    }
+                }
             }
         }
         Ok(())
@@ -5528,13 +5568,16 @@ fn replay_views_isolated_from(
         }
 
         let expose_all = !m.is_module;
-        let is_leaf_target = m.is_target && !has_dependent[idx];
+        let is_leaf = !has_dependent[idx];
+        let is_leaf_target = m.is_target && is_leaf;
         let has_non_visible_clash = pm.consts.iter().any(|c| {
             !c.unsafe_
                 && !matches!(c.kind, ModKind::Def { partial: true, .. })
                 && owners.owners.contains_key(&k_names[c.name as usize])
                 && !owners.visible_in(k_names[c.name as usize], &trans_imports[idx])
         });
+        let imports_isolated = trans_imports[idx].intersects(&isolated_mods);
+        let needs_isolated = has_non_visible_clash || imports_isolated || !allow_batching;
 
         let compute_expose_priv = |exposable: &[(u32, u32)]| -> Vec<u32> {
             if expose_all {
@@ -5552,7 +5595,7 @@ fn replay_views_isolated_from(
         let cur_has_unexp = !pm.unexposed_defs.is_empty() && ever_hidden[idx];
         let cur_import_alled = cur_has_unexp && ever_exposed_via_ia[idx];
 
-        let can_join = if has_non_visible_clash {
+        let can_join = if needs_isolated {
             false
         } else if let Some(ref b) = open_batch {
             let exp_priv = compute_expose_priv(&exposable_batches);
@@ -5578,6 +5621,8 @@ fn replay_views_isolated_from(
                 true
             };
             b.n_decls < MAX_BATCH_DECLS
+                && b.all_leaf == is_leaf
+                && !b.isolated
                 && b.expose_all == expose_all
                 && b.expose_private_vec == exp_priv
                 && no_name_clash
@@ -5597,6 +5642,7 @@ fn replay_views_isolated_from(
                     &mut committed_leaders,
                     &mut committed_owner,
                     &mut section_hashes,
+                    &mut isolated_mods,
                     &mut exposable_batches,
                     &mut timings,
                     &mut n_batches,
@@ -5605,7 +5651,7 @@ fn replay_views_isolated_from(
                     return Err(e);
                 }
             }
-            let direct_k_imports: Vec<KImport> = if has_non_visible_clash {
+            let direct_k_imports: Vec<KImport> = if needs_isolated {
                 let mut seen: FxHashSet<u32> = FxHashSet::default();
                 let mut imps = Vec::new();
                 for j in trans_imports[idx].to_vec() {
@@ -5614,6 +5660,25 @@ fn replay_views_isolated_from(
                     {
                         let sh = section_hashes[leader as usize].expect("committed leader hash");
                         imps.push(KImport { module: leader, hash: sh });
+                    }
+                }
+                // If an earlier non-leaf batch merged a clashing sibling with a real dependency of `idx`,
+                // retry once without cross-module batching so every Lean module has its own kernel module.
+                if allow_batching && has_non_visible_clash {
+                    let batch_merged_clash = pm.consts.iter().any(|c| {
+                        !c.unsafe_
+                            && !matches!(c.kind, ModKind::Def { partial: true, .. })
+                            && owners.owners.get(&k_names[c.name as usize]).is_some_and(|e_mods| {
+                                e_mods.iter().any(|&e_mod| {
+                                    !trans_imports[idx].contains(e_mod)
+                                        && committed_owner[e_mod as usize]
+                                            .is_some_and(|leader| seen.contains(&leader))
+                                })
+                            })
+                    });
+                    if batch_merged_clash {
+                        kill_child(child);
+                        return replay_views_isolated_mode(req, verbose, silent, k_threads, false);
                     }
                 }
                 imps
@@ -5655,6 +5720,8 @@ fn replay_views_isolated_from(
                 unexp_knames: Vec::new(),
                 has_import_alled_unexp: false,
                 exposable_rep: None,
+                all_leaf: is_leaf,
+                isolated: needs_isolated,
                 all_leaf_targets: is_leaf_target,
                 first_target_name: m.is_target.then(|| m.name.clone()),
                 n_decls: 0,
@@ -5721,7 +5788,7 @@ fn replay_views_isolated_from(
                 b.unexp_knames.push(k_names[gid as usize]);
             }
         }
-        if has_non_visible_clash {
+        if needs_isolated {
             let prev = open_batch.take().unwrap();
             if let Err(e) = finalize_batch(
                 prev,
@@ -5731,6 +5798,7 @@ fn replay_views_isolated_from(
                 &mut committed_leaders,
                 &mut committed_owner,
                 &mut section_hashes,
+                &mut isolated_mods,
                 &mut exposable_batches,
                 &mut timings,
                 &mut n_batches,
@@ -5750,6 +5818,7 @@ fn replay_views_isolated_from(
             &mut committed_leaders,
             &mut committed_owner,
             &mut section_hashes,
+            &mut isolated_mods,
             &mut exposable_batches,
             &mut timings,
             &mut n_batches,
@@ -6180,6 +6249,7 @@ fn run_isolated_check_inner(
             t_total,
             emit_timing,
             k_threads,
+            true,
         )?;
         return Ok(AxiomCheckResult {
             used_release_core: used_core,

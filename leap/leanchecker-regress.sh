@@ -508,5 +508,55 @@ if [ -n "${LEAP_TOOLCHAIN:-}" ] && [ -f "$LEAP_TOOLCHAIN/modules.txt" ]; then
   '
 fi
 
+# 7. Multi-target `module` project where several sibling leaves define the same top-level names (e.g. `main`, `main.match_1`).
+MULTI="$TMP/multi_clash"
+mkdir -p "$MULTI/Multi"
+printf '%s\n' "$TOOLCHAIN" > "$MULTI/lean-toolchain"
+cat > "$MULTI/lakefile.toml" << 'EOF'
+name = "multi"
+defaultTargets = ["Multi"]
+[[lean_lib]]
+name = "Multi"
+EOF
+cat > "$MULTI/Multi/Base.lean" << 'EOF'
+module
+public def baseVal (n : Nat) : Nat := n + 1
+EOF
+cat > "$MULTI/Multi/ExeA.lean" << 'EOF'
+module
+public import Multi.Base
+public def main (args : List String) : IO Unit :=
+  match args with
+  | [] => pure ()
+  | _ :: _ => pure ()
+EOF
+cat > "$MULTI/Multi/ExeB.lean" << 'EOF'
+module
+public import Multi.Base
+public def main (args : List String) : IO Unit :=
+  match args with
+  | [] => IO.println (baseVal 1)
+  | x :: _ => IO.println x
+EOF
+cat > "$MULTI/Multi/ExeC.lean" << 'EOF'
+module
+public import Multi.Base
+public def main (args : List String) : IO Unit :=
+  match args with
+  | [] => IO.println (baseVal 2)
+  | _ => pure ()
+EOF
+cat > "$MULTI/Multi/Extra.lean" << 'EOF'
+module
+public import Multi.Base
+public theorem extraOk : baseVal 3 = 4 := rfl
+EOF
+(cd "$MULTI" && "$STOCK_BIN/lake" build Multi.Base Multi.ExeA Multi.ExeB Multi.ExeC Multi.Extra >"$TMP/multi_lake.log" 2>&1) || { cat "$TMP/multi_lake.log" >&2; exit 1; }
+MULTI_LP="$MULTI/.lake/build/lib/lean:$STOCK_LIB"
+check "multi-target-module-sibling-clash" bash -c '
+  LEAN_PATH="'"$MULTI_LP"'" "'"$STOCK_LC"'" Multi.Base Multi.ExeA Multi.ExeB Multi.ExeC Multi.Extra >"'"$TMP/mc_s.out"'" 2>"'"$TMP/mc_s.err"'" &&
+  HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$MULTI_LP"'" "'"$LEAP_LC"'" Multi.Base Multi.ExeA Multi.ExeB Multi.ExeC Multi.Extra >"'"$TMP/mc_l.out"'" 2>"'"$TMP/mc_l.err"'"
+'
+
 echo "=== leanchecker-regress: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]
