@@ -1627,9 +1627,9 @@ fn parser_version_matches_live_scope_rejects_divergent_views() {
     assert!(!parser_version_matches_live_scope(&exts, 0));
     exts.record_layers.frame_selection = None;
 
-    exts.scope_log.make_mut().push(LoggedScopeOp { op: ScopeOp::Push, layer: 1, visible: false });
+    exts.scope_log.push(LoggedScopeOp { op: ScopeOp::Push, layer: 1, visible: false });
     assert!(!parser_version_matches_live_scope(&exts, 0));
-    exts.scope_log.make_mut().clear();
+    exts.scope_log.clear();
 
     // A rolled-back non-scope layer (e.g. `#eval`'s temporary `_eval` declaration) does not affect parser scope.
     exts.record_layers.bound.push(BoundRecordLayer { layer: 1, epoch: 1, caller: None, visible: false });
