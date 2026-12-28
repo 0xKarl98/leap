@@ -1472,6 +1472,8 @@ impl OLeanLevel {
 pub(crate) enum Presence {
     Found,
     Missing,
+    /// The module without this one of its data's files.
+    Cut(std::path::PathBuf),
     /// Another module than leap has by this name.
     Replaced,
     Unknown,
@@ -1483,6 +1485,8 @@ pub(crate) enum Broken<M> {
     Data(M),
     /// It needs only the IR of this missing module: `finalizeImport` ends at the first one.
     Ir(M),
+    /// It needs the data of a module that is without this file of it.
+    Cut(std::path::PathBuf),
     /// It comes to this module, of which leap has only another one.
     Replaced(M),
     /// It comes to a module of which nothing is known.
@@ -1511,11 +1515,12 @@ pub(crate) fn walk_imports<M: Clone + Eq + std::hash::Hash>(
     let name = |m: u32| modules[m as usize - 1].clone();
     let (mut broken, mut out, mut at) = (None, Vec::new(), vec![u32::MAX; lists.len()]);
     import_go(&lists, 0, true, level != OLeanLevel::Private, true, false, level == OLeanLevel::Private, level != OLeanLevel::Exported, &mut |m, needs_data| {
-        match presences[m as usize] {
+        match &presences[m as usize] {
             Presence::Found => return Load::Found,
             Presence::Missing if !needs_data => return Load::Missing,
             Presence::Missing => broken = Some(Broken::Data(name(m))),
-            Presence::Replaced => broken = Some(Broken::Replaced(name(m))),
+            Presence::Cut(file) if needs_data => broken = Some(Broken::Cut(file.clone())),
+            Presence::Replaced | Presence::Cut(_) => broken = Some(Broken::Replaced(name(m))),
             Presence::Unknown => broken = Some(Broken::Unknown),
         }
         Load::Stop

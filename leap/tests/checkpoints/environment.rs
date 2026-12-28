@@ -2081,6 +2081,13 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
         let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, &["env", "lean", "Same.lean"]));
         assert_eq!(ours, theirs, "{is_link}");
     }
+    // Without all the files of its data the module is not whole.
+    for extension in ["olean.private", "olean.server"] {
+        fs::remove_file(other.join(".lake/build/lib/lean/Lake/Util/Cli.olean").with_extension(extension)).unwrap();
+        let theirs = run_in(&other, &stock, &["env", "lean", "Same.lean"]);
+        assert!(theirs.0 == Some(1) && theirs.1.contains(&format!("Cli.{extension}': No such file or directory")), "{theirs:?}");
+        assert_eq!(run_in(&other, &leap, &["env", "lean", "Same.lean"]), theirs, "{extension}");
+    }
     fs::remove_dir_all(other.join(".lake/build/lib/lean")).unwrap();
     // Each root of the toolchain's set is one of Lean's own. leap's meta layer is not.
     let modules = fs::read_to_string(toolchain_set().join("modules.txt")).unwrap();

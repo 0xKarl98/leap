@@ -574,19 +574,27 @@ impl Elsewhere {
     pub fn presence(&self, module: &str) -> Option<Presence> {
         let dir = self.roots.get(root_of(module)).filter(|_| self.own.contains(module))?;
         // Lean's `/` on paths, as in [`super::lsp_env::find_olean`].
-        let file = PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, "olean").display()));
-        Some(if !file.exists() { Presence::Missing } else if self.is_of_lean(&file, module) { Presence::Found } else { Presence::Replaced })
+        let file = |extension: &str| PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, extension).display()));
+        let olean = file("olean");
+        if !olean.exists() { return Some(Presence::Missing); }
+        let Some(own) = self.file_of_lean(&olean, module) else { return Some(Presence::Replaced) };
+        // The other files of a `module`: Lean reads all of its data's, and leap has the IR as well.
+        for extension in ["olean.server", "olean.private", "ir.sig", "ir"] {
+            let (file, own) = (file(extension), own.with_extension(extension));
+            if !own.exists() || is_same_file(&file, &own) { continue; }
+            return Some(if extension.starts_with("olean") && !file.exists() { Presence::Cut(file) } else { Presence::Replaced });
+        }
+        Some(Presence::Found)
     }
 
-    /// Whether `file` is Lean's own `.olean` file of `module`: a link into an installation of the same Lean, or a copy.
-    fn is_of_lean(&self, file: &Path, module: &str) -> bool {
+    /// The `.olean` file of `module` in an installation of Lean that `file` is a link to or a copy of.
+    fn file_of_lean(&self, file: &Path, module: &str) -> Option<PathBuf> {
         let name = crate::name::module_file(module, "olean");
-        let is_installed = |file: PathBuf| {
-            let lib = file.ancestors().nth(name.components().count()).expect("the file's directory");
-            lib.join(&name) == file && lib.ends_with("lib/lean") && lib.join("../../bin/lean").is_file() && crate::cli::is_stock_build(&file)
+        let is_installed = |file: &PathBuf| {
+            file.ancestors().nth(name.components().count()).is_some_and(|lib|
+                lib.join(&name) == *file && lib.ends_with("lib/lean") && lib.join("../../bin/lean").is_file()) && crate::cli::is_stock_build(file)
         };
-        file.canonicalize().is_ok_and(is_installed)
-            || std::fs::read(file).is_ok_and(|bytes| self.libs.iter().any(|lib| std::fs::read(lib.join(&name)).is_ok_and(|own| own == bytes)))
+        file.canonicalize().ok().filter(is_installed).or_else(|| self.libs.iter().map(|lib| lib.join(&name)).find(|own| is_same_file(file, own)))
     }
 
     /// `lean`'s import of `imports` at `level`: the modules that they lead to, or why it fails. `toolchain` has Lean's own modules, and
@@ -609,6 +617,7 @@ impl Elsewhere {
         match broken {
             Broken::Data(module) => Some(super::lsp_env::format_unknown_import(&text(module), &self.search_path, None)),
             Broken::Ir(module) => Some(format!("missing data file for module {}", text(module))),
+            Broken::Cut(file) => Some(format!("failed to open file '{}': No such file or directory", file.display())),
             Broken::Replaced(module) => {
                 let module = text(module);
                 Some(format!("{} has a `{module}` before Lean's own, and leap has only Lean's own", self.roots[root_of(&module)]))
@@ -616,6 +625,11 @@ impl Elsewhere {
             Broken::Unknown => None,
         }
     }
+}
+
+/// Whether the files `a` and `b` are there and are one, or have the same bytes.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b)) || std::fs::read(a).is_ok_and(|a| std::fs::read(b).is_ok_and(|b| a == b))
 }
 
 fn root_of(module: &str) -> &str {
@@ -626,6 +640,38 @@ fn root_of(module: &str) -> &str {
 mod tests {
     use super::*;
     use crate::build::plan::{GlobMeta, WorkspaceLib};
+
+    #[test]
+    fn a_copy_of_leans_file_is_leans_wherever_it_is() {
+        let root = crate::cli::TempDir::new("leap-copy");
+        let at = std::fs::canonicalize(root.path()).unwrap();
+        // More directories than the path of any temporary file has.
+        let module = format!("Std.{}", vec!["A"; at.components().count() + 5].join("."));
+        let file = crate::name::module_file(&module, "olean");
+        let (lib, own) = (at.join("lib"), at.join("own"));
+        for dir in [&lib, &own] { std::fs::create_dir_all(dir.join(&file).parent().unwrap()).unwrap(); }
+        std::fs::write(lib.join(&file), "Lean's").unwrap();
+        let presence = |text: &str| {
+            std::fs::write(at.join("copy"), text).unwrap();
+            Elsewhere::new(vec![own.display().to_string()], |_| &[], &[lib.clone()], [module.as_str()].into_iter()).unwrap().presence(&module).unwrap()
+        };
+        assert!(matches!(presence("Lean's"), Presence::Missing));
+        std::os::unix::fs::symlink(at.join("copy"), own.join(&file)).unwrap();
+        assert!(matches!(presence("Lean's"), Presence::Found));
+        assert!(matches!(presence("another"), Presence::Replaced));
+        // A `module` has more files, each of which counts.
+        for extension in ["olean.server", "olean.private", "ir.sig", "ir"] { std::fs::write(lib.join(&file).with_extension(extension), extension).unwrap(); }
+        for extension in ["olean.server", "olean.private"] {
+            let part = own.join(&file).with_extension(extension);
+            assert!(matches!(presence("Lean's"), Presence::Cut(file) if file == part));
+            std::fs::write(&part, extension).unwrap();
+        }
+        for extension in ["ir.sig", "ir"] {
+            assert!(matches!(presence("Lean's"), Presence::Replaced));
+            std::fs::write(own.join(&file).with_extension(extension), extension).unwrap();
+        }
+        assert!(matches!(presence("Lean's"), Presence::Found));
+    }
 
     /// The root `module` that waits, built at `place` over `imports`.
     fn waits(module: &str, place: &Place, imports: &[(&str, &str)]) -> crate::build::Waits {
