@@ -2638,13 +2638,14 @@ fn lake_build_inside_lake_env_with_stripped_env_matches_stock() {
     let path_with_shims = format!("{}:{base_path}", shims.display());
     let leap_lake = shims.join("lake");
 
-    // 1. Nested `lake build` inside `lake env` with only PATH, HOME and LEAN_ABORT_ON_PANIC passed through.
+    // 1. Nested `lake build` inside `lake env` with only PATH, HOME, LEAP_NATIVE and LEAN_ABORT_ON_PANIC passed through
+    // (dropping LEAP_RUN_CACHE_DIR, LEAP_BUILD_CACHE, LEAN_PATH, etc., as a sandboxed tool does).
     // Invoke leap's `lake` shim explicitly so PATH normalization cannot redirect to stock `lake`.
     // Also place a sentinel inside `.lake/leap/run-cache` before the nested build and verify it survives,
     // confirming the nested build joined its ancestor's run instead of deadlocking or wiping `.lake/leap`.
     let ancestor_sentinel = ws.join(".lake/leap/run-cache/ancestor-sentinel");
     let nested_script = format!(
-        "touch \"{sentinel}\" && env -i PATH=\"$PATH\" HOME=\"$HOME\" LEAN_ABORT_ON_PANIC=1 \"{lake}\" build && test -f \"{sentinel}\"",
+        "touch \"{sentinel}\" && env -i PATH=\"$PATH\" HOME=\"$HOME\" LEAP_NATIVE=off LEAN_ABORT_ON_PANIC=1 \"{lake}\" build && test -f \"{sentinel}\"",
         sentinel = ancestor_sentinel.display(),
         lake = leap_lake.display(),
     );
