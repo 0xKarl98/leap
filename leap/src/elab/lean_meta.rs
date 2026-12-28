@@ -420,6 +420,9 @@ pub struct MetaHost<C: Core> {
     /// image index: the first import that reaches the image (a module's header, an `importModules` with `loadExts`)
     /// runs them (`env::run_initializers`), as Lean's `runInitAttrs` does at import.
     pending_inits: FxHashMap<usize, Vec<u32>>,
+    /// The `[builtin_init]` initializers of those images, each its declaration and its initializing function: only a library's
+    /// plugin runs them.
+    builtin_inits: FxHashMap<usize, Vec<(u32, Option<u32>)>>,
     /// The static imports of a `--run-main` program outside [`STARTUP_ROOTS`] and `LeapMeta`, in stock
     /// `EmitC.emitInitFn` / `emitLegacyInitFn` order, with the phase-filtered initializers (`[builtin_init]` and
     /// `[init]`) that run for each image entry. They run inside the forked program process (`env::run_module_main`)
@@ -3103,6 +3106,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         native_lib: None,
         native_stale: Vec::new(),
         pending_inits: FxHashMap::default(),
+        builtin_inits: FxHashMap::default(),
         program_inits: Vec::new(),
         initialized_images: std::sync::Arc::default(),
         initializer_failures: Vec::new(),
@@ -3456,8 +3460,8 @@ impl<C: Core> Meta<C> {
             let runs = startup_runs;
             // The images of the startup roots' closure run their initializers now ([`STARTUP_ROOTS`]). The regular
             // ones of the others wait for an import that reaches them, their declarations uninitialized until then;
-            // their builtin ones never run, as an executable's unlinked modules' do not: such a declaration is its
-            // body's value, as in stock's interpreter.
+            // their builtin ones run for a library's plugin alone, as an executable's unlinked modules' do not: such a
+            // declaration is its body's value, as in stock's interpreter.
             let origins = std::mem::take(&mut rt.init_origins);
             if !origins.is_empty() {
                 assert_eq!(origins.len(), rt.init_order.len(), "an origin for each imported initializer");
@@ -3500,6 +3504,8 @@ impl<C: Core> Meta<C> {
                     } else if regular {
                         if let Some(init) = init { rt.uninitialized.insert(f, init); }
                         rt.host.pending_inits.entry(image).or_default().push(f);
+                    } else {
+                        rt.host.builtin_inits.entry(image).or_default().push((f, init));
                     }
                 }
                 if let Some(program_order) = &program_order {

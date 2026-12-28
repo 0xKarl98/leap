@@ -4734,25 +4734,30 @@ unsafe def registerPersistentExtension {α β σ : Type} (descr : PersistentEnvE
 /-- The `[init]` declarations the build's process has run. -/
 initialize ranInits : IO.Ref NameSet ← IO.mkRef {}
 
+/-- The declarations `decls` with initializers of module `modIdx` in the order in which the module's native code runs them
+(`EmitC.emitInitFn`): that of the source, in a file with a `module` header those marked `meta` after the rest
+(`EmitC.emitLegacyInitFn`). -/
+def nativeInitOrder (env : Environment) (modIdx : Nat) (decls : Array Name) : Array Name :=
+  let isModule := env.header.moduleData[modIdx]?.any (·.isModule)
+  let placed := decls.zipIdx.map fun (decl, k) =>
+    let (line, column) :=
+      match [OLeanLevel.exported, .server, .private].findSome? fun level => declRangeExt.find? (level := level) env decl with
+      | some ranges => (ranges.range.pos.line, ranges.range.pos.column)
+      | none => (0, 0)
+    (#[if isModule && isMarkedMeta env decl then 1 else 0, line, column, k], decl)
+  (placed.qsort fun a b => a.1.toList < b.1.toList).map (·.2)
+
 /-- Lean's `runInitAttrForMod` for a module of the build that `env` imports as `mod` (at `modIdx`), in the build's one
 process: each `[init]` declaration at most once (`interpretedModInits`, per declaration since each module's importers
 reach it with their own phases), when the import's IR phases run it. A `plugin`'s module runs its `[builtin_init]`
-declarations too, as its native code does (`EmitC.emitInitFn`): among the others, in the order of the source, in a file
-with a `module` header those marked `meta` after the rest (`EmitC.emitLegacyInitFn`). -/
+declarations too, as its native code does (`nativeInitOrder`). -/
 unsafe def runModuleInits (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : Nat) (plugin : Bool) : IO Unit := do
   let initRuntime := Elab.inServer.get opts || mod.irPhases != .runtime
   let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
   let modEntries := modEntries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!modEntries.contains ·)
   let modEntries := if !plugin then modEntries else
-    let isModule := env.header.moduleData[modIdx]?.any (·.isModule)
-    let position (decl : Name) : Nat × Nat :=
-      match [OLeanLevel.exported, .server, .private].findSome? fun level => declRangeExt.find? (level := level) env decl with
-      | some ranges => (ranges.range.pos.line, ranges.range.pos.column)
-      | none => (0, 0)
-    let placed := (modEntries ++ builtinInitAttr.ext.getModuleEntries env modIdx).zipIdx.map fun (entry, k) =>
-      let (line, column) := position entry.1
-      (#[if isModule && isMarkedMeta env entry.1 then 1 else 0, line, column, k], entry)
-    (placed.qsort fun a b => a.1.toList < b.1.toList).map (·.2)
+    let modEntries := modEntries ++ builtinInitAttr.ext.getModuleEntries env modIdx
+    (nativeInitOrder env modIdx (modEntries.map (·.1))).filterMap fun decl => modEntries.find? (·.1 == decl)
   for (decl, initDecl) in modEntries do
     if !initRuntime && getIRPhases env decl == .runtime then continue
     if (← ranInits.get).contains decl then continue
