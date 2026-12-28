@@ -727,6 +727,9 @@ fn decode_oleap_mod_direct(
                 }
             }
         };
+        if rec.unsafe_ && matches!(kind, ModKind::Thm { .. } | ModKind::ThmOmitted { .. } | ModKind::Quot(_)) {
+            return Err(format!("{module}: unsafe flag set on theorem or quotient record"));
+        }
         consts.push(ModConst { name, lparams, ty, kind, unsafe_: rec.unsafe_, used_consts: Vec::new() });
     }
 
@@ -2735,6 +2738,9 @@ fn decode_subset_child(
                         }
                     }
                 };
+                if rec.unsafe_ && matches!(kind, ModKind::Thm { .. } | ModKind::ThmOmitted { .. } | ModKind::Quot(_)) {
+                    return Err(format!("{module}: unsafe flag set on theorem or quotient record"));
+                }
                 consts.push(ModConst { name, lparams, ty, kind, unsafe_: rec.unsafe_, used_consts: Vec::new() });
             }
             let arena = dec.arena;
@@ -3703,6 +3709,9 @@ impl<R: Read> WireReader<R> {
                         let ty = check_expr(self.u32()?)?;
                         let unsafe_ = self.u8()? != 0;
                         let ktag = self.u8()?;
+                        if unsafe_ && matches!(ktag, 2 | 3 | 5) {
+                            return Err("decoder stream: unsafe flag set on theorem or quotient".into());
+                        }
                         let kind = match ktag {
                             0 => ModKind::Axiom,
                             1 => {
@@ -6741,5 +6750,92 @@ mod tests {
 
         assert!(verify_mod_part_constant(&arena, "M", "exported", &exp_stub, &priv_map).is_ok());
         assert!(verify_mod_part_constant(&arena, "M", "exported", &exp_mismatch, &priv_map).is_err());
+    }
+
+    #[test]
+    fn unsafe_bit_on_theorem_or_quotient_is_rejected() {
+        // 1. Parent wire reader rejects unsafe=true on Thm, ThmOmitted, and Quot.
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        for kind_fn in [
+            |name, prop| ModKind::Thm { value: prop, all: vec![name] },
+            |name, _prop| ModKind::ThmOmitted { all: vec![name] },
+            |_name, _prop| ModKind::Quot(0),
+        ] {
+            let mut arena = ModArena::new();
+            let name = arena.intern_name(ModName::Str(0, "Bad".into()));
+            let l0 = arena.push_level(ModLevel::Zero);
+            let prop = arena.push_expr(ModExpr::Sort(l0));
+            let dm = DecodedMod {
+                consts: vec![ModConst {
+                    name,
+                    lparams: Vec::new(),
+                    ty: prop,
+                    unsafe_: true,
+                    kind: kind_fn(name, prop),
+                    used_consts: Vec::new(),
+                }],
+                arena,
+                unexposed_defs: Vec::new(),
+            };
+            let mut bytes = Vec::new();
+            WireWriter::new(&mut bytes).write_module(0, &dm).unwrap();
+            let mut input = Input::new(one);
+            let mut k_names = vec![0u32];
+            let mut k_levels = vec![input.level(KUniv::Zero)];
+            let err = match WireReader::new(&bytes[..]).next_module(&mut input, &mut k_names, &mut k_levels, 0, true) {
+                Err(e) => e,
+                Ok(_) => panic!("expected unsafe theorem/quotient on wire to be refused"),
+            };
+            assert!(err.contains("unsafe flag set on theorem or quotient"), "{err}");
+        }
+
+        // 2. `.oleap` ConstSection raw decoders (full, cone index, and subset) reject a crafted
+        //    theorem or quotient record carrying the unsafe bit.
+        let mut st = crate::env::Store::new();
+        let env = crate::env::Env::new();
+        let prop = st.prop();
+        let bad_thm_name = st.names.str(crate::env::Name::ANON, "BadThm");
+        let bad_quot_name = st.names.str(crate::env::Name::ANON, "BadQuot");
+        let bad_thm = crate::env::Const {
+            name: bad_thm_name,
+            lparams: vec![],
+            ty: prop,
+            kind: crate::env::Kind::Thm { value: crate::env::LazyExpr::ready(prop), all: crate::env::Block::Alone },
+            unsafe_: true,
+        };
+        let bad_quot = crate::env::Const {
+            name: bad_quot_name,
+            lparams: vec![],
+            ty: prop,
+            kind: crate::env::Kind::Quot(0),
+            unsafe_: true,
+        };
+        for (label, c) in [("thm", &bad_thm), ("quot", &bad_quot)] {
+            let bytes = crate::build::const_section::write(&st, &[c], &env);
+            let sec = crate::build::const_section::ConstSection::parse(&bytes).unwrap();
+            let err_raw = sec.raw_const(0).err().expect("raw_const must reject unsafe flag");
+            assert!(err_raw.contains("unsafe flag"), "{label}: {err_raw}");
+            let err_idx = sec.raw_const_index_entry(0).err().expect("raw_const_index_entry must reject unsafe flag");
+            assert!(err_idx.contains("unsafe flag"), "{label}: {err_idx}");
+
+            // Store as a real `.oleap` artifact and run `decode_oleap_module` + `scan_oleap_index_from_art`.
+            let tmp = std::env::temp_dir().join(format!(
+                "leap-unsafe-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let hdr = crate::artifact::Header {
+                module: "BadMod".into(),
+                origin: crate::artifact::Origin::Built,
+                base: [0; 32],
+                direct: Vec::new(),
+            };
+            let hash = crate::artifact::store(&tmp, &hdr, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
+            let art = crate::artifact::Artifact::open(&tmp, &hash).unwrap();
+            assert!(decode_oleap_module("BadMod", &art, false, false).is_err(), "{label}: decode_oleap_module must fail");
+            assert!(scan_oleap_index_from_art("BadMod", &art).is_err(), "{label}: scan_oleap_index_from_art must fail");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

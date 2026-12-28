@@ -1145,6 +1145,9 @@ impl<'a> ConstSection<'a> {
                 RawConstKind::Def { value, hints, all, partial }
             }
             2 => {
+                if unsafe_ {
+                    return Err("constants section: theorem record cannot have unsafe flag set".into());
+                }
                 let value = read_u32(&mut at)?;
                 let all = read_u32s(&mut at)?;
                 RawConstKind::Thm { value, all }
@@ -1154,7 +1157,12 @@ impl<'a> ConstSection<'a> {
                 let all = read_u32s(&mut at)?;
                 RawConstKind::Opaque { value, all }
             }
-            4 => RawConstKind::Quot(((flags >> 16) & 0xff) as u8),
+            4 => {
+                if unsafe_ {
+                    return Err("constants section: quotient record cannot have unsafe flag set".into());
+                }
+                RawConstKind::Quot(((flags >> 16) & 0xff) as u8)
+            }
             5 => {
                 let is_rec = (flags & (1 << 9)) != 0;
                 let reflexive = (flags & (1 << 10)) != 0;
@@ -1231,6 +1239,9 @@ impl<'a> ConstSection<'a> {
         let flags = read_u32(&mut at)?;
         let kind_tag = flags & 0xff;
         let unsafe_ = (flags & (1 << 8)) != 0;
+        if unsafe_ && matches!(kind_tag, 2 | 4) {
+            return Err(format!("constants section: unsafe flag set on kind {kind_tag} record"));
+        }
         if unsafe_ {
             return Ok(None);
         }
