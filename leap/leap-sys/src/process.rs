@@ -791,6 +791,11 @@ extern "C" fn remove_registered_dirs() {
     run_registered_dir_cleanups();
 }
 
+/// Take back [`remove_dir_at_exit`] of `dir`, which is removed.
+pub fn forget_dir_at_exit(dir: &std::path::Path) {
+    ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
+}
+
 /// Register `dir` to be removed recursively when the process exits normally (`atexit`).
 pub fn remove_dir_at_exit(dir: PathBuf) {
     ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(dir);
@@ -1259,6 +1264,11 @@ mod tests {
         assert!(!dir.exists());
         // Recreating after drain must not be removed by a second cleanup call.
         std::fs::create_dir_all(&dir).unwrap();
+        run_registered_dir_cleanups();
+        assert!(dir.exists());
+        // Nor one that was taken back.
+        remove_dir_at_exit(dir.clone());
+        forget_dir_at_exit(&dir);
         run_registered_dir_cleanups();
         assert!(dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
