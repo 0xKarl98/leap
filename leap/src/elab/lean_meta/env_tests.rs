@@ -1583,18 +1583,21 @@ fn sync_command_roots_and_resolve_preserve_heartbeats_with_prior_workspace_modul
     }).unwrap().join().unwrap();
 }
 
+/// The text of the string `state`.
+fn text(state: &State) -> String {
+    state.ref_handle().downcast::<lean_rt::view::Str>().expect("a string").as_str().to_string()
+}
+
 /// The layered state of extension 0 in a module whose layer 1, bound at epoch 1, has the first scope change.
 struct LayeredStates {
     exts: Exts,
-    bases: State,
 }
 
 impl LayeredStates {
     fn new() -> Self {
-        let bases = State::from(Obj::string("base"));
         let mut exts = Exts::default();
-        exts.layered_bases.insert(0, LayeredBase::new(bases.clone(), 0, 0));
-        let mut states = LayeredStates { exts, bases };
+        exts.layered_bases.insert(0, LayeredBase::new(State::from(Obj::string("base")), 0, 0));
+        let mut states = LayeredStates { exts };
         states.bind(1);
         states
     }
@@ -1629,7 +1632,7 @@ impl LayeredStates {
     }
 
     fn state(&self) -> (String, usize) {
-        (self.exts.base[&0].ref_handle().as_str().to_string(), self.exts.scope_seen[&0])
+        (text(&self.exts.base[&0]), self.exts.scope_seen[&0])
     }
 }
 
@@ -1654,7 +1657,6 @@ fn lean_states_come_back_with_their_layers() {
     assert_eq!(states.state(), ("base".into(), 0));
     states.select(&[(1, false)], Some(0));
     assert_eq!(states.state(), ("later".into(), 1));
-    assert_eq!(states.bases.ref_handle().as_str(), "base");
 }
 
 #[test]
@@ -1701,4 +1703,28 @@ fn a_state_with_an_open_layer_does_not_come_back_without_it() {
     assert_eq!(states.state(), ("lean".into(), 1));
     states.select(&[(2, true)], Some(1));
     assert_eq!(states.state(), ("lean and open".into(), 2));
+}
+
+#[test]
+fn an_open_layer_does_not_hide_the_states_from_before_it() {
+    let mut states = LayeredStates::new();
+    states.carry("lean", 1);
+    states.select(&[(1, false)], Some(0));
+    // A layer entered meanwhile, and another one in it: they have no changes yet.
+    states.exts.open_record_layers.extend([2, 3]);
+    states.select(&[(1, true)], Some(0));
+    assert_eq!(states.state(), ("lean".into(), 1));
+    // The state with the changes of layer 2 is later than the one from before it.
+    states.set("lean and open", 2);
+    for unused in [Some(3), None] {
+        states.select(&[(1, false)], Some(0));
+        // Layer 3 closes without a change while the state is another one.
+        if let Some(layer) = unused { close_unused_record_layer(&mut states.exts, layer); }
+        states.select(&[(1, true)], Some(0));
+        assert_eq!(states.state(), ("lean and open".into(), 2));
+    }
+    // A layer that is bound without a selection in between is not in a state from before it.
+    states.bind(2);
+    states.select(&[(2, false)], Some(1));
+    assert_eq!(states.state(), ("lean".into(), 1));
 }

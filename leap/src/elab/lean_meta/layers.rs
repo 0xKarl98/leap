@@ -47,7 +47,7 @@ pub(super) fn leave<C: Core>(rt: &mut Rt<H<C>>, entered: Entered) -> Option<Reco
     let entries = e.effects.entries.leave_layer(entered.entries);
     let engine = e.m.leave_record_layer(entered.engine);
     if entries || engine { return Some(entered.layer); }
-    env::close_record_layer(&mut rt.host.exts, entered.layer);
+    env::close_unused_record_layer(&mut rt.host.exts, entered.layer);
     None
 }
 

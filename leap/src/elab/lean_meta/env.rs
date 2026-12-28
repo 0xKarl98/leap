@@ -4623,6 +4623,15 @@ pub(super) fn close_record_layer(exts: &mut Exts, layer: RecordLayer) {
     exts.open_record_layers.retain(|&open| open != layer);
 }
 
+/// The layer `layer` took no record and no scope change.
+pub(super) fn close_unused_record_layer(exts: &mut Exts, layer: RecordLayer) {
+    close_record_layer(exts, layer);
+    let left = |layered: &LayeredBase| layered.left.iter().any(|(layers, _)| layers.contains(&layer));
+    if exts.layered_bases.values().any(left) {
+        for layered in exts.layered_bases.values_mut() { layered.close_unused(layer); }
+    }
+}
+
 /// The records of `layer` are in the Lean environments at constants epoch `epoch`.
 pub(super) fn bind_record_layer_at<C: Core>(rt: &mut Rt<H<C>>, layer: RecordLayer, epoch: usize) {
     close_record_layer(&mut rt.host.exts, layer);
@@ -4750,8 +4759,21 @@ impl LayeredBase {
         }
     }
 
-    fn left_at(&self, present: &[RecordLayer]) -> Option<&TakenState> {
-        self.left.iter().find_map(|(layers, state)| (**layers == *present).then_some(state))
+    /// The state left at the layers `present`, of which `open` are not bound yet. One left without some of the open layers
+    /// is from before those were entered: it takes up their records and scope changes when read. The latest of these has
+    /// the most layers.
+    fn left_at(&self, present: &[RecordLayer], open: &[RecordLayer]) -> Option<&TakenState> {
+        self.left.iter()
+            .filter(|(layers, _)| layers.iter().all(|layer| present.contains(layer))
+                && present.iter().all(|layer| layers.contains(layer) || open.contains(layer)))
+            .max_by_key(|(layers, _)| layers.len()).map(|(_, state)| state)
+    }
+
+    /// The layer `unused` closed without records or scope changes: the states left with it are those without it.
+    fn close_unused(&mut self, unused: RecordLayer) {
+        for (layers, state) in self.left.extract_if(.., |(layers, _)| layers.contains(&unused)).collect::<Vec<_>>() {
+            self.leave(&layers.iter().copied().filter(|&layer| layer != unused).collect(), state);
+        }
     }
 }
 
@@ -4818,7 +4840,7 @@ impl Exts {
         let mut states = Vec::new();
         let mut left = Vec::new();
         for (&i, layered) in self.layered_bases.iter() {
-            let back = layered.left_at(&now);
+            let back = layered.left_at(&now, &self.open_record_layers);
             if back.is_some() || passed.contains(&i) {
                 states.push((i, back.unwrap_or(&layered.base).clone()));
             }
@@ -4839,7 +4861,7 @@ impl Exts {
         let now = self.present_layers(&[]);
         let states = self.passed_layers(removed, &[], first_scope_op).into_iter().map(|i| {
             let layered = &self.layered_bases[&i];
-            (i, layered.left_at(&now).unwrap_or(&layered.base).clone())
+            (i, layered.left_at(&now, &self.open_record_layers).unwrap_or(&layered.base).clone())
         }).collect();
         self.put_back(states);
     }
