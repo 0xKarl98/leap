@@ -41,7 +41,7 @@ fn pack_node(n: &Node, pairs: &mut Vec<Words>) -> Words {
     let at = u32::try_from(pairs.len()).ok().filter(|&at| at <= LOW).expect("a module's pairs of terms under 2^28");
     let binder = n.a <= LOW && info < 16;
     match kind {
-        T_APP => { debug_assert_eq!(info, 0); if n.a <= LOW { return [kind << 28 | n.a, n.b]; } }
+        T_APP => if n.a <= LOW && info == 0 { return [kind << 28 | n.a, n.b]; },
         T_LAM | T_PI => if binder && n.d == 0 {
             pairs.push([info << 28 | n.a, n.b]);
             return [kind << 28 | at, n.c];
@@ -779,7 +779,7 @@ pub(crate) fn write_in(st: &Store, cs: &[&Const], env: &Env, module: Option<u32>
     drop(std::mem::take(&mut w.nodes));
     let num_nodes = nodes.len() as u32;
     let off_pairs = emit(&mut out, 4, bytemuck::cast_slice(&pairs[..num_non_proof_pairs]));
-    let off_nodes = emit(&mut out, 4, bytemuck::cast_slice(&nodes));
+    let off_packed_nodes = emit(&mut out, 4, bytemuck::cast_slice(&nodes));
     emit(&mut out, 4, bytemuck::cast_slice(&pairs[num_non_proof_pairs..]));
 
     // Fill the header.
@@ -814,7 +814,7 @@ pub(crate) fn write_in(st: &Store, cs: &[&Const], env: &Env, module: Option<u32>
         off_level_lists,
         off_level_list_data,
         off_pools,
-        off_nodes,
+        off_packed_nodes,
         num_non_proof_pairs as u32,
         pairs.len() as u32,
         off_pairs,
@@ -854,7 +854,7 @@ pub(crate) struct ConstSectionLayout {
     off_level_lists: usize,
     off_level_list_data: usize,
     off_pools: usize,
-    off_nodes: usize,
+    off_packed_nodes: usize,
     num_non_proof_pairs: usize,
     num_total_pairs: usize,
     off_pairs: usize,
@@ -870,11 +870,11 @@ impl ConstSectionLayout {
     }
 
     /// Where the first theorem-proof node lies.
-    fn proofs(&self) -> usize { self.off_nodes + self.num_non_proof_nodes * size_of::<Words>() }
+    fn proofs(&self) -> usize { self.off_packed_nodes + self.num_non_proof_nodes * size_of::<Words>() }
 
     /// Where the theorem-proof nodes' pairs lie: after the nodes, at the section's end.
     #[inline]
-    fn off_proof_pairs(&self) -> usize { self.off_nodes + self.num_total_nodes * size_of::<Words>() }
+    fn off_proof_pairs(&self) -> usize { self.off_packed_nodes + self.num_total_nodes * size_of::<Words>() }
 
     /// Whether the nodes and the theorem-proof nodes' pairs end the section, of `len` bytes.
     fn ends_at(&self, len: usize) -> Result<(), String> {
@@ -946,7 +946,7 @@ impl ConstSectionLayout {
             off_level_lists: w[26] as usize,
             off_level_list_data: w[27] as usize,
             off_pools: w[28] as usize,
-            off_nodes: w[29] as usize,
+            off_packed_nodes: w[29] as usize,
             num_non_proof_pairs: w[30] as usize,
             num_total_pairs: w[31] as usize,
             off_pairs: w[32] as usize,
@@ -970,7 +970,7 @@ impl ConstSectionLayout {
         check(s.off_level_list_data, s.num_level_list_data, 4, "level_list_data")?;
         check(s.off_pools, 6, 4, "pools")?;
         check(s.off_pairs, s.num_non_proof_pairs, size_of::<Words>(), "node pairs")?;
-        within(len)(s.off_nodes, s.num_total_nodes, size_of::<Words>(), "nodes")?;
+        within(len)(s.off_packed_nodes, s.num_total_nodes, size_of::<Words>(), "nodes")?;
         if s.num_non_proof_nodes > s.num_total_nodes {
             return Err("non_proof_nodes exceeds total_nodes".into());
         }
@@ -1121,7 +1121,7 @@ impl<'a> ConstSection<'a> {
 
     /// Where node `id` lies.
     #[inline]
-    fn node_at(&self, id: u32) -> usize { self.off_nodes + (id as usize) * size_of::<Words>() }
+    fn node_at(&self, id: u32) -> usize { self.off_packed_nodes + (id as usize) * size_of::<Words>() }
 
     /// Where pair `pair` of the nodes lies.
     #[inline]
@@ -1878,8 +1878,9 @@ mod tests {
     fn packed_nodes_unpack_as_they_were() {
         let edge = [0, 1, LOW, LOW + 1, u32::MAX];
         let mut nodes = Vec::new();
-        for kind in 0..=T_MDATA {
-            for info in if matches!(kind, T_LAM | T_PI | T_LET) { vec![0, 1, 15, 16, 200] } else { vec![0] } {
+        // Kinds that a term may get one day have to survive too, those that the forms' own number, `WHOLE`, or four bits leave no room for.
+        for kind in (0..=T_MDATA).chain([T_MDATA + 1, WHOLE, WHOLE + 1, 0xff]) {
+            for info in [0, 1, 15, 16, 200] {
                 for a in edge { for b in edge { for c in edge { for d in edge {
                     let (c, d) = if kind == T_APP { (0, 0) } else { (c, d) };
                     nodes.push(Node { tag: kind | info << 8, a, b, c, d });
