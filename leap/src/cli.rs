@@ -9024,7 +9024,11 @@ impl Workspace {
             let (_, key, entry) = &entries[i];
             let path = root.join("index").join(crate::artifact::hex(key));
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-            let value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+            // Another process may have replaced the entry since, by one of an artifact that the pack would not hold.
+            if value["artifact"] != crate::artifact::hex(&entry.artifact) {
+                fail(&format!("{}: the entry changed while its package was packed", path.display()));
+            }
             manifest.index.insert(crate::artifact::hex(key), value);
             let artifact = crate::artifact::path(cache.store(), &entry.artifact);
             artifacts.push(artifact.strip_prefix(&root).expect("the store in the user's cache").to_path_buf());
