@@ -15,7 +15,7 @@ pub struct Plan {
     /// value, or none to unset it.
     pub env: Vec<(String, Option<String>)>,
     /// The libraries of the planned modules that take more than their modules: targets they need built first (`needs`,
-    /// `extraDepTargets`), libraries Lean loads for them (`dynlibs`, `plugins`) or objects their modules' native code links
+    /// `extraDepTargets`), libraries Lean loads for them (`dynlibs`) or objects their modules' native code links
     /// (`moreLinkObjs`, `moreLinkLibs`, `extern_lib`).
     pub natives: Vec<Natives>,
     /// Leap's own builds alone (`leap build --no-olean`): no module from stock's `.olean` of it, and of the user's cache
@@ -147,7 +147,7 @@ pub struct NativeFile {
 pub struct NativeKey {
     /// The fingerprint of the libraries of [`Plan::natives`] in the module's import closure, a part of its key.
     pub key: String,
-    /// Lake's trace of what its own library takes besides its modules (`needs`, `extraDepTargets`, `dynlibs`, `plugins`), which
+    /// Lake's trace of what its own library takes besides its modules (`needs`, `extraDepTargets`, `dynlibs`), which
     /// Lake hashes into the trace of each of the library's modules. None when the library takes nothing, or when no
     /// job of Lake's told.
     pub inputs: Option<String>,
@@ -337,6 +337,11 @@ pub struct Module {
     /// one that reads another file.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "oleanAsIs")]
     pub olean_as_is: Option<PathBuf>,
+    /// Whether this module's stock `.olean` may be read without a Lake `.trace` (only for
+    /// `lean --setup`'s `LEAN_PATH` fallback; gone-source workspace modules and `take_oleans_as_is`
+    /// keep requiring `.trace`).
+    #[serde(default, skip_serializing_if = "is_false", rename = "untracedOlean")]
+    pub untraced_olean: bool,
     /// Raw CLI `-D name=value` overrides passed to `leap lean` / `lake env lean` / `lean` for this module,
     /// in command-line order. Kept empty on normal plans; when non-empty, every entry is validated against
     /// Lean's option registry and hashed into [`Plan::settings`] so default and overridden cache keys stay disjoint.
@@ -367,8 +372,8 @@ impl Module {
     }
 }
 
-const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0009";
-const RUN_PLAN_BIN_MAGIC: &[u8; 8] = b"LPRN0009";
+const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0010";
+const RUN_PLAN_BIN_MAGIC: &[u8; 8] = b"LPRN0010";
 
 /// Extra metadata carried alongside a per-invocation run plan (`RUN_PLAN_BIN_MAGIC`) so trimmed workspace run plans
 /// preserve precomputed native keys and precompiled dependency module names without shipping full dependency rows.
@@ -442,6 +447,7 @@ struct ModuleBin {
     server_options: Option<String>,
     skip_stock_olean: bool,
     olean_as_is: Option<PathBuf>,
+    untraced_olean: bool,
     cli_defines: Vec<(String, String)>,
     raw_lean: bool,
     by_src_owner: bool,
@@ -471,6 +477,7 @@ impl PlanBin {
                     server_options: m.server_options.as_ref().map(|r| r.get().to_owned()),
                     skip_stock_olean: m.skip_stock_olean,
                     olean_as_is: m.olean_as_is.clone(),
+                    untraced_olean: m.untraced_olean,
                     cli_defines: m.cli_defines.clone(),
                     raw_lean: m.raw_lean,
                     by_src_owner: m.by_src_owner,
@@ -539,6 +546,7 @@ impl PlanBin {
                 server_options,
                 skip_stock_olean: m.skip_stock_olean,
                 olean_as_is: m.olean_as_is,
+                untraced_olean: m.untraced_olean,
                 cli_defines: m.cli_defines,
                 raw_lean: m.raw_lean,
                 by_src_owner: m.by_src_owner,
@@ -2780,6 +2788,7 @@ fn resolve_from_meta_with_kept(
             server_options,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner,
@@ -3737,6 +3746,7 @@ mod tests {
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -3890,6 +3900,7 @@ mod tests {
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -4082,6 +4093,7 @@ mod tests {
                     server_options: None,
                     skip_stock_olean: false,
                     olean_as_is: None,
+                    untraced_olean: false,
                     cli_defines: Vec::new(),
                     raw_lean: false,
                     by_src_owner: false,
@@ -4102,6 +4114,7 @@ mod tests {
                     server_options: Some(server_opts.clone()),
                     skip_stock_olean: false,
                     olean_as_is: None,
+                    untraced_olean: false,
                     cli_defines: Vec::new(),
                     raw_lean: false,
                     by_src_owner: false,
@@ -4122,6 +4135,7 @@ mod tests {
                     server_options: None,
                     skip_stock_olean: false,
                     olean_as_is: None,
+                    untraced_olean: false,
                     cli_defines: Vec::new(),
                     raw_lean: false,
                     by_src_owner: false,
@@ -5186,6 +5200,7 @@ mod tests {
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
@@ -5206,6 +5221,7 @@ mod tests {
             server_options: None,
             skip_stock_olean: false,
             olean_as_is: None,
+            untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
