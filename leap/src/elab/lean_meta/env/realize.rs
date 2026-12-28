@@ -984,7 +984,7 @@ fn suspend_live_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<Rc<Context>> {
     Some(ctx)
 }
 
-fn capture_enclosing_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<super::EnclosingScope> {
+pub(super) fn capture_enclosing_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<super::EnclosingScope> {
     let module = rt.elab().module;
     if module == Name::ANON {
         return None;

@@ -935,14 +935,6 @@ impl<C: Core> Host for MetaHost<C> {
                         return Ok(true);
                     }
                 }
-                let plugin = { let raw = rt.fns[id as usize].raw_name(); env::plugin_ir_decl(rt, raw) };
-                if let Some(ir) = plugin {
-                    let ir = ir.downcast::<lean_rt::views::IrDecl>().map_err(Trap)?;
-                    rt.add_ir_decl(ir);
-                    rt.refuse_signature_errors();
-                    if (id as usize) < rt.fns.imported_len() { env::note_build_decl_resolved(rt, id); }
-                    return Ok(true);
-                }
                 let n = rt.fns[id as usize].name().to_owned();
                 let d = rt.call_values(rt.host.fns.find_ir_decl, vec![lean_rt::typed::Value::Obj(env.clone().into_obj()), lean_rt::typed::Value::Obj(n.erase())])?;
                 // Code a finished build module imported by this module compiled may be absent from a narrow
@@ -960,6 +952,7 @@ impl<C: Core> Host for MetaHost<C> {
                         Some(decl) => (decl, 0),
                         None => match env::visible_build_ir_decl(rt, raw)
                             .or_else(|| env::visible_dep_ir_decl(rt, id, raw))
+                            .or_else(|| env::plugin_ir_decl(rt, raw))
                         {
                             Some(decl) => (decl, 0),
                             None => match env::enclosing_local_ir_decl(rt, raw) {
@@ -5113,14 +5106,7 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
         .and_then(|()| traces::begin_profile(rt))
         .and_then(|()| {
             // `runFrontend` loads the plugins before it processes the header.
-            env::set_plugins(rt, plugins)?;
-            if let Some(plugins) = plugins {
-                // Lean code finds the plugins' entries and functions by the current module's imports.
-                rt.elab().module = plugins;
-                let ran = env::run_initializers(rt, plugins);
-                rt.elab().module = module;
-                if let Err(e) = ran? { return env::io_error_trap(rt, e, "the plugins' initializers"); }
-            }
+            if let Err(e) = env::start_plugins(rt, plugins)? { return env::io_error_trap(rt, e, "the plugins' initializers"); }
             if let Err(e) = env::run_initializers(rt, module)? { return env::io_error_trap(rt, e, "the imports' initializers"); }
             rt.release_prepared_cache();
             crate::elab::return_freed_memory();

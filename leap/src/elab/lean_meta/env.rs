@@ -13981,45 +13981,43 @@ pub fn unambiguous_build_ir_decl<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Opti
 }
 
 /// The plugins of a module's library.
+#[derive(Clone, Copy)]
 struct Plugins {
     /// The module that imports them.
     module: Name,
-    /// The dependency images among their modules, the toolchain's left out.
-    images: Vec<usize>,
+    /// Whether their initializers run now.
+    starting: bool,
 }
 
-/// The plugins of the module that begins are those that `module` imports, if there is one.
-pub(super) fn set_plugins<C: Core>(rt: &mut Rt<H<C>>, module: Option<Name>) -> R<()> {
-    rt.host.exts.plugins = None;
-    let Some(module) = module else { return Ok(()) };
-    let images: Vec<usize> = imported(rt, module)?.image_pos.keys().copied().collect();
-    let mut images: Vec<usize> = images.into_iter()
-        .filter(|&i| !super::toolchain_module(&lean_rt::name::to_string(rt.host.im.module_name(i)))).collect();
-    images.sort_unstable();
-    rt.host.exts.plugins = Some(Plugins { module, images });
-    Ok(())
+/// Run the initializers of the plugins that `plugins` imports, for the current module, whose library has them. Lean code finds
+/// the plugins' entries and functions by the current module's imports, so that this is `plugins` meanwhile. The user's module is
+/// a scope around it, which doesn't see the plugins: a function that leaves in what they register is bound to the plugins'
+/// own ones, whatever the user's module declares by their names (`bind_isolated_closure_target`).
+pub(super) fn start_plugins<C: Core>(rt: &mut Rt<H<C>>, plugins: Option<Name>) -> R<Result<(), O>> {
+    rt.host.exts.plugins = plugins.map(|module| Plugins { module, starting: true });
+    let Some(plugins) = plugins else { return Ok(Ok(())) };
+    let module = rt.elab().module;
+    let scope = realize::capture_enclosing_scope(rt).expect("a module that begins");
+    rt.host.exts.push_enclosing_scope(scope);
+    rt.elab().module = plugins;
+    let ran = run_initializers(rt, plugins);
+    rt.elab().module = module;
+    rt.host.exts.pop_enclosing_scope();
+    rt.host.exts.plugins = Some(Plugins { module: plugins, starting: false });
+    ran
 }
 
-/// The IR declaration named `n` (borrowed) of a plugin of the current module's library. It goes before any other of the name,
-/// the module's own too: in stock Lean the plugins' shared libraries are loaded, and the interpreter runs a loaded function
-/// where there is one.
+/// The IR declaration named `n` (borrowed) of a plugin of the current module's library, for what the plugins' functions refer
+/// to by name: what has an initializer.
 pub(super) fn plugin_ir_decl<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<Ref<'static>> {
-    let plugins = rt.host.exts.plugins.as_ref()?;
-    let module = plugins.module;
-    for k in 0..plugins.images.len() {
-        let i = rt.host.exts.plugins.as_ref()?.images[k];
-        if let Some(decls) = Images::ir_decls(&rt.host.im.modules()[i])
-            && let Some(d) = lookup_ir_decl(decls.erase(), n) { return Some(d); }
-    }
+    let module = rt.host.exts.plugins?.module;
     let key = ir_name_key_ref(n);
     if rt.host.exts.has_unresolved_ir_unknown() && rt.host.exts.artifacts.ir_owners.get(key).is_none() {
         ensure_ir_for_name(rt, n, key, Some(module));
     }
     let owners = smallvec::SmallVec::<[ModuleId; 1]>::from_slice(rt.host.exts.artifacts.ir_owners.get(key)?.as_slice());
-    let id = {
-        let header = rt.host.exts.headers.get(&module.0)?;
-        owners.into_iter().find(|id| header.build_pos.contains_key(id))?
-    };
+    let header = rt.host.exts.headers.get(&module.0)?;
+    let id = owners.into_iter().find(|id| header.build_pos.contains_key(id))?;
     ensure_module_ir_by_id(rt, id);
     find_ir_decl_in_module(rt, id, n)
 }
@@ -14252,7 +14250,10 @@ fn bind_isolated_closure_target_inner<C: Core>(rt: &mut Rt<H<C>>, g: u32, cur: N
         if is_multi_owner_fun(rt, f, m.erase()) {
             return Ok(false);
         }
-        if rt.is_constant(f) {
+        let starts_plugins = rt.host.exts.plugins.is_some_and(|p| p.starting);
+        // A constant is evaluated once, where it is first used: for a plugin's that can be once the user's module has its own of
+        // the name.
+        if rt.is_constant(f) && !starts_plugins {
             return Ok(true);
         }
         if let Some(k) = lean_module_idx(rt, m.erase())? {
@@ -14260,7 +14261,9 @@ fn bind_isolated_closure_target_inner<C: Core>(rt: &mut Rt<H<C>>, g: u32, cur: N
             return Ok(match src {
                 Some((Src::Image(i), _)) => {
                     let img = i as usize;
-                    rt.host.exts.enclosing_scopes.iter().all(|s| rt.host.exts.scope_sees_image(s, img))
+                    // The toolchain's functions are there whatever a module imports.
+                    starts_plugins && super::toolchain_module(&lean_rt::name::to_string(rt.host.im.module_name(img)))
+                        || rt.host.exts.enclosing_scopes.iter().all(|s| rt.host.exts.scope_sees_image(s, img))
                 }
                 Some((Src::Build(_, mod_id), _)) => {
                     rt.host.exts.enclosing_scopes.iter().all(|s| rt.host.exts.scope_sees_build_module(s, mod_id))
