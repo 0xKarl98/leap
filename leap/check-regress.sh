@@ -505,5 +505,115 @@ assert s == l, f"stock={s}\nleap={l}"
 '\'' "$sj" "$lj"
 '
 
+# 12. Freshly built `unsafe instance : Prop` (#1375) must be accepted by `leap check`, while a
+#     `.oleap` theorem record carrying bit 8 (`unsafe`) planted inside `.lake` during Phase 2
+#     must be rejected in Phase 3 rather than silently skipped.
+UPROP="$TMP/unsafe_prop_inst"
+mkdir -p "$UPROP"
+printf '%s\n' "$TOOLCHAIN" > "$UPROP/lean-toolchain"
+cat > "$UPROP/lakefile.toml" << 'EOF'
+name = "unsafe_prop_inst"
+defaultTargets = ["UProp"]
+[[lean_lib]]
+name = "UProp"
+EOF
+cat > "$UPROP/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "unsafe_prop_inst", "lakeDir": ".lake"}
+EOF
+cat > "$UPROP/UProp.lean" << 'EOF'
+class P : Prop where
+unsafe instance instSafe : P := ⟨⟩
+theorem uPropOk : P := inferInstance
+EOF
+
+check "unsafe-prop-instance-accepted" bash -lc '
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$UPROP"'" --json 2>"'"$TMP/up.err"'") &&
+  python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "success", d
+assert d["report"]["kernel_reports"]["Lean default"]["judgement"] == "success", d
+PY
+'
+
+UTAMP="$TMP/unsafe_thm_tamper"
+mkdir -p "$UTAMP"
+printf '%s\n' "$TOOLCHAIN" > "$UTAMP/lean-toolchain"
+cat > "$UTAMP/lakefile.toml" << 'EOF'
+name = "unsafe_thm_tamper"
+defaultTargets = ["A", "B"]
+[[lean_lib]]
+name = "A"
+[[lean_lib]]
+name = "B"
+EOF
+cat > "$UTAMP/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "unsafe_thm_tamper", "lakeDir": ".lake"}
+EOF
+cat > "$UTAMP/A.lean" << 'EOF'
+theorem targetThm : True := trivial
+EOF
+cat > "$UTAMP/B.lean" << 'EOF'
+import A
+import Lean
+
+-- Simulate a hostile build-phase elaborator setting bit 8 (`unsafe`) on `A`'s theorem record in `.lake/leap`.
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let leapDir : System.FilePath := ".lake/leap"
+  let entries ← leapDir.readDir
+  for e in entries do
+    let arts := e.path / "artifacts"
+    if ← arts.pathExists then
+      for f in (← arts.readDir) do
+        if f.fileName.endsWith ".oleap" then
+          let mut bytes ← IO.FS.readBinFile f.path
+          -- Find `leapcst\0` magic.
+          let magic := "leapcst".toUTF8.push 0
+          let mut pos : Option Nat := none
+          for i in [0 : bytes.size - 8] do
+            let mut ok := true
+            for j in [0 : 8] do
+              if bytes[i + j]! != magic[j]! then
+                ok := false
+                break
+            if ok then
+              pos := some i
+              break
+          if let some p := pos then
+            let u32 (off : Nat) : Nat :=
+              bytes[p + off]!.toNat
+              + bytes[p + off + 1]!.toNat * 256
+              + bytes[p + off + 2]!.toNat * 65536
+              + bytes[p + off + 3]!.toNat * 16777216
+            let numConsts := u32 (8 + 1 * 4)
+            let offOffsets := u32 (8 + 20 * 4)
+            let offRecords := u32 (8 + 21 * 4)
+            let mut changed := false
+            for ci in [0 : numConsts] do
+              let recOff := offRecords + u32 (offOffsets + ci * 4)
+              let nLparams := u32 (recOff + 4)
+              let flagsOff := p + recOff + 8 + (nLparams + 1) * 4
+              let b0 := bytes[flagsOff]!
+              if b0 == 2 then
+                bytes := bytes.set! (flagsOff + 1) (bytes[flagsOff + 1]! ||| 1)
+                changed := true
+            if changed then
+              IO.FS.writeBinFile f.path bytes
+EOF
+
+check "tampered-oleap-unsafe-theorem-rejected" bash -lc '
+  rc=0
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$UTAMP"'" --json 2>"'"$TMP/ut.err"'") || rc=$?
+  [ "$rc" -eq 1 ] &&
+  python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "failure", d
+s = json.dumps(d)
+assert "unsafe flag" in s, d
+PY
+'
+
 echo "=== check-regress: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

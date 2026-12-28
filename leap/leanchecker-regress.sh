@@ -610,8 +610,10 @@ public def midHidden : Nat := 7
 EOF
 cat > "$DIAM/Diam/Mid.lean" << 'EOF'
 module
-public import all Diam.MidBase
-@[expose] public def midVal : Nat := midHidden + 1
+public import Diam.MidBase
+import all Diam.MidBase
+@[expose] public def midVal : Nat := 8
+theorem midCheck : midHidden = 7 := rfl
 EOF
 cat > "$DIAM/Diam/TransClash.lean" << 'EOF'
 module
@@ -645,7 +647,8 @@ check "multi-target-transitive-closure-restart" bash -c '
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_l.out"'" 2>"'"$TMP/tc_l.err"'"
 '
 
-# 8. Tampered `.oleap` theorem record carrying bit 8 (`unsafe`) must be rejected by both default and `--fresh` `leanchecker`.
+# 8. Freshly built `unsafe instance : Prop` (#1375) must be accepted, while a tampered `.oleap`
+#    theorem record carrying bit 8 (`unsafe`) must be rejected by both default and `--fresh` `leanchecker`.
 ln -sf "$LEAP_ELAB" "$TMP/bin/leap"
 UTHM="$TMP/unsafe_thm_oleap"
 mkdir -p "$UTHM"
@@ -658,9 +661,16 @@ defaultTargets = ["UThm"]
 name = "UThm"
 EOF
 cat > "$UTHM/UThm.lean" << 'EOF'
+class P : Prop where
+unsafe instance instSafe : P := ⟨⟩
 theorem uThm : True := trivial
 EOF
 (cd "$UTHM" && HOME="$LEAP_HOME" LEAP_NATIVE=off "$TMP/bin/leap" build UThm >"$TMP/uthm_build.log" 2>&1) || { cat "$TMP/uthm_build.log" >&2; exit 1; }
+
+check "unsafe-prop-instance-accepted" bash -c '
+  (cd "'"$UTHM"'" && HOME="'"$LEAP_HOME"'" "'"$LEAP_LC"'" UThm >"'"$TMP/uprop_d.out"'" 2>"'"$TMP/uprop_d.err"'") &&
+  (cd "'"$UTHM"'" && HOME="'"$LEAP_HOME"'" "'"$LEAP_LC"'" --fresh UThm >"'"$TMP/uprop_f.out"'" 2>"'"$TMP/uprop_f.err"'")
+'
 python3 - "$UTHM" << 'PY'
 import json, struct, sys
 from pathlib import Path
