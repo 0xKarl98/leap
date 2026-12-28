@@ -3137,8 +3137,30 @@ fn find_target_module<'a>(
     None
 }
 
+/// The module `mod_name` of the package `package` ([`find_target_module`]), when nothing else of the workspace may have one of the name:
+/// no other package, nor both an executable and a library of this one.
+fn only_target_module<'a>(
+    catalog: &'a WorkspaceCatalog,
+    parsed_libs: &[ParsedLib<'a>],
+    package: &str,
+    mod_name: &str,
+) -> Option<(String, SeedModuleMeta)> {
+    let parts = split_lean_name(mod_name);
+    let of_exes = catalog.exes.iter().filter(|e| e.root.name == mod_name).map(|e| (&e.pkg_base_name, true));
+    // Libraries of one package that have the module are one: the first has it, for a target as for an import.
+    let mut of: Vec<(&String, bool)> = parsed_libs.iter().filter(|l| l.is_buildable_module(&parts)).map(|l| (&l.lib.pkg_base_name, false)).collect();
+    of.sort();
+    of.dedup();
+    of.extend(of_exes);
+    let [(owner, _)] = of[..] else { return None };
+    let mut packages = catalog.packages.iter().filter(|pkg| pkg.base_name == *owner);
+    let pkg = packages.next().filter(|pkg| pkg.base_name == package || pkg.key_name == package);
+    if pkg.is_none() || packages.next().is_some() { return None; }
+    find_target_module(catalog, parsed_libs, mod_name)
+}
+
 /// Resolve `targets` directly from a validated [`WorkspaceCatalog`] in pure Rust, returning `Fallback` for any
-/// target syntax (facets `:`, `@pkg`, `pkg/target`, custom targets, non-ASCII escaped names, unknown bare names)
+/// target syntax (facets `:`, `@pkg` but for `@pkg/+Mod`, `pkg/target`, custom targets, non-ASCII escaped names, unknown bare names)
 /// that should be handled authoritatively by `LakeOptions meta`.
 pub fn resolve_targets_from_catalog(
     catalog: &WorkspaceCatalog,
@@ -3151,6 +3173,7 @@ pub fn resolve_targets_from_catalog(
     }
     let parsed_libs: Vec<ParsedLib<'_>> = catalog.libs.iter().map(ParsedLib::new).collect();
     let mut resolved_targets: Vec<Target> = Vec::new();
+    let mut names_packages = false;
     // The library targets whose default facets build no IR (`elabArts` alone).
     let mut elab_only_libs: Vec<usize> = Vec::new();
     let mut seed_modules: Vec<SeedModuleMeta> = Vec::new();
@@ -3214,8 +3237,18 @@ pub fn resolve_targets_from_catalog(
             return CatalogResolve::Fallback;
         };
         for spec in targets {
-            if spec.is_empty() || spec.starts_with('@') {
+            if spec.is_empty() {
                 return CatalogResolve::Fallback;
+            }
+            if let Some(rest) = spec.strip_prefix('@') {
+                // A module of a package, when no other may have one of its name: two of a name are Lake's to tell apart.
+                let of_package = rest.split_once("/+").filter(|(_, module)| !module.contains(':') && is_plain_name(module))
+                    .and_then(|(package, module)| only_target_module(catalog, &parsed_libs, package, module));
+                let Some((mod_name, seed)) = of_package else { return CatalogResolve::Fallback };
+                push_seed(&seed, &mut seed_modules, &mut seen_seeds);
+                resolved_targets.push(Target { target: mod_name.clone(), modules: vec![mod_name], exe: None });
+                names_packages = true;
+                continue;
             }
             if let Some(rest) = spec.strip_prefix('+') {
                 if rest.contains(':') || !is_plain_name(rest) {
@@ -3370,6 +3403,11 @@ pub fn resolve_targets_from_catalog(
     };
     match resolve_from_meta_with_kept(meta, kept_path, cwd, Some((resolve_started, kept_names, kept_abs, kept_cap, kept_stat)), captured) {
         Ok((plan, scanned)) => {
+            // Of a plan for modules that are named with their packages, each module of a dependency is its package's alone too: an
+            // import names no package, and the plan has one file and one package of a name.
+            let sole = |m: &Module| m.package == catalog.root
+                || m.package.as_deref().is_some_and(|package| only_target_module(catalog, &parsed_libs, package, &m.name).is_some());
+            if names_packages && !plan.modules.iter().all(sole) { return CatalogResolve::Fallback; }
             let plan_bytes = serde_json::to_vec(&plan).expect("serialize build plan");
             CatalogResolve::Resolved { plan, plan_bytes, scanned, listed_dirs, checked_paths, real_paths }
         }
@@ -4658,6 +4696,33 @@ mod tests {
 
         // 6. Root exe seed order with `dependencies.txt`: `exeFirst` (declared first in `ws.root.leanExes`,
         // imports `Dep.Base`) must be seeded before `exeSecond` (declared second, does NOT import `Dep.Base`).
+        // A module named with its package resolves here when nothing else has one of the name, and no import of its plan's either.
+        let of = |catalog: &WorkspaceCatalog, spec: &str| match resolve_targets_from_catalog(catalog, &[spec.to_owned()], &no_kept, &tmp) {
+            CatalogResolve::Resolved { plan, .. } => Some(plan.modules.iter().map(|m| (m.name.clone(), m.package.clone().unwrap())).collect::<Vec<_>>()),
+            CatalogResolve::Fallback => None,
+            _ => panic!("{spec}: neither resolved nor Lake's"),
+        };
+        let base = ("Dep.Base".to_string(), "dep".to_string());
+        assert_eq!(of(&catalog, "@dep/+Dep.Base").unwrap(), std::slice::from_ref(&base));
+        assert_eq!(of(&catalog, "@ws/+Foo.Bar").unwrap(), [("Foo.Bar".to_string(), "ws".to_string())]);
+        for spec in ["@ws/+Dep.Base", "@dep/+Foo.Bar", "@dep/+Dep.Base:olean", "@none/+Dep.Base", "@dep", "@ws/+SharedMain"] {
+            assert!(of(&catalog, spec).is_none(), "expected Fallback for `{spec}`");
+        }
+        // `dep` has an executable of a root that the workspace's library has a module of, and a module that imports it.
+        std::fs::write(tmp.join("dep/Dep/Uses.lean"), "import Foo.Sibling\n").unwrap();
+        assert!(of(&catalog, "@dep/+Dep.Uses").unwrap().contains(&("Foo.Sibling".to_string(), "ws".to_string())));
+        let mut two = catalog.clone();
+        let mut exe = two.exes[0].clone();
+        (exe.pkg_base_name, exe.pkg_key_name, exe.root.name) = ("dep".into(), "dep".into(), "Foo.Sibling".into());
+        (exe.root.pkg_id, exe.root.pkg_base_name, exe.root.pkg_key_name) = (Some("dep".into()), "dep".into(), "dep".into());
+        two.exes.push(exe);
+        assert!(of(&two, "@dep/+Foo.Sibling").is_none() && of(&two, "@ws/+Foo.Sibling").is_none());
+        assert_eq!(of(&two, "@dep/+Dep.Base").unwrap(), [base]);
+        // Of the workspace's own modules none enters the cache: a dependency's import of one is no reason to ask Lake.
+        assert!(of(&two, "@dep/+Dep.Uses").is_some());
+        two.root = Some("other".into());
+        assert!(of(&two, "@dep/+Dep.Uses").is_none(), "an import that two packages have");
+
         // Remove `srcB/Foo/Bar.lean`'s import of `Dep.Base` so `Dep.Base` is kept ONLY if `exeFirst` seeds `SharedMain`.
         std::fs::write(tmp.join("srcB/Foo/Bar.lean"), "def fromB := 2\n").unwrap();
         match resolve_targets_from_catalog(&catalog, &[tmp.join("srcA/Foo/Sibling.lean").display().to_string()], &with_kept, &tmp) {

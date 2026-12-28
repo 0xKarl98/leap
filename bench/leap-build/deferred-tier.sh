@@ -565,6 +565,47 @@ for how in down written; do
     || { cat "$work/later.log" >&2; fail "later: the module did not come from the cache ($how)"; }
 done
 
+# 8c. Two packages with a module of one name: one has an executable of the root Main, and the other, whose archive the server lacks, a
+# library Main with a native library that does not build. The first comes whole, its own Main with it, and the second's is left alone.
+pair=$work/pair
+mkdir -p "$pair/pone" "$pair/qtwo" "$pair/ws"
+printf 'import Lake\nopen Lake DSL\n\npackage pone\n\n@[default_target]\nlean_lib Pone\n\n@[default_target]\nlean_exe pone where\n  root := `Main\n' > "$pair/pone/lakefile.lean"
+printf 'def Pone.one : Nat := 1\n' > "$pair/pone/Pone.lean"
+printf 'import Pone\n\ndef main : IO Unit := IO.println Pone.one\n' > "$pair/pone/Main.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage qtwo\n\n@[default_target]\nlean_lib Main\n\nextern_lib qnative pkg := do\n  if ← System.FilePath.pathExists "%s" then error "qnative does not build"\n  buildStaticLib (pkg.staticLibDir / nameToStaticLib "qnative") #[]\n' "$pair/broken" > "$pair/qtwo/lakefile.lean"
+printf 'def Qtwo.two : Nat := 2\n' > "$pair/qtwo/Main.lean"
+for p in pone qtwo; do
+  cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/$p/"
+  git -C "$pair/$p" init -q -b main
+  git -C "$pair/$p" add -A
+  git -C "$pair/$p" -c user.name=t -c user.email=t@t commit -qm $p
+done
+cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/ws/"
+printf 'import Lake\nopen Lake DSL\n\npackage pair\n\nrequire pone from git "%s" @ "main"\nrequire qtwo from git "%s" @ "main"\n\n@[default_target]\nlean_lib Root\n' "$pair/pone" "$pair/qtwo" > "$pair/ws/lakefile.lean"
+printf 'import Pone\n\ntheorem Root.one : Pone.one = 1 := rfl\n' > "$pair/ws/Root.lean"
+export HOME=$pair/producer
+home "$HOME"
+cp -r "$pair/ws" "$pair/producer-ws"
+cd "$pair/producer-ws"
+(exec -a lake "$leap" update) > "$work/pair-update.log" 2>&1 || { cat "$work/pair-update.log" >&2; fail "pair: lake update failed"; }
+{ leap build @pone --no-cache && leap build Root --no-cache && leap cache pack "$work/served" pone; } > "$work/pair-pack.log" 2>&1 || { cat "$work/pair-pack.log" >&2; fail "pair: building and packing pone failed"; }
+grep -q "^packed pone (2 modules" "$work/pair-pack.log" || { cat "$work/pair-pack.log" >&2; fail "pair: pone's archive does not hold its two modules"; }
+touch "$pair/broken"
+export HOME=$pair/home
+home "$HOME"
+cp -r "$pair/ws" "$pair/consumer-ws"
+cd "$pair/consumer-ws"
+cp "$pair/producer-ws/lake-manifest.json" .
+serve
+leap cache get > "$work/pair-get.log" 2>&1 || { cat "$work/pair-get.log" >&2; fail "pair: leap cache get failed"; }
+grep -q "^downloaded pone (2 modules" "$work/pair-get.log" && ! grep -q "warning:\|qnative" "$work/pair-get.log" || { cat "$work/pair-get.log" >&2; fail "pair: pone did not come whole, or with a warning"; }
+leap build Root > "$work/pair-build.log" 2>&1 || { cat "$work/pair-build.log" >&2; fail "pair: the build failed"; }
+grep -q "Built Root" "$work/pair-build.log" && ! grep -q "Built \(Pone\|Main\)" "$work/pair-build.log" || { cat "$work/pair-build.log" >&2; fail "pair: the build made a module of pone's again"; }
+settle
+stop
+rm -rf "$pair"
+cd "$work"
+
 # 9. A baseline: the workspace's dependencies as a published producer built them (here this binary's baseline of the
 # producer's workspace, whose metadata the server serves as producer ID's and, with its baseline manifests copied under
 # the keys of another build identity, as ID-copy's), taken whole as the workspace's dependency set without any index entry of theirs, which builds then use as

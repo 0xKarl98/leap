@@ -4600,24 +4600,9 @@ impl Workspace {
         self.headers.get() == crate::build::plan::Headers::Sources
     }
 
-    /// Resolve `targets` into a build plan, distinguishing `unknown target` from other resolver failures.
-    /// `announced_resolving` ensures `"Resolving workspace..."` is logged at most once across fallback attempts.
-    fn try_plan_inner(
-        &self,
-        targets: &[String],
-        cfg: BuildCfg,
-        announced_resolving: &mut bool,
-        run_custom_targets_inline: bool,
-    ) -> Result<Plan, PlanError> {
-        // The sources have the plan, unless one is gone.
-        if self.headers.get() == crate::build::plan::Headers::SourcesElseBuilds {
-            self.headers.set(crate::build::plan::Headers::Sources);
-            let planned = self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline);
-            self.headers.set(crate::build::plan::Headers::SourcesElseBuilds);
-            if !matches!(planned, Err(PlanError::Failed(_))) { return planned; }
-        }
-        // A plan with no job in it; what is needed of them runs with the build ([`Workspace::natives`]).
-        let cfg = BuildCfg { olean_only: cfg.olean_only || !self.runs_jobs(), ..cfg };
+    /// The build plan of `targets` as far as it takes no run of Lake's resolver: the cached one, or one made of the workspace's
+    /// configuration, which an earlier run left or `lakefile.toml` holds. None when it takes one.
+    fn plan_here(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Option<Result<Plan, PlanError>> {
         let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
         let leap = std::env::current_exe().expect("this executable");
@@ -4663,7 +4648,7 @@ impl Workspace {
             if !*announced_resolving {
                 log_progress(cfg, "Using cached workspace plan.");
             }
-            return Ok(plan);
+            return Some(Ok(plan));
         }
         if !cfg.reconfigure
             && let Some(res) = self.try_plan_from_catalog(
@@ -4678,7 +4663,7 @@ impl Workspace {
                 announced_resolving,
             )
         {
-            return res;
+            return Some(res);
         }
         if !cfg.reconfigure
             && let Some(res) = self.try_plan_from_native_toml(
@@ -4693,8 +4678,37 @@ impl Workspace {
                 announced_resolving,
             )
         {
-            return res;
+            return Some(res);
         }
+        None
+    }
+
+    /// Resolve `targets` into a build plan, distinguishing `unknown target` from other resolver failures.
+    /// `announced_resolving` ensures `"Resolving workspace..."` is logged at most once across fallback attempts.
+    fn try_plan_inner(
+        &self,
+        targets: &[String],
+        cfg: BuildCfg,
+        announced_resolving: &mut bool,
+        run_custom_targets_inline: bool,
+    ) -> Result<Plan, PlanError> {
+        // The sources have the plan, unless one is gone.
+        if self.headers.get() == crate::build::plan::Headers::SourcesElseBuilds {
+            self.headers.set(crate::build::plan::Headers::Sources);
+            let planned = self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline);
+            self.headers.set(crate::build::plan::Headers::SourcesElseBuilds);
+            if !matches!(planned, Err(PlanError::Failed(_))) { return planned; }
+        }
+        // A plan with no job in it; what is needed of them runs with the build ([`Workspace::natives`]).
+        let cfg = BuildCfg { olean_only: cfg.olean_only || !self.runs_jobs(), ..cfg };
+        if let Some(planned) = self.plan_here(targets, cfg, announced_resolving) { return planned; }
+        let diag_plan_path = self.state.join("plan.json");
+        // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
+        let leap = std::env::current_exe().expect("this executable");
+        let resolver = self.resolver_path();
+        let given = resolver_given(&resolver, &self.base);
+        let entry = self.state.join("plans").join(plan_cache::key(&resolver, &leap, &self.dir, &self.prefix, targets));
+        let is_no_targets = targets == [NO_TARGETS_SPEC];
         let resolver = self.prepared_resolver(cfg);
         if !*announced_resolving {
             log_progress(cfg, "Resolving workspace...");
@@ -7873,12 +7887,12 @@ impl Workspace {
         use crate::build::dependency_cache::{Fetched, Got};
         let cache = crate::elab::lean_meta::cache_dir();
         let downloads: Vec<_> = downloads.into_iter().collect();
-        // The modules that the archives hold and the workspace's plan lacks, all under one plan: a plan of a package's default
-        // targets, one for each package, takes Lake's own resolver.
+        // The modules that the archives hold and the workspace's plan lacks, all under one plan, made here: that of a package's default
+        // targets takes a run of Lake's resolver for each package.
         let planned: std::collections::HashSet<(&str, &str)> =
             plan.dependencies().into_iter().filter_map(|m| Some((m.package.as_deref()?, m.name.as_str()))).collect();
-        let others: std::collections::BTreeSet<&str> = downloads.iter().flat_map(|(package, fetched)| match fetched {
-            Fetched::Staged(staged) => staged.modules().filter(|m| !planned.contains(&(package.as_str(), *m))).collect(),
+        let others: std::collections::BTreeSet<(&str, &str)> = downloads.iter().flat_map(|(package, fetched)| match fetched {
+            Fetched::Staged(staged) => staged.modules().map(|m| (package.as_str(), m)).filter(|m| !planned.contains(m)).collect(),
             _ => Vec::new(),
         }).collect();
         let others = if others.is_empty() { None } else { self.modules_plan(&others, cfg) };
@@ -7910,12 +7924,10 @@ impl Workspace {
                         // The derived image is slim over this binary's toolchain image: a release bundles it, and a
                         // home of another binary makes it when it has none.
                         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-                        let of_roots = |refs: &crate::build::dependency_cache::DerivedRefs| others.as_ref()
-                            .filter(|(others, _)| plan.closure(&refs.roots).is_none() && others.closure(&refs.roots).is_some());
-                        match staged.admit_derived(&cache, |refs| match of_roots(refs) {
-                                Some((others, keys)) => self.reconstruct_set(others, keys, &package, refs, cfg),
-                                None => self.reconstruct_set(plan, native_keys, &package, refs, cfg),
-                            },
+                        let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
+                            .filter(|(others, _)| staged.derived_roots().is_some_and(|roots| !has_roots(plan, &package, roots) && has_roots(others, &package, roots)))
+                            .unwrap_or((plan, native_keys));
+                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg),
                             || toolchain_startup_snapshots(&self.base, &home)) {
                             Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
                             Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
@@ -7966,17 +7978,11 @@ impl Workspace {
         if refs.roots.is_empty() { return Err("a dependency set of no roots".into()); }
         let roots_plan;
         let roots_keys;
-        let (plan, native_keys, closure) = match plan.closure(&refs.roots) {
+        let (plan, native_keys, closure) = match plan.closure(&refs.roots).filter(|_| has_roots(plan, top, &refs.roots)) {
             Some(closure) => (plan, native_keys, closure),
             None => {
-                // By name alone they are planned here; naming the package, which tells one of two of a name, takes Lake's resolver.
-                let of_top = |plan: &Plan| plan.closure(&refs.roots)
-                    .is_some_and(|closure| closure.iter().all(|m| !refs.roots.contains(&m.name) || m.package.as_deref() == Some(top)));
-                let planned = |at: &str| {
-                    let targets: Vec<String> = refs.roots.iter().map(|r| format!("{at}+{r}")).collect();
-                    self.try_plan_inner(&targets, cfg, &mut true, false)
-                };
-                roots_plan = planned("").ok().filter(of_top).map_or_else(|| planned(&format!("@{top}/")), Ok)
+                let targets: Vec<String> = refs.roots.iter().map(|r| format!("@{top}/+{r}")).collect();
+                roots_plan = self.try_plan_inner(&targets, cfg, &mut true, false)
                     .map_err(|_| format!("the roots {} are no modules of {top}'s", refs.roots.join(", ")))?;
                 let (rows, verified) = self.available_natives(&roots_plan);
                 roots_keys = roots_plan.native_fingerprints(&rows, &verified);
@@ -8067,11 +8073,13 @@ impl Workspace {
         self.with_natives(self.plan(&[format!("@{package}")], cfg), cfg)
     }
 
-    /// [`Workspace::package_plan`] of the dependency modules `modules`, each by its name alone, of whichever packages, which needs no
-    /// run of Lake's resolver: none when one of them is no module of the workspace's packages.
-    fn modules_plan(&self, modules: &std::collections::BTreeSet<&str>, cfg: BuildCfg) -> Option<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>)> {
-        let targets: Vec<String> = modules.iter().map(|m| format!("+{m}")).collect();
-        Some(self.with_natives(self.try_plan_inner(&targets, cfg, &mut true, false).ok()?, cfg))
+    /// [`Workspace::package_plan`] of the modules `modules` of dependency packages, each with its package: none when the plan would take a
+    /// run of Lake's resolver, as it does when another package may have a module of one's name.
+    fn modules_plan(&self, modules: &std::collections::BTreeSet<(&str, &str)>, cfg: BuildCfg) -> Option<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>)> {
+        // The workspace's configuration, which a plan that Lake's resolver made keeps on a thread of its own.
+        self.plan_store.borrow_mut().join();
+        let targets: Vec<String> = modules.iter().map(|(package, module)| format!("@{package}/+{module}")).collect();
+        Some(self.with_natives(self.plan_here(&targets, cfg, &mut true)?.ok()?, cfg))
     }
 
     /// `plan` with the native libraries that its dependency modules take built, and their native fingerprints.
@@ -9433,6 +9441,13 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
     }).collect();
     drop(ended);
     downloads.into_iter().map(|d| d.join().expect("a download"))
+}
+
+/// Whether the dependency modules of `plan` hold each of `roots`, a module of the package `top`: another package may have one of its name.
+fn has_roots(plan: &Plan, top: &str, roots: &[String]) -> bool {
+    let of_top: std::collections::HashSet<&str> =
+        plan.dependencies().into_iter().filter(|m| m.package.as_deref() == Some(top)).map(|m| m.name.as_str()).collect();
+    roots.iter().all(|r| of_top.contains(r.as_str()))
 }
 
 /// The workspace's dependency modules, of its plan `plan`, in order, each with its imports among them.

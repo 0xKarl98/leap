@@ -386,6 +386,14 @@ impl Staged {
         self.artifacts.iter().map(|a| a.module.as_str())
     }
 
+    /// The roots of the closure that the derived files are of, when they are staged.
+    pub(crate) fn derived_roots(&self) -> Option<&[String]> {
+        match &self.derived {
+            DerivedDownload::Staged(refs, ..) => Some(&refs.roots),
+            _ => None,
+        }
+    }
+
     /// Admit the packs' artifacts into the user's cache `cache`, which content-addresses them: refused whole, none
     /// entering, when one is of a module that `owns` does not hold, its caller's of the manifest's package. The cache
     /// takes an artifact's prefix with its record, which it checks no further than its hash binds it, from the manifest of
