@@ -15,7 +15,7 @@
 - `leap cache get` refuses a downloaded package in which the entry of one module names the build of another (#1332).
 - leap works in a sandbox that has a PID namespace of its own but still the outer `/proc`, as some sandboxes for agents do. Before, builds, `leap lean` and the editor's server aborted there at their start with "threads besides the main one when updating environment variables" (#1376).
 - Several leap processes in sandboxes that share `~/.cache/leap` can start at the same time. Before, two that each had a PID namespace of their own could take the same name for a temporary cache file, and both builds ended with "save dependency view: File exists" or "No such file or directory" (#1377).
-- A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed (#1389).
+- A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
 
 ## 4.37-0.16, 4.36-0.16
 
