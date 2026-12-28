@@ -896,25 +896,55 @@ fn emit_float_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Opti
     Some(res)
 }
 
-/// Short-circuit check `lean_is_scalar(a) && lean_is_scalar(b)`, matching C `&&` so LLVM can
-/// prove each operand is scalar independently along the fast path (avoiding redundant re-tests
-/// in subsequent ops like `nat_add` after `nat_dec_lt`).
-fn br_both_scalars(f: &mut ExeFun<'_, '_>, a: &str, b: &str, fast: &str, slow: &str) {
+/// Short-circuit check `lean_is_scalar(a) && lean_is_scalar(b)` branching to distinct slow blocks
+/// (`slow_a` when `a` is non-scalar, `slow_b` when `a` is scalar and `b` is non-scalar).
+/// Keeping the two slow targets distinct stops SimplifyCFG from collapsing the pair into a single
+/// `select`, allowing LLVM JumpThreading to propagate each operand's scalarness independently
+/// into subsequent ops (such as `nat_dec_lt` -> `nat_add` -> `lean_dec`).
+fn br_both_scalars_split(
+    f: &mut ExeFun<'_, '_>,
+    a: &str,
+    b: &str,
+    fast: &str,
+    slow_a: &str,
+    slow_b: &str,
+) {
     let sa = f.is_scalar(a);
     let chk_b = f.l();
-    f.line(&format!("br i1 {sa}, label %{chk_b}, label %{slow}, !prof !2"));
+    f.line(&format!("br i1 {sa}, label %{chk_b}, label %{slow_a}, !prof !2"));
     f.begin(&chk_b);
     let sb = f.is_scalar(b);
-    f.line(&format!("br i1 {sb}, label %{fast}, label %{slow}, !prof !2"));
+    f.line(&format!("br i1 {sb}, label %{fast}, label %{slow_b}, !prof !2"));
+}
+
+fn emit_big_bin_slow_pair(
+    f: &mut ExeFun<'_, '_>,
+    sym: &str,
+    a: &str,
+    b: &str,
+    bool_ret: bool,
+    slow_a: &str,
+    slow_b: &str,
+    done: &str,
+) -> ((String, String), (String, String)) {
+    f.begin(slow_a);
+    let va = call_big_bin(f, sym, a, b, bool_ret);
+    let end_a = f.cur();
+    f.line(&format!("br label %{done}"));
+    f.begin(slow_b);
+    let vb = call_big_bin(f, sym, a, b, bool_ret);
+    let end_b = f.cur();
+    f.line(&format!("br label %{done}"));
+    ((va, end_a), (vb, end_b))
 }
 
 fn call_big_bin(f: &mut ExeFun<'_, '_>, sym: &str, a: &str, b: &str, bool_ret: bool) -> String {
     if bool_ret {
-        f.declare_c(sym, &format!("declare zeroext i8 @{sym}(ptr, ptr)"));
+        f.declare_c(sym, &format!("declare zeroext i1 @{sym}(ptr, ptr)"));
         let raw = f.t();
-        f.line(&format!("{raw} = call zeroext i8 @{sym}(ptr {a}, ptr {b})"));
+        f.line(&format!("{raw} = call zeroext i1 @{sym}(ptr {a}, ptr {b})"));
         let z = f.t();
-        f.line(&format!("{z} = zext i8 {raw} to i64"));
+        f.line(&format!("{z} = zext i1 {raw} to i64"));
         z
     } else {
         f.declare_c(sym, &format!("declare ptr @{sym}(ptr, ptr)"));
@@ -927,8 +957,8 @@ fn call_big_bin(f: &mut ExeFun<'_, '_>, sym: &str, a: &str, b: &str, bool_ret: b
 fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option<String> {
     let res = match c_sym {
         "lean_nat_add" => {
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let n1 = f.unbx(&vs[0]);
             let n2 = f.unbx(&vs[1]);
@@ -937,16 +967,19 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vf = box_nat_u64(f, &sum, "lean_big_usize_to_nat");
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, "lean_nat_big_add", &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, "lean_nat_big_add", &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi_ptr((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi ptr [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_nat_sub" => {
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let n1 = f.unbx(&vs[0]);
             let n2 = f.unbx(&vs[1]);
@@ -959,17 +992,21 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vf = f.bx(&d);
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, "lean_nat_big_sub", &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, "lean_nat_big_sub", &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi_ptr((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi ptr [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_nat_pred" => emit_nat_inline(f, "lean_nat_sub", &[vs[0].clone(), box_const(1)])?,
         "lean_nat_mul" => {
-            let (fast, fit, ov_lbl, slow, done) = (f.l(), f.l(), f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, fit, ov_lbl, slow_a, slow_b, done) =
+                (f.l(), f.l(), f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let n1 = f.unbx(&vs[0]);
             let n2 = f.unbx(&vs[1]);
@@ -994,14 +1031,13 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             f.line(&format!("{vo} = call ptr @lean_nat_overflow_mul(i64 {n1}, i64 {n2})"));
             let ov_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, "lean_nat_big_mul", &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, "lean_nat_big_mul", &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
             let r = f.t();
             f.line(&format!(
-                "{r} = phi ptr [ {vf}, %{fit_end} ], [ {vo}, %{ov_end} ], [ {vr}, %{slow_end} ]"
+                "{r} = phi ptr [ {vf}, %{fit_end} ], [ {vo}, %{ov_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
             ));
             r
         }
@@ -1012,8 +1048,9 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
                 _ => "lean_nat_big_mod",
             };
             let is_mod = c_sym == "lean_nat_mod";
-            let (fast, z_lbl, nz_lbl, slow, done) = (f.l(), f.l(), f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, z_lbl, nz_lbl, slow_a, slow_b, done) =
+                (f.l(), f.l(), f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let n1 = f.unbx(&vs[0]);
             let n2 = f.unbx(&vs[1]);
@@ -1030,13 +1067,14 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vnz = f.bx(&q);
             let nz_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
             let r = f.t();
-            f.line(&format!("{r} = phi ptr [ {vz}, %{z_lbl} ], [ {vnz}, %{nz_end} ], [ {vr}, %{slow_end} ]"));
+            f.line(&format!(
+                "{r} = phi ptr [ {vz}, %{z_lbl} ], [ {vnz}, %{nz_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
             r
         }
         "lean_nat_dec_eq" | "lean_nat_dec_le" | "lean_nat_dec_lt" => {
@@ -1045,30 +1083,24 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
                 "lean_nat_dec_le" => ("ule", "lean_nat_big_le"),
                 _ => ("ult", "lean_nat_big_lt"),
             };
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
-            let c = if pred == "eq" {
-                let c = f.t();
-                f.line(&format!("{c} = icmp eq ptr {}, {}", vs[0], vs[1]));
-                c
-            } else {
-                let i1 = f.coerce(&vs[0], true, false);
-                let i2 = f.coerce(&vs[1], true, false);
-                let c = f.t();
-                f.line(&format!("{c} = icmp {pred} i64 {i1}, {i2}"));
-                c
-            };
+            let c = f.t();
+            f.line(&format!("{c} = icmp {pred} ptr {}, {}", vs[0], vs[1]));
             let vf = f.t();
             f.line(&format!("{vf} = zext i1 {c} to i64"));
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], true);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], true, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi i64 [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_nat_land" | "lean_nat_lor" | "lean_nat_lxor" => {
             let big_sym = match c_sym {
@@ -1076,8 +1108,8 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
                 "lean_nat_lor" => "lean_nat_big_lor",
                 _ => "lean_nat_big_xor",
             };
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let vf = match c_sym {
                 "lean_nat_land" => {
@@ -1104,12 +1136,15 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             };
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi_ptr((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi ptr [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_nat_shiftl" => {
             // Match `lean.h:1892-1909`.
@@ -1169,8 +1204,8 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             out
         }
         "lean_nat_shiftr" => {
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let s1 = f.unbx(&vs[0]);
             let s2 = f.unbx(&vs[1]);
@@ -1185,12 +1220,15 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vf = f.bx(&sel);
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, "lean_nat_big_shiftr", &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, "lean_nat_big_shiftr", &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi_ptr((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi ptr [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_nat_hash" => {
             let sc = f.is_scalar(&vs[0]);
@@ -1311,8 +1349,8 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
                 "lean_int_sub" => ("sub", "lean_int_big_sub"),
                 _ => ("mul", "lean_int_big_mul"),
             };
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let s1 = scalar_to_int64(f, &vs[0]);
             let s2 = scalar_to_int64(f, &vs[1]);
@@ -1321,12 +1359,15 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vf = int64_to_lean_int(f, &v);
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi_ptr((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi ptr [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_int_div" | "lean_int_div_exact" | "lean_int_mod" => {
             let big_sym = match c_sym {
@@ -1335,8 +1376,9 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
                 _ => "lean_int_big_mod",
             };
             let is_mod = c_sym == "lean_int_mod";
-            let (fast, z_lbl, nz_lbl, slow, done) = (f.l(), f.l(), f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, z_lbl, nz_lbl, slow_a, slow_b, done) =
+                (f.l(), f.l(), f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let s1 = scalar_to_int64(f, &vs[0]);
             let s2 = scalar_to_int64(f, &vs[1]);
@@ -1353,20 +1395,22 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vnz = int64_to_lean_int(f, &q);
             let nz_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
             let r = f.t();
-            f.line(&format!("{r} = phi ptr [ {vz}, %{z_lbl} ], [ {vnz}, %{nz_end} ], [ {vr}, %{slow_end} ]"));
+            f.line(&format!(
+                "{r} = phi ptr [ {vz}, %{z_lbl} ], [ {vnz}, %{nz_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
             r
         }
         "lean_int_ediv" | "lean_int_emod" => {
             let is_emod = c_sym == "lean_int_emod";
             let big_sym = if is_emod { "lean_int_big_emod" } else { "lean_int_big_ediv" };
-            let (fast, z_lbl, nz_lbl, slow, done) = (f.l(), f.l(), f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, z_lbl, nz_lbl, slow_a, slow_b, done) =
+                (f.l(), f.l(), f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let n = scalar_to_int64(f, &vs[0]);
             let d = scalar_to_int64(f, &vs[1]);
@@ -1409,13 +1453,14 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let vnz = int64_to_lean_int(f, &v64);
             let nz_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], false);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], false, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
             let out = f.t();
-            f.line(&format!("{out} = phi ptr [ {vz}, %{z_lbl} ], [ {vnz}, %{nz_end} ], [ {vr}, %{slow_end} ]"));
+            f.line(&format!(
+                "{out} = phi ptr [ {vz}, %{z_lbl} ], [ {vnz}, %{nz_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
             out
         }
         "lean_int_dec_eq" | "lean_int_dec_le" | "lean_int_dec_lt" => {
@@ -1424,8 +1469,8 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
                 "lean_int_dec_le" => ("sle", "lean_int_big_le"),
                 _ => ("slt", "lean_int_big_lt"),
             };
-            let (fast, slow, done) = (f.l(), f.l(), f.l());
-            br_both_scalars(f, &vs[0], &vs[1], &fast, &slow);
+            let (fast, slow_a, slow_b, done) = (f.l(), f.l(), f.l(), f.l());
+            br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let c = if pred == "eq" {
                 let c = f.t();
@@ -1442,12 +1487,15 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             f.line(&format!("{vf} = zext i1 {c} to i64"));
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
-            f.begin(&slow);
-            let vr = call_big_bin(f, big_sym, &vs[0], &vs[1], true);
-            let slow_end = f.cur();
-            f.line(&format!("br label %{done}"));
+            let ((va, ea), (vb, eb)) = emit_big_bin_slow_pair(
+                f, big_sym, &vs[0], &vs[1], true, &slow_a, &slow_b, &done,
+            );
             f.begin(&done);
-            f.phi((&vf, &fast_end), (&vr, &slow_end))
+            let r = f.t();
+            f.line(&format!(
+                "{r} = phi i64 [ {vf}, %{fast_end} ], [ {va}, %{ea} ], [ {vb}, %{eb} ]"
+            ));
+            r
         }
         "lean_int_dec_nonneg" => {
             let sc = f.is_scalar(&vs[0]);
@@ -1462,11 +1510,11 @@ fn emit_int_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             let fast_end = f.cur();
             f.line(&format!("br label %{done}"));
             f.begin(&slow);
-            f.declare_c("lean_int_big_nonneg", "declare zeroext i8 @lean_int_big_nonneg(ptr)");
+            f.declare_c("lean_int_big_nonneg", "declare zeroext i1 @lean_int_big_nonneg(ptr)");
             let raw = f.t();
-            f.line(&format!("{raw} = call zeroext i8 @lean_int_big_nonneg(ptr {})", vs[0]));
+            f.line(&format!("{raw} = call zeroext i1 @lean_int_big_nonneg(ptr {})", vs[0]));
             let vr = f.t();
-            f.line(&format!("{vr} = zext i8 {raw} to i64"));
+            f.line(&format!("{vr} = zext i1 {raw} to i64"));
             let slow_end = f.cur();
             f.line(&format!("br label %{done}"));
             f.begin(&done);
@@ -1713,7 +1761,7 @@ fn emit_array_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Opti
             let checked = c_sym == "lean_array_swap";
             if checked {
                 let (l_sc, l_in, l_noop, done) = (f.l(), f.l(), f.l(), f.l());
-                br_both_scalars(f, i_obj, j_obj, &l_sc, &l_noop);
+                br_both_scalars_split(f, i_obj, j_obj, &l_sc, &l_noop, &l_noop);
                 f.begin(&l_sc);
                 let ui = f.unbx(i_obj);
                 let uj = f.unbx(j_obj);

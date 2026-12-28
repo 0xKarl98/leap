@@ -406,9 +406,11 @@ pub(crate) struct ExeFun<'a, 'b> {
     callees: &'a [ExeName],
     code: &'a Code,
     var_is_ptr: Vec<bool>,
+    known_ctor_objs: Vec<Option<u32>>,
     nparams: usize,
     ret_ty: Ty,
     out: String,
+    cur_block: String,
     tmp: u32,
     label: u32,
     buf: usize,
@@ -430,13 +432,12 @@ impl ExeFun<'_, '_> {
         self.out.push('\n');
     }
     pub(crate) fn begin(&mut self, label: &str) {
+        self.cur_block.clear();
+        self.cur_block.push_str(label);
         let _ = writeln!(self.out, "{label}:");
     }
     pub(crate) fn cur(&mut self) -> String {
-        let l = self.l();
-        self.line(&format!("br label %{l}"));
-        self.begin(&l);
-        l
+        self.cur_block.clone()
     }
     pub(crate) fn declare_c(&mut self, sym: &str, decl: &str) {
         self.m.declare_c(sym, decl);
@@ -623,6 +624,29 @@ impl ExeFun<'_, '_> {
     }
     pub(crate) fn dec_ref(&mut self, o: &str) {
         self.line(&format!("call void @lean_dec_ref(ptr {o})"));
+    }
+    /// Stock Lean 4.37 `lean_dec_ref_known(o, objs)` (`lean.h:876-886`): when `o` is known to be a
+    /// heap constructor with `objs` object fields and is exclusive (`m_rc == 1`), decrement its
+    /// fields inline and free `o` directly instead of dispatching through `lean_dec_ref_cold`.
+    pub(crate) fn dec_ref_known(&mut self, o: &str, objs: u32) {
+        self.assume_heap(o);
+        let rc = self.t();
+        self.line(&format!("{rc} = load i32, ptr {o}, align 4"));
+        let excl = self.t();
+        self.line(&format!("{excl} = icmp eq i32 {rc}, 1"));
+        let (l_excl, l_other, l_done) = (self.l(), self.l(), self.l());
+        self.line(&format!("br i1 {excl}, label %{l_excl}, label %{l_other}"));
+        self.begin(&l_excl);
+        for i in 0..objs {
+            let f = self.load_ptr(o, layout::ctor_word(i as u64));
+            self.dec_obj(&f);
+        }
+        self.line(&format!("call void @lean_free_object(ptr {o})"));
+        self.line(&format!("br label %{l_done}"));
+        self.begin(&l_other);
+        self.dec_ref(o);
+        self.line(&format!("br label %{l_done}"));
+        self.begin(&l_done);
     }
     fn fill_buf_ptrs(&mut self, vs: &[String]) {
         if vs.len() > self.buf {
@@ -1334,6 +1358,24 @@ impl ExeFun<'_, '_> {
                     }
                     let (v, v_is_p) = self.eval_expr(e, ty, is_tail_vdecl);
                     self.st_var(*x, &v, v_is_p);
+                    match e {
+                        Expr::Reset(_, y) | Expr::Reuse(y, _, _, _) => {
+                            if let Some(slot) = self.known_ctor_objs.get_mut(*y as usize) {
+                                *slot = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(slot) = self.known_ctor_objs.get_mut(*x as usize) {
+                        *slot = match e {
+                            Expr::Ctor(info, _) | Expr::Reuse(_, info, _, _)
+                                if info.size > 0 || info.usize > 0 || info.ssize > 0 =>
+                            {
+                                Some(info.size)
+                            }
+                            _ => None,
+                        };
+                    }
                 }
                 Instr::Set(x, i, a) => {
                     let o = self.rd_ptr(*x);
@@ -1373,11 +1415,20 @@ impl ExeFun<'_, '_> {
                 }
                 Instr::Dec(x, cnt, check) => {
                     let o = self.rd_ptr(*x);
-                    for _ in 0..*cnt {
-                        if *check {
-                            self.dec_obj(&o);
-                        } else {
-                            self.dec_ref(&o);
+                    if *cnt == 1
+                        && !*check
+                        && let Some(objs) =
+                            self.known_ctor_objs.get(*x as usize).copied().flatten()
+                        && objs <= 8
+                    {
+                        self.dec_ref_known(&o, objs);
+                    } else {
+                        for _ in 0..*cnt {
+                            if *check {
+                                self.dec_obj(&o);
+                            } else {
+                                self.dec_ref(&o);
+                            }
                         }
                     }
                 }
@@ -1453,14 +1504,14 @@ impl ExeFun<'_, '_> {
                 let mut default_lbl = None;
                 let mut cases = Vec::new();
                 let mut alt_blocks = Vec::new();
-                for (cidx, _, blk) in alts {
+                for (cidx, heap_objs, blk) in alts {
                     let lbl = self.l();
                     if let Some(c) = cidx {
                         cases.push((*c, lbl.clone()));
                     } else {
                         default_lbl = Some(lbl.clone());
                     }
-                    alt_blocks.push((lbl, blk));
+                    alt_blocks.push((lbl, *heap_objs, blk));
                 }
                 let mut emit_unreachable_def = false;
                 let def = if let Some(d) = default_lbl {
@@ -1471,16 +1522,32 @@ impl ExeFun<'_, '_> {
                     emit_unreachable_def = true;
                     self.l()
                 };
-                let mut sw = format!("switch i64 {tag}, label %{def} [");
-                for (c, lbl) in &cases {
-                    let _ = write!(sw, " i64 {c}, label %{lbl}");
+                if cases.len() == 1 {
+                    let (c, ref lbl) = cases[0];
+                    let cmp = self.t();
+                    self.line(&format!("{cmp} = icmp eq i64 {tag}, {c}"));
+                    self.line(&format!("br i1 {cmp}, label %{lbl}, label %{def}"));
+                } else {
+                    let mut sw = format!("switch i64 {tag}, label %{def} [");
+                    for (c, lbl) in &cases {
+                        let _ = write!(sw, " i64 {c}, label %{lbl}");
+                    }
+                    sw.push_str(" ]");
+                    self.line(&sw);
                 }
-                sw.push_str(" ]");
-                self.line(&sw);
-                for (lbl, blk) in alt_blocks {
+                let saved_known = self.known_ctor_objs.clone();
+                for (lbl, heap_objs, blk) in alt_blocks {
+                    self.known_ctor_objs.clone_from(&saved_known);
+                    if ty.is_obj()
+                        && let Some(objs) = heap_objs
+                        && let Some(slot) = self.known_ctor_objs.get_mut(*x as usize)
+                    {
+                        *slot = Some(objs);
+                    }
                     self.begin(&lbl);
                     self.emit_block(blk);
                 }
+                self.known_ctor_objs = saved_known;
                 if emit_unreachable_def {
                     self.begin(&def);
                     self.line("call void @lean_internal_panic_unreachable()");
@@ -1870,9 +1937,11 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
             callees: &callees.names,
             code,
             var_is_ptr: var_is_ptr.clone(),
+            known_ctor_objs: vec![None; code.nvars as usize],
             nparams,
             ret_ty: head.ret,
             out: String::from("start:\n"),
+            cur_block: String::from("start"),
             tmp: 0,
             label: 0,
             buf: 0,
@@ -1880,6 +1949,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         };
         f.emit_block(&code.body);
         for (j, jp) in code.jps.iter().enumerate() {
+            f.known_ctor_objs.fill(None);
             f.begin(&format!("jp{j}"));
             f.emit_block(&jp.body);
         }
@@ -2064,9 +2134,11 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
                 callees: &[],
                 code: &empty_code,
                 var_is_ptr: Vec::new(),
+                known_ctor_objs: Vec::new(),
                 nparams: arity,
                 ret_ty: Ty::Object,
                 out: String::new(),
+                cur_block: String::from("entry"),
                 tmp: 0,
                 label: 0,
                 buf: 0,
@@ -3332,9 +3404,9 @@ fn emit_ground_ir(
 
 fn exe_prelude() -> String {
     let mut s = String::from(
-        r#"!0 = !{!"branch_weights", i32 1, i32 4000}
+        r#"!0 = !{!"branch_weights", !"expected", i32 1, i32 2000}
 !1 = !{!"branch_weights", i32 1, i32 4}
-!2 = !{!"branch_weights", i32 4000, i32 1}
+!2 = !{!"branch_weights", !"expected", i32 2000, i32 1}
 
 declare noalias align 8 ptr @mi_malloc_small(i64) nounwind
 declare noalias align 8 ptr @mi_malloc(i64) nounwind
@@ -3398,7 +3470,7 @@ bump:
   br label %done
 not_st:
   %mt = icmp ugt i32 %rc, {LEAN_RC_STICKY_I32}
-  br i1 %mt, label %bump_mt, label %done, !prof !0
+  br i1 %mt, label %bump_mt, label %done
 bump_mt:
   %old = atomicrmw sub ptr %p, i32 %n monotonic, align 4
   br label %done
@@ -3428,7 +3500,7 @@ drop:
   br label %done
 cold:
   %nz = icmp ne i32 %rc, 0
-  br i1 %nz, label %call_cold, label %done, !prof !0
+  br i1 %nz, label %call_cold, label %done
 call_cold:
   call void @lean_dec_ref_cold(ptr %p)
   br label %done
@@ -3479,6 +3551,10 @@ mod tests {
         // Narrow C-ABI returns carry `zeroext`.
         assert!(ir.contains("declare zeroext i8 @lean_uint8_once_cold(ptr, ptr, ptr) cold nounwind"));
         assert!(ir.contains("declare zeroext i16 @lean_uint16_once_cold(ptr, ptr, ptr) cold nounwind"));
+        assert!(ir.contains("declare noalias noundef nonnull align 8 ptr @lean_alloc_small_object_core(i32) nounwind"));
+        assert!(ir.contains("declare noalias noundef nonnull align 8 ptr @lean_alloc_object(i64) nounwind"));
+        assert!(ir.contains(r#"!0 = !{!"branch_weights", !"expected", i32 1, i32 2000}"#));
+        assert!(ir.contains(r#"!2 = !{!"branch_weights", !"expected", i32 2000, i32 1}"#));
     }
 
     #[test]
@@ -3586,5 +3662,119 @@ mod tests {
                 "missing stack probe attribute on: {line}"
             );
         }
+    }
+
+    #[test]
+    fn dec_ref_known_and_split_scalar_checks_in_exe_fun() {
+        let world = ExeWorld::default();
+        let mut m = ModuleEmitter::new(&world);
+        let me = ExeName::from_strs(&["Test", "f"]);
+        let nat_add = ExeName::from_strs(&["Nat", "add"]);
+        let callees = vec![nat_add.clone()];
+        let make_fun = |m: &mut ModuleEmitter<'_>, code: &Code| {
+            let mut f = ExeFun {
+                m,
+                me_name: &me,
+                callees: &callees,
+                code,
+                var_is_ptr: vec![true; code.nvars as usize],
+                known_ctor_objs: vec![None; code.nvars as usize],
+                nparams: 2,
+                ret_ty: Ty::Object,
+                out: String::from("start:\n"),
+                cur_block: String::from("start"),
+                tmp: 0,
+                label: 0,
+                buf: 0,
+                wide_tail: false,
+            };
+            f.emit_block(&code.body);
+            f.out
+        };
+
+        // 1. Heap Case arm (objs = 2) -> `dec_ref_known` inlines 2 field loads + `lean_free_object`;
+        //    Default arm -> plain `lean_dec_ref` with no `lean_free_object`.
+        let code_case = Code {
+            params: vec![0, 1],
+            nvars: 3,
+            jps: Vec::new(),
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Case(
+                    Obj::<lean_rt::views::Name>::anonymous_impl(),
+                    0,
+                    Ty::Object,
+                    vec![
+                        (
+                            Some(0),
+                            Some(2),
+                            Block {
+                                instrs: vec![Instr::Dec(0, 1, false)],
+                                term: Box::new(Term::Ret(Arg::Var(1))),
+                            },
+                        ),
+                        (
+                            None,
+                            None,
+                            Block {
+                                instrs: vec![Instr::Dec(0, 1, false)],
+                                term: Box::new(Term::Ret(Arg::Var(1))),
+                            },
+                        ),
+                    ],
+                )),
+            },
+        };
+        let ir_case = make_fun(&mut m, &code_case);
+        assert_eq!(ir_case.matches("call void @lean_free_object").count(), 1, "{ir_case}");
+        assert_eq!(ir_case.matches("call void @lean_dec(ptr ").count(), 2, "{ir_case}");
+        assert!(ir_case.contains(r#"call void @llvm.assume(i1 true) [ "align"(ptr "#), "{ir_case}");
+
+        // 2. Heap Ctor followed by `Dec(y, 1, false)` uses `dec_ref_known`, while `Reset` clears it,
+        //    and `check=true` or `cnt=2` never uses `dec_ref_known`.
+        let code_ctor = Code {
+            params: vec![0, 1],
+            nvars: 4,
+            jps: Vec::new(),
+            body: Block {
+                instrs: vec![
+                    Instr::VDecl(
+                        2,
+                        Ty::Object,
+                        Expr::Ctor(CtorInfo { cidx: 0, size: 1, usize: 0, ssize: 0 }, vec![Arg::Var(0)]),
+                    ),
+                    Instr::Dec(2, 1, false),
+                    Instr::Dec(2, 1, true),
+                    Instr::Dec(2, 2, false),
+                    Instr::VDecl(3, Ty::Object, Expr::Reset(1, 2)),
+                    Instr::Dec(2, 1, false),
+                ],
+                term: Box::new(Term::Ret(Arg::Var(1))),
+            },
+        };
+        let ir_ctor = make_fun(&mut m, &code_ctor);
+        assert_eq!(ir_ctor.matches("call void @lean_free_object").count(), 1, "{ir_ctor}");
+
+        // 3. `lean_nat_add` splits its two non-scalar slow blocks so LLVM SimplifyCFG does not
+        //    collapse the scalar checks into a `select`.
+        let mut f = ExeFun {
+            m: &mut m,
+            me_name: &me,
+            callees: &callees,
+            code: &code_ctor,
+            var_is_ptr: vec![true; 4],
+            known_ctor_objs: vec![None; 4],
+            nparams: 2,
+            ret_ty: Ty::Object,
+            out: String::from("start:\n"),
+            cur_block: String::from("start"),
+            tmp: 0,
+            label: 0,
+            buf: 0,
+            wide_tail: false,
+        };
+        let _ = emit_lean_h_inline(&mut f, "lean_nat_add", &["%a".to_owned(), "%b".to_owned()], Ty::Object)
+            .expect("lean_nat_add inline");
+        assert_eq!(f.out.matches("call ptr @lean_nat_big_add(").count(), 2, "{}", f.out);
     }
 }
