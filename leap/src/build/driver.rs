@@ -6498,6 +6498,17 @@ pub(super) struct CommandParser {
     aliases: std::sync::Arc<FxHashMap<Name, crate::parse::parsers::AliasInfo>>,
     text: std::sync::Arc<str>,
     journal: Option<ParserJournal>,
+    /// Cached transient scope for pending scope-only `ParserEffect`s (e.g. `open ... in` around `#eval`)
+    /// so repeated `pretty_print_category` calls inside one command do not re-apply scope activations.
+    pending_scope_cache: Option<(Vec<PendingScopeOp>, std::sync::Arc<crate::parse::engine::Scope>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingScopeOp {
+    Push,
+    Pop,
+    EndLocal(usize),
+    Activate(Name),
 }
 
 /// The parser state before the first effect a command applied at once, and the effects applied since.
@@ -6516,7 +6527,7 @@ impl CommandParser {
         aliases: std::sync::Arc<FxHashMap<Name, crate::parse::parsers::AliasInfo>>,
         text: std::sync::Arc<str>,
     ) -> Self {
-        Self { fe, ps, entries, boot, aliases, text, journal: None }
+        Self { fe, ps, entries, boot, aliases, text, journal: None, pending_scope_cache: None }
     }
     pub(super) fn into_parts(self) -> (Box<crate::parse::module::Frontend>, Box<crate::parse::parsers::Parsers>, Vec<(Option<Name>, crate::parse::state::Entry)>) {
         (self.fe, self.ps, self.entries)
@@ -6530,6 +6541,7 @@ impl CommandParser {
         self.run(e, selected).map(|_| ())
     }
     fn run(&mut self, e: &mut crate::elab::Elab<crate::meta::Meta>, effects: Vec<crate::elab::command::ParserEffect>) -> Result<Vec<(crate::parse::state::Entry, crate::parse::module::Kind)>, String> {
+        self.pending_scope_cache = None;
         let boot = self.boot.as_deref().map(|(ex, env)| (ex, env));
         let mut src = crate::parse::parsers::Src::new(e, boot);
         let registered = apply_parser_effects(&mut self.fe, &mut self.ps, &mut src, &mut self.entries, effects)?;
@@ -6596,9 +6608,46 @@ impl crate::elab::ParserFrontend<crate::meta::Meta> for CommandParser {
         allow_fmt: &mut dyn FnMut(Name) -> bool,
     ) -> Option<Result<crate::elab::PrettyOut, String>> {
         use crate::elab::{PrettyMode, PrettyOut};
+        use crate::elab::command::ParserEffect;
         let boot = self.boot.as_deref().map(|(ex, env)| (ex, env));
+        let scope = if e.effects.parser.is_empty() {
+            self.fe.scope().clone()
+        } else {
+            let mut ops = Vec::with_capacity(e.effects.parser.len());
+            for p in &e.effects.parser {
+                match *p {
+                    ParserEffect::PushScope(_) => ops.push(PendingScopeOp::Push),
+                    ParserEffect::PopScope(_) => ops.push(PendingScopeOp::Pop),
+                    ParserEffect::EndLocalScope(d, _) => ops.push(PendingScopeOp::EndLocal(d)),
+                    ParserEffect::Activate(ns, _) => ops.push(PendingScopeOp::Activate(ns)),
+                    ParserEffect::Register(..) => return None,
+                }
+            }
+            if let Some((cached_ops, cached_scope)) = &self.pending_scope_cache
+                && *cached_ops == ops
+            {
+                cached_scope.clone()
+            } else {
+                let saved = self.fe.save();
+                {
+                    let mut src = crate::parse::parsers::Src::new(e, boot);
+                    for &op in &ops {
+                        match op {
+                            PendingScopeOp::Push => self.fe.push_scope(),
+                            PendingScopeOp::Pop => self.fe.pop_scope(),
+                            PendingScopeOp::EndLocal(d) => self.fe.end_local_scope(d),
+                            PendingScopeOp::Activate(ns) => self.fe.activate_with(&mut self.ps, &mut src, ns),
+                        }
+                    }
+                }
+                let scope = self.fe.scope().clone();
+                self.fe.restore(&saved);
+                self.pending_scope_cache = Some((ops, scope.clone()));
+                scope
+            }
+        };
         let mut src = crate::parse::parsers::Src::new(e, boot);
-        let tokens = &self.fe.scope().tokens;
+        let tokens = &scope.tokens;
         let fmt_opts = crate::pretty::formatter::Opts { unicode: opts.pp_unicode, indent: opts.indent };
         let res = match mode {
             PrettyMode::All => {

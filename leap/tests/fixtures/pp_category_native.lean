@@ -110,6 +110,24 @@ section TokenEscape
   IO.println s!"tok|before={before.pretty}|inside={inside.pretty}|saved={underSaved.pretty}"
 end TokenEscape
 
+-- Verify pending scope-only `ParserEffect`s (`open ... in`) take the native path and still observe
+-- scoped tokens activated by the `open`.
+namespace ScopedTokenEscape
+  scoped notation "myScopedPpTok" => Nat.zero
+end ScopedTokenEscape
+
+#eval show MetaM Unit from do
+  let idStx : TSyntax `term := ⟨mkIdent `myScopedPpTok⟩
+  let outside ← PrettyPrinter.ppTerm idStx
+  IO.println s!"scoped_tok|outside={outside.pretty}"
+
+open ScopedTokenEscape in
+#eval show MetaM Unit from do
+  let idStx : TSyntax `term := ⟨mkIdent `myScopedPpTok⟩
+  let inside ← PrettyPrinter.ppTerm idStx
+  let exprFmt ← PrettyPrinter.ppExpr (← getConstInfo ``Nat.add_assoc).type
+  IO.println s!"scoped_tok|inside={inside.pretty}|expr={exprFmt.pretty}"
+
 -- Verify `ppExprWithInfos` preserves deep `SubExpr.Pos` tags (> 2^32) identically to stock.
 private def deepNestedType (depth : Nat) : Expr :=
   match depth with
