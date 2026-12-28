@@ -37,6 +37,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     cli::configure_release_env();
     kernel::configure_rules();
+    // Isolated decoder child process spawned by `leanchecker` / `leap check`: dispatch before
+    // `stack::run` creates a second thread so `confine_current_process` runs while the process is
+    // single-threaded and every thread created afterwards inherits Landlock + seccomp.
+    if std::env::args().nth(1).as_deref() == Some("--leanchecker-decode-child") {
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(build::leanchecker_stream::decode_child_main());
+    }
     stack::run(command)
 }
 
@@ -52,12 +59,6 @@ fn fast_exit(code: i32) -> ! {
 
 fn command() {
     let args: Vec<String> = std::env::args().collect();
-    // Isolated decoder child process spawned by `leanchecker` / `leap check`: runs before `argv[0]` dispatch so
-    // `Command::new(current_exe)` works even when invoked through a `leanchecker` symlink.
-    if args.get(1).map(String::as_str) == Some("--leanchecker-decode-child") {
-        leap_sys::allocator::configure_build_allocator();
-        fast_exit(build::leanchecker_stream::decode_child_main());
-    }
     if args.get(1).map(String::as_str) == Some("--leap-check-resolve") {
         let Some(dir) = args.get(2) else { std::process::exit(2) };
         std::process::exit(cli::run_check_resolve(std::path::Path::new(dir)));

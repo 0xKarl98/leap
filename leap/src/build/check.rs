@@ -18,14 +18,19 @@
 //! - Requires Landlock ABI >= 3 (Linux >= 6.2, covering `TRUNCATE`); fails closed below ABI 3.
 //!   Landlock ABI >= 6 (Linux >= 6.12) additionally scopes signals and abstract Unix sockets.
 //!   Metadata changes (`chmod`, `chown`, `utime`, xattrs) on reachable paths are outside Landlock.
-//! - Until `#1177` moves `leap build`'s internal IPC off pathname `AF_UNIX` sockets to inherited
-//!   `socketpair`s, Phases 1 and 2 allow `AF_UNIX` sockets (so pathname Unix sockets such as
-//!   `/run/user/<uid>/bus` or user systemd/ssh-agent sockets remain reachable on machines with
-//!   an active user session) and keep `/proc` read-only so forked build workers/lanes can inspect
-//!   their own `/proc/self/task` and `/proc/self/status`. `/dev` is narrowed to safe device nodes
-//!   (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`) in every phase, and Phase 3
-//!   (`--leanchecker-decode-child`) and `--paranoid` external checkers run with
-//!   `strict_no_unix_sockets: true`, narrowed `/proc`, and zero writable paths.
+//! - Every phase blocks `socket(AF_UNIX, ...)` and restricts `socketpair` to anonymous connected
+//!   `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)` pairs (preventing connections to host
+//!   pathname or abstract Unix sockets such as `/run/user/<uid>/bus`, user systemd, or ssh-agent).
+//!   Phases 2 and 3 additionally deny all `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`
+//!   calls.
+//! - Multi-process build phases (Phases 1 and 2) keep `/proc` read-only so forked build workers
+//!   and lanes can inspect their own `/proc/self/task` and `/proc/self/status`; world-readable
+//!   `/proc/<pid>/{cmdline,status,stat}` remain readable there while Landlock's ptrace restriction
+//!   denies ptrace-gated `/proc/<pid>/{environ,maps,mem}` of processes outside the sandbox domain.
+//!   `/dev` is narrowed to safe device nodes (`/dev/null`, `/dev/zero`, `/dev/urandom`,
+//!   `/dev/random`) in every phase, and Phase 3 (`--leanchecker-decode-child`) and `--paranoid`
+//!   external checkers additionally narrow `/proc` to `/proc/self` + fixed system pseudo-files with
+//!   zero writable paths.
 //!
 //! With `--from-export FILE`, steps 1 and 2 are skipped and `FILE` (lean4export NDJSON) is checked directly.
 
@@ -641,13 +646,13 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         }
     }
 
-    // Step 1: resolve_dependencies (sandboxed, network = true; base seccomp + Landlock writes confined).
+    // Step 1: resolve_dependencies (sandboxed, network = true; base seccomp + AF_UNIX blocked + Landlock writes confined).
     progress("Resolving dependencies");
     let resolve_policy = SandboxPolicy {
         ro_paths: base_ro.clone(),
         rw_paths: base_rw.clone(),
         allow_network: true,
-        strict_no_unix_sockets: false,
+        allow_whole_proc: true,
     };
     let resolve_out = match run_maybe_sandboxed(
         &current_exe,
@@ -681,20 +686,14 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         return emit_final(false, Some(&msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
     }
 
-    // Step 2: build_report (sandboxed, network = false).
+    // Step 2: build_report (sandboxed, network = false, all AF_UNIX socket/connect/bind/listen/accept denied).
     progress("Building and exporting");
     let targets_file = sandbox_tmp.path().join("targets.txt");
     let build_policy = SandboxPolicy {
         ro_paths: base_ro.clone(),
         rw_paths: base_rw.clone(),
         allow_network: false,
-        // `leap build` still uses internal pathname `AF_UNIX` IPC until `#1177` moves it to inherited
-        // `socketpair`s, so pathname Unix sockets (e.g. `/run/user/<uid>/bus`, systemd user manager,
-        // ssh-agent) remain reachable on machines with an active user session. All non-`AF_UNIX`
-        // domains (TCP/UDP/ICMP/netlink/raw/packet/vsock), `io_uring`, SysV IPC, `mq_open`, `ptrace`,
-        // `process_vm_{readv,writev}`, x32, and Landlock ABI >= 6 abstract-socket/signal scopes are
-        // enforced.
-        strict_no_unix_sockets: false,
+        allow_whole_proc: true,
     };
     let build_out = match run_maybe_sandboxed(
         &current_exe,
@@ -748,9 +747,9 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
 
     // Step 3: Clean outer process runs isolated `--leanchecker-decode-child` (`Section::Module` + `Section::Constants`
     // only, never `Section::Kernel`) + `usedAxioms` + full `--fresh` replay through `leap_kernel::parse::Input`.
-    // When sandboxed, the decoder child confines itself with strict seccomp (`strict_no_unix_sockets: true`,
-    // `allow_network: false`) and read-only Landlock over trusted artifact roots only (zero writable paths)
-    // before opening any file produced by the build.
+    // When sandboxed, the decoder child confines itself with strict seccomp (`allow_network: false`, no `AF_UNIX`
+    // sockets), narrowed `/proc` (`allow_whole_proc: false`), and read-only Landlock over trusted artifact roots
+    // only (zero writable paths) before opening any file produced by the build.
     let set_dir = project_lake.join("leap/set");
     let mut decoder_ro: Vec<PathBuf> = vec![project_lake.clone(), current_exe.clone()];
     if let Some(root) = crate::cli::distribution_root() {
@@ -926,7 +925,7 @@ fn run_external_checker(
         ro_paths: ro,
         rw_paths: Vec::new(),
         allow_network: false,
-        strict_no_unix_sockets: true,
+        allow_whole_proc: false,
     };
     let mut envs = vec![
         (OsString::from("LEAN_ABORT_ON_PANIC"), OsString::from("1")),

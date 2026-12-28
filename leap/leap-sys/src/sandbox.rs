@@ -8,8 +8,9 @@
 //!   mediated; fails closed on older kernels or when Landlock is disabled.
 //! - On Landlock ABI >= 6 (Linux >= 6.12), `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and
 //!   `LANDLOCK_SCOPE_SIGNAL` are additionally enabled. Below ABI 6, Landlock does not scope signals
-//!   to other same-UID processes or abstract Unix sockets (abstract Unix sockets remain blocked
-//!   whenever `strict_no_unix_sockets` seccomp is active).
+//!   to other same-UID processes; pathname and abstract `AF_UNIX` socket connections are blocked at
+//!   every ABI by the seccomp filter (only anonymous connected `(AF_UNIX, SOCK_STREAM, 0)` socketpairs
+//!   are allowed).
 //! - At every ABI, metadata changes (`chmod`, `chown`, `utime`, extended attributes) on reachable
 //!   paths are outside Landlock's access model.
 //! - Every child of `run_sandboxed` runs inside a dedicated supervisor (`PR_SET_CHILD_SUBREAPER`,
@@ -33,15 +34,19 @@ pub struct SandboxPolicy {
     pub ro_paths: Vec<PathBuf>,
     /// Directories or files granted read-write access (e.g. `.lake`, private `$TMPDIR`).
     pub rw_paths: Vec<PathBuf>,
-    /// Whether network syscalls are permitted (e.g. Phase 1 dependency resolution).
-    /// Even when `true`, the base seccomp filter still blocks non-native/x32 syscalls,
-    /// `io_uring_setup`, SysV IPC, `mq_open`, `ptrace`, and `process_vm_{readv,writev}`.
+    /// Whether network syscalls (`AF_INET`/`AF_INET6`/`AF_NETLINK`) are permitted (e.g. Phase 1
+    /// dependency resolution). In every phase, seccomp still blocks non-native/x32 syscalls,
+    /// `io_uring_setup`, SysV IPC, `mq_open`, `ptrace`, `process_vm_{readv,writev}`, `socket(AF_UNIX, ...)`,
+    /// and every `socketpair` except `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)`.
+    /// When `false`, `socket`, `connect`, `bind`, `listen`, `accept`, and `accept4` are all denied.
     pub allow_network: bool,
-    /// When `allow_network` is `false`, also deny `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`
-    /// for `AF_UNIX` and restrict `socketpair` to `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)`.
-    /// Set to `false` only for children that still use internal `AF_UNIX` IPC; non-`AF_UNIX`
-    /// domains (`AF_INET`, `AF_INET6`, `AF_NETLINK`, etc.) are always denied when `allow_network` is `false`.
-    pub strict_no_unix_sockets: bool,
+    /// Whether `/proc` is granted read-only as a whole (for multi-process build phases whose forked
+    /// workers/lanes inspect `/proc/self/task`, `/proc/self/status`, and child `/proc/<pid>` stats).
+    /// When `true`, world-readable files such as `/proc/<pid>/{cmdline,status,stat}` of other processes
+    /// stay readable while Landlock's ptrace restriction denies ptrace-gated files (`/proc/<pid>/{environ,maps,mem}`)
+    /// of processes outside the sandbox domain. When `false` (single-process phases such as the decoder
+    /// child and external checkers), `/proc` is narrowed to `/proc/self` plus fixed system pseudo-files.
+    pub allow_whole_proc: bool,
 }
 
 /// Captured exit status and standard streams of a sandboxed command.
@@ -93,6 +98,17 @@ pub fn probe_available() -> Result<u32, String> {
 #[cfg(target_os = "linux")]
 pub fn confine_current_process(policy: &SandboxPolicy) -> Result<(), String> {
     let abi = probe_available()?;
+    // Landlock and seccomp without TSYNC confine the calling thread and threads spawned afterwards;
+    // require a single-threaded process so no pre-existing thread can remain unconfined.
+    let tasks = std::fs::read_dir("/proc/self/task")
+        .map_err(|e| format!("read /proc/self/task before confinement: {e}"))?
+        .filter_map(Result::ok)
+        .count();
+    if tasks != 1 {
+        return Err(format!(
+            "confine_current_process requires a single-threaded process (found {tasks} threads)"
+        ));
+    }
     let ro_c: Vec<CString> = policy.ro_paths.iter().map(|p| path_to_cstring(p)).collect::<Result<_, _>>()?;
     let rw_c: Vec<CString> = policy.rw_paths.iter().map(|p| path_to_cstring(p)).collect::<Result<_, _>>()?;
     let ro_ptrs: Vec<*const libc::c_char> = ro_c.iter().map(|s| s.as_ptr()).collect();
@@ -101,10 +117,10 @@ pub fn confine_current_process(policy: &SandboxPolicy) -> Result<(), String> {
     // both calls; `apply_landlock` and `apply_seccomp` only invoke Linux confinement syscalls.
     unsafe {
         let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        if apply_landlock(abi, &ro_ptrs, &rw_ptrs, !policy.strict_no_unix_sockets) < 0 {
+        if apply_landlock(abi, &ro_ptrs, &rw_ptrs, policy.allow_whole_proc) < 0 {
             return Err(format!("Landlock confinement failed: {}", std::io::Error::last_os_error()));
         }
-        if apply_seccomp(policy.allow_network, policy.strict_no_unix_sockets) < 0 {
+        if apply_seccomp(policy.allow_network) < 0 {
             return Err(format!("seccomp confinement failed: {}", std::io::Error::last_os_error()));
         }
     }
@@ -198,10 +214,10 @@ pub fn run_sandboxed(
                 if libc::chdir(cwd_c.as_ptr()) != 0 {
                     libc::_exit(126);
                 }
-                if apply_landlock(abi, &ro_ptrs, &rw_ptrs, !policy.strict_no_unix_sockets) < 0 {
+                if apply_landlock(abi, &ro_ptrs, &rw_ptrs, policy.allow_whole_proc) < 0 {
                     libc::_exit(125);
                 }
-                if apply_seccomp(policy.allow_network, policy.strict_no_unix_sockets) < 0 {
+                if apply_seccomp(policy.allow_network) < 0 {
                     libc::_exit(124);
                 }
                 libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
@@ -210,6 +226,19 @@ pub fn run_sandboxed(
 
             libc::close(out_w_fd);
             libc::close(err_w_fd);
+            // Wait without reaping (`WNOWAIT`) so `child_pid` still holds its PGID while we
+            // SIGKILL its process group, eliminating any PGID-recycling window before reaping it.
+            let mut si: libc::siginfo_t = std::mem::zeroed();
+            loop {
+                let r = libc::waitid(libc::P_PID, child_pid as libc::id_t, &mut si, libc::WEXITED | libc::WNOWAIT);
+                if r == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+            let _ = libc::kill(-child_pid, libc::SIGKILL);
             let mut st: libc::c_int = 0;
             loop {
                 let r = libc::waitpid(child_pid, &mut st, 0);
@@ -221,7 +250,7 @@ pub fn run_sandboxed(
                     break;
                 }
             }
-            reap_all_descendants(libc::getpid(), child_pid);
+            reap_all_descendants(libc::getpid());
             if libc::WIFEXITED(st) {
                 libc::_exit(libc::WEXITSTATUS(st));
             }
@@ -519,11 +548,13 @@ unsafe fn apply_landlock(
         }
         // System directories needed for dynamic linking, compilers, git, and CPU topology.
         // Never grant `/dev` whole (avoids exposing `/dev/shm` and user terminals).
-        // Under strict single-process confinement (`allow_whole_proc == false`, used by the decoder
-        // child and external checkers), `/proc` is also narrowed to `/proc/self` + specific system
-        // pseudo-files. Multi-process build phases (`allow_whole_proc == true`) still need `/proc`
+        // Under single-process confinement (`allow_whole_proc == false`, used by the decoder
+        // child and external checkers), `/proc` is narrowed to `/proc/self` + fixed system
+        // pseudo-files. Multi-process build phases (`allow_whole_proc == true`) need `/proc`
         // read-only so forked build workers/lanes can inspect their own `/proc/self/task` and
-        // `/proc/self/status` without a PID namespace.
+        // `/proc/self/status` without a PID namespace; world-readable `/proc/<pid>/{cmdline,status,stat}`
+        // remain readable there while Landlock's ptrace restriction denies ptrace-gated files
+        // (`/proc/<pid>/{environ,maps,mem}`) of processes outside the sandbox domain.
         const SYS_RO_DIRS: &[&std::ffi::CStr] = &[
             c"/usr",
             c"/lib",
@@ -630,9 +661,11 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 }
 
 /// Install the BPF seccomp filter in the sandboxed process (async-signal-safe, stack-allocated).
-/// Always enforces native arch + x32 guard + base IPC/ptrace/io_uring denials, even when `allow_network` is `true`.
+/// Always enforces native arch + x32 guard + base IPC/ptrace/io_uring denials + `AF_UNIX` blocking
+/// (only anonymous connected `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)` socketpairs are allowed).
+/// When `allow_network` is `false`, all `socket`/`connect`/`bind`/`listen`/`accept`/`accept4` calls are denied.
 #[cfg(target_os = "linux")]
-unsafe fn apply_seccomp(allow_network: bool, strict_no_unix_sockets: bool) -> i32 {
+unsafe fn apply_seccomp(allow_network: bool) -> i32 {
     let mut prog = [bpf_stmt(0, 0); 96];
     let mut n = 0usize;
     let eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32);
@@ -675,65 +708,65 @@ unsafe fn apply_seccomp(allow_network: bool, strict_no_unix_sockets: bool) -> i3
     }
 
     if !allow_network {
-        if strict_no_unix_sockets {
-            let sock_deny = [
-                arch::NR_SOCKET,
-                arch::NR_CONNECT,
-                arch::NR_BIND,
-                arch::NR_LISTEN,
-                arch::NR_ACCEPT,
-                arch::NR_ACCEPT4,
-            ];
-            for nr in sock_deny {
-                prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
-                n += 1;
-                prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
-                n += 1;
-            }
-            // socketpair: allow ONLY (AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0).
-            let stream_mask = !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKETPAIR, 0, 11);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
-            n += 1;
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 0, 8);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG1_LO);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_ALU | BPF_AND | BPF_K, stream_mask);
-            n += 1;
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_STREAM as u32, 0, 5);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_LO);
-            n += 1;
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_HI);
-            n += 1;
-            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
-            n += 1;
-            prog[n] = bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        let sock_deny = [
+            arch::NR_SOCKET,
+            arch::NR_CONNECT,
+            arch::NR_BIND,
+            arch::NR_LISTEN,
+            arch::NR_ACCEPT,
+            arch::NR_ACCEPT4,
+        ];
+        for nr in sock_deny {
+            prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1);
             n += 1;
             prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
             n += 1;
-        } else {
-            // Offline mode allowing internal AF_UNIX IPC only: block every non-AF_UNIX socket/socketpair domain.
-            for nr in [arch::NR_SOCKET, arch::NR_SOCKETPAIR] {
-                prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 3);
-                n += 1;
-                prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
-                n += 1;
-                prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 1, 0);
-                n += 1;
-                prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
-                n += 1;
-                if nr == arch::NR_SOCKET {
-                    prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_NR);
-                    n += 1;
-                }
-            }
         }
+    } else {
+        // Network phase (Phase 1): permit AF_INET/AF_INET6/AF_NETLINK for HTTPS/DNS/git, but still deny
+        // socket(AF_UNIX, ...) so untrusted code cannot reach host Unix sockets (e.g. systemd/dbus/ssh-agent).
+        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKET, 0, 4);
+        n += 1;
+        prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
+        n += 1;
+        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 0, 1);
+        n += 1;
+        prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
+        n += 1;
+        prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_NR);
+        n += 1;
     }
+
+    // In all phases, socketpair allows ONLY anonymous connected (AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET [| NONBLOCK | CLOEXEC], 0)
+    // pairs (neither can be retargeted to pathname or abstract sockets; Rust `Command::spawn` with `pre_exec` uses
+    // `SOCK_SEQPACKET | SOCK_CLOEXEC` on Linux). `SOCK_DGRAM` socketpairs remain denied because `sendto` can target paths.
+    let type_mask = !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
+    prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKETPAIR, 0, 12);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
+    n += 1;
+    prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 0, 9);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG1_LO);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_ALU | BPF_AND | BPF_K, type_mask);
+    n += 1;
+    prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_STREAM as u32, 1, 0);
+    n += 1;
+    prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SOCK_SEQPACKET as u32, 0, 5);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_LO);
+    n += 1;
+    prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG2_HI);
+    n += 1;
+    prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    n += 1;
+    prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
+    n += 1;
 
     prog[n] = bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     n += 1;
@@ -803,15 +836,14 @@ unsafe fn close_non_stdio_fds() {
 }
 
 /// Reap and terminate every surviving descendant in the subreaper supervisor (async-signal-safe).
-/// Kills the primary process group immediately, then uses the `waitpid(-1, ..., WNOHANG) == -1/ECHILD`
-/// fast path (0 `/proc` reads on normal exit) and loops until `ECHILD` so no detached descendant can
-/// survive to hold output pipes or access writable sandbox paths.
+/// Uses the `waitpid(-1, ..., WNOHANG) == -1/ECHILD` fast path (0 `/proc` reads on normal exit)
+/// and loops until `ECHILD` so no detached descendant can survive to hold output pipes or access
+/// writable sandbox paths.
 #[cfg(target_os = "linux")]
-unsafe fn reap_all_descendants(self_pid: libc::pid_t, child_pid: libc::pid_t) {
+unsafe fn reap_all_descendants(self_pid: libc::pid_t) {
     // SAFETY: Called only in the dedicated subreaper supervisor child after its direct child exited;
     // uses only raw async-signal-safe syscalls (`kill`, `waitpid`, `open`, `getdents64`, `read`, `close`, `nanosleep`).
     unsafe {
-        let _ = libc::kill(-child_pid, libc::SIGKILL);
         let pause = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
         loop {
             loop {
@@ -961,7 +993,7 @@ mod tests {
             ro_paths: vec![ro_dir.clone()],
             rw_paths: vec![rw_dir.clone()],
             allow_network: false,
-            strict_no_unix_sockets: true,
+            allow_whole_proc: false,
         };
 
         let script = r#"
@@ -1018,19 +1050,35 @@ print("ALL_OK")
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ALL_OK");
         assert_eq!(fs::read_to_string(rw_dir.join("ok.txt")).unwrap(), "ok");
 
-        // Verify allow_network=true still enforces base seccomp (io_uring_setup / shmget -> EACCES).
-        let policy_net = SandboxPolicy { allow_network: true, strict_no_unix_sockets: false, ..policy.clone() };
+        // Verify allow_network=true still enforces base seccomp (io_uring_setup / AF_UNIX socket -> EACCES)
+        // while allowing AF_INET sockets, and that allow_whole_proc=true still denies reading the parent's
+        // `/proc/<parent_pid>/environ` via Landlock's ptrace restriction.
+        let parent_pid = std::process::id();
+        let policy_net = SandboxPolicy { allow_network: true, allow_whole_proc: true, ..policy.clone() };
         let script_net = r#"
-import ctypes, errno, sys
+import ctypes, errno, socket, sys
+parent_pid = sys.argv[1]
 libc = ctypes.CDLL(None, use_errno=True)
 rc = libc.syscall(425, 1, 0) # SYS_io_uring_setup
 err = ctypes.get_errno()
 assert rc == -1 and err == errno.EACCES, (rc, err)
+try:
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sys.exit(21)
+except OSError as e:
+    assert e.errno == errno.EACCES, e
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.close()
+try:
+    open(f"/proc/{parent_pid}/environ", "rb").read(1)
+    sys.exit(22)
+except PermissionError:
+    pass
 print("NET_BASE_OK")
 "#;
         let out_net = run_sandboxed(
             py,
-            &[OsString::from("-c"), OsString::from(script_net)],
+            &[OsString::from("-c"), OsString::from(script_net), OsString::from(parent_pid.to_string())],
             &test_env(&rw_dir),
             &rw_dir,
             &policy_net,
@@ -1039,29 +1087,38 @@ print("NET_BASE_OK")
         assert!(out_net.success(), "stderr={}", String::from_utf8_lossy(&out_net.stderr));
         assert_eq!(String::from_utf8_lossy(&out_net.stdout).trim(), "NET_BASE_OK");
 
-        // Verify non-strict offline mode still blocks UDP/TCP while allowing AF_UNIX.
-        let policy_unix = SandboxPolicy { strict_no_unix_sockets: false, ..policy };
-        let script_unix = r#"
+        // Verify offline multi-process policy (allow_whole_proc=true, allow_network=false) denies
+        // both network and AF_UNIX socket creation while allowing anonymous SOCK_STREAM socketpairs
+        // and still denying `/proc/<parent_pid>/environ`.
+        let policy_build = SandboxPolicy { allow_whole_proc: true, ..policy };
+        let script_build = r#"
 import errno, socket, sys
+parent_pid = sys.argv[1]
+for fam, ty in [(socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_UNIX, socket.SOCK_STREAM)]:
+    try:
+        socket.socket(fam, ty)
+        sys.exit(20)
+    except OSError as e:
+        assert e.errno == errno.EACCES, e
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.close(); b.close()
 try:
-    socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sys.exit(20)
-except OSError as e:
-    assert e.errno == errno.EACCES, e
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.close()
-print("UNIX_OK")
+    open(f"/proc/{parent_pid}/environ", "rb").read(1)
+    sys.exit(23)
+except PermissionError:
+    pass
+print("BUILD_OK")
 "#;
         let out2 = run_sandboxed(
             py,
-            &[OsString::from("-c"), OsString::from(script_unix)],
+            &[OsString::from("-c"), OsString::from(script_build), OsString::from(parent_pid.to_string())],
             &test_env(&rw_dir),
             &rw_dir,
-            &policy_unix,
+            &policy_build,
         )
-        .expect("run_sandboxed unix");
+        .expect("run_sandboxed build");
         assert!(out2.success(), "stderr={}", String::from_utf8_lossy(&out2.stderr));
-        assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "UNIX_OK");
+        assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "BUILD_OK");
 
         // Verify a 25-deep chain of detached `setsid` descendants is completely reaped before return.
         let pid_file = rw_dir.join("survivors.pids");
@@ -1088,7 +1145,7 @@ time.sleep(0.2)
             &[OsString::from("-c"), OsString::from(script_daemon), pid_file.as_os_str().into()],
             &test_env(&rw_dir),
             &rw_dir,
-            &policy_unix,
+            &policy_build,
         )
         .expect("run_sandboxed daemon");
         assert!(out3.success());

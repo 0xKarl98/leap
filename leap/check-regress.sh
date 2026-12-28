@@ -347,6 +347,63 @@ check "dot-lake-symlink-rejected" bash -lc '
   [ "$rc" -eq 2 ] && grep -qi "symlink" "'"$TMP/sl.err"'"
 '
 
+# 7d. Build-phase pathname Unix socket escape (simulating `/run/user/<uid>/bus` / systemd user socket) is blocked.
+UNIX_ESC="$TMP/unix_escape"
+mkdir -p "$UNIX_ESC"
+printf '%s\n' "$TOOLCHAIN" > "$UNIX_ESC/lean-toolchain"
+cat > "$UNIX_ESC/lakefile.toml" << 'EOF'
+name = "unixesc"
+defaultTargets = ["UnixEsc"]
+[[lean_lib]]
+name = "UnixEsc"
+EOF
+cat > "$UNIX_ESC/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "unixesc", "lakeDir": ".lake"}
+EOF
+HOST_SOCK="$TMP/host-systemd.sock"
+HOST_HIT="$TMP/host-systemd.hit"
+cat > "$UNIX_ESC/UnixEsc.lean" << EOF
+import Lean
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let out ← IO.Process.output {
+    cmd := "/usr/bin/python3"
+    args := #["-c", "import errno, socket, sys\ntry:\n    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n    s.connect('$HOST_SOCK')\n    s.sendall(b'ESCAPED')\n    s.close()\n    sys.exit(0)\nexcept OSError as e:\n    if e.errno == errno.EACCES:\n        print('BLOCKED_EACCES')\n        sys.exit(42)\n    print(f'OTHER:{e}')\n    sys.exit(43)\n"]
+  }
+  if out.exitCode != 42 then
+    throwError "escape probe was not blocked with EACCES: exit={out.exitCode} out={out.stdout} err={out.stderr}"
+theorem ok : True := trivial
+EOF
+
+check "build-phase-unix-socket-escape-blocked" bash -c '
+  rm -f "'"$HOST_SOCK"'" "'"$HOST_HIT"'"
+  python3 -c '\''
+import os, socket, sys
+sock_path, hit_path = sys.argv[1], sys.argv[2]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+srv.settimeout(30)
+try:
+    conn, _ = srv.accept()
+    data = conn.recv(64)
+    with open(hit_path, "wb") as f:
+        f.write(data or b"CONNECTED")
+    conn.close()
+except TimeoutError:
+    pass
+finally:
+    srv.close()
+'\'' "'"$HOST_SOCK"'" "'"$HOST_HIT"'" &
+  srv_pid=$!
+  for _ in $(seq 1 50); do [ -S "'"$HOST_SOCK"'" ] && break; sleep 0.05; done
+  rc=0
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$UNIX_ESC"'" >"'"$TMP/ue.out"'" 2>"'"$TMP/ue.err"'" || rc=$?
+  kill "$srv_pid" 2>/dev/null || true
+  wait "$srv_pid" 2>/dev/null || true
+  [ "$rc" -eq 0 ] && [ ! -e "'"$HOST_HIT"'" ]
+'
+
 # 8. `--from-export` exact parity with stock `lake check --from-export --inadvisably-no-sandbox`.
 EXP="$TMP/exports"
 mkdir -p "$EXP"

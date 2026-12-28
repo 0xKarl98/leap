@@ -56,7 +56,8 @@ pub(super) struct DecodeRequest {
     #[serde(default)]
     pub(super) decode_threads: Option<usize>,
     /// Optional read-only Landlock allowlist for confining the decoder child itself with
-    /// `strict_no_unix_sockets: true` and zero writable paths before opening any file.
+    /// strict seccomp (no network, no `AF_UNIX` sockets), narrowed `/proc`, and zero writable
+    /// paths before opening any file.
     #[serde(default)]
     pub(super) sandbox_ro_paths: Option<Vec<PathBuf>>,
 }
@@ -288,8 +289,8 @@ fn ensure_regular_file(path: &Path) -> Result<fs::File, String> {
 }
 
 fn open_regular_artifact(module: &str, path: &Path, hash: &Hash) -> Result<Artifact, String> {
-    let _ = ensure_regular_file(path).map_err(|e| format!("{module}: {e}"))?;
-    Artifact::map(path, hash).map_err(|e| format!("{module}: {e}"))
+    let file = ensure_regular_file(path).map_err(|e| format!("{module}: {e}"))?;
+    Artifact::map_file(path, file, hash).map_err(|e| format!("{module}: {e}"))
 }
 
 fn load_set_index(set_dir: &Path) -> Result<FxHashMap<String, (PathBuf, Hash)>, String> {
@@ -2068,15 +2069,46 @@ impl<W: Write> WireWriter<W> {
 
 /// Entry point of the isolated decoder child process (`--leanchecker-decode-child`).
 pub(crate) fn decode_child_main() -> i32 {
-    let stdout = io::stdout();
-    let mut writer = WireWriter::new(BufWriter::with_capacity(256 * 1024, stdout.lock()));
-    match run_decode_child(&mut writer) {
-        Ok(()) => 0,
+    let mut req_bytes = Vec::new();
+    let req: DecodeRequest = match io::stdin()
+        .read_to_end(&mut req_bytes)
+        .map_err(|e| format!("child stdin read: {e}"))
+        .and_then(|_| {
+            serde_json::from_slice(&req_bytes).map_err(|e| format!("child decode request: {e}"))
+        }) {
+        Ok(r) => r,
         Err(msg) => {
+            let stdout = io::stdout();
+            let mut writer = WireWriter::new(BufWriter::with_capacity(64 * 1024, stdout.lock()));
             let _ = writer.write_error(&msg);
-            1
+            return 1;
+        }
+    };
+    if let Some(ref ro_paths) = req.sandbox_ro_paths {
+        let policy = leap_sys::sandbox::SandboxPolicy {
+            ro_paths: ro_paths.clone(),
+            rw_paths: Vec::new(),
+            allow_network: false,
+            allow_whole_proc: false,
+        };
+        if let Err(msg) = leap_sys::sandbox::confine_current_process(&policy) {
+            let stdout = io::stdout();
+            let mut writer = WireWriter::new(BufWriter::with_capacity(64 * 1024, stdout.lock()));
+            let _ = writer.write_error(&msg);
+            return 1;
         }
     }
+    crate::stack::run(move || {
+        let stdout = io::stdout();
+        let mut writer = WireWriter::new(BufWriter::with_capacity(256 * 1024, stdout.lock()));
+        match run_decode_child(req, &mut writer) {
+            Ok(()) => 0,
+            Err(msg) => {
+                let _ = writer.write_error(&msg);
+                1
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3246,22 +3278,7 @@ fn run_decode_child_cone<W: Write>(
     Ok(())
 }
 
-fn run_decode_child<W: Write>(writer: &mut WireWriter<W>) -> Result<(), String> {
-    let mut req_bytes = Vec::new();
-    io::stdin().read_to_end(&mut req_bytes).map_err(|e| format!("child stdin read: {e}"))?;
-    let req: DecodeRequest =
-        serde_json::from_slice(&req_bytes).map_err(|e| format!("child decode request: {e}"))?;
-
-    if let Some(ref ro_paths) = req.sandbox_ro_paths {
-        let policy = leap_sys::sandbox::SandboxPolicy {
-            ro_paths: ro_paths.clone(),
-            rw_paths: Vec::new(),
-            allow_network: false,
-            strict_no_unix_sockets: true,
-        };
-        leap_sys::sandbox::confine_current_process(&policy)?;
-    }
-
+fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) -> Result<(), String> {
     let t_disc = Instant::now();
     let mut resolver = ChildResolver::new(&req)?;
     let skip_import_proofs = req.skip_import_thm_proofs && !req.fresh;
