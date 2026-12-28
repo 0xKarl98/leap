@@ -8,6 +8,7 @@
 use crate::build::deps::{SetText, acquire_reader_lease};
 use crate::build::lsp_env::{BaseSpec, LspBase};
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::time::{Duration, Instant};
@@ -127,7 +128,16 @@ pub(crate) fn cache_failure(name: &str) -> Option<String> {
 }
 
 pub(crate) fn address(name: &str) -> SocketAddr {
-    SocketAddr::from_abstract_name(name).expect("an abstract socket name")
+    #[cfg(target_os = "linux")]
+    {
+        SocketAddr::from_abstract_name(name).expect("an abstract socket name")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let dir = state_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        SocketAddr::from_pathname(dir.join(format!("{name}.sock"))).expect("a unix socket path")
+    }
 }
 
 /// Probe whether the template at abstract socket `name` is already bound and listening.
@@ -162,7 +172,7 @@ pub(crate) fn ensure(
         return Ok(name);
     }
     on_start();
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = leap_sys::process::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
     let fail_path = failure_file_in(&state_dir, &name);
     let evict_path = evict_file_in(&state_dir, &name);
@@ -259,7 +269,7 @@ pub fn serve() -> i32 {
     base.prepare_forks();
     listener.set_nonblocking(true).expect("a nonblocking listener");
     let watchdog = template.watchdog;
-    let mut workers: Vec<std::os::fd::OwnedFd> = Vec::new();
+    let mut workers: Vec<leap_sys::process::PidFd> = Vec::new();
     let mut idle_since = Instant::now();
     let mut forks = 0usize;
     loop {
@@ -324,8 +334,15 @@ pub fn serve() -> i32 {
 /// Whether the process `pid` runs: it exists and has not ended (an ended process its parent has not reaped yet is a
 /// zombie, state `Z`).
 fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().chars().next() != Some('Z')))
+    #[cfg(target_os = "macos")]
+    {
+        leap_sys::process::pid_alive(pid, true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().chars().next() != Some('Z')))
+    }
 }
 
 /// Fail the waiting connections. When the watchdog can evict a failed artifact it will immediately

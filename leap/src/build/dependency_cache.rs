@@ -1423,7 +1423,11 @@ fn remove_abandoned_downloads(cache: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(".download-")).and_then(|p| p.split('-').next()?.parse::<u32>().ok()) else { continue };
-        if !Path::new("/proc").join(pid.to_string()).exists() {
+        #[cfg(target_os = "macos")]
+        let gone = !super::cache::pid_alive(pid);
+        #[cfg(not(target_os = "macos"))]
+        let gone = !Path::new("/proc").join(pid.to_string()).exists();
+        if gone {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
