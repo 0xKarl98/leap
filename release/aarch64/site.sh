@@ -49,7 +49,7 @@ PY
 if [ "$(uname -s)" = Linux ]; then
   tar -C "$work" -I 'gzip -1' -cf "$site/download/$tag/$name.tar.gz" "$name"
 else
-  COPYFILE_DISABLE=1 GZIP=-1 tar -C "$work" -czf "$site/download/$tag/$name.tar.gz" "$name"
+  COPYFILE_DISABLE=1 tar -C "$work" --options gzip:compression-level=1 -czf "$site/download/$tag/$name.tar.gz" "$name"
 fi
 rm -rf "$work"
 cp "$release/$from.debug" "$site/download/$tag/$name.debug"

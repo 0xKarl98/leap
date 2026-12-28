@@ -23,7 +23,7 @@ COMPONENTS = {
     "linux-x86_64": ("glibc-2.26.tar.xz", "gcc-7.3.0.tar.xz", "gmp-6.3.0.tar.bz2", "nixpkgs-18.03/nixexprs.tar.xz"),
     "linux-aarch64": ("glibc-2.27.tar.xz", "gcc-7.4.0.tar.xz", "gmp-6.3.0.tar.bz2", "nixpkgs-19.03/nixexprs.tar.xz", "nixpkgs-19.03/locale-C.diff",
                       "nixpkgs-19.03/config.guess", "nixpkgs-19.03/config.sub"),
-    "darwin-aarch64": ("gmp-6.3.0.tar.bz2",),
+    "darwin-aarch64": ("gmp-6.3.0.tar.bz2", "homebrew/gmp.rb"),
 }
 RECIPES = ("flake.nix", "flake.lock", "script/prepare-llvm-linux.sh", "src/CMakeLists.txt", ".github/workflows/ci.yml", ".github/workflows/build-template.yml")
 DARWIN_RECIPES = ("flake.nix", "flake.lock", "script/prepare-llvm-macos.sh", "src/CMakeLists.txt", ".github/workflows/ci.yml", ".github/workflows/build-template.yml")

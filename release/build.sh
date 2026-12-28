@@ -116,9 +116,9 @@ else
   dsymutil "$root/bin/leap-elab" -o "$stage/leap-elab.dSYM"
   cp "$stage/leap-elab.dSYM/Contents/Resources/DWARF/leap-elab" "$stage/leap-elab.debug"
   strip -S "$root/bin/leap-elab" "$root/bin/leap-unpack"
-  codesign --force -s - -o runtime "$root/bin/leap-elab"
-  codesign --force -s - -o runtime "$root/bin/leap-launch"
-  codesign --force -s - -o runtime "$root/bin/leap-unpack"
+  codesign --force -s - "$root/bin/leap-elab"
+  codesign --force -s - "$root/bin/leap-launch"
+  codesign --force -s - "$root/bin/leap-unpack"
 fi
 cp -a "$set" "$root/toolchain"
 # The native library is keyed by the binary's content and the toolchain's images: built for the copied binary.
