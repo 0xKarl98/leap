@@ -3451,7 +3451,7 @@ impl<R: Read> WireReader<R> {
         Ok(out)
     }
 
-    fn read_header(&mut self) -> Result<PipeHeader, String> {
+    fn read_header(&mut self, expected_targets: &[String]) -> Result<PipeHeader, String> {
         let tag = self.u8()?;
         if tag == TAG_ERROR {
             return Err(self.str()?);
@@ -3464,11 +3464,26 @@ impl<R: Read> WireReader<R> {
         if n_mods > MAX_WIRE_COUNT {
             return Err(format!("decoder stream module count too large: {n_mods}"));
         }
+        let expected: FxHashSet<&str> = expected_targets.iter().map(String::as_str).collect();
+        let mut seen_names: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(n_mods, Default::default());
+        let mut seen_targets: usize = 0;
         let mut mods = Vec::with_capacity(n_mods);
         for i in 0..n_mods {
             let name = self.str()?;
             let is_module = self.u8()? != 0;
-            let is_target = self.u8()? != 0;
+            let child_is_target = self.u8()? != 0;
+            let is_target = expected.contains(name.as_str());
+            if child_is_target != is_target {
+                return Err(format!(
+                    "decoder stream target mismatch for `{name}`: child reported is_target={child_is_target}, expected {is_target}"
+                ));
+            }
+            if !seen_names.insert(name.clone()) {
+                return Err(format!("decoder stream duplicate module `{name}` in header"));
+            }
+            if is_target {
+                seen_targets += 1;
+            }
             let n_imps = self.u32()? as usize;
             if n_imps > MAX_WIRE_COUNT {
                 return Err(format!("decoder stream import count too large: {n_imps}"));
@@ -3483,6 +3498,14 @@ impl<R: Read> WireReader<R> {
                 imports.push((imp_idx, flags));
             }
             mods.push(PipeHeaderMod { name, is_module, is_target, imports });
+        }
+        if seen_targets != expected.len() {
+            let missing = expected
+                .iter()
+                .find(|&&t| !seen_names.contains(t))
+                .copied()
+                .unwrap_or("unknown");
+            return Err(format!("decoder stream omitted requested target `{missing}` from header"));
         }
         Ok(PipeHeader { used_release_core, mods })
     }
@@ -5296,7 +5319,7 @@ fn replay_views_isolated(
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
     let (child, mut reader) = spawn_decoder_child(req)?;
-    let header = match reader.read_header() {
+    let header = match reader.read_header(&req.targets) {
         Ok(h) => h,
         Err(e) => {
             kill_child(child);
@@ -6097,7 +6120,7 @@ fn run_isolated_check_inner(
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
 
     let (child, mut reader) = spawn_decoder_child(req)?;
-    let header = match reader.read_header() {
+    let header = match reader.read_header(&req.targets) {
         Ok(h) => h,
         Err(e) => {
             kill_child(child);
@@ -6482,4 +6505,109 @@ fn run_isolated_check_inner(
         illegal_axioms,
         kernel_error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_header(mods: &[(&str, bool, bool)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(TAG_HEADER);
+        buf.push(0); // used_release_core
+        buf.extend_from_slice(&(mods.len() as u32).to_le_bytes());
+        for &(name, is_module, is_target) in mods {
+            buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(u8::from(is_module));
+            buf.push(u8::from(is_target));
+            buf.extend_from_slice(&0u32.to_le_bytes()); // n_imps
+        }
+        buf
+    }
+
+    #[test]
+    fn read_header_enforces_exact_requested_targets() {
+        let targets = vec!["Pkg.Target".to_string()];
+
+        // Valid: import marked false, requested target marked true.
+        let ok_bytes = encode_header(&[("Pkg.Imp", false, false), ("Pkg.Target", false, true)]);
+        let h = WireReader::new(&ok_bytes[..]).read_header(&targets).unwrap();
+        assert_eq!(h.mods.len(), 2);
+        assert!(!h.mods[0].is_target);
+        assert!(h.mods[1].is_target);
+
+        // Hostile/buggy child marks requested target as import (is_target = false): must fail.
+        let downgraded = encode_header(&[("Pkg.Imp", false, false), ("Pkg.Target", false, false)]);
+        let err = match WireReader::new(&downgraded[..]).read_header(&targets) {
+            Err(e) => e,
+            Ok(_) => panic!("expected target mismatch to fail"),
+        };
+        assert!(err.contains("target mismatch"), "{err}");
+
+        // Hostile/buggy child omits requested target completely: must fail.
+        let missing = encode_header(&[("Pkg.Imp", false, false)]);
+        let err = match WireReader::new(&missing[..]).read_header(&targets) {
+            Err(e) => e,
+            Ok(_) => panic!("expected omitted target to fail"),
+        };
+        assert!(err.contains("omitted requested target"), "{err}");
+
+        // Duplicate module name in header: must fail.
+        let dup = encode_header(&[("Pkg.Target", false, true), ("Pkg.Target", false, true)]);
+        let err = match WireReader::new(&dup[..]).read_header(&targets) {
+            Err(e) => e,
+            Ok(_) => panic!("expected duplicate module to fail"),
+        };
+        assert!(err.contains("duplicate module"), "{err}");
+    }
+
+    #[test]
+    fn next_module_rejects_omitted_theorem_when_disallowed() {
+        let mut arena = ModArena::new();
+        let name = arena.intern_name(ModName::Str(0, "T".into()));
+        let l0 = arena.push_level(ModLevel::Zero);
+        let prop = arena.push_expr(ModExpr::Sort(l0));
+        let dm = DecodedMod {
+            consts: vec![ModConst {
+                name,
+                lparams: Vec::new(),
+                ty: prop,
+                unsafe_: false,
+                kind: ModKind::ThmOmitted { all: vec![name] },
+                used_consts: Vec::new(),
+            }],
+            arena,
+            unexposed_defs: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        {
+            let mut w = WireWriter::new(&mut bytes);
+            w.write_module(0, &dm).unwrap();
+        }
+
+        // Disallowed (`--fresh` or target module): omitted proof must be refused.
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let mut input = Input::new(one);
+        let mut k_names = vec![0u32];
+        let mut k_levels = vec![input.level(KUniv::Zero)];
+        let err = match WireReader::new(&bytes[..]).next_module(&mut input, &mut k_names, &mut k_levels, 0, false) {
+            Err(e) => e,
+            Ok(_) => panic!("expected omitted theorem proof to be refused"),
+        };
+        assert!(err.contains("omit a required theorem proof"), "{err}");
+
+        // Allowed (default-mode non-target import): omitted proof is accepted.
+        let mut input2 = Input::new(one);
+        let mut k_names2 = vec![0u32];
+        let mut k_levels2 = vec![input2.level(KUniv::Zero)];
+        match WireReader::new(&bytes[..]).next_module(&mut input2, &mut k_names2, &mut k_levels2, 0, true) {
+            Ok(StreamEvent::Module(m)) => {
+                assert_eq!(m.consts.len(), 1);
+                assert!(matches!(m.consts[0].kind, ModKind::ThmOmitted { .. }));
+            }
+            Ok(StreamEvent::Eof { .. }) => panic!("expected module event"),
+            Err(e) => panic!("expected omitted import proof to be accepted: {e}"),
+        }
+    }
 }

@@ -18,11 +18,11 @@
 //! - Requires Landlock ABI >= 3 (Linux >= 6.2, covering `TRUNCATE`); fails closed below ABI 3.
 //!   Landlock ABI >= 6 (Linux >= 6.12) additionally scopes signals and abstract Unix sockets.
 //!   Metadata changes (`chmod`, `chown`, `utime`, xattrs) on reachable paths are outside Landlock.
-//! - Every phase blocks `socket(AF_UNIX, ...)` and restricts `socketpair` to anonymous connected
-//!   `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)` pairs (preventing connections to host
-//!   pathname or abstract Unix sockets such as `/run/user/<uid>/bus`, user systemd, or ssh-agent).
-//!   Phases 2 and 3 additionally deny all `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`
-//!   calls.
+//! - Every phase restricts `socketpair` to anonymous connected
+//!   `(AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET [| NONBLOCK | CLOEXEC], 0)` pairs and blocks `socket(AF_UNIX, ...)`
+//!   (Phase 1 allow-lists only `AF_INET`, `AF_INET6`, and `AF_NETLINK`; Phases 2 and 3 additionally deny all
+//!   `socket`/`connect`/`bind`/`listen`/`accept`/`accept4` calls), preventing connections to host pathname or
+//!   abstract Unix sockets such as `/run/user/<uid>/bus`, user systemd, or ssh-agent.
 //! - Multi-process build phases (Phases 1 and 2) keep `/proc` read-only so forked build workers
 //!   and lanes can inspect their own `/proc/self/task` and `/proc/self/status`; world-readable
 //!   `/proc/<pid>/{cmdline,status,stat}` remain readable there while Landlock's ptrace restriction

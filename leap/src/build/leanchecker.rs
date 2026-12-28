@@ -6,16 +6,18 @@
 //! Leap's kernel performed the check.
 //!
 //! Verification rules:
-//! - Every mode (`leanchecker [mods...]`, `--fresh`, and `--from-export`) checks every declaration from scratch in
-//!   this run using Leap's kernel; no prior check, bootstrap image, or cached record is reused.
-//! - Default mode (`leanchecker [mods...]`) checks every target module and its transitive imports from their `.olean`
-//!   files on disk in this run using per-module kernel views.
+//! - `--fresh`, `--from-export`, and `leap check` verify every declaration and proof from scratch in this run
+//!   using Leap's kernel; no prior check, bootstrap image, or cached record is reused.
+//! - Default mode (`leanchecker [mods...]`) checks every target module in full (including its theorem proofs)
+//!   while trusting the proofs of imported theorems (declaring omitted imported theorems as safe axioms, so a
+//!   target's proof may depend on them without verifying their proofs), matching stock Lean's `leanchecker`.
 //! - Every `.olean` module's exported and server parts are checked for consistency against its most private part.
 //! - Every inductive type's metadata and every constructor and recursor are verified bidirectionally against what
 //!   `leap_kernel` generated, after `input.flush()` succeeds. Expression comparison erases binder names, binder info,
 //!   `let` non-dependence flags, and `mdata` nodes (as `leap_kernel` does).
 //! - When no Lean core (`Init`/`Std`/`Lean`/`Lake`) `.olean` exists on `LEAN_PATH`, core modules are decoded from
-//!   Leap's release toolchain `Section::Constants` (never `Section::Kernel`) and checked from scratch, all-or-nothing.
+//!   Leap's release toolchain `Section::Constants` (never `Section::Kernel`), all-or-nothing (checked from scratch
+//!   with `--fresh`, or with imported theorem proofs omitted in default mode).
 
 use super::const_section::{ConstSection, DecodeMemo, MutStoreSink};
 use super::deps::DependencySet;
@@ -67,9 +69,9 @@ Options:
   -h, --help       Show this help text
 
 Note: checking is performed by Leap's kernel, not Lean's C++ kernel. Plain `leanchecker MODULE`
-checks targets and trusts the proofs of imported theorems, as stock leanchecker does; `--fresh`
-and `leap check` check every declaration and proof from scratch. File decoding runs in a
-separate process apart from the kernel.";
+checks targets and trusts the proofs of imported theorems (treating omitted imported theorems
+as axioms, as stock leanchecker does); use `--fresh` or `leap check` to check every declaration,
+proof, and axiom from scratch. File decoding runs in a separate process apart from the kernel.";
 
 /// Entry point when invoked as `leanchecker`.
 pub fn main(args: &[String]) -> i32 {
@@ -2258,7 +2260,7 @@ fn check_olean(opts: &CliOpts) -> Result<i32, String> {
     };
     let used_core = super::leanchecker_stream::run_isolated_check(&req, opts.verbose, opts.silent)?;
     if used_core {
-        eprintln!("leanchecker: checked leap's own core modules from scratch (no Lean core .olean found on LEAN_PATH)");
+        eprintln!("leanchecker: loaded leap's own core modules (no Lean core .olean found on LEAN_PATH; imported theorem proofs trusted in default mode)");
     }
     Ok(0)
 }

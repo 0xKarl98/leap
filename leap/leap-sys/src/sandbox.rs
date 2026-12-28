@@ -9,8 +9,8 @@
 //! - On Landlock ABI >= 6 (Linux >= 6.12), `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and
 //!   `LANDLOCK_SCOPE_SIGNAL` are additionally enabled. Below ABI 6, Landlock does not scope signals
 //!   to other same-UID processes; pathname and abstract `AF_UNIX` socket connections are blocked at
-//!   every ABI by the seccomp filter (only anonymous connected `(AF_UNIX, SOCK_STREAM, 0)` socketpairs
-//!   are allowed).
+//!   every ABI by the seccomp filter (only anonymous connected `(AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET, 0)`
+//!   socketpairs are allowed).
 //! - At every ABI, metadata changes (`chmod`, `chown`, `utime`, extended attributes) on reachable
 //!   paths are outside Landlock's access model.
 //! - Every child of `run_sandboxed` runs inside a dedicated supervisor (`PR_SET_CHILD_SUBREAPER`,
@@ -36,8 +36,9 @@ pub struct SandboxPolicy {
     pub rw_paths: Vec<PathBuf>,
     /// Whether network syscalls (`AF_INET`/`AF_INET6`/`AF_NETLINK`) are permitted (e.g. Phase 1
     /// dependency resolution). In every phase, seccomp still blocks non-native/x32 syscalls,
-    /// `io_uring_setup`, SysV IPC, `mq_open`, `ptrace`, `process_vm_{readv,writev}`, `socket(AF_UNIX, ...)`,
-    /// and every `socketpair` except `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)`.
+    /// `io_uring_setup`, SysV IPC, `mq_open`, `ptrace`, `process_vm_{readv,writev}`, non-allowlisted
+    /// `socket` domains (including `AF_UNIX`), and every `socketpair` except
+    /// `(AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET [| NONBLOCK | CLOEXEC], 0)`.
     /// When `false`, `socket`, `connect`, `bind`, `listen`, `accept`, and `accept4` are all denied.
     pub allow_network: bool,
     /// Whether `/proc` is granted read-only as a whole (for multi-process build phases whose forked
@@ -662,7 +663,8 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 
 /// Install the BPF seccomp filter in the sandboxed process (async-signal-safe, stack-allocated).
 /// Always enforces native arch + x32 guard + base IPC/ptrace/io_uring denials + `AF_UNIX` blocking
-/// (only anonymous connected `(AF_UNIX, SOCK_STREAM [| NONBLOCK | CLOEXEC], 0)` socketpairs are allowed).
+/// (only anonymous connected `(AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET [| NONBLOCK | CLOEXEC], 0)` socketpairs are allowed).
+/// When `allow_network` is `true`, `socket` is restricted to `AF_INET`, `AF_INET6`, and `AF_NETLINK`.
 /// When `allow_network` is `false`, all `socket`/`connect`/`bind`/`listen`/`accept`/`accept4` calls are denied.
 #[cfg(target_os = "linux")]
 unsafe fn apply_seccomp(allow_network: bool) -> i32 {
@@ -723,13 +725,17 @@ unsafe fn apply_seccomp(allow_network: bool) -> i32 {
             n += 1;
         }
     } else {
-        // Network phase (Phase 1): permit AF_INET/AF_INET6/AF_NETLINK for HTTPS/DNS/git, but still deny
-        // socket(AF_UNIX, ...) so untrusted code cannot reach host Unix sockets (e.g. systemd/dbus/ssh-agent).
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKET, 0, 4);
+        // Network phase (Phase 1): allow-list ONLY AF_INET, AF_INET6, and AF_NETLINK for HTTPS/DNS/git,
+        // denying AF_UNIX and all other socket domains (AF_VSOCK, AF_PACKET, AF_ALG, etc.) with EACCES.
+        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::NR_SOCKET, 0, 6);
         n += 1;
         prog[n] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFF_ARG0_LO);
         n += 1;
-        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_UNIX as u32, 0, 1);
+        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET as u32, 3, 0);
+        n += 1;
+        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_INET6 as u32, 2, 0);
+        n += 1;
+        prog[n] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, libc::AF_NETLINK as u32, 1, 0);
         n += 1;
         prog[n] = bpf_stmt(BPF_RET | BPF_K, eacces);
         n += 1;
@@ -1023,8 +1029,9 @@ for fam, ty in [(socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_INET6, socket.SO
         sys.exit(11)
     except OSError as e:
         assert e.errno == errno.EACCES, e
-a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-a.close(); b.close()
+for ty in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    a, b = socket.socketpair(socket.AF_UNIX, ty)
+    a.close(); b.close()
 try:
     socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     sys.exit(12)
@@ -1050,9 +1057,9 @@ print("ALL_OK")
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ALL_OK");
         assert_eq!(fs::read_to_string(rw_dir.join("ok.txt")).unwrap(), "ok");
 
-        // Verify allow_network=true still enforces base seccomp (io_uring_setup / AF_UNIX socket -> EACCES)
-        // while allowing AF_INET sockets, and that allow_whole_proc=true still denies reading the parent's
-        // `/proc/<parent_pid>/environ` via Landlock's ptrace restriction.
+        // Verify allow_network=true still enforces base seccomp (io_uring_setup / non-allowlisted socket
+        // domains like AF_UNIX and AF_VSOCK -> EACCES) while allowing AF_INET/AF_INET6/AF_NETLINK sockets,
+        // and that allow_whole_proc=true still denies reading `/proc/<parent_pid>/environ`.
         let parent_pid = std::process::id();
         let policy_net = SandboxPolicy { allow_network: true, allow_whole_proc: true, ..policy.clone() };
         let script_net = r#"
@@ -1062,13 +1069,19 @@ libc = ctypes.CDLL(None, use_errno=True)
 rc = libc.syscall(425, 1, 0) # SYS_io_uring_setup
 err = ctypes.get_errno()
 assert rc == -1 and err == errno.EACCES, (rc, err)
-try:
-    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sys.exit(21)
-except OSError as e:
-    assert e.errno == errno.EACCES, e
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.close()
+for fam in (socket.AF_UNIX, 40): # AF_UNIX, AF_VSOCK
+    try:
+        socket.socket(fam, socket.SOCK_STREAM)
+        sys.exit(21)
+    except OSError as e:
+        assert e.errno == errno.EACCES, (fam, e)
+for fam, ty, proto in (
+    (socket.AF_INET, socket.SOCK_DGRAM, 0),
+    (socket.AF_INET6, socket.SOCK_DGRAM, 0),
+    (socket.AF_NETLINK, socket.SOCK_RAW, 0),
+):
+    s = socket.socket(fam, ty, proto)
+    s.close()
 try:
     open(f"/proc/{parent_pid}/environ", "rb").read(1)
     sys.exit(22)
@@ -1100,8 +1113,9 @@ for fam, ty in [(socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_UNIX, socket.SOC
         sys.exit(20)
     except OSError as e:
         assert e.errno == errno.EACCES, e
-a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-a.close(); b.close()
+for ty in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET):
+    a, b = socket.socketpair(socket.AF_UNIX, ty)
+    a.close(); b.close()
 try:
     open(f"/proc/{parent_pid}/environ", "rb").read(1)
     sys.exit(23)

@@ -493,7 +493,10 @@ if [ -n "${LEAP_TOOLCHAIN:-}" ] && [ -f "$LEAP_TOOLCHAIN/modules.txt" ]; then
   check "release-core-fallback-when-no-core-olean" bash -c '
     HOME="'"$LEAP_HOME"'" LEAN_SYSROOT="'"$TMP/empty-sysroot"'" LEAN_PATH="'"$PROJ/.lake/build/lib/lean"'" \
       LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP_LC"'" Pkg.Use >"'"$TMP/rc1.out"'" 2>"'"$TMP/rc1.err"'" &&
-    grep -q "checked leap'\''s own core modules from scratch" "'"$TMP/rc1.err"'"
+    grep -q "loaded leap'\''s own core modules" "'"$TMP/rc1.err"'" &&
+    HOME="'"$LEAP_HOME"'" LEAN_SYSROOT="'"$TMP/empty-sysroot"'" LEAN_PATH="'"$PROJ/.lake/build/lib/lean"'" \
+      LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP_LC"'" --fresh Pkg.Use >"'"$TMP/rc1f.out"'" 2>"'"$TMP/rc1f.err"'" &&
+    grep -q "checked leap'\''s own core modules from scratch" "'"$TMP/rc1f.err"'"
   '
 
   # (b) Partial core `.olean` on LEAN_PATH (only Init.Prelude): all-or-nothing refuses fallback and fails.
