@@ -972,7 +972,7 @@ impl Artifact {
     /// The directory of `n` sections that ends the header of `header_len` bytes of a file of `extent`, after the
     /// manifest at `manifest_at`, from `tail`, the file's bytes from `tail_at`: when it reads back as one, its sections
     /// lie in [`FILE_ORDER`] from the header to the file's end, or, for a partial artifact's prefix, past its cut, which
-    /// lies within the Constants section, the Kernel and ColdEntries sections after.
+    /// lies within the Constants section, the Kernel, ColdEntries and Ilean sections after.
     fn read_directory(tail: &[u8], tail_at: usize, extent: Extent, header_len: usize, n: usize, manifest_at: usize) -> Result<Vec<Entry>, String> {
         let at = header_len.checked_sub(8 + 56 * n).filter(|&at| at >= manifest_at + 4 && at >= tail_at).ok_or("no room for the directory")?;
         let mut r = R { b: tail.get(..header_len - tail_at).ok_or("artifact header truncated")?, at: at - tail_at };
@@ -1114,11 +1114,11 @@ impl Directory {
     }
 
     /// Whether `cut` may end a partial artifact of this directory: within its Constants section, every section after
-    /// that the Kernel's or the ColdEntries'.
+    /// that the Kernel's, the ColdEntries' or the Ilean's.
     fn cut_at(&self, cut: usize) -> bool {
         let Ok(c) = self.entry(Section::Constants) else { return false };
         c.offset < cut && cut <= c.offset + c.len
-            && self.entries.iter().all(|e| e.offset + e.len <= c.offset + c.len || matches!(e.section, Section::Kernel | Section::ColdEntries))
+            && self.entries.iter().all(|e| e.offset + e.len <= c.offset + c.len || matches!(e.section, Section::Kernel | Section::ColdEntries | Section::Ilean))
     }
 
     /// Whether the bytes of `section`, which the artifact has, lie within the file's first `readable` bytes

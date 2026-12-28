@@ -86,7 +86,7 @@ enum Event {
     },
     /// Unopened modules' references loaded asynchronously at startup: from `.ilean` files, and from leap's builds.
     IleansLoaded(Vec<IleanModule>, Vec<BuildUpdate>),
-    /// The references of leap's build of a newly discovered workspace.
+    /// The references of leap's build of a newly discovered workspace, or of one of which more has been downloaded.
     BuildLoaded(BuildUpdate),
     /// Additional `.ilean` references loaded from newly discovered Lake `Plan` directories.
     IleansAdded(Vec<IleanModule>),
@@ -439,13 +439,18 @@ impl Watchdog {
     }
 
     /// Take the references of the modules that leap has built since the last request that needs them. The first read of a
-    /// build is the background's.
+    /// build is the background's, and so is that of a finished download.
     fn read_changed_builds(&mut self) {
         if !self.refs.read().unwrap().ileans_loaded() { return; }
         let changed = self.refs.read().unwrap().changed_builds();
         for build in changed {
             let update = build.read();
             self.refs.write().unwrap().update_build(update);
+        }
+        // Those of a finished download can be all of Mathlib's: a later request has them.
+        for build in self.refs.write().unwrap().completed_builds() {
+            let tx = self.tx.clone();
+            thread::spawn(move || { let _ = tx.send(Event::BuildLoaded(build.read())); });
         }
     }
 

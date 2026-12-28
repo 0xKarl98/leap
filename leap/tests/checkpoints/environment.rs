@@ -5323,6 +5323,15 @@ fn lsp_references_of_unopened_files_built_by_leap() {
     assert_eq!(open, stock, "an edit built beside the open server");
     same("an edit");
     assert_eq!(ask(&leap_app, &leap, &[]), stock, "an edit");
+    // An edit that the module's importers do not see: their artifacts are written again over the new one, not built.
+    for app in [&stock_app, &leap_app] {
+        let file = app.join("App/Dep.lean");
+        fs::write(&file, fs::read_to_string(&file).unwrap().replace("-- other lines", "\n\n-- other lines")).unwrap();
+    }
+    stock_build();
+    let built = leap_build();
+    assert!(built.contains("Built App.Dep") && !built.contains("Built App.Main"), "{built}");
+    same("blank lines below");
 }
 
 /// Linter `Try this:` / hint code actions (unused variable rename), tactic `Try this:` (`simp?`),

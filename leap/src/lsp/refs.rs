@@ -419,6 +419,19 @@ impl ReferenceIndex {
         true
     }
 
+    /// leap's builds of which more has been downloaded since the index read them, each given once until its
+    /// [`ReferenceIndex::update_build`].
+    pub fn completed_builds(&mut self) -> Vec<Build> {
+        let mut completed = Vec::new();
+        for build in &mut self.builds {
+            if !build.is_loading && build.waiting.iter().any(|(hash, len)| stored_len(hash) != *len) {
+                build.is_loading = true;
+                completed.push(build.clone());
+            }
+        }
+        completed
+    }
+
     /// leap's builds that are others now than those the index has.
     pub fn changed_builds(&self) -> Vec<Build> {
         self.builds.iter().filter(|b| build_stamp(&b.set) != b.stamp).cloned().collect()
@@ -2315,8 +2328,12 @@ pub struct Build {
     set: PathBuf,
     /// The set's list of modules when it was read; none before, and for a project without a build.
     stamp: Option<(u64, u64, i64, i64)>,
-    /// The artifact of each module but the toolchain's.
+    /// The artifact of each module but the toolchain's, those that `waiting` has left out.
     modules: FxHashMap<String, crate::artifact::Hash>,
+    /// The artifacts whose references come with the rest of a download, each with the length of its file in the user's store.
+    waiting: Vec<(crate::artifact::Hash, Option<u64>)>,
+    /// Whether a read for those is under way.
+    is_loading: bool,
 }
 
 /// A build with the references of the modules that an earlier read of it did not have ([`Build::read`]).
@@ -2335,6 +2352,11 @@ fn build_stamp(set: &Path) -> Option<(u64, u64, i64, i64)> {
     std::fs::metadata(set.join("modules.txt")).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
+/// The length of the file of the artifact `hash` in the user's store, which a completion makes longer.
+fn stored_len(hash: &crate::artifact::Hash) -> Option<u64> {
+    std::fs::metadata(crate::artifact::path(&crate::artifact::user_cache().join("artifacts"), hash)).ok().map(|m| m.len())
+}
+
 impl Build {
     pub fn new(set: PathBuf) -> Self { Self { set, ..Default::default() } }
 
@@ -2345,19 +2367,33 @@ impl Build {
         let ours = crate::artifact::hex(&crate::artifact::toolchain());
         let readable = stamp.is_some() && std::fs::read_to_string(self.set.join("format")).is_ok_and(|format| format.trim() == ours);
         if !readable {
-            return BuildUpdate { build: Build { set: self.set, stamp, modules: Default::default() }, changed: Vec::new() };
+            return BuildUpdate { build: Build { set: self.set, stamp, ..Default::default() }, changed: Vec::new() };
         }
         // Its lease keeps the artifacts while they are read.
         let set = crate::build::deps::SetManifest::load(&self.set);
         let own = set.layers.map_or(set.modules.len(), |l| l.toolchain);
         let store = self.set.join("artifacts");
         let changed: Vec<_> = set.modules[own..].iter().filter(|(module, hash)| self.modules.get(module) != Some(hash)).collect();
-        let changed = crate::build::par::map(&changed, |(_, hash)| {
-            let mut module = parse_ilean_bytes(&crate::build::ilean::read_section(&store, hash)?)?;
-            module.path = crate::artifact::path(&store, hash);
-            Some(module)
-        }).into_iter().flatten().collect();
-        BuildUpdate { build: Build { modules: set.modules[own..].iter().cloned().collect(), set: self.set, stamp }, changed }
+        use crate::build::ilean::{Stored, read_section};
+        let read = crate::build::par::map(&changed, |(_, hash)| {
+            // Before the read: a completion that ends meanwhile is seen as one.
+            let len = stored_len(hash);
+            match read_section(&store, hash) {
+                Stored::Json(json) => Ok(parse_ilean_bytes(&json).map(|module| IleanModule { path: crate::artifact::path(&store, hash), ..module })),
+                Stored::None => Ok(None),
+                Stored::Deferred => Err((*hash, len)),
+            }
+        });
+        let (mut waiting, mut references) = (Vec::new(), Vec::new());
+        for module in read {
+            match module {
+                Ok(module) => references.extend(module),
+                Err(deferred) => waiting.push(deferred),
+            }
+        }
+        let left_out: FxHashSet<_> = waiting.iter().map(|(hash, _)| *hash).collect();
+        let modules = set.modules[own..].iter().filter(|(_, hash)| !left_out.contains(hash)).cloned().collect();
+        BuildUpdate { build: Build { set: self.set, stamp, modules, waiting, is_loading: false }, changed: references }
     }
 }
 

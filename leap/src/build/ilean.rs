@@ -641,14 +641,31 @@ pub(crate) fn encode_section(json: &[u8]) -> Vec<u8> {
     zstd::encode_all(json, 3).expect("compress a module's references")
 }
 
-/// The `.ilean` JSON of the artifact `hash` in the store `store`: none when the artifact has no such section.
-pub(crate) fn read_section(store: &Path, hash: &Hash) -> Option<Vec<u8>> {
-    let path = crate::artifact::path(store, hash);
-    let (_, directory, file) = Artifact::header_file(&path, hash).ok()?;
-    let (offset, len, _) = directory.place(Section::Ilean).ok()?;
-    let mut section = vec![0; len];
-    std::os::unix::fs::FileExt::read_exact_at(&file, &mut section, offset as u64).ok()?;
-    zstd::decode_all(&section[..]).ok()
+/// The references of an artifact ([`read_section`]).
+pub(crate) enum Stored {
+    /// The `.ilean` JSON.
+    Json(Vec<u8>),
+    /// The artifact has none that can be read.
+    None,
+    /// The artifact is partial (`build::partial`): they come with the rest of it, which this does not fetch.
+    Deferred,
+}
+
+/// The references of the artifact `hash` in the store `store`, or in the user's when the file in `store` is partial: that is
+/// where an artifact is completed, `store`'s link staying as it is.
+pub(crate) fn read_section(store: &Path, hash: &Hash) -> Stored {
+    let read = |store: &Path| -> Option<Stored> {
+        let (_, directory, file) = Artifact::header_file(&crate::artifact::path(store, hash), hash).ok()?;
+        let (offset, len, _) = directory.place(Section::Ilean).ok()?;
+        if !directory.within(Section::Ilean, file.metadata().ok()?.len() as usize) { return Some(Stored::Deferred); }
+        let mut section = vec![0; len];
+        std::os::unix::fs::FileExt::read_exact_at(&file, &mut section, offset as u64).ok()?;
+        zstd::decode_all(&section[..]).ok().map(Stored::Json)
+    };
+    match read(store) {
+        Some(Stored::Deferred) => read(&crate::artifact::user_cache().join("artifacts")).unwrap_or(Stored::Deferred),
+        stored => stored.unwrap_or(Stored::None),
+    }
 }
 
 fn write_json_str(out: &mut Vec<u8>, s: &str) {
@@ -676,6 +693,30 @@ fn write_u32_array8(out: &mut Vec<u8>, a: [u32; 8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A partial artifact has its references once it is completed in the user's store, also for a store whose link stays partial.
+    #[test]
+    fn references_of_a_partial_artifact_come_with_the_rest_of_it() {
+        use super::super::partial::tests::{artifact, in_home, install};
+        let name = "build::ilean::tests::references_of_a_partial_artifact_come_with_the_rest_of_it";
+        in_home(name, 0, &[], || {
+            let cache = crate::artifact::user_cache();
+            let (store, set) = (cache.join("artifacts"), cache.join("set/artifacts"));
+            let hash = artifact(&store, b"records");
+            assert!(matches!(read_section(&store, &hash), Stored::Json(json) if json == b"{}"));
+            let (path, whole, _) = install(&cache, &hash, "unused", false);
+            let linked = crate::artifact::path(&set, &hash);
+            std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+            std::fs::hard_link(&path, &linked).unwrap();
+            for store in [&store, &set] { assert!(matches!(read_section(store, &hash), Stored::Deferred), "{}", store.display()); }
+            let completed = cache.join("completed");
+            std::fs::write(&completed, &whole).unwrap();
+            std::fs::rename(&completed, &path).unwrap();
+            assert!((std::fs::metadata(&linked).unwrap().len() as usize) < whole.len());
+            for store in [&store, &set] { assert!(matches!(read_section(store, &hash), Stored::Json(json) if json == b"{}"), "{}", store.display()); }
+            assert!(matches!(read_section(&store, &[7; 32]), Stored::None));
+        });
+    }
 
     #[test]
     fn names_are_written_as_lean_writes_them() {
