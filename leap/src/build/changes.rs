@@ -44,16 +44,38 @@ const APART: [&str; 1] = [crate::elab::lean_meta::SPEC_CACHE_EXT];
 /// Extensions by whose entries a declaration does something in every importer.
 const EFFECTS: [&str; 3] = ["Lean.regularInitAttr", "Lean.builtinInitAttr", "Lean.exportAttr"];
 
+/// The other extensions that have entries of declarations, each found by its declaration's name. The lists of a module as a whole are not
+/// among them: its documentation, what linters say of it, the modules it uses, its package and what it has postponed.
+const BY_NAME: [&str; 49] = [
+    "Lean.declRangeExt", "Lean.docStringExt", "Lean.versoDocStringExt", "Lean.Linter.deprecatedAttr", "Lean.IR.declMapExt",
+    "Lean.Compiler.LCNF.baseExt", "Lean.Compiler.LCNF.monoExt", "Lean.Compiler.LCNF.impureSigExt",
+    "Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt",
+    "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt", "Lean.Compiler.LCNF.monoTypeExt",
+    "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTypeExt",
+    "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.impureTrivialStructureInfoExt", "Lean.Compiler.LCNF.specExtension",
+    "Lean.Compiler.LCNF.ctorLayoutExt", "_private.Lean.Compiler.LCNF.ToImpureType.0.Lean.Compiler.LCNF.ctorLayoutExt", "Lean.Compiler.inlineAttrs",
+    "Lean.Compiler.specializeAttr", "Lean.externAttr", "Lean.Compiler.implementedByAttr", "Lean.exportAttr", "Lean.regularInitAttr",
+    "Lean.builtinInitAttr", "Lean.Server.userRpcProcedures", "Lean.Meta.completionBlackListExt", "Lean.Meta.congrKindsExt", "Lean.Meta.funIndInfoExt",
+    "Lean.Meta.eqnOptionsExt", "Lean.Meta.structuralRecArgPosExt", "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsAttr", "recExt",
+    "Lean.Meta.recursorAttribute", "reducibilityCore", "Lean.projectionFnInfoExt", "Lean.auxParentProjInfoExt",
+    "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt", "Lean.protectedExt", "_private.Lean.Structure.0.Lean.structureExt",
+    "Lean.auxRecExt", "Lean.noConfusionExt", "_private.Lean.AuxRecursor.0.Lean.sparseCasesOnExt",
+    "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt", "_private.Lean.Compiler.MetaAttr.0.Lean.metaExt",
+    "_private.Lean.Compiler.MetaAttr.0.Lean.declMetaExt", "Lean.noncomputableExt", "Lean.Meta.matcherLikeExt", "Lean.Elab.Structural.eqnInfoExt",
+    "Lean.Elab.WF.eqnInfoExt", "Lean.Elab.PartialFixpoint.eqnInfoExt",
+];
+
 /// Whether the entries of extension `ext` are those of declarations or namespaces and are only asked for by their names, unless Lean
 /// code gets them whole.
 pub(crate) fn is_by_name(ext: &str) -> bool {
-    matches!(ext, NAMESPACES | MATCHERS) || ext != MODULE_USES && ext != MODULE_DOCS && (THEOREM_EXTS.contains(&ext) || crate::elab::lean_meta::ignores_imported_entries(ext))
+    matches!(ext, NAMESPACES | MATCHERS) || THEOREM_EXTS.contains(&ext) || BY_NAME.contains(&ext)
 }
 
-/// What an importer has of a module, as in [`super::interface::SelfDigests`]: what the module exports, that and its code for compile
-/// time (`meta import`), or everything (`import all`, and a file outside the module system).
+/// What an importer has of a module: what the module exports, with all of its code, or everything (`import all`, and a file outside the
+/// module system). The code is there for an importer without `meta import` too: leap finds a module's code by its name whatever the
+/// import, and Lean code that asks for the code of a module that exports none gets all of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Level { Public, Meta, All }
+pub(crate) enum Level { Exported, All }
 
 /// The declarations in which two artifacts differ.
 pub(crate) struct Changes {
@@ -82,10 +104,8 @@ fn elements(array: Ref<'static>) -> impl Iterator<Item = Ref<'static>> { (0..arr
 fn key(entry: Ref<'static>) -> Option<Ref<'static, lean_rt::views::Name>> {
     let mut at = entry;
     for _ in 0..3 {
-        if at.is_scalar() { return None; }
         if let Ok(name) = at.downcast::<lean_rt::views::Name>() { return Some(name); }
-        if at.num_objs() == 0 { return None; }
-        at = at.field(0);
+        at = *at.ctor_fields()?.first()?;
     }
     None
 }
@@ -136,19 +156,33 @@ fn tables(array: Ref<'static>) -> Tables {
         .filter(|(_, entries)| entries.array_size() != 0).collect()
 }
 
-/// The entries of an artifact that an importer has at `level`: those of the code, then those of `.olean`, `.olean.server` and
-/// `.olean.private` in both sections of entries. A table that it doesn't have is empty.
-fn entries(a: &Artifact, level: Level) -> Result<Vec<Tables>, String> {
-    let mut out = Vec::new();
-    for section in [Section::Ir, Section::Entries, Section::ColdEntries] {
-        let root = if a.has_section(section) {
-            let (offset, len, hash) = a.place(section)?;
-            Some(lean_rt::region::map_section(&a.path, &a.file, offset, len, &hash).map_err(|e| format!("{e:?}"))?.root())
-        } else { None };
-        if section == Section::Ir { out.push(root.filter(|_| level != Level::Public).map(tables).unwrap_or_default()); continue; }
-        for part in 0..3 { out.push(root.filter(|_| part == 0 || level == Level::All).map(|root| tables(root.field(part))).unwrap_or_default()); }
+/// A build of a module, opened.
+pub(crate) struct Build {
+    artifact: Artifact,
+    header: crate::artifact::Header,
+    /// The tables of its code, then those of `.olean`, `.olean.server` and `.olean.private` in both sections of entries.
+    tables: Vec<Tables>,
+}
+
+impl Build {
+    /// The artifact at `path`, which is named by its hash.
+    pub(crate) fn open(path: &Path) -> Result<Build, String> {
+        let hash = crate::artifact::of_hex(&path.file_name().and_then(|f| f.to_str()).unwrap_or_default().chars().take(64).collect::<String>())?;
+        let (header, artifact) = (Artifact::header(path, &hash)?.0, Artifact::map(path, &hash)?);
+        let mut found = Vec::new();
+        for (section, parts) in [(Section::Ir, 1), (Section::Entries, 3), (Section::ColdEntries, 3)] {
+            if !artifact.has_section(section) { found.extend((0..parts).map(|_| Vec::new())); continue; }
+            let (offset, len, hash) = artifact.place(section)?;
+            let root = lean_rt::region::map_section(&artifact.path, &artifact.file, offset, len, &hash).map_err(|e| format!("{e:?}"))?.root();
+            if section == Section::Ir { found.push(tables(root)); } else { found.extend((0..parts).map(|part| tables(root.field(part)))); }
+        }
+        Ok(Build { artifact, header, tables: found })
     }
-    Ok(out)
+
+    /// The tables that an importer has at `level`. One that it doesn't have is empty.
+    fn seen(&self, level: Level) -> Vec<Tables> {
+        self.tables.iter().enumerate().map(|(k, t)| if level == Level::All || matches!(k, 0 | 1 | 4) { t.clone() } else { Vec::new() }).collect()
+    }
 }
 
 /// How a module's constants are seen by importers without `import all`.
@@ -178,7 +212,8 @@ struct Seen {
 }
 
 impl Seen {
-    fn of(st: &mut Store, a: &Artifact, level: Level) -> Result<Seen, String> {
+    fn of(st: &mut Store, build: &Build, level: Level) -> Result<Seen, String> {
+        let a = &build.artifact;
         let (mut consts, mut wf, mut structural) = super::const_section::read_all(st, 0, a.section(Section::Constants)?, &FxHashMap::default(), false);
         let mut declared: Vec<(u8, Option<u32>)> = consts.iter().map(|c| c.kind.tag()).zip(super::const_section::proof_nodes(a.section(Section::Constants)?)).collect();
         let mut records = crate::record_bin::decode(&mut st.names, a.section(Section::Records)?)?;
@@ -204,27 +239,24 @@ impl Seen {
                     .is_none_or(|names| names.iter().any(|n| super::interface::lookup_name_json(&st.names, n).is_some_and(|n| is_as_is(&n)))));
             }
         }
-        Ok(Seen { consts, declared, wf, structural, records, entries: entries(a, if is_whole { Level::All } else { level })?, module, is_whole })
+        Ok(Seen { consts, declared, wf, structural, records, entries: build.seen(if is_whole { Level::All } else { level }), module, is_whole })
     }
 }
 
-/// Compare the artifacts `old` and `new` of a module as an importer sees them at `level`, but for their manifests and kernel
-/// sections. An error says in what else they differ.
-pub(crate) fn changes(old: &Path, new: &Path, level: Level) -> Result<Changes, String> {
-    let open = |path: &Path| {
-        let hash = crate::artifact::of_hex(&path.file_name().and_then(|f| f.to_str()).unwrap_or_default().chars().take(64).collect::<String>())?;
-        let (header, _) = Artifact::header(path, &hash)?;
-        Ok::<_, String>((header, Artifact::map(path, &hash)?))
-    };
-    let ((old_header, old), (new_header, new)) = (open(old)?, open(new)?);
-    if old_header != new_header { return Err("header".into()); }
+/// Compare the builds `old` and `new` of a module as an importer sees them at `level`, but for their manifests and kernel sections.
+/// An error says in what else they differ.
+pub(crate) fn changes(old: &Build, new: &Build, level: Level) -> Result<Changes, String> {
+    if old.header != new.header { return Err("header".into()); }
     let states = |a: &Artifact| if a.has_section(Section::States) { a.section(Section::States).map(<[u8]>::to_vec) } else { Ok(Vec::new()) };
-    if states(&old)? != states(&new)? { return Err("extension states".into()); }
+    if states(&old.artifact)? != states(&new.artifact)? { return Err("extension states".into()); }
 
     let mut st = Store::empty();
-    let Seen { consts: old_consts, declared: old_declared, wf: old_wf, structural: old_structural, records: old_records, entries: old_entries, module: old_module, is_whole } = Seen::of(&mut st, &old, level)?;
-    let Seen { consts: new_consts, declared: new_declared, wf: new_wf, structural: new_structural, records: new_records, entries: new_entries, module: new_module, is_whole: is_new_whole } = Seen::of(&mut st, &new, level)?;
+    let Seen { consts: old_consts, declared: old_declared, wf: old_wf, structural: old_structural, records: old_records, entries: old_entries, module: old_module, is_whole } = Seen::of(&mut st, old, level)?;
+    let Seen { consts: new_consts, declared: new_declared, wf: new_wf, structural: new_structural, records: new_records, entries: new_entries, module: new_module, is_whole: is_new_whole } = Seen::of(&mut st, new, level)?;
     if is_whole != is_new_whole { return Err("whether it is in the module system".into()); }
+    // Who asks a module for its code gets what it exports of it, or, if that is nothing, all of it.
+    let exports_code = |entries: &[Tables]| [1, 4].map(|k| table(&entries[k], CODE[0]).is_some());
+    if exports_code(&old_entries) != exports_code(&new_entries) { return Err("whether it exports code".into()); }
     let had: FxHashSet<Name> = old_consts.iter().map(|c| c.name).collect();
     let has: FxHashSet<Name> = new_consts.iter().map(|c| c.name).collect();
     let mut added: FxHashSet<Name> = has.difference(&had).copied().collect();
@@ -322,10 +354,10 @@ pub(crate) fn changes(old: &Path, new: &Path, level: Level) -> Result<Changes, S
         left(a) == left(b)
     };
     // The printed names of the module's code, in the order of the table that has it, which is compared below.
-    if is_whole || level == Level::Meta { for (module, entries) in [(&old_module, &old_entries), (&new_module, &new_entries)] {
+    for (module, entries) in [(&old_module, &old_entries), (&new_module, &new_entries)] {
         let printed: Vec<Value> = table(&entries[0], CODE[0]).into_iter().flat_map(elements).filter_map(key).map(|name| Value::String(lean_rt::name::to_string(name))).collect();
         if module.get("ir_decls").and_then(Value::as_array).map_or(&[][..], Vec::as_slice) != printed { return Err("the list of the module's code".into()); }
-    } }
+    }
     for field in old_module.keys().chain(new_module.keys()).collect::<BTreeSet<_>>() {
         // Digests and summaries of what is compared here.
         if field == "self_digests" || field == "ir_decls" || field.ends_with("_exts") || field.ends_with("_immutable") { continue; }
@@ -391,16 +423,16 @@ pub(crate) fn changes(old: &Path, new: &Path, level: Level) -> Result<Changes, S
 /// the source or the modules in use are others, and the extensions whose entries differ; or what else differs. `interface` says
 /// whether the artifacts name the same digest of that level ([`super::interface::SelfDigests`]).
 pub(crate) fn command() {
-    let digests = |path: &str| {
-        let hash = crate::artifact::of_hex(&Path::new(path).file_stem().expect("an artifact").to_string_lossy()).expect("an artifact");
-        let artifact = Artifact::map(Path::new(path), &hash).expect("an artifact");
-        let module: super::module_data::ModuleData = crate::json::from_slice_deep(artifact.section(Section::Module).expect("module data")).expect("module data");
-        module.self_digests.expect("digests").level_hashes()
+    let digests = |build: &Build| {
+        let module: super::module_data::ModuleData = crate::json::from_slice_deep(build.artifact.section(Section::Module).expect("module data")).expect("module data");
+        let digests = module.self_digests.expect("digests");
+        [digests.meta_hash, digests.all_hash]
     };
     for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
         let (old, new) = pair.split_once(' ').expect("two artifacts");
-        let same = digests(old).into_iter().zip(digests(new)).map(|(a, b)| a == b).collect::<Vec<_>>();
-        let at = |level| match changes(Path::new(old), Path::new(new), level) {
+        let [old, new] = [old, new].map(|path| Build::open(Path::new(path)).expect("an artifact"));
+        let same = digests(&old).into_iter().zip(digests(&new)).map(|(a, b)| a == b).collect::<Vec<_>>();
+        let at = |level| match changes(&old, &new, level) {
             Ok(c) => {
                 let shown = |of: &[Name]| of.iter().map(|&n| c.names.display(n)).collect::<Vec<_>>();
                 serde_json::json!({"added": shown(&c.added), "changed": shown(&c.changed), "proofs": c.proofs.iter().map(|(n, _)| c.names.display(*n)).collect::<Vec<_>>(),
@@ -408,6 +440,34 @@ pub(crate) fn command() {
             }
             Err(e) => serde_json::json!({"differs": e, "interface": same[level as usize]}),
         };
-        println!("{}", serde_json::json!({"public": at(Level::Public), "meta": at(Level::Meta), "all": at(Level::All)}));
+        println!("{}", serde_json::json!({"exported": at(Level::Exported), "all": at(Level::All)}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_rt::obj::{Any, Obj};
+
+    #[test]
+    fn an_entry_of_another_shape_has_no_name() {
+        let name = || lean_rt::name::mk_str(lean_rt::name::mk_str(Obj::<Any>::scalar(0).downcast().expect("the anonymous name"), "a"), "b").erase();
+        let shown = |entry: &Obj| {
+            // The entries of an artifact live as long as the process.
+            let entry: Ref<'static> = Box::leak(Box::new(entry.clone())).borrow();
+            key(entry).map(lean_rt::name::to_string)
+        };
+        assert_eq!(shown(&name()).as_deref(), Some("a.b"));
+        assert_eq!(shown(&Obj::ctor(0, [Obj::ctor(0, [name()], 0), Obj::scalar(0)], 0)).as_deref(), Some("a.b"));
+        // A Verso module's documentation begins with an array.
+        for other in [Obj::scalar(3), Obj::string("a").erase(), Obj::ctor(0, [Obj::array([name()].into_iter())], 0), Obj::array([name()].into_iter())] {
+            assert_eq!(shown(&other), None);
+        }
+    }
+
+    #[test]
+    fn whole_lists_are_not_by_name() {
+        for ext in BY_NAME { assert!(crate::elab::lean_meta::ignores_imported_entries(ext), "{ext}"); }
+        for ext in [MODULE_DOCS, MODULE_USES, "Lean.Linter.lintLogExt", "_private.Lean.DocString.Extension.0.Lean.versoModuleDocExt"] { assert!(!is_by_name(ext), "{ext}"); }
     }
 }

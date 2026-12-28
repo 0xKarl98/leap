@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What `leap-elab artifact-changes` says of two builds of a module, for edits of many kinds, at each level at which an importer
 # can have it. Where the two builds have the same
-# interface digest for a level, it must say that nothing differs there.
+# interface digest for a level, code included, it must say that nothing differs there.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -40,23 +40,24 @@ differs = lambda text: {"differs": text}
 # Each edit of `SOURCE`, with what is seen at each level: what is not named is empty. Which tables differ is only looked at where nothing does.
 def end(text): return lambda s: s + text
 def sub(a, b): return lambda s: s.replace(a, b, 1)
+both = lambda seen: (seen, seen)
 EDITS = {
-    "a comment at the end": (end("-- comment\n"), {}, {}, {}),
-    "a comment before all": (sub("/-- Of", "-- comment\n/-- Of"), {}, {}, {"moved": True}),
-    "another doc comment": (sub("Of `f`.", "About `f`."), {}, {}, {"changed": ["f"]}),
-    "a public theorem": (end("public theorem new : 1 = 1 := rfl\n"), {"added": ["new"]}, {"added": ["new"]}, {"added": ["new"]}),
-    "a private theorem": (end("theorem new : 1 = 1 := rfl\n"), {}, {}, {"added": ["_private.A.0.new"]}),
-    "another proof": (sub("p := h", "p := id h"), {}, {}, {"proofs": ["t"], "moved": True}),
-    "another statement": (sub("theorem t (p : Prop)", "theorem t (p : Prop) (_ : p)"), {"changed": ["t"]}, {"changed": ["t"]}, {"changed": ["t"]}),
-    "a theorem removed": (sub("public theorem gone : 1 = 1 := rfl\n", ""), {"changed": ["gone"]}, {"changed": ["gone"]}, {"changed": ["gone"], "moved": True}),
-    "the body of a definition that is not exposed": (sub("n + 1", "n + 3"), {}, {"changed": ["f"]}, {"changed": ["f"]}),
-    "the body of an exposed definition": (sub("n + 2", "n + 3"), {"changed": ["g"]}, {"changed": ["g"]}, {"changed": ["g"]}),
-    "a simp lemma": (end("@[simp] public theorem new (n : Nat) : g n = n + 2 := rfl\n"), *[differs("records")] * 3),
-    "a structure": (end("public structure T where\n  y : Nat\n"), *[differs("records")] * 3),
-    "an instance": (end("public instance : Inhabited S := ⟨⟨0⟩⟩\n"), *[differs("records")] * 3),
-    "a notation": (end('notation "zero" => 0\n'), *[differs("")] * 3),
+    "a comment at the end": (end("-- comment\n"), {}, {}),
+    "a comment before all": (sub("/-- Of", "-- comment\n/-- Of"), {}, {"moved": True}),
+    "another doc comment": (sub("Of `f`.", "About `f`."), {}, {"changed": ["f"]}),
+    "a public theorem": (end("public theorem new : 1 = 1 := rfl\n"), *both({"added": ["new"]})),
+    "a private theorem": (end("theorem new : 1 = 1 := rfl\n"), {}, {"added": ["_private.A.0.new"]}),
+    "another proof": (sub("p := h", "p := id h"), {}, {"proofs": ["t"], "moved": True}),
+    "another statement": (sub("theorem t (p : Prop)", "theorem t (p : Prop) (_ : p)"), *both({"changed": ["t"]})),
+    "a theorem removed": (sub("public theorem gone : 1 = 1 := rfl\n", ""), {"changed": ["gone"]}, {"changed": ["gone"], "moved": True}),
+    "the body of a definition that is not exposed": (sub("n + 1", "n + 3"), *both({"changed": ["f"]})),
+    "the body of an exposed definition": (sub("n + 2", "n + 3"), *both({"changed": ["g"]})),
+    "a simp lemma": (end("@[simp] public theorem new (n : Nat) : g n = n + 2 := rfl\n"), *both(differs("records"))),
+    "a structure": (end("public structure T where\n  y : Nat\n"), *both(differs("records"))),
+    "an instance": (end("public instance : Inhabited S := ⟨⟨0⟩⟩\n"), *both(differs("records"))),
+    "a notation": (end('notation "zero" => 0\n'), *both(differs(""))),
 }
-LEVELS = ("public", "meta", "all")
+LEVELS = ("exported", "all")
 (proj / "lakefile.toml").write_text('name = "proj"\n[[lean_lib]]\nname = "A"\n')
 
 def build(text):
@@ -87,11 +88,20 @@ assert len({*built, first}) == len(built) + 1 - sum(p == first for p in built), 
 for label, found in zip(labels, compare([(first, b) for b in built])): check(label, found, EDITS[label][1:])
 # The way back: what was added is gone.
 back = compare([(built[labels.index("a public theorem")], first)])[0]
-check("a public theorem undone", back, [{"changed": ["new"]}] * 3)
+check("a public theorem undone", back, both({"changed": ["new"]}))
 # A file outside the module system is seen whole by everyone.
 plain = build(FILE)
-check("another proof in a plain file", compare([(plain, build(FILE.replace("p := h", "p := id h")))])[0], [{"proofs": ["t"], "moved": True}] * 3)
-check("a file that leaves the module system", compare([(first, plain)])[0], [differs("")] * 3)
+check("another proof in a plain file", compare([(plain, build(FILE.replace("p := h", "p := id h")))])[0], both({"proofs": ["t"], "moved": True}))
+check("a file that leaves the module system", compare([(first, plain)])[0], both(differs("")))
+# All of a module's code is there for an importer, also what is private, as long as the module exports none.
+HIDDEN = "module\ndef hidden (n : Nat) : Nat := n + 1\n"
+hidden, body, public = build(HIDDEN), build(HIDDEN.replace("n + 1", "n + 2")), build(HIDDEN + "public def shown (n : Nat) : Nat := n\n")
+found = compare([(hidden, body), (hidden, public)])
+check("the body of a private definition", found[0], both({"changed": ["_private.A.0.hidden"]}))
+check("the first public definition", found[1], (differs("whether it exports code"), differs("whether it exports code")))
+# What a linter or a module's documentation says is a list of the module's, whose entries have other shapes.
+VERSO = "module\nset_option doc.verso true\n/-! One text. -/\npublic theorem t : 1 = 1 := rfl\n"
+check("a module's documentation in Verso", compare([(build(VERSO), build(VERSO.replace("One", "Two")))])[0], ({}, differs("entries of _private.Lean.DocString.Extension.0.Lean.versoModuleDocExt")))
 print("\n".join(bad))
 assert not bad
 print("leap-build artifact-changes: pass")

@@ -40,9 +40,6 @@ impl SelfDigests {
     pub(crate) fn opaque(hash: Hash) -> Self {
         Self { pub_hash: hash, meta_hash: hash, all_hash: hash, kernel_pub_hash: hash }
     }
-
-    /// The digests of what the module exports, of that with its code for compile time, and of everything.
-    pub(crate) fn level_hashes(&self) -> [Hash; 3] { [self.pub_hash, self.meta_hash, self.all_hash] }
 }
 
 impl Serialize for SelfDigests {
