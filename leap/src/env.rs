@@ -2984,9 +2984,8 @@ pub(crate) fn replace_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()>
 }
 
 pub(crate) fn replace_with<T>(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>) -> std::io::Result<T> {
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.{}.new", std::process::id(), SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    tmp.push(format!(".{}.new", leap_sys::fs::unique_name()));
     let result = (|| {
         let mut f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)?;
         let value = write(&mut f)?;

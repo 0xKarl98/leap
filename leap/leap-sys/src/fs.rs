@@ -50,6 +50,19 @@ pub fn temp_dir(template: CString) -> Result<CString, i32> {
     Ok(CString::from_vec_with_nul(buf).expect("mkdtemp preserves NUL termination"))
 }
 
+/// A part of a name that no other process gives, nor this one again, `PID-NUMBER`: for a file or directory that is written beside its
+/// place and renamed into it, in a directory that other processes write too. The number is random. The PID alone does not do: processes
+/// of two PID namespaces, as two sandboxes over one cache, have the same ones.
+pub fn unique_name() -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Random keys of this process, which a forked child has too: its PID is another, or, of a child after one that ended, its time.
+    let mut number = std::hash::RandomState::new().build_hasher();
+    std::time::SystemTime::now().hash(&mut number);
+    COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).hash(&mut number);
+    format!("{}-{}", std::process::id(), number.finish())
+}
+
 /// Create a brand-new owner-only (`0700`) temporary directory under `parent` named `<prefix>-XXXXXX`
 /// via `mkdtemp`, failing if it cannot be created.
 pub fn create_private_dir(parent: &Path, prefix: &str) -> io::Result<std::path::PathBuf> {

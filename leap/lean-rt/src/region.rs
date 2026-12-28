@@ -1081,7 +1081,7 @@ impl Compactor {
             Error::Format(e) => Error::Format(format!("{}: {e}", path.display())),
             e => e,
         })?;
-        let temp = path.with_extension(format!("tmp{}", std::process::id()));
+        let temp = path.with_extension(format!("tmp{}", leap_sys::fs::unique_name()));
         let mut file = File::options().write(true).create(true).truncate(true).open(&temp)?;
         file.write_all(&part.bytes)?;
         std::fs::rename(&temp, path)?;

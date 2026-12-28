@@ -860,7 +860,7 @@ pub(crate) fn write_baseline(key: &Hash, packs: Vec<String>, out: &Path) -> Resu
     let dir = path.parent().expect("the baselines' directory");
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let manifest = Manifest { packs, index: Default::default(), derived: None };
-    let staging = path.with_extension(format!("zst.{}.tmp", std::process::id()));
+    let staging = path.with_extension(format!("zst.{}.tmp", leap_sys::fs::unique_name()));
     let bytes = zstd::encode_all(&serde_json::to_vec(&manifest).expect("a manifest")[..], 19).map_err(|e| format!("{}: {e}", staging.display()))?;
     std::fs::write(&staging, bytes).map_err(|e| format!("{}: {e}", staging.display()))?;
     if !put(&staging, &path)? { return Err(format!("{}: packed already", path.display())); }
@@ -1268,9 +1268,7 @@ pub(crate) fn write_manifest(key: &Hash, manifest: &Manifest, out: &Path) -> Res
     let path = out.join(manifest_path(key));
     let dir = path.parent().expect("the manifests' directory");
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staging = path.with_extension(format!("zst.{}-{n}.tmp", std::process::id()));
+    let staging = path.with_extension(format!("zst.{}.tmp", leap_sys::fs::unique_name()));
     let bytes = zstd::encode_all(&serde_json::to_vec(manifest).expect("a manifest")[..], 19).map_err(|e| format!("{}: {e}", staging.display()))?;
     std::fs::write(&staging, bytes).map_err(|e| format!("{}: {e}", staging.display()))?;
     if !put(&staging, &path)? { return Err(format!("{}: packed already", path.display())); }
@@ -1285,9 +1283,7 @@ pub(crate) fn write_manifest(key: &Hash, manifest: &Manifest, out: &Path) -> Res
 pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u32) -> Result<(String, PathBuf), String> {
     let dir = out.join(pack_path("x")).parent().expect("the packs' directory").to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staging = dir.join(format!(".pack-{}-{n}.tmp", std::process::id()));
+    let staging = dir.join(format!(".pack-{}.tmp", leap_sys::fs::unique_name()));
     let file = std::fs::File::create(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
     let mut encoder = zstd::stream::write::Encoder::new(file, 19).map_err(|e| format!("{}: {e}", staging.display()))?;
     encoder.long_distance_matching(true).and_then(|_| encoder.window_log(WINDOW_LOG)).and_then(|_| encoder.multithread(threads))
@@ -1431,9 +1427,7 @@ fn remove_abandoned_downloads(cache: &Path) {
 
 /// A new directory in `dir` of this process, apart from its others: a `get` stages each package's manifest and packs.
 fn tempdir(dir: &Path, what: &str) -> Result<PathBuf, String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let t = dir.join(format!(".{what}-{}-{n}", std::process::id()));
+    let t = dir.join(format!(".{what}-{}", leap_sys::fs::unique_name()));
     let _ = std::fs::remove_dir_all(&t);
     std::fs::create_dir_all(&t).map_err(|e| format!("{}: {e}", t.display()))?;
     Ok(t)
