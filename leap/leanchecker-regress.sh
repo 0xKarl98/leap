@@ -28,6 +28,7 @@ LEAP_LC="$TMP/bin/leanchecker"
 STOCK_LC="$STOCK_BIN/leanchecker"
 # Stock's checker asks the `lean` on the path where its library is.
 export PATH="$STOCK_BIN:$PATH"
+export ELAN_HOME="${ELAN_HOME:-$HOME/.elan}"
 LEAP_HOME="$TMP/home"
 
 pass=0
