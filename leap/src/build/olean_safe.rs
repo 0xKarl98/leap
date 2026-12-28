@@ -194,9 +194,11 @@ impl<'a> SafeOlean<'a> {
         let mut s_path_opt = None;
         let mut p_path_opt = None;
         if load_extra_if_module {
-            let p0 = parse_part(Cow::Borrowed(pool.bufs[0].as_slice()), olean, toolchain, &[])?;
-            let probe = SafeOlean { parts: vec![p0] };
-            let (is_module, _) = probe.module_header(0)?;
+            let is_module = {
+                let p0 = parse_part(Cow::Borrowed(pool.bufs[0].as_slice()), olean, toolchain, &[])?;
+                let probe = SafeOlean { parts: vec![p0] };
+                probe.module_header(0)?.0
+            };
             if is_module {
                 let s_file = super::leanchecker::adjust_olean_level(olean, ".server");
                 if read_regular_file_into(&s_file, &mut pool.bufs[1])? {
