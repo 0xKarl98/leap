@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `leap env lean FILE` and `leap lean FILE` no longer build modules of dependencies that the file doesn't import, when the leap cache doesn't have them. In Clean, which uses two packages that the cache lacks, a first file over Mathlib took 22.7 s for that (#1403).
+
 ## 4.37-0.17, 4.36-0.17
 
 - After an edit, `leap build` no longer loads the whole project into the kernel for a root file that only imports. The kernel checks such a file when something first needs it: a file that imports it, or an executable. That first use takes longer. Imports that clash still fail in the build itself (#987).

@@ -12,6 +12,7 @@
 # - without the image, with the server down: the kernel replays the dependencies' sections, and their modules build
 #   from source;
 # - with a coverage gap, another dependency package built here over the downloaded one, with the server down;
+# - a file that does not import the package of such a gap, whose modules it leaves unbuilt;
 # - `get --full` before a first build, with a coverage gap, and after a get that ended before its marker;
 # - reading a dependency's theorem proof, with the server down, serving corrupt suffixes, under --offline and
 #   --no-cache (no request reaching the server), and up;
@@ -431,6 +432,23 @@ printf 'import Dep2\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
 stop
 leap build Root > "$work/gap.log" 2>&1 || { cat "$work/gap.log" >&2; fail "gap: the build with a coverage gap failed with the server down"; }
 rebuilt "$work/gap.log" "\(Dep\|Base\)"
+
+# 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
+# lean` and `leap lean` check it, and build no module of that package.
+consumer gap-file
+printf '\nrequire dep2 from git "%s" @ "main"\n' "$work/dep2" >> lakefile.lean
+mkdir Root
+printf 'import Dep2\nimport Root.Plain\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
+printf 'import Dep\n\n#check Dep.thm\n' > Root/Plain.lean
+(exec -a lake "$leap" update) > "$work/gap-file-update.log" 2>&1 || { cat "$work/gap-file-update.log" >&2; fail "gap-file: lake update failed"; }
+leap cache get > "$work/gap-file-get-again.log" 2>&1 || { cat "$work/gap-file-get-again.log" >&2; fail "gap-file: leap cache get failed"; }
+stop
+for how in "env lean" lean; do
+  leap $how Root/Plain.lean > "$work/gap-file.log" 2>&1 || { cat "$work/gap-file.log" >&2; fail "gap-file: leap $how failed"; }
+  no_cache_failure "$work/gap-file.log"
+  grep -q "Dep.thm : Dep.val + 1 = 42" "$work/gap-file.log" || { cat "$work/gap-file.log" >&2; fail "gap-file: leap $how printed something else"; }
+  ! grep -qra "Dep2" .lake/leap/build/artifacts "$HOME/.cache/leap/artifacts" || fail "gap-file: leap $how built a module of a package that the file does not import"
+done
 
 # 3b. `get --full` before the first build, with a coverage gap and an unrelated record: the downloaded artifacts
 # complete, no set holds a link of their prefixes, and the build needs the server no more. Under --offline or
