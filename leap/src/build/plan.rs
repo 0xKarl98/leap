@@ -2730,10 +2730,10 @@ fn resolve_from_meta_with_kept(
                 } else if s.exe_inputs {
                     Some((s.pkg_base_name.clone(), s.lib_name.clone()))
                 } else {
-                    find_ws_lib(name).and_then(|li| {
-                        let lib = &meta.libs[li];
-                        lib.has_natives.then(|| (lib.pkg_base_name.clone(), lib.name.clone()))
-                    })
+                    // An executable's root that a library of its package has too: another package's may have one of the name.
+                    let parts = split_lean_name(name);
+                    parsed_libs.iter().find(|l| l.lib.pkg_base_name == s.pkg_base_name && l.is_buildable_module(&parts))
+                        .and_then(|l| l.lib.has_natives.then(|| (l.lib.pkg_base_name.clone(), l.lib.name.clone())))
                 }
             }
             ModRef::Lib(i) => {
@@ -4718,6 +4718,13 @@ mod tests {
         two.exes.push(exe);
         assert!(of(&two, "@dep/+Foo.Sibling").is_none() && of(&two, "@ws/+Foo.Sibling").is_none());
         assert_eq!(of(&two, "@dep/+Dep.Base").unwrap(), [base]);
+        // Its executable takes nothing of that library's native code.
+        two.exes[2].name = "depexe".into();
+        two.libs[0].has_natives = true;
+        match resolve_targets_from_catalog(&two, &["depexe".to_string()], &no_kept, &tmp) {
+            CatalogResolve::Resolved { plan, .. } => assert!(plan.modules.iter().any(|m| m.name == "Foo.Sibling" && m.package.as_deref() == Some("dep")) && plan.natives.is_empty()),
+            _ => panic!("expected depexe resolution"),
+        }
         // Of the workspace's own modules none enters the cache: a dependency's import of one is no reason to ask Lake.
         assert!(of(&two, "@dep/+Dep.Uses").is_some());
         two.root = Some("other".into());
