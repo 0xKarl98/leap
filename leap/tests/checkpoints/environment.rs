@@ -1948,11 +1948,22 @@ fn a_files_commands_see_lakes_environment() {
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     for bin in [&stock, &leap] { let (code, out, err) = run(bin, &["build", "A"]); assert_eq!(code, Some(0), "{out}\n{err}"); }
-    for args in [&["env", "lean", "Env.lean"][..], &["env", "lean", "--run", "Env.lean"], &["env", "lean", "--setup", "setup.json", "Env.lean"]] {
+    for args in [&["env", "lean", "Env.lean"][..], &["env", "lean", "--run", "Env.lean"], &["env", "lean", "--setup", "setup.json", "Env.lean"], &["lean", "Env.lean"]] {
         let theirs = run(&stock, args);
         assert!(theirs.0 == Some(0) && theirs.1.contains("LEAN_PATH=(some ") && theirs.1.contains("/p/.lake/build/lib/lean:"), "{args:?}: {theirs:?}");
         // Again as the first run left the caches.
         for _ in 0..2 { assert_eq!(run(&leap, args), theirs, "{args:?}"); }
+    }
+    // A module that is built on the way to the file sees what it sees in a build, also when its source has changed since.
+    fs::write(dir.join("lakefile.toml"), "name = \"p\"\n[[lean_lib]]\nname = \"A\"\n[[lean_lib]]\nname = \"B\"\n").unwrap();
+    fs::write(dir.join("B.lean"), "import B.Dep\n#eval (dep, 1)\n").unwrap();
+    fs::create_dir(dir.join("B")).unwrap();
+    let dep = |version: u32| fs::write(dir.join("B/Dep.lean"), format!("import Lean\nopen Lean Elab Term\nelab \"seen\" : term => do return toExpr s!\"{{← IO.getEnv \"LEAN_SRC_PATH\"}}\"\n\
+        def dep : String := seen\n-- {version}\n")).unwrap();
+    for (version, args) in [(1, &["lean", "B.lean"][..]), (2, &["env", "lean", "B.lean"]), (2, &["lean", "B.lean"]), (2, &["build", "B"])] {
+        dep(version);
+        let (code, out, err) = run(&leap, args);
+        assert!(code == Some(0) && out.contains("(\"none\", 1)"), "{version} {args:?}: {out}\n{err}");
     }
 }
 

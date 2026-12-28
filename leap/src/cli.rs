@@ -1687,7 +1687,8 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            run_leap_lean(&workspace, workspace_explicit, &[], Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
+            let env = resolve_lake_env(&workspace, &opts);
+            run_leap_lean(&workspace, workspace_explicit, &env, Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
         }
         "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
@@ -3128,7 +3129,7 @@ fn run_standalone_plan_build(
     if let Some(path) = lean_file.and_then(|lf| lf.emit_ilean) {
         build.arg("--emit-ilean").arg(path);
     }
-    if let Some(lf) = lean_file { change_env(&mut build, lf.env); }
+    if let Some(lf) = lean_file { lend_env(&mut build, lf.env); }
     if no_user_cache {
         build.arg("--no-user-cache");
     }
@@ -6306,7 +6307,7 @@ impl Workspace {
             if let Some(path) = scope.lean_file.and_then(|lf| lf.emit_ilean) {
                 build.arg("--emit-ilean").arg(path);
             }
-            if let Some(lf) = scope.lean_file { change_env(&mut build, lf.env); }
+            if let Some(lf) = scope.lean_file { lend_env(&mut build, lf.env); }
             for lib in dynlibs { build.arg("--load-dynlib").arg(lib); }
             if targets.len() > 16 {
                 let targets_file = out.with_extension("targets");
@@ -10158,7 +10159,7 @@ struct LeanFile<'a> {
     emit_ilean: Option<&'a Path>,
     /// `-R DIR`: override root directory for module name calculation.
     root_dir: Option<&'a Path>,
-    /// What `lake env` changes in the environment, which the file's commands see. The build that checks the file makes no other module then.
+    /// What `lake env` or `lake lean` changes in the environment, which the file's commands see.
     env: &'a [(String, Option<String>)],
 }
 
@@ -13366,7 +13367,7 @@ fn script_set(
         None => {
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
             let plan = serde_json::to_value(&plan).expect("a script's plan");
-            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, emit_ilean, &plan, lake_env).inspect_err(|e| e.keep_log(&mut cleanup))?;
+            let built = build_program(&base_set.dir, &work, module, Some(&file), file_name_override, json_file, emit_ilean, lake_env, &plan, &[]).inspect_err(|e| e.keep_log(&mut cleanup))?;
             let msgs = std::fs::read_to_string(work.join("build").join(format!("{module}.messages"))).unwrap_or_default();
             let jmsgs = json_file.and_then(|_| std::fs::read_to_string(work.join("build").join(format!("{module}.messages.json"))).ok());
             (built, msgs, jmsgs)
@@ -13392,8 +13393,7 @@ fn build_program_set(
         "isExported": i.is_exported, "isMeta": i.is_meta})).collect();
     let plan = serde_json::json!({"targets": [], "env": [], "natives": [], "leanVersion": lean_ver, "modules": [{"name": module, "file": file, "package": null, "module": is_module,
         "imports": imports, "settings": [], "precompile": false}]});
-    let env: Vec<(String, Option<String>)> = env.iter().map(|(name, value)| ((*name).to_owned(), Some(value.clone()))).collect();
-    let built = build_program(&base_set.dir, &work, module, None, None, None, None, &plan, &env).inspect_err(|e| e.keep_log(&mut cleanup))?;
+    let built = build_program(&base_set.dir, &work, module, None, None, None, None, &[], &plan, env).inspect_err(|e| e.keep_log(&mut cleanup))?;
     write_program_set(base_set, &work, &built, dir)?;
     Ok(dir.join("set"))
 }
@@ -13408,7 +13408,7 @@ fn write_program_set(base_set: &crate::build::deps::DependencySet, work: &Path, 
 
 /// Build `module`, the one of `plan`, over the set `base` into `work`/build: its artifact. `script` is its source when `lean` runs it.
 #[allow(clippy::too_many_arguments)]
-fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, emit_ilean: Option<&Path>, plan: &serde_json::Value, env: &[(String, Option<String>)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
+fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, file_name_override: Option<&str>, json_messages: Option<&str>, emit_ilean: Option<&Path>, lake_env: &[(String, Option<String>)], plan: &serde_json::Value, env: &[(&str, String)]) -> Result<Vec<(String, crate::artifact::Hash)>, ProgramError> {
     let plan_path = work.join("plan.json");
     std::fs::write(&plan_path, plan.to_string()).map_err(|e| format!("{}: {e}", plan_path.display()))?;
     let out = work.join("build");
@@ -13432,8 +13432,8 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     if let Some(name) = file_name_override { build.arg("--file-name").arg(name); }
     if let Some(name) = json_messages { build.arg("--json-messages").arg(name); }
     if let Some(path) = emit_ilean { build.arg("--emit-ilean").arg(path); }
-    change_env(&mut build, env);
-    build.arg(module).env_remove("LEAP_LEAN_PATH");
+    lend_env(&mut build, lake_env);
+    build.arg(module).envs(env.iter().map(|(k, v)| (k, v))).env_remove("LEAP_LEAN_PATH");
     let log = work.join("build.log");
     let status = quiet_build_with_poll(build.stdin(Stdio::null()), &log, None, false, |_| {})?;
     if !status.success() || !out.join("status.jsonl").is_file() {
@@ -13714,6 +13714,11 @@ fn change_env(cmd: &mut Command, env: &[(String, Option<String>)]) {
             None => cmd.env_remove(name),
         };
     }
+}
+
+/// Let the commands of the target of `build`, and those of no other module, see the changes `env` of the environment.
+fn lend_env(build: &mut Command, env: &[(String, Option<String>)]) {
+    if !env.is_empty() { build.arg("--lean-env").arg(serde_json::to_string(env).expect("the changes of the environment")); }
 }
 
 /// `cmd`, a build of leap's own that this process starts, as a build of its own: without the variables that make a
