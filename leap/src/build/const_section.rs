@@ -57,25 +57,26 @@ fn pack_node(n: &Node, pairs: &mut Vec<Words>) -> Words {
     [WHOLE << 28 | at, n.tag]
 }
 
-/// The node that [`pack_node`] made `words` of, `pair` reading the pair at a place.
+/// The node that [`pack_node`] made `words` of, `pair` reading the pair at a place, or why it has none: the one reading of a node, of
+/// a build's own artifacts as of files nothing is known of.
 #[inline(always)]
-fn unpack_node([head, b]: Words, pair: impl Fn(u32) -> Words) -> Node {
+fn unpack_node<E>([head, b]: Words, pair: impl Fn(u32) -> Result<Words, E>) -> Result<Node, E> {
     let (kind, x) = (head >> 28, head & LOW);
-    match kind {
+    Ok(match kind {
         T_LAM | T_PI => {
-            let [name, ty] = pair(x);
+            let [name, ty] = pair(x)?;
             Node { tag: kind | (name >> 28) << 8, a: name & LOW, b: ty, c: b, d: 0 }
         }
         T_LET => {
-            let ([name, ty], [value, _]) = (pair(x), pair(x + 1));
+            let ([name, ty], [value, _]) = (pair(x)?, pair(x + 1)?);
             Node { tag: kind | (name >> 28) << 8, a: name & LOW, b: ty, c: value, d: b }
         }
         WHOLE => {
-            let ([a, b1], [c, d]) = (pair(x), pair(x + 1));
+            let ([a, b1], [c, d]) = (pair(x)?, pair(x + 1)?);
             Node { tag: b, a, b: b1, c, d }
         }
         _ => Node { tag: kind, a: x, b, c: 0, d: 0 },
-    }
+    })
 }
 
 #[inline]
@@ -1118,16 +1119,24 @@ impl<'a> ConstSection<'a> {
         bytemuck::pod_read_unaligned(&self.bytes[p..p + size_of::<LocalLevel>()])
     }
 
+    /// Where node `id` lies.
+    #[inline]
+    fn node_at(&self, id: u32) -> usize { self.off_nodes + (id as usize) * size_of::<Words>() }
+
+    /// Where pair `pair` of the nodes lies.
+    #[inline]
+    fn pair_at(&self, pair: u32) -> usize {
+        match (pair as usize).checked_sub(self.num_non_proof_pairs) {
+            None => self.off_pairs + (pair as usize) * size_of::<Words>(),
+            Some(of_proofs) => self.off_proof_pairs() + of_proofs * size_of::<Words>(),
+        }
+    }
+
     #[inline]
     fn expr_node(&self, id: u32) -> Node {
         let words = |p: usize| -> Words { bytemuck::pod_read_unaligned(&self.bytes[p..p + size_of::<Words>()]) };
-        unpack_node(words(self.off_nodes + (id as usize) * size_of::<Words>()), |pair| {
-            let pair = pair as usize;
-            words(match pair.checked_sub(self.num_non_proof_pairs) {
-                None => self.off_pairs + pair * size_of::<Words>(),
-                Some(of_proofs) => self.off_proof_pairs() + of_proofs * size_of::<Words>(),
-            })
-        })
+        let Ok(node) = unpack_node(words(self.node_at(id)), |pair| Ok::<_, std::convert::Infallible>(words(self.pair_at(pair))));
+        node
     }
 
     pub(crate) fn decode_name(&self, id: u32, sink: &mut impl InternSink, memo: &mut DecodeMemo) -> Name {
@@ -1880,7 +1889,12 @@ mod tests {
         let mut pairs = Vec::new();
         let packed: Vec<Words> = nodes.iter().map(|n| pack_node(n, &mut pairs)).collect();
         for (n, words) in nodes.iter().zip(packed) {
-            assert_eq!(unpack_node(words, |i| pairs[i as usize]), *n);
+            assert_eq!(unpack_node(words, |i| pairs.get(i as usize).copied().ok_or(())), Ok(*n));
+        }
+        // A pair that is not there is an error, whatever form names it.
+        for kind in [T_LAM, T_PI, T_LET, WHOLE] {
+            assert_eq!(unpack_node([kind << 28 | 7, 0], |i| if i == 7 && matches!(kind, T_LET | WHOLE) { Ok([0, 0]) } else { Err(i) }),
+                Err(if matches!(kind, T_LET | WHOLE) { 8 } else { 7 }));
         }
         // The forms that terms have take two words and a pair at most, but for `let`.
         for (n, len) in [(Node { tag: T_APP, a: 5, b: 6, c: 0, d: 0 }, 0), (Node { tag: T_LAM | 1 << 8, a: 5, b: 6, c: 7, d: 0 }, 1),
