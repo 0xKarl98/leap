@@ -2819,7 +2819,8 @@ impl<'a> Zygote<'a> {
             let Some(digests) = self.published_digests(*j) else { return false };
             edges.push((super::interface::ImportEdge { module: &layout.names[*j], public: flags.contains('p'), all: flags.contains('a'), meta: flags.contains('m') }, digests));
         }
-        let (trace, _) = super::interface::compute_import_and_trans(layout.module[k], edges);
+        // A root of a library with plugins does not wait.
+        let (trace, _) = super::interface::compute_import_and_trans(layout.module[k], edges, []);
         let key = super::user_cache::UserCache::interface_key(&module, layout.module[k], &trace);
         let interface = waiting_interface(&key, self.cache.as_ref().and_then(|c| c.inputs(name)));
         if kept.module != *name || kept.interface.as_ref() != Some(&interface) { return false; }
@@ -6784,16 +6785,17 @@ fn may_wait_again(dir: &Path, module: &str, text: &str) -> bool {
 }
 
 /// The roots that wait for the kernel, where the build may defer them ([`DEFER_ROOTS`]): a module that only imports, that
-/// no module of the workspace imports, and whose artifact nothing in the build needs. The build elaborates it, and
+/// no module of the workspace imports or has as a plugin, whose library has no plugins, and whose artifact nothing in the
+/// build needs. The build elaborates it, and
 /// commits it to no kernel. A build that something needs it for does that, as for any module it lacks.
 fn waiting_roots(layout: &Layout, selected: &[bool], exact_all: bool, exact_required: &[bool]) -> Vec<bool> {
     let n = layout.names.len();
     let mut waiting = vec![false; n];
     let Some(dir) = std::env::var_os(DEFER_ROOTS).filter(|_| !exact_all) else { return waiting };
     let mut imported = vec![false; n];
-    for imports in &layout.imports { for &(j, _) in imports { imported[j] = true; } }
+    for k in 0..n { for j in layout.dependencies(k) { imported[j] = true; } }
     for k in layout.dep_end..n {
-        waiting[k] = selected[k] && !imported[k] && !exact_required[k] && layout.oleans[k].is_none()
+        waiting[k] = selected[k] && !imported[k] && !layout.plugins.contains_key(&k) && !exact_required[k] && layout.oleans[k].is_none()
             && fs::read_to_string(&layout.files[k]).is_ok_and(|text| super::plan::only_imports(&text) && may_wait_again(Path::new(&dir), &layout.names[k], &text));
     }
     waiting

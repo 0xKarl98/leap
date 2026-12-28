@@ -9889,13 +9889,13 @@ fn waiting_row(row: &serde_json::Value) -> crate::build::Waits {
 fn waiting_dir(state: &Path) -> PathBuf { state.join("waiting") }
 
 impl WaitingRoots {
-    /// Those of the modules `missing`, which the cache lacks, that no module of `plan` imports and that Lake warns of
-    /// nothing in, over the dependencies `base`. `keys` are the digest of a module's source and its key in the cache.
+    /// Those of the modules `missing`, which the cache lacks, that no module of `plan` imports or has as a plugin, whose
+    /// library has no plugins and that Lake warns of nothing in, over the dependencies `base`. `keys` are the digest of a module's source and its key in the cache.
     fn new<'a>(state: &Path, plan: &Plan, base: crate::artifact::Hash, workspace: &Path, missing: impl Iterator<Item = &'a crate::build::plan::Module>,
         keys: impl Fn(&crate::build::plan::Module) -> Option<(crate::artifact::Hash, crate::artifact::Hash)>) -> Self {
         let modules: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> = plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
-        let imported: rustc_hash::FxHashSet<&str> = plan.modules.iter().flat_map(|m| m.imports.iter().map(|i| i.module.as_str())).collect();
-        let roots = missing.filter(|m| !imported.contains(m.name.as_str()) && m.warnings.is_empty()).filter_map(|m| {
+        let imported: rustc_hash::FxHashSet<&str> = plan.modules.iter().flat_map(|m| m.dependencies()).collect();
+        let roots = missing.filter(|m| !imported.contains(m.name.as_str()) && m.plugins.is_empty() && m.warnings.is_empty()).filter_map(|m| {
             let (source, key) = keys(m)?;
             let key = *blake3::Hasher::new_derive_key("leap waiting root v2").update(&base).update(&key).update(workspace.as_os_str().as_encoded_bytes()).update(b"\0").update(m.file.as_os_str().as_encoded_bytes()).finalize().as_bytes();
             let (mut left, mut closure) = (vec![m], std::collections::BTreeSet::new());
