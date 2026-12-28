@@ -531,7 +531,7 @@ check "unsafe-prop-instance-accepted" bash -lc '
   python3 - "$j" << "PY"
 import json, sys
 d = json.loads(sys.argv[1])
-assert d["judgement"] == "success", d
+assert d["judgement"] == "accepted", d
 assert d["report"]["kernel_reports"]["Lean default"]["judgement"] == "success", d
 PY
 '
