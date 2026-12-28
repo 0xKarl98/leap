@@ -2048,12 +2048,12 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
     let ran = |bin: &std::path::Path| cases.map(|(args, _)| run(bin, &[&["env", "lean"], args].concat()));
     let built = |bin: &std::path::Path| { let (code, out, err) = run(bin, &["build", "Own"]); assert_eq!(code, Some(0), "{out}\n{err}"); };
     built(&stock);
-    let theirs = ran(&stock);
-    for ((args, error), got) in cases.iter().zip(&theirs) {
+    let expected = ran(&stock);
+    for ((args, error), got) in cases.iter().zip(&expected) {
         assert!(got.0 == Some(if error.is_empty() { 0 } else { 1 }) && format!("{}{}", got.1, got.2).contains(error), "{args:?}: {got:?}");
     }
     for bin in [&leap, &release] {
-        for ((args, _), (ours, theirs)) in cases.iter().zip(ran(bin).iter().zip(&theirs)) { assert_eq!(ours, theirs, "{bin:?} {args:?}"); }
+        for ((args, _), (ours, theirs)) in cases.iter().zip(ran(bin).iter().zip(&expected)) { assert_eq!(ours, theirs, "{bin:?} {args:?}"); }
     }
     // An import by name on a search path that a script's `main` sets, or a command, which another run looks in again.
     let (other, shadow, own) = (root.join("q"), root.join("shadow"), elan.join("toolchains").join(env!("LEAN_ELAN")).join("lib/lean"));
@@ -2114,7 +2114,29 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
         let [theirs, ours] = [&stock, &leap].map(|bin| run_in(&other, bin, &["env", "lean", "Same.lean"]));
         assert_eq!(ours, theirs, "{is_link}");
     }
+    // Without all the files of its data the module is not whole.
+    for extension in ["olean.private", "olean.server"] {
+        fs::remove_file(other.join(".lake/build/lib/lean/Lake/Util/Cli.olean").with_extension(extension)).unwrap();
+        let theirs = run_in(&other, &stock, &["env", "lean", "Same.lean"]);
+        assert!(theirs.0 == Some(1) && theirs.1.contains(&format!("Cli.{extension}': No such file or directory")), "{theirs:?}");
+        assert_eq!(run_in(&other, &leap, &["env", "lean", "Same.lean"]), theirs, "{extension}");
+    }
     fs::remove_dir_all(other.join(".lake/build/lib/lean")).unwrap();
+    // An import that needs only the IR of a module does without its data.
+    let lib = other.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    assert!(Command::new("cp").arg("-as").arg(own.join("Std")).arg(&lib).status().unwrap().success());
+    let basic = lib.join("Std/Data/HashMap/Basic.olean");
+    for (gone, error) in [(&["olean.private"][..], "Basic.olean.private': No such file or directory"), (&["olean.server", "olean"], no_data)] {
+        for extension in gone { fs::remove_file(basic.with_extension(extension)).unwrap(); }
+        for (header, error) in [("module\nmeta import Lean.ConstTrie", ""), ("import Lean.ConstTrie", error)] {
+            fs::write(other.join("Same.lean"), format!("{header}\n#check Nat\n")).unwrap();
+            let theirs = run_in(&other, &stock, &["env", "lean", "Same.lean"]);
+            assert!(theirs.0 == Some(if error.is_empty() { 0 } else { 1 }) && theirs.1.contains(error), "{gone:?} {header}: {theirs:?}");
+            assert_eq!(run_in(&other, &leap, &["env", "lean", "Same.lean"]), theirs, "{gone:?} {header}");
+        }
+    }
+    fs::remove_dir_all(&lib).unwrap();
     // Each root of the toolchain's set is one of Lean's own. leap's meta layer is not.
     let modules = fs::read_to_string(toolchain_set().join("modules.txt")).unwrap();
     let mut roots = std::collections::BTreeMap::new();
@@ -2131,7 +2153,7 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
     }
     // Over leap's builds after stock's.
     built(&leap);
-    for ((args, _), (ours, theirs)) in cases.iter().zip(ran(&leap).iter().zip(&theirs)) { assert_eq!(ours, theirs, "{args:?}"); }
+    for ((args, _), (ours, theirs)) in cases.iter().zip(ran(&leap).iter().zip(&expected)) { assert_eq!(ours, theirs, "{args:?}"); }
 }
 
 /// What a file or script imports is the builds that are there, leap's and stock's side by side, whatever the sources are by now. No
