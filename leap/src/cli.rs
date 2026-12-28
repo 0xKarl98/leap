@@ -2866,6 +2866,7 @@ fn file_module(name: &str, file: &Path, is_module: bool, imports: Vec<crate::bui
         cli_defines: Vec::new(),
         raw_lean: false,
         by_src_owner: false,
+        plugins: Vec::new(),
         native: None,
     }
 }
@@ -17392,6 +17393,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mut plan = super::Plan {
@@ -17494,6 +17496,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         super::write_kept_dependencies(&path, &[&dep]);
@@ -17582,6 +17585,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |name: &str, id: u8, path_dependent: bool| (
@@ -17820,6 +17824,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let lake_settings = r#"[{"name":"weak.maxHeartbeats","value":20000,"frontend":true}]"#;
@@ -17949,6 +17954,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let target_mod = crate::build::plan::Module {
@@ -17975,6 +17981,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let all = [&dep_mod, &target_mod];
@@ -18023,6 +18030,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let plan = crate::build::plan::Plan {
@@ -18102,6 +18110,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let strict_settings = r#"[{"name":"maxHeartbeats","value":20000,"frontend":true},{"name":"warningAsError","value":true,"frontend":true}]"#;
@@ -18253,6 +18262,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let plan = super::Plan {
@@ -18537,6 +18547,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: true,
+            plugins: Vec::new(),
             native: None,
         };
         let mut plan = super::Plan {
@@ -18652,6 +18663,7 @@ package dep
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 by_src_owner,
+                plugins: Vec::new(),
                 native: None,
             }],
             env: Vec::new(),
@@ -18851,6 +18863,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let m_a = mk_mod("Ws.A", &[]);
@@ -18953,6 +18966,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
 
@@ -19373,6 +19387,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |artifact: crate::artifact::Hash, stand_in: Option<bool>| crate::build::user_cache::Entry {
@@ -19564,6 +19579,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |artifact: crate::artifact::Hash| crate::build::user_cache::Entry {
@@ -19823,6 +19839,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mut plan = super::Plan {
@@ -19906,6 +19923,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |artifact: crate::artifact::Hash, stand_in: Option<bool>, messages: &str| {
@@ -20041,6 +20059,7 @@ package dep
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 by_src_owner: false,
+                plugins: Vec::new(),
                 native: None,
             }],
             env: Vec::new(),
@@ -20279,6 +20298,7 @@ package dep
             raw_lean: false,
             precompile: false,
             by_src_owner: true,
+            plugins: Vec::new(),
             native: None,
         };
         let mut planned: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> = Default::default();
@@ -20414,6 +20434,7 @@ package dep
                 raw_lean: false,
                 precompile: false,
                 by_src_owner: true,
+                plugins: Vec::new(),
                 native: None,
             }
         };
@@ -20649,6 +20670,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let plan = super::Plan {

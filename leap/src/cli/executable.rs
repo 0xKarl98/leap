@@ -1796,6 +1796,7 @@ mod tests {
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let plan = Plan {

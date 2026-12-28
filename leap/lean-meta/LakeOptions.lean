@@ -694,7 +694,7 @@ unsafe def pkgConfig (installPath out lakefile optsJson : String) : IO Unit := d
   IO.FS.writeFile tmp (pkgConfigJ pkg lakeOpts).compress
   IO.FS.rename tmp (System.FilePath.mk out)
 
-def seedModJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
+def seedModJ (ws : Workspace) (frontend : OptionDecls) (mod : Lake.Module) : Json :=
   Json.mkObj [
     ("name", toJson mod.name),
     ("file", toJson mod.leanFile.toString),
@@ -713,6 +713,7 @@ def seedModJ (frontend : OptionDecls) (mod : Lake.Module) : Json :=
     ("allowNonModules", toJson mod.allowNonModules),
     ("requiresModuleSystem", toJson mod.requiresModuleSystem),
     ("hasNatives", toJson (hasNatives mod.lib)),
+    ("plugins", pluginsJ ws mod.lib),
     -- An executable's root is of a library of the executable's name.
     ("exeInputs", toJson (mod.pkg.leanExes.any (·.name == mod.lib.name) && hasModuleInputs mod.lib)),
     ("native", libNativeSpecJ mod.lib)
@@ -1200,11 +1201,11 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
     for mod in mods do
       unless seenSeeds.contains mod.name do
         seenSeeds := seenSeeds.insert mod.name
-        seeds := seeds.push (seedModJ frontend mod)
+        seeds := seeds.push (seedModJ ws frontend mod)
   for mod in rootMods do
     unless seenSeeds.contains mod.name do
       seenSeeds := seenSeeds.insert mod.name
-      seeds := seeds.push (seedModJ frontend mod)
+      seeds := seeds.push (seedModJ ws frontend mod)
   -- Emit libraries and executables in exact `Workspace.findModule?`/`findTargetModule?` search order:
   -- packages forward, each package's libs/exes reversed.
   let mut optsByPkg : NameMap (NameMap String) := NameMap.empty.insert ws.root.baseName {}
@@ -1261,7 +1262,7 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
         ("name", toJson exe.name),
         ("file", toJson exe.file.toString),
         ("rootSrcStem", toJson (exe.root.srcPath "").toString),
-        ("root", seedModJ frontend exe.root),
+        ("root", seedModJ ws frontend exe.root),
         ("link", exeLinkSpecJ exe)
       ]
   let env := ws.augmentedEnvVars.map fun (name, value) => Json.arr #[toJson name, toJson value]
