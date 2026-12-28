@@ -2010,9 +2010,10 @@ fn lean_misses_its_own_modules_as_an_import_needs_them() {
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);
     let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
-    let release = root.join("release/bin/leap-elab");
+    let release = root.join("release/bin/leap");
     fs::create_dir_all(release.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_leap-elab"), &release).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_leap-elab"), release.with_file_name("leap-elab")).unwrap();
+    std::os::unix::fs::symlink("leap-elab", &release).unwrap();
     fs::create_dir_all(root.join("release/elan/toolchains").join(env!("LEAN_ELAN"))).unwrap();
     std::os::unix::fs::symlink(toolchain_set(), root.join("release/toolchain")).unwrap();
     let dir = root.join("p");
