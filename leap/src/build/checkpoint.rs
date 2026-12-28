@@ -1205,7 +1205,7 @@ impl Stripe {
     pub(super) fn install_checked(&self, cx: &mut Cx, layout: &Layout, k: usize, row: &Value, held: &mut Held, verify: Verify<'_>, cache_store: Option<&Path>, defer_kernel: bool, warm_zygote: bool, allow_repack: bool) -> (Install, Option<crate::artifact::Hash>) {
         let m = &layout.names[k];
         assert_eq!(row["module"], m.as_str(), "checkpoint at build index {k}");
-        let imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
+        let imports = || layout.dependencies(k).filter(|&j| j >= layout.deps);
         if row.get("artifact").is_none() || !imports().all(|j| held.present[j]) { return (Install::Left, None); }
         let Some(repacked) = self.restore_with_repack(cx, k, m, row, verify, cache_store, defer_kernel, warm_zygote, allow_repack) else { return (Install::Stale, None); };
         (Self::finish_install(cx, layout, k, m, row, held), repacked)
@@ -1215,7 +1215,7 @@ impl Stripe {
     pub(super) fn install_prefetched(&self, cx: &mut Cx, layout: &Layout, k: usize, row: &Value, hash: &crate::artifact::Hash, prefetched: PrefetchedArtifact, held: &mut Held, from_user_cache: bool, defer_kernel: bool, warm_zygote: bool, allow_repack: bool) -> (Install, Option<crate::artifact::Hash>) {
         let m = &layout.names[k];
         assert_eq!(row["module"], m.as_str(), "checkpoint at build index {k}");
-        let imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
+        let imports = || layout.dependencies(k).filter(|&j| j >= layout.deps);
         if !imports().all(|j| held.present[j]) { return (Install::Left, None); }
         let warmup = RestoreWarmup::for_install(warm_zygote, from_user_cache, row);
         let Some(repacked) = self.restore_prefetched(cx, k, m, hash, prefetched, from_user_cache, defer_kernel, warmup, allow_repack) else { return (Install::Stale, None); };
@@ -1234,7 +1234,7 @@ impl Stripe {
     pub(super) fn upgrade_repack_settled(&self, cx: &mut Cx, layout: &Layout, k: usize, row: &Value, mapped_mod: u32, prefetched: PrefetchedArtifact, held: &mut Held, warm_zygote: bool) -> Install {
         let m = &layout.names[k];
         assert_eq!(row["module"], m.as_str(), "checkpoint at build index {k}");
-        let imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
+        let imports = || layout.dependencies(k).filter(|&j| j >= layout.deps);
         if !imports().all(|j| held.present[j]) { return Install::Left; }
         let [ingest, kernel, rest] = finish_elaborator_restore(cx, m, mapped_mod, prefetched, warm_zygote);
         let [n, i, kn, r] = self.restores.get();
@@ -1244,7 +1244,7 @@ impl Stripe {
 
     fn finish_install(cx: &mut Cx, layout: &Layout, k: usize, m: &str, row: &Value, held: &mut Held) -> Install {
         held.present[k] = true;
-        held.on_stand_ins[k] = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins[j]) || row["onStandIns"] == true || row["standIn"] == true
+        held.on_stand_ins[k] = layout.dependencies(k).any(|j| held.on_stand_ins[j]) || row["onStandIns"] == true || row["standIn"] == true
             || row["olean"] == true;
         held.stand_in[k] = row["standIn"] == true || row["olean"] == true;
         if let Some(reference) = &mut cx.reference { reference.drop_module(m, layout.stock[k]); }
@@ -2873,8 +2873,8 @@ impl<'a> Zygote<'a> {
                 while let Some(k) = queue.pop_front() {
                     let mut imp_info: Vec<(usize, Option<crate::artifact::Hash>, Option<super::interface::ModuleDigests>, bool)> =
                         Vec::with_capacity(self.layout.imports[k].len());
-                    for i in 0..self.layout.imports[k].len() {
-                        let j = self.layout.imports[k][i].0;
+                    let layout = self.layout;
+                    for j in layout.dependencies(k) {
                         if let Some(&art) = tentative_art.get(&j) {
                             let md = tentative_digests.get(&j).copied();
                             let iface = tentative_iface.get(&j).copied().unwrap_or(false);
@@ -2917,7 +2917,16 @@ impl<'a> Zygote<'a> {
                             },
                             dep_md,
                         ))
-                    }).collect::<Option<Vec<_>>>().map(|edges| super::interface::compute_import_and_trans(layout.module[k], edges));
+                    }).collect::<Option<Vec<_>>>().and_then(|mut edges| {
+                        let (trace, trans) = super::interface::compute_import_and_trans(layout.module[k], edges.iter().cloned());
+                        let Some(plugins) = layout.plugins.get(&k) else { return Some((trace, trans)) };
+                        // All of a plugin is in what the module is built with, and none of it in what an importer sees.
+                        for &j in plugins {
+                            let dep_md = imp_info.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, _, md, _)| md)?;
+                            edges.push((super::interface::ImportEdge { module: &layout.names[j], public: false, all: true, meta: true }, dep_md));
+                        }
+                        Some((super::interface::compute_import_and_trans(layout.module[k], edges).0, trans))
+                    });
                     let exact = if dep_iface {
                         None
                     } else {
@@ -2980,7 +2989,7 @@ impl<'a> Zygote<'a> {
                 let mut invalidated: rustc_hash::FxHashSet<usize> = Default::default();
                 let mut valid_hits: Vec<(usize, PrecomputedHit)> = Vec::with_capacity(candidates.len());
                 for ((k, _, from_iface, iface_key, digests), entry_opt) in candidates.into_iter().zip(validated) {
-                    let dep_invalid = self.layout.imports[k].iter().any(|&(j, _)| invalidated.contains(&j));
+                    let dep_invalid = self.layout.dependencies(k).any(|j| invalidated.contains(&j));
                     if dep_invalid || entry_opt.is_none() {
                         invalidated.insert(k);
                     } else {
@@ -2993,7 +3002,7 @@ impl<'a> Zygote<'a> {
                 self.publish_hit_batch(valid_hits);
                 let mut deferred_misses: Vec<usize> = Vec::new();
                 for k in misses {
-                    if self.layout.imports[k].iter().any(|&(j, _)| invalidated.contains(&j)) {
+                    if self.layout.dependencies(k).any(|j| invalidated.contains(&j)) {
                         deferred_misses.push(k);
                     } else {
                         changed = true;
@@ -5805,7 +5814,7 @@ impl Watch {
 impl Lane {
     fn new(stripe: &Stripe, layout: &Layout, selected: &[bool], held: &[bool]) -> Self {
         let n = layout.names.len();
-        let imports: Vec<Vec<usize>> = layout.imports.iter().map(|is| is.iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps).collect()).collect();
+        let imports: Vec<Vec<usize>> = (0..layout.names.len()).map(|k| layout.dependencies(k).filter(|&j| j >= layout.deps).collect()).collect();
         let mut importers = vec![Vec::new(); n];
         for k in layout.deps..n {
             if selected[k] { for &j in &imports[k] { importers[j].push(k); } }
@@ -7159,7 +7168,7 @@ mod tests {
     #[test]
     fn replay_keeps_import_digests_and_only_visible_partial_axioms() {
         use crate::kernel::worker::{Component, SectionAt};
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             deps: 0, dep_end: 0,
             names: ["Public", "Private", "Client", "Other"].map(String::from).to_vec(),
             imports: vec![vec![], vec![], vec![(1, "a"), (0, "")], vec![]],
@@ -7194,7 +7203,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let stripe = Stripe::lane(dir.clone(), 0, 2);
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             deps: 1,
             dep_end: 3,
             names: ["Base", "DepA", "DepB", "WsA", "WsB"].map(String::from).to_vec(),
@@ -7504,7 +7513,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let stripe = Stripe::lane(dir.clone(), 0, 1);
         let n = 3;
-        let layout = Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![Vec::new(); n], stock: vec![usize::MAX; n],
+        let layout = Layout { plugins: Default::default(), names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![Vec::new(); n], stock: vec![usize::MAX; n],
             files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n] };
         let mut lane = Lane::new(&stripe, &layout, &[true; 3], &[false; 3]);
         lane.publish(&stripe, 1, &serde_json::json!({"module": "M1"}));
@@ -7528,7 +7537,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let n = 4;
-        let layout = Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![vec![], vec![(0, "")], vec![(1, "")], vec![(2, "")]],
+        let layout = Layout { plugins: Default::default(), names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![vec![], vec![(0, "")], vec![(1, "")], vec![(2, "")]],
             stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0,
             unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], dep_end: 0 };
         let row = |m: &str| serde_json::json!({"module": m});
@@ -7622,7 +7631,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("leap-withdraw-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let n = 2;
-        let layout = Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![Vec::new(), vec![(0, "")]],
+        let layout = Layout { plugins: Default::default(), names: (0..n).map(|k| format!("M{k}")).collect(), imports: vec![Vec::new(), vec![(0, "")]],
             stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n], module: vec![false; n], deps: 0,
             unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n], dep_end: 0 };
         let builder = Stripe::lane(dir.clone(), 0, 2);
@@ -7658,7 +7667,7 @@ mod tests {
             vec![],
         ];
         let n = names.len();
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             names: names.clone(),
             imports,
             stock: vec![usize::MAX; n],
@@ -7841,7 +7850,7 @@ mod tests {
             vec![(4, "")],
         ];
         let n = names.len();
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             names,
             imports,
             stock: vec![usize::MAX; n],
@@ -7894,7 +7903,7 @@ mod tests {
     fn a_baseline_spares_the_modules_no_unpublished_module_sees_privately() {
         let layout = |module: &[bool], imports: &[&[(usize, &'static str)]]| {
             let n = module.len();
-            Layout { names: (0..n).map(|k| format!("M{k}")).collect(), imports: imports.iter().map(|is| is.to_vec()).collect(), stock: vec![usize::MAX; n],
+            Layout { plugins: Default::default(), names: (0..n).map(|k| format!("M{k}")).collect(), imports: imports.iter().map(|is| is.to_vec()).collect(), stock: vec![usize::MAX; n],
                 files: vec![PathBuf::new(); n], module: module.to_vec(), deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(),
                 sourceless: vec![false; n], oleans: vec![None; n] }
         };
@@ -7960,7 +7969,7 @@ mod tests {
         let b = write("B", &[("F", false)], &[("F", f_0)], digests(3, 3));
         let resolve = |names: &[&str], imports: Vec<Vec<(usize, &'static str)>>, hits: Vec<Option<Option<PrecomputedHit>>>| {
             let n = names.len();
-            let layout = Layout { names: names.iter().map(|m| m.to_string()).collect(), imports, stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n],
+            let layout = Layout { plugins: Default::default(), names: names.iter().map(|m| m.to_string()).collect(), imports, stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n],
                 module: vec![true; n], deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n] };
             resolve_kernel_baseline_with(&layout, &vec![true; n], &ci, &hits, false, vec![false; n])
         };
@@ -8031,7 +8040,7 @@ mod tests {
             vec![(3, "p")],
         ];
         let n = names.len();
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             names: names.clone(),
             imports,
             stock: vec![usize::MAX; n],
@@ -8292,7 +8301,7 @@ mod tests {
         names.push("SiblingTarget".into());
         imports.push(vec![(2 + n_shared - 1, "")]);
         let n = names.len();
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             deps: 2,
             dep_end: 2,
             names,
@@ -8407,7 +8416,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let n = 2;
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             names: (0..n).map(|k| format!("M{k}")).collect(),
             imports: vec![Vec::new(), vec![(0, "")]],
             stock: vec![usize::MAX; n],
@@ -9089,7 +9098,7 @@ mod stand_in_validation_tests {
         let art_b = mk_art(b"art-b");
         let art_c = mk_art(b"art-c");
 
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             deps: 0,
             dep_end: 0,
             names: ["A", "B", "C"].map(String::from).to_vec(),
@@ -9211,7 +9220,7 @@ mod stand_in_validation_tests {
         let art_b_on_si = mk_art("B", crate::artifact::Origin::Built, b"b-on-si");
         let art_b_on_src = mk_art("B", crate::artifact::Origin::Built, b"b-on-src");
 
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             deps: 0,
             dep_end: 0,
             names: ["A", "B"].map(String::from).to_vec(),
@@ -9302,7 +9311,7 @@ mod stand_in_validation_tests {
         fs::create_dir_all(&store).unwrap();
         let stripe = Stripe::lane(ckpts.clone(), 0, 1);
 
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             deps: 0,
             dep_end: 0,
             names: ["A", "B", "F", "G", "Z", "MixedAbsent", "W", "MixedWithdrawn"].map(String::from).to_vec(),
@@ -9635,7 +9644,7 @@ mod stand_in_validation_tests {
             vec![(0, ""), (1, "")],
             vec![(0, ""), (1, ""), (2, "")],
         ];
-        let layout = Layout {
+        let layout = Layout { plugins: Default::default(),
             names: names.clone(),
             imports,
             stock: vec![usize::MAX; 4],

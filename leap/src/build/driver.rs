@@ -515,7 +515,7 @@ fn build_with(
         && selected_build_count == 1
         && (full_deps..layout.names.len())
             .find(|&k| selected[k])
-            .is_some_and(|k| layout.imports[k].iter().all(|&(j, _)| j < layout.deps));
+            .is_some_and(|k| layout.dependencies(k).all(|j| j < layout.deps));
     // The bundled working set also applies to a program split off its toolchain above.
     let mut started_list = super::startup_files::prefetch(inputs, &set, &base, selected_build_count);
     if check_only
@@ -524,7 +524,7 @@ fn build_with(
         && !started_list.is_capture()
         && let Some(cache_ref) = cache.as_ref()
         && let Some(k) = (full_deps..layout.names.len()).find(|&k| selected[k])
-        && layout.imports[k].iter().all(|&(j, _)| j < layout.deps)
+        && layout.dependencies(k).all(|j| j < layout.deps)
     {
         let m = &layout.names[k];
         let module_key = module_cache_key(
@@ -668,7 +668,7 @@ fn build_with(
         } else {
             let mut imported = vec![false; full_deps];
             for &k in &order {
-                for &(j, _) in &layout.imports[k] {
+                for j in layout.dependencies(k) {
                     if j < full_deps { imported[j] = true; }
                 }
             }
@@ -679,7 +679,7 @@ fn build_with(
         let mut seen = vec![false; full_deps];
         let mut out = Vec::new();
         for &k in &order {
-            for &(j, _) in &layout.imports[k] {
+            for j in layout.dependencies(k) {
                 if j < full_deps && !std::mem::replace(&mut seen[j], true) {
                     out.push(layout.names[j].clone());
                 }
@@ -1502,9 +1502,9 @@ fn build_with(
     while let Some(k) = match (&stripe, &mut lane) { (Some(stripe), Some(lane)) => lane.next(stripe), _ => sequential.next() } {
         let batch_has_more = lane_batch_len > 1 && lane_batch_done + 1 < lane_batch_len;
         let m = &layout.names[k];
-        let project_imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
+        let project_imports = || layout.dependencies(k).filter(|&j| j >= layout.deps);
         let blocker = project_imports().find(|&j| !held.present[j]);
-        let upstream = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins[j]);
+        let upstream = layout.dependencies(k).any(|j| held.on_stand_ins[j]);
         let failure = recovery.failure(m);
         // A module of another lane's: its checkpoint, waited for. A lane the zygote forked waits for none: the zygote forks
         // it only once the imports of its module are published, so a missing one would never come.
@@ -1606,7 +1606,7 @@ fn build_with(
                 && cx.reference.is_none()
                 && super::executable::slot(m).is_none()
                 && only.iter().any(|t| t == m)
-                && !(full_deps..layout.names.len()).any(|j| j != k && layout.imports[j].iter().any(|&(imp, _)| imp == k));
+                && !(full_deps..layout.names.len()).any(|j| j != k && layout.dependencies(j).any(|d| d == k));
             let check_only_hit = if module_check_only
                 && let (Some(cache), Some(key)) = (mod_cache, &key)
             {
@@ -4190,8 +4190,8 @@ pub(super) fn module_cache_key(
 pub(super) fn cache_key(layout: &Layout, module: &crate::artifact::Hash, set_hashes: &[crate::artifact::Hash], k: usize,
     mut artifact: impl FnMut(usize) -> Option<crate::artifact::Hash>) -> Option<crate::artifact::Hash>
 {
-    let imports: Vec<crate::artifact::Hash> = layout.imports[k].iter()
-        .map(|&(j, _)| if j < layout.deps { Some(set_hashes[j]) } else { artifact(j) }).collect::<Option<_>>()?;
+    let imports: Vec<crate::artifact::Hash> = layout.dependencies(k)
+        .map(|j| if j < layout.deps { Some(set_hashes[j]) } else { artifact(j) }).collect::<Option<_>>()?;
     Some(super::user_cache::UserCache::key(module, &imports))
 }
 

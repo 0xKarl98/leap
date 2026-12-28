@@ -501,7 +501,7 @@ fn build_session_layout(
     module_flags.push(is_module);
     sourceless.push(false);
 
-    Ok(Layout {
+    Ok(Layout { plugins: Default::default(),
         names,
         imports,
         stock,
@@ -1031,7 +1031,7 @@ impl Drop for WorkDir {
 fn base_layout(base: &DependencySet) -> Layout {
     let names: Vec<String> = base.names().map(String::from).collect();
     let deps = names.len();
-    Layout {
+    Layout { plugins: Default::default(),
         imports: base.imports(),
         stock: vec![usize::MAX; deps],
         files: vec![PathBuf::new(); deps],
