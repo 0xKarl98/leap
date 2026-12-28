@@ -11,6 +11,7 @@
 
 use lean_rt::verified::Toolchain;
 use num_bigint::BigUint;
+use std::borrow::Cow;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -24,14 +25,20 @@ const STRING_TAG: u8 = 249;
 const MPZ_TAG: u8 = 250;
 const THUNK_TAG: u8 = 251;
 
-struct SafePart {
-    bytes: Vec<u8>,
+/// Reusable per-thread byte buffers to avoid repeated heap allocations when scanning thousands of `.olean` files.
+#[derive(Default)]
+pub(super) struct OleanBufPool {
+    bufs: [Vec<u8>; 3],
+}
+
+struct SafePart<'a> {
+    bytes: Cow<'a, [u8]>,
     base: usize,
     data_end: usize,
     root: usize,
 }
 
-impl SafePart {
+impl<'a> SafePart<'a> {
     #[inline(always)]
     fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -54,8 +61,8 @@ pub(super) enum Val {
     Heap(ObjRef),
 }
 
-pub(super) struct SafeOlean {
-    parts: Vec<SafePart>,
+pub(super) struct SafeOlean<'a> {
+    parts: Vec<SafePart<'a>>,
 }
 
 #[inline(always)]
@@ -87,23 +94,37 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_regular_file_into(path: &Path, buf: &mut Vec<u8>) -> Result<bool, String> {
     use std::os::unix::fs::OpenOptionsExt;
+    buf.clear();
     let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(buf))
+    let sz = meta.len() as usize;
+    if buf.capacity() < sz {
+        buf.reserve(sz - buf.len());
+    }
+    f.read_to_end(buf).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
 }
 
-fn parse_part(bytes: Vec<u8>, path: &Path, toolchain: &Toolchain<'_>, earlier: &[SafePart]) -> Result<SafePart, String> {
+fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let mut buf = Vec::new();
+    if read_regular_file_into(path, &mut buf)? { Ok(Some(buf)) } else { Ok(None) }
+}
+
+fn parse_part<'a>(
+    bytes: Cow<'a, [u8]>,
+    path: &Path,
+    toolchain: &Toolchain<'_>,
+    earlier: &[SafePart<'a>],
+) -> Result<SafePart<'a>, String> {
     let at = |what: String| format!("{}: {what}", path.display());
     let len = bytes.len();
     if len < DATA_OFFSET + 16 || len % 8 != 0 {
@@ -156,17 +177,59 @@ fn parse_part(bytes: Vec<u8>, path: &Path, toolchain: &Toolchain<'_>, earlier: &
     Ok(SafePart { bytes, base, data_end, root })
 }
 
-impl SafeOlean {
-    /// Read `olean` into an owned immutable buffer, plus `.server`/`.private` when `load_extra_if_module`
-    /// is true and part 0 has `is_module = true`. Copying into private buffers avoids any TOCTOU if
-    /// another process modifies an `.olean` file on disk between validation and replay.
-    pub(super) fn open_lazy_parts(
+impl<'a> SafeOlean<'a> {
+    /// Read `olean` into reusable per-thread scratch buffers, plus `.server`/`.private` when
+    /// `load_extra_if_module` is true and part 0 has `is_module = true`. Copying into private buffers
+    /// isolates a single open's snapshot from concurrent on-disk edits during decode without repeated
+    /// heap allocations across large discovery / index-scan passes.
+    pub(super) fn open_with_pool<'p>(
         olean: &Path,
         load_extra_if_module: bool,
         toolchain: &Toolchain<'_>,
-    ) -> Result<SafeOlean, String> {
+        pool: &'p mut OleanBufPool,
+    ) -> Result<SafeOlean<'p>, String> {
+        if !read_regular_file_into(olean, &mut pool.bufs[0])? {
+            return Err(format!("{}: file not found", olean.display()));
+        }
+        let mut s_path_opt = None;
+        let mut p_path_opt = None;
+        if load_extra_if_module {
+            let p0 = parse_part(Cow::Borrowed(pool.bufs[0].as_slice()), olean, toolchain, &[])?;
+            let probe = SafeOlean { parts: vec![p0] };
+            let (is_module, _) = probe.module_header(0)?;
+            if is_module {
+                let s_file = super::leanchecker::adjust_olean_level(olean, ".server");
+                if read_regular_file_into(&s_file, &mut pool.bufs[1])? {
+                    let p_file = super::leanchecker::adjust_olean_level(olean, ".private");
+                    if read_regular_file_into(&p_file, &mut pool.bufs[2])? {
+                        p_path_opt = Some(p_file);
+                    }
+                    s_path_opt = Some(s_file);
+                }
+            }
+        }
+        let [b0, b1, b2] = &pool.bufs;
+        let mut parts: Vec<SafePart<'p>> = Vec::with_capacity(3);
+        parts.push(parse_part(Cow::Borrowed(b0.as_slice()), olean, toolchain, &parts)?);
+        if let Some(ref sf) = s_path_opt {
+            parts.push(parse_part(Cow::Borrowed(b1.as_slice()), sf, toolchain, &parts)?);
+        }
+        if let Some(ref pf) = p_path_opt {
+            parts.push(parse_part(Cow::Borrowed(b2.as_slice()), pf, toolchain, &parts)?);
+        }
+        Ok(SafeOlean { parts })
+    }
+
+    /// Read `olean` into owned immutable buffers, plus `.server`/`.private` when `load_extra_if_module`
+    /// is true and part 0 has `is_module = true`. Copying into private buffers isolates this open's
+    /// snapshot from concurrent on-disk edits while the cached image is held across cone passes.
+    pub(super) fn open_owned(
+        olean: &Path,
+        load_extra_if_module: bool,
+        toolchain: &Toolchain<'_>,
+    ) -> Result<SafeOlean<'static>, String> {
         let b0 = read_regular_file(olean)?.ok_or_else(|| format!("{}: file not found", olean.display()))?;
-        let p0 = parse_part(b0, olean, toolchain, &[])?;
+        let p0 = parse_part(Cow::Owned(b0), olean, toolchain, &[])?;
         let mut olean_img = SafeOlean { parts: Vec::with_capacity(3) };
         olean_img.parts.push(p0);
         if load_extra_if_module {
@@ -174,11 +237,11 @@ impl SafeOlean {
             if is_module {
                 let s_file = super::leanchecker::adjust_olean_level(olean, ".server");
                 if let Some(b1) = read_regular_file(&s_file)? {
-                    let p1 = parse_part(b1, &s_file, toolchain, &olean_img.parts)?;
+                    let p1 = parse_part(Cow::Owned(b1), &s_file, toolchain, &olean_img.parts)?;
                     olean_img.parts.push(p1);
                     let p_file = super::leanchecker::adjust_olean_level(olean, ".private");
                     if let Some(b2) = read_regular_file(&p_file)? {
-                        let p2 = parse_part(b2, &p_file, toolchain, &olean_img.parts)?;
+                        let p2 = parse_part(Cow::Owned(b2), &p_file, toolchain, &olean_img.parts)?;
                         olean_img.parts.push(p2);
                     }
                 }

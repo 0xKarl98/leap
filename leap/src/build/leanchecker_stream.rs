@@ -13,8 +13,7 @@
 //!   hard failure in the parent.
 
 use super::const_section::{ConstSection, RawConstKind};
-use super::module_data::ModuleData as LeapModuleData;
-use super::olean_safe::{ObjRef, SafeOlean, Val};
+use super::olean_safe::{ObjRef, OleanBufPool, SafeOlean, Val};
 use super::plan::Import as PlanImport;
 use crate::artifact::{Artifact, Hash, Section as ArtifactSection};
 use crate::env::Hints;
@@ -498,10 +497,11 @@ fn read_module_meta(
     source: &ChildModSource,
     all_parts: bool,
     scan_index: bool,
+    olean_pool: &mut OleanBufPool,
 ) -> Result<(bool, Vec<PlanImport>, Option<Vec<ImportedConstEntry>>), String> {
     match source {
         ChildModSource::Olean(olean) => {
-            let olean_img = SafeOlean::open_lazy_parts(olean, all_parts || scan_index, &STOCK_TOOLCHAIN)?;
+            let olean_img = SafeOlean::open_with_pool(olean, all_parts || scan_index, &STOCK_TOOLCHAIN, olean_pool)?;
             let n = olean_img.num_parts();
             let (mut is_module, imp0) =
                 olean_img.module_header(0).map_err(|e| format!("{module} part 0: {e}"))?;
@@ -828,8 +828,8 @@ fn decode_oleap_mod_direct(
     Ok(DecodedMod { consts, arena, unexposed_defs })
 }
 
-struct ModOleanDecoder<'a, 'b> {
-    img: &'b SafeOlean,
+struct ModOleanDecoder<'a, 'b, 'o> {
+    img: &'b SafeOlean<'o>,
     arena: &'a mut ModArena,
     name_memo: FxHashMap<u64, u32>,
     level_memo: FxHashMap<u64, u32>,
@@ -837,8 +837,8 @@ struct ModOleanDecoder<'a, 'b> {
     skip_thm_proofs: bool,
 }
 
-impl<'a, 'b> ModOleanDecoder<'a, 'b> {
-    fn new(img: &'b SafeOlean, arena: &'a mut ModArena, skip_thm_proofs: bool) -> Self {
+impl<'a, 'b, 'o> ModOleanDecoder<'a, 'b, 'o> {
+    fn new(img: &'b SafeOlean<'o>, arena: &'a mut ModArena, skip_thm_proofs: bool) -> Self {
         Self {
             img,
             arena,
@@ -1363,11 +1363,12 @@ fn decode_module_child(
     module: &str,
     source: &ChildModSource,
     skip_thm_proofs: bool,
+    olean_pool: &mut OleanBufPool,
 ) -> Result<DecodedMod, String> {
     match source {
         ChildModSource::Oleap { path, hash } => decode_oleap_mod_direct(module, path, hash, skip_thm_proofs),
         ChildModSource::Olean(olean) => {
-            let img = SafeOlean::open_lazy_parts(olean, true, &STOCK_TOOLCHAIN)?;
+            let img = SafeOlean::open_with_pool(olean, true, &STOCK_TOOLCHAIN, olean_pool)?;
             let n = img.num_parts();
             let mut part_consts = Vec::with_capacity(n);
             let mut is_module = false;
@@ -1496,6 +1497,7 @@ fn child_discover_topo(
             let resolver_mx = &resolver_mx;
             let target_set = &target_set;
             s.spawn(move || {
+                let mut olean_pool = OleanBufPool::default();
                 loop {
                 let task = {
                     let mut g = state.lock().unwrap();
@@ -1515,7 +1517,7 @@ fn child_discover_topo(
                     }
                 };
                 let (name, src, scan) = task;
-                let res = read_module_meta(&name, &src, all_parts, scan);
+                let res = read_module_meta(&name, &src, all_parts, scan, &mut olean_pool);
                 match res {
                     Ok((is_module, imports, pre_idx)) => {
                         // Identify newly discovered imports under `state`, resolve their paths under `resolver_mx`.
@@ -2244,7 +2246,7 @@ fn name_key_from_oleap(
 }
 
 fn name_key_from_safe_olean(
-    img: &SafeOlean,
+    img: &SafeOlean<'_>,
     val: Val,
     cache: &mut FxHashMap<u64, NameKey>,
 ) -> Result<NameKey, String> {
@@ -2305,7 +2307,7 @@ fn scan_oleap_index_from_art(module: &str, art: &Artifact) -> Result<Vec<Importe
 
 fn scan_olean_index_from_safe(
     module: &str,
-    img: &SafeOlean,
+    img: &SafeOlean<'_>,
     last: usize,
 ) -> Result<Vec<ImportedConstEntry>, String> {
     let (_, cs) = img.module_constants(last).map_err(|e| format!("{module} part {last}: {e}"))?;
@@ -2399,6 +2401,7 @@ fn scan_olean_index_from_safe(
 fn scan_import_index_child(
     module: &str,
     src: &ChildModSource,
+    olean_pool: &mut OleanBufPool,
 ) -> Result<Vec<ImportedConstEntry>, String> {
     match src {
         ChildModSource::Oleap { path, hash } => {
@@ -2406,7 +2409,7 @@ fn scan_import_index_child(
             scan_oleap_index_from_art(module, &art)
         }
         ChildModSource::Olean(olean) => {
-            let img = SafeOlean::open_lazy_parts(olean, true, &STOCK_TOOLCHAIN)?;
+            let img = SafeOlean::open_with_pool(olean, true, &STOCK_TOOLCHAIN, olean_pool)?;
             scan_olean_index_from_safe(module, &img, img.num_parts() - 1)
         }
     }
@@ -2661,15 +2664,19 @@ impl<'a> OleapSubsetDecoder<'a> {
 
 enum CachedMod {
     Oleap(Artifact),
-    Olean(SafeOlean),
+    Olean(SafeOlean<'static>),
 }
 
 const MAX_OPEN_MOD_CACHE: usize = 1024;
+/// Bound cached `.oleap` `Artifact` handles (each keeps an open `std::fs::File`) well below Linux's
+/// default soft `RLIMIT_NOFILE = 1024` so large `.oleap` runs never hit `EMFILE`.
+const MAX_CACHED_OLEAP_FDS: usize = 256;
 const MAX_CACHED_OLEAN_BYTES: usize = 128 << 20;
 
 #[derive(Default)]
 struct OpenModCache {
     map: FxHashMap<u32, Arc<CachedMod>>,
+    oleap_count: usize,
     olean_bytes: usize,
 }
 
@@ -2689,29 +2696,34 @@ fn open_cached_mod(
             }
         }
     }
-    let (opened, add_bytes) = match src {
+    let (opened, is_oleap, add_bytes) = match src {
         ChildModSource::Oleap { path, hash } => {
             let mut art = open_regular_artifact(module, path, hash)?;
             if need_full_proof && art.is_partial() {
                 art = super::partial::whole_artifact(art)
                     .map_err(|e| format!("{module}: complete partial artifact: {e}"))?;
             }
-            (Arc::new(CachedMod::Oleap(art)), 0usize)
+            (Arc::new(CachedMod::Oleap(art)), true, 0usize)
         }
         ChildModSource::Olean(olean) => {
-            let img = SafeOlean::open_lazy_parts(olean, true, &STOCK_TOOLCHAIN)?;
+            let img = SafeOlean::open_owned(olean, true, &STOCK_TOOLCHAIN)?;
             let sz = img.byte_len();
-            (Arc::new(CachedMod::Olean(img)), sz)
+            (Arc::new(CachedMod::Olean(img)), false, sz)
         }
     };
     let mut g = cache.lock().unwrap();
-    if g.map.contains_key(&m)
-        || (g.map.len() < MAX_OPEN_MOD_CACHE && g.olean_bytes.saturating_add(add_bytes) <= MAX_CACHED_OLEAN_BYTES)
-    {
-        if !g.map.contains_key(&m) {
-            g.olean_bytes = g.olean_bytes.saturating_add(add_bytes);
-        }
+    if g.map.contains_key(&m) {
         g.map.insert(m, Arc::clone(&opened));
+    } else if g.map.len() < MAX_OPEN_MOD_CACHE {
+        if is_oleap {
+            if g.oleap_count < MAX_CACHED_OLEAP_FDS {
+                g.oleap_count += 1;
+                g.map.insert(m, Arc::clone(&opened));
+            }
+        } else if g.olean_bytes.saturating_add(add_bytes) <= MAX_CACHED_OLEAN_BYTES {
+            g.olean_bytes = g.olean_bytes.saturating_add(add_bytes);
+            g.map.insert(m, Arc::clone(&opened));
+        }
     }
     Ok(opened)
 }
@@ -2802,7 +2814,7 @@ fn collect_oleap_refs_direct(
 
 fn collect_olean_refs_direct(
     module: &str,
-    img: &SafeOlean,
+    img: &SafeOlean<'_>,
     wanted_cis: &[u32],
     skip_thm_proofs: bool,
     full_proof_cis: Option<&FxHashSet<u32>>,
@@ -3178,7 +3190,7 @@ fn decode_subset_child(
             }
             CachedMod::Oleap(art)
         }
-        ChildModSource::Olean(olean) => CachedMod::Olean(SafeOlean::open_lazy_parts(olean, true, &STOCK_TOOLCHAIN)?),
+        ChildModSource::Olean(olean) => CachedMod::Olean(SafeOlean::open_owned(olean, true, &STOCK_TOOLCHAIN)?),
     };
     decode_subset_child_from_opened(module, &opened, wanted_cis, skip_thm_proofs, full_proof_cis)
 }
@@ -3290,6 +3302,7 @@ fn run_decode_child_cone<W: Write>(
                 let import_entries = &import_entries;
                 let first_err = &first_err;
                 s.spawn(move || {
+                    let mut olean_pool = OleanBufPool::default();
                     loop {
                     if first_err.lock().unwrap().is_some() {
                         break;
@@ -3301,7 +3314,7 @@ fn run_decode_child_cone<W: Write>(
                     if t < target_indices.len() {
                         let i = target_indices[t];
                         let node = &topo[i];
-                        match decode_module_child(&node.name, &node.source, false) {
+                        match decode_module_child(&node.name, &node.source, false, &mut olean_pool) {
                             Ok(dm) => {
                                 decoded_targets.lock().unwrap().insert(i, dm);
                             }
@@ -3316,7 +3329,7 @@ fn run_decode_child_cone<W: Write>(
                     } else {
                         let i = import_indices[t - target_indices.len()];
                         let node = &topo[i];
-                        match scan_import_index_child(&node.name, &node.source) {
+                        match scan_import_index_child(&node.name, &node.source, &mut olean_pool) {
                             Ok(entries) => {
                                 import_entries.lock().unwrap().push((i, entries));
                             }
@@ -3613,9 +3626,10 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
     if skip_import_proofs && n_imports > 0 {
         run_decode_child_cone(writer, &mut topo, true, n_threads)?;
     } else if n <= 2 {
+        let mut olean_pool = OleanBufPool::default();
         for (i, node) in topo.iter().enumerate() {
             let skip_proofs = skip_import_proofs && !node.is_target;
-            let dm = decode_module_child(&node.name, &node.source, skip_proofs)?;
+            let dm = decode_module_child(&node.name, &node.source, skip_proofs, &mut olean_pool)?;
             writer.write_module(i as u32, &dm).map_err(|e| format!("child pipe write: {e}"))?;
         }
     } else {
@@ -3634,6 +3648,7 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
                 let cancelled = &cancelled;
                 let topo_ref = &topo;
                 s.spawn(move || {
+                    let mut olean_pool = OleanBufPool::default();
                     loop {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
@@ -3652,7 +3667,7 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
                     }
                     let node = &topo_ref[i];
                     let skip_proofs = skip_import_proofs && !node.is_target;
-                    let res = decode_module_child(&node.name, &node.source, skip_proofs);
+                    let res = decode_module_child(&node.name, &node.source, skip_proofs, &mut olean_pool);
                     if tx.send((i, res)).is_err() {
                         break;
                     }
@@ -6109,11 +6124,11 @@ pub(super) fn run_isolated_check(
 }
 
 /// Parallel sharding for multi-target default-mode runs (e.g. `leanchecker Init`, `leanchecker Std`,
-/// or multi-module `module`-system projects): distributes sorted targets round-robin across
-/// `n_workers` independent isolated decoder+kernel pairs so heavy namespaces balance evenly while
-/// shared base imports are only replayed `n_workers` times. Every target module is checked in full
-/// in exactly one shard; non-owned imports use cone-pruning with imported theorem proofs omitted
-/// (matching stock).
+/// or multi-module `module`-system projects): partitions sorted targets into `n_workers` contiguous
+/// equal-weight slices across independent isolated decoder+kernel pairs so namespace locality keeps
+/// each shard's import cone small while proof-checking work stays balanced. Every target module is
+/// checked in full in exactly one shard; non-owned imports use cone-pruning with imported theorem
+/// proofs omitted (matching stock).
 fn run_isolated_check_sharded(
     req: &DecodeRequest,
     verbose: bool,
@@ -6135,6 +6150,7 @@ fn run_isolated_check_sharded(
     // min-max binary search over proof artifact sizes (`.olean.private` when present, else `.olean`
     // or `.oleap`). Keeping targets contiguous by name preserves namespace locality so each shard
     // replays a much smaller import cone while balancing proof checking work across workers.
+    // Reading the set index here is purely a scheduling hint; each child validates the set index itself.
     let oleap_map = req
         .oleap_set_dir
         .as_deref()
@@ -6159,17 +6175,17 @@ fn run_isolated_check_sharded(
         .collect();
 
     let mut lo = weighted.iter().map(|(_, w)| *w).max().unwrap_or(1);
-    let mut hi: u64 = weighted.iter().map(|(_, w)| *w).sum::<u64>().max(lo);
+    let mut hi: u64 = weighted.iter().fold(0u64, |acc, (_, w)| acc.saturating_add(*w)).max(lo);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let mut cnt = 1usize;
         let mut cur = 0u64;
         for &(_, w) in &weighted {
-            if cur + w > mid {
+            if cur.saturating_add(w) > mid {
                 cnt += 1;
                 cur = w;
             } else {
-                cur += w;
+                cur = cur.saturating_add(w);
             }
         }
         if cnt <= n_workers {
@@ -6182,12 +6198,12 @@ fn run_isolated_check_sharded(
     let mut buckets: Vec<Vec<String>> = vec![Vec::new()];
     let mut cur_w = 0u64;
     for (m, w) in weighted {
-        if !buckets.last().unwrap().is_empty() && cur_w + w > lo && buckets.len() < n_workers {
+        if !buckets.last().unwrap().is_empty() && cur_w.saturating_add(w) > lo && buckets.len() < n_workers {
             buckets.push(Vec::new());
             cur_w = 0;
         }
         buckets.last_mut().unwrap().push(m);
-        cur_w += w;
+        cur_w = cur_w.saturating_add(w);
     }
     buckets.retain(|b| !b.is_empty());
     let num_chunks = buckets.len();
@@ -6884,21 +6900,141 @@ mod tests {
         }
     }
 
-    /// Synthesize a minimal valid single-part `.olean` image with zero imports and zero constants,
-    /// matching `SafeOlean`'s exact header, alignment, DAG-order, and trailer checks.
-    fn make_minimal_olean(is_module: bool) -> Vec<u8> {
-        const BASE: u64 = 0x1000_0000;
+    /// Build a minimal valid `.olean` file containing one `ConstantInfo.axiomInfo` constant
+    /// named `const_name` whose type is `Expr.const(ref_name, [])`, matching `SafeOlean`'s exact
+    /// header, alignment, DAG-order, and trailer checks.
+    fn make_single_axiom_olean(const_name: &str, ref_name: &str, is_module: bool) -> Vec<u8> {
         const HEADER: usize = 88;
         const DATA_OFFSET: usize = HEADER + 8;
-        // Layout inside data region (starts at DATA_OFFSET):
-        //   +0..+8:   root ptr -> ModuleData at offset DATA_OFFSET + 32
-        //   +8..+32:  empty Array (24 bytes: header 8 + size 8 + cap 8)
-        //   +32..+104: ModuleData ctor (72 bytes: header 8 + 7 obj ptrs 56 + 1 scalar byte + 7 pad)
-        let arr_off: usize = DATA_OFFSET + 8;
-        let root_off: usize = DATA_OFFSET + 32;
-        let data_size: usize = 104;
-        let total = DATA_OFFSET + data_size + 8;
-        let mut buf = vec![0u8; total];
+        const BASE: u64 = 0x1000_0000;
+        const SCALAR_ZERO: u64 = 1; // tagged scalar 0 (Name.anonymous / List.nil)
+
+        let mut data: Vec<u8> = vec![0u8; 8]; // slot for root pointer at DATA_OFFSET
+        let push_align = |buf: &mut Vec<u8>| {
+            while buf.len() % 8 != 0 {
+                buf.push(0);
+            }
+        };
+        let ptr_of = |off_in_data: usize| -> u64 { BASE + (DATA_OFFSET + off_in_data) as u64 };
+        let push_string = |buf: &mut Vec<u8>, s: &str| -> u64 {
+            push_align(buf);
+            let off = buf.len();
+            let n = s.len() + 1;
+            let cap = (n + 7) & !7;
+            buf.resize(off + 32 + cap, 0);
+            buf[off + 7] = 249; // STRING_TAG
+            buf[off + 8..off + 16].copy_from_slice(&(n as u64).to_le_bytes());
+            buf[off + 16..off + 24].copy_from_slice(&(cap as u64).to_le_bytes());
+            buf[off + 24..off + 32].copy_from_slice(&(s.chars().count() as u64).to_le_bytes());
+            buf[off + 32..off + 32 + s.len()].copy_from_slice(s.as_bytes());
+            ptr_of(off)
+        };
+        let push_name_str = |buf: &mut Vec<u8>, s_ptr: u64| -> u64 {
+            push_align(buf);
+            let off = buf.len();
+            buf.resize(off + 32, 0);
+            buf[off + 4..off + 6].copy_from_slice(&32u16.to_le_bytes());
+            buf[off + 6] = 2; // objs
+            buf[off + 7] = 1; // Name.str
+            buf[off + 8..off + 16].copy_from_slice(&SCALAR_ZERO.to_le_bytes());
+            buf[off + 16..off + 24].copy_from_slice(&s_ptr.to_le_bytes());
+            ptr_of(off)
+        };
+
+        // Empty array (24 bytes)
+        let empty_arr_off = data.len();
+        data.resize(empty_arr_off + 24, 0);
+        data[empty_arr_off + 7] = 246; // ARRAY_TAG
+        let empty_arr_ptr = ptr_of(empty_arr_off);
+
+        let const_str_ptr = push_string(&mut data, const_name);
+        let const_name_ptr = push_name_str(&mut data, const_str_ptr);
+        let ref_str_ptr = push_string(&mut data, ref_name);
+        let ref_name_ptr = push_name_str(&mut data, ref_str_ptr);
+
+        // Expr.const(ref_name, []): tag=4, objs=2, cs_sz=32
+        let expr_off = data.len();
+        data.resize(expr_off + 32, 0);
+        data[expr_off + 4..expr_off + 6].copy_from_slice(&32u16.to_le_bytes());
+        data[expr_off + 6] = 2;
+        data[expr_off + 7] = 4;
+        data[expr_off + 8..expr_off + 16].copy_from_slice(&ref_name_ptr.to_le_bytes());
+        data[expr_off + 16..expr_off + 24].copy_from_slice(&SCALAR_ZERO.to_le_bytes());
+        let expr_ptr = ptr_of(expr_off);
+
+        // ConstantVal(const_name, [], expr): tag=0, objs=3, cs_sz=32
+        let cv_off = data.len();
+        data.resize(cv_off + 32, 0);
+        data[cv_off + 4..cv_off + 6].copy_from_slice(&32u16.to_le_bytes());
+        data[cv_off + 6] = 3;
+        data[cv_off + 7] = 0;
+        data[cv_off + 8..cv_off + 16].copy_from_slice(&const_name_ptr.to_le_bytes());
+        data[cv_off + 16..cv_off + 24].copy_from_slice(&SCALAR_ZERO.to_le_bytes());
+        data[cv_off + 24..cv_off + 32].copy_from_slice(&expr_ptr.to_le_bytes());
+        let cv_ptr = ptr_of(cv_off);
+
+        // AxiomVal(cv, isUnsafe=false): tag=0, objs=1, cs_sz=17 (padded to 24)
+        let ax_off = data.len();
+        data.resize(ax_off + 24, 0);
+        data[ax_off + 4..ax_off + 6].copy_from_slice(&17u16.to_le_bytes());
+        data[ax_off + 6] = 1;
+        data[ax_off + 7] = 0;
+        data[ax_off + 8..ax_off + 16].copy_from_slice(&cv_ptr.to_le_bytes());
+        let ax_ptr = ptr_of(ax_off);
+
+        // ConstantInfo.axiomInfo(ax): tag=0, objs=1, cs_sz=16
+        let ci_off = data.len();
+        data.resize(ci_off + 16, 0);
+        data[ci_off + 4..ci_off + 6].copy_from_slice(&16u16.to_le_bytes());
+        data[ci_off + 6] = 1;
+        data[ci_off + 7] = 0;
+        data[ci_off + 8..ci_off + 16].copy_from_slice(&ax_ptr.to_le_bytes());
+        let ci_ptr = ptr_of(ci_off);
+
+        // Array[const_name] and Array[const_info] (32 bytes each)
+        let names_arr_off = data.len();
+        data.resize(names_arr_off + 32, 0);
+        data[names_arr_off + 7] = 246;
+        data[names_arr_off + 8..names_arr_off + 16].copy_from_slice(&1u64.to_le_bytes());
+        data[names_arr_off + 16..names_arr_off + 24].copy_from_slice(&1u64.to_le_bytes());
+        data[names_arr_off + 24..names_arr_off + 32].copy_from_slice(&const_name_ptr.to_le_bytes());
+        let names_arr_ptr = ptr_of(names_arr_off);
+
+        let consts_arr_off = data.len();
+        data.resize(consts_arr_off + 32, 0);
+        data[consts_arr_off + 7] = 246;
+        data[consts_arr_off + 8..consts_arr_off + 16].copy_from_slice(&1u64.to_le_bytes());
+        data[consts_arr_off + 16..consts_arr_off + 24].copy_from_slice(&1u64.to_le_bytes());
+        data[consts_arr_off + 24..consts_arr_off + 32].copy_from_slice(&ci_ptr.to_le_bytes());
+        let consts_arr_ptr = ptr_of(consts_arr_off);
+
+        // ModuleData: tag=0, objs=7, cs_sz=72
+        let root_off = data.len();
+        data.resize(root_off + 72, 0);
+        data[root_off + 4..root_off + 6].copy_from_slice(&72u16.to_le_bytes());
+        data[root_off + 6] = 7;
+        data[root_off + 7] = 0;
+        let fields = [
+            empty_arr_ptr,
+            names_arr_ptr,
+            consts_arr_ptr,
+            empty_arr_ptr,
+            empty_arr_ptr,
+            empty_arr_ptr,
+            empty_arr_ptr,
+        ];
+        for (f, ptr) in fields.into_iter().enumerate() {
+            let p = root_off + 8 + f * 8;
+            data[p..p + 8].copy_from_slice(&ptr.to_le_bytes());
+        }
+        data[root_off + 8 + 7 * 8] = u8::from(is_module);
+
+        // Root pointer at data[0..8]
+        let root_ptr = ptr_of(root_off);
+        data[0..8].copy_from_slice(&root_ptr.to_le_bytes());
+
+        let data_size = data.len();
+        let mut buf = vec![0u8; DATA_OFFSET + data_size + 8];
         buf[0..5].copy_from_slice(b"olean");
         buf[5] = 4; // VERSION
         buf[6] = 1; // GMP
@@ -6907,22 +7043,23 @@ mod tests {
         buf[40..80].copy_from_slice(STOCK_TOOLCHAIN.githash.as_bytes());
         buf[80..88].copy_from_slice(&BASE.to_le_bytes());
         buf[HEADER..DATA_OFFSET].copy_from_slice(&(data_size as u64).to_le_bytes());
-        // Root pointer
-        buf[DATA_OFFSET..DATA_OFFSET + 8].copy_from_slice(&(BASE + root_off as u64).to_le_bytes());
-        // Empty Array at arr_off: rc=0, cs_sz=0, other=0, tag=246 (ARRAY_TAG), size=0, cap=0
-        buf[arr_off + 7] = 246;
-        // ModuleData at root_off: rc=0, cs_sz=72, objs=7, tag=0
-        buf[root_off + 4..root_off + 6].copy_from_slice(&72u16.to_le_bytes());
-        buf[root_off + 6] = 7;
-        buf[root_off + 7] = 0;
-        let arr_ptr = (BASE + arr_off as u64).to_le_bytes();
-        for f in 0..7 {
-            let p = root_off + 8 + f * 8;
-            buf[p..p + 8].copy_from_slice(&arr_ptr);
-        }
-        buf[root_off + 8 + 7 * 8] = u8::from(is_module);
+        buf[DATA_OFFSET..DATA_OFFSET + data_size].copy_from_slice(&data);
         // Trailer (num_closures=0, num_libs=0) is already zeroed.
         buf
+    }
+
+    fn name_str_of(arena: &ModArena, id: u32) -> String {
+        match &arena.names[id as usize] {
+            ModName::Anon => String::new(),
+            ModName::Str(pre, s) => {
+                let p = name_str_of(arena, *pre);
+                if p.is_empty() { s.to_string() } else { format!("{p}.{s}") }
+            }
+            ModName::Num(pre, n) => {
+                let p = name_str_of(arena, *pre);
+                if p.is_empty() { n.to_string() } else { format!("{p}.{n}") }
+            }
+        }
     }
 
     #[test]
@@ -6934,34 +7071,40 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let olean = tmp.join("Snap.olean");
-        std::fs::write(&olean, make_minimal_olean(false)).unwrap();
+        std::fs::write(&olean, make_single_axiom_olean("AxiomA", "RefA", false)).unwrap();
 
         let src = ChildModSource::Olean(olean.clone());
         let cache = Mutex::new(OpenModCache::default());
+
+        // Step 4 opens the file into the cache and walks constant 0.
+        let mut refs = Vec::new();
+        collect_refs_subset_child(0, "Snap", &src, &[0], true, None, &cache, &mut refs).unwrap();
+        assert_eq!(refs, vec![name_key_from_str("RefA")]);
+
+        // Replace the on-disk file with a DIFFERENT valid `.olean` between Step 4 and Step 5.
+        std::fs::write(&olean, make_single_axiom_olean("AxiomB", "RefB", false)).unwrap();
+
+        // Cached Step 5 decodes the exact owned snapshot from Step 4 ("AxiomA"), not "AxiomB".
         let opened = open_cached_mod(0, "Snap", &src, false, &cache).unwrap();
-
-        // Corrupt the on-disk `.olean` file after loading into the owned copy.
-        std::fs::write(&olean, b"corrupted-after-open").unwrap();
-
-        // Cached snapshot still sees the exact original unmutated image.
-        let again = open_cached_mod(0, "Snap", &src, false, &cache).unwrap();
-        let CachedMod::Olean(ref img) = *again else { panic!("expected SafeOlean") };
-        let (is_mod, cs) = img.module_constants(0).unwrap();
-        assert!(!is_mod);
-        assert_eq!(img.array_len(cs).unwrap(), 0);
+        let dm = decode_subset_child_from_opened("Snap", &opened, &[0], true, None).unwrap();
+        assert_eq!(dm.consts.len(), 1);
+        assert_eq!(name_str_of(&dm.arena, dm.consts[0].name), "AxiomA");
         drop(opened);
-        drop(again);
 
-        // An uncached Step 5 open (after cache eviction / fresh open) sees the corruption and rejects it.
+        // Replace on disk with garbage: cached snapshot still holds "AxiomA", while an uncached open rejects it.
+        std::fs::write(&olean, b"corrupted-after-open").unwrap();
+        let still_cached = open_cached_mod(0, "Snap", &src, false, &cache).unwrap();
+        let dm2 = decode_subset_child_from_opened("Snap", &still_cached, &[0], true, None).unwrap();
+        assert_eq!(name_str_of(&dm2.arena, dm2.consts[0].name), "AxiomA");
         assert!(
-            SafeOlean::open_lazy_parts(&olean, true, &STOCK_TOOLCHAIN).is_err(),
+            SafeOlean::open_owned(&olean, true, &STOCK_TOOLCHAIN).is_err(),
             "uncached open must reject on-disk corruption"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn cone_step5_rejects_on_disk_mutation_between_bfs_and_final_decode() {
+    fn cone_step5_revalidates_on_disk_mutation_between_bfs_and_final_decode() {
         let tmp = std::env::temp_dir().join(format!(
             "leap-cone-toctou-{}-{}",
             std::process::id(),
@@ -6969,18 +7112,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let olean = tmp.join("Mut.olean");
-        std::fs::write(&olean, make_minimal_olean(false)).unwrap();
+        std::fs::write(&olean, make_single_axiom_olean("MutA", "DepA", false)).unwrap();
 
-        // Run Step 4 BFS ref walk on the valid file with a full (0-remaining) cache so Step 5 re-reads.
+        // Full (0-remaining) cache forces Step 5 to re-read from disk after Step 4 runs on constant 0.
         let src = ChildModSource::Olean(olean.clone());
-        let full_cache = Mutex::new(OpenModCache { map: FxHashMap::default(), olean_bytes: MAX_CACHED_OLEAN_BYTES });
+        let full_cache = Mutex::new(OpenModCache {
+            map: FxHashMap::default(),
+            oleap_count: 0,
+            olean_bytes: MAX_CACHED_OLEAN_BYTES,
+        });
         let mut refs = Vec::new();
-        collect_refs_subset_child(0, "Mut", &src, &[], true, None, &full_cache, &mut refs).unwrap();
+        collect_refs_subset_child(0, "Mut", &src, &[0], true, None, &full_cache, &mut refs).unwrap();
+        assert_eq!(refs, vec![name_key_from_str("DepA")], "Step 4 must actually read and walk constant 0");
 
-        // Mutate the file on disk between Step 4 and Step 5.
+        // Case 1: Replace on disk with a different valid `.olean` between Step 4 and Step 5.
+        // Step 5 re-opens, validates, and decodes the replacement ("MutB") rather than trusting Step 4.
+        std::fs::write(&olean, make_single_axiom_olean("MutB", "DepB", false)).unwrap();
+        let opened_b = open_cached_mod(0, "Mut", &src, false, &full_cache).unwrap();
+        let dm_b = decode_subset_child_from_opened("Mut", &opened_b, &[0], true, None).unwrap();
+        assert_eq!(dm_b.consts.len(), 1);
+        assert_eq!(name_str_of(&dm_b.arena, dm_b.consts[0].name), "MutB");
+
+        // Case 2: Replace on disk with corrupted bytes between Step 4 and Step 5.
+        // Step 5 re-opens and rejects the tampered file.
         std::fs::write(&olean, b"tampered-between-passes").unwrap();
-
-        // Step 5 re-opens and rejects the tampered file instead of trusting Step 4.
         assert!(
             open_cached_mod(0, "Mut", &src, false, &full_cache).is_err(),
             "Step 5 must reject file mutated on disk after Step 4"
