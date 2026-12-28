@@ -211,3 +211,30 @@ def myNestedCat.parenthesizer : CategoryParenthesizer := fun _ => do
     setTraceState old
     return decide (n > 0)
   IO.println s!"format_trace={hasTrace}"
+
+-- Deferred message logged inside `open ... in` and formatted after `in` pops (`#guard_msgs`), plus nested
+-- `open ... in` and `withEnv` after a forwarded `open` command.
+namespace ScopedTokenEscape2
+  scoped notation "myScopedPpTok2" => Nat.zero
+end ScopedTokenEscape2
+
+/-- info: «myScopedPpTok» -/
+#guard_msgs in
+open ScopedTokenEscape in
+#eval show Elab.Command.CommandElabM Unit from do
+  logInfo (MessageData.ofSyntax (mkIdent `myScopedPpTok))
+
+open ScopedTokenEscape in
+open ScopedTokenEscape2 in
+#eval show MetaM Unit from do
+  let f1 ← PrettyPrinter.ppTerm (⟨mkIdent `myScopedPpTok⟩ : TSyntax `term)
+  let f2 ← PrettyPrinter.ppTerm (⟨mkIdent `myScopedPpTok2⟩ : TSyntax `term)
+  IO.println s!"nested_open_in={f1.pretty}|{f2.pretty}"
+
+#eval show Elab.Command.CommandElabM Unit from do
+  let saved ← getEnv
+  let idStx : TSyntax `term := ⟨mkIdent `myScopedPpTok2⟩
+  Elab.Command.elabCommand (← `(command| open ScopedTokenEscape2))
+  let curOut ← Elab.Command.liftCoreM <| PrettyPrinter.ppTerm idStx
+  let savedOut ← Elab.Command.liftCoreM <| withEnv saved (PrettyPrinter.ppTerm idStx)
+  IO.println s!"fwd_open_saved|cur={curOut.pretty}|saved={savedOut.pretty}"
