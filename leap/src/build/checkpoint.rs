@@ -828,7 +828,7 @@ fn install_prefetched_artifact_timed(
     } else {
         let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: kernel_offset as u64, len: kernel_len as u64, hash: kernel_hash };
         let modules = meta.modules.as_ref().expect("the build's modules");
-        let native = cx.artifacts.native(k, modules);
+        let native = if is_zygote && defer_kernel { cx.artifacts.source(k, modules) } else { cx.artifacts.native(k, modules) };
         if is_zygote && defer_kernel {
             meta.kernel_deferred.push_back((native.index, at.clone(), from_user_cache));
         } else {
@@ -1070,7 +1070,7 @@ fn install_repack_only_artifact(
     } else {
         let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: kernel_offset as u64, len: kernel_len as u64, hash: kernel_hash };
         let modules = meta.modules.as_ref().expect("the build's modules");
-        let native = cx.artifacts.native(k, modules);
+        let native = if defer_kernel { cx.artifacts.source(k, modules) } else { cx.artifacts.native(k, modules) };
         if defer_kernel {
             meta.kernel_deferred.push_back((native.index, at.clone(), from_user_cache));
         } else {
@@ -1328,9 +1328,16 @@ pub(super) struct CacheInputs<'a> {
     pub(super) set_hashes: &'a [crate::artifact::Hash],
     pub(super) set_digests: &'a [super::interface::ModuleDigests],
     pub(super) settings: &'a super::driver::Settings,
-    pub(super) native_keys: &'a std::collections::HashMap<String, String>,
+    pub(super) native_keys: &'a std::collections::HashMap<String, super::plan::NativeKey>,
     pub(super) leap_only: bool,
     pub(super) preferred_stand_ins: &'a rustc_hash::FxHashMap<String, crate::artifact::Hash>,
+}
+
+impl<'a> CacheInputs<'a> {
+    /// What module `m`'s own library takes besides its modules ([`super::plan::NativeKey::inputs`]).
+    fn inputs(&self, m: &str) -> Option<&'a str> {
+        self.native_keys.get(m)?.inputs.as_deref()
+    }
 }
 
 pub(super) struct Zygote<'a> {
@@ -1436,6 +1443,9 @@ pub(super) struct Zygote<'a> {
     /// Per-module downward-closed mask of modules that must end the build with exact (non-`ifaceHit`) manifests
     /// (all selected targets under `LEAP_EXACT_SET=1`, or executable target closures under `LEAP_EXACT_TARGETS`).
     exact_required: Vec<bool>,
+    /// The modules whose kernel sections nothing in the build needs so far: only modules that wait import them
+    /// ([`waiting_roots`]). Their sections wait in `kernel_deferred`.
+    unneeded: Vec<bool>,
     /// Per-module kernel-equivalent baseline artifact substitutes (`V_0` for exact-hit `V_1`) used only for
     /// restoring into the zygote/kernel when all downstream unpublished modules are `module` files without
     /// `import all`, keeping `status.jsonl` at `V_1`.
@@ -1827,7 +1837,7 @@ impl<'a> Zygote<'a> {
             let keys = super::par::map(&to_key, |&k| {
                 let c = cache.as_ref().expect("the user's cache");
                 let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
-                let native_key = c.native_keys.get(&layout.names[k]).map(String::as_str);
+                let native_key = c.native_keys.get(&layout.names[k]).map(|n| n.key.as_str());
                 let key = super::driver::module_cache_key(layout, &c.base, k, settings, native_key);
                 (key, c.cache.has_module(&key))
             });
@@ -1850,6 +1860,7 @@ impl<'a> Zygote<'a> {
             }
         }
         let (exact_all, exact_required) = exact_required_mask(layout, selected);
+        cx.artifacts.waiting = waiting_roots(layout, selected, exact_all, &exact_required);
         let last_frozen_replayed = cx.e.m.kernel_replayed.len();
         Zygote { cx, layout, stripe, lane, held, settled: vec![false; n], repack_settled: vec![None; n], trace, kernels: 0, root: lanes.root.clone(), restages: 0,
             simp_restages: 0, last_simp_file: None, inst_restages: 0, last_inst_file: None, installed_count: 0,
@@ -1865,7 +1876,7 @@ impl<'a> Zygote<'a> {
             exact_all, exact_required,
             baseline_overrides, baseline_consistent,
             in_flight_repacks: Default::default(), active_lanes: 0, last_frozen_replayed, repack_stats: (0, 0, 0, 0), renewed: 0, not_renewed: Default::default(), compared_imports: Default::default(),
-            deferred_multi_lane_warm: None,
+            deferred_multi_lane_warm: None, unneeded: vec![false; n],
             published_on_stand_ins: vec![None; n] }
     }
 
@@ -1995,17 +2006,18 @@ impl<'a> Zygote<'a> {
         if self.lane.imports[only_k].iter().any(|&j| j >= self.layout.deps && !self.held.present[j]) {
             return None;
         }
-        self.flush_deferred_workspace_kernel();
+        // This process builds it with the kernel it has: nothing waits.
+        self.commit_waiting(only_k);
         Some(only_k)
     }
 
-    /// Collect the closed topological prefix of published workspace modules needed by at least one unpublished
-    /// or repack-required selected module, in ascending build index order.
+    /// Collect the closed topological prefix of published workspace modules that the kernel needs for at least one
+    /// unpublished or repack-required selected module, in ascending build index order. A root that waits needs none.
     fn cached_workspace_prefix(&mut self) -> Vec<(usize, crate::artifact::Hash, bool)> {
         let n = self.layout.names.len();
         let mut needed = vec![false; n];
         for d in (self.layout.deps..n).rev() {
-            let to_build = !self.lane.is_published(d)
+            let to_build = !self.lane.is_published(d) && !self.cx.artifacts.waiting[d]
                 || (self.exact_required[d] && self.lane.is_published(d) && self.iface_hit[d]);
             if self.lane.selected[d] && (needed[d] || to_build) {
                 for &j in &self.lane.imports[d] {
@@ -2409,6 +2421,11 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.kernel_replayed.push((native.index, at.clone(), from_user_cache));
             self.cx.e.m.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at, from_user_cache));
         }
+        // The sections that wait stay sources: a program's import takes them, and a kernel that starts again.
+        for (index, at, from_user_cache) in self.cx.e.m.kernel_deferred.iter().cloned().collect::<Vec<_>>() {
+            let source = self.cx.artifacts.source(index as usize, self.cx.e.m.modules.as_ref().expect("the build's modules"));
+            self.cx.e.m.root_kernels.sources.imported.push((source, at, from_user_cache));
+        }
     }
 
     /// Compile all dependency parser entries once in the zygote so every forked lane shares them.
@@ -2783,6 +2800,50 @@ impl<'a> Zygote<'a> {
         }
     }
 
+    /// The cache lacks `k`, whose imports are all published: it is to be built, unless it is a root that waits and goes on waiting.
+    fn miss(&mut self, k: usize) {
+        if self.keep_waiting(k) { return; }
+        self.uncached[k] = true;
+        self.uncached_count += 1;
+    }
+
+    /// Publish the root `k` as it waits since an earlier build, if its imports are to it what they were then, whatever else changed in
+    /// them, and their names let it wait: as an ordinary module's artifact is taken from the cache by its imports' interfaces.
+    fn keep_waiting(&mut self, k: usize) -> bool {
+        if !self.cx.artifacts.waiting[k] { return false; }
+        let (layout, name) = (self.layout, &self.layout.names[k]);
+        let dir = PathBuf::from(std::env::var_os(DEFER_ROOTS).expect("the records of the roots"));
+        let Some((_, kept)) = fs::read(of_root(&dir, name, "over")).ok().and_then(|record| serde_json::from_slice::<(String, Waits)>(&record).ok()) else { return false };
+        let Some(module) = self.module_keys[k] else { return false };
+        let mut edges = Vec::with_capacity(layout.imports[k].len());
+        for (j, flags) in &layout.imports[k] {
+            let Some(digests) = self.published_digests(*j) else { return false };
+            edges.push((super::interface::ImportEdge { module: &layout.names[*j], public: flags.contains('p'), all: flags.contains('a'), meta: flags.contains('m') }, digests));
+        }
+        let (trace, _) = super::interface::compute_import_and_trans(layout.module[k], edges);
+        let key = super::user_cache::UserCache::interface_key(&module, layout.module[k], &trace);
+        let interface = waiting_interface(&key, self.cache.as_ref().and_then(|c| c.inputs(name)));
+        if kept.module != *name || kept.interface.as_ref() != Some(&interface) { return false; }
+        let mut closure = Vec::new();
+        for j in self.cx.artifacts.imports_below(k) {
+            let Some(artifact) = self.published_artifact(j) else { return false };
+            closure.push((layout.names[j].as_str(), artifact));
+        }
+        let stores = self.cx.artifacts.stores();
+        if !super::closure_names::may_wait(&of_root(&dir, name, "names"), &closure, |hash| super::artifacts::open_in(&stores, hash)).unwrap_or(false) { return false; }
+        let on_stand_ins = layout.imports[k].iter().any(|&(j, _)| self.published_module_on_stand_ins(j));
+        let artifacts: FxHashMap<&str, crate::artifact::Hash> = closure.into_iter().collect();
+        let imports: Vec<_> = layout.imports[k].iter().map(|(j, _)| (&layout.names[*j], crate::artifact::hex(&artifacts[layout.names[*j].as_str()]))).collect();
+        let row = serde_json::json!({"module": name, "status": "built", "cached": true, "waiting": true, "onStandIns": on_stand_ins, "source": kept.source,
+            "imports": imports, "interface": interface});
+        self.stripe.publish_cached(&[(k, row.clone())]);
+        self.published_on_stand_ins[k] = Some(on_stand_ins);
+        self.published[k] = Some(None);
+        self.published_rows[k] = Some(row);
+        self.lane.set_published(k);
+        true
+    }
+
     /// Publish the modules the user's cache has among those ready (unpublished, unclaimed, their imports published), as
     /// a lane that took one from the cache would: its artifact in the store, its messages and its row, keyed by its
     /// imports' published artifacts, none of them installed. Only the modules to build then fork a lane; those the
@@ -2837,10 +2898,7 @@ impl<'a> Zygote<'a> {
                     changed = true;
                 }
                 self.publish_hit_batch(hits_batch);
-                for k in misses {
-                    self.uncached[k] = true;
-                    self.uncached_count += 1;
-                }
+                for k in misses { self.miss(k); }
                 self.lane.newly_ready.extend(unevaluated);
                 continue;
             }
@@ -2886,13 +2944,13 @@ impl<'a> Zygote<'a> {
                     let canon_ws = &self.canon_ws;
                     let artifact = |j| imp_info.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, hash, _, _)| hash);
                     let dep_iface = imp_info.iter().any(|&(_, _, _, iface)| iface);
-                    let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.starts_with("u:"))
+                    let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.is_unverified())
                         && layout.oleans[k].is_none();
                     let pref = (!reject_stand_in)
                         .then(|| c.preferred_stand_ins.get(&layout.names[k]))
                         .flatten();
                     let try_read = |key: &crate::artifact::Hash| -> Option<super::user_cache::CandidateEntry> {
-                        let cand = c.cache.read_candidate(key, norm_src, real_src, canon_ws, c.leap_only, pref)?;
+                        let cand = c.cache.read_candidate(key, norm_src, real_src, canon_ws, c.leap_only, pref, c.inputs(&layout.names[k]))?;
                         if !super::executable::accepts(&layout.names[k], &cand.artifact) { return None; }
                         if reject_stand_in && (cand.from_stand_in || super::user_cache::stand_in_artifact(c.cache, &cand.artifact)) {
                             return None;
@@ -2990,8 +3048,7 @@ impl<'a> Zygote<'a> {
                         deferred_misses.push(k);
                     } else {
                         changed = true;
-                        self.uncached[k] = true;
-                        self.uncached_count += 1;
+                        self.miss(k);
                     }
                 }
                 if !invalidated.is_empty() {
@@ -3025,13 +3082,13 @@ impl<'a> Zygote<'a> {
                 let (norm_src, real_src) = source_paths[k].as_ref().expect("source path resolved");
                 let artifact = |j| imports.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, hash, _, _)| hash);
                 let dep_iface = imports.iter().any(|&(_, _, _, iface)| iface);
-                let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.starts_with("u:"))
+                let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.is_unverified())
                     && layout.oleans[k].is_none();
                 let pref = (!reject_stand_in)
                     .then(|| c.preferred_stand_ins.get(&layout.names[k]))
                     .flatten();
                 let try_lookup = |key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
-                    c.cache.lookup_in_precomputed(key, norm_src, real_src, canon_ws, c.leap_only, pref)
+                    c.cache.lookup_in_precomputed(key, norm_src, real_src, canon_ws, c.leap_only, pref, c.inputs(&layout.names[k]))
                         .filter(|entry| super::executable::accepts(&layout.names[k], &entry.artifact))
                         .filter(|entry| !(reject_stand_in && super::user_cache::stand_in(c.cache, entry)))
                 };
@@ -3077,17 +3134,16 @@ impl<'a> Zygote<'a> {
             } else {
                 super::par::map(&ready.iter().zip(&imports).collect::<Vec<_>>(), |&(&k, imp)| lookup_one(k, imp))
             };
-            let mut hits_batch = Vec::new();
+            let (mut hits_batch, mut misses) = (Vec::new(), Vec::new());
             for (k, hit) in ready.into_iter().zip(entries) {
                 changed = true;
-                if let Some(h) = hit {
-                    hits_batch.push((k, h));
-                } else {
-                    self.uncached[k] = true;
-                    self.uncached_count += 1;
+                match hit {
+                    Some(h) => hits_batch.push((k, h)),
+                    None => misses.push(k),
                 }
             }
             self.publish_hit_batch(hits_batch);
+            for k in misses { self.miss(k); }
         }
     }
 
@@ -3290,7 +3346,7 @@ impl<'a> Zygote<'a> {
         };
 
         struct Prepared {
-            sock_name: String,
+            stream: std::os::unix::net::UnixStream,
             worker_pid: u32,
             extra_imports: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
             native: crate::kernel::worker::NativeModule,
@@ -3311,12 +3367,11 @@ impl<'a> Zygote<'a> {
                 crate::kernel::worker::Provenance::Source
             };
             self.kernels += 1;
-            let sock_name = format!("leap-repack-{}-{k}-{}", std::process::id(), self.kernels);
-            let (ep, frozen_count) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&sock_name, threads))
+            let (ep, frozen_count, stream) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(threads))
                 .expect("repack uses live kernel")
                 .unwrap_or_else(|e| panic!("{module}: open kernel repack session: {e}"));
             let extra_imports = self.extra_imports_for(&[k], frozen_count);
-            prepared.push(Prepared { sock_name, worker_pid: ep.pid(), extra_imports, native, provenance, skip_indices });
+            prepared.push(Prepared { stream, worker_pid: ep.pid(), extra_imports, native, provenance, skip_indices });
         }
 
         let results: Vec<Result<crate::kernel::worker::RepackSession, String>> = if wave.len() == 1 {
@@ -3325,14 +3380,15 @@ impl<'a> Zygote<'a> {
             let bytes = artifact.section_lazy(Section::Constants)
                 .unwrap_or_else(|e| panic!("{}: {e}", self.layout.names[wave[0].k]));
             let packet = encode_repack_packet(bytes, artifact.header.origin, &p.skip_indices);
-            vec![crate::kernel::worker::BuildKernel::start_repack_session(&p.sock_name, p.worker_pid, &p.extra_imports, p.native, packet, p.provenance)]
+            vec![crate::kernel::worker::BuildKernel::start_repack_session(p.stream, p.worker_pid, &p.extra_imports, p.native, packet, p.provenance)]
         } else {
             let workers = cores.min(8).min(wave.len());
             let mut out: Vec<Option<Result<crate::kernel::worker::RepackSession, String>>> = (0..wave.len()).map(|_| None).collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
             let out_mutex = std::sync::Mutex::new(&mut out);
+            let prep_slots: Vec<std::sync::Mutex<Option<Prepared>>> = prepared.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
             let wave_ref = &wave;
-            let prep_ref = &prepared;
+            let prep_ref = &prep_slots;
             let names_ref = &self.layout.names;
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -3344,13 +3400,13 @@ impl<'a> Zygote<'a> {
                         if i >= wave_ref.len() {
                             return;
                         }
-                        let p = &prep_ref[i];
+                        let p = prep_ref[i].lock().unwrap().take().expect("repack prepared slot");
                         let artifact = wave_ref[i].prefetched.artifact();
                         let bytes = artifact.section_lazy(Section::Constants)
                             .unwrap_or_else(|e| panic!("{}: {e}", names_ref[wave_ref[i].k]));
                         let packet = encode_repack_packet(bytes, artifact.header.origin, &p.skip_indices);
                         let res = crate::kernel::worker::BuildKernel::start_repack_session(
-                            &p.sock_name, p.worker_pid, &p.extra_imports, p.native.clone(), packet, p.provenance,
+                            p.stream, p.worker_pid, &p.extra_imports, p.native, packet, p.provenance,
                         );
                         out_mutex.lock().unwrap()[i] = Some(res);
                     }));
@@ -3413,7 +3469,7 @@ impl<'a> Zygote<'a> {
                     debug_assert_eq!(stored_k_hash, new_kernel_hash);
 
                     let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-                    let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end;
+                    let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end || self.unneeded[k];
                     let all_imports_held = self.lane.imports[k].iter().all(|&j| j < self.layout.deps || self.held.present[j]);
                     match item.prefetched.rewritten(new_artifact, false) {
                         PrefetchedForRepack::Full(pf) if all_imports_held => {
@@ -3638,7 +3694,7 @@ impl<'a> Zygote<'a> {
                     self.settled[k] = true;
                     return false;
                 };
-                let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end;
+                let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end || self.unneeded[k];
                 let Some(pf) = prefetched else {
                     self.withdraw_stale_install(k);
                     return false;
@@ -3691,7 +3747,7 @@ impl<'a> Zygote<'a> {
                     return false;
                 }
                 let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-                let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end;
+                let defer_kernel = self.defer_workspace_kernel() && k >= self.layout.dep_end || self.unneeded[k];
                 if self.iface_hit[k] && self.baseline_overrides[k].is_none() && self.cx.e.m.kernel.is_some()
                     && let Some(hash) = item.hash
                 {
@@ -3848,6 +3904,7 @@ impl<'a> Zygote<'a> {
         let remaining_source = (self.layout.deps..n)
             .filter(|&k| self.lane.selected[k] && !self.lane.is_published(k) && self.layout.oleans[k].is_none())
             .count();
+        self.find_unneeded(&needed_repack);
         let warm_zygote = remaining_source > 1 && !self.is_remaining_chain();
         let installed_before = self.installed_count;
         let mut installed_elab = false;
@@ -4495,6 +4552,57 @@ impl<'a> Zygote<'a> {
             }
             eprintln!("[learned] {} modules' processes: {added} declarations, {prepared} functions prepared, {resolved} slots resolved, {tables_added} tables initialized", modules.len());
         }
+    }
+
+    /// Which modules' kernel sections nothing needs now: only what a module imports that the kernel commits or checks
+    /// again goes to the kernel.
+    fn find_unneeded(&mut self, repacks: &[bool]) {
+        if !self.cx.artifacts.waiting.contains(&true) { return; }
+        let mut needed = vec![false; self.layout.names.len()];
+        for d in (self.layout.deps..needed.len()).rev() {
+            let committed = !self.lane.is_published(d) && !self.cx.artifacts.waiting[d];
+            if self.lane.selected[d] && (needed[d] || repacks[d] || committed) {
+                for &j in &self.lane.imports[d] { needed[j] = true; }
+            }
+        }
+        self.unneeded = needed.into_iter().map(|n| !n).collect();
+        // A module withdrawn meanwhile can need one that waits, and so can an import of its that goes to the kernel now.
+        if self.cx.e.m.kernel_deferred.iter().any(|&(index, _, _)| !self.unneeded[index as usize]) {
+            self.flush_deferred_workspace_kernel();
+        }
+    }
+
+    /// Whether `k`, whose imports are all published, waits for the kernel after all: not if their names could make the kernel
+    /// refuse them. The kernel then takes it now, over the sections that waited.
+    fn settle_waiting(&mut self, k: usize) {
+        if !self.cx.artifacts.waiting[k] { return; }
+        let dir = PathBuf::from(std::env::var_os(DEFER_ROOTS).expect("the indexes of names"));
+        let index = of_root(&dir, &self.layout.names[k], "names");
+        let (artifacts, stores) = (&self.cx.artifacts, self.cx.artifacts.stores());
+        let may_wait = fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+            .and_then(|()| artifacts.closure_artifacts(k).ok_or_else(|| "an import without an artifact".to_owned()))
+            .and_then(|closure| super::closure_names::may_wait(&index, &closure, |hash| super::artifacts::open_in(&stores, hash)));
+        match may_wait {
+            Ok(true) => return,
+            Ok(false) => eprintln!("{}: committed now, as its imports repeat names", self.layout.names[k]),
+            Err(why) => eprintln!("{}: committed now: {why}", self.layout.names[k]),
+        }
+        self.commit_waiting(k);
+    }
+
+    /// Whether `k`, whose lane ended for the kernel ([`commit_root`]), waits. The kernel takes it when it is built again.
+    pub(super) fn needs_kernel_after_all(&mut self, k: usize) -> bool {
+        if !self.cx.artifacts.waiting[k] { return false; }
+        eprintln!("{}: built again and committed now, as it needs the kernel", self.layout.names[k]);
+        self.commit_waiting(k);
+        true
+    }
+
+    /// Have the kernel take `k` in this build, over the sections that waited.
+    fn commit_waiting(&mut self, k: usize) {
+        self.cx.artifacts.waiting[k] = false;
+        self.unneeded.fill(false);
+        self.flush_deferred_workspace_kernel();
     }
 
     fn defer_workspace_kernel(&self) -> bool {
@@ -5431,7 +5539,8 @@ impl<'a> Zygote<'a> {
         }
     }
 
-    pub(super) fn fork_kernel(&mut self, lane: usize, threads: usize) -> Result<Option<(String, crate::kernel::worker::EndpointId)>, String> {
+    pub(super) fn fork_kernel(&mut self, lane: usize, threads: usize) -> Result<Option<(std::os::unix::net::UnixStream, crate::kernel::worker::EndpointId)>, String> {
+        for k in self.lane_modules[lane].clone() { self.settle_waiting(k); }
         // Each checker owns a separate term store. On short source files the batches
         // are small, so budget one store per 32 KiB of input, up to the idle cores.
         // Converting an olean checks whole batches independently of its source size.
@@ -5448,11 +5557,11 @@ impl<'a> Zygote<'a> {
         self.maybe_publish_frozen(16);
         self.cx.e.m.kernel_lane_extra.clear();
         self.kernels += 1;
-        let name = format!("leap-kernel-{}-{lane}-{}", std::process::id(), self.kernels);
-        let Some(forked) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&name, threads)) else { return Ok(None) };
-        let (session, frozen_count) = forked.map_err(|e| format!("open a kernel session for lane {lane}: {e}"))?;
-        self.cx.e.m.kernel_lane_extra = self.extra_imports_for(&self.lane_modules[lane], frozen_count);
-        Ok(Some((name, session)))
+        let Some(forked) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(threads)) else { return Ok(None) };
+        let (session, frozen_count, stream) = forked.map_err(|e| format!("open a kernel session for lane {lane}: {e}"))?;
+        let committed: Vec<usize> = self.lane_modules[lane].iter().copied().filter(|&k| !self.cx.artifacts.waiting[k]).collect();
+        self.cx.e.m.kernel_lane_extra = self.extra_imports_for(&committed, frozen_count);
+        Ok(Some((stream, session)))
     }
 
     pub(super) fn clear_kernel_lane_extra(&mut self) {
@@ -6282,7 +6391,7 @@ pub(super) fn precompute_user_cache(
     let to_key: Vec<usize> = (layout.deps..n).filter(|&k| selected[k]).collect();
     let keys = super::par::map(&to_key, |&k| {
         let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
-        let native_key = c.native_keys.get(&layout.names[k]).map(String::as_str);
+        let native_key = c.native_keys.get(&layout.names[k]).map(|n| n.key.as_str());
         let key = super::driver::module_cache_key(layout, &c.base, k, settings, native_key);
         (key, c.cache.has_module(&key))
     });
@@ -6334,13 +6443,13 @@ pub(super) fn precompute_user_cache(
         let (norm_src, real_src) = source_paths[k].as_ref().expect("source path resolved");
         let artifact = |j| resolved_art[j];
         let dep_iface = layout.imports[k].iter().any(|&(j, _)| resolved_iface[j]);
-        let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.starts_with("u:"))
+        let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.is_unverified())
             && layout.oleans[k].is_none();
         let pref = (!reject_stand_in)
             .then(|| c.preferred_stand_ins.get(&layout.names[k]))
             .flatten();
         let try_read = |key: &crate::artifact::Hash| -> Option<super::user_cache::CandidateEntry> {
-            let cand = c.cache.read_candidate(key, norm_src, real_src, &canon_ws, c.leap_only, pref)?;
+            let cand = c.cache.read_candidate(key, norm_src, real_src, &canon_ws, c.leap_only, pref, c.inputs(&layout.names[k]))?;
             if !super::executable::accepts(&layout.names[k], &cand.artifact) { return None; }
             if reject_stand_in && (cand.from_stand_in || super::user_cache::stand_in_artifact(c.cache, &cand.artifact)) {
                 return None;
@@ -6473,13 +6582,13 @@ pub(super) fn precompute_user_cache(
                 let (norm_src, real_src) = source_paths[k].as_ref().expect("source path resolved");
                 let artifact = |j| resolved_art[j];
                 let dep_iface = layout.imports[k].iter().any(|&(j, _)| resolved_iface[j]);
-                let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.starts_with("u:"))
+                let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.is_unverified())
                     && layout.oleans[k].is_none();
                 let pref = (!reject_stand_in)
                     .then(|| c.preferred_stand_ins.get(&layout.names[k]))
                     .flatten();
                 let try_lookup = |key: &crate::artifact::Hash| -> Option<super::user_cache::Entry> {
-                    c.cache.lookup_in_precomputed(key, norm_src, real_src, &canon_ws, c.leap_only, pref)
+                    c.cache.lookup_in_precomputed(key, norm_src, real_src, &canon_ws, c.leap_only, pref, c.inputs(&layout.names[k]))
                         .filter(|entry| super::executable::accepts(&layout.names[k], &entry.artifact))
                         .filter(|entry| !(reject_stand_in && super::user_cache::stand_in(c.cache, entry)))
                 };
@@ -6590,6 +6699,101 @@ fn exact_required_mask_from(
         }
     }
     (false, mask)
+}
+
+/// Set for a build of a workspace's libraries, after which nothing in the same command needs its roots' artifacts: those
+/// that only import may wait for the kernel ([`waiting_roots`]). It is the directory of what builds keep of them
+/// ([`of_root`]).
+pub(crate) const DEFER_ROOTS: &str = "LEAP_DEFER_ROOTS";
+
+/// What builds keep of the root `module` in `dir` ([`DEFER_ROOTS`]): the index of its imports' names
+/// ([`super::closure_names`], `names`), what it was elaborated over (`over`), its imports, as no set has it ([`Waits`],
+/// `waits`), and that the kernel takes it at once ([`commit_root`], `commits`).
+pub(crate) fn of_root(dir: &Path, module: &str, what: &str) -> PathBuf {
+    dir.join(format!("{}.{what}", blake3::hash(module.as_bytes()).to_hex()))
+}
+
+/// A root that waits, as it was built, for what takes the workspace's builds as they are, whatever became of the sources.
+/// It declares nothing: its environment is that of its imports.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Waits {
+    pub module: String,
+    /// The modules its header imports, in that order, and their artifacts.
+    pub imports: Vec<(String, String)>,
+    /// The digest of the source it was elaborated from.
+    pub source: String,
+    /// What its imports were to it ([`waiting_interface`]).
+    pub interface: Option<String>,
+    /// The plan's row of it, by which it can be built again.
+    pub planned: Option<super::plan::Module>,
+    /// Where it was built.
+    pub place: Option<super::found::Place>,
+}
+
+/// What a waiting root was elaborated over, as an importer sees it: its key in the cache by its imports' interfaces, `key`, and what its
+/// library takes besides its modules ([`super::plan::NativeKey::inputs`]), which the cache's entries hold.
+pub(super) fn waiting_interface(key: &crate::artifact::Hash, inputs: Option<&str>) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("leap waiting root: interface");
+    hasher.update(key).update(&[u8::from(inputs.is_some())]).update(inputs.unwrap_or_default().as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+impl Waits {
+    /// The roots that wait, of `dir` ([`of_root`]), over the artifacts that `artifact` says the workspace's set has.
+    pub fn over(dir: &Path, artifact: impl Fn(&str) -> Option<crate::artifact::Hash>) -> Vec<Waits> {
+        Self::all(dir).into_iter().filter(|root| root.is_over(&artifact)).collect()
+    }
+
+    /// Whether it was built over the artifacts that `artifact` gives.
+    pub fn is_over(&self, artifact: impl Fn(&str) -> Option<crate::artifact::Hash>) -> bool {
+        self.imports.iter().all(|(module, hash)| artifact(module).is_some_and(|a| crate::artifact::hex(&a) == *hash))
+    }
+
+    /// The roots that waited when they were built last, of `dir`.
+    pub fn all(dir: &Path) -> Vec<Waits> {
+        let Ok(files) = fs::read_dir(dir) else { return Vec::new() };
+        files.filter_map(|file| Some(file.ok()?.path())).filter(|path| path.extension().is_some_and(|e| e == "waits"))
+            .filter_map(|path| serde_json::from_slice::<Waits>(&fs::read(path).ok()?).ok()).collect()
+    }
+}
+
+/// End this lane, in which the root `module` waits, though it needs the kernel: Lean code at the end of the file asks the
+/// kernel, which lacks the root's imports, or declares something, or the file changed since [`waiting_roots`] read it. Or
+/// Lean code is about to do what cannot be done twice, after which it could still need the kernel. Or the elaboration read
+/// something else than the file and its imports, or the file's name, or has messages: what needs the root later builds it as it was. The build has the root
+/// built again, alone, over a kernel that takes it ([`super::recovery::end_for_kernel`]). In later builds it does not wait
+/// while its file is `source`, the digest of what this lane read.
+pub(crate) fn commit_root(module: &str, source: &crate::artifact::Hash) -> ! {
+    let mark = of_root(Path::new(&std::env::var_os(DEFER_ROOTS).expect("the directory of the roots")), module, "commits");
+    fs::create_dir_all(mark.parent().expect("a directory")).and_then(|()| fs::write(&mark, source)).required("write", || mark);
+    super::recovery::end_for_kernel()
+}
+
+/// Whether the root `module` with the text `text` may wait as far as earlier builds know ([`commit_root`]). What they know
+/// of another text goes.
+fn may_wait_again(dir: &Path, module: &str, text: &str) -> bool {
+    let mark = of_root(dir, module, "commits");
+    match fs::read(&mark) {
+        Ok(source) if source == blake3::hash(text.as_bytes()).as_bytes() => false,
+        Ok(_) => fs::remove_file(&mark).is_ok(),
+        Err(_) => true,
+    }
+}
+
+/// The roots that wait for the kernel, where the build may defer them ([`DEFER_ROOTS`]): a module that only imports, that
+/// no module of the workspace imports, and whose artifact nothing in the build needs. The build elaborates it, and
+/// commits it to no kernel. A build that something needs it for does that, as for any module it lacks.
+fn waiting_roots(layout: &Layout, selected: &[bool], exact_all: bool, exact_required: &[bool]) -> Vec<bool> {
+    let n = layout.names.len();
+    let mut waiting = vec![false; n];
+    let Some(dir) = std::env::var_os(DEFER_ROOTS).filter(|_| !exact_all) else { return waiting };
+    let mut imported = vec![false; n];
+    for imports in &layout.imports { for &(j, _) in imports { imported[j] = true; } }
+    for k in layout.dep_end..n {
+        waiting[k] = selected[k] && !imported[k] && !exact_required[k] && layout.oleans[k].is_none()
+            && fs::read_to_string(&layout.files[k]).is_ok_and(|text| super::plan::only_imports(&text) && may_wait_again(Path::new(&dir), &layout.names[k], &text));
+    }
+    waiting
 }
 
 fn repacked_status_row(row: &Value, new_hash: &crate::artifact::Hash, on_baseline_override: bool) -> Value {
@@ -6959,12 +7163,14 @@ pub(super) fn find_ws_kernel(
     selected_by_name: &rustc_hash::FxHashMap<&str, Option<crate::artifact::Hash>>,
     min_matches: usize,
 ) -> Option<PreselectedWsKernel> {
+    let empty_extra = rustc_hash::FxHashMap::default();
     find_covering_kernel_in(
         &super::cache::ws_kernel_root(cache_source),
         KernelImageKeys::workspace(),
         dep_sections,
         base_artifacts,
         selected_by_name,
+        &empty_extra,
         min_matches,
         None,
     )
@@ -6978,12 +7184,14 @@ pub(super) type DownloadedSets<'a> = &'a dyn Fn() -> Result<Vec<super::dependenc
 /// [`find_ws_kernel`] for a dependency set's kernel image over the toolchain, of those whose sets start with a set of
 /// `downloaded` only one the workspace may take ([`authorizes`]); none when they do not read. A workspace image needs no
 /// such check: its key binds its whole base set, which holds a module of each package whose derived files it was made
-/// over.
+/// over. `extra_by_name` names program modules restored over the base: a matching hash in the image stays eligible
+/// without counting toward `min_matches` or `authorizes`, while a different hash disqualifies the image.
 pub(super) fn find_dep_kernel(
     cache_source: &Path,
     dep_sections: &[(u32, crate::artifact::Hash)],
     base_artifacts: &crate::artifact::Hash,
     selected_by_name: &rustc_hash::FxHashMap<&str, Option<crate::artifact::Hash>>,
+    extra_by_name: &rustc_hash::FxHashMap<&str, crate::artifact::Hash>,
     min_matches: usize,
     downloaded: DownloadedSets,
 ) -> Option<PreselectedWsKernel> {
@@ -6993,17 +7201,20 @@ pub(super) fn find_dep_kernel(
         dep_sections,
         base_artifacts,
         selected_by_name,
+        extra_by_name,
         min_matches,
         Some(downloaded),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_covering_kernel_in(
     root: &Path,
     keys: KernelImageKeys,
     dep_sections: &[(u32, crate::artifact::Hash)],
     base_artifacts: &crate::artifact::Hash,
     selected_by_name: &rustc_hash::FxHashMap<&str, Option<crate::artifact::Hash>>,
+    extra_by_name: &rustc_hash::FxHashMap<&str, crate::artifact::Hash>,
     min_matches: usize,
     downloaded: Option<DownloadedSets>,
 ) -> Option<PreselectedWsKernel> {
@@ -7038,6 +7249,11 @@ fn find_covering_kernel_in(
                     eligible = false;
                     break;
                 }
+            } else if let Some(&art) = extra_by_name.get(m.name.as_str())
+                && art != m.artifact
+            {
+                eligible = false;
+                break;
             }
         }
         if !eligible || matched < min_matches {
@@ -7290,26 +7506,36 @@ mod tests {
 
         // Subset {Mathlib.A, Mathlib.C} + unbuilt project module App.Main matches the covering image.
         let mut wanted = rustc_hash::FxHashMap::default();
+        let mut extra = rustc_hash::FxHashMap::default();
         wanted.insert("Mathlib.A", Some([0xa2u8; 32]));
         wanted.insert("Mathlib.C", Some([0xa4u8; 32]));
         wanted.insert("App.Main", None);
-        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, 2, &none).is_none());
+        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 2, &none).is_none());
         publish_kernel_image_file(&export_src, &key, &src_img, &all_sections, Some(&manifest)).unwrap();
-        let found = find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, 2, &none)
+        let found = find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 2, &none)
             .expect("covering dependency kernel image must match subset");
         // A toolchain with the same kernel sections but other artifacts (other module data or import flags) does not.
-        assert!(find_dep_kernel(&export_src, &tc_sections, &[0xeeu8; 32], &wanted, 2, &none).is_none());
+        assert!(find_dep_kernel(&export_src, &tc_sections, &[0xeeu8; 32], &wanted, &extra, 2, &none).is_none());
         assert_eq!(found.cache_key, key);
         assert_eq!(found.manifest.modules.len(), 3);
 
+        // Matching extra module keeps the image eligible without counting toward `min_matches`.
+        extra.insert("Mathlib.B", [0xa3u8; 32]);
+        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 2, &none).is_some());
+        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 3, &none).is_none());
+        // Mismatched extra module hash disqualifies the image.
+        extra.insert("Mathlib.B", [0xeeu8; 32]);
+        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 2, &none).is_none());
+        extra.clear();
+
         // Unbuilt module colliding with an image module name must disqualify the image.
         wanted.insert("Mathlib.B", None);
-        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, 2, &none).is_none());
+        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 2, &none).is_none());
 
         // Mismatched artifact hash must disqualify the image.
         wanted.remove("Mathlib.B");
         wanted.insert("Mathlib.A", Some([0xffu8; 32]));
-        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, 2, &none).is_none());
+        assert!(find_dep_kernel(&export_src, &tc_sections, &tc_key, &wanted, &extra, 2, &none).is_none());
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&dir);
@@ -7349,18 +7575,22 @@ mod tests {
             toolchain_artifacts: tc_key, modules: vec![[0xa1; 32], [0xa2; 32]], authority: vec![[0xa2; 32]],
         }];
         let read = || Ok(downloaded.to_vec());
-        let found = |src: &Path, names: &[usize]| find_dep_kernel(src, &tc_sections, &tc_key, &wanted(names), names.len(), &read).is_some();
+        let empty_extra = rustc_hash::FxHashMap::default();
+        let found = |src: &Path, names: &[usize]| find_dep_kernel(src, &tc_sections, &tc_key, &wanted(names), &empty_extra, names.len(), &read).is_some();
         let downloaded_image = cache("downloaded", 2);
         let extended = cache("extended", 3);
+        let mut extra_dep = rustc_hash::FxHashMap::default();
+        extra_dep.insert(modules[1].0, [modules[1].1; 32]);
         for (name, src) in [("downloaded", &downloaded_image), ("extended", &extended)] {
-            assert!(find_dep_kernel(&src, &tc_sections, &tc_key, &wanted(&[0]), 1, &none).is_some(), "{name}: an image made here serves any workspace");
+            assert!(find_dep_kernel(&src, &tc_sections, &tc_key, &wanted(&[0]), &empty_extra, 1, &none).is_some(), "{name}: an image made here serves any workspace");
             assert!(!found(&src, &[0]), "{name}: Dep's image serves no workspace of Base alone");
+            assert!(find_dep_kernel(&src, &tc_sections, &tc_key, &wanted(&[0]), &extra_dep, 1, &read).is_none(), "{name}: extra program module cannot authorize Dep's image");
             assert!(found(&src, &[0, 1]), "{name}: Dep's image serves a workspace of Dep");
         }
         let base_only = cache("base", 1);
         assert!(found(&base_only, &[0]), "an image of Base alone is the build's own");
         let other_toolchain = || Ok(vec![super::super::dependency_cache::DownloadedSet { toolchain_artifacts: [0xee; 32], ..downloaded[0].clone() }]);
-        assert!(find_dep_kernel(&downloaded_image, &tc_sections, &tc_key, &wanted(&[0]), 1, &other_toolchain).is_some());
+        assert!(find_dep_kernel(&downloaded_image, &tc_sections, &tc_key, &wanted(&[0]), &empty_extra, 1, &other_toolchain).is_some());
         // The downloaded sets are read with the candidate leased: a set a get records while the reader scans, before it
         // publishes its image, is one the reader reads.
         let lease = super::super::cache::cache_root(&downloaded_image).join(format!("{}.lease", KernelImageKeys::dependencies().key(&[2; 32])));
@@ -7369,10 +7599,10 @@ mod tests {
             assert!(held, "the candidate is leased while the downloaded sets are read");
             Ok(downloaded.to_vec())
         };
-        assert!(find_dep_kernel(&downloaded_image, &tc_sections, &tc_key, &wanted(&[0]), 1, &read_leased).is_none());
+        assert!(find_dep_kernel(&downloaded_image, &tc_sections, &tc_key, &wanted(&[0]), &empty_extra, 1, &read_leased).is_none());
         // Downloaded sets that do not read leave no image projectable.
         let unreadable = || Err("unreadable".to_string());
-        assert!(find_dep_kernel(&base_only, &tc_sections, &tc_key, &wanted(&[0]), 1, &unreadable).is_none());
+        assert!(find_dep_kernel(&base_only, &tc_sections, &tc_key, &wanted(&[0]), &empty_extra, 1, &unreadable).is_none());
         for src in [&downloaded_image, &extended, &base_only] { let _ = fs::remove_dir_all(super::super::cache::cache_root(src)); }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9091,13 +9321,11 @@ mod stand_in_validation_tests {
         };
         assert!(cache.record_with_interface(
             &mk_a, &exact_a, None, Some(sd_a_stale), &art_a_stale, "",
-            &[obs_stale], &file_a, &ws, None, &build,
-            super::super::user_cache::Scope::Portable,
+            &[obs_stale], &file_a, &ws, None, &build
         ));
         assert!(cache.record_with_interface(
             &mk_a, &ik_a, None, Some(sd_a_iface), &art_a_iface, "",
-            &[], &file_a, &ws, None, &build,
-            super::super::user_cache::Scope::Portable,
+            &[], &file_a, &ws, None, &build
         ));
         // Now mutate `read_stale` so A's exact candidate fails Phase 2 validation and must fall back to `ik_a`.
         std::fs::write(&read_stale, "v2").unwrap();
@@ -9112,8 +9340,7 @@ mod stand_in_validation_tests {
         let md_b = super::super::interface::ModuleDigests { self_d: sd_b, trans_d: trans_b };
         assert!(cache.record_with_interface(
             &mk_b, &ik_b, None, Some(sd_b), &art_b, "",
-            &[], &file_b, &ws, None, &build,
-            super::super::user_cache::Scope::Portable,
+            &[], &file_b, &ws, None, &build
         ));
 
         // C imports B (not visited in Phase 1 because B missed in Phase 1) and must still resolve in Phase 4!
@@ -9125,8 +9352,7 @@ mod stand_in_validation_tests {
         let sd_c = super::super::interface::SelfDigests { pub_hash: [41; 32], kernel_pub_hash: [41; 32], meta_hash: [42; 32], all_hash: [43; 32] };
         assert!(cache.record_with_interface(
             &mk_c, &ik_c, None, Some(sd_c), &art_c, "",
-            &[], &file_c, &ws, None, &build,
-            super::super::user_cache::Scope::Portable,
+            &[], &file_c, &ws, None, &build
         ));
 
         let preferred_stand_ins = rustc_hash::FxHashMap::default();
@@ -9230,7 +9456,7 @@ mod stand_in_validation_tests {
         // the portable source build is still served instead of being masked and dropped; once Lake verifies the
         // `.olean` (`oleans[0] = Some(...)`), the preference takes effect again.
         let mut unverified_native_keys = std::collections::HashMap::new();
-        unverified_native_keys.insert("A".to_string(), "u:deadbeef".to_string());
+        unverified_native_keys.insert("A".to_string(), super::super::plan::NativeKey { key: "u:deadbeef".to_string(), inputs: None });
         let mk_a_nat = super::super::driver::module_cache_key(&layout, &base, 0, "", Some("u:deadbeef"));
         let key_a_nat = super::super::user_cache::UserCache::key(&mk_a_nat, &[]);
         assert!(cache.record_stand_in(&mk_a_nat, &key_a_nat, &art_a_si, "", &file_a, &ws, &[(olean_a.clone(), olean_hash)], &build));
