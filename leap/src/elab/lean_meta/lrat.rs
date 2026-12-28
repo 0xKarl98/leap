@@ -2393,7 +2393,7 @@ impl FlatProof {
             buf.clear();
             let est = self.steps.len().saturating_mul(24) + 64;
             if buf.capacity() < est {
-                buf.reserve(est - buf.len());
+                buf.reserve(est);
             }
             let mut ib = itoa::Buffer::new();
             let push_u32 = |buf: &mut Vec<u8>, ib: &mut itoa::Buffer, n: u32| {
