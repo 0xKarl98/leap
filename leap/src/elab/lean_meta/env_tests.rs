@@ -1582,3 +1582,66 @@ fn sync_command_roots_and_resolve_preserve_heartbeats_with_prior_workspace_modul
         });
     }).unwrap().join().unwrap();
 }
+
+#[test]
+fn parser_version_matches_live_scope_rejects_divergent_views() {
+    let mut exts = Exts::default();
+    let v_obj = exts.push_version(ExtensionStates::default(), 0);
+    let v = exts_version(v_obj.borrow()).unwrap();
+
+    // Live module base and an ordinary version sharing it both match when no divergent state is active.
+    assert!(parser_version_matches_live_scope(&exts, 0, 0));
+    assert!(parser_version_matches_live_scope(&exts, 0, v));
+
+    // Frozen LSP command snapshots and checked views can hold older/imported parser scopes even without `parserExtension` in `versions[v - 1]`.
+    exts.frozen_lsp_versions.insert(v);
+    assert!(!parser_version_matches_live_scope(&exts, 0, v));
+    exts.frozen_lsp_versions.remove(&v);
+
+    exts.checked_views.insert(v, 0);
+    assert!(!parser_version_matches_live_scope(&exts, 0, v));
+    exts.checked_views.remove(&v);
+
+    assert!(!parser_version_matches_live_scope(&exts, 0, v | realize::FROZEN));
+
+    // Realization contexts (active or owning `v`) have their own `scope_log`.
+    exts.version_scopes[v - 1] = 1;
+    assert!(!parser_version_matches_live_scope(&exts, 0, v));
+    exts.version_scopes[v - 1] = 0;
+
+    exts.realizations.active = 1;
+    assert!(!parser_version_matches_live_scope(&exts, 0, 0));
+    exts.realizations.active = 0;
+
+    // `LiveEnvironment::with` (`live_reads`) and forwarded commands (`forwarded_exts`) can diverge from `fe`.
+    exts.live_reads = true;
+    assert!(!parser_version_matches_live_scope(&exts, 0, 0));
+    exts.live_reads = false;
+
+    exts.forwarded_exts = Some(State::of(v_obj.borrow()));
+    assert!(!parser_version_matches_live_scope(&exts, 0, 0));
+    exts.forwarded_exts = None;
+
+    // Already-selected read layers (`frame_selection`) and hidden bound layers diverge from the live frontend even when `selects_for_read` is false.
+    exts.record_layers.frame_selection = Some((vec![0], vec![(1, true)]));
+    assert!(!parser_version_matches_live_scope(&exts, 0, 0));
+    exts.record_layers.frame_selection = None;
+
+    exts.record_layers.bound.push(BoundRecordLayer { layer: 1, epoch: 1, caller: None, visible: false });
+    assert!(!parser_version_matches_live_scope(&exts, 0, 0));
+    exts.record_layers.bound.clear();
+
+    // Lean-side scope changes (`module_changes` / `version_changes`).
+    let lean_change = std::rc::Rc::new(vec![crate::elab::environment_scopes::LeanChange::open(1)]);
+    exts.module_changes = Some(lean_change.clone());
+    assert!(!parser_version_matches_live_scope(&exts, 0, 0));
+    exts.module_changes = None;
+
+    exts.version_changes[v - 1] = Some(lean_change);
+    assert!(!parser_version_matches_live_scope(&exts, 0, v));
+    exts.version_changes[v - 1] = None;
+
+    assert!(parser_version_matches_live_scope(&exts, 0, 0));
+    assert!(parser_version_matches_live_scope(&exts, 0, v));
+    drop(v_obj);
+}

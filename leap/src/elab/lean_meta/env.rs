@@ -15943,9 +15943,33 @@ pub(super) fn persistent_state_default_in<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'
     persistent_state_in(rt, ext, env, async_mode)
 }
 
-/// Whether `env`'s parser state matches the live `Elab::parser_frontend` (no rolled-back record layers, no
-/// non-engine environment, no uncommitted Lean-side changes to `Lean.Parser.parserExtension`, and no pending
-/// native parser effects).
+/// Whether `exts` and `env`'s extension version `v` share the module's live parser scope state
+/// (as opposed to a frozen LSP snapshot, checked view, realization context, live-read checkpoint,
+/// forwarded command, non-frame record-layer selection, retired-record epoch, or Lean-side scope edit).
+fn parser_version_matches_live_scope(exts: &Exts, env_epoch: usize, v: usize) -> bool {
+    if exts.live_reads
+        || exts.forwarded_exts.is_some()
+        || exts.realizations.active() != 0
+        || exts.record_layers.frame_selection.is_some()
+        || exts.record_layers.bound.iter().any(|b| !b.visible)
+        || (!exts.retired.is_empty() && env_epoch != exts.current_epoch)
+        || exts.scope_changes(v).is_some_and(|c| !c.is_empty())
+    {
+        return false;
+    }
+    if v == 0 {
+        return true;
+    }
+    !(v & realize::FROZEN != 0
+        || exts.checked_views.contains_key(&v)
+        || exts.frozen_lsp_versions.contains(&v)
+        || exts.version_scopes[v - 1] != 0)
+}
+
+/// Whether `env`'s parser state matches the live `Elab::parser_frontend` (no rolled-back or hidden record layers,
+/// no non-engine environment, no uncommitted Lean-side changes to `Lean.Parser.parserExtension`, no frozen/checked/
+/// realization/live-read/forwarded view whose scope can differ from the frontend, and no pending native parser
+/// effects).
 pub(super) fn parser_state_matches_frontend<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>) -> R<bool> {
     if !env.engine() || lean_states(env.exts()) || super::layers::selects_for_read(rt, env) {
         return Ok(false);
@@ -15954,11 +15978,11 @@ pub(super) fn parser_state_matches_frontend<C: Core>(rt: &mut Rt<H<C>>, env: Env
         return Ok(false);
     }
     let v = exts_version(env.exts())?;
+    if !parser_version_matches_live_scope(&rt.host.exts, env.epoch(), v) {
+        return Ok(false);
+    }
     if v == 0 {
         return Ok(true);
-    }
-    if v & realize::FROZEN != 0 {
-        return Ok(false);
     }
     let idx = if let Some(idx) = rt.host.exts.parser_ext_idx {
         idx
