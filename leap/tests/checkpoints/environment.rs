@@ -9791,10 +9791,8 @@ fn a_librarys_plugins_run_as_with_lake() {
     let mixed = make("mixed");
     let (built, .., text) = run_with(&stock, &mixed, &["build", "Words:shared", "DepPlugin:shared", "DepModPlugin:shared", "OrderPlugin:shared"]);
     assert!(built, "{text}");
-    for (plugin, has_order) in [("dep/DepPlugin", true), ("dep/OrderPlugin", false)] {
-        let (built, .., text) = run_with(&leap, &mixed, &["build", "--olean-only", plugin]);
-        assert!(built == has_order && text.contains("don't tell the order") != has_order, "{plugin}: {text}");
-    }
+    let (built, .., text) = run_with(&leap, &mixed, &["build", "--olean-only", "dep/OrderPlugin"]);
+    assert!(!built && text.contains("don't tell the order"), "{text}");
     let (built, messages, _, text) = run_with(&leap, &mixed, &["build", "FromDep"]);
     assert_eq!((built, messages), { let (built, messages, ..) = run(&theirs, &["build", "FromDep"]); (built, messages) }, "{text}");
     // Over the plugin of the other package as it was built before.

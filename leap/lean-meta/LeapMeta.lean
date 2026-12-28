@@ -4766,40 +4766,16 @@ initialize initOrderExt : PersistentEnvExtension Name Name Unit ← registerPers
 
 /-- The `[init]` declarations `regular` and the `[builtin_init]` ones `builtin` of module `modIdx`, each in their attribute's
 order, in the order in which the module's native code initializes them (`initOrder`): in a file with a `module` header those
-marked `meta` after the rest (`EmitC.emitLegacyInitFn`). Stock's build of a module doesn't have that order, and theirs is by
-their places in the source. -/
-def nativeInitOrder (env : Environment) (modIdx : Nat) (regular builtin : Array Name) : Array Name := Id.run do
+marked `meta` after the rest (`EmitC.emitLegacyInitFn`). A module with both kinds is one that leap has built itself, which has
+that order (`StockImages::mixes_initializers`). -/
+def nativeInitOrder (env : Environment) (modIdx : Nat) (regular builtin : Array Name) : Array Name :=
   let isModule := env.header.moduleData[modIdx]?.any (·.isModule)
   let marked := if isModule then metaExt.getModuleEntries env modIdx else #[]
+  let decls := builtin ++ regular
   let order := initOrderExt.getModuleEntries env modIdx
-  let decls := if !order.isEmpty then order.filter fun decl => builtin.contains decl || regular.contains decl
-    else if regular.isEmpty then builtin
-    else if builtin.isEmpty then regular
-    else merged (placed builtin) (placed regular)
+  let decls := if order.isEmpty then decls else order.filter decls.contains
   let (last, first) := decls.partition fun decl => marked.binSearchContains decl Name.quickLt
-  return first ++ last
-where
-  /-- Each declaration with its place: without one, that of the one before. -/
-  placed (decls : Array Name) : Array (Name × Position) := Id.run do
-    let entries := [OLeanLevel.exported, .server, .private].map fun level => declRangeExt.getModuleEntries (level := level) env modIdx
-    let mut last : Position := ⟨0, 0⟩
-    let mut result := #[]
-    for decl in decls do
-      let found := entries.findSome? fun (entries : Array (Name × DeclarationRanges)) =>
-        entries.binSearch (decl, default) fun a b => Name.quickLt a.1 b.1
-      if let some found := found then last := found.2.range.pos
-      result := result.push (decl, last)
-    return result
-  /-- Two lists as one by the places, each in its own order. -/
-  merged (a b : Array (Name × Position)) : Array Name := Id.run do
-    let mut (i, result) := (0, #[])
-    for (decl, place) in b do
-      while h : i < a.size do
-        if place.lt a[i].2 then break
-        result := result.push a[i].1
-        i := i + 1
-      result := result.push decl
-    return result ++ (a.extract i a.size).map (·.1)
+  first ++ last
 
 /-- Lean's `runInitAttrForMod` for a module of the build that `env` imports as `mod` (at `modIdx`), in the build's one
 process: each `[init]` declaration at most once (`interpretedModInits`, per declaration since each module's importers

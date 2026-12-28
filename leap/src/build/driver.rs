@@ -6112,7 +6112,7 @@ fn from_olean(cx: &mut Cx, m: &str, k: usize, olean: &std::path::Path, file: &st
         let (mut stock, regions, images, consumed) = crate::elab::lean_meta::stock_module(&mut cx.e, m, &files, stand_in_mod).map_err(OleanError::retryable)?;
         olean_fault("decode", m);
         // What only a file imports by itself is no plugin, which alone needs the order.
-        if !is_as_is && file.extension().is_none_or(|e| e != "olean") && !images.orders_initializers() {
+        if !is_as_is && file.extension().is_none_or(|e| e != "olean") && images.mixes_initializers() {
             return Err(OleanError::retryable("Lake's files don't tell the order of its `builtin_initialize` and `initialize` commands".into()));
         }
         // The module starts as its header starts it ([`module`]), Lake's settings and its imports' initializers included:

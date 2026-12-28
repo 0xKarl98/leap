@@ -3569,7 +3569,7 @@ pub fn add_builtin_parser<H: Host>(rt: &mut Rt<H>, cat_name: Obj<Name>, decl_nam
 
 /// `Leap.nativeInitOrder : Lean.Environment → Nat → Array Lean.Name → Array Lean.Name → Array Lean.Name`
 #[inline(always)]
-pub fn native_init_order<H: Host>(rt: &mut Rt<H>, env: Ref<'_, Any>, mod_idx: Ref<'_, Nat>, regular: Obj<Array<Name>>, builtin: Obj<Array<Name>>) -> R<Obj<Array<Name>>> {
+pub fn native_init_order<H: Host>(rt: &mut Rt<H>, env: Ref<'_, Any>, mod_idx: Ref<'_, Nat>, regular: Ref<'_, Array<Name>>, builtin: Obj<Array<Name>>) -> R<Obj<Array<Name>>> {
     rt.call_stub(593, (env, mod_idx, regular, builtin, ))
 }
 
@@ -4168,5 +4168,5 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.NameSet.insert", Sig { params: &[<Obj<TreeImpl<Name, Any>> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<TreeImpl<Name, Any>> as Param>::PASS }),
     ("IO.FS.readBinFile", Sig { params: &[<Ref<'static, Str> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, crate::containers::ByteArray>> as Param>::PASS }),
     ("Leap.addBuiltinParser", Sig { params: &[<Obj<Name> as Param>::PASS, <Obj<Name> as Param>::PASS, <bool as Param>::PASS, <Obj<Any> as Param>::PASS, <Obj<Nat> as Param>::PASS, <Obj<List<Str>> as Param>::PASS, <Ref<'static, Array<Any>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
-    ("Leap.nativeInitOrder", Sig { params: &[<Ref<'static, Any> as Param>::PASS, <Ref<'static, Nat> as Param>::PASS, <Obj<Array<Name>> as Param>::PASS, <Obj<Array<Name>> as Param>::PASS], result: <Obj<Array<Name>> as Param>::PASS }),
+    ("Leap.nativeInitOrder", Sig { params: &[<Ref<'static, Any> as Param>::PASS, <Ref<'static, Nat> as Param>::PASS, <Ref<'static, Array<Name>> as Param>::PASS, <Obj<Array<Name>> as Param>::PASS], result: <Obj<Array<Name>> as Param>::PASS }),
 ];
