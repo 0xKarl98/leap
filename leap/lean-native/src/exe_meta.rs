@@ -692,7 +692,9 @@ pub fn read_extern_attr(root: Ref<'_>, out: &mut FxHashMap<ExeName, ExternEntryK
                 _ => {}
             }
         }
-        let kind = chosen.unwrap_or(ExternEntryKind::Adhoc);
+        // No entry matching `all` or `c` behaves like `ExternEntry.opaque` (`EmitC.lean`:
+        // `| some .opaque | none` emits an ordinary Lean call).
+        let kind = chosen.unwrap_or(ExternEntryKind::Opaque);
         out.insert(ExeName::from_lean(decl_n), kind);
     }
 }
@@ -808,7 +810,7 @@ pub fn extract_exe_program<'a>(
                         (Some(ExternEntryKind::Adhoc), Some(c_sym)) => ExternEntryKind::Standard(c_sym),
                         (Some(k), _) => k,
                         (None, Some(c_sym)) => ExternEntryKind::Standard(c_sym),
-                        (None, None) => ExternEntryKind::Adhoc,
+                        (None, None) => ExternEntryKind::Opaque,
                     };
                     world.c_externs.insert(
                         fname,
@@ -925,7 +927,8 @@ pub fn extract_exe_program<'a>(
         // Both `builtinInitAttr` and `regularInitAttr` set `preserveOrder := true` (`InitAttr.lean:69`),
         // so each list is already in exact declaration order. Merge them by source position from
         // `Lean.declRangeExt` so mixed `builtin_initialize` and `initialize` blocks run in the same
-        // source order as stock's `EmitC` (`declOrderExt`).
+        // source order as stock's `EmitC` (`declOrderExt`). Where a position is missing or two are
+        // equal, the builtin hook goes first.
         let mut inits = Vec::with_capacity(builtin_inits.len() + regular_inits.len());
         let (mut bi, mut ri) = (0usize, 0usize);
         while bi < builtin_inits.len() && ri < regular_inits.len() {
