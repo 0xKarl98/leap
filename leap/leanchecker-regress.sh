@@ -629,20 +629,20 @@ check "multi-target-nonleaf-sibling-clash" bash -c '
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.UseBPrime >"'"$TMP/nl_l.out"'" 2>"'"$TMP/nl_l.err"'"
 '
 
-check "multi-target-batched-diamond-restart" bash -c '
+check "multi-target-diamond-sibling-clash" bash -c '
   LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" -v Diam.UseAPrime Diam.D >"'"$TMP/dm_s.out"'" 2>"'"$TMP/dm_s.err"'" &&
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" -v Diam.UseAPrime Diam.D >"'"$TMP/dm_l.out"'" 2>"'"$TMP/dm_l.err"'" &&
   [ "$(grep -c "^replaying Diam\.D$" "'"$TMP/dm_l.out"'")" -eq 1 ] &&
   [ "$(grep -c "^replaying Diam\.UseAPrime$" "'"$TMP/dm_l.out"'")" -eq 1 ]
 '
 
-check "multi-target-batched-own-clash-restart" bash -c '
+check "multi-target-own-clash" bash -c '
   LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_s.out"'" 2>"'"$TMP/oc_s.err"'" &&
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.OwnClash >"'"$TMP/oc_l.out"'" 2>"'"$TMP/oc_l.err"'"
 '
 
 # 7c. Transitive closure clash: Diam.APrime, Diam.Mid (import all Diam.MidBase), and Diam.TransClash.
-check "multi-target-transitive-closure-restart" bash -c '
+check "multi-target-transitive-closure-clash" bash -c '
   LEAN_PATH="'"$DIAM_LP"'" "'"$STOCK_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_s.out"'" 2>"'"$TMP/tc_s.err"'" &&
   HOME="'"$LEAP_HOME"'" LEAN_PATH="'"$DIAM_LP"'" "'"$LEAP_LC"'" Diam.UseAPrime Diam.TransClash >"'"$TMP/tc_l.out"'" 2>"'"$TMP/tc_l.err"'"
 '
