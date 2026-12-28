@@ -308,8 +308,9 @@ impl<C: Core> Elab<C> {
     /// environment gets it.
     fn note_reused(&mut self, n: Name) {
         if self.branch_realized.contains(&n) && !self.core_env_hides(n) { return; }
-        match self.command.async_realized.contains(&n).then(|| self.core_env_epoch()).flatten() {
-            Some(epoch) => { self.reused_at.insert(n, epoch); }
+        if !self.command.async_realized.contains(&n) { return; }
+        match self.core_env_epoch() {
+            Some(epoch) => self.reused_at.entry(n).or_default().push(epoch),
             None => { self.reused_at.remove(&n); }
         }
     }

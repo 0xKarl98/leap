@@ -4000,8 +4000,13 @@ pub(super) fn hidden<C: Core>(rt: &Rt<H<C>>, env: Env<'_>, n: Name) -> bool {
 pub(super) fn before_reuse<C: Core>(rt: &Rt<H<C>>, env: Env<'_>, n: Name) -> bool {
     if !rt.host.has_elab() { return false; }
     let e = rt.host.elab_ref();
-    e.reused_at.get(&n).is_some_and(|&at| !rt.host.exts.sees_epoch(env.epoch(), at))
+    e.reused_at.get(&n).is_some_and(|reuses| !reuses.iter().any(|&at| rt.host.exts.sees_epoch(env.epoch(), at)))
         && e.branch_realized.contains(&n) && e.command.async_realized.contains(&n)
+}
+
+/// Whether Lean's `containsOnBranch` does not find the realized constant `n` in `env`, whose branch asks for it.
+pub(super) fn off_branch<C: Core>(rt: &Rt<H<C>>, env: Env<'_>, n: Name) -> bool {
+    hidden(rt, env, n) || before_reuse(rt, env, n)
 }
 
 /// Changing the local constants never changes the imported half of the map.
@@ -4097,7 +4102,7 @@ pub fn replayed_constants<C: Core>(rt: &mut Rt<H<C>>, names: &[Name], state: Cor
     if names.is_empty() { return Ok(()); }
     let replays: Vec<_> = names.iter().copied().filter(|&n| {
         rt.elab().command.realized_by.get(&n).is_some_and(|r| !r.records.is_empty())
-            && (rt.elab().command.held_realizations.contains_key(&n) || state.with_value(rt, |st| hidden(rt, Env::lean(st.env()), n)))
+            && (rt.elab().command.held_realizations.contains_key(&n) || state.with_value(rt, |st| off_branch(rt, Env::lean(st.env()), n)))
     }).collect();
     // What an earlier declaration's proof realized is new to this branch, though its binding is there already.
     let reused = names.iter().any(|&n| {
@@ -19138,7 +19143,7 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     let n = super::syntax::native_name_ref(&mut rt.host, call.const_name);
     let core_state = call.core_state;
     // On the caller's branch already (Lean's `containsOnBranch`): nothing to realize or report.
-    if !rt.elab().realizes_native(n) && !core_state.with_value(rt, |st| hidden(rt, Env::lean(st.env()), n)) {
+    if !rt.elab().realizes_native(n) && !core_state.with_value(rt, |st| off_branch(rt, Env::lean(st.env()), n)) {
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
     }
     // The memoized realization, replayed into the caller's environment: its constants and records are the ones the

@@ -8125,8 +8125,7 @@ impl<C: Core> Elab<C> {
         let state = rt.host.core_state.borrow();
         let Some(state) = state.as_ref() else { return false };
         state.borrow().with_value(rt, |st| {
-            let env = env::Env::lean(st.env());
-            env::hidden(rt, env, n) || env::before_reuse(rt, env, n)
+            env::off_branch(rt, env::Env::lean(st.env()), n)
         })
     }
 
