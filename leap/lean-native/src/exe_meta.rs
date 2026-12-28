@@ -462,8 +462,8 @@ pub struct FlatBaseWorld {
     strings_off: usize,
 }
 
-const FLAT_BASE_MAGIC: &[u8; 8] = b"LEAPBW01";
-const FLAT_BASE_HEADER: usize = 88;
+const FLAT_BASE_MAGIC: &[u8; 8] = b"LEAPBW02";
+const FLAT_BASE_HEADER: usize = 120;
 const FLAT_MOD_ENTRY: usize = 24;
 const FLAT_DECL_ENTRY: usize = 20;
 
@@ -682,6 +682,8 @@ impl FlatBaseWorld {
         buf.extend_from_slice(&(num_decls as u32).to_le_bytes());
         buf.extend_from_slice(&(payload_off as u32).to_le_bytes());
         buf.extend_from_slice(&(strings_off as u32).to_le_bytes());
+        let hash_pos = buf.len();
+        buf.extend_from_slice(&[0u8; 32]);
         for (key, pkg_off, pkg_len, flags) in mod_rows {
             buf.extend_from_slice(&key);
             buf.extend_from_slice(&pkg_off.to_le_bytes());
@@ -695,6 +697,8 @@ impl FlatBaseWorld {
         }
         buf.extend_from_slice(&payload);
         buf.extend_from_slice(&strings);
+        let body_hash = blake3::hash(&buf[FLAT_BASE_HEADER..]);
+        buf[hash_pos..hash_pos + 32].copy_from_slice(body_hash.as_bytes());
         Self::from_bytes(buf, build_id, base_key)
     }
 
@@ -722,6 +726,9 @@ impl FlatBaseWorld {
             .ok_or("base world header overflow")?;
         if expected_payload != payload_off || payload_off > strings_off || strings_off > bytes.len() {
             return Err("corrupt base world offsets".into());
+        }
+        if &bytes[88..120] != blake3::hash(&bytes[FLAT_BASE_HEADER..]).as_bytes() {
+            return Err("base world body checksum mismatch".into());
         }
         Ok(Self {
             bytes: std::sync::Arc::from(bytes),
@@ -2039,6 +2046,10 @@ mod tests {
         let flat = FlatBaseWorld::build("build-1", &base_key, &[(d1, false), (d2, true)]).unwrap();
         let reloaded = FlatBaseWorld::from_bytes(flat.as_bytes().to_vec(), "build-1", &base_key).unwrap();
         assert!(FlatBaseWorld::from_bytes(flat.as_bytes().to_vec(), "build-2", &base_key).is_err());
+        let mut damaged = flat.as_bytes().to_vec();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xff;
+        assert!(FlatBaseWorld::from_bytes(damaged, "build-1", &base_key).is_err());
 
         let mut flat_world = ExeWorld::with_base(reloaded);
         assert!(flat_world.has_module(&m_init));
