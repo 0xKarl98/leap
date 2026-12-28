@@ -40,6 +40,9 @@ impl SelfDigests {
     pub(crate) fn opaque(hash: Hash) -> Self {
         Self { pub_hash: hash, meta_hash: hash, all_hash: hash, kernel_pub_hash: hash }
     }
+
+    /// The digests of what the module exports, of that with its code for compile time, and of everything.
+    pub(crate) fn level_hashes(&self) -> [Hash; 3] { [self.pub_hash, self.meta_hash, self.all_hash] }
 }
 
 impl Serialize for SelfDigests {
@@ -377,7 +380,7 @@ fn hash_str_slice(h: &mut blake3::Hasher, items: &[String]) {
 /// Whether `rec` is invisible to a `module` importer without `import all`.
 /// `DeclRanges` lives in `.olean.server` only; `ExtraModUse { exported: false, .. }` is private; records keyed by a
 /// private name that is NOT exported (`private_in_public`) are hidden by `Modules::sees_entry`.
-fn record_is_private_only(names: &Names, rec: &Record, exported_names: &FxHashSet<Name>) -> bool {
+pub(super) fn record_is_private_only(names: &Names, rec: &Record, exported_names: &FxHashSet<Name>) -> bool {
     let priv_unexported = |n: Name| names.is_private(n) && !exported_names.contains(&n);
     match rec {
         Record::DeclRanges { .. } => true,
@@ -483,7 +486,7 @@ fn original_kind_tag(kind: &Kind) -> u8 {
     }
 }
 
-fn lookup_name_json(names: &Names, v: &serde_json::Value) -> Option<Name> {
+pub(super) fn lookup_name_json(names: &Names, v: &serde_json::Value) -> Option<Name> {
     let arr = v.as_array()?;
     let mut cur = Name::ANON;
     for comp in arr {
