@@ -5387,12 +5387,12 @@ impl Workspace {
                 // What it takes is there.
             } else if dep_count == 0 {
                 // A workspace that imports none of its dependency packages yet has them ready for when it does.
-                self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg);
+                self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), &self.base, cfg), cfg);
             } else if !matches!(dep_match, DependencySetMatch::Complete(_)) {
                 let dep_mods = plan.dependencies();
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
-                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg) {
+                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), &self.base, cfg), cfg) {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -7924,14 +7924,10 @@ impl Workspace {
                         let got = staged.admit(&cache, &keys)?;
                         // What the build derived from the dependency set, of the top package, once the package is admitted:
                         // one that does not come leaves the package's admission as it is.
-                        // The derived image is slim over this binary's toolchain image: a release bundles it, and a
-                        // home of another binary makes it when it has none.
-                        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
                         let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
                             .filter(|(others, _)| staged.derived_roots().is_some_and(|roots| !has_roots(plan, &package, roots) && has_roots(others, &package, roots)))
                             .unwrap_or((plan, native_keys));
-                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg),
-                            || toolchain_startup_snapshots(&self.base, &home)) {
+                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg)) {
                             Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
                             Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
                             None => {}
@@ -8004,12 +8000,16 @@ impl Workspace {
         }
         let mut modules: Vec<crate::build::dependency_cache::SetModule> = Vec::with_capacity(toolchain.modules.len() + closure.len());
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut add = |name: &str, artifact: crate::artifact::Hash, path: PathBuf, header: &crate::artifact::Header, directory: &crate::artifact::Directory|
+        // Where an artifact has its constants, and its kernel section's hash.
+        let places = |name: &str, directory: &crate::artifact::Directory| -> Result<((u64, u64), crate::artifact::Hash), String> {
+            let (offset, len, _) = directory.place(Section::Constants).map_err(|e| format!("module {name}: {e}"))?;
+            let (_, _, kernel) = directory.place(Section::Kernel).map_err(|e| format!("module {name}: {e}"))?;
+            Ok(((offset as u64, len as u64), kernel))
+        };
+        let mut add = |name: &str, artifact: crate::artifact::Hash, path: PathBuf, header: &crate::artifact::Header, (constants, kernel): ((u64, u64), crate::artifact::Hash)|
             -> Result<(), String>
         {
             if header.module != name { return Err(format!("module {name}: an artifact of {}", header.module)); }
-            let (offset, len, _) = directory.place(Section::Constants).map_err(|e| format!("module {name}: {e}"))?;
-            let (_, _, kernel) = directory.place(Section::Kernel).map_err(|e| format!("module {name}: {e}"))?;
             let imports = header.direct.iter().map(|d| {
                 let j = *index.get(&d.module).ok_or_else(|| format!("module {name}: it imports {}, not before it in the set", d.module))?;
                 let flags = [(d.public, 'p'), (d.all, 'a'), (d.meta, 'm')].into_iter().filter(|(on, _)| *on).map(|(_, c)| c).collect();
@@ -8017,19 +8017,24 @@ impl Workspace {
             }).collect::<Result<_, String>>()?;
             index.insert(name.to_string(), modules.len());
             modules.push(crate::build::dependency_cache::SetModule {
-                name: name.to_string(), artifact, path, constants: (offset as u64, len as u64), kernel, imports,
+                name: name.to_string(), artifact, path, constants, kernel, imports,
             });
             Ok(())
         };
         for m in &toolchain.modules {
-            add(&m.header.module, m.hash, m.path.clone(), &m.header, &m.directory)?;
+            add(&m.header.module, m.hash, m.path.clone(), &m.header, places(&m.header.module, &m.directory)?)?;
         }
         let toolchain_len = toolchain.modules.len();
         let mut authority = Vec::new();
-        for (m, (name, _, entry, _)) in closure.iter().zip(hits) {
+        let headers = crate::build::par::map(&hits, |(name, _, entry, _)| {
             let path = crate::artifact::path(user.store(), &entry.artifact);
             let a = crate::artifact::Artifact::map(&path, &entry.artifact).map_err(|e| format!("module {name}: {e}"))?;
-            add(&name, entry.artifact, path, &a.header, a.directory())?;
+            let places = places(name, a.directory())?;
+            Ok::<_, String>((path, a.header, places))
+        });
+        for ((m, (name, _, entry, _)), header) in closure.iter().zip(hits).zip(headers) {
+            let (path, header, places) = header?;
+            add(&name, entry.artifact, path, &header, places)?;
             if m.package.as_deref() == Some(top) { authority.push(entry.artifact); }
         }
         let key = crate::build::deps::DependencySet::key_of(modules.iter().map(|m| &m.artifact));
@@ -8915,7 +8920,7 @@ impl Workspace {
             let graph = dependency_graph(&plan);
             let top: Vec<_> = self.archive_keys(&plan).into_iter()
                 .filter(|(_, key, top)| *top && crate::build::dependency_cache::derived_missing(key, &cache, &graph)).collect();
-            if !top.is_empty() { self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg); }
+            if !top.is_empty() { self.admit_archives(&plan, &native_keys, download_archives(top, graph, &self.base, cfg), cfg); }
             return Ok((plan, native_keys));
         }
         let keys = self.archive_keys(&plan);
@@ -8925,7 +8930,7 @@ impl Workspace {
         // left to `leap build`.
         let dependency_modules: rustc_hash::FxHashSet<String> = plan.dependencies().into_iter().map(|m| m.name.clone()).collect();
         plan.natives.retain(|n| n.modules.iter().any(|m| dependency_modules.contains(m)));
-        let downloads = download_archives(keys, dependency_graph(&plan), cfg);
+        let downloads = download_archives(keys, dependency_graph(&plan), &self.base, cfg);
         if pinned { self.natives(&plan, cfg); }
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
@@ -9403,8 +9408,9 @@ impl Workspace {
 /// eight small ones began beside it and 8 s alone). Each download runs on its own thread, and they come in the order of
 /// `keys`, each as it ends, so that the archives that came first are admitted while the others still download.
 /// The top package's download also brings what its build derived from the dependency set, for a workspace of the
-/// dependency modules `graph`.
-fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, cfg: BuildCfg)
+/// dependency modules `graph` over the toolchain set `base`, whose image the derived one is slim over: a release bundles it, and a home of
+/// another binary makes it when it has none.
+fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, base: &Path, cfg: BuildCfg)
     -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)>
 {
     use crate::build::dependency_cache::Fetched;
@@ -9414,11 +9420,12 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
     let others = keys.iter().filter(|(_, _, top)| !top).count();
     let (ended, others_ended) = std::sync::mpsc::channel::<()>();
     let mut others_ended = Some(others_ended);
+    let toolchain = load_manifest(base).key();
     let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = keys.into_iter().map(|(package, key, top)| {
         let home = home.clone();
         let ended = (!top).then(|| ended.clone());
         let others_ended = top.then(|| others_ended.take().expect("one top package"));
-        let graph = top.then(|| graph.clone());
+        let derived = top.then(|| (graph.clone(), base.to_path_buf()));
         std::thread::spawn(move || {
             let fetched = match home {
                 Some(home) => if crate::build::dependency_cache::had(&key, &home) { Fetched::Had } else { Fetched::Missing },
@@ -9435,7 +9442,11 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
                         log_line(cfg, &format!("Downloading {package} from the leap cache..."));
                     };
                     // The top package's archive, the largest, shows its progress.
-                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), graph.as_ref(), top, downloading)
+                    let derived = derived.as_ref().map(|(graph, base)| (graph, crate::build::dependency_cache::ToolchainImage {
+                        artifacts: toolchain,
+                        make: Box::new({ let base = base.clone(); move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default())) }),
+                    }));
+                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), derived, top, downloading)
                         .unwrap_or_else(|e| { log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")); Fetched::Missing })
                 }
             };
@@ -11161,8 +11172,9 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     let canon_ws = crate::build::user_cache::canonical_path(workspace);
 
     // Phase 1: read & hash each `.lean` source and canonicalize its path in parallel (dropping source bytes immediately).
-    // For larger prefixes (>= 16 modules), also speculatively read exact-key UserCache candidates in parallel using
-    // prior artifact hashes from `prior_set/modules.txt`; Phase 2 verifies exact keys before accepting any hit.
+    // For larger prefixes (>= 16 modules), also speculatively read exact-key UserCache candidates in parallel, each with its
+    // imports' prior artifact hashes from `prior_set/modules.txt`, or once their own candidates are read where it has none;
+    // Phase 2 verifies exact keys before accepting any hit.
     let raw_paths: Vec<&Path> = modules.iter().map(|m| m.file.as_path()).collect();
     let canon_paths = crate::build::user_cache::canonicalize_sources(&raw_paths);
     let base_hashes: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = base.hashes_map();
@@ -11187,12 +11199,19 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     } else {
         Default::default()
     };
-    let use_spec = !prior_ws_hashes.is_empty();
+    let use_spec = modules.len() >= 16;
+    let at: rustc_hash::FxHashMap<&str, usize> = if use_spec { modules.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect() } else { Default::default() };
+    let known = |import: &str| base_hashes.get(import).or_else(|| prior_ws_hashes.get(import)).copied();
+    let needs: Vec<Vec<usize>> = modules.iter().enumerate().map(|(idx, m)| {
+        if !use_spec { return Vec::new(); }
+        m.imports.iter().filter(|i| known(&i.module).is_none()).filter_map(|i| at.get(i.module.as_str()).copied()).filter(|&i| i < idx).collect()
+    }).collect();
     if modules.len() >= 8 && cache.has_index_entries() {
         cache.preload_stamps(&canon_ws);
     }
-    let phase1: Vec<(Option<(crate::artifact::Hash, PathBuf, PathBuf)>, Option<(crate::artifact::Hash, Option<crate::build::user_cache::CandidateEntry>)>)> =
-        crate::build::par::map(&(0..modules.len()).collect::<Vec<_>>(), |&idx| {
+    type Read = (Option<(crate::artifact::Hash, PathBuf, PathBuf)>, Option<(crate::artifact::Hash, Option<crate::build::user_cache::CandidateEntry>)>);
+    let phase1: Vec<Read> =
+        crate::build::par::after(&needs, |idx, done: &[std::sync::OnceLock<Read>]| {
             let m = modules[idx];
             let Some(mk) = cache.module_key_for_file(
                 &m.file,
@@ -11208,12 +11227,10 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             let spec = if use_spec {
                 m.imports
                     .iter()
-                    .map(|i| {
-                        base_hashes
-                            .get(i.module.as_str())
-                            .or_else(|| prior_ws_hashes.get(&i.module))
-                            .copied()
-                    })
+                    .map(|i| known(&i.module).or_else(|| {
+                        let (_, spec) = done[*at.get(i.module.as_str()).filter(|&&i| i < idx)?].get()?;
+                        Some(spec.as_ref()?.1.as_ref()?.artifact)
+                    }))
                     .collect::<Option<Vec<_>>>()
                     .map(|spec_imports| {
                         let spec_key = crate::build::user_cache::UserCache::key(&mk, &spec_imports);

@@ -48,6 +48,73 @@ pub(crate) fn map_with_threads<T: Sync, U: Send>(items: &[T], max_threads: usize
     })
 }
 
+/// `f` of each index of `needs`, in order, on up to [`THREADS`] threads: of an index once those that `needs` has for it, each before it, are
+/// done, whose results `f` finds in its second argument, where others may be missing.
+pub(crate) fn after<U: Send + Sync>(needs: &[Vec<usize>], f: impl Fn(usize, &[std::sync::OnceLock<U>]) -> U + Sync) -> Vec<U> {
+    use std::sync::{Condvar, Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
+    const PER_THREAD: usize = 16;
+    let done: Vec<OnceLock<U>> = needs.iter().map(|_| OnceLock::new()).collect();
+    let set = |i: usize| assert!(done[i].set(f(i, &done)).is_ok(), "an index done twice");
+    let workers = threads().min(needs.len().div_ceil(PER_THREAD));
+    if workers <= 1 {
+        (0..needs.len()).for_each(set);
+    } else {
+        let waits: Vec<AtomicUsize> = needs.iter().map(|n| AtomicUsize::new(n.len())).collect();
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); needs.len()];
+        for (i, n) in needs.iter().enumerate() {
+            for &j in n {
+                assert!(j < i, "an index that needs a later one");
+                dependents[j].push(i);
+            }
+        }
+        // The indices to take, the first last, and how many are not done.
+        let state = Mutex::new(((0..needs.len()).rev().filter(|&i| needs[i].is_empty()).collect::<Vec<_>>(), needs.len()));
+        let changed = Condvar::new();
+        // A worker that panics ends the others, which would wait for its index.
+        struct EndOnPanic<'a>(&'a Mutex<(Vec<usize>, usize)>, &'a Condvar);
+        impl Drop for EndOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
+                    self.1.notify_all();
+                }
+            }
+        }
+        let work = || {
+            let _end = EndOnPanic(&state, &changed);
+            let mut next = None;
+            loop {
+                let i = match next.take() {
+                    Some(i) => i,
+                    None => {
+                        let mut now = state.lock().unwrap();
+                        loop {
+                            if now.1 == 0 { return; }
+                            if let Some(i) = now.0.pop() { break i; }
+                            now = changed.wait(now).unwrap();
+                        }
+                    }
+                };
+                set(i);
+                let mut free = dependents[i].iter().copied().filter(|&d| waits[d].fetch_sub(1, Ordering::AcqRel) == 1).collect::<Vec<_>>();
+                next = free.pop();
+                let mut now = state.lock().unwrap();
+                // None are left after a panic.
+                now.1 = now.1.saturating_sub(1);
+                if now.1 == 0 { changed.notify_all(); }
+                for _ in &free { changed.notify_one(); }
+                now.0.extend(free);
+            }
+        };
+        std::thread::scope(|s| {
+            let others: Vec<_> = (1..workers).map(|_| s.spawn(work)).collect();
+            work();
+            for other in others { other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)); }
+        });
+    }
+    done.into_iter().map(|r| r.into_inner().expect("every index done")).collect()
+}
+
 /// Whether `f(i)` returns `true` for every `i` in `0..len`, checked in parallel with early exit on `false`
 /// or when `abort` is set externally. Sets `abort` to `true` when any item returns `false`.
 pub(crate) fn all_indexed_abort(
@@ -189,5 +256,34 @@ mod tests {
         let abort = std::sync::atomic::AtomicBool::new(false);
         assert!(!super::all_indexed_abort(256, &abort, |i| i != 123));
         assert!(abort.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Each index is done once, after those it needs, whose results it finds, whatever their graph: none, a chain, a random one.
+    #[test]
+    fn after_does_each_index_once_its_needs_are_done() {
+        let n = 3000;
+        let mut seed = 7u64;
+        let mut random = |below: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % below };
+        let graphs: [Vec<Vec<usize>>; 4] = [
+            vec![Vec::new(); n],
+            (0..n).map(|i| i.checked_sub(1).into_iter().collect()).collect(),
+            (0..n).map(|i| (0..if i == 0 { 0 } else { random(5) }).map(|_| random(i)).collect()).collect(),
+            vec![Vec::new(), vec![0, 0]],
+        ];
+        for needs in graphs {
+            // The length of the longest chain an index ends.
+            let depth = super::after(&needs, |i, done| needs[i].iter().map(|&j| done[j].get().expect("a need done") + 1).max().unwrap_or(0));
+            let mut expected: Vec<usize> = Vec::new();
+            for need in &needs { expected.push(need.iter().map(|&j| expected[j] + 1).max().unwrap_or(0)); }
+            assert_eq!(depth, expected);
+        }
+    }
+
+    /// A panic of one index ends the whole, not leaving those that wait for it waiting.
+    #[test]
+    #[should_panic(expected = "index 40")]
+    fn a_panic_ends_the_work_after() {
+        let needs: Vec<Vec<usize>> = (0..3000usize).map(|i| i.checked_sub(1).into_iter().collect()).collect();
+        super::after(&needs, |i, _| if i == 40 { panic!("index 40") });
     }
 }
