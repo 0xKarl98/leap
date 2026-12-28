@@ -1381,13 +1381,23 @@ pub fn parse_imports(input: &str) -> Result<(bool, Vec<Import>), (usize, String)
     })
 }
 
-/// Imports parsed from a module header, ignoring trailing header parse errors (matching stock
-/// `Lean.Elab.printImports` / `printImportSrcs`, which discard `parseImports`'s `MessageLog`).
+/// Imports parsed from a module header, matching stock `Lean.Elab.printImports` / `printImportSrcs`
+/// (`Parser.parseHeader` + `HeaderSyntax.imports`): bad modifiers (`public`/`meta`/`all` without
+/// `module`) do not stop the loop, an error inside an `import` clause yields `[anonymous]` (which
+/// `findOLean` / `findLean` rejects with exit 1), and an error before the header yields no imports.
 pub fn parse_imports_lossy(input: &str) -> Vec<Import> {
-    let s = HeaderState::read_raw(input, true, |parts, import_all, is_exported, is_meta| {
+    let mut s = HeaderState::read_raw(input, true, true, |parts, import_all, is_exported, is_meta| {
         let module = module_name(parts).expect("an identifier's part has no closing quote");
         Import { module, import_all, is_exported, is_meta }
     });
+    if s.failed_import {
+        s.imports.push(Import {
+            module: "[anonymous]".into(),
+            import_all: false,
+            is_exported: true,
+            is_meta: false,
+        });
+    }
     s.imports
 }
 
@@ -1451,7 +1461,7 @@ pub(crate) fn parse_header<'a, I>(
 fn parse_header_raw<'a, I>(
     input: &'a str, include_init: bool, import: impl FnMut(&[&'a str], bool, bool, bool) -> I,
 ) -> (Result<(bool, Vec<I>), (usize, &'static str)>, usize) {
-    let s = HeaderState::read_raw(input, include_init, import);
+    let s = HeaderState::read_raw(input, include_init, false, import);
     let bytes = s.examined.max(s.pos.saturating_add(1)).min(input.len());
     let res = match s.error {
         Some(e) => Err((s.pos, e)),
@@ -1479,6 +1489,7 @@ struct HeaderState<'a, F, I> {
     prefix: &'a str,
     parts: smallvec::SmallVec<[&'a str; 8]>,
     bad_modifier: bool,
+    failed_import: bool,
     error: Option<&'static str>,
     is_module: bool,
     // The current import's modifiers, which `module_ident` consumes.
@@ -1490,16 +1501,16 @@ struct HeaderState<'a, F, I> {
 impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
     /// The state after the header of `input`.
     fn read(input: &'a str, import: F) -> Self {
-        Self::read_raw(input, true, import)
+        Self::read_raw(input, true, false, import)
     }
 
-    fn read_raw(input: &'a str, include_init: bool, import: F) -> Self {
+    fn read_raw(input: &'a str, include_init: bool, lossy: bool, import: F) -> Self {
         let mut s = HeaderState {
             input, import, pos: 0, examined: 0, imports: Vec::new(), prefix: "", parts: smallvec::SmallVec::new(),
-            bad_modifier: false, error: None, is_module: false, is_meta: false, is_exported: false, import_all: false,
+            bad_modifier: false, failed_import: false, error: None, is_module: false, is_meta: false, is_exported: false, import_all: false,
         };
         s.whitespace();
-        if s.error.is_none() { s.header(include_init); }
+        if s.error.is_none() { s.header(include_init, lossy); }
         s
     }
 
@@ -1655,7 +1666,7 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
     }
 
     /// `ParseImports.main`.
-    fn header(&mut self, include_init: bool) {
+    fn header(&mut self, include_init: bool, lossy: bool) {
         self.is_module = self.keyword("module");
         self.is_exported = !self.is_module;
         if self.error.is_some() { return; }
@@ -1681,18 +1692,24 @@ impl<'a, F: FnMut(&[&'a str], bool, bool, bool) -> I, I> HeaderState<'a, F, I> {
                 self.examined = self.examined.max(self.pos + 1);
                 self.pos = start;
             } else {
+                let before = self.imports.len();
                 if self.modifier("all") { self.import_all = true; }
                 if self.error.is_none() { self.module_ident(); }
+                if lossy && self.error.is_some() && self.imports.len() == before {
+                    self.failed_import = true;
+                }
             }
             if self.error.is_some() {
                 if self.pos == start { self.error = None; self.bad_modifier = false; }
                 return;
             }
             if self.bad_modifier {
-                self.examined = self.examined.max(self.pos + 1);
-                self.pos = start;
                 self.bad_modifier = false;
-                return self.fail("cannot use 'public', 'meta', or 'all' without 'module'");
+                if !lossy {
+                    self.examined = self.examined.max(self.pos + 1);
+                    self.pos = start;
+                    return self.fail("cannot use 'public', 'meta', or 'all' without 'module'");
+                }
             }
         }
     }

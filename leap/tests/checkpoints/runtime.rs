@@ -3192,9 +3192,33 @@ fn lean_cli_options_match_stock() {
     let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--deps"], Some(b"prelude\n"), true);
     assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--deps prelude mismatch");
 
-    let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--deps"], Some(b"public import Init.Data.List.Basic\n"), false);
-    let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--deps"], Some(b"public import Init.Data.List.Basic\n"), true);
-    assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "--deps unparseable header mismatch");
+    let mods_src = b"public import Init.Data.List.Basic\nmeta import Init.Data.Nat.Basic\nimport all Init.Data.Option.Basic\nimport Init.Data.Bool\n";
+    for flag in ["--deps", "--src-deps"] {
+        let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", flag], Some(mods_src), false);
+        let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", flag], Some(mods_src), true);
+        assert_eq!((lc, &lout, &lerr), (sc, &sout, &serr), "{flag} bad modifiers without `module` mismatch");
+    }
+
+    // Real header parse errors: stock's `HeaderSyntax.imports` hits `unreachable!` (`PANIC` + backtrace
+    // on stderr) and then rejects the missing ident as `[anonymous]` (exit 1) or prints nothing on a
+    // pre-header error (exit 0). Leap matches exit code, stdout bytes, and the `[anonymous]` error text.
+    let strip_stock_panic = |s: &str| -> String {
+        match s.find("unknown module prefix") {
+            Some(i) => s[i..].to_owned(),
+            None => String::new(),
+        }
+    };
+    for (label, src) in [
+        ("bad-ident", &b"import Init.Data.List.Basic\nimport 5\nimport Init.Data.Nat.Basic\n"[..]),
+        ("import-eof", &b"import Init.Data.List.Basic\nimport"[..]),
+        ("unterminated-comment", &b"/- unterminated\nimport Init.Data.List.Basic\n"[..]),
+    ] {
+        for flag in ["--deps", "--src-deps"] {
+            let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", flag], Some(src), false);
+            let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", flag], Some(src), true);
+            assert_eq!((lc, &lout, &lerr), (sc, &sout, &strip_stock_panic(&serr)), "{flag} {label} mismatch");
+        }
+    }
 
     let (sc, sout, serr) = run(&stock_lean, root, &["--stdin", "--src-deps"], Some(b"import Init.NoSuchFileXYZ\n"), false);
     let (lc, lout, lerr) = run(&leap_lean, root, &["--stdin", "--src-deps"], Some(b"import Init.NoSuchFileXYZ\n"), true);
@@ -3219,10 +3243,12 @@ fn lean_cli_options_match_stock() {
     assert_eq!(sc, 0, "stock lake build failed: {serr}");
     let (lc, _, lerr) = run(&leap, &ws_leap, &["build", "MyPkg.Helper"], None, true);
     assert_eq!(lc, 0, "leap build failed: {lerr}");
-    let (sc, sout, serr) = run(&stock_lake, &ws_stock, &["env", "lean", "--deps", "MyPkg/Main.lean"], None, false);
-    let (lc, lout, lerr) = run(&leap, &ws_leap, &["env", "lean", "--deps", "MyPkg/Main.lean"], None, true);
     let norm_ws = |s: &str, ws: &std::path::Path| s.replace(ws.to_str().unwrap(), "<WS>");
-    assert_eq!((lc, norm_ws(&lout, &ws_leap), &lerr), (sc, norm_ws(&sout, &ws_stock), &serr), "workspace --deps mismatch");
+    for flag in ["--deps", "--src-deps"] {
+        let (sc, sout, serr) = run(&stock_lake, &ws_stock, &["env", "lean", flag, "MyPkg/Main.lean"], None, false);
+        let (lc, lout, lerr) = run(&leap, &ws_leap, &["env", "lean", flag, "MyPkg/Main.lean"], None, true);
+        assert_eq!((lc, norm_ws(&lout, &ws_leap), &lerr), (sc, norm_ws(&sout, &ws_stock), &serr), "workspace {flag} mismatch");
+    }
 
     // Large (>64-bit) Nat values for `-M` and `-T` are accepted like stock `String.toNat?`.
     let big = "99999999999999999999999";
