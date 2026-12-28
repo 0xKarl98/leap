@@ -9112,7 +9112,7 @@ mod stand_in_validation_tests {
         let mk_c = super::super::driver::module_cache_key(&layout, &base, 2, "", None);
 
         let exact_a = super::super::user_cache::UserCache::key(&mk_a, &[]);
-        let (trace_a, trans_a) = super::super::interface::compute_import_and_trans(true, std::iter::empty::<(super::super::interface::ImportEdge<'_>, super::super::interface::ModuleDigests)>());
+        let (trace_a, trans_a) = super::super::interface::compute_import_and_trans(true, std::iter::empty::<(super::super::interface::ImportEdge<'_>, super::super::interface::ModuleDigests)>(), []);
         let ik_a = super::super::user_cache::UserCache::interface_key(&mk_a, true, &trace_a);
         let sd_a_stale = super::super::interface::SelfDigests { pub_hash: [11; 32], kernel_pub_hash: [11; 32], meta_hash: [12; 32], all_hash: [13; 32] };
         let sd_a_iface = super::super::interface::SelfDigests { pub_hash: [21; 32], kernel_pub_hash: [21; 32], meta_hash: [22; 32], all_hash: [23; 32] };
@@ -9140,6 +9140,7 @@ mod stand_in_validation_tests {
         let (trace_b, trans_b) = super::super::interface::compute_import_and_trans(
             true,
             [(super::super::interface::ImportEdge { module: "A", public: true, all: false, meta: false }, md_a_iface)],
+            [],
         );
         let ik_b = super::super::user_cache::UserCache::interface_key(&mk_b, true, &trace_b);
         let sd_b = super::super::interface::SelfDigests { pub_hash: [31; 32], kernel_pub_hash: [31; 32], meta_hash: [32; 32], all_hash: [33; 32] };
@@ -9153,6 +9154,7 @@ mod stand_in_validation_tests {
         let (trace_c, _) = super::super::interface::compute_import_and_trans(
             true,
             [(super::super::interface::ImportEdge { module: "B", public: true, all: false, meta: false }, md_b)],
+            [],
         );
         let ik_c = super::super::user_cache::UserCache::interface_key(&mk_c, true, &trace_c);
         let sd_c = super::super::interface::SelfDigests { pub_hash: [41; 32], kernel_pub_hash: [41; 32], meta_hash: [42; 32], all_hash: [43; 32] };
