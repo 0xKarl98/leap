@@ -236,6 +236,28 @@ def testContainers : String :=
   ]
   String.intercalate "," s
 
+inductive TwoCell where
+  | pair (a b : Nat)
+  | empty
+
+@[noinline] def resetOrDrop (c : TwoCell) (keep : Bool) : TwoCell :=
+  match c with
+  | .pair a b => if keep then .pair (b + 1) (a + 2) else .empty
+  | .empty => .empty
+
+@[noinline] def cellTag : TwoCell → Nat
+  | .pair a b => a * 100 + b
+  | .empty => 0
+
+def testResetDel : String :=
+  -- Exercise Reset + Reuse and Reset + Del on both exclusive and shared objects.
+  let shared := TwoCell.pair 3 4
+  let r1 := resetOrDrop shared false
+  let r2 := resetOrDrop shared true
+  let r3 := resetOrDrop (TwoCell.pair 5 6) false
+  let r4 := resetOrDrop (TwoCell.pair 7 8) true
+  s!"{cellTag shared},{cellTag r1},{cellTag r2},{cellTag r3},{cellTag r4}"
+
 def main (args : List String) : IO UInt32 := do
   IO.println s!"args={args}"
   IO.println s!"nat={testNat}"
@@ -243,6 +265,7 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"fix={testFixedInts}"
   IO.println s!"flt={testFloats}"
   IO.println s!"cnt={testContainers}"
+  IO.println s!"rdel={testResetDel}"
   let t1 := Task.spawn fun _ => (List.range 100).foldl (· + ·) 0
   let t2 := Task.map (· * 2) t1
   let t3 := Task.bind t2 fun n => Task.pure (n + 1)

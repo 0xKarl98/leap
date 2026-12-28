@@ -1155,10 +1155,18 @@ impl ExeFun<'_, '_> {
                     }
                 }
                 Instr::Del(x) => {
+                    // Match `lean.h:611-615` (`lean_del_object`): `x` comes from `Reset`, which
+                    // yields `lean_box(0)` (scalar) when the source object was shared.
                     let o = self.rd(*x);
+                    let s = self.is_scalar(&o);
+                    let (del, done) = (self.l(), self.l());
+                    self.line(&format!("br i1 {s}, label %{done}, label %{del}, !prof !0"));
+                    self.begin(&del);
                     let p = self.t();
                     self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
-                    self.line(&format!("call void @mi_free(ptr {p})"));
+                    self.line(&format!("call void @lean_free_object(ptr {p})"));
+                    self.line(&format!("br label %{done}"));
+                    self.begin(&done);
                 }
             }
         }
