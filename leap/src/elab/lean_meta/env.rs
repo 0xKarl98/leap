@@ -17242,11 +17242,12 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
                 return Ok(None);
             }
         }
-        let changed = decl.as_ref().is_some_and(|d| {
-            rt.host.exts.resolved_ir.get(&f).is_some_and(|&prev| prev != d.borrow().addr())
-                || (is_multi_owner_fun(rt, f, m.erase())
-                    && rt.fns.quick_decl_addr(f as usize).is_some_and(|prev| prev != d.borrow().addr()))
-        });
+        let changed = match &decl {
+            Some(d) => rt.host.exts.resolved_ir.get(&f).is_some_and(|&prev| prev != d.borrow().addr())
+                || (rt.fns.quick_decl_addr(f as usize).is_some_and(|prev| prev != d.borrow().addr())
+                    && (is_multi_owner_fun(rt, f, m.erase()) || runs_a_plugins_code(rt, env, m)?)),
+            None => false,
+        };
         // An import cannot refer to this evaluation's local declarations. Stop at
         // that edge unless the runtime holds another environment's definition.
         // Look up each direct callee once, whether its code has run yet or not.
@@ -17272,6 +17273,12 @@ fn load_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Nam
         }
     }
     scope_reachable(rt, n, own).map(Some)
+}
+
+/// Whether other code that the runtime's function `m` has can be a plugin's of the current module's library: the module declares
+/// `m` itself.
+fn runs_a_plugins_code<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, m: Ref<'_, lean::Name>) -> R<bool> {
+    Ok(rt.host.exts.plugins.is_some() && !is_imported_for_eval(rt, env, m)?)
 }
 
 /// The runtime's function for the version for boxed arguments that a function `d` can have. A function value is a closure of it
@@ -17309,8 +17316,8 @@ fn changed_reachable<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, module_env: Ref<'
             continue;
         };
         let changed = rt.host.exts.resolved_ir.get(&f).is_some_and(|&prev| prev != decl.borrow().addr())
-            || (is_multi_owner_fun(rt, f, m.erase())
-                && rt.fns.quick_decl_addr(f as usize).is_some_and(|prev| prev != decl.borrow().addr()));
+            || (rt.fns.quick_decl_addr(f as usize).is_some_and(|prev| prev != decl.borrow().addr())
+                && (is_multi_owner_fun(rt, f, m.erase()) || runs_a_plugins_code(rt, env, m)?));
         // An import's code uses nothing of the module's.
         if !changed && !m.same(n) && is_imported_for_eval(rt, env, m)? { continue; }
         let own = changed || (!env.same(module_env) && visible_build_ir_decl(rt, m.erase()).is_none()
