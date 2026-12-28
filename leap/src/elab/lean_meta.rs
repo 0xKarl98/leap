@@ -5090,7 +5090,7 @@ pub fn prepare_program_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, 
     prepare_module_header(&mut meta.rt, module, file, text, settings).map_err(|Trap(t)| format!("meta layer: {t}"))
 }
 
-pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: Option<&str>) -> Result<(), String> {
+pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: Option<&str>, plugins: Option<crate::name::Name>) -> Result<(), String> {
     let module = e.module;
     e.deprecated_syntax = None;
     let settings = settings.unwrap_or(NO_LAKE_SETTINGS);
@@ -5103,13 +5103,14 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
     let rt = &mut meta.rt;
     prepare_module_header(rt, module, file, text, settings)
         .and_then(|()| traces::begin_profile(rt))
-        .and_then(|()| match env::run_initializers(rt, module)? {
-            Ok(()) => {
-                rt.release_prepared_cache();
-                crate::elab::return_freed_memory();
-                Ok(())
+        .and_then(|()| {
+            // `runFrontend` loads the plugins before it processes the header.
+            for (imports, of) in plugins.map(|p| (p, "the plugins' initializers")).into_iter().chain([(module, "the imports' initializers")]) {
+                if let Err(e) = env::run_initializers(rt, imports)? { return env::io_error_trap(rt, e, of); }
             }
-            Err(e) => env::io_error_trap(rt, e, "the imports' initializers"),
+            rt.release_prepared_cache();
+            crate::elab::return_freed_memory();
+            Ok(())
         })
         .and_then(|()| env::environment(rt, module))
         .and_then(|env| {

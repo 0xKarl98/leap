@@ -6330,7 +6330,7 @@ impl Workspace {
             };
             // The plan has the build itself for a module whose source is gone ([`crate::build::plan::Headers`]).
             let current = m.file == olean || match chosen {
-                Some(_) => is_fetched(&m.name) && m.imports.iter().all(|i| is_fetched(&i.module)) && crate::build::plan::is_pinned_build(&m.file, &olean, &pinned),
+                Some(_) => is_fetched(&m.name) && m.dependencies().all(|d| is_fetched(d)) && crate::build::plan::is_pinned_build(&m.file, &olean, &pinned),
                 None => crate::build::plan::source_traced(&m.name, &m.file, &olean),
             };
             Some((olean, current))
@@ -6343,7 +6343,7 @@ impl Workspace {
             loop {
                 let before = old.len();
                 for m in &modules {
-                    if m.imports.iter().any(|i| old.contains(i.module.as_str())) { old.insert(&m.name); }
+                    if m.dependencies().any(|d| old.contains(d)) { old.insert(&m.name); }
                 }
                 if old.len() == before { break; }
             }
@@ -7845,7 +7845,7 @@ impl Workspace {
         let mut imports: std::collections::HashMap<&str, std::collections::BTreeSet<&str>> = Default::default();
         for m in &deps {
             let Some(p) = m.package.as_deref() else { continue };
-            imports.entry(p).or_default().extend(m.imports.iter().filter_map(|i| package_of.get(i.module.as_str()).copied()).filter(|&q| q != p));
+            imports.entry(p).or_default().extend(m.dependencies().filter_map(|d| package_of.get(d).copied()).filter(|&q| q != p));
         }
         let mut closure = std::collections::BTreeSet::new();
         let mut todo = vec![package.to_string()];
@@ -8958,7 +8958,7 @@ impl Workspace {
             // is, which a consumer plans itself.
             let dependencies: std::collections::HashSet<&str> = plan.dependencies().into_iter().map(|m| m.name.as_str()).collect();
             let mut roots: Vec<String> = plan.modules.iter().filter(|m| m.package == plan.root)
-                .flat_map(|m| m.imports.iter().map(|i| i.module.clone())).filter(|i| dependencies.contains(i.as_str())).collect();
+                .flat_map(|m| m.dependencies()).filter(|d| dependencies.contains(d)).map(str::to_owned).collect();
             roots.sort();
             roots.dedup();
             let closure = plan.closure(&roots).expect("the roots, dependency modules");
@@ -9408,7 +9408,7 @@ fn dependency_graph(plan: &Plan) -> crate::build::dependency_cache::DependencyGr
     let deps = plan.dependencies();
     let names: std::collections::HashSet<&str> = deps.iter().map(|m| m.name.as_str()).collect();
     crate::build::dependency_cache::DependencyGraph(deps.iter().map(|m| {
-        (m.name.clone(), m.imports.iter().map(|i| i.module.clone()).filter(|i| names.contains(i.as_str())).collect())
+        (m.name.clone(), m.dependencies().map(str::to_owned).filter(|i| names.contains(i.as_str())).collect())
     }).collect())
 }
 
@@ -9644,7 +9644,7 @@ fn pack_canonical_dependency_set_in(
         deps.iter().enumerate().map(|(k, m)| (m.name.as_str(), k)).collect();
     let order = crate::artifact::canonical_order(
         &(0..deps.len()).collect::<Vec<_>>(),
-        &|k| deps[k].imports.iter().filter_map(|i| index.get(i.module.as_str()).copied()).collect(),
+        &|k| deps[k].dependencies().filter_map(|d| index.get(d).copied()).collect(),
         &|k| deps[k].name.clone(),
     );
     let modules: Vec<(String, crate::artifact::Hash)> =
@@ -9733,7 +9733,7 @@ impl<'a, 'm> ReportScope<'a, 'm> {
                 .modules
                 .iter()
                 .filter(|m| needed.contains(m.name.as_str()))
-                .flat_map(|m| m.imports.iter().map(|imp| imp.module.as_str()))
+                .flat_map(|m| m.dependencies())
                 .collect();
             plan.elab_only_targets
                 .iter()
@@ -10796,7 +10796,7 @@ fn lake_fresh_for(
         if let Some(&f) = memo.get(name) { return f; }
         let m = by_name[name];
         let own = own_map.get(name).copied().unwrap_or(false);
-        let f = own && m.imports.iter().all(|i| !by_name.contains_key(i.module.as_str()) || fresh(i.module.as_str(), by_name, own_map, memo));
+        let f = own && m.dependencies().all(|d| !by_name.contains_key(d) || fresh(d, by_name, own_map, memo));
         memo.insert(name, f);
         f
     }
@@ -11026,7 +11026,7 @@ fn portable_pack_indices(
     let mut kept = Vec::with_capacity(entries.len());
     for (i, (dep, (name, _, entry))) in dependencies.iter().zip(entries).enumerate() {
         debug_assert_eq!(dep.name, *name);
-        if entry.path_dependent || entry.has_external_abs || dep.imports.iter().any(|imp| omitted.contains(imp.module.as_str())) {
+        if entry.path_dependent || entry.has_external_abs || dep.dependencies().any(|d| omitted.contains(d)) {
             omitted.insert(dep.name.as_str());
             continue;
         }
@@ -11155,14 +11155,8 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             };
             let (norm_src, real_src) = &canon_paths[idx];
             let spec = if use_spec {
-                m.imports
-                    .iter()
-                    .map(|i| {
-                        base_hashes
-                            .get(i.module.as_str())
-                            .or_else(|| prior_ws_hashes.get(&i.module))
-                            .copied()
-                    })
+                m.dependencies()
+                    .map(|d| base_hashes.get(d).or_else(|| prior_ws_hashes.get(d)).copied())
                     .collect::<Option<Vec<_>>>()
                     .map(|spec_imports| {
                         let spec_key = crate::build::user_cache::UserCache::key(&mk, &spec_imports);
@@ -11199,12 +11193,12 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             candidates.push(None);
             continue;
         };
-        let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
+        let Some(imports) = m.dependencies().map(|d| hashes.get(d).copied()).collect::<Option<Vec<_>>>() else {
             candidates.push(None);
             continue;
         };
         let exact_key = crate::build::user_cache::UserCache::key(mk, &imports);
-        let dep_iface = allow_interface && m.imports.iter().any(|i| iface_hit.contains(i.module.as_str()));
+        let dep_iface = allow_interface && m.dependencies().any(|d| iface_hit.contains(d));
         let reject_stand_in = check_stock_oleans
             && native_keys.get(&m.name).is_some_and(|k| k.is_unverified())
             && m.olean.is_none();
@@ -11255,7 +11249,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                     else {
                         continue;
                     };
-                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(prev_m.module, edges);
+                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(prev_m.module, edges, []);
                     let self_d = prev_cand
                         .self_digests
                         .unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(prev_cand.artifact));
@@ -11280,7 +11274,8 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                     ))
                 })
                 .collect::<Option<Vec<_>>>()
-                .map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges));
+                .zip(m.plugin_digests(|p| dmap.get(p).copied()))
+                .map(|(edges, plugins)| crate::build::interface::compute_import_and_trans(m.module, edges, plugins));
             let Some((trace, _)) = trans_info.as_ref() else {
                 candidates.push(None);
                 continue;
@@ -11322,7 +11317,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                         ))
                     })
                     .collect::<Option<Vec<_>>>()
-                    .map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges).1)
+                    .map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges, []).1)
             });
             if let Some(trans_d) = trans_d {
                 let self_d = cand.self_digests.unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(cand.artifact));
@@ -11396,7 +11391,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     let mut tainted: rustc_hash::FxHashSet<&str> = Default::default();
     let mut entries = Vec::with_capacity(modules.len());
     for (i, ((m, pre_m), slot)) in modules.iter().zip(&pre).zip(validated).enumerate() {
-        let dep_tainted = m.imports.iter().any(|imp| tainted.contains(imp.module.as_str()));
+        let dep_tainted = m.dependencies().any(|d| tainted.contains(d));
         if !dep_tainted && !had_candidate[i] {
             continue;
         }
@@ -11425,7 +11420,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                     })
                     .collect::<Option<Vec<_>>>()
                 {
-                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(m.module, edges);
+                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(m.module, edges, []);
                     let self_d = e
                         .self_digests
                         .unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(e.artifact));
@@ -11437,14 +11432,15 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
         }
         tainted.insert(&m.name);
         let Some((mk, norm_src, real_src)) = pre_m else { continue };
-        let Some(imports) = m.imports.iter().map(|imp| final_hashes.get(imp.module.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let Some(imports) = m.dependencies().map(|d| final_hashes.get(d).copied()).collect::<Option<Vec<_>>>() else { continue };
         let exact_ck = crate::build::user_cache::UserCache::key(mk, &imports);
-        let dep_iface = allow_interface && m.imports.iter().any(|imp| final_iface.contains(imp.module.as_str()));
+        let dep_iface = allow_interface && m.dependencies().any(|d| final_iface.contains(d));
         let trans_info = if allow_interface {
             m.imports.iter().map(|imp| {
                 let d = final_digests.get(imp.module.as_str()).copied()?;
                 Some((crate::build::interface::ImportEdge { module: &imp.module, public: imp.is_exported, all: imp.import_all, meta: imp.is_meta }, d))
-            }).collect::<Option<Vec<_>>>().map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges))
+            }).collect::<Option<Vec<_>>>().zip(m.plugin_digests(|p| final_digests.get(p).copied()))
+                .map(|(edges, plugins)| crate::build::interface::compute_import_and_trans(m.module, edges, plugins))
         } else {
             None
         };
@@ -14922,7 +14918,7 @@ fn has_any_cached_artifact(
     let mut hashes: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = base.hashes_map();
     for m in modules {
         let Ok(source) = std::fs::read(&m.file) else { continue };
-        let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
+        let Some(imports) = m.dependencies().map(|d| hashes.get(d).copied()).collect::<Option<Vec<_>>>() else {
             continue;
         };
         let module_key = crate::build::user_cache::UserCache::key(

@@ -359,6 +359,11 @@ impl Layout {
         self.imports[k].iter().map(|&(j, _)| j).chain(self.plugins.get(&k).into_iter().flatten().copied())
     }
 
+    /// The plugins of module `k`'s library with their digests, none while `digests` has not those of one.
+    pub(super) fn plugin_digests(&self, k: usize, digests: impl Fn(usize) -> Option<super::interface::ModuleDigests>) -> Option<Vec<(&str, super::interface::ModuleDigests)>> {
+        self.plugins.get(&k).into_iter().flatten().map(|&j| Some((self.names[j].as_str(), digests(j)?))).collect()
+    }
+
     /// The dependency modules the selected build imports directly or has as plugins, in build order.
     pub fn roots(&self, order: &[usize]) -> Vec<&str> {
         let mut is_root = vec![false; self.deps];

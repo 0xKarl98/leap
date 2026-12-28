@@ -854,6 +854,7 @@ impl LspBase {
             out: work_dir.0.clone(),
             replay_notice: None,
             recovery_image: driver::RecoveryImage::new(&base.dir, &cache_source, &artifacts),
+            plugin_modules: Default::default(),
             artifacts,
         };
         if restored {
@@ -1442,7 +1443,7 @@ impl LspSession {
         cx.e.file_text = fe.file.src.clone();
         (*cx.e.file_lines).clone_from(&fe.file.lines);
         let server_settings = with_in_server_setting(config.settings.as_deref());
-        lean_meta::begin_module(&mut cx.e, &file_path_str, text, Some(&server_settings))
+        lean_meta::begin_module(&mut cx.e, &file_path_str, text, Some(&server_settings), None)
             .map_err(|e| (0, e))?;
 
         let aliases = lean_meta::parser::registered_aliases(&mut cx.e).map_err(|e| (0, e))?;

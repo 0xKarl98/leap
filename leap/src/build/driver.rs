@@ -1026,6 +1026,7 @@ fn build_with(
             layout.imports[k].iter().map(|(j, f)| (*j as u32, f.contains('p'), f.contains('a'), f.contains('m'))).collect();
         modules.add_module(name, &imports, layout.module[k]);
     }
+    let plugin_modules = add_plugin_modules(&layout, &mut m.st.names, &mut modules);
     m.modules = Some(modules);
     m.info.cache_views(&snap);
     let planned_modules: Vec<u32> = if program_extra.is_empty() {
@@ -1127,7 +1128,7 @@ fn build_with(
     };
     startup_phase("parser tables", &mut phase);
     let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, supervised: recovery.active(), reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_helpers: FxHashMap::default(), stock_oleans: FxHashMap::default(), search_path, stock_auxiliaries: FxHashMap::default(),
-        out: out.to_path_buf(), replay_notice: run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE)), recovery_image: RecoveryImage::new(&set.dir, cache_source, &artifacts), artifacts };
+        out: out.to_path_buf(), replay_notice: run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE)), recovery_image: RecoveryImage::new(&set.dir, cache_source, &artifacts), artifacts, plugin_modules };
     // From here on the parser reads the elaborator, whose meta layer runs the parsers written in Lean.
     let defer_dep_parsers = lanes.is_some() && parser_cache.is_none() && !toolchain;
     if !toolchain {
@@ -4132,6 +4133,27 @@ pub(super) struct Cx {
     pub(super) recovery_image: RecoveryImage,
     /// The build's module artifacts.
     pub(super) artifacts: super::artifacts::Artifacts,
+    /// For each module whose library has plugins, the module that imports them ([`add_plugin_modules`]).
+    pub(super) plugin_modules: FxHashMap<usize, Name>,
+}
+
+/// Add to `modules` a module without contents for each list of plugins of the libraries, which imports them: the plugins'
+/// initializers run in its environment, and the library's modules see nothing of them. By module of the build.
+fn add_plugin_modules(layout: &Layout, names: &mut crate::name::Names, modules: &mut crate::modules::Modules) -> FxHashMap<usize, Name> {
+    let mut made: FxHashMap<&[usize], Name> = FxHashMap::default();
+    let mut users: Vec<_> = layout.plugins.iter().collect();
+    users.sort_unstable_by_key(|&(k, _)| k);
+    users.into_iter().map(|(&k, plugins)| {
+        let count = made.len();
+        (k, *made.entry(plugins).or_insert_with(|| {
+            // No file has a module of this name.
+            let root = names.str(Name::ANON, "_plugins");
+            let name = names.num(root, count as u64);
+            let imports: Vec<(u32, bool, bool, bool)> = plugins.iter().map(|&j| (j as u32, true, false, false)).collect();
+            modules.add_module(name, &imports, false);
+            name
+        }))
+    }).collect()
 }
 
 impl Cx {
@@ -4405,7 +4427,7 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
         drain_pending_begin(cx);
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }
-    if let Err(reason) = crate::elab::lean_meta::begin_module(&mut cx.e, &display, &text, settings) {
+    if let Err(reason) = crate::elab::lean_meta::begin_module(&mut cx.e, &display, &text, settings, cx.plugin_modules.get(&k).copied()) {
         drain_pending_begin(cx);
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
     }

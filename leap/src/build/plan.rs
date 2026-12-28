@@ -369,6 +369,11 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Module {
+    /// Its library's plugins with their digests, none while `digests` has not those of one.
+    pub(crate) fn plugin_digests(&self, digests: impl Fn(&str) -> Option<super::interface::ModuleDigests>) -> Option<Vec<(&str, super::interface::ModuleDigests)>> {
+        self.plugins.iter().map(|p| Some((p.as_str(), digests(p)?))).collect()
+    }
+
     /// The modules that are built before it: those it imports and its library's plugins.
     pub fn dependencies(&self) -> impl Iterator<Item = &str> {
         self.imports.iter().map(|i| i.module.as_str()).chain(self.plugins.iter().map(String::as_str))

@@ -2634,6 +2634,7 @@ impl<'a> Zygote<'a> {
                     dep_md,
                 )
             }),
+            [],
         );
         let md = super::interface::ModuleDigests { self_d, trans_d };
         self.module_digests[j] = Some(md);
@@ -2718,11 +2719,11 @@ impl<'a> Zygote<'a> {
 
     fn published_module_on_stand_ins(&mut self, j: usize) -> bool {
         let deps = self.layout.deps;
-        let imports = &self.layout.imports;
+        let layout = self.layout;
         let dep_on_stand_ins = &self.held.on_stand_ins;
         let published_rows = &self.published_rows;
         let stripe = &self.stripe;
-        module_on_stand_ins_with(deps, imports, dep_on_stand_ins, &mut self.published_on_stand_ins, j, &mut |idx| {
+        module_on_stand_ins_with(deps, &|k| layout.dependencies(k).collect(), dep_on_stand_ins, &mut self.published_on_stand_ins, j, &mut |idx| {
             published_rows[idx].clone().or_else(|| stripe.load(idx, false))
         })
     }
@@ -2741,10 +2742,8 @@ impl<'a> Zygote<'a> {
         };
         let mut items: Vec<(usize, PrecomputedHit, bool, bool)> = Vec::with_capacity(batch.len());
         for ((k, hit), is_stand_in) in batch.into_iter().zip(stand_ins) {
-            let upstream = (0..self.layout.imports[k].len()).any(|i| {
-                let j = self.layout.imports[k][i].0;
-                self.published_module_on_stand_ins(j)
-            });
+            let layout = self.layout;
+            let upstream = layout.dependencies(k).any(|j| self.published_module_on_stand_ins(j));
             self.published_on_stand_ins[k] = Some(upstream || is_stand_in);
             items.push((k, hit, is_stand_in, upstream));
         }
@@ -2872,7 +2871,7 @@ impl<'a> Zygote<'a> {
                 let mut misses: Vec<usize> = Vec::new();
                 while let Some(k) = queue.pop_front() {
                     let mut imp_info: Vec<(usize, Option<crate::artifact::Hash>, Option<super::interface::ModuleDigests>, bool)> =
-                        Vec::with_capacity(self.layout.imports[k].len());
+                        Vec::new();
                     let layout = self.layout;
                     for j in layout.dependencies(k) {
                         if let Some(&art) = tentative_art.get(&j) {
@@ -2917,16 +2916,8 @@ impl<'a> Zygote<'a> {
                             },
                             dep_md,
                         ))
-                    }).collect::<Option<Vec<_>>>().and_then(|mut edges| {
-                        let (trace, trans) = super::interface::compute_import_and_trans(layout.module[k], edges.iter().cloned());
-                        let Some(plugins) = layout.plugins.get(&k) else { return Some((trace, trans)) };
-                        // All of a plugin is in what the module is built with, and none of it in what an importer sees.
-                        for &j in plugins {
-                            let dep_md = imp_info.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, _, md, _)| md)?;
-                            edges.push((super::interface::ImportEdge { module: &layout.names[j], public: false, all: true, meta: true }, dep_md));
-                        }
-                        Some((super::interface::compute_import_and_trans(layout.module[k], edges).0, trans))
-                    });
+                    }).collect::<Option<Vec<_>>>().zip(layout.plugin_digests(k, |j| imp_info.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, _, md, _)| md)))
+                        .map(|(edges, plugins)| super::interface::compute_import_and_trans(layout.module[k], edges, plugins));
                     let exact = if dep_iface {
                         None
                     } else {
@@ -3028,7 +3019,7 @@ impl<'a> Zygote<'a> {
             // Fallback wave-by-wave lookup when any speculative candidate failed validation.
             self.ensure_source_paths(&ready);
             let imports: Vec<Vec<(usize, Option<crate::artifact::Hash>, Option<super::interface::ModuleDigests>, bool)>> = ready.iter()
-                .map(|&k| self.layout.imports[k].iter().map(|&(j, _)| (j, self.published_artifact(j), self.published_digests(j), self.iface_hit[j])).collect()).collect();
+                .map(|&k| self.layout.dependencies(k).map(|j| (j, self.published_artifact(j), self.published_digests(j), self.iface_hit[j])).collect()).collect();
             let (c, layout) = (self.cache.as_ref().expect("the user's cache"), self.layout);
             if !c.cache.stamps_loaded() && ready.len() >= 8 && c.cache.has_index_entries() {
                 c.cache.preload_stamps(&self.canon_ws);
@@ -3062,7 +3053,8 @@ impl<'a> Zygote<'a> {
                         },
                         dep_md,
                     ))
-                }).collect::<Option<Vec<_>>>().map(|edges| super::interface::compute_import_and_trans(layout.module[k], edges));
+                }).collect::<Option<Vec<_>>>().zip(layout.plugin_digests(k, |j| imports.iter().find(|&&(i, _, _, _)| i == j).and_then(|&(_, _, md, _)| md)))
+                    .map(|(edges, plugins)| super::interface::compute_import_and_trans(layout.module[k], edges, plugins));
                 let exact = if dep_iface {
                     None
                 } else {
@@ -5633,10 +5625,10 @@ fn withdraw_stale_with(stripe: &Stripe, artifacts: &super::artifacts::Artifacts,
     let mut verify_buf: Option<Vec<u8>> = None;
     for k in layout.deps..n {
         if !selected[k] { continue; }
-        let dep_withdrawn = layout.imports[k].iter().any(|&(j, _)| {
+        let dep_withdrawn = layout.dependencies(k).any(|j| {
             j >= layout.deps && (withdrawn[j] || has_withdrawn_in_closure[j])
         });
-        let dep_absent = layout.imports[k].iter().any(|&(j, _)| {
+        let dep_absent = layout.dependencies(k).any(|j| {
             j >= layout.deps && ((valid[j].is_none() && !published_failed[j] && !withdrawn[j]) || has_absent_in_closure[j])
         });
         has_withdrawn_in_closure[k] = dep_withdrawn;
@@ -6323,7 +6315,7 @@ pub(super) fn precompute_user_cache(
     for k in layout.deps..n {
         if !selected[k] { continue; }
         let mut cnt = 0usize;
-        for &(j, _) in &layout.imports[k] {
+        for j in layout.dependencies(k) {
             if j >= layout.deps && selected[j] {
                 importers[j].push(k);
                 cnt += 1;
@@ -6349,7 +6341,7 @@ pub(super) fn precompute_user_cache(
         let module = module_keys[k].as_ref().expect("a selected module's module key");
         let (norm_src, real_src) = source_paths[k].as_ref().expect("source path resolved");
         let artifact = |j| resolved_art[j];
-        let dep_iface = layout.imports[k].iter().any(|&(j, _)| resolved_iface[j]);
+        let dep_iface = layout.dependencies(k).any(|j| resolved_iface[j]);
         let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.is_unverified())
             && layout.oleans[k].is_none();
         let pref = (!reject_stand_in)
@@ -6374,7 +6366,8 @@ pub(super) fn precompute_user_cache(
                 },
                 dep_md,
             ))
-        }).collect::<Option<Vec<_>>>().map(|edges| super::interface::compute_import_and_trans(layout.module[k], edges));
+        }).collect::<Option<Vec<_>>>().zip(layout.plugin_digests(k, |j| resolved_digests[j]))
+            .map(|(edges, plugins)| super::interface::compute_import_and_trans(layout.module[k], edges, plugins));
         // Never accept an exact-key hit when any direct import is an un-repacked interface hit.
         let exact = if dep_iface {
             None
@@ -6435,7 +6428,7 @@ pub(super) fn precompute_user_cache(
     let mut any_invalidated = false;
     let mut invalidated_order = Vec::new();
     for ((k, _, from_iface, iface_key, digests), entry_opt) in candidates.into_iter().zip(validated) {
-        if layout.imports[k].iter().any(|&(j, _)| invalidated[j]) || entry_opt.is_none() {
+        if layout.dependencies(k).any(|j| invalidated[j]) || entry_opt.is_none() {
             invalidated[k] = true;
             any_invalidated = true;
             resolved_art[k] = None;
@@ -6447,7 +6440,7 @@ pub(super) fn precompute_user_cache(
         }
     }
     for k in misses {
-        if layout.imports[k].iter().any(|&(j, _)| invalidated[j]) {
+        if layout.dependencies(k).any(|j| invalidated[j]) {
             invalidated[k] = true;
             invalidated_order.push(k);
         } else {
@@ -6472,7 +6465,7 @@ pub(super) fn precompute_user_cache(
         let mut ready: Vec<usize> = Vec::new();
         for &k in &invalidated_order {
             let mut cnt = 0usize;
-            for &(j, _) in &layout.imports[k] {
+            for j in layout.dependencies(k) {
                 if j >= layout.deps && selected[j] && resolved_art[j].is_none() {
                     cnt += 1;
                 }
@@ -6488,7 +6481,7 @@ pub(super) fn precompute_user_cache(
                 let module = module_keys[k].as_ref().expect("a selected module's module key");
                 let (norm_src, real_src) = source_paths[k].as_ref().expect("source path resolved");
                 let artifact = |j| resolved_art[j];
-                let dep_iface = layout.imports[k].iter().any(|&(j, _)| resolved_iface[j]);
+                let dep_iface = layout.dependencies(k).any(|j| resolved_iface[j]);
                 let reject_stand_in = c.native_keys.get(&layout.names[k]).is_some_and(|nk| nk.is_unverified())
                     && layout.oleans[k].is_none();
                 let pref = (!reject_stand_in)
@@ -6510,7 +6503,8 @@ pub(super) fn precompute_user_cache(
                         },
                         dep_md,
                     ))
-                }).collect::<Option<Vec<_>>>().map(|edges| super::interface::compute_import_and_trans(layout.module[k], edges));
+                }).collect::<Option<Vec<_>>>().zip(layout.plugin_digests(k, |j| resolved_digests[j]))
+            .map(|(edges, plugins)| super::interface::compute_import_and_trans(layout.module[k], edges, plugins));
                 let exact = if dep_iface {
                     None
                 } else {
@@ -6599,7 +6593,7 @@ fn exact_required_mask_from(
         if !mask[d] {
             continue;
         }
-        for &(j, _) in &layout.imports[d] {
+        for j in layout.dependencies(d) {
             if j >= layout.deps && selected[j] {
                 mask[j] = true;
             }
@@ -6659,7 +6653,7 @@ fn sees_present_bodies(layout: &Layout, modules: &[usize]) -> Vec<bool> {
     }
     let mut visited = vec![false; layout.names.len()];
     while let Some(d) = below.pop() {
-        for &(j, _) in &layout.imports[d] {
+        for j in layout.dependencies(d) {
             if !std::mem::replace(&mut visited[j], true) {
                 seen[j] = true;
                 below.push(j);
@@ -6689,13 +6683,13 @@ fn resolve_kernel_baseline_with(
         return empty();
     }
     for &u in &unpublished {
-        for &(j, _) in &layout.imports[u] { needed[j] = true; }
+        for j in layout.dependencies(u) { needed[j] = true; }
     }
     for d in (layout.deps..n).rev() {
         if !needed[d] {
             continue;
         }
-        for &(j, _) in &layout.imports[d] { needed[j] = true; }
+        for j in layout.dependencies(d) { needed[j] = true; }
     }
     let iface_needed: Vec<usize> = (layout.dep_end..n)
         .filter(|&k| needed[k] && hits[k].as_ref().and_then(|o| o.as_ref()).is_some_and(|h| h.from_iface))
@@ -6745,7 +6739,7 @@ fn resolve_kernel_baseline_with(
         // Collect candidate baseline hash `V_0` referenced by `iface_needed` direct importers for each exact-hit boundary.
         let mut candidate_v0: Vec<Option<Option<crate::artifact::Hash>>> = vec![None; n];
         for (&d, manifest) in &iface_manifests {
-            for &(j, _) in &layout.imports[d] {
+            for j in layout.dependencies(d) {
                 if j < layout.dep_end || !needed[j] || present[j] {
                     continue;
                 }
@@ -6795,7 +6789,7 @@ fn resolve_kernel_baseline_with(
                 effective_art[k] = Some(chosen);
                 name_to_effective.insert(layout.names[k].as_str(), chosen);
             } else if let Some(manifest) = iface_manifests.get(&k)
-                && layout.imports[k].iter().all(|&(j, _)| effective_art[j].is_some())
+                && layout.dependencies(k).all(|j| effective_art[j].is_some())
                 && manifest.iter().all(|imp| imp.module == layout.names[k] || name_to_effective.get(imp.module.as_str()) == Some(&imp.hash))
             {
                 baseline_consistent[k] = true;
@@ -6810,7 +6804,7 @@ fn resolve_kernel_baseline_with(
         let mut settled = true;
         for d in (layout.dep_end..n).rev() {
             if !needed[d] || !exact(d) || baseline_overrides[d].is_some() && !present[d] { continue; }
-            for &(j, _) in &layout.imports[d] {
+            for j in layout.dependencies(d) {
                 if baseline_overrides[j].is_some() && !std::mem::replace(&mut present[j], true) { settled = false; }
             }
         }
@@ -9543,7 +9537,7 @@ mod stand_in_validation_tests {
 
         let mut compute = |k: usize, is_stand_in: bool, memo: &mut [Option<bool>], rows: &[Option<Value>]| -> bool {
             let upstream = imports[k].iter().any(|&(j, _)| {
-                module_on_stand_ins_with(deps, &imports, &dep_on_stand_ins, memo, j, &mut |idx| rows[idx].clone())
+                module_on_stand_ins_with(deps, &|k: usize| imports[k].iter().map(|&(j, _)| j).collect(), &dep_on_stand_ins, memo, j, &mut |idx| rows[idx].clone())
             });
             memo[k] = Some(upstream || is_stand_in);
             upstream
@@ -9724,7 +9718,7 @@ fn row_is_or_on_stand_ins(row: &Value) -> bool {
 /// memoizing into `memo` (`0..deps` comes from `dep_on_stand_ins`; `deps..` comes from `load_row`).
 fn module_on_stand_ins_with(
     deps: usize,
-    imports: &[Vec<(usize, &'static str)>],
+    dependencies: &dyn Fn(usize) -> Vec<usize>,
     dep_on_stand_ins: &[bool],
     memo: &mut [Option<bool>],
     j: usize,
@@ -9739,8 +9733,8 @@ fn module_on_stand_ins_with(
     let own = load_row(j).is_some_and(|row| row_is_or_on_stand_ins(&row));
     let mut v = own;
     if !v {
-        for &(imp, _) in &imports[j] {
-            if module_on_stand_ins_with(deps, imports, dep_on_stand_ins, memo, imp, load_row) {
+        for imp in dependencies(j) {
+            if module_on_stand_ins_with(deps, dependencies, dep_on_stand_ins, memo, imp, load_row) {
                 v = true;
                 break;
             }
