@@ -1013,6 +1013,12 @@ pub fn merge_init_entries(
     inits
 }
 
+/// Whether `entries` contains a non-empty `Lean.Compiler.LCNF.postponedCompileDeclsExt` array.
+pub fn has_postponed_compile_entries(entries: Ref<'_>) -> bool {
+    lookup_entries_in_array(entries, "Lean.Compiler.LCNF.postponedCompileDeclsExt")
+        .is_some_and(|es| es.array_size() > 0)
+}
+
 /// Extract a serializable `ModuleWorldDelta` from a module's raw entries tables (`.oleap`
 /// `Section::Ir` and `Section::Entries` parts) and decoded IR declarations.
 pub fn extract_world_delta(
@@ -1046,12 +1052,16 @@ pub fn extract_world_delta(
             first_ext_sym,
         });
     }
+    let mut decl_export: Vec<(ExeName, String)> = export_map.into_iter().collect();
+    decl_export.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut extern_attrs: Vec<(ExeName, ExternEntryKind)> = extern_map.into_iter().collect();
+    extern_attrs.sort_by(|a, b| a.0.cmp(&b.0));
     ModuleWorldDelta {
         module_name,
         pkg,
         is_module,
-        decl_export: export_map.into_iter().collect(),
-        extern_attrs: extern_map.into_iter().collect(),
+        decl_export,
+        extern_attrs,
         ir_decls: decls,
     }
 }

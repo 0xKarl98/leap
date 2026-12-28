@@ -1834,7 +1834,12 @@ impl Programs {
                                 world_ref,
                                 &o_tmp,
                             ) {
-                                Ok(refs) => refs,
+                                Ok(llvm::CompileArtifact::Compiled(refs)) => refs,
+                                Ok(llvm::CompileArtifact::Refused(reason)) => {
+                                    let _ = std::fs::remove_file(&o_tmp);
+                                    local.push((pos, LlvmOutcome::Refused(reason)));
+                                    continue;
+                                }
                                 Err(e) => {
                                     let _ = std::fs::remove_file(&o_tmp);
                                     local.push((pos, LlvmOutcome::Failed(format!("compiling {}: {e}", t.name))));

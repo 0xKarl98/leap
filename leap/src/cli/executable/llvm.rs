@@ -14,9 +14,9 @@ use lean_native::exe::emit_exe_module_with_refs;
 use lean_native::exe_build::compile_ll_str_to_obj;
 use lean_native::exe_meta::{
     ExeImport, ExeModuleInfo, ExeName, ExeWorld, InitEntry, ModuleWorldDelta,
-    extract_ir_decls_from_entries, extract_world_delta, merge_init_entries,
-    read_decl_positions_from_entries, read_export_attr_from_entries, read_init_attr_from_entries,
-    read_meta_ext_from_entries,
+    extract_ir_decls_from_entries, extract_world_delta, has_postponed_compile_entries,
+    merge_init_entries, read_decl_positions_from_entries, read_export_attr_from_entries,
+    read_init_attr_from_entries, read_meta_ext_from_entries,
 };
 use lean_rt::ir::decode_head;
 use lean_rt::obj::Ref;
@@ -268,8 +268,14 @@ pub(super) fn load_or_extract_module_delta(
     Ok((delta, direct, delta_hash))
 }
 
+pub(super) enum CompileArtifact {
+    Compiled(Vec<String>),
+    Refused(String),
+}
+
 /// Emit LLVM IR from a checked `.oleap` artifact, compile it to relocatable object `o_tmp`, and
-/// return the external IR symbol names (`world.c_name`) referenced by the module.
+/// return the external IR symbol names (`world.c_name`) referenced by the module (or a launcher
+/// refusal if a non-`module` file left declarations deferred under `compiler.postponeCompile`).
 pub(super) fn compile_module_from_artifact(
     artifact_path: &Path,
     hash: &Hash,
@@ -278,11 +284,16 @@ pub(super) fn compile_module_from_artifact(
     uses_lean_pkg: bool,
     world: &ExeWorld,
     o_tmp: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<CompileArtifact, String> {
     let artifact = Artifact::map(artifact_path, hash)?;
     let is_module = read_is_module(&artifact);
     let mapped = MappedSections::open(&artifact)?;
     let tables = mapped.tables();
+    if !is_module && tables.iter().any(|&tbl| has_postponed_compile_entries(tbl)) {
+        return Ok(CompileArtifact::Refused(format!(
+            "{module_name} has declarations deferred by compiler.postponeCompile"
+        )));
+    }
     let decls = mapped.ir_decls();
 
     let mname = parse_module_name(module_name);
@@ -416,5 +427,5 @@ pub(super) fn compile_module_from_artifact(
 
     let (ll, ir_refs) = emit_exe_module_with_refs(&info, world);
     compile_ll_str_to_obj(&ll, o_tmp)?;
-    Ok(ir_refs)
+    Ok(CompileArtifact::Compiled(ir_refs))
 }
