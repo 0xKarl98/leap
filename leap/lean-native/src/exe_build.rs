@@ -415,6 +415,9 @@ pub fn link_executable(
             if libc_nonshared.is_file() {
                 cmd.arg(&libc_nonshared);
             }
+            if glibc.join("ld.so").is_file() {
+                cmd.args(["--as-needed", "-l:ld.so", "--no-as-needed"]);
+            }
             if libpthread_nonshared.is_file() {
                 cmd.arg(&libpthread_nonshared);
             }

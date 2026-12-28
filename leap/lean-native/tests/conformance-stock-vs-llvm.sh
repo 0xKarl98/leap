@@ -35,7 +35,7 @@ build_stock() {
   local extra_o=${4:-}
   local out="$WORK/out/${mod}.stock"
 
-  local args=(-O3 -o "$out" "$WORK/out/${mod}.c")
+  local args=(-O3 -DNDEBUG -o "$out" "$WORK/out/${mod}.c")
   if [ -n "$extra_o" ]; then
     args+=("$extra_o")
   fi
