@@ -711,7 +711,7 @@ impl SetManifest {
         }
     }
 
-    pub fn names(&self) -> impl Iterator<Item = &str> {
+    pub fn names(&self) -> impl Iterator<Item = &str> + Clone {
         self.modules.iter().map(|(name, _)| name.as_str())
     }
 
@@ -874,7 +874,7 @@ impl DependencySet {
         DependencySet { dir: self.dir, modules, layers: None, lossy_modules, reader_lease: self.reader_lease }
     }
 
-    pub fn names(&self) -> impl Iterator<Item = &str> {
+    pub fn names(&self) -> impl Iterator<Item = &str> + Clone {
         self.modules.iter().map(|m| m.header.module.as_str())
     }
 

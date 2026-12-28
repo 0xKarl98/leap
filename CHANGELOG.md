@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A script that runs with `leap env lean --run FILE` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env`. Before, a script that looked for `.olean` files through them found none (#1108).
+- `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
 
 ## 4.37-0.17, 4.36-0.17
