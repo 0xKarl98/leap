@@ -678,6 +678,9 @@ fn parse_text_u32_pos(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 // 4. Flat u32 fused `LratCert.ofFile` (zero intermediate Lean `IntAction` objs)
 // ---------------------------------------------------------------------------
 
+/// Dense threshold for flat `Vec` ID tables in `FlatProof::trim`; larger IDs fall back to Lean.
+const DENSE_LIMIT: usize = 16_777_216;
+
 enum FlatStep {
     AddEmpty { id: u32, rup: (u32, u32) },
     AddRup { id: u32, clause: (u32, u32), rup: (u32, u32) },
