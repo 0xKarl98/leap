@@ -13,7 +13,7 @@ use std::{io::{self, Write}, path::{Path, PathBuf}};
 const MAGIC: &[u8; 8] = b"leapmod\0";
 /// The version of the container and of every section's encoding. Raised also where an artifact written before must not be
 /// read although its layout is the same, since a reader refuses every file of another version.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 /// The Lean version (`leap/lean-meta/lean-toolchain`), NUL-padded.
 const LEAN: &[u8; 32] = &{
     let (v, mut a, mut i) = (env!("LEAN_VERSION").as_bytes(), [0u8; 32], 0);
@@ -33,18 +33,19 @@ pub const PAGE: usize = 4096;
 pub type Hash = [u8; 32];
 
 /// What each encoding of an artifact's content writes for its fixtures, as BLAKE3 hashes of the bytes: the container
-/// (header, imports, directory), the Lean entries region, the constants, the records, the module data and the kernel
-/// section. Each encoding's test (`build::format_fixtures`'s, and the kernel section's beside the kernel worker) writes its
+/// (header, imports, directory), the Lean entries region, the constants, the records, the module data, the kernel
+/// section and the rows. Each encoding's test (`build::format_fixtures`'s, and the kernel section's beside the kernel worker) writes its
 /// fixtures and fails until its hash here is the bytes'; the fixtures cover every case of their encoding. The hashes
 /// are the artifacts' format: a change that keeps the bytes keeps it, one that changes them makes every dependency set
 /// of the old format unreadable (`bench/artifact-format.py`).
-pub const FORMAT: [(&str, &str); 6] = [
+pub const FORMAT: [(&str, &str); 7] = [
     ("container", "58df2da3d18e9975612fb80d7e02c201f6eb162b3e71e58b38bda5f88d48dec4"),
     ("entries", "7d1751a009f297ede637ebe0e726325306d0dbe338a5971388d6815ccd03f917"),
     ("constants", "9028a060340d482e11e18cff9b917dcb2cd8a54d835bf8781a77f573e0f7df2d"),
     ("records", "c5bbd43c92d5b90603275ead7d0da0c92c7c900e7c28e3147984fca24d47e837"),
     ("module", "ef773ea0d975e4f35e3d6f1e4966c662c4589a7a18b37389994b9e0d5d015f7e"),
     ("kernel", "389a12c32fa3478993641e9f211e2392efef3d4accb12577918bf8c8fa28f113"),
+    ("rows", "33ff013154fc8c871ef40ae40e6f3212a9be4c3cadc2b1a1fcfc8f84649718d1"),
 ];
 
 /// The digest of the artifacts' format: the Lean version the stack implements, the container's version and [`FORMAT`].
@@ -139,6 +140,8 @@ pub enum Section {
     States = 7,
     /// The compacted region of cold compiler and LSP/documentation extension entries (`.olean` parts, page-aligned so it maps lazily).
     ColdEntries = 8,
+    /// Which constant of the Constants section each row of the Kernel section is (`kernel::recorded`).
+    Rows = 9,
     /// The module's references for the language server: the JSON of Lean's `.ilean` file, compressed (`build::ilean`).
     Ilean = 10,
 }
@@ -147,9 +150,9 @@ pub enum Section {
 /// theorem-proof nodes end it, then the Kernel, ColdEntries and Ilean sections. A prefix of the file ending at the first
 /// proof node thus holds everything an importing build reads but proofs, the kernel's declarations, cold entries and
 /// references (`build::dependency_cache`'s deferred tier).
-const FILE_ORDER: [Section; 9] = [
+const FILE_ORDER: [Section; 10] = [
     Section::Records, Section::Module, Section::Entries, Section::Ir, Section::States,
-    Section::Constants, Section::Kernel, Section::ColdEntries, Section::Ilean,
+    Section::Rows, Section::Constants, Section::Kernel, Section::ColdEntries, Section::Ilean,
 ];
 
 /// Whether `section` follows the cut of a partial artifact whole (`build::partial`).
@@ -167,9 +170,9 @@ fn in_file_order<'a>(sections: &[(Section, &'a [u8])]) -> Vec<(Section, &'a [u8]
     ordered
 }
 
-const SECTIONS: [Section; 9] = [
+const SECTIONS: [Section; 10] = [
     Section::Constants, Section::Records, Section::Entries, Section::Module, Section::Kernel,
-    Section::Ir, Section::States, Section::ColdEntries, Section::Ilean,
+    Section::Ir, Section::States, Section::ColdEntries, Section::Rows, Section::Ilean,
 ];
 
 /// One more than the largest code of a section.
@@ -187,6 +190,7 @@ impl Section {
             6 => Some(Section::Ir),
             7 => Some(Section::States),
             8 => Some(Section::ColdEntries),
+            9 => Some(Section::Rows),
             10 => Some(Section::Ilean),
             _ => None,
         }
@@ -458,21 +462,29 @@ pub fn of_hex(s: &str) -> Result<Hash, String> {
     Ok(out)
 }
 
-/// Store the artifact of `header`, over the import closure `closure` (its modules outside the toolchain, in any order), with `sections` in `dir` under its hash, which it returns. An
-/// artifact of that hash already there has these bytes and stays.
-pub fn store(dir: &Path, header: &Header, closure: &[Import], sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
-    let closure = closure.iter().map(|i| ImportRef { module: &i.module, hash: i.hash, stand_in: i.stand_in }).collect();
-    store_over(dir, header, &Imports::over_unsorted(&header.direct, closure), sections)
+/// Bytes with their BLAKE3.
+#[derive(Clone, Copy, Debug)]
+pub struct Hashed<'a> {
+    bytes: &'a [u8],
+    hash: Hash,
 }
 
-/// Like [`store`], of what the module was built over.
-pub fn store_over(dir: &Path, header: &Header, imports: &Imports, sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
-    let sections: Vec<(Section, &[u8], Option<Hash>)> = sections.iter().map(|&(s, b)| (s, b, None)).collect();
-    store_over_prehashed(dir, header, imports, &sections)
+impl<'a> Hashed<'a> {
+    pub fn of(bytes: &'a [u8]) -> Self {
+        Self { bytes, hash: *blake3::hash(bytes).as_bytes() }
+    }
+    pub fn hash(&self) -> Hash { self.hash }
+    /// The hash, of `bytes`: the same ones, where they are.
+    pub fn of_these(&self, bytes: &[u8]) -> Hash {
+        assert!(std::ptr::eq(self.bytes, bytes), "a hash of other bytes");
+        self.hash
+    }
 }
 
-/// Like [`store_over`], reusing caller-computed BLAKE3 hashes for sections that were already hashed.
-pub fn store_over_prehashed(dir: &Path, header: &Header, imports: &Imports, sections: &[(Section, &[u8], Option<Hash>)]) -> std::io::Result<Hash> {
+/// Store the artifact of `header`, over `imports`, with `sections`, each with its BLAKE3 when the caller has it, in `dir` under
+/// its hash, which it returns. An artifact of that hash already there has these bytes and stays. Nothing compares the
+/// sections here: leap-elab stores a module's through `kernel::recorded`, which does.
+pub fn store_raw(dir: &Path, header: &Header, imports: &Imports, sections: &[(Section, &[u8], Option<Hash>)]) -> std::io::Result<Hash> {
     let mut ordered = sections.to_vec();
     ordered.sort_by_key(|&(section, _, _)| file_position(section));
     let (header, entries) = directory_prehashed(header, imports, &ordered);
@@ -1191,6 +1203,14 @@ pub fn canonical_order(closure: &[usize], imports: &dyn Fn(usize) -> Vec<usize>,
 mod tests {
     use super::*;
 
+    fn store_over(dir: &Path, header: &Header, imports: &Imports, sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
+        store_raw(dir, header, imports, &sections.iter().map(|&(s, b)| (s, b, None)).collect::<Vec<_>>())
+    }
+
+    fn store(dir: &Path, header: &Header, closure: &[Import], sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
+        store_over(dir, header, &over(header, closure), sections)
+    }
+
     fn encode(header: &Header, closure: &[Import], sections: &[(Section, &[u8])]) -> (Vec<u8>, Hash) {
         let sections = &in_file_order(sections)[..];
         let (header, entries) = directory(header, &over(header, closure), sections);
@@ -1566,7 +1586,7 @@ mod tests {
     }
 
     #[test]
-    fn hashes_that_the_caller_made_change_nothing() {
+    fn a_given_section_hash_gives_the_same_artifact() {
         let base = std::env::temp_dir().join(format!("leap-artifact-prehashed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir1 = base.join("a");
@@ -1594,7 +1614,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let h2 = store_over_prehashed(
+        let h2 = store_raw(
             &dir2,
             &header,
             &imports,

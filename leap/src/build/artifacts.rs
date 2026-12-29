@@ -3,6 +3,7 @@
 //! of every module the kernel has installed, which the kernel's sections of its importers name.
 use super::layout::Layout;
 use crate::artifact::{DirectImport, Hash, Header, ImportRef, Imports, Origin};
+use crate::kernel::recorded::ImportRows;
 use crate::kernel::worker::{BootstrapSections, HiddenByModule, HiddenNames, NativeModule, SectionAt, WireName, wire_name};
 use std::path::PathBuf;
 
@@ -57,6 +58,10 @@ pub(super) struct Artifacts {
     digests: Vec<Option<super::interface::ModuleDigests>>,
     /// Each module's own computed `SelfDigests` (recorded in `UserCache` and `status.jsonl` even when `k < dep_end`).
     own_self_digests: Vec<Option<super::interface::SelfDigests>>,
+    /// What was compared between each module's listing and its kernel section when this process stored them.
+    compared: Vec<Option<crate::kernel::recorded::Compared>>,
+    /// The rows of the modules that those this process compares refer to, by their artifacts.
+    rows: std::cell::RefCell<rustc_hash::FxHashMap<Hash, std::rc::Rc<ImportRows>>>,
     /// Modules whose installed artifact in this process is a kernel-equivalent baseline substitute (or transitively
     /// depends on one), so any newly built module over them marks `ifaceHit: true` to keep `ws.set` manifest-exact.
     baseline_override: Vec<bool>,
@@ -117,7 +122,7 @@ impl Artifacts {
         }
         Artifacts { dir, cached: None, base: set.toolchain_key(), names: layout.names.clone(), deps: layout.deps, dep_end: layout.dep_end, toolchain: set.toolchain_len(),
             dep_artifacts, direct, plugins: layout.plugins.clone(), order: std::cell::RefCell::new(None), closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(), outside: Default::default(),
-            present: vec![None; n], kernel: vec![None; n], digests, own_self_digests: vec![None; n],
+            present: vec![None; n], kernel: vec![None; n], digests, own_self_digests: vec![None; n], compared: vec![None; n], rows: Default::default(),
             baseline_override: vec![false; n], waiting: vec![false; n], dep_store: set.dir.join("artifacts"), partial_axioms, partial_axioms_gen: 0, unexposed_defs,
             dep_vis: std::cell::RefCell::new(None),
             dep_vis_queries: std::cell::Cell::new((0, 0)) }
@@ -220,6 +225,19 @@ impl Artifacts {
             self_d
         };
         self.digests[k] = Some(super::interface::ModuleDigests { self_d: propagated_self, trans_d });
+    }
+
+    pub(super) fn set_compared(&mut self, k: usize, compared: crate::kernel::recorded::Compared) {
+        self.compared[k] = Some(compared);
+    }
+
+    pub(super) fn compared(&self, k: usize) -> Option<crate::kernel::recorded::Compared> {
+        self.compared[k]
+    }
+
+    /// The modules module `k` can refer to, for the comparison of its listing.
+    pub(super) fn import_rows(&self, k: usize) -> ImportsOf<'_> {
+        ImportsOf { artifacts: self, k, closure: None }
     }
 
     pub(super) fn self_digests(&self, k: usize) -> Option<super::interface::SelfDigests> {
@@ -725,6 +743,53 @@ pub(crate) struct PartialAxiomIndex {
     runs: Vec<(u32, u32, u32)>,
 }
 
+/// [`Artifacts::imports`].
+pub(super) struct ImportsOf<'a> {
+    artifacts: &'a Artifacts,
+    k: usize,
+    /// Module `k`'s import closure in canonical order, the toolchain's modules too, and by name.
+    closure: Option<(Vec<usize>, rustc_hash::FxHashMap<&'a str, usize>)>,
+}
+
+impl<'a> ImportsOf<'a> {
+    fn order(&mut self) -> &(Vec<usize>, rustc_hash::FxHashMap<&'a str, usize>) {
+        let (artifacts, k) = (self.artifacts, self.k);
+        self.closure.get_or_insert_with(|| {
+            let closure = artifacts.closure(k);
+            let by_name = closure.iter().map(|&j| (artifacts.names[j].as_str(), j)).collect();
+            (closure, by_name)
+        })
+    }
+}
+
+impl crate::kernel::recorded::Imports for ImportsOf<'_> {
+    fn rows(&mut self, module: &str) -> Result<std::rc::Rc<ImportRows>, String> {
+        let j = *self.order().1.get(module).ok_or_else(|| format!("the kernel section refers to {module}, which the module doesn't import"))?;
+        self.rows_at(j as u32)
+    }
+
+    fn rows_at(&mut self, module: u32) -> Result<std::rc::Rc<ImportRows>, String> {
+        let (artifacts, j) = (self.artifacts, module as usize);
+        let module = &*artifacts.names[j];
+        let (hash, store) = if j < artifacts.deps { (artifacts.dep_artifacts[j].0, &*artifacts.dep_store) } else {
+            let hash = artifacts.artifact(j).ok_or_else(|| format!("{module} is not in the environment"))?;
+            (hash, artifacts.store_of(&hash))
+        };
+        if let Some(rows) = artifacts.rows.borrow().get(&hash) { return Ok(rows.clone()); }
+        let rows = std::rc::Rc::new(ImportRows::open(store, &hash, module)?);
+        artifacts.rows.borrow_mut().insert(hash, rows.clone());
+        Ok(rows)
+    }
+
+    fn closure(&mut self) -> Vec<u32> {
+        self.order().0.iter().map(|&j| j as u32).collect()
+    }
+
+    fn of(&self, module: u32) -> Box<dyn crate::kernel::recorded::Imports + '_> {
+        Box::new(self.artifacts.import_rows(module as usize))
+    }
+}
+
 impl PartialAxiomIndex {
     pub(crate) fn new(all: &[(u32, WireName)], modules: &crate::modules::Modules) -> Self {
         let mut owner_to_slot: rustc_hash::FxHashMap<u32, u32> = rustc_hash::FxHashMap::default();
@@ -911,6 +976,7 @@ mod tests {
         let artifacts = Artifacts {
             dir: dir.clone(),
             cached: None,
+            dep_store: PathBuf::new(),
             base: [0; 32],
             names: names.clone(),
             deps: 3,
@@ -925,9 +991,10 @@ mod tests {
             kernel: vec![None; names.len()],
             digests: vec![None; names.len()],
             own_self_digests: vec![None; names.len()],
+            rows: Default::default(),
+            compared: vec![None; names.len()],
             baseline_override: vec![false; names.len()],
             waiting: vec![false; names.len()],
-            dep_store: PathBuf::new(),
             partial_axioms: Vec::new(),
             partial_axioms_gen: 0,
             unexposed_defs: Default::default(),
@@ -938,7 +1005,7 @@ mod tests {
         let import = |module: &str, n: u8, stand_in| crate::artifact::Import { module: module.into(), hash: [n; 32], stand_in };
         let right = [import(&names[2], 2, true), import(&names[1], 1, false), import(&names[3], 3, false)];
         let is_over = |closure: &[crate::artifact::Import]| {
-            let h = crate::artifact::store(&dir, &artifacts.header(4, Origin::Built), closure, &[(crate::artifact::Section::Records, b"")]).unwrap();
+            let h = crate::kernel::recorded::store_for_test(&dir, &artifacts.header(4, Origin::Built), closure, &[(crate::artifact::Section::Records, b"")]).unwrap();
             artifacts.is_over_present(4, &crate::artifact::Artifact::open(&dir, &h).unwrap()).unwrap()
         };
         assert!(is_over(&right));
@@ -965,8 +1032,11 @@ mod tests {
         let ax0 = vec![crate::kernel::worker::Component::Str("ax0".into())];
         let ax1 = vec![crate::kernel::worker::Component::Str("ax1".into())];
         let artifacts = Artifacts {
+            rows: Default::default(),
+            compared: Vec::new(),
             dir: PathBuf::new(),
             cached: None,
+            dep_store: PathBuf::new(),
             base: [0; 32],
             names: mod_names,
             deps: 0,
@@ -983,7 +1053,6 @@ mod tests {
             own_self_digests: vec![None; n],
             baseline_override: vec![false; n],
             waiting: vec![false; n],
-            dep_store: PathBuf::new(),
             partial_axioms: vec![(m0, ax0.clone()), (m1, ax1.clone())],
             partial_axioms_gen: 0,
             unexposed_defs: Default::default(),
@@ -1120,8 +1189,11 @@ mod tests {
         let mod_names: Vec<String> = ["M0", "M1", "M2", "M3", "M4"].into_iter().map(String::from).collect();
         let n = mod_names.len();
         let mut artifacts = Artifacts {
+            rows: Default::default(),
+            compared: Vec::new(),
             dir: PathBuf::new(),
             cached: None,
+            dep_store: PathBuf::new(),
             base: [0; 32],
             names: mod_names,
             deps: 0,
@@ -1138,7 +1210,6 @@ mod tests {
             own_self_digests: vec![None; n],
             baseline_override: vec![false; n],
             waiting: vec![false; n],
-            dep_store: PathBuf::new(),
             partial_axioms: Vec::new(),
             partial_axioms_gen: 0,
             unexposed_defs: Default::default(),

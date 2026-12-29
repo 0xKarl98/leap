@@ -868,6 +868,8 @@ impl LspBase {
             ps: Lent::new(ps),
             parser_boot: None,
             export: pexport,
+            source_read: None,
+            given_headers: Default::default(),
             unloaded: None,
             supervised: false,
             reference: None,

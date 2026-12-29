@@ -1640,11 +1640,11 @@ pub struct ConstantTables {
     /// Mapped artifact `Section::Constants` backing lazy constants, `wf`, `structural`, and theorem proofs.
     mapped: crate::shared::Shared<Vec<Arc<MappedModule>>>,
     /// The functions defined by well-founded recursion, outside the constant index.
-    pub wf: crate::shared::Shared<rustc_hash::FxHashMap<Name, WfEqnInfo>>,
-    pub structural: crate::shared::Shared<rustc_hash::FxHashMap<Name, StructuralEqnInfo>>,
+    pub wf: crate::shared::LayeredMap<Name, WfEqnInfo>,
+    pub structural: crate::shared::LayeredMap<Name, StructuralEqnInfo>,
     /// Additional owners when multiple modules define `wf`/`structural` entries with the same name.
-    pub(crate) wf_multi: crate::shared::Shared<rustc_hash::FxHashMap<Name, Vec<WfEqnInfo>>>,
-    pub(crate) structural_multi: crate::shared::Shared<rustc_hash::FxHashMap<Name, Vec<StructuralEqnInfo>>>,
+    pub(crate) wf_multi: crate::shared::LayeredMap<Name, Vec<WfEqnInfo>>,
+    pub(crate) structural_multi: crate::shared::LayeredMap<Name, Vec<StructuralEqnInfo>>,
     /// Lazy artifact-backed `wf` and `structural` entries, decoded on first lookup.
     pub wf_lazy: crate::shared::Shared<rustc_hash::FxHashMap<Name, LazyWf>>,
     pub structural_lazy: crate::shared::Shared<rustc_hash::FxHashMap<Name, LazyStructural>>,
@@ -2679,7 +2679,7 @@ impl R<'_> {
 }
 
 /// The snapshot's structural pre-definitions and fixed-parameter correspondence.
-fn write_structural(dir: &Path, infos: &rustc_hash::FxHashMap<Name, StructuralEqnInfo>) -> std::io::Result<()> {
+fn write_structural(dir: &Path, infos: &crate::shared::LayeredMap<Name, StructuralEqnInfo>) -> std::io::Result<()> {
     let mut w = W(Vec::new());
     let mut entries: Vec<_> = infos.iter().collect();
     entries.sort_by_key(|(n, _)| n.0);
@@ -2729,7 +2729,7 @@ pub fn read_structural(dir: &Path) -> Option<rustc_hash::FxHashMap<Name, Structu
 }
 
 /// `wf.bin`: the snapshot's [`WfEqnInfo`]s, each its function's name and module, then its fields.
-fn write_wf(dir: &Path, wf: &rustc_hash::FxHashMap<Name, WfEqnInfo>) -> std::io::Result<()> {
+fn write_wf(dir: &Path, wf: &crate::shared::LayeredMap<Name, WfEqnInfo>) -> std::io::Result<()> {
     let mut w = W(Vec::new());
     let mut es: Vec<(&Name, &WfEqnInfo)> = wf.iter().collect();
     es.sort_by_key(|(n, _)| n.0);
@@ -3960,7 +3960,7 @@ mod structural_source_tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("leap-structural-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        write_structural(&dir, &rustc_hash::FxHashMap::from_iter([(n, info.clone())])).unwrap();
+        write_structural(&dir, &rustc_hash::FxHashMap::from_iter([(n, info.clone())]).into()).unwrap();
         let actual = read_structural(&dir).unwrap().remove(&n).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(actual.lparams, info.lparams);
@@ -4014,7 +4014,7 @@ mod structural_source_tests {
                 module: module.into(), origin: crate::artifact::Origin::Built, base: [0; 32], direct: vec![],
             };
             let section = crate::artifact::Section::Constants;
-            let hash = crate::artifact::store(&store, &header, &[], &[(section, &bytes)]).unwrap();
+            let hash = crate::kernel::recorded::store_for_test(&store, &header, &[], &[(section, &bytes)]).unwrap();
             let art = crate::artifact::Artifact::open(&store, &hash).unwrap();
             let (off, len, _) = art.place(section).unwrap();
             modules.push((hash, off as u64, len as u64));
@@ -4090,7 +4090,7 @@ mod structural_source_tests {
         let header = crate::artifact::Header {
             module: "LazyDeps".into(), origin: crate::artifact::Origin::Built, base: [0; 32], direct: vec![],
         };
-        let hash = crate::artifact::store(&store_dir, &header, &[], &[(crate::artifact::Section::Constants, &const_bytes)]).unwrap();
+        let hash = crate::kernel::recorded::store_for_test(&store_dir, &header, &[], &[(crate::artifact::Section::Constants, &const_bytes)]).unwrap();
         let art = crate::artifact::Artifact::open(&store_dir, &hash).unwrap();
         let (off, len, _) = art.place(crate::artifact::Section::Constants).unwrap();
         drop(art);

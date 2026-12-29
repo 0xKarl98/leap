@@ -552,6 +552,7 @@ fn install_prefetched_artifact_timed(
     }
     // A repack writes the artifact again from its sections: a partial artifact's, once completed.
     let artifact = if needs_repack { super::partial::whole_artifact(artifact).unwrap_or_else(|e| super::partial::fatal(&e)) } else { artifact };
+    if needs_repack && takes_another_proof(cx, k, module, &artifact) { return None; }
     let (kernel_offset, kernel_len, kernel_hash) = artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{module}: {e}"));
     let is_zygote = !super::recovery::in_lane();
     if is_zygote && cx.e.m.ws_kernel_preinstalled.contains(&(k as u32))
@@ -756,19 +757,26 @@ fn install_prefetched_artifact_timed(
         };
         let header = cx.artifacts.header(k, artifact.header.origin);
         let imports = cx.artifacts.imports(k);
-        let mut sections: Vec<(Section, &[u8])> = vec![
-            (Section::Constants, artifact.section(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}"))),
-            (Section::Records, &records),
-            (Section::Module, artifact.section(Section::Module).unwrap_or_else(|e| panic!("{module}: {e}"))),
-            (Section::Kernel, &new_kernel_bytes),
+        let constants = artifact.section(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}"));
+        // A difference ends the process, naming the module and the constant, before anything is stored. The kernel has
+        // committed the module by then, but its section's bytes are only in this process, so nothing can import them, and a
+        // build started again comes to this comparison again. A lane comes here with a module that a session
+        // (`dispatch_repacks`) refused.
+        let checked = crate::kernel::recorded::check(module, crate::kernel::recorded::Route::Rechecked, constants, &new_kernel_bytes, &new_kernel_bytes.redeclared, &mut cx.artifacts.import_rows(k), meta, index, cx.reference.is_some())
+            .unwrap_or_else(|e| panic!("{module}: {e}"));
+        let mut sections: Vec<(Section, &[u8], Option<crate::artifact::Hash>)> = vec![
+            (Section::Records, &records, None),
+            (Section::Module, artifact.section(Section::Module).unwrap_or_else(|e| panic!("{module}: {e}")), None),
         ];
         for sec_kind in [Section::Entries, Section::ColdEntries, Section::Ir, Section::Ilean] {
             if let Ok(bytes) = artifact.section(sec_kind) {
-                sections.push((sec_kind, bytes));
+                sections.push((sec_kind, bytes, None));
             }
         }
-        let new_hash = crate::artifact::store_over(&cx.artifacts.dir, &header, &imports, &sections)
+        let new_hash = crate::kernel::recorded::store_module(&cx.artifacts.dir, &header, &imports, &checked, None, &sections)
             .unwrap_or_else(|e| output::fatal(format_args!("store repacked artifact for {module} in {}", cx.artifacts.dir.display()), e));
+        let compared = checked.compared;
+        cx.artifacts.set_compared(k, compared);
         let new_artifact = Artifact::open(&cx.artifacts.dir, &new_hash)
             .unwrap_or_else(|e| panic!("{module}: opening repacked artifact: {e}"));
         let (new_const_off, new_const_len, _) = new_artifact.place(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}"));
@@ -1341,6 +1349,16 @@ impl<'a> CacheInputs<'a> {
     fn inputs(&self, m: &str) -> Option<&'a str> {
         self.native_keys.get(m)?.inputs.as_deref()
     }
+
+    /// Module `k`'s key ([`super::driver::module_cache_key`]), and whether the cache has builds of it. The digest of a source that has not changed
+    /// since it was last read is the file-stamp store's, which spares a build of many cached modules reading all their sources.
+    fn module_key(&self, layout: &Layout, k: usize, canon_ws: &Path) -> (crate::artifact::Hash, bool) {
+        let settings = self.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
+        let native_key = self.native_keys.get(&layout.names[k]).map(|n| n.key.as_str());
+        let key = self.cache.module_key_for_file(&layout.files[k], &self.base, &layout.names[k], settings, native_key, canon_ws)
+            .unwrap_or_else(|| super::driver::module_cache_key(layout, &self.base, k, settings, native_key));
+        (key, self.cache.has_module(&key))
+    }
 }
 
 pub(super) struct Zygote<'a> {
@@ -1839,23 +1857,18 @@ impl<'a> Zygote<'a> {
             (pre.module_keys, pre.unrecorded, Some(pre.hits), pre.baseline_overrides, pre.baseline_consistent, pre.canon_ws, pre.source_paths)
         } else {
             let to_key: Vec<usize> = (layout.deps..n).filter(|&k| cache.is_some() && selected[k]).collect();
-            let keys = super::par::map(&to_key, |&k| {
-                let c = cache.as_ref().expect("the user's cache");
-                let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
-                let native_key = c.native_keys.get(&layout.names[k]).map(|n| n.key.as_str());
-                let key = super::driver::module_cache_key(layout, &c.base, k, settings, native_key);
-                (key, c.cache.has_module(&key))
-            });
-            let (mut module_keys, mut unrecorded) = (vec![None; n], vec![false; n]);
-            for (&k, (key, recorded)) in to_key.iter().zip(keys) {
-                module_keys[k] = Some(key);
-                unrecorded[k] = !recorded;
-            }
             let canon_ws = if cache.is_some() {
                 super::user_cache::canonical_path(&std::env::current_dir().unwrap_or_default())
             } else {
                 std::path::PathBuf::new()
             };
+            let keys = super::par::map(&to_key, |&k| cache.as_ref().expect("the user's cache").module_key(layout, k, &canon_ws));
+            if let Some(c) = &cache { c.cache.flush_and_release_stamps(); }
+            let (mut module_keys, mut unrecorded) = (vec![None; n], vec![false; n]);
+            for (&k, (key, recorded)) in to_key.iter().zip(keys) {
+                module_keys[k] = Some(key);
+                unrecorded[k] = !recorded;
+            }
             (module_keys, unrecorded, None, vec![None; n], vec![false; n], canon_ws, vec![None; n])
         };
         let mut module_digests = vec![None; n];
@@ -2679,7 +2692,7 @@ impl<'a> Zygote<'a> {
         self.published[k] = Some(Some(new_hash));
         self.iface_hit[k] = on_override;
         self.cached_from_user[k] = false;
-        let updated = repacked_status_row(row, &new_hash, on_override);
+        let updated = repacked_status_row(row, &new_hash, on_override, self.cx.artifacts.compared(k));
         self.stripe.replace_published(k, &updated);
         if !on_override
             && let (Some(c), Some(module), Some(iface_key)) = (&self.cache, self.module_keys[k], self.iface_keys[k])
@@ -3231,16 +3244,24 @@ impl<'a> Zygote<'a> {
         Some(false)
     }
 
-    /// The artifact `old` of module `k` written again over the present artifacts of its imports, with the kernel section
-    /// `kernel` and every other section unchanged.
-    fn store_over_current_imports(&self, k: usize, old: &Artifact, kernel: &[u8]) -> Artifact {
+    /// The constants the artifact `old` of module `k` lists, compared with what its kernel section `kernel` records; the
+    /// kernel took those named in `redeclared` as identical to an import's when it made the section now.
+    fn check_recorded<'s>(&mut self, k: usize, route: crate::kernel::recorded::Route, old: &'s Artifact, kernel: &'s [u8], redeclared: &[crate::kernel::worker::WireName]) -> Result<crate::kernel::recorded::Checked<'s>, String> {
+        let m = self.cx.artifacts.native(k, self.cx.e.m.modules.as_ref().expect("the build's modules")).index;
+        let checked = crate::kernel::recorded::check(&self.layout.names[k], route, old.section(Section::Constants)?, kernel, redeclared, &mut self.cx.artifacts.import_rows(k), &mut self.cx.e.m, m, self.cx.reference.is_some())?;
+        self.cx.artifacts.set_compared(k, checked.compared);
+        Ok(checked)
+    }
+
+    /// The artifact `old` of module `k` written again over the present artifacts of its imports, with its Constants section
+    /// and the kernel section `checked` against it, and every other section unchanged.
+    fn store_over_current_imports(&self, k: usize, old: &Artifact, checked: &crate::kernel::recorded::Checked<'_>) -> Artifact {
         let m = &self.layout.names[k];
         let artifacts = &self.cx.artifacts;
-        let mut sections: Vec<(Section, &[u8])> = [Section::Constants, Section::Records, Section::Module]
-            .map(|kind| (kind, old.section(kind).unwrap_or_else(|e| panic!("{m}: {e}")))).to_vec();
-        sections.push((Section::Kernel, kernel));
-        sections.extend([Section::Entries, Section::ColdEntries, Section::Ir, Section::Ilean].into_iter().filter_map(|kind| Some((kind, old.section(kind).ok()?))));
-        let hash = crate::artifact::store_over(&artifacts.dir, &artifacts.header(k, old.header.origin), &artifacts.imports(k), &sections)
+        let mut sections: Vec<(Section, &[u8], Option<crate::artifact::Hash>)> = [Section::Records, Section::Module]
+            .map(|kind| (kind, old.section(kind).unwrap_or_else(|e| panic!("{m}: {e}")), None)).to_vec();
+        sections.extend([Section::Entries, Section::ColdEntries, Section::Ir, Section::Ilean].into_iter().filter_map(|kind| Some((kind, old.section(kind).ok()?, None))));
+        let hash = crate::kernel::recorded::store_module(&artifacts.dir, &artifacts.header(k, old.header.origin), &artifacts.imports(k), checked, None, &sections)
             .unwrap_or_else(|e| output::fatal(format_args!("store repacked artifact for {m} in {}", artifacts.dir.display()), e));
         Artifact::open(&artifacts.dir, &hash).unwrap_or_else(|e| panic!("{m}: opening repacked artifact: {e}"))
     }
@@ -3271,6 +3292,15 @@ impl<'a> Zygote<'a> {
         let prefetched = prefetched.into_whole();
         let artifact = prefetched.artifact();
         let m = &self.layout.names[k];
+        let kernel = artifact.section(Section::Kernel).unwrap_or_else(|e| panic!("{m}: {e}"));
+        let checked = match self.check_recorded(k, crate::kernel::recorded::Route::Renewed, artifact, kernel, &[]) {
+            Ok(checked) => checked,
+            Err(why) => {
+                eprintln!("{m}: checking it again: {why}");
+                *self.not_renewed.entry("listed otherwise than recorded").or_insert(0) += 1;
+                return Err(prefetched);
+            }
+        };
         let (offset, len, hash) = artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{m}: {e}"));
         let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: offset as u64, len: len as u64, hash };
         self.flush_deferred_workspace_kernel();
@@ -3286,8 +3316,7 @@ impl<'a> Zygote<'a> {
         meta.kernel_replayed.push((native.index, at.clone(), true));
         meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at, true));
         self.cx.artifacts.set_kernel(k, hash);
-        let kernel = artifact.section(Section::Kernel).unwrap_or_else(|e| panic!("{m}: {e}"));
-        let renewed = self.store_over_current_imports(k, artifact, kernel);
+        let renewed = self.store_over_current_imports(k, artifact, &checked);
         self.renewed += 1;
         Ok(prefetched.rewritten(renewed, true))
     }
@@ -3335,6 +3364,10 @@ impl<'a> Zygote<'a> {
             item.prefetched = item.prefetched.into_whole();
             item
         }).collect();
+        let (stale, wave): (Vec<PendingRepack>, Vec<PendingRepack>) = wave.into_iter()
+            .partition(|item| takes_another_proof(self.cx, item.k, &self.layout.names[item.k], item.prefetched.artifact()));
+        for item in stale { self.withdraw_stale_install(item.k); }
+        if wave.is_empty() { return; }
         let t0 = std::time::Instant::now();
         self.flush_deferred_workspace_kernel();
         let _ = self.cx.e.m.with_live_kernel(|_| Ok(()));
@@ -3460,9 +3493,13 @@ impl<'a> Zygote<'a> {
             let item = self.in_flight_repacks.remove(&k).expect("ready repack");
             let m = self.layout.names[k].clone();
             let elapsed_ms = item.started_at.elapsed().as_millis() as u64;
-            match item.session.finish() {
-                Ok((new_kernel_hash, new_kernel_bytes)) => {
-                    let new_artifact = self.store_over_current_imports(k, item.prefetched.artifact(), &new_kernel_bytes);
+            let repacked = item.session.finish().and_then(|(hash, bytes)| {
+                let old = item.prefetched.artifact();
+                let checked = self.check_recorded(k, crate::kernel::recorded::Route::Session, old, &bytes, &bytes.redeclared)?;
+                Ok((hash, self.store_over_current_imports(k, old, &checked)))
+            });
+            match repacked {
+                Ok((new_kernel_hash, new_artifact)) => {
                     let new_hash = new_artifact.hash;
                     let (_, _, stored_k_hash) = new_artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{m}: {e}"));
                     debug_assert_eq!(stored_k_hash, new_kernel_hash);
@@ -6458,20 +6495,18 @@ pub(super) fn precompute_user_cache(
 ) -> PrecomputedUserCache {
     let n = layout.names.len();
     let to_key: Vec<usize> = (layout.deps..n).filter(|&k| selected[k]).collect();
-    let keys = super::par::map(&to_key, |&k| {
-        let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
-        let native_key = c.native_keys.get(&layout.names[k]).map(|n| n.key.as_str());
-        let key = super::driver::module_cache_key(layout, &c.base, k, settings, native_key);
-        (key, c.cache.has_module(&key))
-    });
+    let workspace = std::env::current_dir().unwrap_or_default();
+    let canon_ws = super::user_cache::canonical_path(&workspace);
+    if to_key.len() >= 8 && c.cache.has_index_entries() {
+        c.cache.preload_stamps(&canon_ws);
+    }
+    let keys = super::par::map(&to_key, |&k| c.module_key(layout, k, &canon_ws));
     let mut module_keys = vec![None; n];
     let mut unrecorded = vec![false; n];
     for (&k, (key, recorded)) in to_key.iter().zip(keys) {
         module_keys[k] = Some(key);
         unrecorded[k] = !recorded;
     }
-    let workspace = std::env::current_dir().unwrap_or_default();
-    let canon_ws = super::user_cache::canonical_path(&workspace);
     let raw_paths: Vec<&Path> = to_key.iter().map(|&k| layout.files[k].as_path()).collect();
     let resolved_paths = super::user_cache::canonicalize_sources(&raw_paths);
     let mut source_paths: Vec<Option<(std::path::PathBuf, std::path::PathBuf)>> = vec![None; n];
@@ -6868,9 +6903,35 @@ fn waiting_roots(layout: &Layout, selected: &[bool], exact_all: bool, exact_requ
     waiting
 }
 
-fn repacked_status_row(row: &Value, new_hash: &crate::artifact::Hash, on_baseline_override: bool) -> Value {
+/// Whether the cached artifact `artifact` of `module`, the build's `k`-th, which the kernel would have to check again over the
+/// present artifacts of its imports, is to be built from source, as it has a theorem of an import's with a proof that import
+/// no longer has.
+fn takes_another_proof(cx: &Cx, k: usize, module: &str, artifact: &Artifact) -> bool {
+    let found = artifact.section(Section::Constants).and_then(|constants| {
+        crate::kernel::recorded::takes_another_proof(module, constants, artifact.section(Section::Rows)?, &mut cx.artifacts.import_rows(k), &cx.e.m, k as u32)
+    });
+    match found {
+        Ok(false) => false,
+        Ok(true) => {
+            eprintln!("{module}: building it from source: an import has another proof of a theorem the module took from it");
+            true
+        }
+        Err(e) => {
+            eprintln!("{module}: building it from source: {e}");
+            true
+        }
+    }
+}
+
+/// The row `row` of a module whose artifact is `new_hash` now, with what this process compared when it stored that; nothing when
+/// another did.
+fn repacked_status_row(row: &Value, new_hash: &crate::artifact::Hash, on_baseline_override: bool, compared: Option<crate::kernel::recorded::Compared>) -> Value {
     let mut updated = row.clone();
     updated["artifact"] = serde_json::json!(crate::artifact::hex(new_hash));
+    match (compared, updated.as_object_mut()) {
+        (Some(compared), _) => updated["compared"] = compared.json(),
+        (None, row) => { row.map(|row| row.remove("compared")); }
+    }
     if on_baseline_override {
         updated["ifaceHit"] = serde_json::json!(true);
     } else if let Some(obj) = updated.as_object_mut() {
@@ -7875,7 +7936,8 @@ mod tests {
     /// the forms it exports its declarations in are the old one's, whatever else differs.
     #[test]
     fn an_import_changes_for_the_kernel_by_its_section_its_imports_and_its_forms() {
-        use crate::artifact::{DirectImport, Header, Origin, store};
+        use crate::artifact::{DirectImport, Header, Origin};
+        use crate::kernel::recorded::store_for_test as store;
         let dir = std::env::temp_dir().join(format!("leap-import-changed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (one, two) = (dir.join("one"), dir.join("two"));
@@ -7906,7 +7968,8 @@ mod tests {
     /// always when the artifact below it was over another module than it itself.
     #[test]
     fn an_importer_is_checked_again_for_a_change_anywhere_below_it() {
-        use crate::artifact::{DirectImport, Hash, Header, Import, Origin, store};
+        use crate::artifact::{DirectImport, Hash, Header, Import, Origin};
+        use crate::kernel::recorded::store_for_test as store;
         let dir = std::env::temp_dir().join(format!("leap-inputs-changed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let names = ["A", "B", "C", "D", "Top"];
@@ -8003,7 +8066,8 @@ mod tests {
 
     #[test]
     fn withdraw_stale_rejects_corrupt_header_manifest_eager_lazy_truncated_and_cascades_to_importers() {
-        use crate::artifact::{DirectImport, Header, Import, Origin, Section, store};
+        use crate::artifact::{DirectImport, Header, Import, Origin, Section};
+        use crate::kernel::recorded::store_for_test as store;
         let dir = std::env::temp_dir().join(format!("leap-withdraw-verify-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -8295,7 +8359,8 @@ mod tests {
     /// which M does not when it sees F privately.
     #[test]
     fn a_baseline_leaves_no_exact_hit_over_another_artifact_than_the_chosen_one() {
-        use crate::artifact::{DirectImport, Hash, Header, Import, Origin, Section, store};
+        use crate::artifact::{DirectImport, Hash, Header, Import, Origin, Section};
+        use crate::kernel::recorded::store_for_test as store;
         use super::super::interface::{ModuleDigests, SelfDigests, TransDigests};
         let dir = std::env::temp_dir().join(format!("leap-baseline-exact-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -8311,7 +8376,8 @@ mod tests {
         };
         let hit = |artifact: Hash, from_iface: bool, self_d: SelfDigests| Some(Some(PrecomputedHit {
             entry: super::super::user_cache::Entry { artifact, messages: String::new(), reads: Vec::new(), missing_reads: Vec::new(), stock_files: Vec::new(),
-                path_dependent: false, has_external_abs: false, stand_in: None, no_interface: false, self_digests: Some(self_d) },
+                path_dependent: false, has_external_abs: false, stand_in: None,
+                sealed: None, no_interface: false, self_digests: Some(self_d) },
             from_iface, iface_key: None,
             digests: ModuleDigests { self_d, trans_d: TransDigests { pub_hash: [0; 32], meta_hash: [0; 32], all_hash: [0; 32], legacy_hash: [0; 32] } },
         }));
@@ -8388,7 +8454,8 @@ mod tests {
 
     #[test]
     fn mixed_exe_exact_and_library_baseline_keeps_iface_hit_on_repacked_diamond() {
-        use crate::artifact::{DirectImport, Header, Import, Origin, Section, store};
+        use crate::artifact::{DirectImport, Header, Import, Origin, Section};
+        use crate::kernel::recorded::store_for_test as store;
         // Graph:
         //   0: A (module, private edit A0 -> A1)
         //   1: C (module, private edit C0 -> C1; imported by Exe -> exact_required)
@@ -8500,6 +8567,7 @@ mod tests {
                     path_dependent: false,
                     has_external_abs: false,
                     stand_in: None,
+                    sealed: None,
                     no_interface: false,
                     self_digests: Some(self_d),
                 },
@@ -8566,11 +8634,17 @@ mod tests {
         assert!(artifacts.on_baseline_override(3));
 
         let orig_row = serde_json::json!({"module": "D", "status": "built", "artifact": crate::artifact::hex(&d_art), "ifaceHit": true});
-        let kept = repacked_status_row(&orig_row, &d_repacked, artifacts.on_baseline_override(3));
+        let kept = repacked_status_row(&orig_row, &d_repacked, artifacts.on_baseline_override(3), None);
         assert_eq!(kept["ifaceHit"], true);
         assert_eq!(kept["artifact"], crate::artifact::hex(&d_repacked));
 
-        let exact_row = repacked_status_row(&orig_row, &d_repacked, false);
+        let mut counted = orig_row.clone();
+        counted["compared"] = serde_json::json!({"recorded": 1, "imported": 7});
+        assert!(repacked_status_row(&counted, &d_repacked, false, None).get("compared").is_none());
+        let fresh = crate::kernel::recorded::Compared { recorded: 3, imported: 0, proofs: 2, chosen: 1, ambiguous: 1 };
+        assert_eq!(repacked_status_row(&counted, &d_repacked, false, Some(fresh))["compared"],
+            serde_json::json!({"recorded": 3, "imported": 0, "proofs": 2, "proofsByChoice": 1, "ambiguousProofs": 1}));
+        let exact_row = repacked_status_row(&orig_row, &d_repacked, false, None);
         assert!(exact_row.get("ifaceHit").is_none());
 
         let _ = fs::remove_dir_all(&dir);
@@ -8696,6 +8770,7 @@ mod tests {
             path_dependent: false,
             has_external_abs: false,
             stand_in: None,
+            sealed: None,
             no_interface: false,
             self_digests: None,
         };
@@ -9113,7 +9188,7 @@ mod stand_in_validation_tests {
                 base: [0u8; 32],
                 direct: Vec::new(),
             };
-            let hash = crate::artifact::store(
+            let hash = crate::kernel::recorded::store_for_test(
                 &dir,
                 &header,
                 &[],
@@ -9601,7 +9676,7 @@ mod stand_in_validation_tests {
 
         let mk_art = |module: &str, origin: crate::artifact::Origin, tag: &[u8]| {
             let hdr = crate::artifact::Header { module: module.into(), origin, base: [7u8; 32], direct: Vec::new() };
-            crate::artifact::store(&build, &hdr, &[], &[(crate::artifact::Section::Constants, tag)]).unwrap()
+            crate::kernel::recorded::store_for_test(&build, &hdr, &[], &[(crate::artifact::Section::Constants, tag)]).unwrap()
         };
         let art_a_si = mk_art("A", crate::artifact::Origin::StandIn, b"a-standin");
         let art_a_src = mk_art("A", crate::artifact::Origin::Built, b"a-source");
@@ -9744,7 +9819,7 @@ mod stand_in_validation_tests {
                 .collect();
             let body = b"{}";
             let sections: [(Section, &[u8]); 1] = [(Section::Module, body)];
-            crate::artifact::store(&store, &header, &m, &sections)
+            crate::kernel::recorded::store_for_test(&store, &header, &m, &sections)
                 .expect("write test artifact")
         };
 
