@@ -2868,6 +2868,7 @@ impl BuildKernel {
                 }
                 if w.kept.tentative.len() > cp.depth {
                     w.request(&Request::Retract(cp.depth as u32));
+                    w.ensure_connected()?;
                     w.pending_retract = true;
                     w.kept.retract_discard(cp.depth);
                 }
@@ -3423,7 +3424,8 @@ impl Worker {
     }
 
     fn submit(&mut self, st: &Store, env: &Env, cs: &[&Const]) -> Result<(), String> {
-        if !self.appends_to_pending(env, cs) { self.finish()?; }
+        // An edit's retraction leaves the kernel with what this side knows already: its answer needs no waiting for.
+        if !self.appends_to_pending(env, cs) { self.settle_queued().map_err(|error| self.panic_if_lost(error))?; }
         let branch = self.branch.clone();
         let env_view = Declarations::branch(env, branch.as_ref(), self.own_from);
         self.resolve(st, env_view);
@@ -3846,10 +3848,12 @@ impl Worker {
     }
     /// Lean code can catch a refusal, but a worker loss must reach process recovery.
     fn finish(&mut self) -> Result<(), String> {
-        self.finish_pending().map_err(|error| {
-            if self.lost.is_some() { panic!("{error}"); }
-            error
-        })
+        self.finish_pending().map_err(|error| self.panic_if_lost(error))
+    }
+
+    fn panic_if_lost(&self, error: String) -> String {
+        if self.lost.is_some() { panic!("{error}"); }
+        error
     }
 
     fn completed_through(&self) -> CheckId {
@@ -3863,6 +3867,11 @@ impl Worker {
     /// Settle queued work for callers that handle a lost endpoint themselves.
     fn finish_pending(&mut self) -> Result<(), String> {
         self.finish_retract()?;
+        self.settle_queued()
+    }
+
+    /// All that is queued but the answer to an edit's retraction, unless another answer is behind it.
+    fn settle_queued(&mut self) -> Result<(), String> {
         self.send_unexposed()?;
         self.finish_bootstrap()?;
         self.drain_imports()?;
@@ -9154,7 +9163,7 @@ mod tests {
         let good = Const { name: st.names.of("good"), lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false };
         let wire = name(&st, good.name);
         // The greeting, then the answers to the module's begin, to the check and, in `last`, to what follows them.
-        let mut rolled_back = |last: Vec<Result<Vec<u8>, RequestError>>| {
+        let rolled_back = |last: Vec<Result<Vec<u8>, RequestError>>| {
             let mut reply = Vec::new();
             let mut ep = Endpoint::local();
             for answer in [Ok(ep.id.bytes()), Ok(Vec::new()), Ok(Vec::new())].into_iter().chain(last) {
@@ -9163,7 +9172,11 @@ mod tests {
             let mut kernel = Worker::ready(None, Box::new(std::io::sink()), Box::new(std::io::Cursor::new(reply)), -1).unwrap();
             kernel.begin_module(native(0)).unwrap();
             let cp = kernel.command_checkpoint(0).unwrap();
-            kernel.check_tentative(&mut st, &Env::new(Vec::new()), &[], &[&good], false, &Limits::NONE).unwrap();
+            let BuildKernel::Background(w) = &mut kernel else { unreachable!() };
+            w.request(&Request::Tentative(Writer::transport(&st, &[&good]), None, Budget::NONE));
+            w.answer().unwrap().unwrap();
+            let layer = w.kept.alloc_layer_id();
+            w.kept.push_identified_layer(layer, vec![good.name], Vec::new());
             assert!(kernel.rollback_to_command(&cp).unwrap());
             kernel
         };
@@ -9177,6 +9190,15 @@ mod tests {
         let mut finished = rolled_back(vec![Ok(Vec::new()), Ok(vec![1])]);
         finished.finish().unwrap();
         assert_eq!(declared(&mut finished).unwrap().unwrap(), [1]);
+
+        // A check is queued behind the retraction without reading anything, and its receipt isn't mistaken either.
+        let mut queued = rolled_back(vec![Ok(Vec::new()), Ok(Vec::new()), Ok(vec![1])]);
+        queued.submit(&st, &Env::new(vec![good.clone()]), &[&good]).unwrap();
+        let BuildKernel::Background(w) = &mut queued else { unreachable!() };
+        assert!(w.pending_retract && w.pending.len() == 1);
+        queued.finish().unwrap();
+        assert!(queued.take_refusals().is_empty());
+        assert_eq!(declared(&mut queued).unwrap().unwrap(), [1]);
 
         for last in [vec![], vec![Err(RequestError::Refused("no such layer".into()))]] {
             let refused = !last.is_empty();
