@@ -1482,7 +1482,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             cfg.defer_roots = !targets.iter().any(|target| target.contains(':'));
             let mut plan = ws.plan_for_build(&targets, cfg);
             let modules = plan_modules(&plan);
-            let failed = ws.build_with_exes(&mut plan, &modules, cfg, true, true);
+            let failed = ws.build_with_exes(&mut plan, &modules, cfg);
             maybe_hint_update(as_lake, opts.verbosity == Verbosity::Quiet, opts.offline);
             if !failed && !opts.offline && !opts.no_cache && !opts.olean_only { ws.complete_in_background(); }
             if failed { 1 } else { 0 }
@@ -1597,7 +1597,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
                     let mut plan = ws.plan(std::slice::from_ref(&driver.target), cfg);
                     let modules = plan_modules(&plan);
-                    if ws.build_with_exes(&mut plan, &modules, cfg, true, true) { 1 } else { 0 }
+                    if ws.build_with_exes(&mut plan, &modules, cfg) { 1 } else { 0 }
                 }
                 _ => fail(&driver.message),
             }
@@ -5477,7 +5477,7 @@ impl Workspace {
     /// `update_set` is true, updates the workspace's set with what this and earlier builds built.
     /// Streams Lake-style progress as modules finish and returns whether any module failed.
     fn build(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg, update_set: bool) -> bool {
-        self.build_inner(plan, modules, cfg, update_set, false, None, None, &[])
+        self.build_inner(plan, modules, cfg, update_set, Leaves::Builds, None, None, &[])
     }
 
     fn build_with_target_file(
@@ -5490,11 +5490,15 @@ impl Workspace {
     ) -> bool {
         // Lake builds the file's setup alone, not its IR.
         plan.elab_only_targets = modules.to_vec();
-        self.build_inner(plan, modules, cfg, false, false, lean_file, None, dynlibs)
+        self.build_inner(plan, modules, cfg, false, Leaves::Builds, lean_file, None, dynlibs)
     }
 
-    fn build_with_exes(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg, update_set: bool, link_exes: bool) -> bool {
-        self.build_inner(plan, modules, cfg, update_set, link_exes, None, None, &[])
+    fn build_with_exes(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg) -> bool {
+        self.build_inner(plan, modules, cfg, true, Leaves::Programs, None, None, &[])
+    }
+
+    fn build_into_set(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg) -> bool {
+        self.build_inner(plan, modules, cfg, true, Leaves::WholeSet, None, None, &[])
     }
 
     fn build_inner(
@@ -5503,11 +5507,12 @@ impl Workspace {
         modules: &[String],
         cfg: BuildCfg,
         update_set: bool,
-        link_exes: bool,
+        leaves: Leaves,
         lean_file: Option<LeanFile<'_>>,
         over: Option<Over<'_>>,
         dynlibs: &[PathBuf],
     ) -> bool {
+        let link_exes = leaves == Leaves::Programs;
         let toolchain = over.map_or(self.base.as_path(), |over| over.base);
         assert!(self.work.get() != ProjectWork::None, "a build before the command may build the project's modules");
         let (native_files, verified_natives) = if cfg.olean_only || !self.runs_jobs() {
@@ -5608,6 +5613,8 @@ impl Workspace {
                 .filter_map(|t| t.exe.as_ref().map(|e| e.root.clone()))
                 .collect();
             if exe_roots.is_empty() { ExactSet::None } else { ExactSet::Targets(exe_roots) }
+        } else if leaves == Leaves::WholeSet {
+            ExactSet::Targets(modules.to_vec())
         } else {
             ExactSet::None
         };
@@ -9376,7 +9383,7 @@ impl Workspace {
         let targets: Vec<String> = others.iter().map(|m| m.name.clone()).collect();
         let mut plan = Plan { modules: others, natives, source_hash: None, ..packages };
         self.allow(ProjectWork::MissingModules);
-        if self.build_inner(&mut plan, &targets, cfg, true, false, None, Some(Over { base: &base, stock: &stock }), &[]) { return Err(NoBuilds::Failed); }
+        if self.build_inner(&mut plan, &targets, cfg, true, Leaves::Builds, None, Some(Over { base: &base, stock: &stock }), &[]) { return Err(NoBuilds::Failed); }
         release_loaded_sets();
         Ok(self.built_set())
     }
@@ -10051,11 +10058,22 @@ enum DependencySetMatch {
 
 /// Which modules must end the build with exact (non-`ifaceHit`) manifests in `.lake/leap/set`:
 /// `All` when `LEAP_EXACT_SET=1` (e.g. LSP dependency builds), `Targets(roots)` for executable roots
-/// whose launchers require their transitive import closure in `set`, or `None` for plain library builds.
+/// whose launchers require their transitive import closure in `set` and for [`Leaves::WholeSet`], or `None` for plain library builds.
 enum ExactSet {
     None,
     All,
     Targets(Vec<String>),
+}
+
+/// What a build leaves of the modules it is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// Their builds. One that is kept because what changed below it is nothing it sees is not in the workspace's set.
+    Builds,
+    /// Their builds, all in the workspace's set with what they import, for a reader of its artifacts.
+    WholeSet,
+    /// Their builds, and the plan's executables.
+    Programs,
 }
 
 /// The roots of a workspace that wait for the kernel ([`crate::build::DEFER_ROOTS`]). A root that only imports is
