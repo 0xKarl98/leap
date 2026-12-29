@@ -1691,6 +1691,7 @@ impl LspSession {
         mut poll_action: impl FnMut(usize) -> Option<CooperativeAction>,
         mut send_response: impl FnMut(crate::lsp::jsonrpc::RequestId, Result<String, String>),
     ) -> ElaborateOutcome {
+        crate::lsp::start_pass(version);
         // What cancelling swallowed since the last pass would end this pass's first command.
         crate::meta::forget_pending();
         let new_text = file_map.text();
@@ -3763,9 +3764,7 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("leap-cancelled-pass-{}", std::process::id()));
         let mut sess = open_session(&dir, &text(0, true));
-        let mut version = 0;
-        let mut pass = |text: &str, is_cancelled: &dyn Fn() -> bool| {
-            version += 1;
+        let mut pass = |version: i64, text: &str, is_cancelled: &dyn Fn() -> bool| {
             let mut diags = Diags::new();
             let outcome = sess.elaborate(
                 &super::FileMap::new(text), version, version == 1, is_cancelled, |ev| collect_diags(ev, &mut diags),
@@ -3773,28 +3772,27 @@ mod tests {
             );
             (outcome, diags)
         };
-        crate::lsp::set_cancelled(false);
-        let (outcome, clean) = pass(&text(0, true), &|| false);
+        let (outcome, clean) = pass(1, &text(0, true), &|| false);
         assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
         assert!(matches!(&clean[..], [(_, _, Some(1), m)] if m.contains("nope")), "{clean:?}");
         let began = std::time::Instant::now();
-        pass(&text(1, true), &|| false);
+        pass(2, &text(1, true), &|| false);
         let whole = began.elapsed();
         let (mut wrong, mut cancelled) = (Vec::new(), 0);
         for round in 0..ROUNDS {
+            let version = 3 + 2 * i64::from(round);
             let stop = std::sync::atomic::AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     std::thread::sleep(whole * round / ROUNDS);
                     // In the order of the server's reader.
                     stop.store(true, std::sync::atomic::Ordering::Release);
-                    crate::lsp::set_cancelled(true);
+                    crate::lsp::cancel_before(version + 1);
                 });
-                let (outcome, _) = pass(&text(round % 2, false), &|| stop.load(std::sync::atomic::Ordering::Acquire));
+                let (outcome, _) = pass(version, &text(round % 2, false), &|| stop.load(std::sync::atomic::Ordering::Acquire));
                 cancelled += u32::from(matches!(outcome, super::ElaborateOutcome::Cancelled { .. }));
             });
-            crate::lsp::set_cancelled(false);
-            let (outcome, diags) = pass(&text(round % 2, true), &|| false);
+            let (outcome, diags) = pass(version + 1, &text(round % 2, true), &|| false);
             assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
             if diags != clean {
                 wrong.push((round, diags));
@@ -3866,6 +3864,7 @@ mod tests {
         // its deferred `unusedVariables` linter is pending), and flip the cancel flag during the
         // drain — either before `run_deferred_lint` (`before_lint`) or right after the first check
         // so `run_deferred_lint` executes under a set cancel flag (`after_lint`).
+        let running = std::cell::Cell::new(0);
         let cancel_armed = std::cell::Cell::new(false);
         let cancel_active = std::cell::Cell::new(false);
         let fired = std::cell::Cell::new(false);
@@ -3881,21 +3880,21 @@ mod tests {
                 // post-lint `is_cancelled()` returns true and rolls back the snapshot.
                 cancel_armed.set(false);
                 cancel_active.set(true);
-                crate::lsp::set_cancelled(true);
+                crate::lsp::cancel_before(running.get() + 1);
                 return false;
             }
             false
         };
         // Again and again at the same place: the snapshots taken back don't pile up.
-        for round in 0..6 {
+        for version in 1..=6 {
+            running.set(version);
             cancel_armed.set(false);
             cancel_active.set(false);
             fired.set(false);
-            crate::lsp::set_cancelled(false);
             let outcome = sess.elaborate(
                 &fm1,
-                1,
-                round == 0,
+                version,
+                version == 1,
                 &is_cancelled,
                 |_| {},
                 |_, _, _| {},
@@ -3904,7 +3903,7 @@ mod tests {
                         fired.set(true);
                         if mode == "before_lint" {
                             cancel_active.set(true);
-                            crate::lsp::set_cancelled(true);
+                            crate::lsp::cancel_before(version + 1);
                         } else {
                             cancel_armed.set(true);
                         }
@@ -3933,15 +3932,14 @@ mod tests {
                 }
                 other => panic!("mode={mode}: expected Cancelled, got {other:?}"),
             }
-            assert!(sess.discarded.len() <= 1, "mode={mode}, round {round}: {} discarded snapshots", sess.discarded.len());
+            assert!(sess.discarded.len() <= 1, "mode={mode}, version {version}: {} discarded snapshots", sess.discarded.len());
         }
 
         // Now elaborate v2 cleanly on the same session and report its diagnostics to the parent.
-        crate::lsp::set_cancelled(false);
         let mut v2_diags = Vec::new();
         let outcome2 = sess.elaborate(
             &fm2,
-            2,
+            7,
             false,
             &|| false,
             |ev| collect_diags(ev, &mut v2_diags),
