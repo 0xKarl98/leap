@@ -50,7 +50,7 @@ namespace Declines
 #trees_in example (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
 #trees_in example (n : Nat) : Nat := (n : Nat)
 #trees_in example := (· + 1 : Nat → Nat)
-#trees_in example (n : Nat) (h : n + 1 = 0) : Nat := nomatch (n + 1), h
+#trees_in example (n : Nat) (h : n + 1 = 0) : Nat := nomatch h, (n + 1)
 end Declines
 namespace Macros
 -- Lean expands parentheses and an ascription that is a `·` function before it tries an elaborator.
