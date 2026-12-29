@@ -12,6 +12,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
+- The first command in a new Mathlib project without a `lake-manifest.json` works. Since 0.16, `leap cache get`, `leap build` and `lake update` ended there with "failed to execute" or an error of `lean`'s options: Mathlib's update hook built its own cache tool, which leap's users don't need. leap now leaves the hook out unless you set `MATHLIB_NO_CACHE_ON_UPDATE` yourself (#1464).
 
 ## 4.37-0.17, 4.36-0.17
 
