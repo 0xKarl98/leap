@@ -684,6 +684,22 @@ fn let_have_chain_errors() {
     assert_eq!(messages, include_str!("../fixtures/let_have_chain_errors.messages"));
 }
 
+/// Steps that fail in one proof have stock's messages, each with the goals, assignments and names of its own failure:
+/// many alike, before and after an assignment, a renamed goal and a restored state, under a binder, and the failures of
+/// `first`, `try` and `repeat`.
+#[test]
+fn failed_steps_show_their_own_state() {
+    // The module fails, so it is no reference of its own: it is compared with the pinned project's module of its name.
+    let module = "CompPoly.Data.Classes.LawfulBEq";
+    let project = fixture_on_stock(&[(module, include_str!("../fixtures/failed_steps_context.lean"))], &[module]);
+    let out = project.0.join("out");
+    let stderr = run_build(&project, &out, module, &[]);
+    let row = rows(&out).into_iter().find(|r| r["module"] == module).unwrap_or_else(|| panic!("{stderr}"));
+    assert_eq!(row["status"], "failed", "{row}\n{stderr}");
+    let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap();
+    assert_eq!(messages, include_str!("../fixtures/failed_steps_context.messages"));
+}
+
 /// Recursive definitions Lean code adds (a command elaborator's `addPreDefinitions` on a pre-definition it builds, as
 /// derive handlers do) have stock's equation lemmas: a structural one's one per constructor, which `simp` rewrites
 /// with, and a well-founded one's unfolding.
