@@ -2247,13 +2247,24 @@ pub(crate) fn renames(data: &[SetModuleData], names: &mut crate::name::Names) ->
     data.iter().map(|d| d.renames.iter().map(|(stock, ours)| (crate::info::name(names, stock), crate::info::name(names, ours))).collect()).collect()
 }
 
-impl Module {
-    /// Whether the module was built over the modules `prefix` (name to artifact) a set holds below it: of origin
-    /// `Built`, its manifest names each of them it imports with that artifact.
-    pub(super) fn built_over(&self, prefix: &rustc_hash::FxHashMap<&str, Hash>) -> bool {
-        self.header.origin == crate::artifact::Origin::Built
-            && Artifact::map(&self.path, &self.hash).and_then(|a| a.manifest())
-                .is_ok_and(|m| m.iter().all(|i| prefix.get(i.module.as_str()).is_none_or(|h| *h == i.hash)))
+impl DependencySet {
+    /// Whether leap built the modules at the places `which` over the set's modules: each over those of its import closure, with the artifacts
+    /// that the set has of them.
+    pub(super) fn built_over_itself(&self, which: &[usize]) -> bool {
+        let Some(&first) = which.iter().min() else { return true };
+        // The modules of a set without layers are over no toolchain.
+        let toolchain = self.layers.map_or(0, |l| l.toolchain);
+        if first < toolchain { return false; }
+        let core: rustc_hash::FxHashSet<&str> = self.modules[..toolchain].iter().map(|m| m.header.module.as_str()).collect();
+        let nodes = self.modules[toolchain..].iter().map(|m| super::import_closure::Node {
+            module: &m.header.module, hash: m.hash, stand_in: m.header.origin == crate::artifact::Origin::StandIn, direct: &m.header.direct,
+        }).collect();
+        let Ok(closures) = super::import_closure::Closures::of(nodes, which.iter().map(|k| k - toolchain), |m| core.contains(m)) else { return false };
+        which.iter().all(|&k| {
+            let m = &self.modules[k];
+            m.header.origin == crate::artifact::Origin::Built
+                && Artifact::map(&m.path, &m.hash).and_then(|a| a.imports()).is_ok_and(|had| had == closures.imports(k - toolchain))
+        })
     }
 }
 

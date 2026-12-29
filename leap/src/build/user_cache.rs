@@ -2096,12 +2096,12 @@ fn leap_built_artifact(cache: &UserCache, artifact: &Hash) -> bool {
     let path = crate::artifact::path(cache.store(), artifact);
     crate::artifact::Artifact::map(&path, artifact).and_then(|a| {
         let own = a.header.origin != crate::artifact::Origin::StandIn;
-        Ok(own && a.manifest()?.iter().all(|i| !i.stand_in))
+        Ok(own && !a.imports()?.stand_ins())
     }).unwrap_or(false)
 }
 
 /// Whether the artifact of `entry` is leap's own build over leap's own builds: not a stand-in of stock's build of the
-/// module, and none in its import closure (its manifest's `stand_in` marks).
+/// module, and none in its import closure ([`crate::artifact::Imports::stand_ins`]).
 pub(crate) fn leap_built(cache: &UserCache, entry: &Entry) -> bool {
     leap_built_artifact(cache, &entry.artifact)
 }

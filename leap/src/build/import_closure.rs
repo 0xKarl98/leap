@@ -1,8 +1,63 @@
-//! What each module of a set was built over ([`Imports`]), made from the modules themselves: for who has a set of modules and asks whether
-//! they fit together. A build asks [`super::artifacts::Artifacts`], which knows its own modules.
+//! What each module of a set or a plan is built over ([`Imports`]) when each module of it has a given artifact: for who asks whether modules fit
+//! together that it did not build. A build asks [`super::artifacts::Artifacts`], which knows its own.
 #![forbid(unsafe_code)]
-use crate::artifact::{DirectImport, Hash, Import, ImportRef, Imports};
+use crate::artifact::{DirectImport, Hash, ImportRef, Imports};
 use rustc_hash::FxHashMap;
+
+/// The modules `names`, outside the toolchain or in it, with the import closure of some of them.
+pub(crate) struct ImportGraph<'a> {
+    names: Vec<&'a str>,
+    /// Each module's direct imports outside the toolchain, in source order, repeats included.
+    direct: Vec<Vec<usize>>,
+    /// The modules in the order of their names.
+    by_name: Vec<usize>,
+    /// The import closure outside the toolchain of each module below a root, or a root: a bit for each place in `by_name`.
+    below: Vec<Option<Box<[u64]>>>,
+}
+
+impl<'a> ImportGraph<'a> {
+    /// Those of `names`, which are distinct, with the direct imports `direct` outside the toolchain, for the closures of `roots`. An error is a
+    /// module that imports itself through others.
+    pub fn new(names: Vec<&'a str>, direct: Vec<Vec<usize>>, roots: impl IntoIterator<Item = usize>) -> Result<Self, usize> {
+        let mut by_name: Vec<usize> = (0..names.len()).collect();
+        by_name.sort_unstable_by_key(|&k| names[k]);
+        let mut rank = vec![0; names.len()];
+        for (r, &k) in by_name.iter().enumerate() { rank[k] = r; }
+        let mut below: Vec<Option<Box<[u64]>>> = vec![None; names.len()];
+        let mut entered = vec![false; names.len()];
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        for root in roots {
+            stack.push((root, false));
+            while let Some((k, done)) = stack.pop() {
+                if below[k].is_some() { continue; }
+                if done {
+                    let mut bits = vec![0u64; names.len().div_ceil(64)].into_boxed_slice();
+                    for &j in &direct[k] {
+                        // Entered before `k` and not done: `k` is below it.
+                        let theirs = below[j].as_deref().ok_or(j)?;
+                        for (dst, src) in bits.iter_mut().zip(theirs) { *dst |= src; }
+                        bits[rank[j] / 64] |= 1 << (rank[j] % 64);
+                    }
+                    below[k] = Some(bits);
+                } else if !std::mem::replace(&mut entered[k], true) {
+                    stack.push((k, true));
+                    stack.extend(direct[k].iter().filter(|&&j| below[j].is_none()).map(|&j| (j, false)));
+                }
+            }
+        }
+        Ok(ImportGraph { names, direct, by_name, below })
+    }
+
+    /// What module `k`, a root or below one, is over when each module `j` of its closure has the artifact `artifact(j)` (its hash, and whether
+    /// it is a stand-in's); none when one has none.
+    pub fn imports(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Option<Imports> {
+        let closure = ones(self.below[k].as_deref().expect("a module below a root")).map(|r| {
+            let j = self.by_name[r];
+            artifact(j).map(|(hash, stand_in)| ImportRef { module: self.names[j], hash, stand_in })
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Imports::over(self.direct[k].iter().map(|&j| self.names[j]), closure.into_iter()))
+    }
+}
 
 /// A module as its artifact names it, with that artifact.
 #[derive(Clone, Copy)]
@@ -14,68 +69,31 @@ pub(crate) struct Node<'a> {
     pub direct: &'a [DirectImport],
 }
 
-/// The import closures among some modules, outside the toolchain.
+/// Modules outside the toolchain with their artifacts, and what some of them are over when they are over these.
 pub(crate) struct Closures<'a> {
-    /// By name.
     nodes: Vec<Node<'a>>,
-    at: FxHashMap<&'a str, usize>,
-    /// Of each, the modules below it, a bit each.
-    below: Vec<Box<[u64]>>,
+    graph: ImportGraph<'a>,
 }
 
 impl<'a> Closures<'a> {
-    /// Those among `nodes`, every module of which imports only others of them and those that `in_toolchain` names. An error names the module
-    /// that is given twice, the import that is missing, or a module that imports itself through others.
-    pub fn of(mut nodes: Vec<Node<'a>>, in_toolchain: impl Fn(&str) -> bool) -> Result<Self, String> {
-        nodes.sort_unstable_by_key(|n| n.module);
-        if let Some(pair) = nodes.windows(2).find(|p| p[0].module == p[1].module) { return Err(format!("`{}` is given twice", pair[0].module)); }
-        let at: FxHashMap<&str, usize> = nodes.iter().enumerate().map(|(k, n)| (n.module, k)).collect();
-        let words = nodes.len().div_ceil(64);
-        let mut below: Vec<Option<Box<[u64]>>> = vec![None; nodes.len()];
-        let mut entered = vec![false; nodes.len()];
-        let mut stack: Vec<(usize, bool)> = Vec::new();
-        for root in 0..nodes.len() {
-            stack.push((root, false));
-            while let Some((k, done)) = stack.pop() {
-                if below[k].is_some() { continue; }
-                let imports = nodes[k].direct.iter().filter(|d| !in_toolchain(&d.module))
-                    .map(|d| at.get(d.module.as_str()).copied().ok_or_else(|| format!("`{}` imports `{}`, which is missing", nodes[k].module, d.module)));
-                if done {
-                    let mut bits = vec![0u64; words].into_boxed_slice();
-                    for j in imports {
-                        let j = j?;
-                        // Entered before `k` and not done: `k` is below it.
-                        let theirs = below[j].as_deref().ok_or_else(|| format!("`{}` imports itself through others", nodes[j].module))?;
-                        for (dst, src) in bits.iter_mut().zip(theirs) { *dst |= src; }
-                        bits[j / 64] |= 1 << (j % 64);
-                    }
-                    below[k] = Some(bits);
-                } else if !std::mem::replace(&mut entered[k], true) {
-                    stack.push((k, true));
-                    for j in imports {
-                        let j = j?;
-                        if below[j].is_none() { stack.push((j, false)); }
-                    }
-                }
-            }
+    /// Those of `nodes`, for the modules at the places `which`. Each module imports only others of them and those that `in_toolchain` names.
+    /// An error names the module that is given twice, the import that is missing, or a module that imports itself through others.
+    pub fn of(nodes: Vec<Node<'a>>, which: impl IntoIterator<Item = usize>, in_toolchain: impl Fn(&str) -> bool) -> Result<Self, String> {
+        let mut at: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        for (k, n) in nodes.iter().enumerate() {
+            if at.insert(n.module, k).is_some() { return Err(format!("`{}` is given twice", n.module)); }
         }
-        Ok(Closures { nodes, at, below: below.into_iter().map(|b| b.expect("a module's closure")).collect() })
+        let direct = nodes.iter().map(|n| n.direct.iter().filter(|d| !in_toolchain(&d.module))
+            .map(|d| at.get(d.module.as_str()).copied().ok_or_else(|| format!("`{}` imports `{}`, which is missing", n.module, d.module)))
+            .collect()).collect::<Result<_, _>>()?;
+        let graph = ImportGraph::new(nodes.iter().map(|n| n.module).collect(), direct, which)
+            .map_err(|k| format!("`{}` imports itself through others", nodes[k].module))?;
+        Ok(Closures { nodes, graph })
     }
 
-    /// What the module `module` of them is built over when it is over these.
-    pub fn imports(&self, module: &str) -> Option<Imports> {
-        let k = *self.at.get(module)?;
-        let closure: Vec<ImportRef<'_>> = ones(&self.below[k]).map(|j| {
-            let n = &self.nodes[j];
-            ImportRef { module: n.module, hash: n.hash, stand_in: n.stand_in }
-        }).collect();
-        Some(Imports::over(self.nodes[k].direct, closure.into_iter()))
-    }
-
-    /// The direct import by which `had`, of the module `module`, differs from these, if one does.
-    pub fn other_direct<'b>(&self, module: &str, had: &'b Imports) -> Option<&'b Import> {
-        let is = self.imports(module)?;
-        had.direct().iter().find(|i| !is.direct().contains(i))
+    /// What the module at the place `k`, one of `which` or below one, is over when it is over these.
+    pub fn imports(&self, k: usize) -> Imports {
+        self.graph.imports(k, |j| Some((self.nodes[j].hash, self.nodes[j].stand_in))).expect("an artifact of each")
     }
 }
 
@@ -103,44 +121,51 @@ mod tests {
     /// The answer of an artifact that lists its whole import closure beside [`Imports`]', for one change at a time at every place of a graph.
     #[test]
     fn imports_answer_as_the_whole_list_does() {
-        // Bottom to top, with two ways to `A`, a module that no other sees, and imports of the toolchain.
-        let graph: [(&str, &[&str]); 7] = [("Z", &["Init"]), ("A", &["Lean", "Z"]), ("M.B", &["A"]), ("M", &["A", "Z", "A"]), ("K", &["M.B", "M"]), ("Alone", &[]), ("Top", &["K", "Init"])];
+        // Two ways to `A`, a module that no other sees, and imports of the toolchain; not in an order in which each comes after its imports.
+        let graph: [(&str, &[&str]); 7] = [("Top", &["K", "Init"]), ("Z", &["Init"]), ("A", &["Lean", "Z"]), ("M.B", &["A"]), ("M", &["A", "Z", "A"]), ("K", &["M.B", "M"]), ("Alone", &[])];
         let directs: Vec<Vec<DirectImport>> = graph.iter().map(|(_, d)| direct(d)).collect();
-        let nodes = |hashes: &[(Hash, bool)]| -> Vec<Node<'_>> { graph.iter().zip(&directs).zip(hashes).map(|(((module, _), direct), &(hash, stand_in))| Node { module, hash, stand_in, direct }).collect() };
-        let toolchain = |m: &str| ["Init", "Lean"].contains(&m);
-        let base: Vec<(Hash, bool)> = (0..7u8).map(|i| ([i; 32], i == 5)).collect();
-        // A list as the artifacts had it: the closure, each module with its artifact and mark.
-        let list = |hashes: &[(Hash, bool)], top: &str| -> Vec<(String, Hash, bool)> {
-            let c = Closures::of(nodes(hashes), toolchain).unwrap();
-            ones(&c.below[c.at[top]]).map(|j| (c.nodes[j].module.to_owned(), c.nodes[j].hash, c.nodes[j].stand_in)).collect()
+        let closures = |hashes: &[(Hash, bool)]| {
+            let nodes = graph.iter().zip(&directs).zip(hashes).map(|(((module, _), direct), &(hash, stand_in))| Node { module, hash, stand_in, direct }).collect();
+            Closures::of(nodes, 0..graph.len(), |m| ["Init", "Lean"].contains(&m)).unwrap()
         };
-        assert_eq!(list(&base, "Top").iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["A", "K", "M", "M.B", "Z"]);
-        for (changed, _) in graph.iter().enumerate() {
+        let base: Vec<(Hash, bool)> = (0..7u8).map(|i| ([i; 32], i == 6)).collect();
+        // The list of a module: its closure, each module with its artifact and mark.
+        let list = |hashes: &[(Hash, bool)], top: usize| -> Vec<(String, Hash, bool)> {
+            let c = closures(hashes);
+            ones(c.graph.below[top].as_deref().unwrap()).map(|r| c.graph.by_name[r]).map(|j| (graph[j].0.to_owned(), hashes[j].0, hashes[j].1)).collect()
+        };
+        assert_eq!(list(&base, 0).iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["A", "K", "M", "M.B", "Z"]);
+        for changed in 0..graph.len() {
             for kind in 0..2 {
                 let mut other = base.clone();
                 if kind == 0 { other[changed].0[31] ^= 1 } else { other[changed].1 ^= true }
-                for (top, _) in graph {
-                    let same_list = list(&base, top) == list(&other, top);
-                    let [was, is] = [&base, &other].map(|h| Closures::of(nodes(h), toolchain).unwrap().imports(top).unwrap());
-                    assert_eq!(was == is, same_list, "{top} over another {}", graph[changed].0);
-                    let c = Closures::of(nodes(&other), toolchain).unwrap();
-                    assert_eq!(c.other_direct(top, &was).map(|i| i.module.as_str()), directs[graph.iter().position(|g| g.0 == top).unwrap()].iter()
-                        .find(|d| d.module == graph[changed].0).map(|d| d.module.as_str()));
+                for top in 0..graph.len() {
+                    let [was, is] = [&base, &other].map(|h| closures(h).imports(top));
+                    assert_eq!(was == is, list(&base, top) == list(&other, top), "{} over another {}", graph[top].0, graph[changed].0);
+                    assert_eq!(was.direct() == is.direct(), !graph[top].1.contains(&graph[changed].0));
                 }
             }
         }
-        assert!(!Closures::of(nodes(&base), toolchain).unwrap().imports("Top").unwrap().stand_ins());
+        assert!(!closures(&base).imports(0).stand_ins(), "`Alone` is below no module");
     }
 
     #[test]
     fn modules_that_do_not_make_a_set_are_named() {
         let [a, b, c] = [direct(&["B"]), direct(&["C"]), direct(&["A"])];
         let node = |module, direct| Node { module, hash: [0; 32], stand_in: false, direct };
-        let of = |nodes: Vec<Node<'_>>| Closures::of(nodes, |_| false).err().expect("no set");
+        let of = |nodes: Vec<Node<'_>>| Closures::of(nodes.clone(), 0..nodes.len(), |_| false).err().expect("no set");
         assert_eq!(of(vec![node("A", &a), node("B", &b)]), "`B` imports `C`, which is missing");
         assert!(of(vec![node("A", &a), node("B", &b), node("C", &c)]).ends_with("imports itself through others"));
         assert_eq!(of(vec![node("A", &[]), node("A", &[])]), "`A` is given twice");
         let own = direct(&["A"]);
         assert_eq!(of(vec![node("A", &own)]), "`A` imports itself through others");
+    }
+
+    #[test]
+    fn a_module_below_one_without_an_artifact_has_no_imports() {
+        let graph = ImportGraph::new(vec!["A", "B", "C"], vec![vec![], vec![0], vec![]], [1, 2]).unwrap();
+        assert_eq!(graph.imports(1, |_| None), None);
+        assert!(graph.imports(2, |_| None).is_some_and(|i| i.direct().is_empty()));
+        assert_eq!(graph.imports(1, |_| Some(([1; 32], true))).map(|i| i.stand_ins()), Some(true));
     }
 }

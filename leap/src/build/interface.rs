@@ -1607,7 +1607,7 @@ fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHas
 }
 
 /// Raw BLAKE3 hashes of the artifact sections computed while hashing `SelfDigests`, so
-/// `artifact::store_refs_prehashed` does not hash the same payload buffers a second time.
+/// `artifact::store_over_prehashed` does not hash the same payload buffers a second time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SectionHashes {
     pub(crate) constants: Hash,

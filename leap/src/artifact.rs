@@ -257,31 +257,34 @@ pub struct Imports {
 }
 
 impl Imports {
-    /// Those of a module whose header names the imports `direct` and whose import closure outside the toolchain is `closure`, sorted by
-    /// module name: an order that the toolchain's modules have no part in, so that everyone who knows the closure makes the same hash.
-    pub fn over<'a>(direct: &[DirectImport], closure: impl ExactSizeIterator<Item = ImportRef<'a>>) -> Self {
+    /// Those of a module whose header names the imports `direct`, in order, and whose import closure outside the toolchain is `closure`,
+    /// sorted by module name: an order that the toolchain's modules have no part in, so that everyone who knows the closure makes the same
+    /// hash.
+    pub fn over<'a>(direct: impl Iterator<Item = &'a str> + Clone, closure: impl ExactSizeIterator<Item = ImportRef<'a>>) -> Self {
         let mut hasher = blake3::Hasher::new_derive_key("leap module artifact: import closure");
         hasher.update(&(closure.len() as u64).to_le_bytes());
-        let mut wanted: rustc_hash::FxHashMap<&str, Option<Import>> = direct.iter().map(|d| (d.module.as_str(), None)).collect();
+        let mut wanted: rustc_hash::FxHashMap<&str, Option<Import>> = direct.clone().map(|d| (d, None)).collect();
         let (mut stand_ins, mut before) = (false, None);
         for i in closure {
             assert!(before.is_none_or(|b| b < i.module), "an import closure sorted by name, each module once: {} after {before:?}", i.module);
             before = Some(i.module);
-            let mut entry = [0; 33];
+            let mut entry = [0; 41];
             entry[..32].copy_from_slice(&i.hash);
             entry[32] = u8::from(i.stand_in);
+            entry[33..].copy_from_slice(&(i.module.len() as u64).to_le_bytes());
             hasher.update(&entry);
+            hasher.update(i.module.as_bytes());
             stand_ins |= i.stand_in;
             if let Some(found) = wanted.get_mut(i.module) { *found = Some(Import { module: i.module.to_owned(), hash: i.hash, stand_in: i.stand_in }); }
         }
-        let direct = direct.iter().filter_map(|d| wanted.get_mut(d.module.as_str()).and_then(Option::take)).collect();
+        let direct = direct.filter_map(|d| wanted.get_mut(d).and_then(Option::take)).collect();
         Imports { direct, closure: *hasher.finalize().as_bytes(), stand_ins }
     }
 
-    /// [`Imports::over`] of `closure` in any order.
+    /// [`Imports::over`] of the header's imports `direct` and `closure` in any order.
     pub fn over_unsorted(direct: &[DirectImport], mut closure: Vec<ImportRef<'_>>) -> Self {
         closure.sort_unstable_by_key(|i| i.module);
-        Self::over(direct, closure.into_iter())
+        Self::over(direct.iter().map(|d| d.module.as_str()), closure.into_iter())
     }
 
     /// The direct imports outside the toolchain, each distinct module once, in the order in which the header first names it.
@@ -1412,7 +1415,7 @@ mod tests {
         let err = Artifact::open(&dir, &hash).unwrap().verify_with_buf(&mut buf).unwrap_err();
         assert!(err.contains("its header hashes to"), "unexpected header err: {err}");
 
-        // 2. Corrupt manifest (import hash byte) -> header hash mismatch.
+        // 2. A byte of an import's hash -> header hash mismatch.
         let mut bad_man = orig.clone();
         bad_man[a.directory.imports_at + 4] ^= 1;
         std::fs::write(&art_path, &bad_man).unwrap();
@@ -1556,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn store_refs_prehashed_matches_store_refs() {
+    fn hashes_that_the_caller_made_change_nothing() {
         let base = std::env::temp_dir().join(format!("leap-artifact-prehashed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir1 = base.join("a");
@@ -1567,15 +1570,15 @@ mod tests {
             module: "Test.Prehashed".to_owned(),
             direct: vec![DirectImport { module: "Init".to_owned(), public: true, all: false, meta: false }],
         };
-        let manifest = [ImportRef { module: "Init", hash: [9u8; 32], stand_in: false }];
+        let imports = over(&header, &[Import { module: "A".into(), hash: [9u8; 32], stand_in: false }]);
         let c_bytes = b"constants-payload";
         let r_bytes = b"records-payload";
         let m_bytes = b"{\"module\":false}";
         let k_bytes = b"kernel-payload";
-        let h1 = store_refs(
+        let h1 = store_over(
             &dir1,
             &header,
-            &manifest,
+            &imports,
             &[
                 (Section::Constants, c_bytes),
                 (Section::Records, r_bytes),
@@ -1584,10 +1587,10 @@ mod tests {
             ],
         )
         .unwrap();
-        let h2 = store_refs_prehashed(
+        let h2 = store_over_prehashed(
             &dir2,
             &header,
-            &manifest,
+            &imports,
             &[
                 (Section::Constants, c_bytes, Some(*blake3::hash(c_bytes).as_bytes())),
                 (Section::Records, r_bytes, Some(*blake3::hash(r_bytes).as_bytes())),

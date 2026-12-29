@@ -1,8 +1,8 @@
 //! The build's module artifacts (`crate::artifact`): where they are stored, and the artifact hash of every module the
-//! build has in its environment, which the artifacts of its importers name in their manifests, and the kernel section
+//! build has in its environment, which the artifacts of its importers bind ([`Imports`]), and the kernel section
 //! of every module the kernel has installed, which the kernel's sections of its importers name.
 use super::layout::Layout;
-use crate::artifact::{DirectImport, Hash, Header, Import, Manifest, Origin};
+use crate::artifact::{DirectImport, Hash, Header, ImportRef, Imports, Origin};
 use crate::kernel::worker::{BootstrapSections, HiddenByModule, HiddenNames, NativeModule, SectionAt, WireName, wire_name};
 use std::path::PathBuf;
 
@@ -446,15 +446,24 @@ impl Artifacts {
         Header { module: self.names[k].clone(), origin, base: self.base, direct }
     }
 
+    /// The artifact that module `k` has: a dependency's in the set, another's in the environment, if it is there. And whether it is a stand-in's.
+    pub(super) fn present(&self, k: usize) -> Option<(Hash, bool)> { if k < self.deps { Some(self.dep_artifacts[k]) } else { self.present[k] } }
+
+    /// The direct imports of module `k` outside the toolchain, each once, in the order of [`Imports::direct`].
+    pub(super) fn direct_outside_toolchain(&self, k: usize) -> Vec<usize> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        self.direct[k].iter().map(|&(j, _)| j).filter(|&j| j >= self.toolchain && seen.insert(j)).collect()
+    }
+
     /// What module `k`'s artifact is over: its import closure outside the toolchain's set, the dependencies' and the
     /// build's, so that a module's artifact is the same however a build splits the modules over the
     /// toolchain between its dependencies and itself. Every module of the closure is in the environment.
     pub(super) fn imports(&self, k: usize) -> Imports {
-        self.imports_over(k, |j| self.present[j]).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
+        self.imports_over(k, |j| self.present(j)).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
     }
 
-    /// What module `k`'s artifact is over when each module `j` of its closure has the artifact `artifact(j)` (its
-    /// hash, and whether it is a stand-in's): the first module of the closure without one when there is one.
+    /// What module `k`'s artifact is over when each module `j` of its closure outside the toolchain has the artifact `artifact(j)` (its
+    /// hash, and whether it is a stand-in's): the first module of the closure, in the build's order, without one when there is one.
     pub(super) fn imports_over(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Result<Imports, usize> {
         let (rank, module) = self.by_name.get_or_init(|| {
             let mut module: Vec<usize> = (0..self.names.len()).collect();
@@ -466,15 +475,15 @@ impl Artifacts {
         let mut closure = vec![0u64; self.names.len().div_ceil(64)];
         for j in self.closure(k) {
             if j < self.toolchain { continue; }
-            if j >= self.deps && artifact(j).is_none() { return Err(j); }
+            if artifact(j).is_none() { return Err(j); }
             closure[rank[j] / 64] |= 1 << (rank[j] % 64);
         }
         let closure: Vec<ImportRef<'_>> = super::import_closure::ones(&closure).map(|r| {
             let j = module[r];
-            let (hash, stand_in) = if j < self.deps { self.dep_artifacts[j] } else { artifact(j).expect("an artifact that was there") };
+            let (hash, stand_in) = artifact(j).expect("an artifact that was there");
             ImportRef { module: &self.names[j], hash, stand_in }
         }).collect();
-        Ok(Imports::over(&self.header(k, Origin::Built).direct, closure.into_iter()))
+        Ok(Imports::over(self.direct[k].iter().map(|&(j, _)| self.names[j].as_str()), closure.into_iter()))
     }
 
     /// Module `k` as the kernel's sections name it: the kernel section of each direct import, in source order, repeats

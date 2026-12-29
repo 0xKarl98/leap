@@ -540,7 +540,7 @@ fn install_prefetched_artifact_timed(
         if artifact.header != cx.artifacts.header(k, artifact.header.origin) {
             return None;
         }
-        if !cx.artifacts.manifest_matches(k, &artifact).unwrap_or_else(|e| panic!("{module}: {e}")) {
+        if !cx.artifacts.is_over_present(k, &artifact).unwrap_or_else(|e| panic!("{module}: {e}")) {
             if !allow_repack || cx.e.m.kernel.is_none() {
                 return None;
             }
@@ -755,7 +755,7 @@ fn install_prefetched_artifact_timed(
             }
         };
         let header = cx.artifacts.header(k, artifact.header.origin);
-        let new_manifest = cx.artifacts.manifest_refs(k);
+        let imports = cx.artifacts.imports(k);
         let mut sections: Vec<(Section, &[u8])> = vec![
             (Section::Constants, artifact.section(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}"))),
             (Section::Records, &records),
@@ -767,7 +767,7 @@ fn install_prefetched_artifact_timed(
                 sections.push((sec_kind, bytes));
             }
         }
-        let new_hash = crate::artifact::store_refs(&cx.artifacts.dir, &header, &new_manifest, &sections)
+        let new_hash = crate::artifact::store_over(&cx.artifacts.dir, &header, &imports, &sections)
             .unwrap_or_else(|e| output::fatal(format_args!("store repacked artifact for {module} in {}", cx.artifacts.dir.display()), e));
         let new_artifact = Artifact::open(&cx.artifacts.dir, &new_hash)
             .unwrap_or_else(|e| panic!("{module}: opening repacked artifact: {e}"));
@@ -959,7 +959,7 @@ fn install_repack_only_artifact(
         if artifact.header != cx.artifacts.header(k, artifact.header.origin) {
             return None;
         }
-        if !cx.artifacts.manifest_matches(k, &artifact).unwrap_or_else(|e| panic!("{module}: {e}")) {
+        if !cx.artifacts.is_over_present(k, &artifact).unwrap_or_else(|e| panic!("{module}: {e}")) {
             return None;
         }
     }
@@ -1326,6 +1326,9 @@ pub(super) struct CacheInputs<'a> {
     pub(super) cache: &'a super::user_cache::UserCache,
     pub(super) base: crate::artifact::Hash,
     pub(super) set_hashes: &'a [crate::artifact::Hash],
+    /// Whether the artifact of each module of the set is a stand-in's, and how many of the modules, the first ones, are the toolchain's.
+    pub(super) set_stand_ins: &'a [bool],
+    pub(super) set_toolchain: usize,
     pub(super) set_digests: &'a [super::interface::ModuleDigests],
     pub(super) settings: &'a super::driver::Settings,
     pub(super) native_keys: &'a std::collections::HashMap<String, super::plan::NativeKey>,
@@ -1466,7 +1469,7 @@ pub(super) struct Zygote<'a> {
     renewed: usize,
     not_renewed: std::collections::BTreeMap<&'static str, usize>,
     /// [`import_changed_for_kernel`] of each pair of an import's artifacts it compared.
-    compared_imports: FxHashMap<(crate::artifact::Hash, crate::artifact::Hash), Option<&'static str>>,
+    compared_imports: FxHashMap<(crate::artifact::Hash, crate::artifact::Hash), Result<std::rc::Rc<[crate::artifact::Import]>, &'static str>>,
     /// Multi-lane zygote warm-up deferred (`Some(defer_dep_parsers)`) while at most one unpublished module is
     /// ready to elaborate (avoiding upfront parser/extension/image-cache warming when early-cutoff eliminates
     /// downstream work).
@@ -3206,7 +3209,7 @@ impl<'a> Zygote<'a> {
             if artifact.header != self.cx.artifacts.header(k, artifact.header.origin) {
                 return None;
             }
-            if !self.cx.artifacts.manifest_matches(k, artifact).unwrap_or_else(|e| panic!("{m}: {e}")) {
+            if !self.cx.artifacts.is_over_present(k, artifact).unwrap_or_else(|e| panic!("{m}: {e}")) {
                 if !self.iface_hit[k] || self.baseline_overrides[k].is_some() || self.cx.e.m.kernel.is_none() {
                     return None;
                 }
@@ -3235,7 +3238,7 @@ impl<'a> Zygote<'a> {
             .map(|kind| (kind, old.section(kind).unwrap_or_else(|e| panic!("{m}: {e}")))).to_vec();
         sections.push((Section::Kernel, kernel));
         sections.extend([Section::Entries, Section::ColdEntries, Section::Ir, Section::Ilean].into_iter().filter_map(|kind| Some((kind, old.section(kind).ok()?))));
-        let hash = crate::artifact::store_refs(&artifacts.dir, &artifacts.header(k, old.header.origin), &artifacts.manifest_refs(k), &sections)
+        let hash = crate::artifact::store_over(&artifacts.dir, &artifacts.header(k, old.header.origin), &artifacts.imports(k), &sections)
             .unwrap_or_else(|e| output::fatal(format_args!("store repacked artifact for {m} in {}", artifacts.dir.display()), e));
         Artifact::open(&artifacts.dir, &hash).unwrap_or_else(|e| panic!("{m}: opening repacked artifact: {e}"))
     }
@@ -3245,15 +3248,36 @@ impl<'a> Zygote<'a> {
     /// imports others, and the forms in which it exports its declarations ([`import_changed_for_kernel`]). `k` is an
     /// interface hit: its source, its settings and the interfaces of its imports are those it was built with.
     fn kernel_inputs_changed(&mut self, k: usize, old: &Artifact) -> Option<&'static str> {
-        let was = old.manifest().unwrap_or_else(|e| panic!("{}: {e}", self.layout.names[k]));
-        let is = self.cx.artifacts.manifest_refs(k);
-        if was.len() != is.len() || was.iter().zip(&is).any(|(a, b)| a.module != b.module || a.stand_in != b.stand_in) {
-            return Some("other imports");
-        }
-        let changed: Vec<_> = was.iter().zip(&is).filter(|(a, b)| a.hash != b.hash).map(|(a, b)| (a.hash, b.hash)).collect();
+        const OTHER: Option<&str> = Some("other imports");
+        let artifacts = &self.cx.artifacts;
+        let imports = old.imports().unwrap_or_else(|e| panic!("{}: {e}", self.layout.names[k]));
+        if old.header.direct != artifacts.header(k, old.header.origin).direct { return OTHER; }
         let cache = self.cache.as_ref().expect("the user's cache the module came from").cache.store();
-        let stores = [self.cx.artifacts.dir.as_path(), cache];
-        changed.into_iter().find_map(|pair| *self.compared_imports.entry(pair).or_insert_with(|| import_changed_for_kernel(&stores, &pair.0, &pair.1)))
+        let stores = [artifacts.dir.as_path(), cache];
+        // The modules below `k` that have another artifact now, with the one that `old` was built over: those that are direct imports, then those
+        // of the ones found, which are each compared once in a build.
+        let mut was: FxHashMap<usize, (crate::artifact::Hash, bool)> = Default::default();
+        let mut below: Vec<(usize, std::rc::Rc<[crate::artifact::Import]>)> = vec![(k, imports.direct().into())];
+        while let Some((m, had)) = below.pop() {
+            let has = artifacts.direct_outside_toolchain(m);
+            if has.len() != had.len() { return OTHER; }
+            for (j, import) in has.into_iter().zip(had.iter()) {
+                let (hash, stand_in) = artifacts.present(j).unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", artifacts.name(m), artifacts.name(j)));
+                if artifacts.name(j) != import.module || stand_in != import.stand_in { return OTHER; }
+                if hash == import.hash { continue; }
+                match was.insert(j, (import.hash, stand_in)) {
+                    None => {}
+                    Some((earlier, _)) if earlier == import.hash => continue,
+                    Some(_) => return OTHER,
+                }
+                match self.compared_imports.entry((import.hash, hash)).or_insert_with(|| import_changed_for_kernel(&stores, &import.hash, &hash)) {
+                    Ok(direct) => below.push((j, direct.clone())),
+                    Err(why) => return Some(*why),
+                }
+            }
+        }
+        // `old` was built over exactly these and the present artifacts of the others: no module that changed was missed.
+        if artifacts.imports_over(k, |j| was.get(&j).copied().or_else(|| artifacts.present(j))).as_ref() == Ok(&imports) { None } else { OTHER }
     }
 
     /// Bring the manifest of module `k`, an interface hit whose imports have other artifacts now, up to date without
@@ -4685,7 +4709,7 @@ impl<'a> Zygote<'a> {
                 if artifact.header != this.cx.artifacts.header(k, artifact.header.origin) {
                     return Err(format!("{m}: stale artifact header"));
                 }
-                if !this.cx.artifacts.manifest_matches(k, &artifact).map_err(|e| format!("{m}: {e}"))? {
+                if !this.cx.artifacts.is_over_present(k, &artifact).map_err(|e| format!("{m}: {e}"))? {
                     return Err(format!("{m}: stale artifact manifest"));
                 }
                 // Verified against this build's exact header and manifest; avoid re-reading and re-hashing in `Zygote::install`.
@@ -5611,23 +5635,23 @@ impl<'a> Zygote<'a> {
     }
 }
 
-/// What the kernel sees differently of an import whose artifact was `was` and is `is`, each in one of `stores`: its
-/// section, the flags of its own imports, or the forms in which it exports its declarations (`None` when none changed).
-fn import_changed_for_kernel(stores: &[&Path], was: &crate::artifact::Hash, is: &crate::artifact::Hash) -> Option<&'static str> {
-    let open = |hash| stores.iter().find_map(|store| Artifact::open(store, hash).ok());
-    let (Some(was), Some(is)) = (open(was), open(is)) else { return Some("an import's earlier artifact is gone") };
+/// The direct imports of an import whose artifact was `was` and is `is`, each in one of `stores`, as `was` was built over them, when the kernel sees
+/// nothing of it differently, and otherwise what: its section, the flags of its own imports, or the forms in which it exports its declarations.
+fn import_changed_for_kernel(stores: &[&Path], was: &crate::artifact::Hash, is: &crate::artifact::Hash) -> Result<std::rc::Rc<[crate::artifact::Import]>, &'static str> {
+    const GONE: &str = "an import's earlier artifact is gone";
+    let open = |hash| stores.iter().find_map(|store| Artifact::open(store, hash).ok()).ok_or(GONE);
+    let (was, is) = (open(was)?, open(is)?);
     let section = |a: &Artifact, kind| a.place(kind).map(|(_, _, hash)| hash);
     match (section(&was, Section::Kernel), section(&is, Section::Kernel)) {
         (Ok(a), Ok(b)) if a == b => {}
-        _ => return Some("an import's kernel section changed"),
+        _ => return Err("an import's kernel section changed"),
     }
-    if was.header.direct != is.header.direct { return Some("an import imports others in another way"); }
-    if section(&was, Section::Module) == section(&is, Section::Module) { return None; }
+    if was.header.direct != is.header.direct { return Err("an import imports others in another way"); }
     let forms = |a: &Artifact| crate::json::from_slice_deep::<RepackModuleData>(a.section(Section::Module).ok()?).ok().map(|m| (m.visibility, m.partial_axioms));
-    match (forms(&was), forms(&is)) {
-        (Some(a), Some(b)) if a == b => None,
-        _ => Some("an import exports in other forms"),
+    if section(&was, Section::Module) != section(&is, Section::Module) && !matches!((forms(&was), forms(&is)), (Some(a), Some(b)) if a == b) {
+        return Err("an import exports in other forms");
     }
+    Ok(was.imports().map_err(|_| GONE)?.direct().into())
 }
 
 fn find_adopted_const_indices(
@@ -5757,24 +5781,24 @@ fn withdraw_stale_with(stripe: &Stripe, artifacts: &super::artifacts::Artifacts,
             continue;
         };
         let hash = crate::artifact::of_hex(hex).expect("an artifact hash");
-        let manifest = artifacts.manifest_of(k, |j| valid[j]);
+        let imports = artifacts.imports_over(k, |j| if j < layout.deps { artifacts.present(j) } else { valid[j] });
         let stale: Result<bool, &'static str> = if dep_withdrawn {
             Err("imports a module withdrawn")
         } else if dep_absent {
             Err("imports a module not published")
         } else {
-            match (&manifest, Artifact::open(artifacts.store_of(&hash), &hash)) {
+            match (&imports, Artifact::open(artifacts.store_of(&hash), &hash)) {
                 (Err(j), _) if withdrawn[*j] => Err("imports a module withdrawn"),
                 (Err(j), _) if !published_failed[*j] => Err("imports a module not published"),
                 (_, Err(_)) => Err("no artifact in the store"),
-                (manifest, Ok(artifact)) => {
+                (imports, Ok(artifact)) => {
                     let expected = artifacts.header(k, artifact.header.origin);
                     let buf = verify_buf.get_or_insert_with(|| vec![0u8; crate::artifact::VERIFY_BUF]);
                     if super::partial::verify_with_buf(&artifact, buf).is_err() { Err("artifact does not verify") }
                     else if artifact.header.module != expected.module { Err("header: another module") }
                     else if artifact.header.base != expected.base { Err("header: another dependency set (base)") }
                     else if artifact.header.direct != expected.direct { Err("header: other direct imports") }
-                    else if manifest.as_ref().is_ok_and(|m| artifact.manifest().map_or(true, |a| a != *m)) { Err("manifest: other import artifacts") }
+                    else if imports.as_ref().is_ok_and(|is| artifact.imports().as_ref() != Ok(is)) { Err("other import artifacts") }
                     else { Ok(artifact.header.origin == crate::artifact::Origin::StandIn) }
                 }
             }
@@ -6914,21 +6938,20 @@ fn resolve_kernel_baseline_with(
     let mut present = sees_present_bodies(layout, &over_present);
     for (p, exact) in present.iter_mut().zip(exact_required) { *p |= exact; }
     let store = c.cache.store();
-    let manifests_vec: Vec<Option<Vec<crate::artifact::Import>>> = super::par::map(&iface_needed, |&k| {
-        let art_hash = hits[k].as_ref()?.as_ref()?.entry.artifact;
-        let art = Artifact::open(store, &art_hash).ok()?;
-        art.manifest().ok()
+    let had: Vec<Option<(crate::artifact::Imports, bool)>> = super::par::map(&iface_needed, |&k| {
+        let art = Artifact::open(store, &hits[k].as_ref()?.as_ref()?.entry.artifact).ok()?;
+        Some((art.imports().ok()?, art.header.origin == crate::artifact::Origin::StandIn))
     });
-    let mut iface_manifests: rustc_hash::FxHashMap<usize, Vec<crate::artifact::Import>> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(iface_needed.len(), Default::default());
-    for (&k, m) in iface_needed.iter().zip(manifests_vec) {
-        if let Some(m) = m {
-            iface_manifests.insert(k, m);
-        }
-    }
+    // What each interface hit was built over, and whether it is a stand-in.
+    let iface_had: rustc_hash::FxHashMap<usize, (crate::artifact::Imports, bool)> =
+        iface_needed.iter().zip(had).filter_map(|(&k, had)| Some((k, had?))).collect();
+    let direct = (0..n).map(|k| if k < c.set_toolchain { Vec::new() } else { layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= c.set_toolchain).collect() }).collect();
+    let graph = super::import_closure::ImportGraph::new(layout.names.iter().map(String::as_str).collect(), direct, (layout.deps..n).filter(|&k| needed[k]))
+        .unwrap_or_else(|k| panic!("{} imports itself through others", layout.names[k]));
 
-    // Whether an artifact can stand for a module's present one, as far as the module alone decides it, and its manifest.
-    let mut candidates: rustc_hash::FxHashMap<(usize, crate::artifact::Hash), Option<Vec<crate::artifact::Import>>> = Default::default();
+    // Whether an artifact can stand for a module's present one, as far as the module alone decides it: what it was built over
+    // then, and whether it is a stand-in.
+    let mut candidates: rustc_hash::FxHashMap<(usize, crate::artifact::Hash), Option<(crate::artifact::Imports, bool)>> = Default::default();
     let stand_in_for = |k: usize, v0: &crate::artifact::Hash, present: &super::interface::SelfDigests| {
         let v0_art = Artifact::open(store, v0).ok()?;
         let data = crate::json::from_slice_deep::<ModuleData>(v0_art.section(Section::Module).ok()?).ok()?;
@@ -6943,13 +6966,13 @@ fn resolve_kernel_baseline_with(
                     && d.public == flags.contains('p')
                     && d.all == flags.contains('a')
                     && d.meta == flags.contains('m')
-            })).then(|| v0_art.manifest().ok()).flatten()
+            })).then(|| Some((v0_art.imports().ok()?, v0_art.header.origin == crate::artifact::Origin::StandIn))).flatten()
     };
 
     loop {
         // Collect candidate baseline hash `V_0` referenced by `iface_needed` direct importers for each exact-hit boundary.
         let mut candidate_v0: Vec<Option<Option<crate::artifact::Hash>>> = vec![None; n];
-        for (&d, manifest) in &iface_manifests {
+        for (&d, (imports, _)) in &iface_had {
             for j in layout.dependencies(d) {
                 if j < layout.dep_end || !needed[j] || present[j] {
                     continue;
@@ -6958,7 +6981,7 @@ fn resolve_kernel_baseline_with(
                 if hj.from_iface {
                     continue;
                 }
-                let Some(v0) = manifest.iter().find(|imp| imp.module == layout.names[j]).map(|imp| imp.hash) else {
+                let Some(v0) = imports.direct().iter().find(|imp| imp.module == layout.names[j]).map(|imp| imp.hash) else {
                     continue;
                 };
                 if v0 == hj.entry.artifact {
@@ -6972,13 +6995,9 @@ fn resolve_kernel_baseline_with(
             }
         }
 
-        let mut effective_art: Vec<Option<crate::artifact::Hash>> = vec![None; n];
-        let mut name_to_effective: rustc_hash::FxHashMap<&str, crate::artifact::Hash> =
-            rustc_hash::FxHashMap::with_capacity_and_hasher(n, Default::default());
-        for (j, &h) in c.set_hashes.iter().take(layout.deps).enumerate() {
-            effective_art[j] = Some(h);
-            name_to_effective.insert(layout.names[j].as_str(), h);
-        }
+        // The artifact chosen for each module, and whether it is a stand-in's.
+        let mut effective_art: Vec<Option<(crate::artifact::Hash, bool)>> = vec![None; n];
+        for (j, art) in effective_art[..layout.deps].iter_mut().enumerate() { *art = Some((c.set_hashes[j], c.set_stand_ins[j])); }
         let mut baseline_overrides = vec![None; n];
         let mut baseline_consistent = vec![false; n];
         let mut any_consistent = false;
@@ -6988,25 +7007,25 @@ fn resolve_kernel_baseline_with(
                 continue;
             }
             let Some(Some(hk)) = hits[k].as_ref() else { continue };
+            // Whether `had` is what `k` is over with the artifacts chosen; its direct imports alone answer most often when it is not.
+            let is_over_chosen = |had: &crate::artifact::Imports| {
+                layout.imports[k].iter().all(|&(j, _)| j < c.set_toolchain || effective_art[j].is_some_and(|art| had.direct().iter().any(|i| i.module == layout.names[j] && (i.hash, i.stand_in) == art)))
+                    && graph.imports(k, |j| effective_art[j]).as_ref() == Some(had)
+            };
             if !hk.from_iface {
-                let mut chosen = hk.entry.artifact;
-                if let Some(Some(v0)) = candidate_v0[k]
-                    && let Some(manifest) = candidates.entry((k, v0)).or_insert_with(|| stand_in_for(k, &v0, &hk.digests.self_d))
-                    && manifest.iter().all(|imp| imp.module == layout.names[k] || name_to_effective.get(imp.module.as_str()) == Some(&imp.hash))
-                {
-                    baseline_overrides[k] = Some(v0);
-                    chosen = v0;
-                }
-                effective_art[k] = Some(chosen);
-                name_to_effective.insert(layout.names[k].as_str(), chosen);
-            } else if let Some(manifest) = iface_manifests.get(&k)
+                let baseline = candidate_v0[k].flatten().and_then(|v0| {
+                    let (had, stand_in) = candidates.entry((k, v0)).or_insert_with(|| stand_in_for(k, &v0, &hk.digests.self_d)).as_ref()?;
+                    is_over_chosen(had).then_some((v0, *stand_in))
+                });
+                baseline_overrides[k] = baseline.map(|(v0, _)| v0);
+                effective_art[k] = Some(baseline.unwrap_or_else(|| (hk.entry.artifact, super::user_cache::stand_in(c.cache, &hk.entry))));
+            } else if let Some((had, stand_in)) = iface_had.get(&k)
                 && layout.dependencies(k).all(|j| effective_art[j].is_some())
-                && manifest.iter().all(|imp| imp.module == layout.names[k] || name_to_effective.get(imp.module.as_str()) == Some(&imp.hash))
+                && is_over_chosen(had)
             {
                 baseline_consistent[k] = true;
                 any_consistent = true;
-                effective_art[k] = Some(hk.entry.artifact);
-                name_to_effective.insert(layout.names[k].as_str(), hk.entry.artifact);
+                effective_art[k] = Some((hk.entry.artifact, *stand_in));
             }
         }
 
@@ -8167,7 +8186,7 @@ mod tests {
             digests: ModuleDigests { self_d, trans_d: TransDigests { pub_hash: [0; 32], meta_hash: [0; 32], all_hash: [0; 32], legacy_hash: [0; 32] } },
         }));
         let (settings, native_keys, preferred_stand_ins) = Default::default();
-        let ci = CacheInputs { cache: &cache, base: [0; 32], set_hashes: &[], set_digests: &[], settings: &settings, native_keys: &native_keys,
+        let ci = CacheInputs { cache: &cache, base: [0; 32], set_hashes: &[], set_stand_ins: &[], set_toolchain: 0, set_digests: &[], settings: &settings, native_keys: &native_keys,
             leap_only: false, preferred_stand_ins: &preferred_stand_ins };
         let (f0, f1) = (digests(1, 1), digests(1, 2));
         let (f_0, f_1) = (write("F", &[], &[], f0), write("F", &[], &[], f1));
@@ -8371,6 +8390,8 @@ mod tests {
             cache: &cache,
             base,
             set_hashes: &[],
+            set_stand_ins: &[],
+            set_toolchain: 0,
             set_digests: &[],
             settings: &settings,
             native_keys: &native_keys,
@@ -9390,6 +9411,8 @@ mod stand_in_validation_tests {
             cache: &cache,
             base,
             set_hashes: &[],
+            set_stand_ins: &[],
+            set_toolchain: 0,
             set_digests: &[],
             settings: &settings,
             native_keys: &native_keys,
@@ -9472,6 +9495,8 @@ mod stand_in_validation_tests {
             cache: &cache,
             base,
             set_hashes: &[],
+            set_stand_ins: &[],
+            set_toolchain: 0,
             set_digests: &[],
             settings: &settings,
             native_keys: &native_keys,
@@ -9495,6 +9520,8 @@ mod stand_in_validation_tests {
             cache: &cache,
             base,
             set_hashes: &[],
+            set_stand_ins: &[],
+            set_toolchain: 0,
             set_digests: &[],
             settings: &settings,
             native_keys: &unverified_native_keys,

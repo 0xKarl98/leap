@@ -477,8 +477,7 @@ fn build_with(
         && split > 0
         && split < set.modules.len()
     {
-        let prefix: FxHashMap<&str, crate::artifact::Hash> = set.modules[..split].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
-        if set.modules[split..].iter().all(|m| m.built_over(&prefix)) {
+        if set.built_over_itself(&(split..set.modules.len()).collect::<Vec<_>>()) {
             let suffix = set.modules.split_off(split);
             // The prefix is the base layer over the toolchain's.
             set.layers = set.layers.map(|l| super::deps::Layers { toolchain: l.toolchain, base: split });
@@ -568,6 +567,7 @@ fn build_with(
     };
     let workspace = std::env::current_dir().unwrap_or_default();
     let set_hashes: Vec<crate::artifact::Hash> = set.modules.iter().map(|m| m.hash).collect();
+    let set_stand_ins: Vec<bool> = set.modules.iter().map(|m| m.header.origin == crate::artifact::Origin::StandIn).collect();
     let mut set_digests = super::interface::dep_set_digests(&set);
     // The toolchain's set the build lies over, which its artifacts and cache keys name, whatever of the rest the
     // dependency set holds.
@@ -661,6 +661,8 @@ fn build_with(
             cache: cache_ref,
             base,
             set_hashes: &set_hashes,
+            set_stand_ins: &set_stand_ins,
+            set_toolchain: set.toolchain_len(),
             set_digests: &set_digests,
             settings: &settings,
             native_keys: &native_keys,
@@ -1316,7 +1318,7 @@ fn build_with(
                 cache_source: cache_source.to_path_buf(),
                 dep_end: layout.dep_end,
             });
-        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, set_digests: &set_digests, settings: &settings, native_keys: &native_keys, leap_only, preferred_stand_ins: &preferred_stand_ins });
+        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, set_stand_ins: &set_stand_ins, set_toolchain: set.toolchain_len(), set_digests: &set_digests, settings: &settings, native_keys: &native_keys, leap_only, preferred_stand_ins: &preferred_stand_ins });
         let ws_kernel_source = (defer_kernel_init
             && matches!(inputs, super::Inputs::Plan { .. })
             && !toolchain
@@ -7430,7 +7432,7 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
     });
     let is_module = data.visibility.get("module").and_then(|v| v.as_bool()).unwrap_or(false);
     let module_data = ModuleData::splice_self_digests(module_data_raw, &self_digests);
-    let manifest = cx.artifacts.manifest_refs(k);
+    let imports = cx.artifacts.imports(k);
     let mut sections = vec![
         (Section::Constants, &constants[..], Some(section_hashes.constants)),
         (Section::Records, &records_bytes[..], Some(section_hashes.records)),
@@ -7447,7 +7449,7 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
     if let Some(ilean) = ilean_section {
         sections.push((Section::Ilean, ilean, None));
     }
-    let hash = crate::artifact::store_refs_prehashed(&cx.artifacts.dir, &header, &manifest, &sections)
+    let hash = crate::artifact::store_over_prehashed(&cx.artifacts.dir, &header, &imports, &sections)
         .unwrap_or_else(|e| output::fatal(format_args!("store artifact for {} in {}", header.module, cx.artifacts.dir.display()), e));
     cx.artifacts.set(k, hash, origin);
     cx.artifacts.set_digests(k, is_module, self_digests);
