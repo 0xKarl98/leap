@@ -2006,8 +2006,8 @@ fn same_decl<C: Core>(
 struct DiagnosticContexts {
     variables: crate::meta::projection::Metavariables,
     recursive: Rc<Vec<(u32, crate::name::Name)>>,
-    /// Of the first `kept` variables of `variables` (terms' and universes'), the context, owned, with the counters past
-    /// their indices.
+    /// The context, owned, of the first `kept` variables of `variables` (terms' and universes'), and the counters past
+    /// their indices. Its own depths and counters are the last diagnostic's.
     context: Option<Obj<lean::MetavarContext>>,
     kept: (usize, usize),
     counters: (usize, usize),
@@ -2031,18 +2031,25 @@ pub(super) fn diagnostic_context<C: Core>(
             same(last.variables.levels.len(), variables.levels.len(), &|k| last.variables.levels[k] == variables.levels[k]))
     } else { (0, 0) };
     if last.context.is_none() || last.kept.0 > shared.0 || last.kept.1 > shared.1 || !last.current(rt)? {
-        last = DiagnosticContexts { context: Some(with_counters(rt.host.sync.f.empty_mctx(), 0, 0)), ..Default::default() };
+        let empty = with_counters(rt.host.sync.f.empty_mctx(), 0, 0);
+        last = DiagnosticContexts { context: Some(super::env::retain_value(rt, empty.borrow())?), ..Default::default() };
     }
-    // The variables this diagnostic and the last one have in common are kept, for the next one.
-    last.extend(rt, &variables, shared)?;
-    let mut all = last.context.clone().expect("the kept context");
+    // The variables this diagnostic and the last one have in common are kept, for the next one, or all of a first one.
+    let every = (variables.exprs.len(), variables.levels.len());
+    last.extend(rt, &variables, if shared == (0, 0) { every } else { shared })?;
+    let kept = last.context.clone().expect("the kept context");
+    let mut all = kept.clone();
     let mut top = last.counters;
-    if last.kept != (variables.exprs.len(), variables.levels.len()) {
+    if last.kept != every {
         all = extend_context(rt, all, &variables.exprs[last.kept.0..], &variables.levels[last.kept.1..], &mut top)?;
     }
     let all = with_depth(all, variables.depth, variables.level_assign_depth);
-    let all = with_counters(all, top.0.max(counters.0), top.1.max(counters.1));
-    let all = super::env::retain_value(rt, all.borrow())?;
+    let mut all = with_counters(all, top.0.max(counters.0), top.1.max(counters.1));
+    if !all.borrow().same(kept.borrow()) {
+        all = super::env::retain_value(rt, all.borrow())?;
+        // The next diagnostic of the same variables shares this context.
+        if last.kept == every { last.context = Some(all.clone()); }
+    }
     last.variables = variables;
     last.recursive = recursive;
     rt.host.sync.diagnostics = last;

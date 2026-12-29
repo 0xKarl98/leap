@@ -696,8 +696,8 @@ fn failed_steps_show_their_own_state() {
     let stderr = run_build(&project, &out, module, &[]);
     let row = rows(&out).into_iter().find(|r| r["module"] == module).unwrap_or_else(|| panic!("{stderr}"));
     assert_eq!(row["status"], "failed", "{row}\n{stderr}");
-    let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap();
-    assert_eq!(messages, include_str!("../fixtures/failed_steps_context.messages"));
+    let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default();
+    assert_eq!(messages, include_str!("../fixtures/failed_steps_context.messages"), "{row}\n{stderr}");
 }
 
 /// Recursive definitions Lean code adds (a command elaborator's `addPreDefinitions` on a pre-definition it builds, as

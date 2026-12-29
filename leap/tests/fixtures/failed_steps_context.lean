@@ -1,4 +1,5 @@
-import Lean
+import Lean.Elab.Tactic.BuiltinTactic
+import Lean.Meta.AppBuilder
 
 /-! The messages of steps that fail in one proof show the goals and assignments of their own failure, whether a tactic
 logs them at once, at its end, or after the state has gone on. -/
