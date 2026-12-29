@@ -12445,6 +12445,14 @@ fn common_ws_prefix_hits<'a>(
         .collect()
 }
 
+/// Whether the last build that made do with the set in `dir`, smaller than its own, wanted the set `key`; from now on it did.
+fn ws_set_wanted_again(dir: &Path, key: &str) -> bool {
+    let wanted = dir.join("wanted");
+    if std::fs::read_to_string(&wanted).is_ok_and(|last| last == key) { return true; }
+    let _ = std::fs::write(&wanted, key);
+    false
+}
+
 fn select_or_create_ws_prefix_set_in(
     root: &Path,
     workspace: crate::artifact::Hash,
@@ -12460,9 +12468,17 @@ fn select_or_create_ws_prefix_set_in(
     let exact_map: rustc_hash::FxHashMap<&str, &crate::build::user_cache::Entry> =
         exact_hits.iter().copied().collect();
     let base_key = base_set.key();
+    let mut h = blake3::Hasher::new_derive_key("leap ws prefix set v1");
+    h.update(&base_key);
+    for &(name, entry) in exact_hits {
+        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(&entry.artifact);
+    }
+    let key = crate::artifact::hex(h.finalize().as_bytes());
 
-    // 1. Reuse an existing compatible ws-set that is a strict subset (or exact match) of `exact_hits`
-    //    covering at least 75% of them. Supersets are never reused so non-imported sibling modules
+    // 1. Reuse the largest compatible ws-set that is a strict subset (or exact match) of `exact_hits`: always if it covers
+    //    at least 75% of them, and otherwise until a second build in a row wants the same set. Supersets are never reused so non-imported sibling modules
     //    cannot leak into the kernel or environment of an uncached target.
     if let Ok(entries) = std::fs::read_dir(root) {
         let mut best: Option<(usize, std::time::SystemTime, SelectedWsSet)> = None;
@@ -12497,7 +12513,7 @@ fn select_or_create_ws_prefix_set_in(
                     }
                 }
             }
-            if !ok || covered_count < min_modules || covered_count * 4 < exact_hits.len() * 3 {
+            if !ok || covered_count < min_modules {
                 continue;
             }
             let mtime = std::fs::metadata(dir.join("ws-meta.bin"))
@@ -12519,7 +12535,11 @@ fn select_or_create_ws_prefix_set_in(
                 best = Some((covered_count, mtime, SelectedWsSet { dir, lease, covered, stand_in }));
             }
         }
-        if let Some((_, _, chosen)) = best {
+        // With a smaller set, the rest comes from the cache. Going back and forth between contents wants another set each
+        // time, and writing one takes longer than all else in such a build.
+        if let Some((covered_count, _, chosen)) = best
+            && (covered_count * 4 >= exact_hits.len() * 3 || !ws_set_wanted_again(&chosen.dir, &key))
+        {
             crate::build::deps::DependencySet::renew(&chosen.dir);
             let _ = std::fs::File::options()
                 .write(true)
@@ -12534,14 +12554,6 @@ fn select_or_create_ws_prefix_set_in(
         return None;
     }
     let _create_lock = lock_file(&root.join(".create.lock"), true).ok()?;
-    let mut h = blake3::Hasher::new_derive_key("leap ws prefix set v1");
-    h.update(&base_key);
-    for &(name, entry) in exact_hits {
-        h.update(&(name.len() as u64).to_le_bytes());
-        h.update(name.as_bytes());
-        h.update(&entry.artifact);
-    }
-    let key = crate::artifact::hex(h.finalize().as_bytes());
     let dir = root.join(&key);
 
     if crate::build::deps::DependencySet::is_complete(&dir)
@@ -19760,6 +19772,20 @@ package dep
         let sel4 = super::select_or_create_ws_prefix_set_in(&ws_root, ws_a, base_view, &store, &hits2, true, 2)
             .expect("reuse non-stand-in ws-set under --no-olean");
         assert_eq!(sel4.dir, sel2.dir);
+
+        // A subset below 75% serves a set wanted for the first time. Wanted again by the next build, the set is written.
+        let h_g = make_art("Ws.G", b"g1", Origin::Built);
+        let h_g2 = make_art("Ws.G", b"g2", Origin::Built);
+        let (e_g, e_g2) = (mk_entry(h_g, None), mk_entry(h_g2, None));
+        let with_g = |g| vec![("Ws.A", &e_a), ("Ws.B", &e_b), ("Ws.C", &e_c), ("Ws.E", &e_e), ("Ws.G", g)];
+        let select = |hits: &[_]| super::select_or_create_ws_prefix_set_in(&ws_root, ws_a, base_view, &store, hits, false, 2).expect("a ws-set");
+        for g in [&e_g, &e_g2, &e_g] {
+            assert_eq!(select(&with_g(g)).dir, sel2.dir);
+        }
+        let written = select(&with_g(&e_g));
+        assert_eq!(written.covered.len(), 5);
+        assert_eq!(select(&with_g(&e_g)).dir, written.dir);
+        drop(written);
 
         // 5. Interrupted retirement (`<hex>.stale.<pid>.<seq>` with empty `artifacts/` but intact metadata)
         //    is never selected and is cleaned up during pruning once unleased.
