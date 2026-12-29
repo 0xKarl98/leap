@@ -506,8 +506,8 @@ pub(crate) fn store_for_test(dir: &Path, header: &Header, manifest: &[artifact::
 /// The kernel section has no row of a constant the module took from an import, or declared as an import had. The import's
 /// must be recorded the same, and either be the same as the listed one, type and value compared, but for a theorem's proof;
 /// or the kernel said when it took a declaration of that name, in the session that made this section, that it had it already
-/// (`redeclared`). Either way it must have the terms of the import's, but for what the kernel doesn't have of a term, and a
-/// theorem the proof the kernel section of an import has. `lossy`: stock's stand-ins come from a lossy export.
+/// (`redeclared`, which can also name one with a row). Either way it must have the terms of the import's, but for what the
+/// kernel doesn't have of a term, and a theorem the proof the kernel section of an import has. `lossy`: stock's stand-ins come from a lossy export.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check<'a>(module: &str, route: Route, constants: &'a [u8], kernel: &'a [u8], redeclared: &[WireName], imports: &mut dyn Imports, meta: &mut Meta, m: u32, lossy: bool) -> Result<Checked<'a>, String> {
     if fault(module, route) {
@@ -526,7 +526,16 @@ pub(crate) fn check<'a>(module: &str, route: Route, constants: &'a [u8], kernel:
         let own = Recorded::of(&c);
         let seen = meta.imported_constant(m, c.name).is_some_and(|copy| Recorded::of(copy) == own) && meta.is_imported_constant(m, &c, lossy);
         let display = || meta.st.names.display(c.name).to_string();
-        let copies = if seen { meta.imported_constant(m, c.name).into_iter().collect() } else { meta.imported_constants(m, c.name) };
+        // The kernel sees a theorem over what other imports have of its name (`ModuleViews::select`), the elaborator the constant
+        // of one of them by their order.
+        let is_theorem = |c: &Const| matches!(c.kind, crate::env::Kind::Thm { .. });
+        let mut copies = meta.imported_constants(m, c.name);
+        let proved = copies.iter().any(|copy| is_theorem(copy));
+        if seen && is_theorem(&c) == proved {
+            copies = meta.imported_constant(m, c.name).into_iter().collect();
+        } else if proved {
+            copies.retain(|copy| is_theorem(copy));
+        }
         if copies.is_empty() { return Err(format!("the module lists {}, which neither the kernel nor an import has", display())); }
         if let Some(copy) = copies.iter().map(|copy| Recorded::of(copy)).find(|copy| *copy != own) {
             return Err(format!("the module lists {} as {own:?}, an import as {copy:?}", display()));
