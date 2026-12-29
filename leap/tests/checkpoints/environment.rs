@@ -1522,7 +1522,7 @@ fn targets_build_the_lean_code_that_they_need() {
             };
             for (path, source) in [
                 ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), (config, text), ("data.txt", "one\n"),
-                ("Lib/A.lean", "def a := 1\n"), ("Lib/B.lean", "import Lib.A\ndef b := a\n"), ("Lib.lean", "import Lib.B\n"), ("Extra.lean", "def e := 1\n"),
+                ("Lib/A.lean", "def a := 1\n"), ("Lib/B.lean", "import Lib.A\ndef b := a\n"), ("Lib.lean", "import Lib.B\ndef l := b\n"), ("Extra.lean", "def e := 1\n"),
                 ("Mid.lean", "def m := \"app\"\n"), ("Tool.lean", "import Lib.A\ndef main : IO Unit := IO.println a\n"),
                 ("App.lean", "import Mid\ndef main : IO Unit := IO.println m\n"),
             ] { write(path, source); }
