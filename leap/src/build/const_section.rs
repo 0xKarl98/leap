@@ -38,23 +38,25 @@ const WHOLE: u32 = 15;
 #[inline]
 fn pack_node(n: &Node, pairs: &mut Vec<Words>) -> Words {
     let (kind, info) = (n.tag & 0xff, n.tag >> 8);
-    let at = u32::try_from(pairs.len()).ok().filter(|&at| at <= LOW).expect("a module's pairs of terms under 2^28");
+    // Where the pairs that the node gets begin.
+    let at = pairs.len();
+    let place = || u32::try_from(at).ok().filter(|&at| at <= LOW).expect("a module's functions, function types and lets, and the pairs that hold them, under 2^28");
     let binder = n.a <= LOW && info < 16;
     match kind {
         T_APP => if n.a <= LOW && info == 0 { return [kind << 28 | n.a, n.b]; },
         T_LAM | T_PI => if binder && n.d == 0 {
             pairs.push([info << 28 | n.a, n.b]);
-            return [kind << 28 | at, n.c];
+            return [kind << 28 | place(), n.c];
         },
         T_LET => if binder {
             pairs.extend([[info << 28 | n.a, n.b], [n.c, 0]]);
-            return [kind << 28 | at, n.d];
+            return [kind << 28 | place(), n.d];
         },
         _ => if n.tag < WHOLE && n.a <= LOW && n.c == 0 && n.d == 0 { return [kind << 28 | n.a, n.b]; },
     }
     let (c, d) = if kind == T_APP { (0, 0) } else { (n.c, n.d) };
     pairs.extend([[n.a, n.b], [c, d]]);
-    [WHOLE << 28 | at, n.tag]
+    [WHOLE << 28 | place(), n.tag]
 }
 
 /// The node that [`pack_node`] made `words` of, `pair` reading the pair at a place, or why it has none: the one reading of a node, of
@@ -780,7 +782,8 @@ pub(crate) fn write_in(st: &Store, cs: &[&Const], env: &Env, module: Option<u32>
     let num_nodes = nodes.len() as u32;
     let off_pairs = emit(&mut out, 4, bytemuck::cast_slice(&pairs[..num_non_proof_pairs]));
     let off_packed_nodes = emit(&mut out, 4, bytemuck::cast_slice(&nodes));
-    emit(&mut out, 4, bytemuck::cast_slice(&pairs[num_non_proof_pairs..]));
+    // Where the proof nodes' pairs lie follows from the nodes.
+    out.extend_from_slice(bytemuck::cast_slice(&pairs[num_non_proof_pairs..]));
 
     // Fill the header.
     out[0..8].copy_from_slice(MAGIC);
@@ -1132,11 +1135,25 @@ impl<'a> ConstSection<'a> {
         }
     }
 
+    /// Node `id`, or why there is none: past the section's nodes, with pairs that are not of its part of them (the non-proof nodes', the
+    /// proof nodes'), or past the bytes that there are.
+    #[inline]
+    fn node(&self, id: u32) -> Result<Node, &'static str> {
+        let words = |p: usize| -> Result<Words, &'static str> {
+            self.bytes.get(p..p + size_of::<Words>()).map(bytemuck::pod_read_unaligned).ok_or("past the bytes that there are")
+        };
+        if id as usize >= self.num_total_nodes { return Err("past the section's terms"); }
+        let pairs = if (id as usize) < self.num_non_proof_nodes { 0..self.num_non_proof_pairs } else { self.num_non_proof_pairs..self.num_total_pairs };
+        unpack_node(words(self.node_at(id))?, |pair| if pairs.contains(&(pair as usize)) { words(self.pair_at(pair)) } else { Err("a pair of words that is not its part's") })
+    }
+
+    /// Node `id` of a section that is trusted to have it.
     #[inline]
     fn expr_node(&self, id: u32) -> Node {
-        let words = |p: usize| -> Words { bytemuck::pod_read_unaligned(&self.bytes[p..p + size_of::<Words>()]) };
-        let Ok(node) = unpack_node(words(self.node_at(id)), |pair| Ok::<_, std::convert::Infallible>(words(self.pair_at(pair))));
-        node
+        #[cold]
+        #[inline(never)]
+        fn refused(id: u32, why: &str) -> ! { panic!("constants section: term {id}: {why}") }
+        self.node(id).unwrap_or_else(|why| refused(id, why))
     }
 
     pub(crate) fn decode_name(&self, id: u32, sink: &mut impl InternSink, memo: &mut DecodeMemo) -> Name {
@@ -1921,6 +1938,58 @@ mod tests {
             pack_node(&n, &mut pairs);
             assert_eq!(pairs.len(), len);
         }
+    }
+
+    /// A definition's and a proof's functions and `let`s: whole, and in the prefix that a partial artifact has, where the proof's are past the
+    /// cut. A damaged node or number names a pair of the other part, or one past all, and is refused the same in both, never read as another.
+    #[test]
+    fn nodes_and_pairs_are_read_within_their_part_of_the_section() {
+        use crate::expr::BI;
+        fn values(st: &mut Store) -> (Expr, [Expr; 2]) {
+            let nat = st.names.of("Nat");
+            let nat = st.cnst(nat, &[]);
+            (nat, [("x", 1), ("y", 2)].map(|(name, lit)| {
+                let (name, lit, var) = (st.names.of(name), st.nat_lit(lit), st.bvar(0));
+                let body = st.mk(E::Let(name, nat, lit, var, true));
+                st.lam(name, BI::Implicit, nat, body)
+            }))
+        }
+        let mut st = Store::empty();
+        let prop = st.prop();
+        let (nat, [of_def, of_proof]) = values(&mut st);
+        let def = Const { name: st.names.of("M.d"), lparams: vec![], ty: nat, unsafe_: false,
+            kind: Kind::Def { value: of_def, hints: Hints::Regular(1), all: Block::Alone, partial: false } };
+        let thm = Const { name: st.names.of("M.t"), lparams: vec![], ty: prop, unsafe_: false, kind: Kind::Thm { value: LazyExpr::ready(of_proof), all: Block::Alone } };
+        let bytes = write(&st, &[&def, &thm], &Env::new(Vec::new()));
+        let layout = ConstSectionLayout::parse(&bytes).unwrap();
+        let (own, total) = (layout.num_non_proof_nodes as u32, layout.num_total_nodes as u32);
+        assert_eq!((layout.num_non_proof_pairs, layout.num_total_pairs), (3, 6), "a function has one pair, a `let` two");
+        let cut = ConstSectionLayout::proof_nodes_at(&bytes, bytes.len()).unwrap();
+        let whole = |bytes: &[u8], id: u32| ConstSection::from_layout(bytes, ConstSectionLayout::parse(bytes).unwrap()).node(id);
+        let prefix = |bytes: &[u8], id: u32| ConstSection::from_layout(&bytes[..cut], ConstSectionLayout::parse_prefix(&bytes[..cut], bytes.len()).unwrap()).node(id);
+        for id in 0..own { assert_eq!(prefix(&bytes, id), Ok(whole(&bytes, id).unwrap())); }
+        for id in own..total { assert_eq!((whole(&bytes, id).is_ok(), prefix(&bytes, id)), (true, Err("past the bytes that there are"))); }
+        // The number after the last node's is where the proofs' first pair lies.
+        for id in [total, total + 1, u32::MAX] { assert_eq!([whole(&bytes, id), prefix(&bytes, id)], [Err("past the section's terms"); 2]); }
+        // Each part's function and `let`, their pairs put where the other part has its own, half there, past all, and at the end of the numbers.
+        for id in 0..total {
+            let at = layout.off_packed_nodes + id as usize * size_of::<Words>();
+            let [head, _]: Words = bytemuck::pod_read_unaligned(&bytes[at..at + size_of::<Words>()]);
+            let len = match head >> 28 { T_LAM => 1, T_LET => 2, _ => continue };
+            let part = if id < own { 0..3 } else { 3..6 };
+            for place in [0, 1, 2, 3, 4, 5, 6, 7, LOW - 1, LOW] {
+                let mut damaged = bytes.clone();
+                damaged[at..at + 4].copy_from_slice(&((head & !LOW) | place).to_le_bytes());
+                assert_eq!(whole(&damaged, id).is_ok(), part.start <= place && place + len <= part.end, "term {id}, pairs {place}..+{len}");
+                assert_eq!(prefix(&damaged, id), if id < own { whole(&damaged, id) } else { Err("past the bytes that there are") });
+            }
+        }
+        // The terms that are read are those that were written.
+        let sec = ConstSection::parse(&bytes).unwrap();
+        let mut reader = Store::empty();
+        let mut memo = DecodeMemo::default();
+        let decoded = [0, 1].map(|i| sec.decode_expr(sec.value_nodes(i)[0], &mut SharedStoreSink { st: &reader }, &mut memo));
+        assert_eq!(decoded, values(&mut reader).1);
     }
 
     #[test]
