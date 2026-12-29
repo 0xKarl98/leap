@@ -1854,12 +1854,12 @@ impl UserCache {
 /// module reads that very file in every checkout. A source that spells out its checkout's path may do either, so the entry
 /// has both files, with one hash. A linter's path is not the source's.
 fn recorded_reads(files: &FileReads, norm_src: &Path, canon_ws: &Path, roots: &[PathBuf]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, bool) {
-    // As the build decodes it (`driver::module`). One that is gone could have had any path.
-    let source = std::cell::LazyCell::new(|| std::fs::read(norm_src).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()));
+    // As the build decodes it. One that is gone could have had any path.
+    let source = std::cell::LazyCell::new(|| std::fs::read(norm_src).ok().map(|bytes| super::driver::decode_lossy_utf8(&bytes)));
     let is_spelled_out = |read: &ObservedRead| {
+        if read.source_relative || !read.raw.is_absolute() { return false; }
         let checkout = read.raw.ancestors().take_while(|dir| in_checkout(&normalize_source(dir), norm_src, canon_ws, roots)).last();
-        read.raw.is_absolute() && !read.source_relative
-            && checkout.is_some_and(|checkout| source.as_ref().is_none_or(|source| source.contains(&*checkout.to_string_lossy())))
+        checkout.is_some_and(|checkout| source.as_ref().is_none_or(|source| source.contains(&*checkout.to_string_lossy())))
     };
     let mut untracked = files.untracked;
     let mut recorded = |reads: &[ObservedRead], by_linters: bool| -> Vec<serde_json::Value> {
