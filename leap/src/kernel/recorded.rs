@@ -1430,6 +1430,8 @@ mod tests {
         listed: Vec<Vec<Const>>,
         meta: Meta,
         index: Vec<u32>,
+        /// What the kernel took of the last module's as an import's.
+        redeclared: Vec<WireName>,
     }
 
     /// Of each module the name, the imports, an inductive type and other constants, which it has first.
@@ -1438,7 +1440,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut input = Input::new(std::num::NonZeroUsize::MIN);
         for (i, module) in modules.iter().enumerate() { input.name_native_module(i as u32, module.0).unwrap(); }
-        let (mut stored, mut sections, mut listed, mut kernel) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut stored, mut sections, mut listed, mut kernel, mut redeclared) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (i, (name, imports, block, others)) in modules.iter().enumerate() {
             let direct: Vec<_> = imports.iter().map(|&j| leap_kernel::parse::artifact::Import { module: j, hash: sections[j as usize] }).collect();
             let entry = Module { index: i as u32, name, toolchain: [0; 32], imports: &direct, partial_axioms: &[], expose_all: true, expose_private_of: &[] };
@@ -1448,6 +1450,7 @@ mod tests {
             let mut constants = others.clone();
             if !block.is_empty() { constants.extend(session.inductive(&mut st, block).unwrap()); }
             kernel = session.input.commit_module_artifact(entered, &entry, Provenance::Source).unwrap().bytes;
+            redeclared = session.to.redeclared;
             input = session.input;
             sections.push(*blake3::hash(&kernel).as_bytes());
             let bytes = listing(&st, &constants);
@@ -1468,7 +1471,7 @@ mod tests {
             meta.enter_module(name);
             for c in constants { meta.add_const(c.clone(), Exported::AsIs); }
         }
-        Built { dir, stored, kernel, listed, meta, index }
+        Built { dir, stored, kernel, listed, meta, index, redeclared }
     }
 
     /// Where two imports have each of a proof's constants, it is compared with every choice, but for more than 256 of them.
@@ -1541,7 +1544,7 @@ mod tests {
         let bound = st.bvar(0);
         let same = st.lam(Name::ANON, BI::Default, of_p, bound);
         let through = st.app(same, by_h);
-        let Built { dir, stored, kernel, listed, mut meta, index } = built("taken", st, &[
+        let Built { dir, stored, kernel, listed, mut meta, index, .. } = built("taken", st, &[
             ("Base", &[], &[], vec![axiom(p, prop), axiom(ax, of_p)]),
             ("A", &[0], &[], vec![theorem(h, by_ax)]),
             ("Z", &[0], &[], vec![theorem(h, by_ax)]),
@@ -1607,7 +1610,7 @@ mod tests {
             ]
         };
         // `A` and `Z` each have an `h`. `N` sees `Z`'s, the last in the canonical order.
-        let Built { dir, stored, kernel, mut listed, mut meta, index } = built("recursor", st, &[
+        let Built { dir, stored, kernel, mut listed, mut meta, index, .. } = built("recursor", st, &[
             ("Base", &[], &[], vec![constant(p, prop, K::Axiom), constant(ax, of_p, K::Axiom), constant(f, family, K::Axiom)]),
             ("A", &[0], &carried, vec![theorem(h, by_ax)]),
             ("Z", &[0], &[], vec![theorem(h, by_ax)]),
@@ -1627,6 +1630,41 @@ mod tests {
         changed[0] = theorem(result, by_ax);
         assert_eq!(check(&changed), Err("the module lists N.result with another proof than the kernel has".into()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where one import has a theorem and another an axiom of its name, the kernel sees the theorem, whatever the order. So a module can
+    /// declare the theorem again, and list it, but not the axiom.
+    #[test]
+    fn a_theorem_is_seen_over_an_axiom_of_another_import() {
+        for (case, (theorem_first, reversed)) in [(true, false), (true, true), (false, false), (false, true)].into_iter().enumerate() {
+            let mut st = Store::empty();
+            let [p, ax, other, h] = ["P", "ax", "other", "h"].map(|n| st.names.of(n));
+            let (prop, of_p) = (st.prop(), st.cnst(p, &[]));
+            let (by_ax, by_other) = (st.cnst(ax, &[]), st.cnst(other, &[]));
+            let axiom = |name, ty| Const { name, lparams: vec![], ty, kind: K::Axiom, unsafe_: false };
+            let proved = |value: Expr| Const { kind: K::Thm { value: value.into(), all: Block::Alone }, ..axiom(h, of_p) };
+            let (first, last) = if theorem_first { (proved(by_ax), axiom(h, of_p)) } else { (axiom(h, of_p), proved(by_ax)) };
+            let imports: &[u32] = if reversed { &[2, 1] } else { &[1, 2] };
+            let Built { dir, stored, kernel, mut meta, index, redeclared, .. } = built(&format!("over-{case}"), st, &[
+                ("Base", &[], &[], vec![axiom(p, prop), axiom(ax, of_p), axiom(other, of_p)]),
+                ("A", &[0], &[], vec![first]),
+                ("Z", &[0], &[], vec![last]),
+                ("N", imports, &[], vec![proved(by_ax)]),
+            ]);
+            assert_eq!(redeclared, [crate::kernel::worker::wire_name(&meta.st.names, h)]);
+            let mut check = |c: Const, redeclared: &[WireName]| {
+                let bytes = listing(&meta.st, &[c]);
+                let of = vec![vec![], vec![0], vec![0], vec![]];
+                super::check("N", Route::Built, &bytes, &kernel, redeclared, &mut Stored { dir: &dir, modules: stored.clone(), closure: vec![0, 1, 2], of }, &mut meta, index[3], false).map(|checked| checked.compared)
+            };
+            let what = format!("the theorem in {}, the imports {imports:?}", if theorem_first { "A" } else { "Z" });
+            assert_eq!(check(proved(by_ax), &redeclared), Ok(Compared { imported: 1, proofs: 1, ..Compared::default() }), "{what}");
+            assert_eq!(check(proved(by_other), &redeclared), Err("the module lists h with another proof than an import has".into()), "{what}");
+            for redeclared in [&[][..], &redeclared] {
+                assert!(check(axiom(h, of_p), redeclared).is_err_and(|e| e.starts_with("the module lists h as Recorded")), "an axiom, {what}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// A constant without a row must be the one an import has, the same in type and value.

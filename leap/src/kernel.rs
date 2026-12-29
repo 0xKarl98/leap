@@ -130,8 +130,9 @@ pub struct ToKernel {
     /// term may mention a renamed constant).
     rename: FxHashMap<Name, Name>,
     diagnostic: Option<Diagnostic>,
-    /// The declarations of the entered module that the kernel took as identical to an import's, installing nothing. A packet that never
-    /// enters the store (`worker::try_check_wire_direct`) adds its own.
+    /// The declarations of the entered module that the kernel took as identical to one it had, installing nothing: an import's, or the
+    /// module's own when that was submitted again. A packet that never enters the store (`worker::try_check_wire_direct`) adds
+    /// its own.
     redeclared: Vec<worker::WireName>,
     /// The kernel's resolution of repeated names (`Input::view_generation`) the lasting term memo was made under.
     view: u64,

@@ -8710,7 +8710,9 @@ mod tests {
         for i in 0..11 {
             let Response { result, .. } = receive(&mut output).unwrap();
             let bytes = result.unwrap_or_else(|e| panic!("response {i}: {e:?}"));
-            // Responses 3 and 9 are the checks: no refusals. 4 and 10 are sections.
+            // Responses 3 and 9 are the checks: no refusals. 4 and 10 are sections. The kernel had the copy, also here where it is the
+            // module's own, which its section has a row of.
+            if i == 10 { assert_eq!(committed(Ok(bytes.clone())).1, [name(&st, x.name)]); }
             if i == 3 || i == 9 { assert!(bytes.is_empty(), "response {i} refused: {:?}", bincode::deserialize::<Vec<Refusal>>(&bytes).map(|r| r.len())); }
         }
         assert!(output.is_empty());
