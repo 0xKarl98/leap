@@ -2922,20 +2922,38 @@ pub fn render_inline_c_shims(shims: &[InlineCShim]) -> String {
 /// `!DILocation` on every `call`) so `-g` produces valid `.debug_info` / `.debug_line` sections.
 fn attach_dwarf_debug_info(ir: &str, module_name: &str) -> String {
     let file_name = format!("{}.lean", module_name.replace('.', "/"));
+    // Allocate metadata IDs above any existing `!<id> =` metadata nodes (such as `!0`/`!1`
+    // branch-weight annotations emitted by `exe.rs`).
+    let mut next_md: usize = 0;
+    for line in ir.lines() {
+        if let Some(rest) = line.strip_prefix('!')
+            && let Some(num) = rest.split_once(" =")
+            && let Ok(id) = num.0.parse::<usize>()
+        {
+            next_md = next_md.max(id + 1);
+        }
+    }
+    let cu_md = next_md;
+    let dwarf_md = next_md + 1;
+    let dbg_md = next_md + 2;
+    let file_md = next_md + 3;
+    let subty_md = next_md + 4;
+    let empty_md = next_md + 5;
+    next_md += 6;
+
     let mut out = String::with_capacity(ir.len() + 4096);
     let mut meta = String::new();
-    let _ = writeln!(meta, "!llvm.dbg.cu = !{{!0}}");
-    let _ = writeln!(meta, "!llvm.module.flags = !{{!1, !2}}");
+    let _ = writeln!(meta, "!llvm.dbg.cu = !{{!{cu_md}}}");
+    let _ = writeln!(meta, "!llvm.module.flags = !{{!{dwarf_md}, !{dbg_md}}}");
     let _ = writeln!(
         meta,
-        "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"leap\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)"
+        "!{cu_md} = distinct !DICompileUnit(language: DW_LANG_C99, file: !{file_md}, producer: \"leap\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)"
     );
-    let _ = writeln!(meta, "!1 = !{{i32 7, !\"Dwarf Version\", i32 4}}");
-    let _ = writeln!(meta, "!2 = !{{i32 2, !\"Debug Info Version\", i32 3}}");
-    let _ = writeln!(meta, "!3 = !DIFile(filename: \"{file_name}\", directory: \".\")");
-    let _ = writeln!(meta, "!4 = !DISubroutineType(types: !5)");
-    let _ = writeln!(meta, "!5 = !{{}}");
-    let mut next_md: usize = 6;
+    let _ = writeln!(meta, "!{dwarf_md} = !{{i32 7, !\"Dwarf Version\", i32 4}}");
+    let _ = writeln!(meta, "!{dbg_md} = !{{i32 2, !\"Debug Info Version\", i32 3}}");
+    let _ = writeln!(meta, "!{file_md} = !DIFile(filename: \"{file_name}\", directory: \".\")");
+    let _ = writeln!(meta, "!{subty_md} = !DISubroutineType(types: !{empty_md})");
+    let _ = writeln!(meta, "!{empty_md} = !{{}}");
     let mut cur_loc: Option<usize> = None;
     for line in ir.lines() {
         if line.starts_with("define ") && line.ends_with(" {") {
@@ -2949,7 +2967,7 @@ fn attach_dwarf_debug_info(ir: &str, module_name: &str) -> String {
             next_md += 2;
             let _ = writeln!(
                 meta,
-                "!{sp_id} = distinct !DISubprogram(name: \"{sym}\", linkageName: \"{sym}\", scope: !3, file: !3, line: 1, type: !4, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)"
+                "!{sp_id} = distinct !DISubprogram(name: \"{sym}\", linkageName: \"{sym}\", scope: !{file_md}, file: !{file_md}, line: 1, type: !{subty_md}, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !{cu_md})"
             );
             let _ = writeln!(meta, "!{loc_id} = !DILocation(line: 1, column: 1, scope: !{sp_id})");
             cur_loc = Some(loc_id);
@@ -2959,6 +2977,7 @@ fn attach_dwarf_debug_info(ir: &str, module_name: &str) -> String {
             cur_loc = None;
             out.push_str("}\n");
         } else if let Some(loc_id) = cur_loc
+            && !line.trim_start().starts_with(';')
             && (line.contains("call ") || line.contains("invoke "))
             && !line.contains("!dbg !")
         {
@@ -4149,10 +4168,11 @@ mod tests {
             "{c_src}"
         );
 
-        let sample_ir = "define dso_local i64 @t_foo(i64 %x) nounwind {\nentry:\n  %r = call i64 @t_bar(i64 %x)\n  ret i64 %r\n}\n";
+        let sample_ir = "define dso_local i64 @t_foo(i64 %x) nounwind {\nentry:\n  %r = call i64 @t_bar(i64 %x)\n  ret i64 %r\n}\n!0 = !{!\"branch_weights\", i32 1000, i32 1}\n!1 = !{!\"branch_weights\", i32 1, i32 1000}\n";
         let dbg_ir = attach_dwarf_debug_info(sample_ir, "Foo.Bar");
-        assert!(dbg_ir.contains("define dso_local i64 @t_foo(i64 %x) nounwind !dbg !6 {"), "{dbg_ir}");
-        assert!(dbg_ir.contains("%r = call i64 @t_bar(i64 %x), !dbg !7"), "{dbg_ir}");
+        assert!(dbg_ir.contains("define dso_local i64 @t_foo(i64 %x) nounwind !dbg !8 {"), "{dbg_ir}");
+        assert!(dbg_ir.contains("!2 = distinct !DICompileUnit("), "{dbg_ir}");
+        assert!(dbg_ir.contains("%r = call i64 @t_bar(i64 %x), !dbg !9"), "{dbg_ir}");
         assert!(dbg_ir.contains("!DIFile(filename: \"Foo/Bar.lean\", directory: \".\")"), "{dbg_ir}");
         assert!(dbg_ir.contains("!DISubprogram(name: \"t_foo\", linkageName: \"t_foo\""), "{dbg_ir}");
     }
