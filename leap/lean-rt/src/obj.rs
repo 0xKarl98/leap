@@ -2818,7 +2818,10 @@ pub fn mark_mt(o: O) { mark_mt_inner(o); }
 /// Address ranges `[begin, end)` of mapped compacted regions (`.olean`/`.ir`/`Section::Entries`/`Section::Ir`).
 /// Every object inside a compacted region has `rc == 0` and is never a `Task` or `Promise`, so `mark_persistent`
 /// and `mark_mt` can skip them without dereferencing their headers (avoiding major page faults on unfaulted pages).
-static IMMUTABLE_RANGES: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+///
+/// Uses `Mutex` (POSIX `pthread_mutex` on macOS) rather than `RwLock` (`queue::RwLock` on macOS) so cold-path
+/// misses cannot call `Thread::park()` before `fork()`; hot lookups stay in the TLS span cache.
+static IMMUTABLE_RANGES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 static IMMUTABLE_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 static IMMUTABLE_MAX: AtomicUsize = AtomicUsize::new(0);
 static IMMUTABLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2853,7 +2856,7 @@ thread_local! {
 pub fn register_immutable_range(begin: usize, size: usize) {
     if size == 0 { return; }
     let end = begin.saturating_add(size);
-    let mut ranges = IMMUTABLE_RANGES.write().expect("immutable ranges lock");
+    let mut ranges = IMMUTABLE_RANGES.lock().expect("immutable ranges lock");
     let pos = ranges.partition_point(|r| r.0 < begin);
     ranges.insert(pos, (begin, end));
     let _ = IMMUTABLE_MIN.fetch_min(begin, Ordering::Release);
@@ -2865,7 +2868,7 @@ pub fn register_immutable_range(begin: usize, size: usize) {
 pub fn unregister_immutable_range(begin: usize, size: usize) {
     if size == 0 { return; }
     let end = begin.saturating_add(size);
-    let mut ranges = IMMUTABLE_RANGES.write().expect("immutable ranges lock");
+    let mut ranges = IMMUTABLE_RANGES.lock().expect("immutable ranges lock");
     if let Some(pos) = ranges.iter().position(|&r| r == (begin, end)) {
         ranges.remove(pos);
     }
@@ -2891,7 +2894,7 @@ pub(crate) struct SpanLookup<'a> {
     mut_hi: usize,
     imm_lo: usize,
     imm_hi: usize,
-    guard: Option<std::sync::RwLockReadGuard<'a, Vec<(usize, usize)>>>,
+    guard: Option<std::sync::MutexGuard<'a, Vec<(usize, usize)>>>,
 }
 
 impl SpanLookup<'_> {
@@ -2969,7 +2972,7 @@ impl SpanLookup<'_> {
             self.record_inline(lo, hi, imm);
             return imm;
         }
-        let guard = self.guard.get_or_insert_with(|| IMMUTABLE_RANGES.read().expect("immutable ranges lock"));
+        let guard = self.guard.get_or_insert_with(|| IMMUTABLE_RANGES.lock().expect("immutable ranges lock"));
         let (lo, hi, imm) = range_span(guard, self.min, self.max, addr);
         IMMUTABLE_SPAN_CACHE.with(|cache| {
             let slot = (cache.next.get() as usize) & (SPAN_CACHE_LEN - 1);
@@ -3121,7 +3124,7 @@ fn is_in_immutable_range(addr: usize) -> bool {
     if max == 0 || addr >= max { return false; }
     let min = IMMUTABLE_MIN.load(Ordering::Acquire);
     if addr < min { return false; }
-    let ranges = IMMUTABLE_RANGES.read().expect("immutable ranges lock");
+    let ranges = IMMUTABLE_RANGES.lock().expect("immutable ranges lock");
     range_span(&ranges, min, max, addr).2
 }
 
