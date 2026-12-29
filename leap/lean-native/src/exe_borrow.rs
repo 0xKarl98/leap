@@ -989,10 +989,13 @@ pub fn analyze_module_borrow(
             }
         };
 
+        let mut direct_savings = vec![false; n];
+        let mut fwd_deps: Vec<Vec<ExeName>> = (0..n).map(|_| Vec::new()).collect();
+
         for (i, d) in decls.iter().enumerate() {
             let Some(summary) = finalized[i] else { continue };
             let code = d.code.unwrap();
-            let Some((rewritten, targets, profitable)) = rewrite_worker_code(
+            let Some((rewritten, targets, has_direct, redirects)) = rewrite_worker_code(
                 d.name,
                 d.head,
                 code,
@@ -1006,7 +1009,7 @@ pub fn analyze_module_borrow(
                 dropped = true;
                 continue;
             };
-            if !profitable {
+            if !has_direct && redirects.is_empty() {
                 finalized[i] = None;
                 dropped = true;
                 continue;
@@ -1033,7 +1036,39 @@ pub fn analyze_module_borrow(
                 dropped = true;
                 continue;
             }
+            direct_savings[i] = has_direct;
+            fwd_deps[i] = redirects;
             verified_bodies.insert(d.name.clone(), (summary, rewritten, targets));
+        }
+
+        // Propagate real RC savings across zero-overhead forwarding wrappers (e.g.
+        // `instDecidableEqFoo` -> `Foo.decEq`), rejecting witnessless zero-savings cycles.
+        let mut has_savings = direct_savings;
+        for _ in 0..n.max(1) {
+            let mut chg = false;
+            for i in 0..n {
+                if has_savings[i] || finalized[i].is_none() {
+                    continue;
+                }
+                let reaches_savings = fwd_deps[i].iter().any(|dep| match local_idx.get(dep) {
+                    Some(&di) => has_savings[di],
+                    None => true, // Imported finalized worker already passed profitability.
+                });
+                if reaches_savings {
+                    has_savings[i] = true;
+                    chg = true;
+                }
+            }
+            if !chg {
+                break;
+            }
+        }
+        for i in 0..n {
+            if finalized[i].is_some() && !has_savings[i] {
+                finalized[i] = None;
+                verified_bodies.remove(decls[i].name);
+                dropped = true;
+            }
         }
         if !dropped {
             break;
@@ -1246,8 +1281,8 @@ fn compute_candidate_add_mask(
 
 /// Rewrite `code` into a borrowed-argument worker body for `summary`.
 ///
-/// Returns `(rewritten_code, callee_targets, is_profitable)` or `None` if an unknown callee
-/// contract is encountered.
+/// Returns `(rewritten_code, callee_targets, direct_savings, redirected_worker_callees)` or
+/// `None` if an unknown callee contract is encountered.
 fn rewrite_worker_code(
     fname: &ExeName,
     head: &DeclHead,
@@ -1257,7 +1292,7 @@ fn rewrite_worker_code(
     lookup_arity: &dyn Fn(&ExeName) -> Option<usize>,
     lookup_orig_borrow: &dyn Fn(&ExeName) -> Option<u64>,
     lookup_worker: &dyn Fn(&ExeName) -> Option<BorrowWorkerSummary>,
-) -> Option<(Code, Vec<CalleeTarget>, bool)> {
+) -> Option<(Code, Vec<CalleeTarget>, bool, Vec<ExeName>)> {
     let def_count = compute_def_counts(code);
     let seed_vars: Vec<u32> = head
         .params
@@ -1300,6 +1335,7 @@ fn rewrite_worker_code(
     let mut old_rc = 0usize;
     let mut new_rc = 0usize;
     let mut self_tail_rc = false;
+    let mut redirected_callees: Vec<ExeName> = Vec::new();
 
     let mut add_incs = |out: &mut Vec<Instr>, vars: &[u32], new_rc: &mut usize| {
         if vars.is_empty() {
@@ -1338,6 +1374,7 @@ fn rewrite_worker_code(
         old_rc: &mut usize,
         new_rc: &mut usize,
         self_tail_rc: &mut bool,
+        redirected_callees: &mut Vec<ExeName>,
     ) -> Option<Block> {
         let mut out_instrs = Vec::with_capacity(b.instrs.len());
         let len = b.instrs.len();
@@ -1389,6 +1426,9 @@ fn rewrite_worker_code(
 
                         let (new_cid, eff_b) = if let Some(ws) = redirect {
                             let wid = intern_worker(targets, cn.clone(), ws);
+                            if cn != fname && !redirected_callees.contains(cn) {
+                                redirected_callees.push(cn.clone());
+                            }
                             (wid, ws.eff_borrow())
                         } else {
                             let arity = lookup_arity(cn);
@@ -1475,6 +1515,7 @@ fn rewrite_worker_code(
                         old_rc,
                         new_rc,
                         self_tail_rc,
+                        redirected_callees,
                     )?;
                     new_alts.push((c.clone(), *objs, nb));
                 }
@@ -1528,6 +1569,7 @@ fn rewrite_worker_code(
         &mut old_rc,
         &mut new_rc,
         &mut self_tail_rc,
+        &mut redirected_callees,
     )?;
 
     let mut new_jps = Vec::with_capacity(code.jps.len());
@@ -1549,6 +1591,7 @@ fn rewrite_worker_code(
             &mut old_rc,
             &mut new_rc,
             &mut self_tail_rc,
+            &mut redirected_callees,
         )?;
         new_jps.push(lean_rt::ir::JoinPoint {
             params: jp.params.clone(),
@@ -1556,14 +1599,19 @@ fn rewrite_worker_code(
         });
     }
 
-    let profitable = old_rc > new_rc || (self_tail_rc && old_rc > 0);
+    let direct_savings = old_rc > new_rc || (self_tail_rc && old_rc > 0);
+    let fwd = if new_rc == 0 {
+        redirected_callees
+    } else {
+        Vec::new()
+    };
     let new_code = Code {
         body: new_body,
         jps: new_jps,
         nvars: code.nvars,
         params: code.params.clone(),
     };
-    Some((new_code, targets, profitable))
+    Some((new_code, targets, direct_savings, fwd))
 }
 
 /// Caller-side IR rewrite for an owned-convention `@t_<mangled>` body (or already-rewritten worker):
