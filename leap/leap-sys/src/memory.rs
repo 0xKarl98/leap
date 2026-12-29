@@ -69,16 +69,17 @@ fn caches(stat: &str) -> [u64; 2] {
 /// At most how much of the caches below cgroup `dir` the kernel keeps when `dir` is at its limit: of each child that has a `memory.min`, that
 /// much. Only the children's own `memory.min` counts there (`mem_cgroup_calculate_protection`): not `dir`'s, which holds against the limits
 /// above `dir`, and the cgroups below a child share the child's. They can have all of it for their caches, so it is not split between the
-/// child's caches and its other memory.
+/// child's caches and its other memory. What can't be read counts as kept.
 #[cfg(any(target_os = "linux", test))]
 fn protected_from(dir: &Path) -> u64 {
-    let Ok(children) = fs::read_dir(dir) else { return 0 };
+    let Ok(children) = fs::read_dir(dir) else { return u64::MAX };
     let children = children.flatten().filter(|c| c.file_type().is_ok_and(|t| t.is_dir()));
     children.map(|c| {
-        let read = |f: &str| fs::read_to_string(c.path().join(f)).unwrap_or_default();
-        let min = read("memory.min");
-        let min = if min.trim() == "max" { u64::MAX } else { min.trim().parse().unwrap_or(0) };
-        if min == 0 { 0 } else { caches(&read("memory.stat")).into_iter().fold(0, u64::saturating_add).min(min) }
+        let read = |f: &str| fs::read_to_string(c.path().join(f)).ok();
+        // A cgroup that is gone or without the memory controller has no `memory.min`.
+        let min = read("memory.min").map_or(0, |min| min.trim().parse().unwrap_or(u64::MAX));
+        if min == 0 { return 0; }
+        read("memory.stat").map_or(min, |stat| caches(&stat).into_iter().fold(0, u64::saturating_add).min(min))
     }).fold(0, u64::saturating_add)
 }
 
@@ -365,6 +366,9 @@ mod tests {
         // A service whose own `memory.min` a part of it can have for its caches alone, while the rest holds memory that can't be dropped.
         cgroup("slice", 9 * gib, 5 * gib, 4 * gib, "0");
         cgroup("slice/service", 8 * gib, 4 * gib, 4 * gib, &(5 * gib).to_string());
+        assert_eq!(available(), gib);
+        // The same when its `memory.stat` can't be read.
+        fs::remove_file(root.join("slice/service/memory.stat")).unwrap();
         assert_eq!(available(), gib);
         // Many small services: the reserve is the slice's, once.
         cgroup("slice", 9 * gib, gib, 8 * gib, "0");
