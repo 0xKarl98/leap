@@ -1358,8 +1358,6 @@ pub fn lake_main(args: &[String]) -> i32 {
     dispatch(args, true)
 }
 
-/// Phase 1 of `leap check` / `lake check`: resolve and materialize workspace dependencies
-/// inside the online sandbox without building project targets.
 /// Phase 1 of `leap check` / `lake check`: resolve dependencies and record the workspace's
 /// default target root modules in `targets_file` (outside the build phase's writable paths).
 pub(crate) fn run_check_resolve(project_dir: &Path, targets_file: &Path) -> i32 {

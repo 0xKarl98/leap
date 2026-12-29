@@ -142,6 +142,8 @@ struct CheckReport {
 struct LakeCheckReport {
     version: &'static str,
     sandboxed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<Vec<String>>,
     report: CheckReport,
     judgement: Judgement,
 }
@@ -452,6 +454,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
 
     let emit_final = |accepted: bool,
                       err_msg: Option<&str>,
+                      targets: Option<Vec<String>>,
                       resolve_rep: StepReport,
                       build_rep: StepReport,
                       axioms_rep: StepReport,
@@ -461,6 +464,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
             let report = LakeCheckReport {
                 version: "0.1.0",
                 sandboxed,
+                targets,
                 report: CheckReport {
                     resolve_dependencies: resolve_rep,
                     build_report: build_rep,
@@ -581,7 +585,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
                 Ok(r) => r,
                 Err(e) => {
                     axioms_rep = StepReport::str_fail(&e);
-                    return emit_final(false, Some(&e), resolve_rep, build_rep, axioms_rep, kernel_reps);
+                    return emit_final(false, Some(&e), None, resolve_rep, build_rep, axioms_rep, kernel_reps);
                 }
             };
 
@@ -590,7 +594,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         if !illegal_axioms.is_empty() {
             let err = format_illegal_axioms(&illegal_axioms);
             axioms_rep = StepReport::str_fail(&err);
-            return emit_final(false, Some(&err), resolve_rep, build_rep, axioms_rep, kernel_reps);
+            return emit_final(false, Some(&err), None, resolve_rep, build_rep, axioms_rep, kernel_reps);
         }
         axioms_rep = StepReport::str_ok(&ax_msg);
 
@@ -629,6 +633,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         return emit_final(
             first_kernel_err.is_none(),
             first_kernel_err.as_deref(),
+            None,
             resolve_rep,
             build_rep,
             axioms_rep,
@@ -683,7 +688,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         Ok(o) => o,
         Err(e) => {
             resolve_rep = StepReport::str_fail(&e);
-            return emit_final(false, Some(&e), resolve_rep, build_rep, axioms_rep, kernel_reps);
+            return emit_final(false, Some(&e), None, resolve_rep, build_rep, axioms_rep, kernel_reps);
         }
     };
     let res_stdout = String::from_utf8_lossy(&resolve_out.stdout).into_owned();
@@ -701,11 +706,29 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         }
         let code = resolve_out.exit_code;
         let msg = format!("dependency resolution failed with exit code {code}");
-        return emit_final(false, Some(&msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
+        return emit_final(false, Some(&msg), None, resolve_rep, build_rep, axioms_rep, kernel_reps);
+    }
+
+    // Read the resolved target list into the outer process and remove `targets_tmp` from disk
+    // before Phase 2 starts, so the target list checked in Phase 3 is fixed in outer memory.
+    let targets: Vec<String> = match fs::read_to_string(&targets_file) {
+        Ok(s) => s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
+        Err(e) => {
+            drop(targets_tmp);
+            let msg = format!("failed to read default targets from resolution: {e}");
+            resolve_rep = StepReport::str_fail(&msg);
+            return emit_final(false, Some(&msg), None, resolve_rep, build_rep, axioms_rep, kernel_reps);
+        }
+    };
+    drop(targets_tmp);
+    if targets.is_empty() {
+        let msg = "project has no default targets to check";
+        build_rep = StepReport::str_fail(msg);
+        return emit_final(false, Some(msg), Some(targets), resolve_rep, build_rep, axioms_rep, kernel_reps);
     }
 
     // Step 2: build_report (sandboxed, network = false, all AF_UNIX socket/connect/bind/listen/accept denied;
-    // `targets_tmp` is NOT in `build_policy`, so build-phase project code cannot tamper with `targets.txt`).
+    // `targets_tmp` is already removed and was never in `build_policy`).
     progress("Building and exporting");
     let build_policy = SandboxPolicy {
         ro_paths: base_ro.clone(),
@@ -727,7 +750,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         Ok(o) => o,
         Err(e) => {
             build_rep = StepReport::str_fail(&e);
-            return emit_final(false, Some(&e), resolve_rep, build_rep, axioms_rep, kernel_reps);
+            return emit_final(false, Some(&e), Some(targets), resolve_rep, build_rep, axioms_rep, kernel_reps);
         }
     };
     let b_stdout = String::from_utf8_lossy(&build_out.stdout).into_owned();
@@ -745,22 +768,9 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         }
         let code = build_out.exit_code;
         let msg = format!("build failed with exit code {code}");
-        return emit_final(false, Some(&msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
+        return emit_final(false, Some(&msg), Some(targets), resolve_rep, build_rep, axioms_rep, kernel_reps);
     }
 
-    let targets: Vec<String> = match fs::read_to_string(&targets_file) {
-        Ok(s) => s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
-        Err(e) => {
-            let msg = format!("failed to read default targets from resolution: {e}");
-            build_rep = StepReport::str_fail(&msg);
-            return emit_final(false, Some(&msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
-        }
-    };
-    if targets.is_empty() {
-        let msg = "project has no default targets to check";
-        build_rep = StepReport::str_fail(msg);
-        return emit_final(false, Some(msg), resolve_rep, build_rep, axioms_rep, kernel_reps);
-    }
     progress(&format!("Checking targets: {}", targets.join(", ")));
 
     // Step 3: Clean outer process runs isolated `--leanchecker-decode-child` (`Section::Module` + `Section::Constants`
@@ -801,7 +811,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
         Ok(r) => r,
         Err(e) => {
             axioms_rep = StepReport::str_fail(&e);
-            return emit_final(false, Some(&e), resolve_rep, build_rep, axioms_rep, kernel_reps);
+            return emit_final(false, Some(&e), Some(targets), resolve_rep, build_rep, axioms_rep, kernel_reps);
         }
     };
 
@@ -810,7 +820,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     if !check_res.illegal_axioms.is_empty() {
         let err = format_illegal_axioms(&check_res.illegal_axioms);
         axioms_rep = StepReport::str_fail(&err);
-        return emit_final(false, Some(&err), resolve_rep, build_rep, axioms_rep, kernel_reps);
+        return emit_final(false, Some(&err), Some(targets), resolve_rep, build_rep, axioms_rep, kernel_reps);
     }
     axioms_rep = StepReport::str_ok(&ax_msg);
 
@@ -872,6 +882,7 @@ pub(crate) fn main(args: &[String], initial_dir: Option<PathBuf>, as_lake: bool)
     emit_final(
         first_kernel_err.is_none(),
         first_kernel_err.as_deref(),
+        Some(targets),
         resolve_rep,
         build_rep,
         axioms_rep,
@@ -1026,6 +1037,7 @@ mod tests {
         let rep = LakeCheckReport {
             version: "0.1.0",
             sandboxed: false,
+            targets: None,
             report: CheckReport {
                 resolve_dependencies: StepReport::skipped(),
                 build_report: StepReport::skipped(),
@@ -1037,6 +1049,7 @@ mod tests {
         let v = serde_json::to_value(&rep).unwrap();
         assert_eq!(v["version"], "0.1.0");
         assert_eq!(v["sandboxed"], false);
+        assert!(v.get("targets").is_none(), "from-export JSON must omit targets for stock parity");
         assert_eq!(v["judgement"], "failure");
         assert_eq!(v["report"]["check_axioms"]["output"]["str"]["string"], "Uses axioms: propext");
         assert_eq!(v["report"]["check_axioms"]["judgement"], "success");
@@ -1044,5 +1057,12 @@ mod tests {
         assert_eq!(v["report"]["kernel_reports"]["Lean default"]["judgement"], "failure");
         assert_eq!(v["report"]["resolve_dependencies"]["judgement"], "skipped");
         assert_eq!(v["report"]["build_report"]["judgement"], "skipped");
+
+        let proj_rep = LakeCheckReport {
+            targets: Some(vec!["Clean".to_string()]),
+            ..rep
+        };
+        let pv = serde_json::to_value(&proj_rep).unwrap();
+        assert_eq!(pv["targets"], serde_json::json!(["Clean"]));
     }
 }

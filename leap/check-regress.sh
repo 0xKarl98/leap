@@ -127,6 +127,7 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["version"] == "0.1.0", d
 assert d["sandboxed"] is True, d
+assert d["targets"] == ["Clean"], d
 assert d["judgement"] == "accepted", d
 r = d["report"]
 assert r["resolve_dependencies"]["judgement"] == "success", r
@@ -651,6 +652,11 @@ check "build-phase-targets-tamper-and-early-exit-rejected" bash -lc '
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["judgement"] == "failure", d
+assert d["targets"] == ["Evil"], d
+ax = d["report"]["check_axioms"]
+assert ax["judgement"] == "failure", d
+msg = ax["output"]["str"]["string"]
+assert "Evil" in msg or "cheat" in msg, d
 PY
 '
 
