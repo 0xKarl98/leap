@@ -5605,7 +5605,7 @@ impl<'a> Zygote<'a> {
         }
         if self.renewed > 0 || !self.not_renewed.is_empty() {
             let checked: Vec<String> = self.not_renewed.iter().map(|(why, n)| format!("{n} {why}")).collect();
-            eprintln!("renewed {} modules over other imports; checked again: {}", self.renewed, if checked.is_empty() { "none".into() } else { checked.join(", ") });
+            eprintln!("renewed {} manifests; checked again: {}", self.renewed, if checked.is_empty() { "none".into() } else { checked.join(", ") });
         }
     }
 }
