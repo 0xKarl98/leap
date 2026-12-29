@@ -3010,12 +3010,13 @@ fn resolve_from_meta_with_kept(
             visit(module, true, &meta, &parsed_libs, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives)?;
         }
     }
-    let mut needed_exes: Vec<Target> = Vec::new();
+    let mut needed_targets: Vec<Target> = needed.iter()
+        .map(|n| Target { target: n.library.clone(), modules: n.modules.clone(), exe: None }).collect();
     for (package, name) in needed.iter().flat_map(|n| &n.exes) {
         let exe = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name).expect("a needed executable of the workspace");
         let root = &exe.root.name;
-        if meta.targets.iter().chain(&needed_exes).any(|t| t.exe.as_ref().is_some_and(|e| e.root == *root)) { continue; }
-        needed_exes.push(Target {
+        if meta.targets.iter().chain(&needed_targets).any(|t| t.exe.as_ref().is_some_and(|e| e.root == *root)) { continue; }
+        needed_targets.push(Target {
             target: name.clone(), modules: vec![root.clone()],
             exe: Some(Exe { root: root.clone(), file: exe.file.clone(), link: exe.link.clone() }),
         });
@@ -3050,7 +3051,7 @@ fn resolve_from_meta_with_kept(
     let plan = Plan {
         package_of: Default::default(),
         root: meta.root,
-        targets: meta.targets.into_iter().chain(needed_exes).collect(),
+        targets: meta.targets.into_iter().chain(needed_targets).collect(),
         modules: rows,
         env: meta.env,
         natives,

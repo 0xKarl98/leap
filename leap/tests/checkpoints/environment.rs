@@ -1541,12 +1541,16 @@ fn targets_build_the_lean_code_that_they_need() {
                 assert!(out.status.success(), "{config}, {step}, {}:\n{text}", bin.display());
                 let mut built: Vec<&str> = modules.into_iter().filter(|m| text.lines().any(|l| l.split_once("Built ").is_some_and(|(_, l)| l.split(' ').next() == Some(*m)))).collect();
                 built.sort_unstable();
-                let programs = ["app", "tool"].map(|name| String::from_utf8(Command::new(dir.join(".lake/build/bin").join(name)).output().unwrap().stdout).unwrap());
+                let programs = ["app", "tool"].map(|name| {
+                    let out = Command::new(dir.join(".lake/build/bin").join(name)).current_dir(&dir).env("HOME", &leap_home).env("ELAN_HOME", &elan).output().unwrap();
+                    assert!(out.status.success(), "{config}, {step}, {name}: {}", String::from_utf8_lossy(&out.stderr));
+                    String::from_utf8(out.stdout).unwrap()
+                });
                 steps.push(format!("{step}: {built:?} {programs:?}"));
             }
             steps
         };
-        assert_eq!(build(&leap), build(&stock), "{config}");
+        for (ours, stocks) in build(&leap).into_iter().zip(build(&stock)) { assert_eq!(ours, stocks, "{config}"); }
     }
 }
 
