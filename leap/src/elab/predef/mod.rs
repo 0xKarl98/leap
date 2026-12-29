@@ -113,8 +113,8 @@ pub struct PreDef {
 
 impl<C: Core> Elab<C> {
     /// Lean's `ensureNoUnassignedMVarsAtPreDef`: when the errors of `p`'s unassigned metavariables are logged, its value
-    /// becomes `sorry`, and the command aborts if its type still has some. Metavariables without error info reach
-    /// `addDecl` in file builds.
+    /// becomes `sorry`, and the command aborts if its type still has some. Metavariables without error info, and free
+    /// variables, reach `addDecl` in file builds.
     fn ensure_no_unassigned_mvars_at_pre_def(&mut self, p: &mut PreDef) -> R<()> {
         let unassigned = |me: &Self, p: &PreDef| me.m.st_ref().ex.has_mvar(p.ty) || me.m.st_ref().ex.has_mvar(p.value);
         if unassigned(self, p) {
@@ -131,7 +131,7 @@ impl<C: Core> Elab<C> {
         if !self.in_file && (self.m.st_ref().ex.has_any_mvar(p.ty) || self.m.st_ref().ex.has_mvar(p.value)) {
             return err(format!("declaration {} has unassigned metavariables", self.m.st_ref().names.display(p.name)));
         }
-        if self.m.st_ref().has_fvar(p.ty) || self.m.st_ref().has_fvar(p.value) {
+        if !self.in_file && (self.m.st_ref().has_fvar(p.ty) || self.m.st_ref().has_fvar(p.value)) {
             let mut names = Vec::new();
             let mut seen = rustc_hash::FxHashSet::default();
             let mut stack = vec![p.ty, p.value];

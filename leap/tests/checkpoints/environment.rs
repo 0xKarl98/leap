@@ -6762,6 +6762,33 @@ run_cmd do
     assert_eq!(leap_cases, stock_cases, "leap kernel exception messages differ from stock Lean 4.37");
 }
 
+/// A tactic that throws in a proof of an exposed definition leaves the definition with a metavariable, whose context can
+/// have variables the definition doesn't take. The second message is the kernel's, as stock's (#1518).
+#[test]
+fn a_failed_proof_in_an_exposed_definition_has_stocks_messages() {
+    let fixture = Project::temporary("exposed_def_failed_proof");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let toolchain = env!("LEAN_ELAN");
+    std::fs::write(root.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+    std::fs::write(root.join("Failed.lean"), include_str!("../fixtures/exposed_def_failed_proof.lean")).unwrap();
+    std::fs::create_dir_all(root.join("shims")).unwrap();
+    std::os::unix::fs::symlink(&leap, root.join("shims/lean")).unwrap();
+    let messages = |bin: &std::path::Path, home: Option<&std::path::Path>| {
+        let mut command = Command::new(bin);
+        command.current_dir(root).arg("Failed.lean").env("ELAN_HOME", &elan).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        if let Some(home) = home {
+            command.env("HOME", home).env("LEAP_BUILD_CACHE", run_cache()).env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1");
+        }
+        let out = run_fixture_command(&mut command);
+        assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let stock = messages(&elan.join("toolchains").join(toolchain).join("bin/lean"), None);
+    assert_eq!(stock.matches("(kernel) declaration has metavariables").count(), 2, "{stock}");
+    assert_eq!(messages(&root.join("shims/lean"), Some(&leap_home)), stock);
+}
+
 /// Workspace missing-import diagnostics match stock `lake serve` (#714):
 /// - Missing modules covered by a workspace library report Lake's setup-file failure text and header range.
 /// - Missing submodules under a leap-built non-library root (`--no-olean`, no `.olean` on disk) report
