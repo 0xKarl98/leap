@@ -3220,8 +3220,8 @@ pub(crate) struct Installation {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CheckId(u64);
 
-/// At most four short receipts can be in the return pipe while the driver is writing
-/// the next batch. A refusal can be larger than either pipe, so it travels on demand.
+/// At most four short receipts, and the empty answer to an edit's retraction, can be in the return pipe while the driver is
+/// writing the next batch. A refusal can be larger than either pipe, so it travels on demand.
 pub(crate) const CHECK_WINDOW: usize = 4;
 const CHECK_DETAILS: &[u8] = &[1];
 
@@ -9199,6 +9199,15 @@ mod tests {
         queued.finish().unwrap();
         assert!(queued.take_refusals().is_empty());
         assert_eq!(declared(&mut queued).unwrap().unwrap(), [1]);
+        // Polling reads it first too: a check whose receipt asks for its details isn't accepted by the empty answer before it.
+        let mut polled = rolled_back(vec![Ok(Vec::new()), Ok(CHECK_DETAILS.to_vec()), Ok(Vec::new()), Ok(vec![1])]);
+        polled.submit(&st, &Env::new(vec![good.clone()]), &[&good]).unwrap();
+        assert!(!polled.poll_checks().unwrap());
+        let BuildKernel::Background(w) = &mut polled else { unreachable!() };
+        let id = CheckId(w.submitted);
+        assert!(!w.pending_retract && !w.completed(id));
+        w.checks_through(id, true).unwrap();
+        assert_eq!(declared(&mut polled).unwrap().unwrap(), [1]);
 
         for last in [vec![], vec![Err(RequestError::Refused("no such layer".into()))]] {
             let refused = !last.is_empty();
