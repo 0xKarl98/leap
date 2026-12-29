@@ -2590,6 +2590,7 @@ mod tests {
                 // 1. `spawn_with_original_open_file_limit` (used by `leap env` and plan-cache replays).
                 let mut cmd = std::process::Command::new("/bin/sh");
                 cmd.args(["-c", "printf '%s:%s' \"$(ulimit -Sn)\" \"${LEAP_ORIG_NOFILE:-none}\""])
+                    .env(ORIG_NOFILE_ENV, "256")
                     .stdout(std::process::Stdio::piped());
                 let Ok(child) = spawn_with_original_open_file_limit(&mut cmd) else { exit_now(22) };
                 let Ok(out) = child.wait_with_output() else { exit_now(23) };
@@ -2599,38 +2600,16 @@ mod tests {
                 if rustix::process::getrlimit(rustix::process::Resource::Nofile).current != raised.current {
                     exit_now(25);
                 }
-                // 2. `leap_sys::process::spawn` (used by `IO.Process.spawn`).
-                let argv = vec![
-                    CString::new("/bin/sh").unwrap(),
-                    CString::new("-c").unwrap(),
-                    CString::new("printf '%s:%s' \"$(ulimit -Sn)\" \"${LEAP_ORIG_NOFILE:-none}\"").unwrap(),
-                ];
-                let env = vec![
-                    CString::new("PATH=/bin:/usr/bin").unwrap(),
-                    CString::new("LEAP_ORIG_NOFILE=256").unwrap(),
-                ];
-                let Ok(mut spawned) = spawn(argv, env, None, false, [Stdio::Null, Stdio::Piped, Stdio::Null]) else {
-                    exit_now(26);
-                };
-                let Some(stdout) = spawned.ours[1].take() else { exit_now(27) };
-                let mut chunk = Vec::new();
-                let mut got = Vec::new();
-                loop {
-                    let (eof, _e) = stdout.read(&mut chunk, 64);
-                    got.extend_from_slice(&chunk);
-                    if eof {
-                        break;
-                    }
-                    if chunk.is_empty() {
-                        exit_now(28);
-                    }
-                }
-                let Ok(exit) = spawned.child.wait() else { exit_now(29) };
-                if exit.signal || exit.code != 0 || got != b"256:none" {
-                    exit_now(29);
-                }
-                if rustix::process::getrlimit(rustix::process::Resource::Nofile).current != raised.current {
-                    exit_now(30);
+                // 2. `restore_open_file_limit_for_exec` (used by `leap exe`/`lake exe`).
+                let mut exec_cmd = std::process::Command::new("/bin/sh");
+                exec_cmd
+                    .args(["-c", "printf '%s:%s' \"$(ulimit -Sn)\" \"${LEAP_ORIG_NOFILE:-none}\""])
+                    .env(ORIG_NOFILE_ENV, "256")
+                    .stdout(std::process::Stdio::piped());
+                restore_open_file_limit_for_exec(&mut exec_cmd);
+                let Ok(out) = exec_cmd.output() else { exit_now(26) };
+                if !out.status.success() || out.stdout != b"256:none" {
+                    exit_now(27);
                 }
                 exit_now(0);
             }
