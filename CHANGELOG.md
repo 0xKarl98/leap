@@ -18,6 +18,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
+- **leap compares what it lists with what the kernel checked.** `#print axioms` and every importing file go by a module's list of declarations. When leap stores a module, each declaration in that list must now be the one the kernel recorded: its kind, type and value, and for a theorem's proof the kernel's fingerprint of it. If one differs, the build ends with an error. This is for mistakes in leap such as #983; what the kernel accepts stays the same. A full build does 0.2–0.4% more work. leap builds the modules in its cache again once, since their format has changed (#989).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - A package's `post_update` hook can build a program with Lake (`runBuild tool.fetch`), run it and start `lake` in the project, as with stock, in `lake update` and in the first command of a project without a manifest (#1464).
 

@@ -2066,6 +2066,9 @@ fn build_with(
         if let Some(d) = cx.artifacts.self_digests(k) {
             line["selfDigests"] = serde_json::to_value(d).expect("selfDigests json");
         }
+        if let Some(c) = cx.artifacts.compared(k) {
+            line["compared"] = c.json();
+        }
         held.on_stand_ins[k] = upstream || matches!(stood_in, Some(None)) || from_olean_module;
         held.stand_in[k] = matches!(stood_in, Some(None)) || from_olean_module;
         if let Some(r) = stood_in {
@@ -7361,7 +7364,7 @@ fn commit_module(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate:
 /// install its Lean entries from there for the modules after it.
 #[allow(clippy::too_many_arguments)]
 fn write_artifact(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate::env::Const], records: &[crate::record::Record], module: &crate::parse::state::Module,
-    parser: &serde_json::Value, visibility: &serde_json::Value, regions: Option<crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, Vec<u8>), terminal_single: bool) -> Result<(), String> {
+    parser: &serde_json::Value, visibility: &serde_json::Value, regions: Option<crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, crate::kernel::worker::Committed), terminal_single: bool) -> Result<(), String> {
     let names = &cx.e.m.st.names;
     let name = |n| crate::record::name_json(names, n);
     let renames = cx.renamed.get(&(k as u32)).into_iter().flatten().map(|&(stock, ours)| (name(stock), name(ours))).collect();
@@ -7394,18 +7397,19 @@ fn write_artifact(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate
 /// bytes), and note it as the module's.
 #[allow(clippy::too_many_arguments)]
 fn store_artifact(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, consts: &[&crate::env::Const], records: &[crate::record::Record], parser: &crate::parse::state::Module, data: ModuleData,
-    regions: Option<&crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, Vec<u8>)) -> Result<crate::artifact::Artifact, String> {
+    regions: Option<&crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, crate::kernel::worker::Committed)) -> Result<crate::artifact::Artifact, String> {
     Ok(store_artifact_opt(cx, k, origin, consts, records, parser, data, regions, kernel, true)?.expect("opened artifact"))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, consts: &[&crate::env::Const], records: &[crate::record::Record], parser: &crate::parse::state::Module, data: ModuleData,
-    regions: Option<&crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, Vec<u8>), install_for_next: bool) -> Result<Option<crate::artifact::Artifact>, String> {
+    regions: Option<&crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, crate::kernel::worker::Committed), install_for_next: bool) -> Result<Option<crate::artifact::Artifact>, String> {
     use crate::artifact::Section;
     assert!(data.self_digests.is_none(), "ModuleData passed to store_artifact_opt must not carry self_digests");
     let module_data_raw = serde_json::to_vec(&data).expect("module data");
     let cur_mod = cx.e.m.modules.as_ref().and_then(|m| m.current);
     let constants = super::write::Writer::checkpoint_in(&cx.e.m.st, consts, &cx.e.m.env, cur_mod);
+    let hashed_constants = crate::artifact::Hashed::of(&constants);
     let records_bytes = crate::record_bin::encode(&cx.e.m.st.names, records);
     let header = cx.artifacts.header(k, origin);
     let (self_digests, section_hashes) = super::interface::compute_self_digests_with_hashes(&super::interface::DigestInputs {
@@ -7419,7 +7423,7 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
         visibility: &data.visibility,
         recursion: &data.recursion,
         partial_axioms: &data.partial_axioms,
-        constants_bytes: &constants,
+        constants: hashed_constants,
         records_bytes: &records_bytes,
         module_data_bytes: &module_data_raw,
         regions,
@@ -7427,11 +7431,11 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
     let is_module = data.visibility.get("module").and_then(|v| v.as_bool()).unwrap_or(false);
     let module_data = ModuleData::splice_self_digests(module_data_raw, &self_digests);
     let manifest = cx.artifacts.manifest_refs(k);
+    let route = if origin == crate::artifact::Origin::StandIn { crate::kernel::recorded::Route::Converted } else { crate::kernel::recorded::Route::Built };
+    let checked = crate::kernel::recorded::check(&header.module, route, &constants, &kernel.1, &kernel.1.redeclared, &mut cx.artifacts.imports(k), &mut cx.e.m, cur_mod.expect("the built module"), cx.reference.is_some())?;
     let mut sections = vec![
-        (Section::Constants, &constants[..], Some(section_hashes.constants)),
         (Section::Records, &records_bytes[..], Some(section_hashes.records)),
         (Section::Module, &module_data[..], None),
-        (Section::Kernel, &kernel.1[..], None),
     ];
     if let Some(regions) = regions {
         sections.push((Section::Entries, &regions.entries.bytes, section_hashes.entries));
@@ -7440,10 +7444,12 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
         }
         sections.push((Section::Ir, &regions.ir.bytes, section_hashes.ir));
     }
-    let hash = crate::artifact::store_refs_prehashed(&cx.artifacts.dir, &header, &manifest, &sections)
+    let hash = crate::kernel::recorded::store_module(&cx.artifacts.dir, &header, &manifest, &checked, Some(&hashed_constants), &sections)
         .unwrap_or_else(|e| output::fatal(format_args!("store artifact for {} in {}", header.module, cx.artifacts.dir.display()), e));
     cx.artifacts.set(k, hash, origin);
+    let compared = checked.compared;
     cx.artifacts.set_digests(k, is_module, self_digests);
+    cx.artifacts.set_compared(k, compared);
     if !install_for_next {
         return Ok(None);
     }
@@ -7869,7 +7875,7 @@ mod tests {
         // The resolved file is outside both spellings of the workspace.
         let file = alias.join("Mod.lean");
         let hdr = Header { module: "Mod".into(), origin: Origin::Built, base: [1; 32], direct: Vec::new() };
-        let artifact = |bytes: &[u8]| crate::artifact::store(&store, &hdr, &[], &[(Section::Constants, bytes)]).unwrap();
+        let artifact = |bytes: &[u8]| crate::kernel::recorded::store_for_test(&store, &hdr, &[], &[(Section::Constants, bytes)]).unwrap();
         let embeds = |hash, messages: &str| super::embeds_source_path(&store, &hash, messages, &file, &alias, "Mod");
         let pure = artifact(b"pure body");
         assert_eq!(embeds(pure, ""), Ok(false));
@@ -7978,7 +7984,7 @@ mod tests {
             });
             let mod_bytes = serde_json::to_vec(&mod_json).unwrap();
             let hdr = Header { module: mod_name.into(), origin: Origin::Built, base: unique_base, direct };
-            crate::artifact::store(
+            crate::kernel::recorded::store_for_test(
                 &store,
                 &hdr,
                 &[],
@@ -8033,7 +8039,7 @@ mod tests {
                 ],
             })).unwrap();
             let hdr = Header { module: "M0".into(), origin: Origin::Built, base: unique_base, direct: vec![] };
-            crate::artifact::store(&store, &hdr, &[], &[
+            crate::kernel::recorded::store_for_test(&store, &hdr, &[], &[
                 (Section::Constants, &const_bytes),
                 (Section::Records, &rec_bytes),
                 (Section::Module, &mod_bytes),
@@ -8078,7 +8084,7 @@ mod tests {
                 base: unique_base,
                 direct: vec![DirectImport { module: "M0".into(), public: true, all: false, meta: false }],
             };
-            crate::artifact::store(&store, &hdr, &[], &[
+            crate::kernel::recorded::store_for_test(&store, &hdr, &[], &[
                 (Section::Constants, &const_bytes),
                 (Section::Records, &rec_bytes),
                 (Section::Module, &mod_bytes),

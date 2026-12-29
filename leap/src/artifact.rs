@@ -13,7 +13,7 @@ use std::{io::{self, Write}, path::{Path, PathBuf}};
 const MAGIC: &[u8; 8] = b"leapmod\0";
 /// The version of the container and of every section's encoding. Raised also where an artifact written before must not be
 /// read although its layout is the same, since a reader refuses every file of another version.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// The Lean version (`leap/lean-meta/lean-toolchain`), NUL-padded.
 const LEAN: &[u8; 32] = &{
     let (v, mut a, mut i) = (env!("LEAN_VERSION").as_bytes(), [0u8; 32], 0);
@@ -33,18 +33,19 @@ pub const PAGE: usize = 4096;
 pub type Hash = [u8; 32];
 
 /// What each encoding of an artifact's content writes for its fixtures, as BLAKE3 hashes of the bytes: the container
-/// (header, manifest, directory), the Lean entries region, the constants, the records, the module data and the kernel
-/// section. Each encoding's test (`build::format_fixtures`'s, and the kernel section's beside the kernel worker) writes its
+/// (header, manifest, directory), the Lean entries region, the constants, the records, the module data, the kernel
+/// section and the rows. Each encoding's test (`build::format_fixtures`'s, and the kernel section's beside the kernel worker) writes its
 /// fixtures and fails until its hash here is the bytes'; the fixtures cover every case of their encoding. The hashes
 /// are the artifacts' format: a change that keeps the bytes keeps it, one that changes them makes every dependency set
 /// of the old format unreadable (`bench/artifact-format.py`).
-pub const FORMAT: [(&str, &str); 6] = [
-    ("container", "133370b9c7d21e07b2ec79cd415f4696acb10a39b114f90621f9b0a20b0c0fc5"),
+pub const FORMAT: [(&str, &str); 7] = [
+    ("container", "0ae7446cb3e8a35f9ae851f66f7190f0cc2d59ad9618a7a4990b8ddec11aed73"),
     ("entries", "7d1751a009f297ede637ebe0e726325306d0dbe338a5971388d6815ccd03f917"),
     ("constants", "e7308e45322134fd0d0abaa24f05c8ce169a811ac3c9c531e708da1ec3d12542"),
     ("records", "c5bbd43c92d5b90603275ead7d0da0c92c7c900e7c28e3147984fca24d47e837"),
     ("module", "ef773ea0d975e4f35e3d6f1e4966c662c4589a7a18b37389994b9e0d5d015f7e"),
     ("kernel", "389a12c32fa3478993641e9f211e2392efef3d4accb12577918bf8c8fa28f113"),
+    ("rows", "33ff013154fc8c871ef40ae40e6f3212a9be4c3cadc2b1a1fcfc8f84649718d1"),
 ];
 
 /// The digest of the artifacts' format: the Lean version the stack implements, the container's version and [`FORMAT`].
@@ -62,7 +63,7 @@ fn format_digest() -> blake3::Hash {
 
 /// `bench/artifact-format.py` reads this digest to compare revisions without running BLAKE3.
 /// A test checks it against [`format_digest`].
-pub const FORMAT_DIGEST: &str = "3a3678012fa81aa71ab6d0fdf028e9644c5e72711a069ad0c99cd9f5061491df";
+pub const FORMAT_DIGEST: &str = "86bd2dc7e650f5fe7f30a8e4c973f2ec4fadcc4729858470953a48dbb4d4eb33";
 
 /// Derive the toolchain identity for a format digest on `(os, arch)`.
 fn toolchain_for(digest: &Hash, os: &str, arch: &str) -> Hash {
@@ -139,15 +140,17 @@ pub enum Section {
     States = 7,
     /// The compacted region of cold compiler and LSP/documentation extension entries (`.olean` parts, page-aligned so it maps lazily).
     ColdEntries = 8,
+    /// Which constant of the Constants section each row of the Kernel section is (`kernel::recorded`).
+    Rows = 9,
 }
 
 /// The order of an artifact's sections in its file: what an importing build reads, then the Constants section, whose
 /// theorem-proof nodes end it, then the Kernel and ColdEntries sections. A prefix of the file ending at the first proof
 /// node thus holds everything an importing build reads but proofs, the kernel's declarations and cold entries
 /// (`build::dependency_cache`'s deferred tier).
-const FILE_ORDER: [Section; 8] = [
+const FILE_ORDER: [Section; 9] = [
     Section::Records, Section::Module, Section::Entries, Section::Ir, Section::States,
-    Section::Constants, Section::Kernel, Section::ColdEntries,
+    Section::Rows, Section::Constants, Section::Kernel, Section::ColdEntries,
 ];
 
 /// Where `section` lies in [`FILE_ORDER`].
@@ -162,9 +165,9 @@ fn in_file_order<'a>(sections: &[(Section, &'a [u8])]) -> Vec<(Section, &'a [u8]
     ordered
 }
 
-const SECTIONS: [Section; 8] = [
+const SECTIONS: [Section; 9] = [
     Section::Constants, Section::Records, Section::Entries, Section::Module, Section::Kernel,
-    Section::Ir, Section::States, Section::ColdEntries,
+    Section::Ir, Section::States, Section::ColdEntries, Section::Rows,
 ];
 
 impl Section {
@@ -179,6 +182,7 @@ impl Section {
             6 => Some(Section::Ir),
             7 => Some(Section::States),
             8 => Some(Section::ColdEntries),
+            9 => Some(Section::Rows),
             _ => None,
         }
     }
@@ -399,21 +403,29 @@ pub fn of_hex(s: &str) -> Result<Hash, String> {
     Ok(out)
 }
 
-/// Store the artifact of `header` and `manifest` with `sections` in `dir` under its hash, which it returns. An
-/// artifact of that hash already there has these bytes and stays.
-pub fn store(dir: &Path, header: &Header, manifest: &[Import], sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
-    let refs: Vec<ImportRef<'_>> = manifest.iter().map(|i| ImportRef { module: &i.module, hash: i.hash, stand_in: i.stand_in }).collect();
-    store_refs(dir, header, &refs, sections)
+/// Bytes with their BLAKE3.
+#[derive(Clone, Copy, Debug)]
+pub struct Hashed<'a> {
+    bytes: &'a [u8],
+    hash: Hash,
 }
 
-/// Like [`store`], borrowing manifest module names instead of requiring owned `String`s.
-pub fn store_refs(dir: &Path, header: &Header, manifest: &[ImportRef<'_>], sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
-    let sections: Vec<(Section, &[u8], Option<Hash>)> = sections.iter().map(|&(s, b)| (s, b, None)).collect();
-    store_refs_prehashed(dir, header, manifest, &sections)
+impl<'a> Hashed<'a> {
+    pub fn of(bytes: &'a [u8]) -> Self {
+        Self { bytes, hash: *blake3::hash(bytes).as_bytes() }
+    }
+    pub fn hash(&self) -> Hash { self.hash }
+    /// The hash, of `bytes`: the same ones, where they are.
+    pub fn of_these(&self, bytes: &[u8]) -> Hash {
+        assert!(std::ptr::eq(self.bytes, bytes), "a hash of other bytes");
+        self.hash
+    }
 }
 
-/// Like [`store_refs`], reusing caller-computed BLAKE3 hashes for sections that were already hashed.
-pub fn store_refs_prehashed(dir: &Path, header: &Header, manifest: &[ImportRef<'_>], sections: &[(Section, &[u8], Option<Hash>)]) -> std::io::Result<Hash> {
+/// Store the artifact of `header` and `manifest` with `sections`, each with its BLAKE3 when the caller has it, in `dir` under
+/// its hash, which it returns. An artifact of that hash already there has these bytes and stays. Nothing compares the
+/// sections here: leap-elab stores a module's through `kernel::recorded`, which does.
+pub fn store_raw(dir: &Path, header: &Header, manifest: &[ImportRef<'_>], sections: &[(Section, &[u8], Option<Hash>)]) -> std::io::Result<Hash> {
     let mut ordered = sections.to_vec();
     ordered.sort_by_key(|&(section, _, _)| file_position(section));
     let (header, entries) = directory_refs_prehashed(header, manifest, &ordered);
@@ -498,7 +510,7 @@ pub struct Directory {
     entries: Vec<Entry>,
     /// 1-based index into `entries` by `Section as usize` (`0` = absent), for O(1) section lookup.
     #[serde(skip)]
-    section_idx: [u8; 9],
+    section_idx: [u8; SECTIONS.len() + 1],
 }
 
 impl<'de> serde::Deserialize<'de> for Directory {
@@ -516,7 +528,7 @@ impl<'de> serde::Deserialize<'de> for Directory {
 
 impl Directory {
     fn new(manifest_at: usize, header_len: usize, entries: Vec<Entry>) -> Self {
-        let mut section_idx = [0u8; 9];
+        let mut section_idx = [0u8; SECTIONS.len() + 1];
         for (i, e) in entries.iter().enumerate() {
             let slot = &mut section_idx[e.section as usize];
             if *slot == 0 && i < u8::MAX as usize {
@@ -528,7 +540,7 @@ impl Directory {
 
     pub fn clear(&mut self) {
         self.entries = Vec::new();
-        self.section_idx = [0; 9];
+        self.section_idx = [0; SECTIONS.len() + 1];
     }
 
     pub fn encode_flat(&self, out: &mut Vec<u8>) {
@@ -1170,6 +1182,11 @@ pub fn canonical_order(closure: &[usize], imports: &dyn Fn(usize) -> Vec<usize>,
 mod tests {
     use super::*;
 
+    fn store(dir: &Path, header: &Header, manifest: &[Import], sections: &[(Section, &[u8])]) -> std::io::Result<Hash> {
+        let refs: Vec<ImportRef<'_>> = manifest.iter().map(|i| ImportRef { module: &i.module, hash: i.hash, stand_in: i.stand_in }).collect();
+        store_raw(dir, header, &refs, &sections.iter().map(|&(s, b)| (s, b, None)).collect::<Vec<_>>())
+    }
+
     fn encode(header: &Header, manifest: &[Import], sections: &[(Section, &[u8])]) -> (Vec<u8>, Hash) {
         let sections = &in_file_order(sections)[..];
         let (header, entries) = directory(header, manifest, sections);
@@ -1528,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn store_refs_prehashed_matches_store_refs() {
+    fn a_given_section_hash_gives_the_same_artifact() {
         let base = std::env::temp_dir().join(format!("leap-artifact-prehashed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir1 = base.join("a");
@@ -1539,12 +1556,13 @@ mod tests {
             module: "Test.Prehashed".to_owned(),
             direct: vec![DirectImport { module: "Init".to_owned(), public: true, all: false, meta: false }],
         };
-        let manifest = [ImportRef { module: "Init", hash: [9u8; 32], stand_in: false }];
+        let manifest = [Import { module: "Init".into(), hash: [9u8; 32], stand_in: false }];
+        let refs = [ImportRef { module: "Init", hash: [9u8; 32], stand_in: false }];
         let c_bytes = b"constants-payload";
         let r_bytes = b"records-payload";
         let m_bytes = b"{\"module\":false}";
         let k_bytes = b"kernel-payload";
-        let h1 = store_refs(
+        let h1 = store(
             &dir1,
             &header,
             &manifest,
@@ -1556,10 +1574,10 @@ mod tests {
             ],
         )
         .unwrap();
-        let h2 = store_refs_prehashed(
+        let h2 = store_raw(
             &dir2,
             &header,
-            &manifest,
+            &refs,
             &[
                 (Section::Constants, c_bytes, Some(*blake3::hash(c_bytes).as_bytes())),
                 (Section::Records, r_bytes, Some(*blake3::hash(r_bytes).as_bytes())),

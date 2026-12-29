@@ -6882,7 +6882,7 @@ mod tests {
                 base: [0; 32],
                 direct: Vec::new(),
             };
-            let hash = crate::artifact::store(&arts, &hdr, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
+            let hash = crate::kernel::recorded::store_for_test(&arts, &hdr, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
             std::fs::write(tmp.join("modules.txt"), format!("BadMod {}\n", crate::artifact::hex(&hash))).unwrap();
             let art_path = crate::artifact::path(&arts, &hash);
             let art = crate::artifact::Artifact::open(&arts, &hash).unwrap();
