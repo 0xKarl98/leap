@@ -158,7 +158,8 @@ struct Decl {
 
 /// The environment of the closure: constants by name, decoded on first use.
 struct Env<'a> {
-    /// Names, levels and literals. Its terms are only those of constants that two modules define.
+    /// Names, levels and literals. Its terms are few: the types that [`Env::subsumes`] compares, for constants that two modules define, and the
+    /// right-hand sides of recursors' rules, which decoding a recursor gives.
     st: Store,
     sources: Vec<Source<'a>>,
     /// Each constant's module and index in it.
@@ -548,11 +549,12 @@ impl<'a, 'w> Exporter<'a, 'w> {
 
     /// lean4export's `dumpConstant`.
     fn constant(&mut self, n: Name) -> Result<(), String> {
+        if self.visited.contains(&n) { return Ok(()); }
         let Some(Decl { c, module: m, ty, values }) = self.env.find(n) else {
             return if self.opts.ignore_missing { Ok(()) } else { Err(format!("Constant {} not found in environment.", self.env.st.names.display(n))) };
         };
         let is_partial = matches!(c.kind, Kind::Def { partial: true, .. });
-        if ((c.unsafe_ || is_partial) && !self.opts.export_unsafe) || self.visited.contains(&n) { return Ok(()); }
+        if (c.unsafe_ || is_partial) && !self.opts.export_unsafe { return Ok(()); }
         self.visited.insert(n);
         match &c.kind {
             Kind::Axiom => {
