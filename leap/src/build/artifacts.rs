@@ -47,6 +47,8 @@ pub(super) struct Artifacts {
     closure_bits: std::cell::RefCell<Vec<Option<Box<[u64]>>>>,
     /// Lazily computed `(rank, module)` in the order of the modules' names.
     by_name: std::cell::OnceCell<(Vec<usize>, Vec<usize>)>,
+    /// Lazily computed ([`Artifacts::direct_outside_toolchain`]).
+    outside: std::cell::OnceCell<Vec<Box<[usize]>>>,
     /// The artifact of each module of the build in the environment, and whether it is a stand-in.
     present: Vec<Option<(Hash, bool)>>,
     /// The hash of each installed module's kernel section.
@@ -114,7 +116,7 @@ impl Artifacts {
             }
         }
         Artifacts { dir, cached: None, base: set.toolchain_key(), names: layout.names.clone(), deps: layout.deps, dep_end: layout.dep_end, toolchain: set.toolchain_len(),
-            dep_artifacts, direct, plugins: layout.plugins.clone(), order: std::cell::RefCell::new(None), closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(),
+            dep_artifacts, direct, plugins: layout.plugins.clone(), order: std::cell::RefCell::new(None), closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(), outside: Default::default(),
             present: vec![None; n], kernel: vec![None; n], digests, own_self_digests: vec![None; n],
             baseline_override: vec![false; n], waiting: vec![false; n], dep_store: set.dir.join("artifacts"), partial_axioms, partial_axioms_gen: 0, unexposed_defs,
             dep_vis: std::cell::RefCell::new(None),
@@ -156,6 +158,7 @@ impl Artifacts {
         *self.order.borrow_mut() = None;
         *self.closure_bits.borrow_mut() = Vec::new();
         self.by_name = Default::default();
+        self.outside = Default::default();
         *self.dep_vis.borrow_mut() = None;
         self.dep_vis_queries.set((0, 0));
         self.dep_artifacts = Vec::new();
@@ -430,7 +433,14 @@ impl Artifacts {
     }
 
     /// Whether `artifact` is one of module `k` over the artifacts that the environment has.
-    pub(super) fn is_over_present(&self, k: usize, artifact: &crate::artifact::Artifact) -> Result<bool, String> { Ok(artifact.imports()? == self.imports(k)) }
+    pub(super) fn is_over_present(&self, k: usize, artifact: &crate::artifact::Artifact) -> Result<bool, String> {
+        let had = artifact.imports()?;
+        // The direct imports first: they answer most often when it is not, and without the whole closure.
+        let direct = self.direct_outside_toolchain(k);
+        Ok(direct.len() == had.direct().len()
+            && direct.iter().zip(had.direct()).all(|(&j, i)| self.present(j) == Some((i.hash, i.stand_in)) && self.names[j] == i.module)
+            && had == self.imports(k))
+    }
 
     /// The header of the artifact of module `k` of origin `origin`.
     pub(super) fn header(&self, k: usize, origin: Origin) -> Header {
@@ -450,9 +460,13 @@ impl Artifacts {
     pub(super) fn present(&self, k: usize) -> Option<(Hash, bool)> { if k < self.deps { Some(self.dep_artifacts[k]) } else { self.present[k] } }
 
     /// The direct imports of module `k` outside the toolchain, each once, in the order of [`Imports::direct`].
-    pub(super) fn direct_outside_toolchain(&self, k: usize) -> Vec<usize> {
-        let mut seen = rustc_hash::FxHashSet::default();
-        self.direct[k].iter().map(|&(j, _)| j).filter(|&j| j >= self.toolchain && seen.insert(j)).collect()
+    pub(super) fn direct_outside_toolchain(&self, k: usize) -> &[usize] {
+        &self.outside.get_or_init(|| {
+            let mut last = vec![usize::MAX; self.names.len()];
+            self.direct.iter().enumerate().map(|(k, direct)| {
+                direct.iter().map(|&(j, _)| j).filter(|&j| j >= self.toolchain && std::mem::replace(&mut last[j], k) != k).collect()
+            }).collect()
+        })[k]
     }
 
     /// What module `k`'s artifact is over: its import closure outside the toolchain's set, the dependencies' and the
@@ -905,7 +919,7 @@ mod tests {
             direct: packed_direct,
             plugins: Default::default(),
             order: std::cell::RefCell::new(None),
-            closure_bits: std::cell::RefCell::new(vec![None; names.len()]), by_name: Default::default(),
+            closure_bits: std::cell::RefCell::new(vec![None; names.len()]), by_name: Default::default(), outside: Default::default(),
             present: vec![Some(([0; 32], false)), Some(([1; 32], false)), Some(([2; 32], true)), Some(([3; 32], false)), None],
             kernel: vec![None; names.len()],
             digests: vec![None; names.len()],
@@ -961,7 +975,7 @@ mod tests {
             direct: vec![Vec::new(); n],
             plugins: Default::default(),
             order: std::cell::RefCell::new(None),
-            closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(),
+            closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(), outside: Default::default(),
             present: vec![None; n],
             kernel: vec![None; n],
             digests: vec![None; n],
@@ -1116,7 +1130,7 @@ mod tests {
             direct: vec![Vec::new(); n],
             plugins: Default::default(),
             order: std::cell::RefCell::new(None),
-            closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(),
+            closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(), outside: Default::default(),
             present: vec![None; n],
             kernel: vec![None; n],
             digests: vec![None; n],

@@ -940,6 +940,7 @@ impl Artifact {
             Ok(Import { module: r.str()?, hash, stand_in })
         }).collect::<Result<Vec<Import>, String>>()?;
         let directory_at = self.directory.header_len - 8 - 56 * self.directory.entries.len();
+        if !stand_ins && direct.iter().any(|i| i.stand_in) { return Err(format!("{}: it is over no stand-in, and a direct import is one", self.path.display())); }
         if r.at != directory_at { return Err(format!("{}: its imports end at {}, not at the directory, {directory_at}", self.path.display(), r.at)); }
         Ok(Imports { direct, closure, stand_ins })
     }

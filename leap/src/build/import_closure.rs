@@ -131,8 +131,14 @@ mod tests {
         let base: Vec<(Hash, bool)> = (0..7u8).map(|i| ([i; 32], i == 6)).collect();
         // The list of a module: its closure, each module with its artifact and mark.
         let list = |hashes: &[(Hash, bool)], top: usize| -> Vec<(String, Hash, bool)> {
-            let c = closures(hashes);
-            ones(c.graph.below[top].as_deref().unwrap()).map(|r| c.graph.by_name[r]).map(|j| (graph[j].0.to_owned(), hashes[j].0, hashes[j].1)).collect()
+            let mut below = std::collections::BTreeMap::new();
+            let mut stack = vec![top];
+            while let Some(k) = stack.pop() {
+                for j in graph[k].1.iter().filter_map(|m| graph.iter().position(|g| g.0 == *m)) {
+                    if below.insert(graph[j].0, j).is_none() { stack.push(j); }
+                }
+            }
+            below.into_iter().map(|(module, j)| (module.to_owned(), hashes[j].0, hashes[j].1)).collect()
         };
         assert_eq!(list(&base, 0).iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["A", "K", "M", "M.B", "Z"]);
         for changed in 0..graph.len() {

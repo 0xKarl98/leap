@@ -627,7 +627,7 @@ fn verify_setup_import_arts(
             .map_err(|e| format!("importArts `{mod_name}`: {e}"))?;
         crate::build::partial::verify(&art)
             .map_err(|e| format!("importArts `{mod_name}` failed integrity verification: {e}"))?;
-        let imports = art.imports().map_err(|e| format!("importArts `{mod_name}` failed manifest verification: {e}"))?;
+        let imports = art.imports().map_err(|e| format!("importArts `{mod_name}` does not say what it was built over: {e}"))?;
         let direct = mod_entry.header.direct.clone();
         let stand_in = mod_entry.header.origin == crate::artifact::Origin::StandIn;
         selected.insert(

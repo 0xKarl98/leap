@@ -2252,9 +2252,8 @@ impl DependencySet {
     /// that the set has of them.
     pub(super) fn built_over_itself(&self, which: &[usize]) -> bool {
         let Some(&first) = which.iter().min() else { return true };
-        // The modules of a set without layers are over no toolchain.
-        let toolchain = self.layers.map_or(0, |l| l.toolchain);
-        if first < toolchain { return false; }
+        // Without layers, or below the toolchain's end, a module is one of the toolchain's, or its toolchain is unknown here.
+        let Some(toolchain) = self.layers.map(|l| l.toolchain).filter(|&toolchain| first >= toolchain) else { return false };
         let core: rustc_hash::FxHashSet<&str> = self.modules[..toolchain].iter().map(|m| m.header.module.as_str()).collect();
         let nodes = self.modules[toolchain..].iter().map(|m| super::import_closure::Node {
             module: &m.header.module, hash: m.hash, stand_in: m.header.origin == crate::artifact::Origin::StandIn, direct: &m.header.direct,
