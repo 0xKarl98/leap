@@ -3998,7 +3998,7 @@ fn lean_name_to_string(n: Ref<'_, lean::Name>) -> String {
                     go(pre, out);
                     out.push('.');
                 }
-                if let Some(k) = v.num().to_machine::<u64>() {
+                if let Some(k) = v.i().to_machine::<u64>() {
                     out.push_str(&k.to_string());
                 } else {
                     out.push_str("<bignum>");
