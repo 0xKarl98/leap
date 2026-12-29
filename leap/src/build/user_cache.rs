@@ -1268,13 +1268,7 @@ impl UserCache {
             let canon_mod_root = mod_root.as_ref().map(|r| canonical_path(r));
             [Some(normalize_source(workspace)), mod_root, canon_mod_root].into_iter().flatten().collect::<Vec<_>>()
         };
-        let mut untracked = observed.files.untracked;
-        let mut recorded = |reads: &[ObservedRead]| -> Vec<serde_json::Value> {
-            let rows: Vec<_> = reads.iter().filter_map(|read| recorded_read(read, &norm_src, &canon_ws, &roots)).collect();
-            untracked |= rows.len() < reads.len();
-            rows
-        };
-        let (reads, linter_reads) = (recorded(&observed.files.files), recorded(&observed.files.linter_files));
+        let (reads, linter_reads, untracked) = recorded_reads(observed.files, &norm_src, &canon_ws, &roots);
         let mut entry = serde_json::json!({
             "check_only": true,
             "messages": messages,
@@ -1626,14 +1620,7 @@ impl UserCache {
             let canon_mod_root = mod_root.as_ref().map(|r| canonical_path(r));
             [Some(normalize_source(workspace)), mod_root, canon_mod_root].into_iter().flatten().collect::<Vec<_>>()
         };
-        // A read that no lookup could check is untracked, as the rest of what elaboration took from outside.
-        let mut untracked = observed.files.untracked;
-        let mut recorded = |reads: &[ObservedRead]| -> Vec<serde_json::Value> {
-            let rows: Vec<_> = reads.iter().filter_map(|read| recorded_read(read, &norm_src, &canon_ws, &roots)).collect();
-            untracked |= rows.len() < reads.len();
-            rows
-        };
-        let (reads, linter_reads) = (recorded(&observed.files.files), recorded(&observed.files.linter_files));
+        let (reads, linter_reads, untracked) = recorded_reads(observed.files, &norm_src, &canon_ws, &roots);
         let target = crate::artifact::path(&self.store, artifact);
         if let Err(e) = link(&crate::artifact::path(build, artifact), &target) {
             output::cache_failure(&target, e);
@@ -1860,6 +1847,48 @@ impl UserCache {
     }
 }
 
+/// The index entry's rows of the files that the elaboration of the module of source `norm_src` read and of those that only its
+/// linters did ([`recorded_read`]), and whether anything it took from outside is untracked: also a read that no lookup could check.
+///
+/// Lean code gets the absolute path of a file in the checkout from the module's own place, or it is written out: then the
+/// module reads that very file in every checkout. A source that spells out its checkout's path may do either, so the entry
+/// has both files.
+fn recorded_reads(files: &FileReads, norm_src: &Path, canon_ws: &Path, roots: &[PathBuf]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, bool) {
+    let mut untracked = files.untracked;
+    let mut recorded = |reads: &[ObservedRead]| -> Vec<serde_json::Value> {
+        let rows: Vec<_> = reads.iter().filter_map(|read| recorded_read(read, norm_src, canon_ws, roots)).collect();
+        untracked |= rows.len() < reads.len();
+        rows
+    };
+    let (mut reads, linter_reads) = (recorded(&files.files), recorded(&files.linter_files));
+    let source = std::cell::LazyCell::new(|| std::fs::read_to_string(norm_src).unwrap_or_default());
+    for read in files.files.iter().filter(|read| read.raw.is_absolute() && !read.source_relative) {
+        let checkout = read.raw.ancestors().take_while(|dir| in_checkout(&normalize_source(dir), norm_src, canon_ws, roots)).last();
+        if checkout.is_some_and(|checkout| source.contains(&*checkout.to_string_lossy())) {
+            let file = normalize_source(&read.abs);
+            match recorded_hash(&file) {
+                Some(hash) => reads.push(serde_json::json!({"kind": "external_abs", "path": file.to_string_lossy(), "hash": hash})),
+                None => untracked = true,
+            }
+        }
+    }
+    (reads, linter_reads, untracked)
+}
+
+/// Whether `file` is in the workspace, in the module's directory or in one of `roots`.
+fn in_checkout(file: &Path, norm_src: &Path, canon_ws: &Path, roots: &[PathBuf]) -> bool {
+    file.starts_with(canon_ws) || file.starts_with(norm_src.parent().expect("a source's directory")) || roots.iter().any(|r| file.starts_with(r))
+}
+
+/// The hash of the file at `file` as an index entry has it, null when there is none. None when it cannot be hashed.
+fn recorded_hash(file: &Path) -> Option<Option<String>> {
+    match std::fs::metadata(file) {
+        Ok(meta) if meta.is_file() => Some(Some(crate::artifact::hex(&file_digest(file)?))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
 /// The index entry's row of the file `read` that the module of source `norm_src` in the workspace `canon_ws` read, with the
 /// file's current hash: by its path from the workspace when it was read by a relative one, else from the module's directory when
 /// it is in one of `roots` or the workspace. None when a lookup could not tell which file it is, or it cannot be hashed.
@@ -1873,7 +1902,7 @@ fn recorded_read(read: &ObservedRead, norm_src: &Path, canon_ws: &Path, roots: &
         // After a change of the current directory, by its path from the workspace.
         let raw_at = normalize_source(&canon_ws.join(&read.raw));
         ("cwd", if raw_at == file { read.raw.clone() } else { file.strip_prefix(canon_ws).ok()?.to_owned() })
-    } else if !read.source_relative && !file.starts_with(canon_ws) && !file.starts_with(dir) && !roots.iter().any(|r| file.starts_with(r)) {
+    } else if !read.source_relative && !in_checkout(&file, norm_src, canon_ws, roots) {
         // Outside the workspace and the package (e.g. the toolchain's `cadical`): the same file for every checkout on this
         // machine, omitted from packs.
         ("external_abs", file.clone())
@@ -1885,12 +1914,7 @@ fn recorded_read(read: &ObservedRead, norm_src: &Path, canon_ws: &Path, roots: &
         }
         (if up == 0 { "source_rel" } else { "parent_rel" }, rel)
     };
-    let hash = match std::fs::metadata(&file) {
-        Ok(meta) if meta.is_file() => Some(crate::artifact::hex(&file_digest(&file)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return None,
-    };
-    Some(serde_json::json!({"kind": kind, "path": stored_path.to_string_lossy(), "hash": hash}))
+    Some(serde_json::json!({"kind": kind, "path": stored_path.to_string_lossy(), "hash": recorded_hash(&file)?}))
 }
 
 fn leading_parents(path: &Path) -> usize {
@@ -3156,7 +3180,8 @@ mod tests {
         std::fs::write(wt2.join("deps/mathlib/scripts/forbiddenDirs.json"), "{\"a\": []}\n").unwrap();
         assert!(cache.lookup_in(&key_hdr, &src2, &wt2.join("app"), false).is_none());
 
-        // 2. An in-tree absolute read not marked `source_relative` is checked in each checkout's own tree too.
+        // 2. An in-tree absolute read not marked `source_relative` is checked in each checkout's own tree too, and by its very
+        // path when the source spells that out.
         let lit_file = wt1.join("deps/mathlib/scripts/forbiddenDirs.json");
         let src_lit1 = wt1.join("deps/mathlib/Mathlib/Data/Lit.lean");
         let src_lit2 = wt2.join("deps/mathlib/Mathlib/Data/Lit.lean");
@@ -3171,7 +3196,7 @@ mod tests {
             None,
             &art,
             "",
-            &[abs_read(lit_file)],
+            &[abs_read(lit_file.clone())],
             &src_lit1,
             &wt1.join("app"),
             Some("Mathlib.Data.Lit"),
@@ -3179,6 +3204,20 @@ mod tests {
         ));
         assert!(cache.lookup_in(&key_lit, &src_lit1, &wt1.join("app"), false).is_some());
         assert!(cache.lookup_in(&key_lit, &src_lit2, &wt2.join("app"), false).is_none(), "wt2's file is another");
+        let lit_text = std::fs::read(&lit_file).unwrap();
+        std::fs::write(wt2.join("deps/mathlib/scripts/forbiddenDirs.json"), &lit_text).unwrap();
+        assert!(cache.lookup_in(&key_lit, &src_lit2, &wt2.join("app"), false).expect("both files are the same").has_external_abs);
+        std::fs::write(&lit_file, "{\"b\": []}\n").unwrap();
+        assert!(cache.lookup_in(&key_lit, &src_lit2, &wt2.join("app"), false).is_none(), "the file that the source names has changed");
+        std::fs::write(&lit_file, &lit_text).unwrap();
+        // Lean code made the path from the source's place: the file of the other checkout doesn't matter.
+        let key_made = [86; 32];
+        assert!(cache.record_with_interface(
+            &[87; 32], &key_made, None, None, &art, "", &[abs_read(lit_file.clone())], &src1, &wt1.join("app"), Some("Mathlib.Data.Foo"), &build,
+        ));
+        std::fs::remove_file(&lit_file).unwrap();
+        assert!(!cache.lookup_in(&key_made, &src2, &wt2.join("app"), false).expect("wt2's file is the same").has_external_abs);
+        std::fs::write(&lit_file, &lit_text).unwrap();
 
         // 3. Out-of-tree fixed binary read (toolchain `cadical`) hits across worktrees with `has_external_abs = true`
         // and invalidates when the binary changes.
