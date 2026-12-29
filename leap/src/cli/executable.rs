@@ -2050,7 +2050,7 @@ impl Programs {
         let input = dir.join("request.json");
         let output = dir.join("result.json");
         let _ = std::fs::remove_file(dir.join("stamp.json"));
-        let me = std::env::current_exe().expect("this executable");
+        let me = leap_sys::process::current_exe().expect("this executable");
         let jobs = cfg
             .jobs
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
