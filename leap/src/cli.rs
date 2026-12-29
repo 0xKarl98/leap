@@ -1687,8 +1687,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let workspace = std::path::absolute(&workspace).expect("the workspace's directory");
             validate_workspace_dir(&workspace);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            let env = resolve_lake_env(&workspace, &opts);
-            run_leap_lean(&workspace, workspace_explicit, &env, Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
+            run_leap_lean(&workspace, workspace_explicit, &[], Some(file), None, cfg, &defines, &[], false, LeanCheckOutputs::default(), LeanInvocationMode::LakeSetup)
         }
         "setup-file" => setup_file::run_setup_file(args, &mut opts, &mut i),
         "serve" => {
@@ -3433,6 +3432,17 @@ fn run_leap_lean(
         // Whether only the builds have what the file imports: a source is gone, or the workspace has a package or library no more.
         let has_gap = |plan: &Plan| mode == LeanInvocationMode::RawLean && (plan.modules.iter().any(|m| m.file.extension().is_some_and(|e| e == "olean"))
             || raw_header.as_ref().is_some_and(|(_, header)| ws.dropped_import(plan, &header.iter().map(|i| i.module.clone()).collect::<Vec<_>>()).is_some()));
+        // `lake lean`'s variables are those of the plan it builds the file with.
+        let env_of = |plan: &Plan| {
+            if mode == LeanInvocationMode::RawLean { return lake_env.to_vec(); }
+            let mut env = plan.env.clone();
+            normalize_workspace_env(&mut env, &ws.prefix, lean_rt::patches::active(), cfg.no_cache);
+            env
+        };
+        let build_file = |plan: &mut Plan, modules: &[String]| {
+            let env = env_of(plan);
+            i32::from(ws.build_with_target_file(plan, modules, cfg, lean_file.map(|file| LeanFile { env: &env, ..file }), dynlibs))
+        };
         let mut announced_resolving = false;
         let mut cached_default_plan: Option<Plan> = None;
         if !is_stdin && (file_in_ws.starts_with(&ws_abs) || file_canon.starts_with(&ws_abs)) {
@@ -3457,7 +3467,7 @@ fn run_leap_lean(
                 plan.source_hash = None;
                 let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                 log_progress(cfg, "Using cached workspace plan.");
-                return if ws.build_with_target_file(&mut plan, &modules, cfg, lean_file, dynlibs) { 1 } else { 0 };
+                return build_file(&mut plan, &modules);
             }
             // 2. Cached default (`&[]`) or cross-target plan: ONLY match when `m.file == file_in_ws` (exact lexical
             //    path, never canonical) AND `m.by_src_owner` (so an executable or shadowed library sharing the same
@@ -3497,7 +3507,7 @@ fn run_leap_lean(
                 plan.source_hash = None;
                 let target_name = named_by_lean(&ws, &mut plan, target_name);
                 log_progress(cfg, "Using cached workspace plan.");
-                return if ws.build_with_target_file(&mut plan, std::slice::from_ref(&target_name), cfg, lean_file, dynlibs) { 1 } else { 0 };
+                return build_file(&mut plan, std::slice::from_ref(&target_name));
             }
             match ws.try_plan_inner(std::slice::from_ref(&file_spec), cfg, &mut announced_resolving, false) {
                 Ok(mut plan) => {
@@ -3514,7 +3524,7 @@ fn run_leap_lean(
                     }
                     plan.source_hash = None;
                     let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
-                    return if ws.build_with_target_file(&mut plan, &modules, cfg, lean_file, dynlibs) { 1 } else { 0 };
+                    return build_file(&mut plan, &modules);
                 }
                 Err(PlanError::UnknownTarget) => {
                     // Standalone scratch file (or file outside declared library roots): build against workspace imports below.
@@ -3548,11 +3558,12 @@ fn run_leap_lean(
                 .or_else(|| ws.try_cached_plan(&[], cfg))
                 .filter(|plan| announced_resolving || Workspace::check_git_checkouts(&plan.git_checkouts, cfg))
                 .unwrap_or_else(|| ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut announced_resolving));
+            let env = env_of(&root_plan);
             return build_standalone_file(
                 &ws.base,
                 &file_in_ws,
                 &ws.dir,
-                lean_file,
+                lean_file.map(|file| LeanFile { env: &env, ..file }),
                 is_module,
                 &imports,
                 cfg,
@@ -3591,7 +3602,7 @@ fn run_leap_lean(
         apply_lean_invocation(&mut synth_mod, mode, defines);
         plan.modules.push(synth_mod);
         plan.source_hash = None;
-        return if ws.build_with_target_file(&mut plan, &[synth_name], cfg, lean_file, dynlibs) { 1 } else { 0 };
+        return build_file(&mut plan, &[synth_name]);
     }
 
     // Outside a Lake workspace: check standalone file directly over the base toolchain set.
