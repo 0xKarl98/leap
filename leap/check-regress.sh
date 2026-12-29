@@ -617,5 +617,65 @@ assert "unsafe flag" in s, d
 PY
 '
 
+# Multi-target project whose sibling default targets declare the same non-theorem name (e.g. `main`), never imported together (#1496).
+SIB="$TMP/sibling_main"
+mkdir -p "$SIB"
+printf '%s\n' "$TOOLCHAIN" > "$SIB/lean-toolchain"
+cat > "$SIB/lakefile.toml" << 'EOF'
+name = "sibling_main"
+defaultTargets = ["Exe1", "Exe2"]
+[[lean_lib]]
+name = "Common"
+[[lean_lib]]
+name = "Exe1"
+[[lean_lib]]
+name = "Exe2"
+EOF
+cat > "$SIB/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "sibling_main", "lakeDir": ".lake"}
+EOF
+cat > "$SIB/Common.lean" << 'EOF'
+def sharedVal : Nat := 7
+EOF
+cat > "$SIB/Exe1.lean" << 'EOF'
+import Common
+def main : IO Unit := IO.println sharedVal
+theorem t1 : sharedVal = 7 := rfl
+EOF
+cat > "$SIB/Exe2.lean" << 'EOF'
+import Common
+def main : IO Unit := IO.println (sharedVal + 1)
+theorem t2 : sharedVal + 1 = 8 := rfl
+EOF
+
+check "sibling-targets-shared-non-theorem-name" bash -lc '
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$SIB"'" --json 2>"'"$TMP/sib.err"'") &&
+  python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "accepted", d
+PY
+'
+
+# With sibling targets in isolated views, an illegal axiom used in one sibling is still caught.
+cat > "$SIB/Exe2.lean" << 'EOF'
+import Common
+axiom sneakyAx : False
+def main : IO Unit := IO.println (sharedVal + 1)
+theorem t2 : False := sneakyAx
+EOF
+
+check "sibling-targets-illegal-axiom-still-rejected" bash -lc '
+  rc=0
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$SIB"'" --json 2>"'"$TMP/sib_ax.err"'") || rc=$?
+  [ "$rc" -eq 1 ] &&
+  python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "failure", d
+assert "sneakyAx" in json.dumps(d), d
+PY
+'
+
 echo "=== check-regress: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]
