@@ -1872,6 +1872,7 @@ impl Programs {
             }
 
             let next_dirty = AtomicUsize::new(0);
+            let ws_dir: &Path = &ws.dir;
             let symbols = &self.symbols;
             let world_ref = &world;
             let outcomes: Vec<Option<LlvmOutcome>> = std::thread::scope(|s| {
@@ -1947,20 +1948,28 @@ impl Programs {
                                     continue;
                                 }
                                 let shim_cc = kit.join("bin/clang");
-                                let out = Command::new(&shim_cc)
+                                let kit_str = kit.to_string_lossy();
+                                let mut shim_cmd = Command::new(&shim_cc);
+                                shim_cmd
+                                    .current_dir(ws_dir)
+                                    .arg("-I")
+                                    .arg(kit.join("include"))
+                                    .args(split_flags(lean_rt::prims::sys::LEANC_EXTRA_FLAGS))
+                                    .arg("-Wno-unused-command-line-argument")
+                                    .arg("-Wno-unused-parameter")
+                                    .args(
+                                        split_flags(lean_rt::prims::sys::LEANC_INTERNAL_FLAGS)
+                                            .map(|tok| tok.replace("ROOT", &kit_str)),
+                                    )
+                                    .args(t.flags.shim_clang_args())
+                                    .arg("-DLEAN_EXPORTING")
                                     .arg("-x")
                                     .arg("c")
                                     .arg("-c")
-                                    .arg("-DNDEBUG")
-                                    .arg("-fPIC")
-                                    .arg("-Wno-unused-parameter")
-                                    .arg("-I")
-                                    .arg(kit.join("include"))
-                                    .args(t.flags.shim_clang_args())
                                     .arg("-o")
                                     .arg(&shim_tmp)
-                                    .arg(&shim_c)
-                                    .output();
+                                    .arg(&shim_c);
+                                let out = shim_cmd.output();
                                 let _ = std::fs::remove_file(&shim_c);
                                 match out {
                                     Ok(o) if o.status.success() => {}

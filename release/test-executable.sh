@@ -732,7 +732,14 @@ LEAN
     test ! -e .lake/leap/executables/sources
     readelf -S "$file" | grep -q '\.debug_info'
     kit=$(dirname "$(echo "$HOME"/.cache/leap/executable-kits/*/abi.tsv)")
-    LEAN_CC="$kit/bin/clang" build warn_exe
+    cat >"$work/cc_wrapper.sh" <<WRAP
+#!/usr/bin/env bash
+touch "$work/cc_wrapper.used"
+exec "$kit/bin/clang" --sysroot "$kit" -L "$kit/lib" -L "$kit/lib/glibc" -lc -lc_nonshared -Wl,--as-needed -l:ld.so -Wl,--no-as-needed -lpthread_nonshared -Wl,--as-needed -Wl,-Bstatic -lgmp -lunwind -luv -lssl -lcrypto -Wl,-Bdynamic -Wl,--no-as-needed -fuse-ld=lld "\$@"
+WRAP
+    chmod +x "$work/cc_wrapper.sh"
+    LEAN_CC="$work/cc_wrapper.sh" build warn_exe
+    test -f "$work/cc_wrapper.used"
     if launcher; then echo 'expected native code under LEAN_CC' >&2; exit 1; fi
     test "$("$file")" = "warn-ok 34 1 0"
     test ! -e .lake/leap/executables/sources
