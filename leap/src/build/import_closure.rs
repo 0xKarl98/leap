@@ -4,7 +4,7 @@
 use crate::artifact::{DirectImport, Hash, ImportRef, Imports};
 use rustc_hash::FxHashMap;
 
-/// Modules, outside the toolchain or in it, with the import closure of some of them. Two can have one name: a module in two versions.
+/// The modules `names`, outside the toolchain or in it, with the import closure of some of them.
 pub(crate) struct ImportGraph<'a> {
     names: Vec<&'a str>,
     /// Each module's direct imports outside the toolchain, in source order, repeats included.
@@ -16,7 +16,7 @@ pub(crate) struct ImportGraph<'a> {
 }
 
 impl<'a> ImportGraph<'a> {
-    /// Those of `names`, with the direct imports `direct` outside the toolchain, for the closures of `roots`. An error is a
+    /// Those of `names`, which are distinct, with the direct imports `direct` outside the toolchain, for the closures of `roots`. An error is a
     /// module that imports itself through others.
     pub fn new(names: Vec<&'a str>, direct: Vec<Vec<usize>>, roots: impl IntoIterator<Item = usize>) -> Result<Self, usize> {
         let mut by_name: Vec<usize> = (0..names.len()).collect();
@@ -49,24 +49,13 @@ impl<'a> ImportGraph<'a> {
     }
 
     /// What module `k`, a root or below one, is over when each module `j` of its closure has the artifact `artifact(j)` (its hash, and whether
-    /// it is a stand-in's); none when one has none, or when two of the closure have one name.
+    /// it is a stand-in's); none when one has none.
     pub fn imports(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Option<Imports> {
         let closure = ones(self.below[k].as_deref().expect("a module below a root")).map(|r| {
             let j = self.by_name[r];
             artifact(j).map(|(hash, stand_in)| ImportRef { module: self.names[j], hash, stand_in })
         }).collect::<Option<Vec<_>>>()?;
-        if closure.windows(2).any(|pair| pair[0].module == pair[1].module) { return None; }
         Some(Imports::over(self.direct[k].iter().map(|&j| self.names[j]), closure.into_iter()))
-    }
-}
-
-impl ImportGraph<'_> {
-    /// Whether module `j` is in the import closure of module `k`, a root or below one.
-    pub fn is_below(&self, j: usize, k: usize) -> bool {
-        // The modules of one name are next to each other.
-        let from = self.by_name.partition_point(|&m| self.names[m] < self.names[j]);
-        let Some(r) = self.by_name[from..].iter().position(|&m| m == j).map(|at| from + at) else { return false };
-        self.below[k].as_deref().expect("a module below a root")[r / 64] >> (r % 64) & 1 != 0
     }
 }
 
@@ -184,11 +173,5 @@ mod tests {
         assert_eq!(graph.imports(1, |_| None), None);
         assert!(graph.imports(2, |_| None).is_some_and(|i| i.direct().is_empty()));
         assert_eq!(graph.imports(1, |_| Some(([1; 32], true))).map(|i| i.stand_ins()), Some(true));
-        assert!(graph.is_below(0, 1) && !graph.is_below(0, 2) && !graph.is_below(1, 1));
-        // `A` in two versions, of which `C` is over both.
-        let graph = ImportGraph::new(vec!["A", "B", "A", "C"], vec![vec![], vec![0], vec![], vec![1, 2]], [1, 3]).unwrap();
-        let artifact = |j: usize| Some(([j as u8; 32], false));
-        assert_eq!((graph.imports(1, artifact).map(|i| i.direct()[0].hash), graph.imports(3, artifact)), (Some([0; 32]), None));
-        assert!(graph.is_below(0, 1) && !graph.is_below(2, 1) && graph.is_below(0, 3) && graph.is_below(2, 3));
     }
 }
