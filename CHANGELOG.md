@@ -15,6 +15,8 @@
 - Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
+- **`IO.getRandomBytes` returns random bytes.** In all releases until now, it returned the same bytes in every call and every run where leap itself runs the code. **If you made keys, tokens or other secrets with `lean --run`, a script of the lakefile, `#eval` or a program that got a launcher (before 0.16, any program) under leap, replace them:** see [#1552](https://github.com/zksecurity/leap/issues/1552). Programs that leap compiles to native code were fine. `IO.rand` starts from a new seed in each run of a program, and still repeats where leap elaborates a file.
+- `IO.monoNanosNow` and `IO.monoMsNow` read the system's clock where leap runs the code, instead of counting from their first call, and `IO.getTID` returns the thread's id instead of 0 (#1552).
 
 ## 4.37-0.18, 4.36-0.18
 
