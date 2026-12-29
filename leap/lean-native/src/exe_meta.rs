@@ -7,7 +7,7 @@
 //! and `main`'s return type), and hashes every field into object cache keys.
 #![forbid(unsafe_code)]
 
-use crate::exe_borrow::{BorrowDeclInput, BorrowWorkerSummary, FnExcl, analyze_module_borrow};
+use crate::exe_borrow::{BorrowDeclInput, BorrowWorkerSummary, FnExcl, ParamAps, analyze_module_borrow};
 use lean_rt::images::Images;
 use lean_rt::ir::{Resolve, Ty, decode_code, decode_head};
 use lean_rt::name::to_string as name_string;
@@ -463,7 +463,7 @@ pub struct FlatBaseWorld {
     strings_off: usize,
 }
 
-const FLAT_BASE_MAGIC: &[u8; 8] = b"LEAPBW03";
+const FLAT_BASE_MAGIC: &[u8; 8] = b"LEAPBW04";
 const FLAT_BASE_HEADER: usize = 120;
 const FLAT_MOD_ENTRY: usize = 24;
 const FLAT_DECL_ENTRY: usize = 20;
@@ -763,10 +763,10 @@ impl FlatBaseWorld {
             }
             if has_fn_excl {
                 match rec.fn_excl {
-                    FnExcl::OnlyVia(0) => payload.push(0),
-                    FnExcl::OnlyVia(m) => {
+                    FnExcl::OnlyVia(p) if p.is_empty() => payload.push(0),
+                    FnExcl::OnlyVia(p) => {
                         payload.push(1);
-                        payload.extend_from_slice(&m.to_le_bytes());
+                        payload.extend_from_slice(&p.to_u64().to_le_bytes());
                     }
                     FnExcl::MayTest => unreachable!(),
                 }
@@ -1012,14 +1012,14 @@ impl FlatBaseWorld {
             let tag = self.bytes[pos];
             pos += 1;
             match tag {
-                0 => FnExcl::OnlyVia(0),
+                0 => FnExcl::FREE,
                 1 => {
                     if pos + 8 > self.strings_off {
                         return None;
                     }
                     let m = read_u64_le(&self.bytes, pos);
                     pos += 8;
-                    FnExcl::OnlyVia(m)
+                    FnExcl::OnlyVia(ParamAps::from_u64(m)?)
                 }
                 _ => return None,
             }
@@ -2670,7 +2670,7 @@ mod tests {
                     first_ext_sym: Some("c_extern_fn".into()),
                 },
             ],
-            fn_excl: vec![(fn_add.clone(), FnExcl::OnlyVia(0))],
+            fn_excl: vec![(fn_add.clone(), FnExcl::FREE)],
             closed_pap: vec![(fn_null.clone(), fn_add.clone())],
             borrow_workers: Vec::new(),
         };
@@ -2687,7 +2687,7 @@ mod tests {
                 ret: Ty::Object,
                 first_ext_sym: None,
             }],
-            fn_excl: vec![(fn_exp.clone(), FnExcl::OnlyVia(1))],
+            fn_excl: vec![(fn_exp.clone(), FnExcl::only_via_one(0, 2))],
             closed_pap: Vec::new(),
             borrow_workers: Vec::new(),
         };

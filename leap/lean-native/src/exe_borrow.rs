@@ -23,34 +23,146 @@ use lean_rt::ownership;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+/// Up to 4 `(param_idx, applied_arity)` entries (`param_idx < 64`, `1 <= applied_arity <= 16`),
+/// sorted by `param_idx`. Applying a parameter with two different argument counts, applying >4
+/// distinct closure parameters, or applying with `arity == 0 || arity > 16` falls back to
+/// `FnExcl::MayTest`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ParamAps {
+    pub len: u8,
+    pub entries: [(u8, u8); 4],
+}
+
+impl ParamAps {
+    pub const EMPTY: Self = Self {
+        len: 0,
+        entries: [(0, 0); 4],
+    };
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn slice(&self) -> &[(u8, u8)] {
+        &self.entries[..(self.len as usize).min(4)]
+    }
+
+    pub fn add(mut self, param_idx: u8, arity: u8) -> Option<Self> {
+        if param_idx >= 64 || arity == 0 || arity > 16 {
+            return None;
+        }
+        let n = (self.len as usize).min(4);
+        for i in 0..n {
+            let (p, a) = self.entries[i];
+            if p == param_idx {
+                return (a == arity).then_some(self);
+            }
+            if p > param_idx {
+                if n >= 4 {
+                    return None;
+                }
+                for j in (i..n).rev() {
+                    self.entries[j + 1] = self.entries[j];
+                }
+                self.entries[i] = (param_idx, arity);
+                self.len = (n + 1) as u8;
+                return Some(self);
+            }
+        }
+        if n >= 4 {
+            return None;
+        }
+        self.entries[n] = (param_idx, arity);
+        self.len = (n + 1) as u8;
+        Some(self)
+    }
+
+    /// Pack into a single `u64` (4 × 16-bit `(param_idx << 8) | arity` slots; `0` = `EMPTY`).
+    #[inline]
+    pub fn to_u64(self) -> u64 {
+        let mut out = 0u64;
+        for (i, &(p, a)) in self.slice().iter().enumerate() {
+            let slot = ((p as u64) << 8) | (a as u64);
+            out |= slot << (i * 16);
+        }
+        out
+    }
+
+    /// Unpack from `to_u64`, validating bounds and canonical ascending `param_idx` order.
+    pub fn from_u64(raw: u64) -> Option<Self> {
+        let mut out = Self::EMPTY;
+        let mut saw_zero = false;
+        let mut prev_p: Option<u8> = None;
+        for i in 0..4 {
+            let slot = ((raw >> (i * 16)) & 0xffff) as u16;
+            if slot == 0 {
+                saw_zero = true;
+                continue;
+            }
+            if saw_zero {
+                return None;
+            }
+            let p = (slot >> 8) as u8;
+            let a = (slot & 0xff) as u8;
+            if p >= 64 || a == 0 || a > 16 || prev_p.is_some_and(|pp| p <= pp) {
+                return None;
+            }
+            prev_p = Some(p);
+            out.entries[out.len as usize] = (p, a);
+            out.len += 1;
+        }
+        Some(out)
+    }
+}
+
 /// Whole-function exclusivity and drop-effect summary.
 ///
 /// - `MayTest`: may execute an exclusivity test (`IsShared`, `Reset`, `Reuse`, `Set*`, `Del`),
-///   call an extern outside the pure-total allowlist, invoke an unknown/partially-applied/
+///   call an extern outside the read-only allowlist, invoke an unknown/partially-applied/
 ///   overapplied closure, or have/call a declaration with `arity > 64`.
-/// - `OnlyVia(cmask)`: executes zero exclusivity tests or drop-effect observations except
-///   possibly through saturated `Ap(param_j, ...)` calls for parameter indices `j` in `cmask`.
-///   `OnlyVia(0)` guarantees the entire function and everything it calls is exclusivity-free and
-///   drop-effect-free.
+/// - `OnlyVia(paps)`: executes zero exclusivity tests or drop-effect observations except
+///   possibly through saturated `Ap(param_j, args)` calls matching `(j, args.len())` in `paps`.
+///   `FnExcl::FREE` (`OnlyVia(ParamAps::EMPTY)`) guarantees the entire function and everything
+///   it calls is exclusivity-free and drop-effect-free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FnExcl {
     #[default]
     MayTest,
-    OnlyVia(u64),
+    OnlyVia(ParamAps),
 }
 
 impl FnExcl {
+    pub const FREE: Self = Self::OnlyVia(ParamAps::EMPTY);
+
+    #[inline]
+    pub fn only_via_one(param_idx: u8, arity: u8) -> Self {
+        match ParamAps::EMPTY.add(param_idx, arity) {
+            Some(p) => Self::OnlyVia(p),
+            None => Self::MayTest,
+        }
+    }
+
     #[inline]
     pub fn join(self, other: Self) -> Self {
         match (self, other) {
             (FnExcl::MayTest, _) | (_, FnExcl::MayTest) => FnExcl::MayTest,
-            (FnExcl::OnlyVia(a), FnExcl::OnlyVia(b)) => FnExcl::OnlyVia(a | b),
+            (FnExcl::OnlyVia(mut a), FnExcl::OnlyVia(b)) => {
+                for &(p, arity) in b.slice() {
+                    match a.add(p, arity) {
+                        Some(next) => a = next,
+                        None => return FnExcl::MayTest,
+                    }
+                }
+                FnExcl::OnlyVia(a)
+            }
         }
     }
 
     #[inline]
     pub fn is_free(self) -> bool {
-        matches!(self, FnExcl::OnlyVia(0))
+        matches!(self, FnExcl::OnlyVia(p) if p.is_empty())
     }
 }
 
@@ -160,12 +272,15 @@ pub const PURE_TOTAL_C_EXTERNS: &[(&str, &str, &str)] = &[
     ("FloatArray.size", "lean_float_array_size", "reads float array m_size field"),
     ("FloatArray.uget", "lean_float_array_uget", "reads in-bounds float element"),
     ("FloatArray.fget", "lean_float_array_fget", "reads in-bounds float element"),
-    // Lean Name/Expr read-only structural comparisons & hashes.
+    // Lean Name/Expr read-only structural comparisons & hashes (in `libleancpp`; `lean_expr_eqv`,
+    // `lean_expr_equal`, `lean_name_hash`, and `lean_name_hash_ptr` can raise on deeply nested
+    // terms, so they are not strictly total on unbounded depth, but they perform no exclusivity
+    // tests, mutations, or drop-timing observations).
     ("Lean.Name.beq", "lean_name_eq", "compares Name structure only"),
-    ("Lean.Name.hash", "lean_name_hash", "reads cached Name hash"),
-    ("Lean.Name.hashPtr", "lean_name_hash_ptr", "reads cached Name hash"),
-    ("Lean.Expr.eqv", "lean_expr_eqv", "compares Expr structure only"),
-    ("Lean.Expr.equal", "lean_expr_equal", "compares Expr structure and binder info"),
+    ("Lean.Name.hash", "lean_name_hash", "reads cached Name hash (no exclusivity/drop effect)"),
+    ("Lean.Name.hashPtr", "lean_name_hash_ptr", "reads cached Name hash (no exclusivity/drop effect)"),
+    ("Lean.Expr.eqv", "lean_expr_eqv", "compares Expr structure only (no exclusivity/drop effect)"),
+    ("Lean.Expr.equal", "lean_expr_equal", "compares Expr structure and binder info (no exclusivity/drop effect)"),
     ("Lean.Expr.hash", "lean_expr_hash", "reads cached Expr hash"),
     ("Lean.Expr.data", "lean_expr_data", "reads cached Expr data word"),
     // Bool / hash index pure scalar ops.
@@ -625,19 +740,14 @@ impl CalleeTarget {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ClosureInfo {
-    /// Exclusivity condition of the target function when saturated.
-    excl: FnExcl,
-    /// Number of remaining unapplied arguments needed for exact saturation (`None` = unknown).
-    remaining_arity: Option<usize>,
-}
-
-impl ClosureInfo {
-    const UNKNOWN: Self = Self {
-        excl: FnExcl::MayTest,
-        remaining_arity: None,
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureInfo {
+    Unknown,
+    /// Directly holds caller parameter `pi` (`pi < 64`); exact applied arity is tracked in
+    /// `ParamAps` and verified against the caller's argument.
+    Param(u8),
+    /// Known `Pap` with `remaining_arity` (`1..=16`) arguments left to exact saturation.
+    KnownPap { remaining_arity: u8, excl: FnExcl },
 }
 
 /// Zero-allocation check for stock Lean's three borrowing `Array` getters, returning the array
@@ -739,12 +849,12 @@ pub fn analyze_module_borrow(
         if let Some(&li) = local_idx.get(cn) {
             cid_local.push(Some(li));
             cid_arity.push(Some(decls[li].head.params.len()));
-            cid_ext_excl.push(FnExcl::OnlyVia(0));
+            cid_ext_excl.push(FnExcl::FREE);
             let cp = local_closed_pap.get(cn).and_then(|target| {
                 let ta = lookup_arity(target)?;
                 let tl = local_idx.get(target).copied();
                 let te = if tl.is_some() {
-                    FnExcl::OnlyVia(0)
+                    FnExcl::FREE
                 } else {
                     world.fn_excl_in_closure(target, allowed_mods)
                 };
@@ -760,7 +870,7 @@ pub fn analyze_module_borrow(
                 let ta = lookup_arity(&target)?;
                 let tl = local_idx.get(&target).copied();
                 let te = if tl.is_some() {
-                    FnExcl::OnlyVia(0)
+                    FnExcl::FREE
                 } else {
                     world.fn_excl_in_closure(&target, allowed_mods)
                 };
@@ -771,7 +881,7 @@ pub fn analyze_module_borrow(
     }
 
     // Step 1: Intra-module fixed point for whole-function `FnExcl`.
-    let mut local_excl: Vec<FnExcl> = vec![FnExcl::OnlyVia(0); n];
+    let mut local_excl: Vec<FnExcl> = vec![FnExcl::FREE; n];
     let mut local_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut needs_var_ci = vec![false; n];
 
@@ -788,7 +898,7 @@ pub fn analyze_module_borrow(
             let first_sym = d.head.ext.as_ref().and_then(|v| v.first()).map(String::as_str);
             local_excl[i] = if is_pure_total_extern(d.name, d.ext_kind, first_sym, &ptys, d.head.ret)
             {
-                FnExcl::OnlyVia(0)
+                FnExcl::FREE
             } else {
                 FnExcl::MayTest
             };
@@ -842,7 +952,7 @@ pub fn analyze_module_borrow(
                     } else {
                         match cid_ext_excl[ci] {
                             FnExcl::MayTest => is_may = true,
-                            FnExcl::OnlyVia(0) => {}
+                            FnExcl::OnlyVia(p) if p.is_empty() => {}
                             FnExcl::OnlyVia(_) => has_cmask_dep = true,
                         }
                     }
@@ -876,7 +986,9 @@ pub fn analyze_module_borrow(
         .collect();
     let mut next_dirty = vec![false; n];
 
-    for _ in 0..32 {
+    // Monotone fixed point: each `local_excl[i]` can only grow `ParamAps.len` (0..=4) or
+    // transition to `MayTest` (at most 5 changes per declaration), so this always converges.
+    loop {
         let mut changed = false;
         next_dirty.fill(false);
         for (i, d) in decls.iter().enumerate() {
@@ -886,10 +998,10 @@ pub fn analyze_module_borrow(
             let Some(code) = d.code else { continue };
             let nvars = code.nvars as usize;
 
-            let mut cur = FnExcl::OnlyVia(0);
+            let mut cur = FnExcl::FREE;
             if !needs_var_ci[i] {
-                // Fast path: no `Ap` and no non-zero `OnlyVia` callee dependency — only propagate
-                // `MayTest` from local callees!
+                // Fast path: no `Ap` and no non-empty `OnlyVia` callee dependency — only propagate
+                // `MayTest` from local callees.
                 for &dep in &local_deps[i] {
                     if local_excl[dep] == FnExcl::MayTest {
                         cur = FnExcl::MayTest;
@@ -897,57 +1009,69 @@ pub fn analyze_module_borrow(
                     }
                 }
             } else {
-                let mut var_ci = vec![ClosureInfo::UNKNOWN; nvars];
+                let mut var_ci = vec![ClosureInfo::Unknown; nvars];
                 for (pi, &px) in code.params.iter().enumerate() {
                     if pi < 64 && (px as usize) < nvars {
-                        var_ci[px as usize] = ClosureInfo {
-                            excl: FnExcl::OnlyVia(1u64 << pi),
-                            remaining_arity: None,
-                        };
+                        var_ci[px as usize] = ClosureInfo::Param(pi as u8);
                     }
                 }
+
+                let check_closure_arg = |info: ClosureInfo, req_arity: u8| -> FnExcl {
+                    match info {
+                        ClosureInfo::Param(pi) => FnExcl::only_via_one(pi, req_arity),
+                        ClosureInfo::KnownPap {
+                            remaining_arity,
+                            excl,
+                        } if remaining_arity == req_arity => excl,
+                        _ => FnExcl::MayTest,
+                    }
+                };
 
                 let eval_pap_resolved = |arity: usize,
                                          target_excl: FnExcl,
                                          captured: &[Arg],
                                          var_ci: &[ClosureInfo]|
                  -> ClosureInfo {
-                    if arity > 64 || captured.len() > arity {
-                        return ClosureInfo::UNKNOWN;
+                    if arity > 64 || captured.len() >= arity {
+                        return ClosureInfo::Unknown;
                     }
                     let rem = arity - captured.len();
+                    if rem == 0 || rem > 16 {
+                        return ClosureInfo::Unknown;
+                    }
                     match target_excl {
-                        FnExcl::MayTest => ClosureInfo::UNKNOWN,
-                        FnExcl::OnlyVia(cmask) => {
-                            let mut out = FnExcl::OnlyVia(0);
-                            let mut m = cmask;
-                            while m != 0 {
-                                let cj = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                if cj < captured.len() {
-                                    if let Some(cv) = arg_var(&captured[cj]) {
+                        FnExcl::MayTest => ClosureInfo::Unknown,
+                        FnExcl::OnlyVia(paps) => {
+                            let mut out = FnExcl::FREE;
+                            for &(cj, req_arity) in paps.slice() {
+                                let cju = cj as usize;
+                                if cju < captured.len() {
+                                    if let Some(cv) = arg_var(&captured[cju]) {
                                         let cvi = cv as usize;
                                         if cvi < var_ci.len() {
-                                            out = out.join(var_ci[cvi].excl);
+                                            out = out.join(check_closure_arg(var_ci[cvi], req_arity));
+                                            if out == FnExcl::MayTest {
+                                                return ClosureInfo::Unknown;
+                                            }
                                         } else {
-                                            return ClosureInfo::UNKNOWN;
+                                            return ClosureInfo::Unknown;
                                         }
                                     } else {
-                                        return ClosureInfo::UNKNOWN;
+                                        return ClosureInfo::Unknown;
                                     }
                                 } else {
-                                    return ClosureInfo::UNKNOWN;
+                                    return ClosureInfo::Unknown;
                                 }
                             }
-                            ClosureInfo {
+                            ClosureInfo::KnownPap {
+                                remaining_arity: rem as u8,
                                 excl: out,
-                                remaining_arity: Some(rem),
                             }
                         }
                     }
                 };
 
-                loop {
+                for _ in 0..16 {
                     let mut cchg = false;
                     visit_code_instrs(code, &mut |ins| {
                         if let Instr::VDecl(y, _, expr) = ins {
@@ -965,7 +1089,7 @@ pub fn analyze_module_borrow(
                                         };
                                         eval_pap_resolved(*arity, texcl, cap, &var_ci)
                                     } else {
-                                        ClosureInfo::UNKNOWN
+                                        ClosureInfo::Unknown
                                     }
                                 }
                                 Expr::Fap(cid, args) if args.is_empty() => {
@@ -977,12 +1101,12 @@ pub fn analyze_module_borrow(
                                         };
                                         eval_pap_resolved(*ta, texcl, &[], &var_ci)
                                     } else {
-                                        ClosureInfo::UNKNOWN
+                                        ClosureInfo::Unknown
                                     }
                                 }
-                                _ => ClosureInfo::UNKNOWN,
+                                _ => ClosureInfo::Unknown,
                             };
-                            if nc.excl != FnExcl::MayTest && var_ci[yi].excl != nc.excl {
+                            if nc != ClosureInfo::Unknown && var_ci[yi] != nc {
                                 var_ci[yi] = nc;
                                 cchg = true;
                             }
@@ -1000,18 +1124,11 @@ pub fn analyze_module_borrow(
                     match ins {
                         Instr::VDecl(_, _, Expr::Ap(c, ap_args)) => {
                             let ci = *c as usize;
-                            if ci >= var_ci.len() {
+                            if ci >= var_ci.len() || ap_args.is_empty() || ap_args.len() > 16 {
                                 cur = FnExcl::MayTest;
                                 return;
                             }
-                            let info = var_ci[ci];
-                            if let Some(rem) = info.remaining_arity
-                                && rem != ap_args.len()
-                            {
-                                cur = FnExcl::MayTest;
-                                return;
-                            }
-                            cur = cur.join(info.excl);
+                            cur = cur.join(check_closure_arg(var_ci[ci], ap_args.len() as u8));
                         }
                         Instr::VDecl(_, _, Expr::Fap(cid, args)) => {
                             let ci = *cid as usize;
@@ -1021,20 +1138,20 @@ pub fn analyze_module_borrow(
                             };
                             match cexcl {
                                 FnExcl::MayTest => cur = FnExcl::MayTest,
-                                FnExcl::OnlyVia(cmask) => {
-                                    let mut m = cmask;
-                                    while m != 0 {
-                                        let cj = m.trailing_zeros() as usize;
-                                        m &= m - 1;
-                                        if let Some(Some(cv)) = args.get(cj).map(arg_var) {
+                                FnExcl::OnlyVia(paps) => {
+                                    for &(cj, req_arity) in paps.slice() {
+                                        if let Some(Some(cv)) = args.get(cj as usize).map(arg_var) {
                                             let cvi = cv as usize;
                                             if cvi < var_ci.len() {
-                                                cur = cur.join(var_ci[cvi].excl);
+                                                cur = cur.join(check_closure_arg(var_ci[cvi], req_arity));
                                             } else {
                                                 cur = FnExcl::MayTest;
                                             }
                                         } else {
                                             cur = FnExcl::MayTest;
+                                        }
+                                        if cur == FnExcl::MayTest {
+                                            break;
                                         }
                                     }
                                 }
@@ -1708,21 +1825,77 @@ fn rewrite_worker_code(
                         out_instrs.push(Instr::VDecl(*y, *ty, Expr::Fap(wid, args.clone())));
                     } else {
                         // Check if callee has a borrow worker whose newly-borrowed slots are ALL
-                        // already borrowed in this worker (so zero post-call Dec is needed).
+                        // already borrowed in this worker (`derived`, whose `Inc`/`Dec` were
+                        // stripped, or `orig_borrowed_derived`, where a matching preceding `Inc`
+                        // must be cancelled so no leaked ref remains).
+                        let mut cancel_inc_at: Vec<usize> = Vec::new();
+                        let mut inc_win_start = out_instrs.len();
                         let redirect = if let Some(ws) = lookup_worker(cn) {
-                            let all_borrowed = args.iter().enumerate().all(|(ai, a)| {
-                                if ai < 64 && (ws.add_borrow & (1u64 << ai)) != 0 {
-                                    arg_var(a).is_some_and(is_worker_borrowed)
-                                } else {
-                                    true
+                            while inc_win_start > 0
+                                && matches!(out_instrs[inc_win_start - 1], Instr::Inc(_, _, _))
+                            {
+                                inc_win_start -= 1;
+                            }
+                            let mut inc_rem: Vec<(usize, u32, u32)> = (inc_win_start..out_instrs.len())
+                                .filter_map(|pos| match out_instrs[pos] {
+                                    Instr::Inc(v, n, _) => Some((pos, v, n.max(1))),
+                                    _ => None,
+                                })
+                                .collect();
+                            let mut ok = true;
+                            for (ai, a) in args.iter().enumerate() {
+                                if ai >= 64 || (ws.add_borrow & (1u64 << ai)) == 0 {
+                                    continue;
                                 }
-                            });
-                            all_borrowed.then_some(ws)
+                                let Some(v) = arg_var(a) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if is_derived(v) {
+                                    continue;
+                                }
+                                if !is_worker_borrowed(v) {
+                                    ok = false;
+                                    break;
+                                }
+                                // `v` is derived from an originally-borrowed param: Lean emitted
+                                // an `Inc(v)` before this originally-owned slot; cancel it rather
+                                // than leaving an unconsumed reference.
+                                let mut matched = false;
+                                for entry in inc_rem.iter_mut().rev() {
+                                    if entry.1 == v && entry.2 > 0 {
+                                        entry.2 -= 1;
+                                        cancel_inc_at.push(entry.0);
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                                if !matched {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok.then_some(ws)
                         } else {
                             None
                         };
 
                         let (new_cid, eff_b) = if let Some(ws) = redirect {
+                            if !cancel_inc_at.is_empty() {
+                                for pos in cancel_inc_at {
+                                    if let Instr::Inc(_, ref mut n, _) = out_instrs[pos] {
+                                        *n = n.saturating_sub(1);
+                                        *old_rc += 1;
+                                    }
+                                }
+                                let mut idx_rm = out_instrs.len();
+                                while idx_rm > inc_win_start {
+                                    idx_rm -= 1;
+                                    if matches!(out_instrs[idx_rm], Instr::Inc(_, 0, _)) {
+                                        out_instrs.remove(idx_rm);
+                                    }
+                                }
+                            }
                             let wid = intern_worker(targets, cn.clone(), ws);
                             if cn != fname && !redirected_callees.contains(cn) {
                                 redirected_callees.push(cn.clone());
@@ -2038,6 +2211,36 @@ pub fn rewrite_caller_calls(
         jp_local_defs.push(s);
     }
 
+    // Precompute join points that purely forward their single parameter to `Term::Ret` (including
+    // chains of such join points) so a call jumping to them is treated as tail position and never
+    // receives a post-call `Dec` that would block LLVM sibling-call optimization.
+    let mut is_ret_only_jp = vec![false; code.jps.len()];
+    loop {
+        let mut changed = false;
+        for (ji, jp) in code.jps.iter().enumerate() {
+            if is_ret_only_jp[ji] || !jp.body.instrs.is_empty() || jp.params.len() != 1 {
+                continue;
+            }
+            let px = jp.params[0].x;
+            let forwards = match jp.body.term.as_ref() {
+                Term::Ret(Arg::Var(rv)) => *rv == px,
+                Term::Jmp(next_jp, args) => {
+                    is_ret_only_jp.get(*next_jp as usize).copied().unwrap_or(false)
+                        && args.len() == 1
+                        && matches!(args[0], Arg::Var(rv) if rv == px)
+                }
+                _ => false,
+            };
+            if forwards {
+                is_ret_only_jp[ji] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     let mut any_redirect = false;
 
     /// Collect `v` and all its ancestors via `Proj` and borrowing getters (`parent_of`).
@@ -2059,6 +2262,7 @@ pub fn rewrite_caller_calls(
         parent_of: &[Option<u32>],
         mutated_vars: &[bool],
         borrowed_param_derived: &[bool],
+        is_ret_only_jp: &[bool],
         jp_locals: Option<&FxHashSet<u32>>,
         dead_in: &FxHashSet<u32>,
         lookup_orig_borrow: &dyn Fn(&ExeName) -> Option<u64>,
@@ -2074,7 +2278,11 @@ pub fn rewrite_caller_calls(
         for (k, ins) in b.instrs.iter().enumerate() {
             let is_tail = k + 1 == len
                 && matches!(ins, Instr::VDecl(r, _, Expr::Fap(..))
-                    if matches!(b.term.as_ref(), Term::Ret(Arg::Var(rv)) if rv == r));
+                    if matches!(b.term.as_ref(), Term::Ret(Arg::Var(rv)) if rv == r)
+                    || matches!(b.term.as_ref(), Term::Jmp(jp, jargs)
+                        if is_ret_only_jp.get(*jp as usize).copied().unwrap_or(false)
+                        && jargs.len() == 1
+                        && matches!(jargs[0], Arg::Var(rv) if rv == *r)));
 
             if let Instr::VDecl(r, ret_ty, Expr::Fap(cid, args)) = ins
                 && let Some((cn, ws)) = match targets.get(*cid as usize) {
@@ -2250,6 +2458,7 @@ pub fn rewrite_caller_calls(
                         parent_of,
                         mutated_vars,
                         borrowed_param_derived,
+                        is_ret_only_jp,
                         jp_locals,
                         &dead_in_block,
                         lookup_orig_borrow,
@@ -2277,6 +2486,7 @@ pub fn rewrite_caller_calls(
         &parent_of,
         &mutated_vars,
         &borrowed_param_derived,
+        &is_ret_only_jp,
         None,
         &empty_dead,
         lookup_orig_borrow,
@@ -2292,6 +2502,7 @@ pub fn rewrite_caller_calls(
             &parent_of,
             &mutated_vars,
             &borrowed_param_derived,
+            &is_ret_only_jp,
             Some(&jp_local_defs[ji]),
             &empty_dead,
             lookup_orig_borrow,
@@ -2482,8 +2693,8 @@ mod tests {
                 },
             ],
             fn_excl: vec![
-                (str_eq, FnExcl::OnlyVia(0)),
-                (arr_get_b, FnExcl::OnlyVia(0)),
+                (str_eq, FnExcl::FREE),
+                (arr_get_b, FnExcl::FREE),
             ],
             closed_pap: Vec::new(),
             borrow_workers: Vec::new(),
@@ -2661,7 +2872,7 @@ mod tests {
                 ret: Ty::U8,
                 first_ext_sym: None,
             }],
-            fn_excl: vec![(callee_f.clone(), FnExcl::OnlyVia(0))],
+            fn_excl: vec![(callee_f.clone(), FnExcl::FREE)],
             closed_pap: Vec::new(),
             borrow_workers: vec![(callee_f.clone(), ws)],
         };
@@ -2840,7 +3051,7 @@ mod tests {
                 ret: Ty::U8,
                 first_ext_sym: None,
             }],
-            fn_excl: vec![(fn_s.clone(), FnExcl::OnlyVia(0))],
+            fn_excl: vec![(fn_s.clone(), FnExcl::FREE)],
             closed_pap: Vec::new(),
             borrow_workers: vec![(fn_s.clone(), ws)],
         };
@@ -2853,7 +3064,7 @@ mod tests {
 
         let allowed_s = world.build_mod_set([&mod_s]);
         assert_eq!(world.borrow_worker_in_closure(&fn_s, Some(&allowed_s)), Some(ws));
-        assert_eq!(world.fn_excl_in_closure(&fn_s, Some(&allowed_s)), FnExcl::OnlyVia(0));
+        assert_eq!(world.fn_excl_in_closure(&fn_s, Some(&allowed_s)), FnExcl::FREE);
         assert_eq!(world.orig_borrow_in_closure(&fn_s, Some(&allowed_s)), Some(0));
     }
 
@@ -3018,13 +3229,388 @@ mod tests {
         assert!(!analysis.worker_bodies.contains_key(&f_wide));
         assert_eq!(
             analysis.fn_excl.iter().find(|(n, _)| n == &f_ap_closure).map(|(_, e)| *e),
-            Some(FnExcl::OnlyVia(0b01))
+            Some(FnExcl::only_via_one(0, 1))
         );
         assert_eq!(
             analysis.fn_excl.iter().find(|(n, _)| n == &f_pap_cap).map(|(_, e)| *e),
-            Some(FnExcl::OnlyVia(0))
+            Some(FnExcl::FREE)
         );
         assert!(analysis.fn_excl.iter().all(|(n, _)| n != &f_over));
         assert!(analysis.fn_excl.iter().all(|(n, _)| n != &f_part));
+    }
+
+    #[test]
+    fn fn_excl_40_deep_reverse_chain_converges_to_may_test() {
+        // 40 functions listed callers-first (`f0 -> f1 -> ... -> f39`) with a `Reset` in `f39`:
+        // fixed point must run until convergence so every function in the chain becomes `MayTest`.
+        let n = 40usize;
+        let names: Vec<ExeName> = (0..n)
+            .map(|i| ExeName::from_strs(&["Test", &format!("chain{i}")]))
+            .collect();
+        let heads: Vec<DeclHead> = (0..n)
+            .map(|i| {
+                mk_head(
+                    &format!("Test.chain{i}"),
+                    vec![(1, Ty::Object, false)],
+                    Ty::Object,
+                    None,
+                )
+            })
+            .collect();
+        let codes: Vec<Code> = (0..n)
+            .map(|i| {
+                if i + 1 < n {
+                    Code {
+                        params: vec![1],
+                        nvars: 3,
+                        jps: Vec::new(),
+                        body: Block {
+                            instrs: vec![Instr::VDecl(
+                                2,
+                                Ty::Object,
+                                Expr::Fap((i + 1) as u32, vec![Arg::Var(1)]),
+                            )],
+                            term: Box::new(Term::Ret(Arg::Var(2))),
+                        },
+                    }
+                } else {
+                    Code {
+                        params: vec![1],
+                        nvars: 3,
+                        jps: Vec::new(),
+                        body: Block {
+                            instrs: vec![
+                                Instr::VDecl(2, Ty::Object, Expr::Reset(1, 1)),
+                                Instr::Del(2),
+                            ],
+                            term: Box::new(Term::Ret(Arg::Erased)),
+                        },
+                    }
+                }
+            })
+            .collect();
+        let inputs: Vec<BorrowDeclInput<'_>> = (0..n)
+            .map(|i| BorrowDeclInput {
+                name: &names[i],
+                head: &heads[i],
+                code: Some(&codes[i]),
+                ext_kind: None,
+            })
+            .collect();
+        let world = ExeWorld::default();
+        let analysis = analyze_module_borrow(&inputs, &names, &world, None, false);
+        assert!(
+            analysis.fn_excl.is_empty(),
+            "all 40 callers in reverse-ordered chain must converge to MayTest, got {:?}",
+            analysis.fn_excl
+        );
+        assert!(analysis.workers.is_empty());
+    }
+
+    #[test]
+    fn worker_redirect_with_orig_borrowed_proj_keeps_worker_and_cancels_inc() {
+        // `f (x : @& T) (y : T)` projects `x1 = Proj(0, x)`, `y1 = Proj(0, y)`, emits `Inc(x1)`
+        // and `Inc(y1)`, drops `y`, and calls `g(x1, y1)` where `g` has a `@b_0_3` worker.
+        // `f` must keep its worker (`orig=0b01, add=0b10`), redirect `g` to `@b_0_3_g`, cancel
+        // `Inc(x1)`, and pass `ownership::check_with_budget == Ok(true)`.
+        let mut world = ExeWorld::default();
+        let str_eq = ExeName::from_strs(&["String", "decEq"]);
+        let g_name = ExeName::from_strs(&["Dep", "g"]);
+        let f_name = ExeName::from_strs(&["Test", "f"]);
+        let dep_delta = ModuleWorldDelta {
+            module_name: ExeName::from_strs(&["Dep"]),
+            pkg: None,
+            is_module: true,
+            decl_export: Vec::new(),
+            extern_attrs: Vec::new(),
+            ir_decls: vec![
+                IrDeclSummary {
+                    name: str_eq.clone(),
+                    params: vec![Ty::Object, Ty::Object],
+                    orig_borrow: 0b11,
+                    ret: Ty::U8,
+                    first_ext_sym: Some("lean_string_dec_eq".into()),
+                },
+                IrDeclSummary {
+                    name: g_name.clone(),
+                    params: vec![Ty::Object, Ty::Object],
+                    orig_borrow: 0,
+                    ret: Ty::U8,
+                    first_ext_sym: None,
+                },
+            ],
+            fn_excl: vec![
+                (str_eq.clone(), FnExcl::FREE),
+                (g_name.clone(), FnExcl::FREE),
+            ],
+            closed_pap: Vec::new(),
+            borrow_workers: vec![(
+                g_name.clone(),
+                BorrowWorkerSummary {
+                    orig_borrow: 0,
+                    add_borrow: 0b11,
+                },
+            )],
+        };
+        world.apply_delta(&dep_delta, false);
+
+        let h_f = mk_head(
+            "Test.f",
+            vec![(1, Ty::Object, true), (2, Ty::Object, false)],
+            Ty::U8,
+            None,
+        );
+        let c_f = Code {
+            params: vec![1, 2],
+            nvars: 6,
+            jps: Vec::new(),
+            body: Block {
+                instrs: vec![
+                    Instr::VDecl(3, Ty::Object, Expr::Proj(0, 1)),
+                    Instr::VDecl(4, Ty::Object, Expr::Proj(0, 2)),
+                    Instr::Inc(3, 1, true),
+                    Instr::Inc(4, 1, true),
+                    Instr::Dec(2, 1, false),
+                    Instr::VDecl(5, Ty::U8, Expr::Fap(0, vec![Arg::Var(3), Arg::Var(4)])),
+                ],
+                term: Box::new(Term::Ret(Arg::Var(5))),
+            },
+        };
+        let callees = vec![g_name.clone()];
+        let analysis = analyze_module_borrow(
+            &[BorrowDeclInput {
+                name: &f_name,
+                head: &h_f,
+                code: Some(&c_f),
+                ext_kind: None,
+            }],
+            &callees,
+            &world,
+            None,
+            false,
+        );
+        let (ws, body, targets) = analysis
+            .worker_bodies
+            .get(&f_name)
+            .expect("f must keep its borrow worker");
+        assert_eq!(ws.orig_borrow, 0b01);
+        assert_eq!(ws.add_borrow, 0b10);
+        // `Inc(3)` was cancelled and `g` was redirected to `@b_0_3_g`.
+        assert!(
+            !body.body.instrs.iter().any(|ins| matches!(ins, Instr::Inc(3, _, _))),
+            "expected Inc on orig-borrowed projection to be cancelled, got {:?}",
+            body.body.instrs
+        );
+        assert!(targets.iter().any(|t| matches!(t, CalleeTarget::BorrowWorker(n, _) if n == &g_name)));
+    }
+
+    #[test]
+    fn fn_excl_rejects_cross_call_overapplication_of_closure_param() {
+        // `applyTwo(p, a, b)` applies `Ap(p, [a, b])` -> `OnlyVia([(0, 2)])`.
+        // `arityOne(x)` is FREE with arity 1; `arityTwo(x, y)` is FREE with arity 2.
+        // Passing `Pap(arityOne, [])` to `applyTwo` over-applies (remaining_arity 1 != 2) -> MayTest!
+        // Passing `Pap(arityTwo, [])` to `applyTwo` saturates exactly (remaining_arity 2 == 2) -> FREE!
+        let mut world = ExeWorld::default();
+        let str_eq = ExeName::from_strs(&["String", "decEq"]);
+        world.apply_delta(
+            &ModuleWorldDelta {
+                module_name: ExeName::from_strs(&["Init"]),
+                pkg: None,
+                is_module: true,
+                decl_export: Vec::new(),
+                extern_attrs: Vec::new(),
+                ir_decls: vec![IrDeclSummary {
+                    name: str_eq.clone(),
+                    params: vec![Ty::Object, Ty::Object],
+                    orig_borrow: 0b11,
+                    ret: Ty::U8,
+                    first_ext_sym: Some("lean_string_dec_eq".into()),
+                }],
+                fn_excl: vec![(str_eq.clone(), FnExcl::FREE)],
+                closed_pap: Vec::new(),
+                borrow_workers: Vec::new(),
+            },
+            true,
+        );
+
+        let f_ar1 = ExeName::from_strs(&["Test", "arityOne"]);
+        let f_ar2 = ExeName::from_strs(&["Test", "arityTwo"]);
+        let f_ap2 = ExeName::from_strs(&["Test", "applyTwo"]);
+        let f_bad = ExeName::from_strs(&["Test", "callerOverApply"]);
+        let f_good = ExeName::from_strs(&["Test", "callerExact"]);
+        let callees = vec![str_eq.clone(), f_ar1.clone(), f_ar2.clone(), f_ap2.clone()];
+
+        let h_ar1 = mk_head("Test.arityOne", vec![(1, Ty::Object, false)], Ty::Object, None);
+        let c_ar1 = Code {
+            params: vec![1],
+            nvars: 2,
+            jps: Vec::new(),
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Ret(Arg::Var(1))),
+            },
+        };
+        let h_ar2 = mk_head(
+            "Test.arityTwo",
+            vec![(1, Ty::Object, false), (2, Ty::Object, false)],
+            Ty::U8,
+            None,
+        );
+        let c_ar2 = Code {
+            params: vec![1, 2],
+            nvars: 4,
+            jps: Vec::new(),
+            body: Block {
+                instrs: vec![
+                    Instr::VDecl(3, Ty::U8, Expr::Fap(0, vec![Arg::Var(1), Arg::Var(2)])),
+                    Instr::Dec(1, 1, false),
+                    Instr::Dec(2, 1, false),
+                ],
+                term: Box::new(Term::Ret(Arg::Var(3))),
+            },
+        };
+        let h_ap2 = mk_head(
+            "Test.applyTwo",
+            vec![
+                (1, Ty::Object, false),
+                (2, Ty::Object, false),
+                (3, Ty::Object, false),
+            ],
+            Ty::Object,
+            None,
+        );
+        let c_ap2 = Code {
+            params: vec![1, 2, 3],
+            nvars: 5,
+            jps: Vec::new(),
+            body: Block {
+                instrs: vec![Instr::VDecl(
+                    4,
+                    Ty::Object,
+                    Expr::Ap(1, vec![Arg::Var(2), Arg::Var(3)]),
+                )],
+                term: Box::new(Term::Ret(Arg::Var(4))),
+            },
+        };
+        let h_bad = mk_head(
+            "Test.callerOverApply",
+            vec![(1, Ty::Object, false), (2, Ty::Object, false)],
+            Ty::Object,
+            None,
+        );
+        let c_bad = Code {
+            params: vec![1, 2],
+            nvars: 5,
+            jps: Vec::new(),
+            body: Block {
+                instrs: vec![
+                    Instr::VDecl(3, Ty::Object, Expr::Pap(1, Vec::new())),
+                    Instr::VDecl(
+                        4,
+                        Ty::Object,
+                        Expr::Fap(3, vec![Arg::Var(3), Arg::Var(1), Arg::Var(2)]),
+                    ),
+                ],
+                term: Box::new(Term::Ret(Arg::Var(4))),
+            },
+        };
+        let h_good = mk_head(
+            "Test.callerExact",
+            vec![(1, Ty::Object, false), (2, Ty::Object, false)],
+            Ty::Object,
+            None,
+        );
+        let c_good = Code {
+            params: vec![1, 2],
+            nvars: 5,
+            jps: Vec::new(),
+            body: Block {
+                instrs: vec![
+                    Instr::VDecl(3, Ty::Object, Expr::Pap(2, Vec::new())),
+                    Instr::VDecl(
+                        4,
+                        Ty::Object,
+                        Expr::Fap(3, vec![Arg::Var(3), Arg::Var(1), Arg::Var(2)]),
+                    ),
+                ],
+                term: Box::new(Term::Ret(Arg::Var(4))),
+            },
+        };
+
+        let analysis = analyze_module_borrow(
+            &[
+                BorrowDeclInput { name: &f_ar1, head: &h_ar1, code: Some(&c_ar1), ext_kind: None },
+                BorrowDeclInput { name: &f_ar2, head: &h_ar2, code: Some(&c_ar2), ext_kind: None },
+                BorrowDeclInput { name: &f_ap2, head: &h_ap2, code: Some(&c_ap2), ext_kind: None },
+                BorrowDeclInput { name: &f_bad, head: &h_bad, code: Some(&c_bad), ext_kind: None },
+                BorrowDeclInput { name: &f_good, head: &h_good, code: Some(&c_good), ext_kind: None },
+            ],
+            &callees,
+            &world,
+            None,
+            false,
+        );
+        assert_eq!(
+            analysis.fn_excl.iter().find(|(n, _)| n == &f_ap2).map(|(_, e)| *e),
+            Some(FnExcl::only_via_one(0, 2))
+        );
+        assert!(
+            analysis.fn_excl.iter().all(|(n, _)| n != &f_bad),
+            "over-applied closure across Fap must be MayTest"
+        );
+        assert_eq!(
+            analysis.fn_excl.iter().find(|(n, _)| n == &f_good).map(|(_, e)| *e),
+            Some(FnExcl::FREE)
+        );
+    }
+
+    #[test]
+    fn caller_redirect_treats_ret_forwarding_jp_as_tail_position() {
+        // `caller(x)` calls `r = f(x); jmp jp0(r)` where `jp0(v) = ret v`.
+        // Because `x` has no preceding `Inc`, redirecting `f` to `@b` would require a post-call
+        // `Dec(x)` before `jmp jp0(r)`, breaking sibling-call optimization; it must decline.
+        let callee_f = ExeName::from_strs(&["Dep", "f"]);
+        let ws = BorrowWorkerSummary {
+            orig_borrow: 0,
+            add_borrow: 1,
+        };
+        let params = vec![Param {
+            x: 1,
+            ty: Ty::Object,
+            borrow: false,
+        }];
+        let code = Code {
+            params: vec![1],
+            nvars: 4,
+            jps: vec![lean_rt::ir::JoinPoint {
+                params: vec![Param {
+                    x: 3,
+                    ty: Ty::U8,
+                    borrow: false,
+                }],
+                body: Block {
+                    instrs: Vec::new(),
+                    term: Box::new(Term::Ret(Arg::Var(3))),
+                },
+            }],
+            body: Block {
+                instrs: vec![Instr::VDecl(2, Ty::U8, Expr::Fap(0, vec![Arg::Var(1)]))],
+                term: Box::new(Term::Jmp(0, vec![Arg::Var(2)])),
+            },
+        };
+        let targets = vec![CalleeTarget::Normal(callee_f.clone())];
+        let res = rewrite_caller_calls(
+            &params,
+            &code,
+            &targets,
+            None,
+            &|n| (n == &callee_f).then(|| (vec![Ty::Object], Ty::U8)),
+            &|n| (n == &callee_f).then_some(0),
+            &|n| (n == &callee_f).then_some(ws),
+        );
+        assert!(
+            res.is_none(),
+            "must not insert post-call Dec before a return-forwarding join point"
+        );
     }
 }

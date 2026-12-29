@@ -156,7 +156,7 @@ pub(super) fn load_base_world(
 
     let cache_dir = crate::elab::lean_meta::cache_dir();
     let cache_path = cache_dir.join(format!(
-        "exe-world-base-v3-{}-{}.bin",
+        "exe-world-base-v4-{}-{}.bin",
         env!("LEAP_BUILD_ID"),
         hex(&eff_base_key)
     ));
@@ -294,7 +294,7 @@ pub(super) fn load_base_world(
     Ok(ExeWorld::with_base(flat))
 }
 
-const CACHED_DELTA_VERSION: u32 = 4;
+const CACHED_DELTA_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CachedModuleDelta {
