@@ -1496,6 +1496,60 @@ fn lean_runs_no_job_before_its_imports_are_there() {
     }
 }
 
+/// What a target needs first is built with it when that is Lean code of the workspace too: a library's modules and an executable, also
+/// what the library of an imported module needs. After an edit, the same modules are built again as with Lake (#1531).
+#[test]
+fn targets_build_the_lean_code_that_they_need() {
+    use std::fs;
+    let fixture = Project::temporary("lean-needs");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let toml = "name = \"p\"\n[[input_file]]\nname = \"data\"\npath = \"data.txt\"\n[[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"Extra\"\n\
+        [[lean_lib]]\nname = \"Mid\"\nneeds = [\"Extra\"]\n[[lean_exe]]\nname = \"tool\"\nroot = \"Tool\"\n\
+        [[lean_exe]]\nname = \"app\"\nroot = \"App\"\nneeds = [\"Lib\", \"tool\", \"data\"]\n";
+    let lean = "import Lake\nopen Lake DSL\npackage p\ninput_file data where\n  path := \"data.txt\"\nlean_lib Lib\nlean_lib Extra\n\
+        lean_lib Mid where\n  needs := #[Extra]\nlean_exe tool where\n  root := `Tool\n\
+        lean_exe app where\n  root := `App\n  needs := #[Lib, tool, data]\n";
+    let modules = ["Lib.A", "Lib.B", "Lib", "Extra", "Mid", "Tool", "App"];
+    for (config, text) in [("lakefile.toml", toml), ("lakefile.lean", lean)] {
+        let build = |bin: &std::path::Path| {
+            let dir = root.join(format!("{}-{config}", bin.file_name().unwrap().to_str().unwrap()));
+            let write = |path: &str, text: &str| {
+                let path = dir.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            };
+            for (path, source) in [
+                ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), (config, text), ("data.txt", "one\n"),
+                ("Lib/A.lean", "def a := 1\n"), ("Lib/B.lean", "import Lib.A\ndef b := a\n"), ("Lib.lean", "import Lib.B\n"), ("Extra.lean", "def e := 1\n"),
+                ("Mid.lean", "def m := \"app\"\n"), ("Tool.lean", "import Lib.A\ndef main : IO Unit := IO.println a\n"),
+                ("App.lean", "import Mid\ndef main : IO Unit := IO.println m\n"),
+            ] { write(path, source); }
+            let mut steps = Vec::new();
+            for (step, path, source) in [
+                ("cold", "Mid.lean", "def m := \"app\"\n"), ("nothing", "Mid.lean", "def m := \"app\"\n"),
+                ("a module of a needed library", "Lib/B.lean", "import Lib.A\ndef b := a + 1\n"), ("a needed program", "Tool.lean", "def main : IO Unit := IO.println 2\n"),
+                ("what an imported library needs", "Extra.lean", "def e := 2\n"), ("a needed file", "data.txt", "two\n"),
+            ] {
+                write(path, source);
+                let mut command = Command::new(bin);
+                command.args(["build", "app"]).current_dir(&dir).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false")
+                    .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAP_BUILD_CACHE");
+                let out = run_fixture_command(&mut command);
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                assert!(out.status.success(), "{config}, {step}, {}:\n{text}", bin.display());
+                let mut built: Vec<&str> = modules.into_iter().filter(|m| text.lines().any(|l| l.split_once("Built ").is_some_and(|(_, l)| l.split(' ').next() == Some(*m)))).collect();
+                built.sort_unstable();
+                let programs = ["app", "tool"].map(|name| String::from_utf8(Command::new(dir.join(".lake/build/bin").join(name)).output().unwrap().stdout).unwrap());
+                steps.push(format!("{step}: {built:?} {programs:?}"));
+            }
+            steps
+        };
+        assert_eq!(build(&leap), build(&stock), "{config}");
+    }
+}
+
 /// `lake env lean [--run] FILE` runs no job of a built project, whoever built it, though a library there needs a target and links C
 /// code: leap runs that code as it was linked last, and where it never linked it, calling it is an error, as with stock's `lean`.
 #[test]

@@ -1844,6 +1844,8 @@ pub struct WorkspaceMeta {
     #[serde(default)]
     pub custom_targets: Vec<CustomTarget>,
     #[serde(default)]
+    pub needs: Vec<NeedsMeta>,
+    #[serde(default)]
     pub elab_only_targets: Vec<String>,
     #[serde(default)]
     pub root_lean_options: Option<Box<RawValue>>,
@@ -1876,6 +1878,8 @@ pub struct WorkspaceCatalog {
     pub libs: Vec<LibMeta>,
     pub exes: Vec<ExeMeta>,
     pub packages: Vec<PkgMeta>,
+    #[serde(default)]
+    pub needs: Vec<NeedsMeta>,
     pub env: Vec<(String, Option<String>)>,
     #[serde(default)]
     pub root_lean_options: Option<Box<RawValue>>,
@@ -1899,6 +1903,7 @@ impl WorkspaceMeta {
             libs: self.libs.clone(),
             exes: self.exes.clone(),
             packages: self.packages.clone(),
+            needs: self.needs.clone(),
             env: self.env.clone(),
             root_lean_options: self.root_lean_options.clone(),
             root_lean_args: self.root_lean_args.clone(),
@@ -1971,6 +1976,18 @@ pub struct SeedModuleMeta {
     /// something besides its modules ([`NativeKey::inputs`]).
     pub exe_inputs: bool,
     pub native: Option<NativeCompileSpec>,
+}
+
+/// The Lean code of the workspace that a library needs first (`needs`, `extraDepTargets`, its package's), or an executable, as the
+/// library that its root is of.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct NeedsMeta {
+    pub package: String,
+    pub library: String,
+    /// The needed libraries' modules and the roots of the needed executables.
+    pub modules: Vec<String>,
+    /// The needed executables, each with its package.
+    pub exes: Vec<(String, String)>,
 }
 
 /// A plugin of a library.
@@ -2543,7 +2560,7 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
 }
 
 fn resolve_from_meta_with_kept(
-    meta: WorkspaceMeta,
+    mut meta: WorkspaceMeta,
     kept_path: &Path,
     cwd: &Path,
     pre_kept: Option<(i64, Vec<String>, PathBuf, super::plan_cache::CapturedRead, super::plan_cache::Kind)>,
@@ -2551,6 +2568,15 @@ fn resolve_from_meta_with_kept(
 ) -> Result<(Plan, ScannedHeaders), String> {
     use rustc_hash::{FxHashMap, FxHashSet};
 
+    // The root of a needed executable is a module of no library, as that of a target is.
+    for (package, name) in meta.needs.iter().flat_map(|n| &n.exes) {
+        if let Some(exe) = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name)
+            && !meta.seed_modules.iter().any(|s| s.name == exe.root.name)
+        {
+            meta.seed_modules.push(exe.root.clone());
+        }
+    }
+    let needs: FxHashMap<(&str, &str), &NeedsMeta> = meta.needs.iter().map(|n| ((n.package.as_str(), n.library.as_str()), n)).collect();
     let seed_idx: FxHashMap<&str, usize> = meta.seed_modules.iter().enumerate()
         .map(|(i, s)| (s.name.as_str(), i))
         .collect();
@@ -2696,6 +2722,15 @@ fn resolve_from_meta_with_kept(
                     None => find_ws_lib(&name).map_or(&[][..], |i| &meta.libs[i].plugins),
                 };
                 let plugins: Vec<&String> = plugins.iter().filter_map(|p| plugin_module(p, &meta, cwd, &seed_idx, &mut find_ws_lib).ok()).collect();
+                let owner = match seed_idx.get(name.as_str()) {
+                    Some(&i) => Some((meta.seed_modules[i].pkg_base_name.as_str(), meta.seed_modules[i].lib_name.as_str())),
+                    None => find_ws_lib(&name).map(|i| (meta.libs[i].pkg_base_name.as_str(), meta.libs[i].name.as_str())),
+                };
+                for module in owner.and_then(|o| needs.get(&o)).map_or(&[][..], |n| &n.modules) {
+                    if let Some(mref) = seed_idx.get(module.as_str()).map(|&i| ModRef::Seed(i)).or_else(|| find_ws_lib(module).map(ModRef::Lib)) {
+                        enqueue(module.clone(), file_of(module, mref), &mut discovered, &mut frontier);
+                    }
+                }
                 for module in imports.iter().map(|i| &i.module).chain(plugins) {
                     if !discovered.contains(module)
                         && let Some(lib_i) = find_ws_lib(module)
@@ -2954,6 +2989,40 @@ fn resolve_from_meta_with_kept(
         }
     }
 
+    // What the planned modules' libraries need first, and what the modules of that need.
+    let mut needed: Vec<&NeedsMeta> = Vec::new();
+    let mut looked_at = 0;
+    while looked_at < rows.len() {
+        let name = rows[looked_at].name.clone();
+        looked_at += 1;
+        let owner = match seed_idx.get(name.as_str()) {
+            Some(&i) => (meta.seed_modules[i].pkg_base_name.as_str(), meta.seed_modules[i].lib_name.as_str()),
+            None => {
+                let i = find_ws_lib(&name).expect("a planned module's library");
+                (meta.libs[i].pkg_base_name.as_str(), meta.libs[i].name.as_str())
+            }
+        };
+        let Some(&n) = needs.get(&owner) else { continue };
+        if needed.iter().any(|m| std::ptr::eq(*m, n)) { continue; }
+        needed.push(n);
+        for module in &n.modules {
+            visiting.clear();
+            visit(module, true, &meta, &parsed_libs, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives)?;
+        }
+    }
+    let mut needed_exes: Vec<Target> = Vec::new();
+    for (package, name) in needed.iter().flat_map(|n| &n.exes) {
+        let exe = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name).expect("a needed executable of the workspace");
+        let root = &exe.root.name;
+        if meta.targets.iter().chain(&needed_exes).any(|t| t.exe.as_ref().is_some_and(|e| e.root == *root)) { continue; }
+        needed_exes.push(Target {
+            target: name.clone(), modules: vec![root.clone()],
+            exe: Some(Exe { root: root.clone(), file: exe.file.clone(), link: exe.link.clone() }),
+        });
+    }
+    let needed_modules: FxHashSet<&str> = needed.iter().flat_map(|n| &n.modules).map(String::as_str).collect();
+    let elab_only_targets = meta.elab_only_targets.iter().filter(|m| !needed_modules.contains(m.as_str())).cloned().collect();
+
     // Group planned modules whose library has native inputs (`hasNatives`).
     let standalone_by_pkg: FxHashMap<&str, StandaloneNativePkg> = meta
         .packages
@@ -2981,14 +3050,14 @@ fn resolve_from_meta_with_kept(
     let plan = Plan {
         package_of: Default::default(),
         root: meta.root,
-        targets: meta.targets,
+        targets: meta.targets.into_iter().chain(needed_exes).collect(),
         modules: rows,
         env: meta.env,
         natives,
         leap_only: false,
         olean_only: false,
         custom_targets: meta.custom_targets,
-        elab_only_targets: meta.elab_only_targets,
+        elab_only_targets,
         native_files: None,
         root_lean_options: meta.root_lean_options.filter(|o| o.get() != "[]"),
         root_lean_args: meta.root_lean_args,
@@ -3555,6 +3624,7 @@ pub fn resolve_targets_from_catalog(
         libs: catalog.libs.clone(),
         exes: catalog.exes.clone(),
         packages: catalog.packages.clone(),
+        needs: catalog.needs.clone(),
         env: catalog.env.clone(),
         custom_targets: Vec::new(),
         root_lean_options: catalog.root_lean_options.clone(),
