@@ -297,6 +297,9 @@ pub struct ReferenceIndex {
     stock: FxHashMap<String, PathBuf>,
     /// Counts the changes of those files. One can make stock's build the last one of a module, or leap's again.
     stock_epoch: u64,
+    /// The `.ilean` files that the client has told of, each with the epoch since then: a scan of the directories that began before has an
+    /// earlier state of them.
+    notified: FxHashMap<PathBuf, u64>,
     /// Whether the initial background `.ilean` scan has completed.
     ileans_loaded: bool,
     /// Workspace modules learned from Lake `Plan`s, keyed by module name.
@@ -307,6 +310,8 @@ pub struct ReferenceIndex {
     src_search_paths: Vec<PathBuf>,
     /// Search directories holding `.ilean` files (for `workspace/didChangeWatchedFiles`).
     ilean_dirs: Vec<PathBuf>,
+    /// Those of them that were not there when they were last read: stock makes one with its first build.
+    absent_ilean_dirs: FxHashSet<PathBuf>,
     /// leap's builds of the projects, whose modules' references are in their artifacts.
     builds: Vec<Build>,
     /// Latest finalized document version per open URI (for `$/lean/waitForILeans`).
@@ -346,20 +351,21 @@ impl ReferenceIndex {
         }
     }
 
-    /// Record `.ilean` search directories, returning any newly added canonical directories.
+    /// Record `.ilean` search directories, and give those of them that the index has yet to read: new ones, and ones that were not there before.
     pub fn add_ilean_dirs(&mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-        let mut added = Vec::new();
+        let mut unread = Vec::new();
         for p in dirs {
-            if p.as_os_str().is_empty() {
-                continue;
-            }
-            let canon = p.canonicalize().unwrap_or(p);
-            if !self.ilean_dirs.contains(&canon) {
-                self.ilean_dirs.push(canon.clone());
-                added.push(canon);
+            if p.as_os_str().is_empty() { continue; }
+            let dir = normalize_ilean_path(&p);
+            let is_new = !self.ilean_dirs.contains(&dir);
+            if is_new { self.ilean_dirs.push(dir.clone()); }
+            if !dir.is_dir() {
+                self.absent_ilean_dirs.insert(dir);
+            } else if self.absent_ilean_dirs.remove(&dir) || is_new {
+                unread.push(dir);
             }
         }
-        added
+        unread
     }
 
     /// Whether `path` lies inside one of the known `.ilean` search directories (matching stock's
@@ -369,16 +375,26 @@ impl ReferenceIndex {
         self.ilean_dirs.iter().any(|dir| norm.starts_with(dir))
     }
 
-    /// The `.ilean` file `path` is gone.
-    pub fn remove_ilean_by_path(&mut self, path: &Path) {
+    /// The `.ilean` file `path` has the references `now`, or is gone or not to be read.
+    pub fn ilean_changed(&mut self, path: &Path, now: Option<IleanModule>) {
         let norm = normalize_ilean_path(path);
         self.stock.retain(|_, p| *p != norm);
         self.ileans.retain(|_, m| m.path != norm);
-        self.stock_epoch += 1;
+        self.add_ileans(now.into_iter().collect());
+        self.notified.insert(norm, self.stock_epoch);
+    }
+
+    /// What a scan of the directories begins with, which gives it back with what it has read ([`ReferenceIndex::add_scanned`]).
+    pub fn begin_scan(&self) -> u64 { self.stock_epoch }
+
+    /// Take the modules of a scan that began at the epoch `began`, but those of files that have changed since.
+    pub fn add_scanned(&mut self, began: u64, mut modules: Vec<IleanModule>) {
+        modules.retain(|m| self.notified.get(&m.path).is_none_or(|told| *told <= began));
+        self.add_ileans(modules);
     }
 
     /// Know of stock's builds of `modules`, and take the references of those of which it is the last build.
-    pub fn add_ileans(&mut self, modules: Vec<IleanModule>) {
+    fn add_ileans(&mut self, modules: Vec<IleanModule>) {
         for m in &modules { self.stock.insert(m.module.clone(), m.path.clone()); }
         self.stock_epoch += 1;
         self.insert(modules.into_iter().filter(|m| !self.builds.iter().any(|b| b.modules.contains_key(&m.module))).collect());
@@ -2200,15 +2216,11 @@ fn deserialize_ilean_refs<'de, D: serde::Deserializer<'de>>(
 /// Canonicalize an `.ilean` path even when the file has just been deleted (by canonicalizing its
 /// parent directory and reattaching the file name).
 pub fn normalize_ilean_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = parent.canonicalize()
-    {
-        return canon_parent.join(name);
-    }
-    path.to_path_buf()
+    // As much of it as is there.
+    path.ancestors().find_map(|dir| Some((dir, dir.canonicalize().ok()?))).map_or_else(|| path.to_path_buf(), |(dir, canon)| {
+        let rest = path.strip_prefix(dir).expect("an ancestor");
+        if rest.as_os_str().is_empty() { canon } else { canon.join(rest) }
+    })
 }
 
 /// Parse a Lean 4.37 `.ilean` v6 file into an [`IleanModule`], ignoring local `fvar` entries
@@ -2253,6 +2265,7 @@ fn parse_ilean_bytes(bytes: &[u8]) -> Option<IleanModule> {
 /// `Plan`'s augmented environment (`Workspace.augmentedEnvVars`), covering path dependencies and
 /// custom build/package directories.
 pub fn collect_ilean_and_src_dirs_from_env(
+    workspace_dir: &Path,
     env: &[(String, Option<String>)],
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut ilean_dirs = Vec::new();
@@ -2260,13 +2273,9 @@ pub fn collect_ilean_and_src_dirs_from_env(
     for (k, v) in env {
         let Some(val) = v.as_deref() else { continue };
         if k == "LEAN_PATH" {
-            for p in std::env::split_paths(val) {
-                if p.is_dir() {
-                    let canon = p.canonicalize().unwrap_or(p);
-                    if !ilean_dirs.contains(&canon) {
-                        ilean_dirs.push(canon);
-                    }
-                }
+            for p in std::env::split_paths(val).filter(|p| !p.as_os_str().is_empty()) {
+                let dir = normalize_ilean_path(&workspace_dir.join(p));
+                if !ilean_dirs.contains(&dir) { ilean_dirs.push(dir); }
             }
         } else if k == "LEAN_SRC_PATH" {
             for p in std::env::split_paths(val) {
@@ -2295,16 +2304,15 @@ fn collect_ilean_files_in(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Search directories holding `.ilean` files for `workspace_dir` (workspace build, Lake packages,
-/// `LEAN_PATH`, and toolchain `lib/lean`), plus matching source roots for URI resolution.
+/// `LEAN_PATH`, and toolchain `lib/lean`), plus matching source roots for URI resolution. One for `.ilean` files is given also when it
+/// is not there: stock makes it with its first build.
 pub fn collect_ilean_and_src_dirs(workspace_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut ilean_dirs = Vec::new();
     let mut seen_ilean: FxHashSet<PathBuf> = FxHashSet::default();
     let mut push_ilean = |p: PathBuf| {
-        if p.is_dir() {
-            let canon = p.canonicalize().unwrap_or(p);
-            if seen_ilean.insert(canon.clone()) {
-                ilean_dirs.push(canon);
-            }
+        let dir = normalize_ilean_path(&std::path::absolute(&p).unwrap_or(p));
+        if seen_ilean.insert(dir.clone()) {
+            ilean_dirs.push(dir);
         }
     };
 
@@ -2334,7 +2342,7 @@ pub fn collect_ilean_and_src_dirs(workspace_dir: &Path) -> (Vec<PathBuf>, Vec<Pa
         }
     }
     if let Ok(lean_path) = std::env::var("LEAN_PATH") {
-        for p in std::env::split_paths(&lean_path) {
+        for p in std::env::split_paths(&lean_path).filter(|p| !p.as_os_str().is_empty()) {
             push_ilean(p);
         }
     }
@@ -2478,6 +2486,27 @@ pub fn load_ileans_from_dirs(dirs: &[PathBuf]) -> Vec<IleanModule> {
 mod tests {
     use super::*;
 
+    /// A search directory counts before stock's first build has made it, and is read once it is there.
+    #[test]
+    fn a_search_directory_counts_before_it_is_there() {
+        let root = std::env::temp_dir().join(format!("leap-ilean-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("dep")).unwrap();
+        let env = [("LEAN_PATH".to_owned(), Some("../dep/custom/lib:.lake/build/lib/lean".to_owned()))];
+        let (dirs, _) = collect_ilean_and_src_dirs_from_env(&root.join("app"), &env);
+        assert!(collect_ilean_and_src_dirs(&root.join("app")).0.contains(&dirs[1]));
+        let mut idx = ReferenceIndex::default();
+        assert!(idx.add_ilean_dirs(dirs.clone()).is_empty());
+        let file = root.join("dep/custom/lib/M.ilean");
+        assert!(idx.is_ilean_in_search_path(&file) && !idx.is_ilean_in_search_path(&root.join("dep/other/M.ilean")));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert!(idx.is_ilean_in_search_path(&file));
+        assert_eq!(idx.add_ilean_dirs(dirs.clone()), [root.join("dep/custom/lib").canonicalize().unwrap()]);
+        assert!(idx.add_ilean_dirs(dirs).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Of a module's builds, the index has the last one, in whatever order it hears of them. A read of leap's builds that began before the
     /// index took another one changes nothing.
     #[test]
@@ -2507,14 +2536,23 @@ mod tests {
         assert_eq!(line(&idx), Some(2));
         assert_eq!(idx.builds[0].modules, modules(2));
         // Stock's file goes, and leap's build stays.
-        idx.remove_ilean_by_path(Path::new("/project/.lake/build/lib/lean/M.ilean"));
+        idx.ilean_changed(Path::new("/project/.lake/build/lib/lean/M.ilean"), None);
         assert_eq!(line(&idx), Some(2));
         // The build has the module no more, and neither has stock.
         let [read] = &idx.changed_builds()[..] else { panic!("stock's files have changed") };
         idx.update_build(BuildUpdate { build: Build { modules: Default::default(), ..read.clone() }, changed: Vec::new() });
         assert_eq!(line(&idx), None);
-        idx.add_ileans(vec![module("/project/.lake/build/lib/lean/M.ilean", 6)]);
+        // A scan that began before the client told of the file has it as it was.
+        let began = idx.begin_scan();
+        let ilean = "/project/.lake/build/lib/lean/M.ilean";
+        idx.ilean_changed(Path::new(ilean), Some(module(ilean, 6)));
+        idx.add_scanned(began, vec![module(ilean, 5)]);
         assert_eq!(line(&idx), Some(6));
+        idx.ilean_changed(Path::new(ilean), None);
+        idx.add_scanned(began, vec![module(ilean, 5)]);
+        assert_eq!(line(&idx), None);
+        idx.add_scanned(idx.begin_scan(), vec![module(ilean, 7)]);
+        assert_eq!(line(&idx), Some(7));
     }
 
     #[test]
@@ -2701,7 +2739,7 @@ mod tests {
         assert!(idx.ileans.contains_key("Demo"));
 
         std::fs::remove_file(&file).unwrap();
-        idx.remove_ilean_by_path(&file);
+        idx.ilean_changed(&file, None);
         assert!(!idx.ileans.contains_key("Demo"));
         let _ = std::fs::remove_dir_all(&dir);
     }

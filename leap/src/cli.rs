@@ -12542,7 +12542,7 @@ pub(crate) fn lsp_workspace_modules(
     plan.map_or_else(
         Default::default,
         |plan| {
-            let (ilean_dirs, src_dirs) = crate::lsp::refs::collect_ilean_and_src_dirs_from_env(&plan.env);
+            let (ilean_dirs, src_dirs) = crate::lsp::refs::collect_ilean_and_src_dirs_from_env(&project.imports, &plan.env);
             (workspace_module_infos(&plan), ilean_dirs, src_dirs, Some(set))
         },
     )

@@ -84,12 +84,13 @@ enum Event {
         /// The directory of leap's build of the workspace.
         set: Option<std::path::PathBuf>,
     },
-    /// Unopened modules' references loaded asynchronously at startup: from `.ilean` files, and from leap's builds.
-    IleansLoaded(Vec<IleanModule>, Vec<BuildUpdate>),
+    /// Unopened modules' references loaded asynchronously at startup: from `.ilean` files, with what the scan began with
+    /// ([`ReferenceIndex::begin_scan`]), and from leap's builds.
+    IleansLoaded(u64, Vec<IleanModule>, Vec<BuildUpdate>),
     /// The references of leap's build of a newly discovered workspace, or of one of which more has been downloaded.
     BuildLoaded(BuildUpdate),
     /// Additional `.ilean` references loaded from newly discovered Lake `Plan` directories.
-    IleansAdded(Vec<IleanModule>),
+    IleansAdded(u64, Vec<IleanModule>),
 }
 
 enum WorkerSink {
@@ -644,18 +645,10 @@ impl Watchdog {
                                 // `FileChangeType`: 1 = Created, 2 = Changed, 3 = Deleted
                                 // (`Watchdog.lean:1292-1310`).
                                 if change.kind == 3 {
-                                    self.refs.write().unwrap().remove_ilean_by_path(&path);
+                                    self.refs.write().unwrap().ilean_changed(&path, None);
                                 } else if self.refs.read().unwrap().is_ilean_in_search_path(&path) {
                                     let parsed = parse_ilean_file(&path);
-                                    let mut refs = self.refs.write().unwrap();
-                                    if change.kind == 2 {
-                                        refs.remove_ilean_by_path(&path);
-                                    }
-                                    if let Some(m) = parsed {
-                                        refs.add_ileans(vec![m]);
-                                    } else {
-                                        refs.remove_ilean_by_path(&path);
-                                    }
+                                    self.refs.write().unwrap().ilean_changed(&path, parsed);
                                 }
                             }
                             _ => {}
@@ -1045,11 +1038,11 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
     initial_refs.add_src_search_dirs(initial_src_dirs);
     initial_refs.add_ilean_dirs(ilean_dirs.clone());
     initial_refs.add_build(build_set(std::path::Path::new(&workspace_dir)));
-    let builds = initial_refs.changed_builds();
+    let (builds, began) = (initial_refs.changed_builds(), initial_refs.begin_scan());
     let ilean_tx = tx.clone();
     thread::spawn(move || {
         let loaded = load_ileans_from_dirs(&ilean_dirs);
-        let _ = ilean_tx.send(Event::IleansLoaded(loaded, builds.into_iter().map(Build::read).collect()));
+        let _ = ilean_tx.send(Event::IleansLoaded(began, loaded, builds.into_iter().map(Build::read).collect()));
     });
 
     let mut wd = Watchdog {
@@ -1490,27 +1483,27 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                     let tx = wd.tx.clone();
                     thread::spawn(move || { let _ = tx.send(Event::BuildLoaded(Build::new(set).read())); });
                 }
-                let new_dirs = {
+                let (new_dirs, began) = {
                     let mut refs = wd.refs.write().unwrap();
                     refs.add_workspace_modules(&modules);
                     refs.add_src_search_dirs(src_dirs);
-                    refs.add_ilean_dirs(ilean_dirs)
+                    (refs.add_ilean_dirs(ilean_dirs), refs.begin_scan())
                 };
                 if !new_dirs.is_empty() {
                     let ilean_tx = wd.tx.clone();
                     thread::spawn(move || {
                         let loaded = load_ileans_from_dirs(&new_dirs);
                         if !loaded.is_empty() {
-                            let _ = ilean_tx.send(Event::IleansAdded(loaded));
+                            let _ = ilean_tx.send(Event::IleansAdded(began, loaded));
                         }
                     });
                 }
             }
             Event::BuildLoaded(update) => wd.refs.write().unwrap().update_build(update),
-            Event::IleansLoaded(modules, builds) => {
+            Event::IleansLoaded(began, modules, builds) => {
                 {
                     let mut refs = wd.refs.write().unwrap();
-                    refs.add_ileans(modules);
+                    refs.add_scanned(began, modules);
                     for update in builds { refs.update_build(update); }
                     refs.mark_ileans_loaded();
                 }
@@ -1520,10 +1513,10 @@ pub fn run(_args: &[String], lake_mode: bool) -> i32 {
                     return 1;
                 }
             }
-            Event::IleansAdded(modules) => {
+            Event::IleansAdded(began, modules) => {
                 // `$/lean/waitForILeans` releases after the initial search-path scan (`IleansLoaded`),
                 // while Lake plan-discovered directories (e.g. path dependencies) merge in asynchronously here.
-                wd.refs.write().unwrap().add_ileans(modules);
+                wd.refs.write().unwrap().add_scanned(began, modules);
                 crate::elab::return_freed_memory();
             }
             Event::WorkerStream { uri, generation, reader_id, mut stream } => {
