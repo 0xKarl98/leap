@@ -2783,7 +2783,7 @@ impl Meta {
     /// imported module, neither hidden nor shadowed by an auxiliary declaration.
     pub fn finds_imported(&self, n: Name) -> bool {
         self.aux.entry(n).is_none() && !self.is_hidden(n)
-            && self.modules.as_ref().zip(self.env.index_of(n)).is_some_and(|(ms, i)| Some(ms.of_const(i)) != ms.current)
+            && self.modules.as_ref().zip(self.env.unseen_index_of(n)).is_some_and(|(ms, i)| Some(ms.of_const(i)) != ms.current)
     }
     /// What [`Meta::find`] of a constant [`Meta::finds_imported`] depends on besides it: the declaration's record of
     /// the constants it looked up, which `find` extends, and [`FindRevision`].
@@ -2815,7 +2815,7 @@ impl Meta {
     pub(crate) fn branch_installation(&self, n: Name) -> Option<u32> {
         match self.branch_view.get(&n) {
             Some(&view) if self.branch_viewing => view,
-            _ => self.env.index_of(n).map(|i| i as u32),
+            _ => self.env.unseen_index_of(n).map(|i| i as u32),
         }
     }
     /// Lookups as the constant index has them until `resume_branch_view`, for a Lean environment's own lookups: whether

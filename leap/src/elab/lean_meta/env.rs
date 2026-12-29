@@ -3458,7 +3458,7 @@ pub(super) fn preliminary_constant<C: Core>(rt: &mut Rt<H<C>>, c: &Const) -> R<S
 }
 
 pub(super) fn retain_preliminary<C: Core>(rt: &mut Rt<H<C>>, n: Name, info: State, exported: Exported) {
-    let i = rt.elab().m.env().index_of(n).expect("installed preliminary constant");
+    let i = rt.elab().m.env().unseen_index_of(n).expect("installed preliminary constant");
     rt.host.exts.preliminary_consts.insert(i, (info, exported));
 }
 
@@ -3854,7 +3854,7 @@ impl Exts {
 /// `names` with the native index positions of their constants (`Binding::installation`).
 fn installed<C: Core>(rt: &mut Rt<H<C>>, names: impl IntoIterator<Item = Name>) -> Vec<(Name, Option<u32>)> {
     let env = rt.elab().m.env();
-    names.into_iter().map(|n| (n, env.index_of(n).map(|i| i as u32))).collect()
+    names.into_iter().map(|n| (n, env.unseen_index_of(n).map(|i| i as u32))).collect()
 }
 
 /// A binding `retract_binding` discarded: its installation leaves the module, or the earlier installation the
@@ -3896,7 +3896,7 @@ pub(super) fn hidden_at_env<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name) ->
     {
         let e = rt.host.elab_ref();
         let m = &e.m;
-        if let Some(i) = m.env().index_of(n)
+        if let Some(i) = m.env().unseen_index_of(n)
             && i >= cap
         {
             if constants.bindings.contains_key(&n.0) {
@@ -3908,9 +3908,9 @@ pub(super) fn hidden_at_env<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name) ->
                 || e.realizing_env_len.last().is_some_and(|&start| i >= start);
             if is_realized {
                 let owner_capped = if let Some(owner) = e.realization_owner(n, Some(i)) {
-                    m.env().index_of(owner.name).is_some_and(|oi| oi >= cap)
+                    m.env().unseen_index_of(owner.name).is_some_and(|oi| oi >= cap)
                 } else if let Some(&owner) = e.realizing.last() {
-                    m.env().index_of(owner).is_some_and(|oi| oi >= cap)
+                    m.env().unseen_index_of(owner).is_some_and(|oi| oi >= cap)
                 } else {
                     false
                 };
@@ -3919,7 +3919,7 @@ pub(super) fn hidden_at_env<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name) ->
                 }
             }
             if let Some((parent, _)) = m.proof_parent(n)
-                && !m.env().index_of(parent).is_some_and(|pi| pi >= cap)
+                && !m.env().unseen_index_of(parent).is_some_and(|pi| pi >= cap)
             {
                 return false;
             }
@@ -4271,9 +4271,9 @@ pub(super) fn hidden_constants<C: Core>(rt: &mut Rt<H<C>>, seen: usize) -> crate
     }
     let e = rt.elab();
     let realization = |n: &Name| e.command.realized_consts.contains(n) || e.branch_realized.contains(n) || e.command.async_realized.contains(n);
-    let installation = |n: Name| hidden.get(&n).copied().flatten().map(|i| i as usize).or_else(|| e.m.env().index_of(n));
+    let installation = |n: Name| hidden.get(&n).copied().flatten().map(|i| i as usize).or_else(|| e.m.env().unseen_index_of(n));
     let owner_hidden = |n: &Name| e.realization_owner(*n, installation(*n)).is_some_and(|o| {
-        let selected = hidden.get(&o.name).copied().unwrap_or_else(|| e.m.env().index_of(o.name).map(|i| i as u32));
+        let selected = hidden.get(&o.name).copied().unwrap_or_else(|| e.m.env().unseen_index_of(o.name).map(|i| i as u32));
         match o.installation {
             Some(i) => selected != Some(i),
             None => hidden.get(&o.name) == Some(&None),
@@ -5598,7 +5598,7 @@ fn indexed_public_constant<C: Core>(h: &mut H<C>, n: Name) -> Option<State> {
         return None;
     }
     if !h.exts.preliminary_consts.is_empty()
-        && let Some(i) = m.env().index_of(n)
+        && let Some(i) = m.env().unseen_index_of(n)
         && let Some((c, export)) = h.exts.preliminary_consts.get(&i)
     {
         if matches!(export, Exported::AsIs) { return Some(c.clone()); }
@@ -6813,7 +6813,7 @@ fn lean_ir_self_matches<C: Core>(rt: &mut Rt<H<C>>, decl_name: Ref<'_>, exportin
     let c = super::syntax::native_name_ref(&mut rt.host, decl_name);
     let in_extra = rt.host.exts.lean_ir_self.as_ref().expect("lean_ir_self").extra_consts.contains(&c);
     let m = &rt.host.elab_ref().m;
-    let is_local_const = m.env().index_of(c).is_some_and(|i| i < local_const_end)
+    let is_local_const = m.env().unseen_index_of(c).is_some_and(|i| i < local_const_end)
         && m.module_of(c).is_none();
     if is_local_const {
         !exporting || m.contains_public(c)
@@ -6847,7 +6847,7 @@ fn current_module_idx<C: Core>(rt: &mut Rt<H<C>>, decl_name: Ref<'_>, exporting:
         if in_consts && is_pub {
             let m = &rt.host.elab_ref().m;
             let multi_holder = m.env().copies(c).is_some()
-                || m.env().index_of(c).is_some_and(|i| m.installed_modules().is_some_and(|ms| ms.has_adopted(i)));
+                || m.env().unseen_index_of(c).is_some_and(|i| m.installed_modules().is_some_and(|ms| ms.has_adopted(i)));
             if multi_holder
                 && let Some(h) = rt.host.exts.headers.get(&module.0)
                 && let Some(Some(pub_k)) = m.public_module_holder_pos(c, module, &h.by_native_module)
@@ -6996,7 +6996,7 @@ impl Imported {
     fn entry<const VALUE: bool>(&self, modules: &crate::modules::Modules, env: &crate::env::Env, name: Name) -> Option<ImportedLookup> {
         let mut first: Option<ImportedEntry> = None;
         let copies = env.copies(name);
-        let single = if copies.is_none() { env.index_of(name) } else { None };
+        let single = if copies.is_none() { env.unseen_index_of(name) } else { None };
         for i in single.into_iter().chain(copies.into_iter().flatten().map(|&i| i as usize)) {
             for m in modules.installed_holders(i) {
                 let Some(&position) = self.by_native_module.get(&modules.name(m)) else { continue };
@@ -7777,7 +7777,7 @@ fn image_extra_names<C: Core>(rt: &mut Rt<H<C>>, i: usize) -> Vec<Ref<'static>> 
 fn auxiliary_ir_names<'a, C: Core>(rt: &mut Rt<H<C>>, decls: Ref<'a>) -> Vec<Ref<'a>> {
     (0..decls.array_size()).map(|k| decls.array_get(k).field(0))
         .filter(|&n| {
-            super::syntax::known_native_name(&mut rt.host, n).is_none_or(|native| rt.elab().m.env().index_of(native).is_none())
+            super::syntax::known_native_name(&mut rt.host, n).is_none_or(|native| rt.elab().m.const_index(native).is_none())
         })
         .collect()
 }
@@ -17549,7 +17549,7 @@ pub fn handler_code<C: Core>(rt: &mut Rt<H<C>>, f: u32) -> R<u32> {
     let native = super::syntax::native_name_ref(&mut rt.host, n);
     let e = rt.elab();
     let module = e.module;
-    if e.m.env().index_of(native).is_none() || e.m.module_of(native).is_some_and(|m| m != module) { return Ok(f); }
+    if e.m.const_index(native).is_none() || e.m.module_of(native).is_some_and(|m| m != module) { return Ok(f); }
     let env = environment(rt, module)?;
     let epoch = Env::of(env.ref_handle())?.epoch();
     if let Some(&(at, code)) = rt.host.exts.handler_code.get(&f) && at == epoch { return Ok(code); }
@@ -19980,7 +19980,7 @@ fn native_const_added_gen<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, name: Ref<'_
         }
         let m = &rt.elab().m;
         let base = m.module_base_len();
-        Ok(m.env().index_of(n).filter(|&i| i >= base && m.module_of(n).is_none()).map_or(0, |i| i - base + 1))
+        Ok(m.env().unseen_index_of(n).filter(|&i| i >= base && m.module_of(n).is_none()).map_or(0, |i| i - base + 1))
     })
 }
 

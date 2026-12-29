@@ -1953,7 +1953,7 @@ mod tests {
                 let mut nested = crate::elab::Elab::new(earlier.fork_realization(&before));
                 rt.with_replaced_elab(&mut nested, |rt| {
                     assert!(rt.elab().m.modules.as_ref().unwrap().index(dep).is_none());
-                    assert!(rt.elab().m.env.index_of(n).is_none());
+                    assert!(rt.elab().m.env.unseen_index_of(n).is_none());
                     assert_eq!(module_data_field(rt, public.ref_handle(), CONSTANTS).unwrap().array_get(0).obj_tag(), 0);
                     assert_eq!(module_data_field(rt, private.ref_handle(), IMPORTS).unwrap().array_size(), 0);
                     for i in [CONST_NAMES, CONSTANTS] {

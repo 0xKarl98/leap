@@ -774,7 +774,7 @@ fn compute_const_static_info(
     {
         return ConstStaticInfo { rigid: false, is_ctor: false, non_class_proj_nparams };
     }
-    let Some(idx) = env.index_of(c) else {
+    let Some(idx) = env.unseen_index_of(c) else {
         return ConstStaticInfo { rigid: false, is_ctor: false, non_class_proj_nparams };
     };
     let tag = env.kind_tag(st, idx);
@@ -787,7 +787,7 @@ fn compute_const_static_info(
 }
 
 fn compute_const_not_prop(st: &Store, env: &Env, c: Name) -> bool {
-    let Some(idx) = env.index_of(c) else {
+    let Some(idx) = env.unseen_index_of(c) else {
         return false;
     };
     match env.unmaterialized_source(idx) {
@@ -1586,7 +1586,7 @@ fn alias_result<B: StaticExpr>(b: &B, c: Name, nargs: u32) -> Option<RootKey> {
     {
         return None;
     }
-    let i = env.index_of(c)?;
+    let i = env.unseen_index_of(c)?;
     if let Some((m, row)) = env.unmaterialized_source(i) {
         let sec = env.mapped_module(m).section();
         let body = Expr(sec.definition_node(row as usize)?);
@@ -1676,7 +1676,7 @@ fn rewrites_alias_result<B: StaticExpr>(b: &B, c: Name, nargs: u32) -> Option<Ro
     {
         return None;
     }
-    let i = env.index_of(c)?;
+    let i = env.unseen_index_of(c)?;
     if let Some((m, row)) = env.unmaterialized_source(i) {
         let sec = env.mapped_module(m).section();
         let body = Expr(sec.definition_node(row as usize)?);
