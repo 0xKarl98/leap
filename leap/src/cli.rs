@@ -1385,7 +1385,7 @@ pub(crate) fn run_check_build(project_dir: &Path, targets_file: &Path) -> i32 {
         eprintln!("project has no default targets to check");
         return 1;
     }
-    let failed = ws.build_with_exes(&mut plan, &modules, cfg, true, false);
+    let failed = ws.build(&mut plan, &modules, cfg, true);
     if failed {
         return 1;
     }
