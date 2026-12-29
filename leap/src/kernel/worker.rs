@@ -417,8 +417,6 @@ enum Request {
     Probe(#[serde(with = "bytes")] Vec<u8>, Budget, bool),
     /// Roll back the tentative layers from this depth on.
     Retract(u32),
-    /// [`Self::Retract`] for an edit, which takes back hundreds of layers at once: answered before the work is done.
-    RetractForEdit(u32),
     /// Lean's `Kernel.whnf`, `Kernel.isDefEq` or `Kernel.check`: auxiliary declarations, then the query's terms as
     /// definitions (`Op::arity` of them) closed over the given number of leading local binders.
     KernelQuery(#[serde(with = "bytes")] Vec<u8>, u32, super::Op),
@@ -2852,8 +2850,8 @@ impl BuildKernel {
     /// Roll back the open module's kernel state to `cp` in O(1) by retracting tentative layers above `cp.depth`.
     /// Returns `Ok(true)` if the prefix layers were untouched and fast rollback succeeded, or `Ok(false)` if an
     /// earlier layer was retracted or mutated (caller falls back to `rollback_module` + prefix resubmit).
-    /// The kernel answers before it has taken the layers back. If it is lost in that work, the next request that waits for
-    /// an answer reports it: [`Self::finish`] doesn't, as long as nothing is submitted.
+    /// Taking back hundreds of layers takes longer than a short proof, so this doesn't wait for the kernel's answer: whatever
+    /// reads the next one, or [`Self::finish`], reads that first and reports a kernel lost in that work.
     pub fn rollback_to_command(&mut self, cp: &KernelCommandCheckpoint) -> Result<bool, String> {
         match self {
             Self::Background(w) => {
@@ -2869,8 +2867,8 @@ impl BuildKernel {
                     return Ok(false);
                 }
                 if w.kept.tentative.len() > cp.depth {
-                    w.request(&Request::RetractForEdit(cp.depth as u32));
-                    w.answer()??;
+                    w.request(&Request::Retract(cp.depth as u32));
+                    w.pending_retract = true;
                     w.kept.retract_discard(cp.depth);
                 }
                 w.deferred_failure = None;
@@ -2994,6 +2992,8 @@ pub struct Worker {
     wire_axioms: WireAxiomEncoder,
     /// In-flight `Request::BeginModule` started by [`BuildKernel::begin_module_start`], awaiting its single reply.
     pending_begin_module: Option<u32>,
+    /// Whether the answer to an edit's [`Request::Retract`] is still to be read. It comes before any other.
+    pending_retract: bool,
     /// Outcome recorded if `finish_pending` settled `pending_begin_module` before [`BuildKernel::begin_module_finish`],
     /// so a refusal or worker loss is never silently dropped when `begin_module_finish` runs afterwards.
     settled_begin_module: Option<Result<(), RequestError>>,
@@ -3486,7 +3486,7 @@ impl Worker {
     /// The worker on these pipes, once it reports that it is ready.
     fn ready(child: Option<Child>, input: Box<dyn Write + Send>, output: Box<dyn Read + Send>, fd: std::os::fd::RawFd) -> Result<BuildKernel, String> {
         let mut worker = Worker {
-            output: BufReader::new(output), input: BufWriter::new(input), fd, endpoint: EndpointId::new(0, 0, 0), child, panicked: None, ctrl: None, cancel_w: None, session_stream: None, pending: VecDeque::new(), submitted: 0, pending_imports: 0, pending_cached: VecDeque::new(), pending_replay: Vec::new(), unexposed: Vec::new(), wire_axioms: WireAxiomEncoder::default(), pending_begin_module: None, settled_begin_module: None, pending_bootstrap: None, import_failure: None, deferred_failure: None, lost: None, child_exited: None,
+            output: BufReader::new(output), input: BufWriter::new(input), fd, endpoint: EndpointId::new(0, 0, 0), child, panicked: None, ctrl: None, cancel_w: None, session_stream: None, pending: VecDeque::new(), submitted: 0, pending_imports: 0, pending_cached: VecDeque::new(), pending_replay: Vec::new(), unexposed: Vec::new(), wire_axioms: WireAxiomEncoder::default(), pending_begin_module: None, pending_retract: false, settled_begin_module: None, pending_bootstrap: None, import_failure: None, deferred_failure: None, lost: None, child_exited: None,
             kept: Kept::default(), absent: FxHashSet::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
             installed: Vec::new(), replayed: 0, active_module: None, registered: Vec::new(), retired: Vec::new(),
             trust_log: None, owns_trust_log: false, ended: false, waiting_root: None,
@@ -3658,7 +3658,7 @@ impl Worker {
     /// [`Self::done`], interrupting the worker's check once `cancelled` while it waits. The check is the only request whose
     /// answer is outstanding, so that the worker knows which one a cancellation is for.
     fn done_unless(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
-        assert!(self.pending.is_empty(), "a cancellable kernel check behind others");
+        assert!(self.pending.is_empty() && !self.pending_retract, "a cancellable kernel check behind others");
         if cancelled() {
             self.endpoint.cancel();
         }
@@ -3676,8 +3676,23 @@ impl Worker {
 
     /// The outer result covers the protocol. The inner result is the kernel's check.
     fn read_reply(&mut self) -> Result<Result<Vec<u8>, String>, String> {
+        if std::mem::take(&mut self.pending_retract) {
+            let response = receive(&mut self.output)?;
+            self.read_retracted(response)?;
+        }
         let response = receive(&mut self.output)?;
         self.read_done(response)
+    }
+
+    /// The answer to an edit's retraction. The client has gone on without the layers, so a refusal loses the kernel.
+    fn read_retracted(&mut self, response: Response) -> Result<(), String> {
+        self.read_done(response)?.map(|_| ()).map_err(|refused| format!("retract kernel layers: {refused}"))
+    }
+
+    fn finish_retract(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.pending_retract) { return Ok(()); }
+        self.ensure_connected()?;
+        receive(&mut self.output).and_then(|response| self.read_retracted(response)).map_err(|reason| self.retire(reason))
     }
 
     fn internal_failure(&self) -> Option<&str> {
@@ -3793,7 +3808,7 @@ impl Worker {
     fn settle_before_pipelined(&mut self) -> Result<(), String> {
         self.ensure_connected()?;
         self.send_unexposed()?;
-        if self.pending_bootstrap.is_some() || self.pending_begin_module.is_some() || !self.pending.is_empty() || self.deferred_failure.is_some() || self.import_failure.is_some() {
+        if self.pending_retract || self.pending_bootstrap.is_some() || self.pending_begin_module.is_some() || !self.pending.is_empty() || self.deferred_failure.is_some() || self.import_failure.is_some() {
             self.finish_pending()?;
         }
         Ok(())
@@ -3847,6 +3862,7 @@ impl Worker {
 
     /// Settle queued work for callers that handle a lost endpoint themselves.
     fn finish_pending(&mut self) -> Result<(), String> {
+        self.finish_retract()?;
         self.send_unexposed()?;
         self.finish_bootstrap()?;
         self.drain_imports()?;
@@ -3914,6 +3930,10 @@ impl Worker {
             };
             let used = bytes.len() - cursor.len();
             self.output.consume(used);
+            if std::mem::take(&mut self.pending_retract) {
+                self.read_retracted(response).map_err(|error| self.retire(error))?;
+                return self.poll_accepted();
+            }
             let answer = self.read_done(response).map_err(|error| self.retire(error))?;
             self.record_receipt(0, answer)?;
         }
@@ -5781,17 +5801,13 @@ fn requests(
     // An import root's view, once entered: the checkpoint it lasts in, never committed.
     let mut root: Option<leap_kernel::parse::Checkpoint> = None;
     let mut check_details = VecDeque::new();
-    let mut answered_early = false;
     loop {
         let Some(request) = receive_next(input)? else {
             return Ok(Stop::Closed);
         };
         let _busy = super::running::busy();
-        // A cancellation is its check's: one signalled after the check ended is the next request's to forget. After an answer
-        // that came before its work was done, it can be this request's: the client cancels only what it alone waits for.
-        if !std::mem::take(&mut answered_early) {
-            cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        // A cancellation is its check's: one signalled after the check ended is the next request's to forget.
+        cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
         // Whatever input an earlier request installed checks on the slot's own threads.
         kernel.input.bind_checkers(SLOT.get().expect("a kernel endpoint's thread").checkers.clone());
         if settles(&request) { tentative.settle(kernel)?; }
@@ -6148,15 +6164,6 @@ fn requests(
                 }
             }
             Request::Retract(depth) => tentative.retract(kernel, depth as usize).map(|()| Vec::new()),
-            Request::RetractForEdit(depth) => {
-                // Undoing hundreds of layers takes longer than a short proof. The client needs only that it is done before its
-                // next request, which this loop reads after it. A failure ends the connection: nothing runs over a layer left behind.
-                send(output, &endpoint.response(Ok(Vec::new()), None, false))?;
-                tentative.retract(kernel, depth as usize)?;
-                reset_request_terms(kernel, store.as_mut().unwrap());
-                answered_early = true;
-                continue;
-            }
             Request::KernelQuery(bytes, nlocals, op) => {
                 let mut cs = decode(&mut store, &bytes);
                 drop(bytes);
@@ -8512,7 +8519,7 @@ mod tests {
         for request in [register(1), Request::BeginModule(wire_mod(native(1))), Request::Tentative(packet(&bad), None, Budget::NONE), Request::Tentative(packet(&good), None, Budget::NONE),
             Request::Retract(0), declared(&good), Request::Tentative(packet(&good), None, Budget::NONE), Request::Tentative(packet(&other), None, Budget::NONE),
             // A checked batch is a layer too: retracting it keeps the earlier ones.
-            Request::RetractForEdit(1), declared(&other), declared(&good), check(packet(&after)), Request::Retract(1),
+            Request::Retract(1), declared(&other), declared(&good), check(packet(&after)), Request::Retract(1),
             Request::CommitModule(Provenance::Source), declared(&good), declared(&other), declared(&after), Request::Quit] {
             send(&mut input, &request).unwrap();
         }
@@ -8533,48 +8540,6 @@ mod tests {
         }
         assert!(output.is_empty());
         assert_eq!(kernel.input.count(), 1);
-    }
-
-    /// A retraction is answered before its work is done. The client can cancel its next check meanwhile, once: the worker
-    /// has to remember that until it reads the check. After any other request such a cancellation is an old one.
-    #[test]
-    fn a_check_cancelled_during_a_retraction_is_interrupted() {
-        /// `bytes`, with a cancellation once only `left` of them are to be read.
-        struct Cancelling<'a> { bytes: &'a [u8], left: usize }
-        impl Read for Cancelling<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.bytes.len() == self.left { cancel_flag().store(true, std::sync::atomic::Ordering::Relaxed); }
-                self.bytes.read(buf)
-            }
-        }
-        let mut st = Store::empty();
-        let prop = st.prop();
-        let (p, h) = (st.names.of("p"), st.names.of("h"));
-        let (var0, var1) = (st.mk(E::BVar(0)), st.mk(E::BVar(1)));
-        let (arrow, id) = (st.mk(E::Pi(h, crate::expr::BI::Default, var0, var1)), st.mk(E::Lam(h, crate::expr::BI::Default, var0, var0)));
-        let (ty, value) = (st.mk(E::Pi(p, crate::expr::BI::Default, prop, arrow)), st.mk(E::Lam(p, crate::expr::BI::Default, prop, id)));
-        let first = Const { name: st.names.of("first"), lparams: vec![], ty, kind: Kind::Thm { value: value.into(), all: Block::Alone }, unsafe_: false };
-        let next = Const { name: st.names.of("next"), ..first.clone() };
-        for (between, interrupted) in [(Request::RetractForEdit(0), true), (Request::Declared(name(&st, first.name)), false)] {
-            let mut input = Vec::new();
-            for request in [register(1), Request::BeginModule(wire_mod(native(1))), Request::Tentative(Writer::transport(&st, &[&first]), None, Budget::NONE), between] {
-                send(&mut input, &request).unwrap();
-            }
-            let before = input.len();
-            for request in [Request::Tentative(Writer::transport(&st, &[&next]), None, Budget::NONE), Request::Quit] { send(&mut input, &request).unwrap(); }
-            let mut output = Vec::new();
-            let left = input.len() - before;
-            requests(&mut test_kernel(), &mut Cancelling { bytes: &input, left }, &mut output, &mut Endpoint::local(), &mut None,
-                &std::sync::Mutex::new(TrustState::new())).unwrap();
-            let mut output = output.as_slice();
-            for _ in 0..4 { receive::<Response>(&mut output).unwrap().result.unwrap(); }
-            let result = receive::<Response>(&mut output).unwrap().result;
-            if interrupted {
-                assert!(matches!(&result, Err(RequestError::Refused(e)) if e.contains("interrupted")), "{:?}", result.map_err(|_| "another error"));
-            } else {
-                assert!(result.is_ok(), "an old cancellation stopped the check");
-            }
-        }
     }
 
     /// A module that declares a name an unrelated module already declared gets its own copy. Once a tentative layer
@@ -9180,23 +9145,46 @@ mod tests {
         assert!(!kernel.alive());
     }
 
-    /// A kernel lost after it answered an edit's retraction is reported by the next request that waits for an answer.
+    /// A rollback to a command goes on without the kernel's answer. It is read before any later one, and a kernel lost or a
+    /// refusal in between is reported there.
     #[test]
-    fn a_kernel_lost_while_it_retracts_for_an_edit_is_reported() {
+    fn an_edits_retraction_is_answered_before_later_requests() {
         let mut st = Store::empty();
         let ty = st.prop();
         let good = Const { name: st.names.of("good"), lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false };
-        let mut reply = Vec::new();
-        let mut ep = Endpoint::local();
-        // The greeting, then the answers to the module's begin, the check and the retraction.
-        for body in [ep.id.bytes(), Vec::new(), Vec::new(), Vec::new()] { send(&mut reply, &ep.response(Ok(body), None, false)).unwrap(); }
-        let mut kernel = Worker::ready(None, Box::new(std::io::sink()), Box::new(std::io::Cursor::new(reply)), -1).unwrap();
-        kernel.begin_module(native(0)).unwrap();
-        let cp = kernel.command_checkpoint(0).unwrap();
-        kernel.check_tentative(&mut st, &Env::new(Vec::new()), &[], &[&good], false, &Limits::NONE).unwrap();
-        assert!(kernel.rollback_to_command(&cp).unwrap());
-        assert!(kernel.try_declared(&st, good.name).unwrap_err().starts_with(LOST_IN_REQUEST));
-        assert!(!kernel.alive());
+        let wire = name(&st, good.name);
+        // The greeting, then the answers to the module's begin, to the check and, in `last`, to what follows them.
+        let mut rolled_back = |last: Vec<Result<Vec<u8>, RequestError>>| {
+            let mut reply = Vec::new();
+            let mut ep = Endpoint::local();
+            for answer in [Ok(ep.id.bytes()), Ok(Vec::new()), Ok(Vec::new())].into_iter().chain(last) {
+                send(&mut reply, &ep.response(answer, None, false)).unwrap();
+            }
+            let mut kernel = Worker::ready(None, Box::new(std::io::sink()), Box::new(std::io::Cursor::new(reply)), -1).unwrap();
+            kernel.begin_module(native(0)).unwrap();
+            let cp = kernel.command_checkpoint(0).unwrap();
+            kernel.check_tentative(&mut st, &Env::new(Vec::new()), &[], &[&good], false, &Limits::NONE).unwrap();
+            assert!(kernel.rollback_to_command(&cp).unwrap());
+            kernel
+        };
+        let declared = |kernel: &mut BuildKernel| {
+            let BuildKernel::Background(w) = kernel else { unreachable!() };
+            w.request(&Request::Declared(wire.clone()));
+            w.answer()
+        };
+        // The retraction's answer isn't taken for the next request's.
+        assert_eq!(declared(&mut rolled_back(vec![Ok(Vec::new()), Ok(vec![1])])).unwrap().unwrap(), [1]);
+        let mut finished = rolled_back(vec![Ok(Vec::new()), Ok(vec![1])]);
+        finished.finish().unwrap();
+        assert_eq!(declared(&mut finished).unwrap().unwrap(), [1]);
+
+        for last in [vec![], vec![Err(RequestError::Refused("no such layer".into()))]] {
+            let refused = !last.is_empty();
+            let mut kernel = rolled_back(last);
+            let error = kernel.publish_frozen().unwrap_err();
+            assert!(error.starts_with(LOST_IN_REQUEST) && error.contains("no such layer") == refused, "{error}");
+            assert!(!kernel.alive());
+        }
     }
 
     #[test]
