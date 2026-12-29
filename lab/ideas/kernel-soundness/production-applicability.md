@@ -2,6 +2,8 @@
 
 Leap translates source text into declarations, such as definitions and theorems, and sends them to a separate process, the **kernel worker**, to check. On a successful module commit, the worker returns a sequence of bytes called the **kernel section**. Leap stores this section alongside other data in a compiled module file (a `.leap` artifact).
 
+Leap also checks compiled modules and exports by **replay**. The `leanchecker` and `leap check` commands check declarations in their own process. In default mode `leanchecker` can accept imported theorem statements as axioms. Use `--fresh` to check the proofs in the imports too.
+
 **The guarantee covers only the declarations the kernel accepted.** Lean code can catch the exception raised by a refusal and keep a separately checked replacement, such as an axiom in place of a failed proof.
 
 A zero exit status alone does not establish that every original proof passed or that a theorem uses no axioms. Suppressing a diagnostic about a failed proof is different from catching the exception. A source build can fail even when the module’s message log shows no error.
@@ -12,24 +14,22 @@ Each imported section or loaded state points back to the operation that produced
 
 ## When the guarantee applies
 
-The source checks below support [four uses of the kernel](#6-what-each-result-means), provided four conditions hold.
+The [results below](#6-what-each-result-means) depend on the caller and host checks in §§1–3 and the following four conditions. The fourth applies when a run reuses a kernel section or saved state.
 
 1. **Verify zero admitted proof steps.** Both theorems are proved on Lean 4.36.0 with no admitted steps (`sorryAx`). Verify this on the revision under review by running `lake env lean -DmaxHeartbeats=20000 scripts/end_walk.lean` from `kernel/verification/refinement/`. If a change introduces an admitted step, the guarantee becomes conditional until that step is closed.
-2. **Accept the trusted base and hash assumption.** You must trust the Rust compiler and the [assumptions about the computer and operating system](stateful-layer-premises.md). The theorem also allows an explicit alternative outcome, `MultiProcess.HasBlake3Collision`, in which two different kernel sections committed in the runs under consideration have the same BLAKE3 hash. Concluding soundness requires ruling out that outcome.
+2. **Accept the trusted base and hash assumption.** You must trust the Rust compiler and the [assumptions about the computer and operating system](stateful-layer-premises.md). For runs using the multi-process theorem, rule out its alternative outcome, `MultiProcess.HasBlake3Collision`. Two distinct kernel sections committed in the runs under consideration must never have the same BLAKE3 hash, even if neither section is imported.
 3. **Assume no external tampering.** Outside actors must leave Leap’s files and processes on the machine alone. Leap’s own code must still preserve the bytes it writes and reads.
 4. **Trace every import and saved state to a compatible producer (§4).** Every imported kernel section and every load of saved kernel state must match the exact bytes produced by an earlier operation in the same run or another run at the same kernel revision. This includes local files, the libraries shipped with Leap, and downloaded archives reused in later builds. For distributed files, you must trust both their production and their delivery, even on a machine that builds offline.
 
 ## 1. Which sources and calls the check covers
 
-Application source paths below are relative to `leap/src/` unless noted otherwise. File and line references point to the revision recorded in the `Production-source` trailer of the commit that logged the source check (revisions before the crate rename keep those files under `elab/src/`). From the repository root, print that revision with
+Application source paths are relative to `leap/src/` unless noted otherwise. The `Production-source` trailer identifies the source for the call inventory and replay paths. The `Production-lines` trailer identifies the source for the numbered references in the worker and build analysis. From the repository root, print both revisions with
 
 ```sh
-git log -1 --no-merges --grep='^Production-source: ' --format='%(trailers:key=Production-source,valueonly)' -- lab/ideas/kernel-soundness/production-applicability.md ideas/kernel-soundness/production-applicability.md
+git log -1 --no-merges --grep='^Production-source: ' --format='%(trailers:key=Production-source,key=Production-lines)' -- lab/ideas/kernel-soundness/production-applicability.md
 ```
 
-For a release, compare that revision against the release sources under `kernel/`, `leap/`, and `release/build.sh`. Inspect every change that affects the evidence below and renew the four verdicts for that release, following the call alphabet and release checklist below.
-
-Each entry below lists **Question** followed by **Source check**:
+For a release, compare each source revision with the release’s `kernel/`, `leap/` and `release/build.sh`. Check the named functions in each mode and renew each verdict in §6 using the release checklist below.
 
 ### Is this the kernel represented in the proof?
 
@@ -39,47 +39,75 @@ All 20 packages in `kernel/Cargo.lock` match `leap/Cargo.lock` by version, sourc
 
 ### Do the build settings agree?
 
-`release/build.sh:50–56` selects the 64-bit x86 build and the `measure` settings, which inherit termination on panic from `release`. The kernel’s `diagnostic` feature is off (`leap/Cargo.toml:31,42–54`). Debug assertions and overflow checks are off, matching `kernel/verification/aeneas/translate.sh`.
+The release builds `leap-elab` for x86-64 or AArch64 with the `measure` profile, which inherits `panic = "abort"` from `release` (`release/build.sh`, `leap/Cargo.toml`). The kernel’s `diagnostic` feature, debug assertions and overflow checks are off, matching `kernel/verification/aeneas/translate.sh`. At startup, `main.rs` calls `kernel::configure_rules`. It dispatches the decoder child before `stack::run(command)`. The function `command` recognizes the executable name `leanchecker` even when the release installs no command by that name.
 
 ### Which code calls the kernel?
 
-Only five files under `leap/src/` call into the kernel, namely `build/checkpoint.rs`, `build/driver.rs`, `kernel.rs`, `kernel/report.rs`, and `kernel/worker.rs`. The first two use only the helper that computes a file path. Direct local checking is test-only (`kernel/worker.rs:436–440`). The kernel worker runs all production checks.
+Seven files under `leap/src/` call the kernel outside tests.
+
+- `kernel/worker.rs` owns the checking sessions used for builds and editor requests. Its `BuildKernel::Local` variant is test-only. `kernel.rs` translates declarations and queries. `kernel/report.rs` reads names, levels and terms for diagnostics.
+- [`build/leanchecker.rs`](../../../leap/src/build/leanchecker.rs) checks exports using the translation in `kernel.rs`. [`build/leanchecker_stream.rs`](../../../leap/src/build/leanchecker_stream.rs) checks streamed modules. Both create their own `Input`. The `leap check` and `lake check` entry points reach these paths through `build/check.rs`.
+- `build/cache.rs` uses `snapshot::path`. `build/dependency_cache.rs` calls `snapshot::load_bootstrap_mapped` when validating a dependency image.
 
 ### Are the calls modeled?
 
-Of the 41 operations used, 26 are in `Call` (the proof’s list of session operations) and 15 in `MultiProcess.Call` (its list of module operations). `name_text` is unused, while `term_counts` and the unmodeled `Input::count` are test-only.
+Across these modes the application uses 43 modeled operations. Of these, 27 belong to the session alphabet `Call` and 16 are additional operations in `MultiProcess.Call`. The streaming checker uses `name_text` for diagnostics. Only tests call `term_counts` and the unmodeled `Input::count`.
 
-Seven helpers handle paths (`snapshot::path`), spelling (`is_special_name`), universe arguments (`universe_args`, `UniverseArgs::as_slice`), diagnostics (`Error::exception`, `Error::provisional_constants`), and checking limits (`with_limits`).
+Account separately for `snapshot::path`, `is_special_name`, `universe_args`, `UniverseArgs::as_slice` (also through dereferencing), `Error::exception`, `Error::provisional_constants`, and `limits::with_limits`. `kernel::configure_rules` sets the process configuration through `limits::configure` (§3).
+
+The worker calls `is_special_name` when selecting dependencies. The `display_name` operation belongs to the session trace. It may intern a name for display without installing a declaration.
 
 ### Call alphabet and release checklist
 
 `MultiProcess.Call` and `MultiProcess.CallReturn` in `kernel/verification/refinement/src/LeapRefinement/Statement/MultiProcessAPI.lean` extend the session alphabet `Call` in `src/LeapRefinement/Statement/KernelAPI.lean`. A successful `writeBootstrap` event records the bytes published by the rename even though the Rust function returns unit.
 
-| Category | Rust entry point | Return or handle | Consumer under `leap/src/` |
+| Category | Rust entry point | Return or handle | Used by (under `leap/src/`) |
 |---|---|---|---|
-| **Session operations (`Call`)** | `Input::new`, builders, `declare`, `flush`, `checkpoint`, `commit_checkpoint`, `rollback`, queries, inspections, memory calls | `CallReturn` | `kernel.rs`, `kernel/report.rs`, `kernel/worker.rs` |
+| **Session operations** | `Input::new`, builders, `declare`, `flush`, `checkpoint`, `commit_checkpoint`, `rollback`, queries, inspections, memory calls | `CallReturn` | `kernel.rs`, `kernel/report.rs`, `kernel/worker.rs`, `build/leanchecker.rs`, `build/leanchecker_stream.rs` (subsets below) |
 | **Root creation** | `Input::new_root(threads)` (`parse.rs`) | `InputId` (`root = true`) | `kernel/worker.rs` |
-| **Module identity and root view** | `Input::name_native_module(index, name)`, `Input::enter_root_view(index, name, imports, partial_axioms)` (`parse/views.rs`) | `Result<()>` | `kernel/worker.rs` |
-| **View naming and inspection** | `visible_constant`, `declaration_name`, `declared`, `display_name`, `repeated`, `view_generation` (`parse/views.rs`) | `Name` / `bool` / `u64` | `kernel.rs` |
-| **Module artifacts** | `begin_module_artifact`, `commit_module_artifact`, `rollback_module_artifact`, `import_module_artifact` (`artifact/{mod,io}.rs`) | `ModuleCheckpoint` / `Section` / `()` / `Provenance` | `kernel/worker.rs` |
-| **Bootstrap snapshots** | `snapshot::write_bootstrap`, `snapshot::load_bootstrap_mapped`, `snapshot::load_bootstrap_mapped_root` (`snapshot.rs`) | `io::Result<()>` / `io::Result<InputId>` | `kernel/worker.rs` |
+| **Module identity and visibility** | `name_native_module(module, name)`, `register_unexposed_defs(module, display_names)` (`parse/views.rs`) | `Result<()>` | `kernel/worker.rs`, `build/leanchecker_stream.rs` (default mode) |
+| **Root view** | `enter_root_view(module, name, imports, partial_axioms, expose_all, expose_private_of)` (`parse/views.rs`) | `Result<()>` | `kernel/worker.rs` |
+| **View naming and inspection (part of `Call`)** | `visible_constant`, `declaration_name`, `declared`, `display_name`, `repeated`, `view_generation` (`parse/views.rs`) | `Name` / `bool` / `u64` | `kernel.rs`, `kernel/worker.rs`, `build/leanchecker.rs`, `build/leanchecker_stream.rs` |
+| **Module transactions** | `begin_module_artifact`, `commit_module_artifact`, `rollback_module_artifact` (`artifact/{mod,io}.rs`) | `ModuleCheckpoint` / `Section` / `()` | `kernel/worker.rs`, `build/leanchecker_stream.rs` (default mode) |
+| **Section import** | `import_module_artifact` (`artifact/io.rs`) | `Provenance` | `kernel/worker.rs` |
+| **Bootstrap snapshots** | `snapshot::write_bootstrap`, `snapshot::load_bootstrap_mapped`, `snapshot::load_bootstrap_mapped_root` (`snapshot.rs`) | `io::Result<()>` / `io::Result<InputId>` | `kernel/worker.rs`, `build/dependency_cache.rs` (`load_bootstrap_mapped` only) |
 | **In-process freeze/thaw** | `snapshot::freeze`, `snapshot::thaw` (`snapshot/thaw.rs`) | `Result<Arc<Frozen>, (io::Error, Input)>` / `InputId` | `kernel/worker.rs` |
 | **Checking pools** | `checker_pool`, `Checkers::clone`, `Input::bind_checkers` | `PoolId` / `()` | `kernel/worker.rs` |
 
-Applying `Leap.Statement.kernel_sound` or `Leap.Statement.MultiProcess.kernel_sound` to a release requires checking five items:
+### Which calls does replay make?
 
-- **Source and build match.** Run `python3 -I kernel/verification/audit/check-image.py HEAD` against the release revision to verify kernel sources, `Cargo.toml`, `Cargo.lock`, build script, extraction inputs, and generated Lean image against `Generated.stamp`. Verify that the release builds that kernel with matching target pointer width (`Usize`), feature flags, conditional compilation, overflow and debug-assertion settings, and `panic = "abort"`.
+Together the replay paths use 20 session entries.
+
+- Both paths use `Input::new`, `str_name`, `num_name`, `level`, `node`, `declare` and `flush`. They also call `get_decl`, `name_key`, `get_level`, `get_node`, `visible_constant`, `declared`, `declaration_name` and `display_name`.
+- Export translation via `ToKernel::name` and `ToKernel::expr` also reaches `repeated` and `view_generation`.
+- The streaming path also uses `name_text`, `checkpoint` and `rollback`.
+
+Default replay with module views adds the five module identity, visibility and transaction operations in the table. These calls require `MultiProcess.Call` even within one process. Fresh and export replay use only session calls.
+
+### Release checklist
+
+#### Source and build match
+
+Run `python3 -I kernel/verification/audit/check-image.py HEAD` against the release revision to verify kernel sources, `Cargo.toml`, `Cargo.lock`, build script, extraction inputs, and generated Lean image against `Generated.stamp`. Check the release’s pointer width (`Usize`), features, conditional compilation, overflow and debug settings, and panic behavior against the proof.
+
 #### Call inventory
 
-Audit every public kernel call in each configured mode (`leap/src/build/{checkpoint,driver}.rs`, `kernel.rs`, `kernel/{report,worker}.rs`), including wrappers, imports, and callbacks. `ConsumerCallsCovered` (`ReleaseAudit.Coverage`) checks supplied entry lists against `Call`, and `MultiProcess.ConsumerCallsCovered` (`ReleaseAudit.DagCoverage`) checks supplied entry lists against `MultiProcess.Call` plus the exempt `snapshot::path` helper.
+In `Statement/BuildPremises.lean`, each `ConsumerBuild` records one executable, its `argv[0]` mode and an entry list. Check both lists in `BuildIdentity` (`elaborator.inventory` and `cli.inventory`) for each pairing of modes. The `leanchecker` CLI list must include default replay, `--fresh` and `--from-export`, including indirect calls through `ToKernel`.
 
-Neither establishes list completeness. `Input::count` and the standalone NDJSON reader `read_and_check` are outside both modeled alphabets. Account for `with_limits` scopes and cancellation polls, `is_special_name`, `universe_args` / `UniverseArgs::as_slice`, and `Error::exception` / `Error::provisional_constants`.
+Compare the [compiler-derived inventories](../../../kernel/verification/consumer-inventory/README.md) with the seven source files above, including wrappers, imports and callbacks. The CLI roots include `leanchecker`. Check its handoff to `--leanchecker-decode-child` in the elaborator-worker inventory, and trace the check commands through both the `leap` and `lake` roots. Inspect unresolved indirect calls in each mode.
+
+`ConsumerCallsCovered` requires every entry in both lists to belong to `Call`. The complete `leanchecker` list needs `MultiProcess.ConsumerCallsCovered`, which also permits module operations and the stateless `snapshot::path` helper. `ReleaseAudit.Coverage` and `ReleaseAudit.DagCoverage` check membership for supplied lists. Neither establishes completeness. Check the helpers above and cancellation polls separately. The standalone `leap-kernel` reader `read_and_check` lies outside both alphabets.
+
 #### Safe-caller and execution rules
 
 Safe Rust enforces the borrow, exclusive-access, and move rules (`CallerBorrowing`, `MultiProcess.CallerBorrowing`), synchronous calls pair returns with invocations (`CallReturnPairing`, `MultiProcess.CallReturnPairing`), and `panic = "abort"` ends the process on panic so no input is reused after an unwind (`NoReuseAfterUnwind`, `MultiProcess.NoReuseAfterUnwind`).
 
 Verify that unsafe code, foreign calls, native callbacks, and forked workers preserve live resources, avoid overlapping calls on a single lane, and leave inherited kernel handles untouched.
-- **Host effects and pool handles.** Verify that checking-pool clones, binds, thread entry, and drops match the host rules (`src/LeapRefinement/Host/WellBehaved.lean` and `src/LeapRefinement/Statement/MultiProcessHost.lean`), and that mapped backing files stay byte-stable through the last read by every user.
+
+#### Host effects and pool handles
+
+Verify that checking-pool clones, binds, thread entry, and drops match the host rules (`src/LeapRefinement/Host/WellBehaved.lean` and `src/LeapRefinement/Statement/MultiProcessHost.lean`), and that mapped backing files stay byte-stable through the last read by every user.
+
 #### Producer linkage (multi-process theorem)
 
 Establish `ArtifactProvenance`: every successful import matches an earlier successful module commit with the exact same bytes and BLAKE3 hash (`importMatch`), every successful bootstrap load matches an earlier successful bootstrap write of the exact same bytes (`snapshotMatch`), and event order plus producer edges admit a strict ranking.
@@ -88,13 +116,17 @@ Verify `MultiProcess.ExternalStagingUnmodified` for writes relied on by loads (n
 
 ## 2. Code outside Rust’s automatic memory checks
 
-Both the kernel and the application forbid `unsafe` Rust (`kernel/Cargo.toml:13`, `leap/Cargo.toml:38`). The worker uses `mimalloc` for memory allocation. Leap’s own code that bypasses Rust’s memory-safety checks on this path lives in `leap-sys`, the library that calls operating-system and runtime functions. Below, `worker.rs` means `leap/src/kernel/worker.rs` unless noted otherwise.
-
-Each entry below lists **Operation** followed by **Why it preserves the kernel’s data**:
+Both the kernel and the application forbid `unsafe` Rust in their crate manifests. The `leap-elab` executable uses `mimalloc`. The worker relies on `leap-sys` for operating-system and runtime calls. Below, `worker.rs` means `leap/src/kernel/worker.rs` unless noted otherwise.
 
 ### Lean runtime
 
 Although the binary links Lean’s runtime, the worker enters at `leap/src/main.rs:64` and decodes requests into an empty store. It never opens the application’s memory-mapped modules, calls native Lean code, or runs Lean callbacks. The shared storage functions in `env.rs:663–723` are used only by the process building multiple modules.
+
+### Reading untrusted module files
+
+For compiled modules, `spawn_decoder_child` starts a fresh executable with `--leanchecker-decode-child`. The child decodes Lean’s `.olean` files or Leap’s module and constants data. The parent reads framed values from a pipe with `WireReader` and constructs kernel handles locally. Process separation alone does not establish that the frames faithfully represent the input files. Check the parent’s validation and the host assumptions for the entire replay. The child applies filesystem and network restrictions only when the request supplies `sandbox_ro_paths`.
+
+For `--from-export`, `parse_export_reader` parses line-delimited JSON in the checking process. Its translation and the parent’s stream handling both lie outside the kernel proof.
 
 ### Memory allocation and process control
 
@@ -112,11 +144,17 @@ The backing file must retain the same bytes through the last read by every user,
 
 ## 3. Who owns each checking session
 
-The formal proof specifies permitted executions as `Runs` (for one session) and `MultiProcess.Runs` (for multi-module builds). The properties below connect those specifications to the kernel worker.
+The formal proof specifies permitted executions as `Runs` (session calls) and `MultiProcess.Runs` (including module operations).
+
+**Direct replay.** One caller thread owns each fresh `Input` and makes synchronous calls with shared or exclusive borrows. Parallel shards have separate inputs and decoder children. The inputs use the default checking pool (`Checkers::Process`). Replay does not bind a pool or install a `with_limits` scope. The release aborts on panic.
+
+Export replay (`replay_consts`) and streaming replay flush before comparing generated declarations. For duplicate theorem proofs, `verify_post_checks` saves a checkpoint, submits the proofs under temporary names, flushes on successful submission and rolls back. The temporary declarations are covered at the successful flush. They do not survive rollback. A failed check or rollback fails replay.
+
+### Kernel worker sessions
 
 **Calls and replies.** The main connection and each additional session run on their own threads. Each thread owns its kernel state and processes requests in sequence, so every call returns to the thread that made it. Rust enforces exclusive access during changes, and any panic stops the process. The listener threads that accept new sessions and cancellation signals never touch a session’s kernel state (`worker.rs:2575,3187,3280,3535–3554`).
 
-**Background checks.** Each connection has a pool of checking threads. The worker keeps a handle to that pool for the lifetime of the process and copies the handle into each kernel input before use (`worker.rs:2670,3158–3174,3482,3675,4372`). An idle checking thread may retain its own handle even after an input is discarded. Each thread runs one task at a time and sends the result back on that task’s reply channel (`kernel/src/parse/checkers.rs:25–50,116–159`).
+**Background checks.** Each worker slot holds a pool handle. Session slots share a pool unless instruction counting is enabled. Other slots have their own pools (`slot_checkers` in `kernel/worker.rs`). The worker binds a clone of the slot’s handle to each input it uses for checking. An idle checking thread may retain its own handle even after an input is discarded. Each thread runs one task at a time and sends the result back on that task’s reply channel (`kernel/src/parse/checkers.rs:25–50,116–159`).
 
 **Cancellation.** Each connection’s request thread stores its connection in thread-local storage so `with_limits` reads the right cancellation flag for each batch. The worker clears the flag before reuse, and the cancellation listener sets it for the targeted connection. The kernel notices cancellation when it checks that flag (`worker.rs:3179,3209,3260,3680,3995,4034,4217`, `kernel/src/limits.rs:129–131`).
 
@@ -136,7 +174,11 @@ Leap can import a module’s kernel section or load a saved **image** of checked
 
 Every successful image load requires an earlier successful image write, in the same run or another run, with the exact same bytes (`snapshotMatch`). Follow these links through the contributing operations in the same run or in earlier runs at the same kernel revision, including the modules used to build each image. The hash-collision alternative applies only once these links are established.
 
-Each entry below lists **Source** followed by **How to identify the producer**:
+### Files replayed by the checker
+
+Replay constructs declarations from the input files. It imports no kernel section and loads no bootstrap image. This includes core declarations read from Leap’s shipped artifacts. The kernel theorem needs no earlier producer for those files.
+
+Default replay can use a flat input or module views. With views, `replay_views_isolated_from` names modules and obtains dependency hashes from earlier commits in this run. It opens each module, submits declarations, flushes and checks the generated declarations. It rolls back a final target with no dependents. For other modules it commits a section and registers any unexposed definitions outside the transaction. The sections stay within the run. The multi-process theorem’s collision alternative still applies to these commits.
 
 ### A module built from source
 
@@ -190,7 +232,7 @@ The worker verifies that clients connecting to its session sockets or sending ca
 
 ## 6. What each result means
 
-All four verdicts below depend on the conditions above, including the producer history of every dependency used in the run.
+The conditions above apply to each use. For runs that load saved kernel state, include the producer history in §4.
 
 | Use | Result covered by the theorem under those conditions |
 |---|---|
@@ -198,6 +240,11 @@ All four verdicts below depend on the conditions above, including the producer h
 | Build (`leap build` or `lake build`) | Each published module contains the committed kernel section. A failed source build publishes no artifact from that attempt. After an edit, a root that only imports can wait for its commit. It is elaborated, which checks its imports for clashing names, and declares nothing, but has no artifact, is in no set and is not published. No kernel has then accepted its imports together. The first build that needs it commits it as any other module. Suppressing a refusal diagnostic with `suppressElabErrors` still fails the source build. On success, check which declarations the module retained. Lean code can catch an exception or capture a diagnostic. The kernel checks any replacement separately. |
 | Command line (`leap`, `leap exe`, `--run-main`) | Checking and building carry the same guarantee as a build. Running a checked program gives no guarantee about its runtime behavior. The standalone `leap-kernel` reader for line-delimited JSON (`read_and_check` in `kernel/src/main.rs`) is outside the claim. |
 | Language server | For a completed document version, the editor receives the checking diagnostics for the submitted declarations, and an error-free result covers that version’s retained declarations. The server publishes no compiled module. |
+| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. Imported theorem proofs may be omitted and their statements accepted as axioms. |
+| `leanchecker --fresh`, `leap check` and `lake check` | Fresh replay includes proofs from transitive imports. The check commands can reject an axiom before completing kernel replay. Only declarations actually accepted are covered. |
+| Replay with `--from-export` | The typed calls used to check the export are covered, independently of the standalone `leap-kernel` reader. |
+
+**Scope of replay.** The kernel theorems do not establish faithful decoding or translation, the correctness of comparisons with generated constructors and recursors, the completeness of an axiom report, agreement with stock Lean or the meaning of the exit status.
 
 **Worker replies.** The worker tries each permitted replacement in a separate check and keeps it only on success. Each refusal records either the accepted replacement or its absence. Strict checking allows no substitutions, and a rejected commit rolls back the module (`worker.rs:3882–3894,4135–4154,4200–4216,4270–4282`).
 
