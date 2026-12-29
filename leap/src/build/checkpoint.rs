@@ -6908,26 +6908,62 @@ fn sees_present_bodies(layout: &Layout, modules: &[usize]) -> Vec<bool> {
     seen
 }
 
-/// The artifact of the module `module` in the import closure over the direct imports `direct`, none when it isn't there, found by following the
-/// direct imports `below` of each artifact, but for those that `ends` says are over no such module. An error when an artifact is gone, or when
-/// a module of the closure is found with two artifacts.
-fn imported_artifact(
-    direct: &[crate::artifact::Import], module: &str, ends: impl Fn(&crate::artifact::Hash) -> bool,
-    mut below: impl FnMut(&crate::artifact::Hash) -> Option<std::rc::Rc<[crate::artifact::Import]>>,
-) -> Result<Option<crate::artifact::Hash>, ()> {
-    let mut found: rustc_hash::FxHashMap<String, crate::artifact::Hash> = Default::default();
-    let mut lists: Vec<std::rc::Rc<[crate::artifact::Import]>> = vec![direct.into()];
-    while let Some(list) = lists.pop() {
-        for import in list.iter() {
-            match found.get(&import.module) {
-                Some(hash) if *hash == import.hash => continue,
-                Some(_) => return Err(()),
-                None => found.insert(import.module.clone(), import.hash),
-            };
-            if !ends(&import.hash) { lists.push(below(&import.hash).ok_or(())?); }
+/// The artifacts, among those that the interface hits `voters` (each a module with its artifact, and what that was built over) were built over, of
+/// the modules that `wanted` names among the ones each depends on. Read from the old files below each hit, which must make up exactly what it says it was built over:
+/// none when a file is gone or they don't.
+fn built_over(
+    layout: &Layout, c: &CacheInputs<'_>, voters: &[(usize, crate::artifact::Hash, &(crate::artifact::Imports, bool))], wanted: impl Fn(usize) -> bool,
+) -> Option<Vec<(usize, crate::artifact::Hash)>> {
+    use crate::artifact::{Hash, Import};
+    type Name<'a> = std::borrow::Cow<'a, str>;
+    // An artifact is one node, whatever is built over it: the set's first, which end the walk, then the old ones.
+    let set = c.set_toolchain..layout.deps;
+    let mut names: Vec<Name<'_>> = layout.names[set.clone()].iter().map(|n| n.as_str().into()).collect();
+    let mut artifacts: Vec<(Hash, bool)> = set.clone().map(|k| (c.set_hashes[k], c.set_stand_ins[k])).collect();
+    let mut direct: Vec<Vec<usize>> = set.clone().map(|k| layout.imports[k].iter().filter(|(j, _)| *j >= set.start).map(|(j, _)| j - set.start).collect()).collect();
+    let mut at: rustc_hash::FxHashMap<Hash, usize> = artifacts.iter().enumerate().map(|(k, (hash, _))| (*hash, k)).collect();
+    let mut opened: rustc_hash::FxHashMap<Hash, &[Import]> = rustc_hash::FxHashMap::default();
+    let mut roots = Vec::with_capacity(voters.len());
+    for &(d, hash, (imports, stand_in)) in voters {
+        opened.insert(hash, imports.direct());
+        roots.push(*at.entry(hash).or_insert_with(|| {
+            names.push(layout.names[d].as_str().into());
+            artifacts.push((hash, *stand_in));
+            names.len() - 1
+        }));
+    }
+    let store = c.cache.store();
+    let mut done = set.len();
+    while done < names.len() {
+        let found: Vec<Option<std::borrow::Cow<'_, [Import]>>> = super::par::map(&artifacts[done..], |(hash, _)| match opened.get(hash) {
+            Some(list) => Some((*list).into()),
+            None => Some(Artifact::open(store, hash).ok()?.imports().ok()?.direct().to_vec().into()),
+        });
+        done = names.len();
+        for list in found {
+            let mut below = Vec::new();
+            for import in list?.iter() {
+                let k = *at.entry(import.hash).or_insert_with(|| {
+                    names.push(import.module.clone().into());
+                    artifacts.push((import.hash, import.stand_in));
+                    names.len() - 1
+                });
+                if names[k] != import.module || artifacts[k].1 != import.stand_in { return None; }
+                below.push(k);
+            }
+            direct.push(below);
         }
     }
-    Ok(found.get(module).copied())
+    let graph = super::import_closure::ImportGraph::new(names.iter().map(AsRef::as_ref).collect(), direct, roots.iter().copied()).ok()?;
+    let rooted: Vec<(usize, &crate::artifact::Imports)> = roots.iter().copied().zip(voters.iter().map(|(_, _, had)| &had.0)).collect();
+    if !super::par::map(&rooted, |&(root, had)| graph.imports(root, |j| Some(artifacts[j])).as_ref() == Some(had)).into_iter().all(|is| is) { return None; }
+    let mut versions: rustc_hash::FxHashMap<&str, Vec<usize>> = Default::default();
+    for (k, name) in names.iter().enumerate().skip(set.len()) { versions.entry(name.as_ref()).or_default().push(k); }
+    Some(voters.iter().zip(&roots).flat_map(|(&(d, ..), &root)| {
+        let (versions, graph, artifacts) = (&versions, &graph, &artifacts);
+        layout.dependencies(d).filter(|&j| wanted(j)).flat_map(move |j| versions.get(layout.names[j].as_str()).into_iter().flatten()
+            .filter(move |&&v| graph.is_below(v, root)).map(move |&v| (j, artifacts[v].0)))
+    }).collect())
 }
 
 fn resolve_kernel_baseline_with(
@@ -6983,23 +7019,9 @@ fn resolve_kernel_baseline_with(
 
     // The artifact that each interface hit was built over of each exact hit it depends on: of a direct import, or of a plugin of its library that it
     // imports through others.
-    let in_set: rustc_hash::FxHashSet<crate::artifact::Hash> = c.set_hashes.iter().copied().collect();
-    let mut opened: rustc_hash::FxHashMap<crate::artifact::Hash, Option<std::rc::Rc<[crate::artifact::Import]>>> = Default::default();
-    let mut had_of: Vec<(usize, crate::artifact::Hash)> = Vec::new();
-    for (&d, (imports, _)) in &iface_had {
-        let had: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = imports.direct().iter().map(|i| (i.module.as_str(), i.hash)).collect();
-        for j in layout.dependencies(d).filter(|&j| j >= layout.dep_end && needed[j] && !present[j] && exact(j)) {
-            let name = layout.names[j].as_str();
-            let found = if let Some(&hash) = had.get(name) { Some(hash) } else {
-                let direct = |hash: &crate::artifact::Hash| opened.entry(*hash).or_insert_with(|| Some(Artifact::open(store, hash).ok()?.imports().ok()?.direct().into())).clone();
-                match imported_artifact(imports.direct(), name, |hash| in_set.contains(hash), direct) {
-                    Ok(found) => found,
-                    Err(()) => return empty(),
-                }
-            };
-            had_of.extend(found.map(|hash| (j, hash)));
-        }
-    }
+    let voters: Vec<(usize, crate::artifact::Hash, &(crate::artifact::Imports, bool))> = iface_needed.iter()
+        .filter_map(|&k| Some((k, hits[k].as_ref()?.as_ref()?.entry.artifact, iface_had.get(&k)?))).collect();
+    let Some(had_of) = built_over(layout, c, &voters, |j| j >= layout.dep_end && needed[j] && !present[j] && exact(j)) else { return empty() };
     // Each module's direct imports outside the toolchain, once, in the order of [`crate::artifact::Imports::direct`].
     let distinct: rustc_hash::FxHashMap<usize, Vec<usize>> = (layout.deps..n).filter(|&k| needed[k]).map(|k| {
         let mut seen = rustc_hash::FxHashSet::default();
@@ -8342,6 +8364,8 @@ mod tests {
         assert_eq!(choose(&[(2, vec![0])], far(mid_2)), none);
         assert_eq!(choose(&[], far(mid_2)), mid_alone);
         assert_eq!(choose(&[(2, vec![0])], far([9; 32])), none);
+        // A file that says of F something else than the file of `Mid` below it.
+        assert_eq!(choose(&[], far(mid_0)), none);
         fs::remove_dir_all(&dir).unwrap();
     }
 
