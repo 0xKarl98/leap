@@ -1987,6 +1987,7 @@ fn a_files_commands_see_lakes_environment() {
         fs::write(root.join(file), text).unwrap();
     }
     fs::write(root.join("dep/Far.lean"), fs::read_to_string(dir.join("B/Dep.lean")).unwrap().replace("def dep", "def far")).unwrap();
+    assert_eq!(run(&stock, &["update"]).0, Some(0));
     for _ in 0..2 {
         let (code, out, err) = run(&leap, &["lean", "Near.lean"]);
         assert!(code == Some(0) && out.contains("none, true"), "{out}\n{err}");
