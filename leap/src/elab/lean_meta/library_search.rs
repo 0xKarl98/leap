@@ -1287,6 +1287,7 @@ fn index_eq_rhs_app<B: StaticExpr>(
 }
 
 fn index_eq_rhs_entry<B: StaticExpr>(
+    kind: SearchKind,
     b: &mut B,
     sub: &mut EqRhsSubIndex,
     entry: BucketEntry,
@@ -1298,25 +1299,44 @@ fn index_eq_rhs_entry<B: StaticExpr>(
     while let Some((_, body)) = b.peel_pi(ty) {
         ty = body;
     }
-    if index_eq_rhs_app(b, sub, entry, ty, app_scratch, sub_scratch) {
-        return;
+    let mut matched = false;
+    match kind {
+        SearchKind::LibrarySearch => {
+            if index_eq_rhs_app(b, sub, entry, ty, app_scratch, sub_scratch) {
+                matched = true;
+            }
+            let head = unwind_app(b, ty, outer_scratch);
+            if outer_scratch.len() == 2 && matches!(b.head_kind(head), HeadKind::Const(Some(h)) if b.wk().iff == Some(h)) {
+                let q = outer_scratch[0];
+                let p = outer_scratch[1];
+                if index_eq_rhs_app(b, sub, entry, p, app_scratch, sub_scratch) {
+                    matched = true;
+                }
+                if index_eq_rhs_app(b, sub, entry, q, app_scratch, sub_scratch) {
+                    matched = true;
+                }
+            }
+        }
+        SearchKind::Rewrites => {
+            let head = unwind_app(b, ty, outer_scratch);
+            let outer_nargs = outer_scratch.len();
+            if matches!(b.head_kind(head), HeadKind::Const(Some(h))
+                if (b.wk().eq == Some(h) && outer_nargs == 3) || (b.wk().iff == Some(h) && outer_nargs == 2))
+            {
+                let rhs = outer_scratch[0];
+                let lhs = outer_scratch[1];
+                if index_eq_rhs_app(b, sub, entry, lhs, app_scratch, sub_scratch) {
+                    matched = true;
+                }
+                if index_eq_rhs_app(b, sub, entry, rhs, app_scratch, sub_scratch) {
+                    matched = true;
+                }
+            }
+        }
     }
-    let head = unwind_app(b, ty, outer_scratch);
-    if outer_scratch.len() == 2 && matches!(b.head_kind(head), HeadKind::Const(Some(h)) if b.wk().iff == Some(h)) {
-        let q = outer_scratch[0];
-        let p = outer_scratch[1];
-        let mut matched = false;
-        if index_eq_rhs_app(b, sub, entry, p, app_scratch, sub_scratch) {
-            matched = true;
-        }
-        if index_eq_rhs_app(b, sub, entry, q, app_scratch, sub_scratch) {
-            matched = true;
-        }
-        if matched {
-            return;
-        }
+    if !matched {
+        sub.rhs_star.push(entry);
     }
-    sub.rhs_star.push(entry);
 }
 
 fn ensure_eq_rhs_sub_indices<C: Core>(
@@ -1390,6 +1410,7 @@ fn ensure_eq_rhs_sub_indices<C: Core>(
                     _marker: std::marker::PhantomData,
                 };
                 index_eq_rhs_entry(
+                    kind,
                     &mut backend,
                     &mut sub,
                     entry,
@@ -1421,6 +1442,7 @@ fn ensure_eq_rhs_sub_indices<C: Core>(
                             name_cache,
                         };
                         index_eq_rhs_entry(
+                            kind,
                             &mut backend,
                             &mut sub,
                             entry,
@@ -1440,6 +1462,7 @@ fn ensure_eq_rhs_sub_indices<C: Core>(
                             caches: &mut caches,
                         };
                         index_eq_rhs_entry(
+                            kind,
                             &mut backend,
                             &mut sub,
                             entry,
@@ -4847,6 +4870,13 @@ mod tests {
         let eq_lhs = st.app(eq_ty, p_c);
         let eq_full = st.app(eq_lhs, p_c);
         let thm_ty = st.pi(Name::ANON, BI::Implicit, sort_max, eq_full);
+        let inner_eq_ty = st.app(eq_c, b0);
+        let inner_eq_lhs = st.app(inner_eq_ty, p_c);
+        let inner_eq = st.app(inner_eq_lhs, b0);
+        let outer_eq_ty = st.app(eq_c, prop);
+        let outer_eq_lhs = st.app(outer_eq_ty, p_c);
+        let outer_eq_prop = st.app(outer_eq_lhs, inner_eq);
+        let outer_thm = st.pi(Name::ANON, BI::Implicit, sort_max, outer_eq_prop);
 
         let mut backend = StoreExpr { st: &st, env: &env, info: &info, wk: &wk, caches: &mut caches };
 
@@ -4892,5 +4922,15 @@ mod tests {
         classify_rewrites_constant_type(&mut backend, &mut rw_buckets, e6, coe_chain, &mut pi_doms, &mut scratch, &mut sub_scratch);
         assert!(rw_buckets.root_fallback.is_empty());
         assert!(rw_buckets.root_buckets.is_empty());
+
+        // In Rewrites, an outer `Eq Prop P (Eq α P y)` peels the outer `Eq` and indexes the inner
+        // `Eq`'s `rhs` (`y`, BVar -> `rhs_star`), not the outer `Eq`'s `rhs` (`Eq α P y`).
+        let e7 = BucketEntry::env(0, 7, false);
+        let mut eq_rhs_sub = EqRhsSubIndex::default();
+        let mut outer_s = Vec::new();
+        let mut app_s = Vec::new();
+        index_eq_rhs_entry(SearchKind::Rewrites, &mut backend, &mut eq_rhs_sub, e7, outer_thm, &mut outer_s, &mut app_s, &mut sub_scratch);
+        assert_eq!(eq_rhs_sub.rhs_star, vec![e7]);
+        assert!(eq_rhs_sub.by_rhs.is_empty());
     }
 }
