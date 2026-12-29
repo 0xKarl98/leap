@@ -179,6 +179,39 @@ impl SetIndexEntry {
     fn row(&self) -> IndexRow<'_> { (&self.hash, &self.header, &self.directory) }
 }
 
+/// An artifact's header and directory as an entry of the user's cache records them.
+#[derive(Clone)]
+pub(crate) struct RecordedHeader(Vec<u8>);
+
+impl RecordedHeader {
+    pub(crate) fn of(header: &(Header, crate::artifact::Directory)) -> Self {
+        Self(bincode::serialize(header).expect("an artifact's header"))
+    }
+
+    pub(crate) fn to_hex(&self) -> String { self.0.iter().map(|b| format!("{b:02x}")).collect() }
+
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
+        let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+        let digits = text.as_bytes();
+        (digits.len() % 2 == 0).then(|| digits.chunks_exact(2).map(|d| Some(digit(d[0])? << 4 | digit(d[1])?)).collect()).flatten().map(Self)
+    }
+}
+
+/// The headers that the cache's entries recorded, by their artifacts' hashes: a set this process writes takes them from here, where it would
+/// open each of a workspace's artifacts.
+static RECORDED_HEADERS: std::sync::Mutex<Option<rustc_hash::FxHashMap<Hash, RecordedHeader>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn record_headers(headers: impl Iterator<Item = (Hash, RecordedHeader)>) {
+    RECORDED_HEADERS.lock().expect("the recorded headers").get_or_insert_default().extend(headers);
+}
+
+/// The header and directory of module `module`'s artifact `hash` at `path`.
+pub(crate) fn header_of(path: &Path, module: &str, hash: &Hash) -> (Header, crate::artifact::Directory) {
+    let recorded = RECORDED_HEADERS.lock().expect("the recorded headers").as_ref().and_then(|all| all.get(hash).cloned());
+    recorded.and_then(|header| bincode::deserialize::<(Header, crate::artifact::Directory)>(&header.0).ok()).filter(|(header, _)| header.module == module)
+        .unwrap_or_else(|| Artifact::header(path, hash).unwrap_or_else(|e| panic!("{module}: {e}")))
+}
+
 fn cache_index_path(manifest_hash: &Hash) -> PathBuf {
     crate::elab::lean_meta::cache_dir()
         .join("set-indices")
@@ -557,7 +590,7 @@ pub(crate) fn modules_of(dir: &Path, listed: &[(impl AsRef<str> + Sync, Hash)]) 
     super::par::map(listed, |(module, hash)| {
         let module = module.as_ref();
         let path = crate::artifact::path(&store, hash);
-        let (header, directory) = Artifact::header(&path, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
+        let (header, directory) = header_of(&path, module, hash);
         assert_eq!(header.module, module, "{}: modules.txt names {module} for artifact {}", dir.display(), crate::artifact::hex(hash));
         Module { directory, header, hash: *hash, path }
     })
@@ -1143,7 +1176,7 @@ impl DependencySet {
             }
             Artifacts::Stores(_) => super::par::map(modules, |(module, hash)| {
                 let path = crate::artifact::path(&artifacts, hash);
-                let (header, directory) = Artifact::header(&path, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
+                let (header, directory) = header_of(&path, module, hash);
                 assert_eq!(header.module, *module, "{}: modules.txt names {module} for artifact {}", staging.display(), crate::artifact::hex(hash));
                 SetIndexEntry { hash: *hash, header, directory }
             }),
@@ -1256,7 +1289,7 @@ impl DependencySet {
                     return cached.clone();
                 }
                 let path = crate::artifact::path(&artifacts, hash);
-                let (header, directory) = Artifact::header(&path, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
+                let (header, directory) = header_of(&path, module, hash);
                 assert_eq!(header.module, *module, "{}: modules.txt names {module} for artifact {}", dir.display(), crate::artifact::hex(hash));
                 SetIndexEntry { hash: *hash, header, directory }
             });
@@ -1564,7 +1597,7 @@ impl DependencySet {
                 return cached.clone();
             }
             let path = crate::artifact::path(&artifacts, hash);
-            let (header, directory) = Artifact::header(&path, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
+            let (header, directory) = header_of(&path, module, hash);
             assert_eq!(header.module, *module, "{}: modules.txt names {module} for artifact {}", dir.display(), crate::artifact::hex(hash));
             SetIndexEntry { hash: *hash, header, directory }
         });
