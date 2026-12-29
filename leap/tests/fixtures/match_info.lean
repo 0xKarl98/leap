@@ -52,6 +52,14 @@ namespace Declines
 #trees_in example := (· + 1 : Nat → Nat)
 #trees_in example (n : Nat) (h : n + 1 = 0) : Nat := nomatch (n + 1), h
 end Declines
+namespace Macros
+-- Lean expands parentheses and an ascription that is a `·` function before it tries an elaborator.
+@[scoped term_elab Lean.Parser.Term.paren] def forParen : TermElab := fun _ _ => pure (mkNatLit 42)
+@[scoped term_elab Lean.Parser.Term.typeAscription] def forAscription : TermElab := fun _ _ => pure (mkNatLit 42)
+#trees_in example (n : Nat) : Nat := (n)
+#trees_in example := (· + 1 : Nat → Nat)
+#trees_in example (n : Nat) : Nat := (n : Nat)
+end Macros
 
 -- The type of each term of a declaration, as a linter sees it once the declaration is over.
 run_cmd addLinter { name := `types, run := fun stx => do

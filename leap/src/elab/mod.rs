@@ -2748,8 +2748,9 @@ impl<C: Core> Elab<C> {
                         self.push_info_leaf(info);
                     }
                     elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.elabMatch"));
-                } else if kind == self.k.type_ascription && is_macro {
-                    elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.expandTypeAscription"));
+                } else if is_macro {
+                    let expand = if kind == self.k.paren { "Lean.Elab.Term.expandParen" } else { "Lean.Elab.Term.expandTypeAscription" };
+                    elaborator = info_tree::Elaborator::Decl(self.m.n(expand));
                 }
             }
             r = self.with_term_info_context(elaborator, stx, expected, |me| {
