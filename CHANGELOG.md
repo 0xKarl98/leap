@@ -4,6 +4,7 @@
 
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
+- Messages that show a whole command keep its doc comments. With Lean 4.37, `/-- text -/` was shown as `/---/`.
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
@@ -14,7 +15,6 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
-- Messages that show a whole command keep its doc comments. With Lean 4.37, `/-- text -/` was shown as `/---/`.
 
 ## 4.37-0.18, 4.36-0.18
 
