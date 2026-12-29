@@ -17,9 +17,8 @@
 # - reading a dependency's theorem proof, with the server down, serving corrupt suffixes, under --offline and
 #   --no-cache (no request reaching the server), and up;
 # - compiling a definition against a dependency's, which reads its cold entries, with the server down;
-# - where a declaration is written, which completes its module's artifact alone;
-# - in the language server, the proof with the server down beside a file that needs no deferred part, and a partial
-#   set without its kernel image;
+# - in the language server, the proof with the server down beside a file that needs no deferred part, a hover, which completes
+#   the artifact of its constant's module alone, and a partial set without its kernel image;
 # - a build that succeeds online, whose background completion (`leap cache complete`) completes the artifacts after it.
 # - a baseline (`leap cache get --baseline=ID`): the dependencies as a published producer built them, the workspace's
 #   dependency set as it is, offline too, refused when it or the workspace's inputs are not those it is of.
@@ -67,9 +66,9 @@ printf 'import Lake\nopen Lake DSL\n\npackage base\n\n@[default_target]\nlean_li
 mkdir "$work/base/Base"
 printf 'import Base\n\ntheorem Base.more : Base.one + 1 = 2 := by decide\n' > "$work/base/Base/More.lean"
 printf 'def Base.one : Nat := 1\n' > "$work/base/Base.lean"
-# Two modules of the module system, whose declarations' positions an importer finds only at the server level.
-printf 'module\n\npublic theorem Base.below : 1 + 1 = 2 := rfl\n' > "$work/base/Base/Below.lean"
-printf 'module\n\npublic import Base.Below\n\npublic theorem Base.written : 1 + 1 = 2 := Base.below\n' > "$work/base/Base/Written.lean"
+# Two modules of the module system, whose documentation an importer's language server finds at the server level.
+printf 'module\n\n/-- The one below. -/\npublic theorem Base.below : 1 + 1 = 2 := rfl\n' > "$work/base/Base/Below.lean"
+printf 'module\n\npublic import Base.Below\n\n/-- The one above. -/\npublic theorem Base.above : 1 + 1 = 2 := Base.below\n' > "$work/base/Base/Above.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/base/"
 git -C "$work/base" init -q -b main
 git -C "$work/base" add -A
@@ -546,15 +545,6 @@ leap build Compiled > "$work/compiled-down.log" 2>&1 || { cat "$work/compiled-do
 rebuilt "$work/compiled-down.log" "Dep"
 same_messages "$work/compiled-down.log" "$work/compiled-up.log" Compiled.lean
 
-# 5b. Where a declaration is written, as an editor's hover and "go to definition" ask: of the modules that a file imports, that completes
-# the declaration's own alone, whose cold entries say it.
-consumer ranges
-printf 'module\n\nimport Base.Written\npublic meta import Lean.Elab.Command\n\nrun_cmd Lean.logInfo m!"known: {(← Lean.findDeclarationRanges? ``Base.written).isSome}"\n' > Ranges.lean
-before=$(partial)
-leap env lean Ranges.lean > "$work/ranges.log" 2>&1 || { cat "$work/ranges.log" >&2; fail "ranges: lean failed"; }
-grep -q "known: true" "$work/ranges.log" || { cat "$work/ranges.log" >&2; fail "ranges: no place of Base.written"; }
-[ "$(partial)" = $((before - 1)) ] || fail "ranges: $before artifacts partial before, $(partial) after, not one fewer"
-
 # 6. The language server: the proof with the server up, then down, beside a file that needs no deferred part: the
 # same messages, no cache failure, and none of the other file.
 consumer editor
@@ -569,6 +559,16 @@ grep "^Proof.lean: " "$work/editor-up.log" > "$work/editor-up-proof.log" || true
 grep "^Proof.lean: " "$work/editor-down.log" > "$work/editor-down-proof.log" || true
 [ -s "$work/editor-up-proof.log" ] || { cat "$work/editor-up.log" >&2; fail "editor: no message of Proof.lean online"; }
 diff "$work/editor-down-proof.log" "$work/editor-up-proof.log" >&2 || fail "editor: other messages of Proof.lean with the server down than online"
+
+# 6b. A hover shows its constant's documentation, a cold entry of its module: of the modules that the file imports, that completes this one
+# alone. Nothing completes the others in the background, as the get's request for it is taken away.
+consumer editor-hover
+rm .lake/leap/completion-pending
+printf 'module\n\nimport Base.Above\n\n#check Base.above\n' > Hover.lean
+before=$(partial)
+LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean@Base.above > "$work/editor-hover.log" 2>&1 || { cat "$work/editor-hover.log" >&2; fail "editor-hover: the language server failed"; }
+grep -q "^Hover.lean: hover: .*The one above\." "$work/editor-hover.log" || { cat "$work/editor-hover.log" >&2; fail "editor-hover: no documentation of Base.above"; }
+[ "$(partial)" = $((before - 1)) ] || fail "editor-hover: $before artifacts partial before, $(partial) after, not one fewer"
 
 # 7. The language server's template loads a partial set without its kernel image, with the server down: the
 # dependencies' modules build from source, and the file reports no cache failure.
