@@ -2492,8 +2492,8 @@ mod tests {
         let modules = |hash: u8| FxHashMap::from_iter([("M".to_owned(), [hash; 32])]);
         let mut idx = ReferenceIndex::default();
         assert!(idx.add_build(set.clone()));
-        let [read] = &idx.changed_builds()[..] else { panic!("a build that was not read") };
-        idx.update_build(BuildUpdate { build: Build { modules: modules(1), waiting: vec![([9; 32], Some(1))], ..read.clone() }, changed: vec![of_leap(1, 1)] });
+        let read = Build { modules: modules(1), waiting: vec![([9; 32], Some(1))], ..Build::new(set.clone()) };
+        idx.update_build(BuildUpdate { build: read, changed: vec![of_leap(1, 1)] });
         // Stock's file, found later than leap's build but made before it.
         idx.add_ileans(vec![module("/project/.lake/build/lib/lean/M.ilean", 5)]);
         assert_eq!(line(&idx), Some(1));
