@@ -4762,6 +4762,7 @@ fn feed_module_flat(
         quot_declared: &mut bool,
         eq_name: kt::Name,
         is_fresh: bool,
+        in_view: bool,
         emit_timing: bool,
         timings: &mut ParentTimings,
     ) -> Result<(), String> {
@@ -4791,6 +4792,7 @@ fn feed_module_flat(
                         quot_declared,
                         eq_name,
                         is_fresh,
+                        in_view,
                         emit_timing,
                         timings,
                     )?;
@@ -4813,7 +4815,7 @@ fn feed_module_flat(
         let res: Result<(), String> = (|| match &c.kind {
             ModKind::Axiom => {
                 if already_declared {
-                    if is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t)) {
+                    if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t))) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -4832,7 +4834,7 @@ fn feed_module_flat(
             }
             ModKind::Def { value, hints, .. } => {
                 if already_declared {
-                    if is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t)) {
+                    if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t))) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -4887,7 +4889,7 @@ fn feed_module_flat(
                     {
                         return Ok(());
                     }
-                    if !visible_clash {
+                    if !in_view && !visible_clash {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -4943,7 +4945,7 @@ fn feed_module_flat(
                         });
                         return Ok(());
                     }
-                    if is_fresh || !visible_clash {
+                    if !in_view && (is_fresh || !visible_clash) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -4963,7 +4965,7 @@ fn feed_module_flat(
             }
             ModKind::Opaque { value, .. } => {
                 if already_declared {
-                    if is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t)) {
+                    if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t))) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -4991,7 +4993,7 @@ fn feed_module_flat(
                 for &an in all {
                     let akn = tr.name(an);
                     if input.declared(akn) {
-                        if is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(akn, t)) {
+                        if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(akn, t))) {
                             return Err(FALLBACK_SENTINEL.into());
                         }
                         return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, akn));
@@ -5039,6 +5041,7 @@ fn feed_module_flat(
                                     quot_declared,
                                     eq_name,
                                     is_fresh,
+                                    in_view,
                                     emit_timing,
                                     timings,
                                 )?;
@@ -5070,6 +5073,7 @@ fn feed_module_flat(
                                         quot_declared,
                                         eq_name,
                                         is_fresh,
+                                        in_view,
                                         emit_timing,
                                         timings,
                                     )?;
@@ -5210,6 +5214,7 @@ fn feed_module_flat(
                         quot_declared,
                         eq_name,
                         is_fresh,
+                        in_view,
                         emit_timing,
                         timings,
                     )?;
@@ -5250,6 +5255,7 @@ fn feed_module_flat(
                 quot_declared,
                 eq_name,
                 is_fresh,
+                in_view,
                 emit_timing,
                 timings,
             )?;
@@ -5275,6 +5281,7 @@ fn feed_module_flat(
                 quot_declared,
                 eq_name,
                 is_fresh,
+                in_view,
                 emit_timing,
                 timings,
             )?;
@@ -6177,7 +6184,7 @@ fn run_isolated_check_inner(
     }
 
     let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
-    if !req.fresh {
+    if !req.fresh || allowed_axioms_opt.is_some() {
         mod_trans_imports = vec![ModBitSet::new(n_mods); n_mods];
         for (idx, m) in header.mods.iter().enumerate() {
             let mut trans = ModBitSet::new(n_mods);
@@ -6242,7 +6249,7 @@ fn run_isolated_check_inner(
                 &pm,
                 &k_names,
                 &input,
-                None,
+                Some(&mod_trans_imports[idx]),
                 &mut axiom_gids,
                 &mut axiom_best_ref,
                 &allowed_axiom_knames,

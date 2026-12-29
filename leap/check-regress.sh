@@ -677,5 +677,65 @@ assert "sneakyAx" in json.dumps(d), d
 PY
 '
 
+# View-scoped axiom tracking across siblings: one sibling declares `axiom foo : False`, the other declares
+# `def foo : Nat := 1` and uses it. Run with both topological orders (axiom in ExeA/def in ExeB, and
+# def in ExeA/axiom in ExeB) for both unused-axiom (accepted) and used-axiom (rejected, reporting `foo`
+# once attributed to `fromAxMod`).
+for ax_mod in ExeA ExeB; do
+  if [ "$ax_mod" = "ExeA" ]; then def_mod=ExeB; else def_mod=ExeA; fi
+  SCOPE="$TMP/sib_scope_${ax_mod}"
+  mkdir -p "$SCOPE"
+  printf '%s\n' "$TOOLCHAIN" > "$SCOPE/lean-toolchain"
+  cat > "$SCOPE/lakefile.toml" << 'EOF'
+name = "sib_scope"
+defaultTargets = ["ExeA", "ExeB"]
+[[lean_lib]]
+name = "ExeA"
+[[lean_lib]]
+name = "ExeB"
+EOF
+  cat > "$SCOPE/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "sib_scope", "lakeDir": ".lake"}
+EOF
+  # Mirror: `axiom foo` in `$ax_mod` is unused while `def foo` in `$def_mod` is used -> accepted.
+  cat > "$SCOPE/$ax_mod.lean" << 'EOF'
+axiom foo : False
+def main : IO Unit := pure ()
+EOF
+  cat > "$SCOPE/$def_mod.lean" << 'EOF'
+def foo : Nat := 1
+theorem useDef : foo = 1 := rfl
+def main : IO Unit := IO.println foo
+EOF
+  check "sibling-axiom-scope-unused-def-only-$ax_mod" bash -lc '
+    j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$SCOPE"'" --json 2>"'"$TMP/sc1.err"'") &&
+    python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "accepted", d
+PY
+  '
+  # Active axiom: `$ax_mod` uses `axiom foo` in `fromAxMod`, `$def_mod` uses `def foo` in `useDef` -> rejected
+  # with `foo` reported once and attributed to `fromAxMod` (not `useDef`).
+  cat > "$SCOPE/$ax_mod.lean" << 'EOF'
+axiom foo : False
+theorem fromAxMod : False := foo
+def main : IO Unit := pure ()
+EOF
+  check "sibling-axiom-scope-used-reported-once-$ax_mod" bash -lc '
+    rc=0
+    j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$SCOPE"'" --json 2>"'"$TMP/sc2.err"'") || rc=$?
+    [ "$rc" -eq 1 ] &&
+    python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "failure", d
+ax = d["report"]["check_axioms"]["output"]["str"]["string"]
+assert ax.count("'\''foo'\''") == 1, ax
+assert "fromAxMod" in ax and "useDef" not in ax, ax
+PY
+  '
+done
+
 echo "=== check-regress: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]
