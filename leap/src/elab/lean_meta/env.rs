@@ -8944,7 +8944,7 @@ fn default_instance_state_in<C: Core>(rt: &mut Rt<H<C>>, pext: Ref<'_>, env: Ref
     let async_mode = pext.field(0).field(2);
     if !lean_states(checked.exts()) {
         if let Some(state) = proof_extension_state(
-            rt, checked, pext.field(0), async_mode, Obj::<lean::Name>::anonymous_impl().borrow(),
+            rt, checked, pext.field(0), async_mode, Obj::<lean::Name>::anonymous_impl().borrow().erase(),
         )? {
             return Ok(state.ref_handle().field(1).field(1).to_owned());
         }
