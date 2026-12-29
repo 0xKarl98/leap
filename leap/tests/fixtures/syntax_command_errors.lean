@@ -50,3 +50,31 @@ example := f%
 def g : TermElabM Expr := do
   let x := none
   return mkNatLit 1
+
+-- Bodies with a metavariable that no error names.
+elab "freshHole%" : term <= expected => Meta.mkFreshExprMVar expected
+elab "badBody%" : term => freshHole%
+#check Nat
+example := badBody%
+elab "badCommand" : command => freshHole%
+badCommand
+macro "badMacro%" : term => freshHole%
+example := badMacro%
+elab "badRec%" : term => do
+  let rec f (n : Nat) : Nat := freshHole%
+  return mkNatLit (f 1)
+example := badRec%
+def ordinary : TermElab := fun _ _ => freshHole%
+#print axioms ordinary
+elab "good%" : term => pure (mkNatLit 1)
+#eval good%
+
+-- One command that makes a definition for each kind of syntax: each has its own errors.
+syntax "firstElab%" : term
+syntax "secondElab%" : term
+elab_rules : term
+  | `(firstElab%) => return _
+  | `(secondElab%) => return _
+macro_rules
+  | `(firstElab%) => return _
+  | `(secondElab%) => return _

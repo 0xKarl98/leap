@@ -1573,9 +1573,9 @@ fn elab_general_compat_matches_stock() {
 }
 
 /// leap's output for the file `source` and its exit status are stock's, but for the numbers of metavariables: these
-/// depend on how many an implementation makes. Stock's output contains `expected`.
+/// depend on how many an implementation makes. Stock's output contains `expected`, and its exit status is `status`.
 #[track_caller]
-fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
+fn check_output_is_stocks(name: &'static str, source: &str, expected: &str, status: i32) {
     let fixture = Project::temporary(name);
     let root = &fixture.0;
     let (leap, home, elan) = leap_install(root);
@@ -1593,7 +1593,7 @@ fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
         (text, out.status.code())
     };
     let stock = run(&mut Command::new(elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lean")));
-    assert!(stock.0.contains(expected), "{}", stock.0);
+    assert!(stock.0.contains(expected) && stock.1 == Some(status), "{:?}: {}", stock.1, stock.0);
     let leap = run(Command::new(&leap).args(["env", "lean"]).env("HOME", &home));
     assert_eq!(leap.0, stock.0);
     assert_eq!(leap.1, stock.1);
@@ -1603,21 +1603,21 @@ fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
 /// arguments, projections in inaccessible terms, and what binds a variable (#1243).
 #[test]
 fn terms_of_patterns_have_stocks_info() {
-    check_output_is_stocks("pattern_terms", include_str!("../fixtures/pattern_terms.lean"), "2: Bar.b false");
+    check_output_is_stocks("pattern_terms", include_str!("../fixtures/pattern_terms.lean"), "2: Bar.b false", 0);
 }
 
 /// The body of an `elab`, `macro`, `macro_rules` or `elab_rules` command that fails has stock's errors at their places,
 /// and no others (#1460).
 #[test]
 fn bodies_of_syntax_commands_have_stocks_errors() {
-    check_output_is_stocks("syntax_command_errors", include_str!("../fixtures/syntax_command_errors.lean"), "failed to infer `let` declaration type");
+    check_output_is_stocks("syntax_command_errors", include_str!("../fixtures/syntax_command_errors.lean"), "failed to infer `let` declaration type", 1);
 }
 
 /// A `match` and what its elaboration expands to have stock's info: types, elaborators and positions, and the types a
 /// linter infers once the declaration is over, an `example`'s too (#1439).
 #[test]
 fn matches_have_stocks_info() {
-    check_output_is_stocks("match_info", include_str!("../fixtures/match_info.lean"), "Lean.Elab.Term.elabMatch : Option Nat");
+    check_output_is_stocks("match_info", include_str!("../fixtures/match_info.lean"), "Lean.Elab.Term.elabMatch : Option Nat", 0);
 }
 
 /// Restoring after a postponed synthetic metavariable re-postpones (`resumePostponed`,

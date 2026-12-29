@@ -249,7 +249,8 @@ impl<C: Core> Elab<C> {
     /// makes (matchers), then the definition, metavariables instantiated, with the regular hints Lean gives it.
     /// The elaboration's terms are discarded by the next elaboration unless persisted; auxiliary metadata stays as the command commits it.
     pub(super) fn syntax_value(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
-        self.with_fresh_aux_name_base(decl, |me| me.syntax_value_inner(value, ty, decl, attrs))
+        // Each definition is a command of its own: it has reports that an error of the same command suppresses.
+        self.with_fresh_aux_name_base(decl, |me| me.with_core_messages(|me| Ok(me.syntax_value_inner(value, ty, decl, attrs)))?)
     }
 
     fn syntax_value_inner(&mut self, value: &crate::syntax::Syntax, ty: &crate::syntax::Syntax, decl: Name, attrs: &Stx) -> R<super::Definition> {
@@ -336,34 +337,19 @@ impl<C: Core> Elab<C> {
         }
         let mut out = Vec::new();
         let [before, after] = self.drain_aux_decls_around(aux_before.unwrap_or(usize::MAX));
-        let mut kernel_replacements = Vec::new();
+        let mut refusals = Vec::new();
         let mut check_limits = rustc_hash::FxHashMap::default();
         let mut push_aux = |me: &mut Self, a: crate::elab::decl::AuxDecl, out: &mut Vec<(Const, crate::modules::Exported)>| -> R<()> {
             let (ty, value) = (crate::env::strip_unexported_mdata(me.m.st(), a.ty), crate::env::strip_unexported_mdata(me.m.st(), a.value));
-            let st = me.m.st_ref();
-            let unclosed = [ty, value].iter().any(|&e| st.ex.has_any_mvar(e) || st.has_fvar(e));
             let kind = a.const_kind(value);
-            let mut c = Const { name: a.name, lparams: a.lparams, ty, kind, unsafe_: a.unsafe_ };
+            let c = Const { name: a.name, lparams: a.lparams, ty, kind, unsafe_: a.unsafe_ };
             if let Some(limit) = a.check_limit { check_limits.insert(a.name, limit); }
-            if let Some(mut axiom) = a.kernel_replacement {
-                axiom.ty = me.m.st().persist(axiom.ty).expect("the persistent segment is full");
-                let preliminary = if unclosed {
-                    let info = me.preliminary_decl_info(&c)?;
-                    c = (*axiom).clone();
-                    Some(info)
-                } else {
-                    None
-                };
-                kernel_replacements.push(super::KernelRecovery { axiom: *axiom, preliminary });
-            } else {
-                if unclosed {
-                    return Err("elaboration: an auxiliary declaration is not closed".into());
-                }
+            if a.kernel_replacement.is_none() {
                 // `addDecl`'s `warnIfUsesSorry`, at the command.
                 let reference = me.get_ref().clone();
                 me.warn_if_uses_sorry(&reference, &[&c])?;
             }
-            out.push((c, a.exported));
+            out.push((me.prepare_syntax_const(c, a.kernel_replacement.map(|axiom| *axiom), &mut refusals)?, a.exported));
             Ok(())
         };
         for a in before {
@@ -392,11 +378,25 @@ impl<C: Core> Elab<C> {
         let c = Const { kind: crate::env::Kind::Def { value: x, hints, all: crate::env::Block::Alone, partial: false }, ..probe };
         let reference = self.get_ref().clone();
         self.warn_if_uses_sorry(&reference, &[&c])?;
-        out.push((c, exported));
+        let (at, main) = (out.len(), c);
         for a in after {
             push_aux(self, a, &mut out)?;
         }
-        Ok(super::Definition { consts: out, kernel_replacements, check_limits, groups, has_error: self.has_sorry(x) })
+        let main = self.prepare_syntax_const(main, None, &mut refusals)?;
+        out.insert(at, (main, exported));
+        let has_error = self.has_sorry(x) || self.m.st_ref().ex.has_any_mvar(x);
+        Ok(super::Definition { consts: out, refusals, check_limits, groups, has_error })
+    }
+
+    /// The constant `c` as it is published: when the kernel can't take its terms, an axiom, with the refusal in `refusals`.
+    fn prepare_syntax_const(&mut self, c: Const, replacement: Option<Const>, refusals: &mut Vec<(Name, crate::elab::command::LocalRefusal)>) -> R<Const> {
+        let (c, refusal) = self.prepare_publication(c, replacement)?;
+        if let Some(refusal) = refusal {
+            let st = self.m.st();
+            let refusal = refusal.map(|axiom| Const { ty: st.persist(axiom.ty).expect("the persistent segment is full"), ..axiom }, |info| info);
+            refusals.push((c.name, refusal));
+        }
+        Ok(c)
     }
 
     /// The generated `meta def`'s body exposure, including its explicit declaration attributes.
@@ -626,15 +626,13 @@ impl<C: Core> Elab<C> {
             self.m.set_lctx(lctx);
             traced?;
         }
-        let mut kernel_replacements: rustc_hash::FxHashMap<_, _> =
-            out.kernel_replacements.into_iter().map(|r| (r.axiom.name, r)).collect();
+        let mut refusals: rustc_hash::FxHashMap<_, _> = out.refusals.into_iter().collect();
+        // Lean's `addDecl` throws for these, before the definition is compiled.
+        let malformed: Vec<Name> = refusals.iter().filter(|(_, r)| matches!(r, crate::elab::command::Refusal::Malformed { .. })).map(|(n, _)| *n).collect();
         for (c, export) in out.consts {
             let name = c.name;
-            if let Some(recovery) = kernel_replacements.remove(&name) {
-                self.publish_decl(c, export, Some(recovery.axiom), out.check_limits.get(&name).copied())?;
-                if let Some(info) = recovery.preliminary {
-                    self.retain_preliminary_decl(name, info, export)?;
-                }
+            if let Some(refusal) = refusals.remove(&name) {
+                self.publish_prepared(c, export, Some(refusal), out.check_limits.get(&name).copied())?;
             } else {
                 self.install_const(c.clone(), export)?;
                 self.effects.consts.push(c);
@@ -654,7 +652,7 @@ impl<C: Core> Elab<C> {
         let mut ranges = out.ranges;
         for name in out.metas {
             self.mark_meta(name);
-            if !out.groups.iter().any(|g| g.members.iter().any(|(m, _)| *m == name)) {
+            if !malformed.contains(&name) && !out.groups.iter().any(|g| g.members.iter().any(|(m, _)| *m == name)) {
                 // A lifted let-rec group queues its own pre-definitions.
                 self.fork_command_aux_names(1);
                 self.with_command_aux_names(|me| me.compile_later(&[name]));

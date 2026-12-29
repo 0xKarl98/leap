@@ -66,7 +66,7 @@ impl<A, V> Refusal<A, V> {
     }
 }
 
-type LocalRefusal = Refusal<crate::env::Const, super::lean_meta::PreliminaryConstant>;
+pub(super) type LocalRefusal = Refusal<crate::env::Const, super::lean_meta::PreliminaryConstant>;
 
 /// What a command added: constants (auxiliary ones included, in Lean's order), elaboration data records (as
 /// `TermElab.lean meta` writes them) and parser state changes.
@@ -2945,9 +2945,17 @@ impl<C: Core> Elab<C> {
         &mut self, c: crate::env::Const, exported: crate::modules::Exported,
         replacement: Option<crate::env::Const>, limit: Option<crate::kernel::worker::CheckLimit>,
     ) -> R<()> {
+        let (c, refusal) = self.prepare_publication(c, replacement)?;
+        self.publish_prepared(c, exported, refusal, limit)
+    }
+
+    /// [`Self::publish_decl`] of a declaration that `prepare_publication` prepared.
+    pub(super) fn publish_prepared(
+        &mut self, c: crate::env::Const, exported: crate::modules::Exported,
+        refusal: Option<LocalRefusal>, limit: Option<crate::kernel::worker::CheckLimit>,
+    ) -> R<()> {
         let name = c.name;
         let branch = self.branch_decls.remove(&name);
-        let (c, refusal) = self.prepare_publication(c, replacement)?;
         if self.branch_realized.contains(&name) {
             self.publish_realized_const(c, exported)?;
             self.apply_aux_limit(name, limit);

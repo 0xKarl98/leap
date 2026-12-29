@@ -66,18 +66,14 @@ impl From<&str> for Error {
     }
 }
 
-struct KernelRecovery {
-    axiom: Const,
-    preliminary: Option<super::lean_meta::PreliminaryConstant>,
-}
-
 /// The constants and publication actions of a generated `meta def`.
 pub struct Definition {
     consts: Vec<(Const, Exported)>,
-    kernel_replacements: Vec<KernelRecovery>,
+    /// What the kernel refuses of `consts`, whose terms are closed (`prepare_publication`).
+    refusals: Vec<(Name, super::command::LocalRefusal)>,
     check_limits: rustc_hash::FxHashMap<Name, crate::kernel::worker::CheckLimit>,
     groups: Vec<super::decl::PreDefGroup>,
-    /// Whether an error left a `sorry` in the value: Lean doesn't compile it, and its attributes fail.
+    /// Whether an error left a `sorry` in the value, or metavariables: Lean doesn't compile it, and its attributes fail.
     has_error: bool,
 }
 
@@ -173,7 +169,8 @@ pub trait Host {
 pub struct Out {
     /// Constants with the exported forms captured where each declaration was elaborated.
     pub consts: Vec<(Const, Exported)>,
-    kernel_replacements: Vec<KernelRecovery>,
+    /// What the kernel refuses of `consts`, whose terms are closed (`prepare_publication`).
+    refusals: Vec<(Name, super::command::LocalRefusal)>,
     check_limits: rustc_hash::FxHashMap<Name, crate::kernel::worker::CheckLimit>,
     groups: Vec<super::decl::PreDefGroup>,
     pub parser: Vec<(Entry, Kind)>,
