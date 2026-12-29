@@ -67,6 +67,9 @@ printf 'import Lake\nopen Lake DSL\n\npackage base\n\n@[default_target]\nlean_li
 mkdir "$work/base/Base"
 printf 'import Base\n\ntheorem Base.more : Base.one + 1 = 2 := by decide\n' > "$work/base/Base/More.lean"
 printf 'def Base.one : Nat := 1\n' > "$work/base/Base.lean"
+# Two modules of the module system, whose declarations' positions an importer finds only at the server level.
+printf 'module\n\npublic theorem Base.below : 1 + 1 = 2 := rfl\n' > "$work/base/Base/Below.lean"
+printf 'module\n\npublic import Base.Below\n\npublic theorem Base.written : 1 + 1 = 2 := Base.below\n' > "$work/base/Base/Written.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/base/"
 git -C "$work/base" init -q -b main
 git -C "$work/base" add -A
@@ -122,7 +125,7 @@ for p in dep base; do
   leap cache pack "$work/served" $p >> "$work/pack.log" 2>&1 || { cat "$work/pack.log" >&2; fail "leap cache pack of $p failed"; }
 done
 grep -q "^packed dep .*with the set's snapshot and kernel image" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "dep's archive has no kernel image"; }
-grep -q "^packed base (2 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
+grep -q "^packed base (4 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
 [ "$(find "$work/served" -path '*/manifests/*.json.zst' | wc -l)" = 2 ] || { find "$work/served" >&2; fail "not a manifest per package"; }
 # Packed again, the same files make the same pack.
 leap cache pack "$work/served-again" base > "$work/pack-again.log" 2>&1 || { cat "$work/pack-again.log" >&2; fail "leap cache pack of base again failed"; }
@@ -543,13 +546,13 @@ leap build Compiled > "$work/compiled-down.log" 2>&1 || { cat "$work/compiled-do
 rebuilt "$work/compiled-down.log" "Dep"
 same_messages "$work/compiled-down.log" "$work/compiled-up.log" Compiled.lean
 
-# 5b. Where a declaration is written, as an editor's hover and "go to definition" ask: of all the modules that a file imports, that
-# completes the declaration's own alone, whose cold entries say it.
+# 5b. Where a declaration is written, as an editor's hover and "go to definition" ask: of the modules that a file imports, that completes
+# the declaration's own alone, whose cold entries say it.
 consumer ranges
-printf 'import Lean.Elab.Command\nimport Dep\n\nrun_cmd Lean.logInfo m!"known: {(← Lean.findDeclarationRanges? ``Dep.thm).isSome}"\n' > Ranges.lean
+printf 'module\n\nimport Base.Written\npublic meta import Lean.Elab.Command\n\nrun_cmd Lean.logInfo m!"known: {(← Lean.findDeclarationRanges? ``Base.written).isSome}"\n' > Ranges.lean
 before=$(partial)
 leap env lean Ranges.lean > "$work/ranges.log" 2>&1 || { cat "$work/ranges.log" >&2; fail "ranges: lean failed"; }
-grep -q "known: true" "$work/ranges.log" || { cat "$work/ranges.log" >&2; fail "ranges: no place of Dep.thm"; }
+grep -q "known: true" "$work/ranges.log" || { cat "$work/ranges.log" >&2; fail "ranges: no place of Base.written"; }
 [ "$(partial)" = $((before - 1)) ] || fail "ranges: $before artifacts partial before, $(partial) after, not one fewer"
 
 # 6. The language server: the proof with the server up, then down, beside a file that needs no deferred part: the
