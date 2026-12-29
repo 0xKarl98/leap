@@ -99,10 +99,44 @@ struct LazyDirectory {
 
 struct Directory(ImageEntries);
 
+/// The number of the next images of this process.
+fn next_number() -> usize {
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The addresses that belong to `region` alone, none when it is empty.
+fn range_of(region: &Region) -> Option<(usize, usize)> {
+    if region.size == 0 { return None; }
+    // Page-aligned mappings (`StartupPack`, `RegionArena`, and standalone `mmap`s) own their
+    // trailing partial page exclusively; rounding `end` to the page boundary lets contiguous
+    // packed sections coalesce into one interval in `ImageRanges`.
+    let raw_end = region.begin.saturating_add(region.size);
+    let end = if region.begin != 0 && region.begin & 4095 == 0 {
+        raw_end.checked_next_multiple_of(4096).unwrap_or(raw_end)
+    } else {
+        raw_end
+    };
+    Some((region.begin, end))
+}
+
+/// What is mapped of which images: another one for each region that is mapped after them ([`Images::generation`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Generation {
+    /// The images' number in this process, from one.
+    images: usize,
+    /// How many ranges their log has.
+    logged: usize,
+}
+
 struct MappedImages {
+    /// These images' number in this process, from one.
+    number: usize,
     modules: Vec<Module>,
-    generation: AtomicUsize,
-    mapping: Mutex<()>,
+    /// The length of the log.
+    logged: AtomicUsize,
+    /// Held while a region is mapped: the log of the ranges mapped after the images, in the order of their mapping.
+    mapping: Mutex<Vec<(usize, usize)>>,
     entries: OnceLock<Directory>,
     lazy_entries: OnceLock<LazyDirectory>,
     indexing: Mutex<()>,
@@ -143,7 +177,7 @@ impl Images {
         Images {
             search: search.into(),
             mapped: Arc::new(MappedImages {
-                modules: Vec::new(), generation: AtomicUsize::new(1), mapping: Mutex::new(()),
+                number: next_number(), modules: Vec::new(), logged: AtomicUsize::new(0), mapping: Mutex::default(),
                 entries: OnceLock::new(), lazy_entries: OnceLock::new(), indexing: Mutex::new(()),
                 ir_entries: OnceLock::new(), lazy_ir_entries: OnceLock::new(), ir_indexing: Mutex::new(()),
             }),
@@ -222,9 +256,10 @@ impl Images {
         Images {
             search: Arc::from([]),
             mapped: Arc::new(MappedImages {
+                number: next_number(),
                 modules,
-                generation: AtomicUsize::new(1),
-                mapping: Mutex::new(()),
+                logged: AtomicUsize::new(0),
+                mapping: Mutex::default(),
                 entries: OnceLock::new(),
                 lazy_entries: OnceLock::new(),
                 indexing: Mutex::new(()),
@@ -246,28 +281,32 @@ impl Images {
     }
 
     /// Changes when another immutable object region is mapped.
-    pub fn generation(&self) -> usize { self.mapped.generation.load(Ordering::Acquire) }
+    pub fn generation(&self) -> Generation {
+        Generation { images: self.mapped.number, logged: self.mapped.logged.load(Ordering::Acquire) }
+    }
 
-    /// Append the active image ranges and return their generation.
-    pub fn mapped_ranges(&self, ranges: &mut Vec<(usize, usize)>) -> usize {
+    /// Append the ranges that are mapped, and return their generation.
+    pub fn mapped_ranges(&self, ranges: &mut Vec<(usize, usize)>) -> Generation {
         let _mapping = self.mapped.mapping.lock().unwrap();
         ranges.extend(self.modules().iter().flat_map(|module| {
             std::iter::once(module.ir).chain(module.ir_sig).chain(module.mapped_olean().into_iter().flatten())
                 .chain(module.mapped_cold_olean().into_iter().flatten())
                 .chain(module.ir_olean.get().copied())
-        }).filter(|region| region.size > 0).map(|region| {
-            // Page-aligned mappings (`StartupPack`, `RegionArena`, and standalone `mmap`s) own their
-            // trailing partial page exclusively; rounding `end` to the page boundary lets contiguous
-            // packed sections coalesce into one interval in `ImageRanges`.
-            let raw_end = region.begin.saturating_add(region.size);
-            let end = if region.begin != 0 && region.begin & 4095 == 0 {
-                raw_end.checked_next_multiple_of(4096).unwrap_or(raw_end)
-            } else {
-                raw_end
-            };
-            (region.begin, end)
-        }));
+        }).filter_map(|region| range_of(&region)));
         self.generation()
+    }
+
+    /// Append the ranges mapped since `before`, a generation of these images, and return the present one; `None` for one of others.
+    pub fn mapped_since(&self, before: Generation, ranges: &mut Vec<(usize, usize)>) -> Option<Generation> {
+        if before.images != self.mapped.number { return None; }
+        ranges.extend_from_slice(&self.mapped.mapping.lock().unwrap()[before.logged..]);
+        Some(self.generation())
+    }
+
+    /// Log the regions `mapped`, before they are given to others, under the lock whose `log` this is.
+    fn log(&self, log: &mut Vec<(usize, usize)>, mapped: &[Region]) {
+        log.extend(mapped.iter().filter_map(range_of));
+        self.mapped.logged.store(log.len(), Ordering::Release);
     }
 
     /// The images of modules `roots` and their imports, a module `provided` gives taken from it. The images keep the
@@ -289,9 +328,7 @@ impl Images {
     ) -> Result<Self, region::Error> {
         let mut images = Self::new(search);
         let modules = images.read_imports(roots, provided)?;
-        let mapped = Arc::get_mut(&mut images.mapped).expect("unpublished images");
-        *mapped.generation.get_mut() += modules.len();
-        mapped.modules = modules;
+        Arc::get_mut(&mut images.mapped).expect("unpublished images").modules = modules;
         Ok(images)
     }
 
@@ -550,10 +587,10 @@ impl Images {
     pub fn cold_olean(&self, i: usize) -> Option<[Region; 3]> {
         let cold = self.modules()[i].cold.as_ref()?;
         if let Some(parts) = cold.parts.get() { return Some(*parts); }
-        let _mapping = self.mapped.mapping.lock().unwrap();
+        let mut log = self.mapped.mapping.lock().unwrap();
         if let Some(parts) = cold.parts.get() { return Some(*parts); }
         let parts = (cold.deferred.map)();
-        self.mapped.generation.fetch_add(1, Ordering::Relaxed);
+        self.log(&mut log, &parts);
         cold.parts.set(parts).expect("the first mapping of a module's cold parts");
         Some(parts)
     }
@@ -644,10 +681,10 @@ impl Images {
                 module.ir.root()
             } else {
                 if module.ir_olean.get().is_none() {
-                    let _mapping = self.mapped.mapping.lock().unwrap();
+                    let mut log = self.mapped.mapping.lock().unwrap();
                     if module.ir_olean.get().is_none() {
                         let image = module_parts(&module.path)?[2];
-                        self.mapped.generation.fetch_add(1, Ordering::Relaxed);
+                        self.log(&mut log, &[image]);
                         module.ir_olean.set(image).expect("the first IR image mapping of a module");
                     }
                 }
@@ -817,10 +854,10 @@ impl Images {
     pub fn olean(&self, i: usize) -> Result<[Region; 3], region::Error> {
         let module = &self.modules()[i];
         if let Some(parts) = module.mapped_olean() { return Ok(parts); }
-        let _mapping = self.mapped.mapping.lock().unwrap();
+        let mut log = self.mapped.mapping.lock().unwrap();
         if let Some(parts) = module.mapped_olean() { return Ok(parts); }
         let parts = if module.ir_sig.is_some() { module_parts(&module.path)? } else { [module.ir; 3] };
-        self.mapped.generation.fetch_add(1, Ordering::Relaxed);
+        self.log(&mut log, &parts);
         module.olean.set(parts).expect("the first mapping of a module");
         Ok(parts)
     }
@@ -900,7 +937,14 @@ mod tests {
             ready.wait();
             let result = read(&images);
             assert_eq!(worker.join().unwrap(), result);
-            assert_eq!((result.3, result.4), (initial + 1, 5));
+            // Both threads' mapping is logged once: the three `.olean` parts.
+            assert_eq!(result.4, 5);
+            let mut later = Vec::new();
+            assert_eq!(images.mapped_since(initial, &mut later), Some(result.3));
+            assert_eq!(later.len(), 3);
+            assert_eq!(images.mapped_since(result.3, &mut later), Some(result.3));
+            assert_eq!(later.len(), 3);
+            assert_eq!(Images::new(Vec::new()).mapped_since(result.3, &mut later), None);
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
