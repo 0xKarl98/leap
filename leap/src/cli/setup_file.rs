@@ -11,7 +11,7 @@
 //!   (`setup.options` overrides CLI `-D`, `isModule = setup.isModule || header.is_module`,
 //!   `imports = setup.imports.unwrap_or(header.imports)`). Every `importArts` path must resolve to a member
 //!   of one verified [`DependencySet`] over the active toolchain with matching hash, complete import closure,
-//!   and chaining manifest digests; loose files and entries spanning multiple sets are refused. The child runs
+//!   and built over the others given ([`crate::artifact::Imports`]); loose files and entries spanning multiple sets are refused. The child runs
 //!   with `--no-user-cache` over an ephemeral `write_part` view (symlinked artifact store containing only the
 //!   active toolchain plus the verified `importArts`), so built target modules are still elaborated and no
 //!   built modules, artifacts, or workspace set updates are written (loading a set only takes a reader lease

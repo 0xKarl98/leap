@@ -760,8 +760,7 @@ impl Artifact {
             file.read_exact_at(&mut b, at as u64).map_err(|e| fail(e.to_string()))?;
             Ok(b)
         };
-        // The header's first page and the directory at its end; the manifest between them, a module's import closure,
-        // is not read. The header's length follows the magic and the format version.
+        // The header's first page and the directory at its end; what the module was built over, between them, is not read. The header's length follows the magic and the format version.
         let mut head = read(0, len.min(PAGE))?;
         let header_len = head.get(12..16).map_or(0, |l| u32::from_le_bytes(l.try_into().unwrap()) as usize).min(len);
         if head.len() < header_len && Self::read_head(&head).is_err() {

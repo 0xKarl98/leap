@@ -276,7 +276,7 @@ impl Stripe {
 }
 
 /// Import module `k`, `module`, from its artifact `hash` in the build's store, which must be the artifact this build
-/// would make of it (its header and manifest the build's): the instructions it took (reading, the kernel section, the
+/// would make of it (its header the build's, and built over the build's artifacts): the instructions it took (reading, the kernel section, the
 /// rest), or none when it is another's. When `verify` is true (artifacts arriving from outside this build's own lanes),
 /// every section's BLAKE3 hash is checked before installing.
 pub(super) fn restore_artifact(cx: &mut Cx, k: usize, module: &str, hash: &crate::artifact::Hash, verify: bool) -> Option<[u64; 3]> {
@@ -1298,7 +1298,7 @@ pub(super) enum Install {
     Installed,
     /// Not installed: it has no artifact (it failed), or an import of the build is not held; its importers build it again.
     Left,
-    /// Its artifact is not the one this build makes of it (its header or manifest is another build's): its checkpoint is
+    /// Its artifact is not the one this build makes of it (its header is another build's, or what it was built over): its checkpoint is
     /// a stale one, left by a build of other inputs.
     Stale,
 }
@@ -3255,10 +3255,10 @@ impl<'a> Zygote<'a> {
         inputs_changed(artifacts, k, old, |was, is| compared.entry((*was, *is)).or_insert_with(|| import_changed_for_kernel(&stores, was, is)).clone())
     }
 
-    /// Bring the manifest of module `k`, an interface hit whose imports have other artifacts now, up to date without
+    /// Write module `k`, an interface hit whose imports have other artifacts now, over these ([`crate::artifact::Imports`]) without
     /// checking its declarations again: the kernel imports the section of the user's cache's artifact as it is over the
     /// present imports, which it accepts only if every kernel section the section names is the installed one, and then
-    /// the artifact is written again with that section and the present manifest. The module as it was when the kernel has
+    /// the artifact is written again with that section over the present ones. The module as it was when the kernel has
     /// to check it again.
     fn renew_manifest(&mut self, k: usize, prefetched: PrefetchedForRepack, from_user_cache: bool) -> Result<PrefetchedForRepack, PrefetchedForRepack> {
         let changed = if from_user_cache { self.kernel_inputs_changed(k, prefetched.artifact()) } else { Some("not from the user's cache") };
@@ -5605,7 +5605,7 @@ impl<'a> Zygote<'a> {
         }
         if self.renewed > 0 || !self.not_renewed.is_empty() {
             let checked: Vec<String> = self.not_renewed.iter().map(|(why, n)| format!("{n} {why}")).collect();
-            eprintln!("renewed {} manifests; checked again: {}", self.renewed, if checked.is_empty() { "none".into() } else { checked.join(", ") });
+            eprintln!("renewed {} modules over other imports; checked again: {}", self.renewed, if checked.is_empty() { "none".into() } else { checked.join(", ") });
         }
     }
 }
@@ -5757,7 +5757,7 @@ fn encode_repack_packet(const_bytes: &[u8], origin: crate::artifact::Origin, ski
 
 /// Withdraw the checkpoints of the store that are not this build's, before any lane starts, so that the lanes build those
 /// modules again, each once, and the build reports no result of other inputs: a checkpoint whose artifact is missing, or
-/// whose header or manifest is not the one this build makes of the module given the artifacts of its imports' checkpoints,
+/// whose header, or what it was built over, is not the one this build makes of the module given the artifacts of its imports' checkpoints,
 /// or that imports a module withdrawn. A checkpoint without an artifact (a module that failed) stays; so does one whose
 /// closure holds one, which nothing here can judge.
 fn withdraw_stale(stripe: &Stripe, cx: &Cx, layout: &Layout, selected: &[bool]) {
