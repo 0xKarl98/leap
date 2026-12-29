@@ -119,9 +119,10 @@ def sources(names):
 
 missing = set()
 
-def closure_of(todo):
-    """The planned modules TODO and all that they import."""
+def needed(plugins):
+    """What the targets need: their modules and all that these import, with PLUGINS also the plugins of each and what those need."""
     found = set()
+    todo = [name for target in plan["targets"] for name in target["modules"]]
     while todo:
         name = todo.pop()
         if name in found:
@@ -134,12 +135,14 @@ def closure_of(todo):
             imp["module"] for imp in graph[name]["imports"]
             if imp["module"] not in base or imp["module"] in graph
         )
+        if plugins:
+            todo.extend(graph[name].get("plugins", ()))
     return found
 
-closure = closure_of([name for target in plan["targets"] for name in target["modules"]])
+closure = needed(False)
 # A library's plugins are built before its modules, which don't import them: they are no part of the targets, and the stock exports, made
 # from the targets, have none of them.
-plugins = closure_of([name for row in graph.values() for name in row.get("plugins", ())]) - closure
+plugins = needed(True) - closure
 
 pathspecs = ["Mathlib.lean", "Mathlib"] if kind == "mathlib" else ["*.lean"]
 tracked = subprocess.check_output(["git", "-C", project, "ls-files", "-z", "--", *pathspecs]).decode().split("\0")
