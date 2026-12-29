@@ -29,3 +29,20 @@ elab "where_is " x:ident " := " value:term " in " body:term " finds " expected:i
 
 noncomputable def atInt (α : Type) : Unit := where_is α := Int in Named.name α finds forInt
 noncomputable def atNat (α : Type) : Unit := where_is α := Nat in Named.name α finds forNat
+
+/-- A goal made where `x` is `let x := value` has no instance where `x` has no value. -/
+elab "back_from " x:ident " := " value:term : term => do
+  let some x ← isLocalIdent? x | throwUnsupportedSyntax
+  let value ← elabTerm value none
+  let d ← x.fvarId!.getDecl
+  let lctx := (← getLCtx).modifyLocalDecl x.fvarId! fun _ =>
+    .ldecl d.index d.fvarId d.userName d.type value false d.kind
+  let goal ← withLCtx lctx (← getLocalInstances) do
+    let goal := mkApp (mkConst ``Named) (← x.fvarId!.getDecl).toExpr
+    unless (← synthInstance? goal).isSome do throwError "no instance of {goal} at its value"
+    return goal
+  if let some inst ← withFreshCache <| synthInstance? goal then throwError "found {inst} without a value"
+  return mkConst ``Unit.unit
+
+#check fun (α : Type) => (back_from α := Nat)
+#check fun (α : Type) => (back_from α := Int)
