@@ -70,6 +70,7 @@ Usage: leap [OPTIONS] <command> [args...]
 
 Commands:
   build [OPTIONS] [TARGET...]   Build targets (or default targets) and their imports
+  check [OPTIONS]               Build in a sandbox and verify against Leap's kernel
   exe NAME [ARG...]             Build and run an executable target (alias: exec)
   test [-- ARG...]              Run the root package's test driver
   lint [-- ARG...]              Run the root package's lint driver
@@ -1357,6 +1358,45 @@ pub fn lake_main(args: &[String]) -> i32 {
     dispatch(args, true)
 }
 
+/// Phase 1 of `leap check` / `lake check`: resolve and materialize workspace dependencies
+/// inside the online sandbox without building project targets.
+pub(crate) fn run_check_resolve(project_dir: &Path) -> i32 {
+    let opts = CliOptions { dir: Some(project_dir.to_path_buf()), ..CliOptions::default() };
+    let ws = workspace_at(project_dir);
+    let cfg = BuildCfg::new(LogStream::Build, &opts);
+    ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
+    0
+}
+
+/// Phase 2 of `leap check` / `lake check`: build the workspace's default targets offline
+/// inside the sandbox and write their root module names to `targets_file`.
+pub(crate) fn run_check_build(project_dir: &Path, targets_file: &Path) -> i32 {
+    let opts = CliOptions {
+        dir: Some(project_dir.to_path_buf()),
+        offline: true,
+        no_cache: true,
+        ..CliOptions::default()
+    };
+    let ws = workspace_at(project_dir);
+    let cfg = BuildCfg::new(LogStream::Build, &opts);
+    let mut plan = ws.plan_for_build(&[], cfg);
+    let modules = plan_modules(&plan);
+    if modules.is_empty() {
+        eprintln!("project has no default targets to check");
+        return 1;
+    }
+    let failed = ws.build(&mut plan, &modules, cfg, true);
+    if failed {
+        return 1;
+    }
+    let content = modules.join("\n") + "\n";
+    if let Err(e) = std::fs::write(targets_file, content) {
+        eprintln!("error: {}: {e}", targets_file.display());
+        return 1;
+    }
+    0
+}
+
 fn print_version(as_lake: bool, patch: &lean_rt::patches::LeanPatch) {
     if as_lake {
         println!("Lake version {LAKE_VERSION} (Lean version {})", lean_version_tag(patch));
@@ -1433,7 +1473,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
         running_release()
     };
 
-    if as_lake && !matches!(cmd, "build" | "update" | "exe" | "exec" | "test" | "check-test" | "lint" | "check-lint" | "lean" | "serve" | "setup-file" | "clean" | "env" | "help") {
+    if as_lake && !matches!(cmd, "build" | "check" | "update" | "exe" | "exec" | "test" | "check-test" | "lint" | "check-lint" | "lean" | "serve" | "setup-file" | "clean" | "env" | "help") {
         // Matches vscode-lean4's `lake.ts` SubCommandNotFound check.
         eprintln!("error: unknown command '{cmd}'");
         return 1;
@@ -1448,6 +1488,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
         "help" => {
             match args.get(i).map(String::as_str) {
                 Some("build") => print_build_help(),
+                Some("check") => println!("{}", crate::build::check::CHECK_HELP),
                 Some("exe" | "exec") => print_exe_help(),
                 Some(kind @ ("test" | "lint")) => print_driver_help(kind),
                 Some("lean") => print_lean_help(),
@@ -1482,10 +1523,18 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             cfg.defer_roots = !targets.iter().any(|target| target.contains(':'));
             let mut plan = ws.plan_for_build(&targets, cfg);
             let modules = plan_modules(&plan);
-            let failed = ws.build_with_exes(&mut plan, &modules, cfg, true, true);
+            let failed = ws.build_with_exes(&mut plan, &modules, cfg);
             maybe_hint_update(as_lake, opts.verbosity == Verbosity::Quiet, opts.offline);
             if !failed && !opts.offline && !opts.no_cache && !opts.olean_only { ws.complete_in_background(); }
             if failed { 1 } else { 0 }
+        }
+        "check" => {
+            if opts.wants_help {
+                println!("{}", crate::build::check::CHECK_HELP);
+                return 0;
+            }
+            leap_sys::allocator::configure_build_allocator();
+            crate::build::check::main(&args[i..], opts.dir.clone(), as_lake)
         }
         "export" => {
             if opts.wants_help || args[i..].first().is_some_and(|a| a == "--help" || a == "-h") {
@@ -1597,7 +1646,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
                     let mut plan = ws.plan(std::slice::from_ref(&driver.target), cfg);
                     let modules = plan_modules(&plan);
-                    if ws.build_with_exes(&mut plan, &modules, cfg, true, true) { 1 } else { 0 }
+                    if ws.build_with_exes(&mut plan, &modules, cfg) { 1 } else { 0 }
                 }
                 _ => fail(&driver.message),
             }
@@ -4232,12 +4281,15 @@ impl Workspace {
         if self.pack_prewarm.borrow().0.is_some() || crate::elab::lean_meta::region_packs_off() {
             return;
         }
-        // Only prewarm the 1.4 GiB toolchain region pack on cold runs for multi-package workspaces.
+        // On 4 KiB-page hosts, only prewarm the toolchain region pack on cold runs for multi-package
+        // workspaces. On larger-page hosts (e.g. Apple Silicon macOS at 16 KiB), prewarm it for
+        // standalone projects too so small builds map the shared pack read-only instead of
+        // CoW-relocating every 4 KiB-aligned toolchain section.
         let has_deps = std::fs::read_to_string(self.dir.join("lake-manifest.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .is_some_and(|m| m["packages"].as_array().is_some_and(|ps| !ps.is_empty()));
-        if !has_deps {
+        if !Self::should_prewarm_toolchain_pack(has_deps, leap_sys::mmap::page_size()) {
             return;
         }
         let base_dir = self.base.clone();
@@ -4245,6 +4297,11 @@ impl Workspace {
             let set = crate::build::deps::DependencySet::load(&base_dir);
             crate::elab::lean_meta::prewarm_startup_pack_from_set(&set);
         }));
+    }
+
+    /// Whether cold workspace startup should prewarm the shared toolchain region pack in the background.
+    fn should_prewarm_toolchain_pack(has_deps: bool, page_size: usize) -> bool {
+        has_deps || page_size > crate::artifact::PAGE
     }
 
     /// Deterministic path to the resolver program set for this workspace's toolchain, computed
@@ -5504,7 +5561,7 @@ impl Workspace {
     /// `update_set` is true, updates the workspace's set with what this and earlier builds built.
     /// Streams Lake-style progress as modules finish and returns whether any module failed.
     fn build(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg, update_set: bool) -> bool {
-        self.build_inner(plan, modules, cfg, update_set, false, None, None, &[])
+        self.build_inner(plan, modules, cfg, update_set, Leaves::Builds, None, None, &[])
     }
 
     fn build_with_target_file(
@@ -5517,11 +5574,15 @@ impl Workspace {
     ) -> bool {
         // Lake builds the file's setup alone, not its IR.
         plan.elab_only_targets = modules.to_vec();
-        self.build_inner(plan, modules, cfg, false, false, lean_file, None, dynlibs)
+        self.build_inner(plan, modules, cfg, false, Leaves::Builds, lean_file, None, dynlibs)
     }
 
-    fn build_with_exes(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg, update_set: bool, link_exes: bool) -> bool {
-        self.build_inner(plan, modules, cfg, update_set, link_exes, None, None, &[])
+    fn build_with_exes(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg) -> bool {
+        self.build_inner(plan, modules, cfg, true, Leaves::Programs, None, None, &[])
+    }
+
+    fn build_into_set(&self, plan: &mut Plan, modules: &[String], cfg: BuildCfg) -> bool {
+        self.build_inner(plan, modules, cfg, true, Leaves::WholeSet, None, None, &[])
     }
 
     fn build_inner(
@@ -5530,11 +5591,12 @@ impl Workspace {
         modules: &[String],
         cfg: BuildCfg,
         update_set: bool,
-        link_exes: bool,
+        leaves: Leaves,
         lean_file: Option<LeanFile<'_>>,
         over: Option<Over<'_>>,
         dynlibs: &[PathBuf],
     ) -> bool {
+        let link_exes = leaves == Leaves::Programs;
         let toolchain = over.map_or(self.base.as_path(), |over| over.base);
         assert!(self.work.get() != ProjectWork::None, "a build before the command may build the project's modules");
         let (native_files, verified_natives) = if cfg.olean_only || !self.runs_jobs() {
@@ -5636,6 +5698,8 @@ impl Workspace {
                 .filter_map(|t| t.exe.as_ref().map(|e| e.root.clone()))
                 .collect();
             if exe_roots.is_empty() { ExactSet::None } else { ExactSet::Targets(exe_roots) }
+        } else if leaves == Leaves::WholeSet {
+            ExactSet::Targets(modules.to_vec())
         } else {
             ExactSet::None
         };
@@ -9440,7 +9504,7 @@ impl Workspace {
         let mut plan = Plan { modules: others, natives, source_hash: None, package_of, ..packages };
         self.allow(ProjectWork::MissingModules);
         self.only_cached.replace((lost, None));
-        let failed = self.build_inner(&mut plan, &targets, cfg, true, false, None, Some(Over { base: &base, stock: &stock }), &[]);
+        let failed = self.build_inner(&mut plan, &targets, cfg, true, Leaves::Builds, None, Some(Over { base: &base, stock: &stock }), &[]);
         let (lost, mut gone) = self.only_cached.take();
         if !failed && !lost.is_empty() {
             // What the build made of them has to be what they were.
@@ -10156,11 +10220,22 @@ enum DependencySetMatch {
 
 /// Which modules must end the build with exact (non-`ifaceHit`) manifests in `.lake/leap/set`:
 /// `All` when `LEAP_EXACT_SET=1` (e.g. LSP dependency builds), `Targets(roots)` for executable roots
-/// whose launchers require their transitive import closure in `set`, or `None` for plain library builds.
+/// whose launchers require their transitive import closure in `set` and for [`Leaves::WholeSet`], or `None` for plain library builds.
 enum ExactSet {
     None,
     All,
     Targets(Vec<String>),
+}
+
+/// What a build leaves of the modules it is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// Their builds. One that is kept because what changed below it is nothing it sees is not in the workspace's set.
+    Builds,
+    /// Their builds, all in the workspace's set with what they import, for a reader of its artifacts.
+    WholeSet,
+    /// Their builds, and the plan's executables.
+    Programs,
 }
 
 /// The roots of a workspace that wait for the kernel ([`crate::build::DEFER_ROOTS`]). A root that only imports is
@@ -21683,5 +21758,13 @@ package dep
             Some("leap: preparing kernel cache for 3311 dependency modules (one-time for this dependency set)...".to_owned()),
         );
         assert_eq!(notice.poll(t1 + std::time::Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn toolchain_pack_prewarm_enabled_when_host_page_exceeds_artifact_page() {
+        assert!(!super::Workspace::should_prewarm_toolchain_pack(false, 4096));
+        assert!(super::Workspace::should_prewarm_toolchain_pack(true, 4096));
+        assert!(super::Workspace::should_prewarm_toolchain_pack(false, 16384));
+        assert!(super::Workspace::should_prewarm_toolchain_pack(false, 65536));
     }
 }

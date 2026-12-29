@@ -958,6 +958,88 @@ fn frontend_lakefiles_check_in_separate_environments() {
     }
 }
 
+/// Whatever command is a workspace's first, it works without a manifest: Lake's update then runs the packages' `post_update`
+/// hooks, but for Mathlib's, which builds a program, while the user has not set its switch. No code or program finds the
+/// switch set that the user has not set (#1464).
+#[test]
+fn first_commands_run_without_a_manifest_and_with_update_hooks() {
+    const SWITCH: &str = "MATHLIB_NO_CACHE_ON_UPDATE";
+    let fixture = Project::temporary("update_hook");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lake = root.join("bin/lake");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), &lake).unwrap();
+    let workspace = |name: &str| {
+        let dir = root.join(name);
+        for package in ["mathlib", "other"] { std::fs::create_dir_all(dir.join(package)).unwrap(); }
+        for (path, source) in [
+            ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+            ("lakefile.lean", include_str!("../fixtures/update_hook/lakefile.lean")),
+            ("App.lean", include_str!("../fixtures/update_hook/App.lean")),
+            ("Root.lean", "import Dep\nexample : dep = 1 := rfl\n"),
+            ("mathlib/lakefile.lean", include_str!("../fixtures/update_hook/mathlib/lakefile.lean")),
+            ("mathlib/Dep.lean", "def dep : Nat := 1\n"),
+            ("mathlib/Tool.lean", "import Dep\ndef main : IO Unit := IO.println dep\n"),
+            ("other/lakefile.lean", include_str!("../fixtures/update_hook/other/lakefile.lean")),
+        ] {
+            std::fs::write(dir.join(path), source).unwrap();
+        }
+        dir
+    };
+    let run = |dir: &std::path::Path, bin: &std::path::Path, args: &[&str], switch: Option<&str>| {
+        let mut command = Command::new(bin);
+        command.current_dir(dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
+            .env_remove(SWITCH).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        if let Some(value) = switch { command.env(SWITCH, value); }
+        let out = run_fixture_command(&mut command);
+        assert!(out.status.success(), "{args:?} in {}:\n{}\n{}", dir.display(), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let read = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{}/{file}: {e}", dir.display()));
+
+    let first: [(&str, &std::path::Path, &[&str]); 5] = [
+        ("build", &leap, &["build"]), ("update", &lake, &["update"]), ("env", &lake, &["env", "true"]),
+        ("lean", &leap, &["lean", "Root.lean"]), ("exe", &lake, &["exe", "app"]),
+    ];
+    std::thread::scope(|scope| {
+        for (name, bin, args) in first {
+            let (workspace, run, read, leap, lake) = (&workspace, &run, &read, &leap, &lake);
+            scope.spawn(move || {
+                let dir = workspace(name);
+                run(&dir, bin, args, None);
+                assert!(dir.join("lake-manifest.json").is_file(), "{name}");
+                assert_eq!([read(&dir, "hook.txt"), read(&dir, "hook-child.txt")], ["none", "none"], "{name}");
+                run(&dir, leap, &["build"], None);
+                for file in ["configuration.txt", "target.txt", "target-child.txt"] { assert_eq!(read(&dir, file), "none", "{name}: {file}"); }
+                // With the manifest there, the hooks run when Lake is asked to update it.
+                std::fs::remove_file(dir.join("hook.txt")).unwrap();
+                run(&dir, leap, &["build"], None);
+                assert!(!dir.join("hook.txt").exists(), "{name}");
+                run(&dir, lake, &["update"], None);
+                assert_eq!(read(&dir, "hook.txt"), "none", "{name}");
+                assert!(!dir.join("mathlib-hook.txt").exists(), "{name}");
+            });
+        }
+    });
+    let dir = root.join("build");
+    assert_eq!(run(&dir, &leap, &["env", "sh", "-c", "echo ${MATHLIB_NO_CACHE_ON_UPDATE-none}"], None), "none\n");
+    assert!(run(&dir, &lake, &["exe", "app"], None).ends_with("none\n"));
+
+    let dir = workspace("user");
+    run(&dir, &leap, &["build"], Some("mine"));
+    assert_eq!(read(&dir, "mathlib-hook.txt"), "ran");
+    for file in ["hook.txt", "configuration.txt", "target.txt"] { assert_eq!(read(&dir, file), "(some mine)", "{file}"); }
+    for file in ["hook-child.txt", "target-child.txt"] { assert_eq!(read(&dir, file), "mine", "{file}"); }
+
+    // The hooks of the root package run, whatever its name is.
+    let dir = root.join("root");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+    std::fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\n\npackage mathlib\n\npost_update pkg do\n  IO.FS.writeFile (pkg.dir / \"root.txt\") \"ran\"\n").unwrap();
+    run(&dir, &lake, &["update"], None);
+    assert_eq!(read(&dir, "root.txt"), "ran");
+}
+
 /// A workspace whose `lakefile.lean` declares a `script update` (colliding with a root-level helper name if
 /// `LakeOptions.lean` were un-namespaced) resolves options both on the cold run that writes `lakefile.olean`
 /// and on the warm run that reads the cached `lakefile.olean` back.
@@ -10112,6 +10194,60 @@ fn lsp_files_opened_together_each_open_over_their_own_imports() {
     assert!(serde_json::from_str::<serde_json::Value>(&leap_manifest).is_ok(), "invalid leap manifest: {leap_manifest}");
 }
 
+/// `lake setup-file` names the build of every import also after a change that none of them sees, for which a build keeps them as they
+/// are: right after the change and after a build. A file checked with its output has stock's messages.
+#[test]
+fn setup_file_names_the_builds_of_kept_imports() {
+    use std::fs;
+    let fixture = Project::temporary("setup_file_kept");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let shims = root.join("shims");
+    fs::create_dir(&shims).unwrap();
+    for name in ["lake", "lean"] { std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), shims.join(name)).unwrap(); }
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin");
+    let messages = |bin: &std::path::Path, name: &str| {
+        let app = root.join(name);
+        let base = |hidden: u32| format!("module\n@[expose] public def base : Nat := 1\ndef hidden : Nat := {hidden}\n");
+        for (file, text) in [
+            ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+            ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n"),
+            ("App.lean", "module\npublic import App.Top\n"),
+            ("App/Base.lean", &base(1)),
+            ("App/Mid.lean", "module\npublic import App.Base\n@[expose] public def mid : Nat := base + 1\n"),
+            ("App/Top.lean", "module\npublic import App.Mid\n@[expose] public def top : Nat := mid + 1\n"),
+            ("Scratch.lean", "import App.Top\n#eval top\n#print axioms top\n"),
+        ] {
+            let file = app.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let run = |program: &str, args: &[&str]| {
+            let mut command = Command::new(bin.join(program));
+            command.current_dir(&app).args(args).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
+                .env_remove("LEAP_BUILD_LANES").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+            if bin == shims { command.env("HOME", &leap_home).env("LEAP_BUILD_CACHE", root.join("cache")); }
+            let out = run_fixture_command(&mut command);
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+            assert!(out.status.success(), "{name}, {program} {args:?}:\n{stdout}\n{stderr}");
+            stdout
+        };
+        let check = || {
+            fs::write(app.join("setup.json"), run("lake", &["setup-file", "Scratch.lean"])).unwrap();
+            run("lake", &["env", "lean", "--setup", "setup.json", "Scratch.lean"])
+        };
+        run("lake", &["build"]);
+        let built = check();
+        fs::write(app.join("App/Base.lean"), base(2)).unwrap();
+        let changed = check();
+        fs::write(app.join("App/Base.lean"), base(3)).unwrap();
+        run("lake", &["build"]);
+        [built, changed, check()]
+    };
+    assert_eq!(messages(&shims, "leap"), messages(&stock, "stock"));
+    drop(leap);
+}
+
 /// `leap build` takes Lake's builds from the directory that each package configures (#1131): the project's here, and that of a
 /// package beside it.
 #[test]
@@ -10510,4 +10646,11 @@ fn a_library_builds_without_what_leap_does_not_load() {
             }
         }
     }
+}
+
+/// Staged `addDecl` from a term elaborator rejects a name already declared on the current branch even under
+/// `Elab.async = true` (`AddDecl.lean:150-151`), including re-entrant term elaborators and `mutualDefnDecl`.
+#[test]
+fn staged_add_decl_rejects_already_declared_under_async() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/add_decl_already_declared_async.lean"))]);
 }
