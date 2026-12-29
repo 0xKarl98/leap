@@ -2281,6 +2281,16 @@ pub struct DefaultInstanceView {
     pub priorities: Vec<u32>,
 }
 
+impl DefaultInstanceView {
+    /// Record an added default instance `(inst, prio)` for `class`, keeping `priorities` descending and deduplicated.
+    pub fn push(&mut self, class: Name, inst: Name, prio: u32) {
+        self.by_class.entry(class).or_default().push((inst, prio));
+        if let Err(pos) = self.priorities.binary_search_by(|p| prio.cmp(p)) {
+            self.priorities.insert(pos, prio);
+        }
+    }
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct View {
     red: Reducibility,

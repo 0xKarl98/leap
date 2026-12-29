@@ -869,6 +869,7 @@ fn public_scope_skips_privately_imported_default_instances() {
 #[test]
 fn default_instance_set_state_overlay() {
     check_project(&[("CompPoly", include_str!("../fixtures/default_instance_set_state.lean"))]);
+    check_project(&[("CompPoly", include_str!("../fixtures/default_instance_set_state_module.lean"))]);
 }
 
 /// A source with CRLF line endings parses as its LF form.

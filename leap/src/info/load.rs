@@ -140,11 +140,7 @@ impl Info {
             Added::DefaultInstance { class, inst, prio } => {
                 self.default_instances.entry(class).or_default().push((inst, prio, m));
                 if let Some(view) = &mut self.default_instances_override {
-                    let view = std::sync::Arc::make_mut(view);
-                    view.by_class.entry(class).or_default().push((inst, prio));
-                    if let Err(pos) = view.priorities.binary_search_by(|p| prio.cmp(p)) {
-                        view.priorities.insert(pos, prio);
-                    }
+                    std::sync::Arc::make_mut(view).push(class, inst, prio);
                 }
             }
             Added::CustomEliminator(b) => {

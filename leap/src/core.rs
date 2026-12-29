@@ -1634,9 +1634,8 @@ impl Core for Meta {
         }
     }
     fn set_default_instance_view(&mut self, view: std::sync::Arc<crate::info::DefaultInstanceView>) {
-        self.promote_simp_only();
-        self.info.set_default_instance_view(view);
-        self.entries_changed();
+        let layer = self.record_layer;
+        self.take(layer, crate::meta::layers::Take::DefaultInstanceView(view));
     }
     fn set_reducibility_scope(&mut self, scope: &crate::info::RedScope) {
         if self.info.red.set_scope(scope) {

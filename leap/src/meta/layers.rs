@@ -67,7 +67,7 @@ impl Clone for EntryJournal {
 }
 
 fn take_affects_synth(t: &Take) -> bool {
-    matches!(t, Take::Entry(r) if affects_synth(r))
+    matches!(t, Take::Entry(r) if affects_synth(r)) || matches!(t, Take::DefaultInstanceView(_))
 }
 
 /// Whether instance answers can depend on record `r`.
@@ -87,6 +87,7 @@ pub(crate) fn affects_synth(r: &Record) -> bool {
 #[derive(Clone)]
 pub enum Take {
     Entry(Record),
+    DefaultInstanceView(Arc<DefaultInstanceView>),
     LocalSimp(Record, usize),
     EraseSimp { set: crate::name::Name, origins: std::rc::Rc<[(crate::name::Name, bool)]>, depth: usize },
     LeaveSimpScope(usize),
@@ -229,6 +230,11 @@ impl Meta {
         match t {
             Take::Entry(r) => {
                 self.apply_entry(r);
+                true
+            }
+            Take::DefaultInstanceView(view) => {
+                self.info.set_default_instance_view(view.clone());
+                self.entries_changed();
                 true
             }
             &Take::LocalSimp(ref r, depth) => {
