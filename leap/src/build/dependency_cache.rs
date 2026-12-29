@@ -27,9 +27,13 @@ pub(crate) fn default_url() -> String {
 /// What a pack's record names as the deferred pack: the one beside the pack, whose URL `get` gives it.
 const DEFERRED: &str = "beside";
 
-/// How many bytes of artifacts a group of a pack holds ([`super::columns`]), about: a reader holds a group's columns, a
-/// third of them, for each thread that decodes one ([`DECODERS`]).
+/// How many bytes of artifacts a group of a pack holds at most ([`super::columns`]): a reader holds a group's columns, a third of them, and
+/// one of its artifacts for each thread that decodes one ([`DECODERS`]). A larger artifact is in the pack by itself.
 const GROUP: usize = 32 << 20;
+
+/// How many bytes a group's columns have at most in a pack that a reader takes: they are smaller than the artifacts but for the lists of
+/// the artifacts and the columns.
+const GROUP_COLUMNS: u64 = GROUP as u64 + (1 << 20);
 
 /// How many threads decode a pack's groups while it streams in.
 const DECODERS: usize = 4;
@@ -1109,7 +1113,8 @@ fn sha256(file: &Path) -> Result<String, String> {
 /// What a pack holds: a package's artifacts, or what a build derived from a dependency set.
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
-    /// `groups/N`, of artifacts ([`group`]), `partial/NAME` and `deferred`, which names its deferred pack.
+    /// `groups/N`, of artifacts ([`group`]), `artifacts/NAME`, one too large for a group, `partial/NAME` and `deferred`, which names its deferred
+    /// pack.
     Artifacts,
     /// A kernel image's files ([`IMAGE_FILES`]), under no name.
     Image,
@@ -1171,7 +1176,7 @@ fn ungroup(group: &[u8], staging: &Path, files: &mut Vec<PathBuf>) -> Result<(),
     let count = u32::from_le_bytes(count.try_into().expect("4 bytes")) as usize;
     let (hashes, columns) = rest.split_at_checked(count.checked_mul(32).ok_or_else(short)?).ok_or_else(short)?;
     let mut hashes = hashes.chunks_exact(32);
-    super::columns::decode(columns, |bytes| {
+    super::columns::decode(columns, GROUP, |bytes| {
         let hash: Hash = hashes.next().ok_or("a group of more artifacts than it names")?.try_into().expect("32 bytes");
         let rel = crate::artifact::path(Path::new("artifacts"), &hash);
         let to = staging.join(&rel);
@@ -1196,7 +1201,7 @@ fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, mut 
         let depth = rel.components().count();
         let safe = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
             && match (role, rel.components().next().map(|c| c.as_os_str())) {
-                (Role::Artifacts, Some(d)) if d == "groups" || d == "partial" => depth == 2,
+                (Role::Artifacts, Some(d)) if d == "groups" || d == "artifacts" || d == "partial" => depth == 2,
                 (Role::Artifacts, Some(d)) if d == "deferred" => depth == 1,
                 (Role::Image, Some(d)) => depth == 1 && PACKED_IMAGE_FILES.iter().any(|f| d == *f),
                 (Role::Snapshot, Some(d)) if d == "snapshots" => depth >= 3,
@@ -1207,7 +1212,9 @@ fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, mut 
         }
         if !seen.insert(rel.clone()) { return Err(format!("{what}: {} twice", rel.display())); }
         if role == Role::Artifacts && rel.starts_with("groups") {
-            let mut group = Vec::new();
+            let size = entry.header().size().map_err(|e| format!("{what}: {e}"))?;
+            if size > GROUP_COLUMNS { return Err(format!("{what}: a group of {size} bytes")); }
+            let mut group = Vec::with_capacity(size as usize);
             entry.read_to_end(&mut group).map_err(|e| format!("{what}: {e}"))?;
             if !decode(group) { return Err(format!("{what}: a group that does not decode")); }
             continue;
@@ -1443,12 +1450,17 @@ pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u
     // The artifacts, each up to its cut, in groups of about GROUP bytes in the pack's order, encoded in parallel, a few
     // at a time, and written in order.
     let mut groups: Vec<Vec<(&Path, Hash, usize)>> = Vec::new();
+    let mut large = Vec::new();
     let mut size = 0;
     for &(rel, hash) in &artifacts {
         let len = match records.get(&hash) {
             Some(record) => record.cut as usize,
             None => std::fs::metadata(cache.join(rel)).map_err(|e| format!("{}: {e}", rel.display()))?.len() as usize,
         };
+        if len > GROUP {
+            large.push((rel, len));
+            continue;
+        }
         if groups.is_empty() || size + len > GROUP {
             groups.push(Vec::new());
             size = 0;
@@ -1467,6 +1479,10 @@ pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u
             entry(&mut tar, &Path::new("groups").join(n.to_string()), &bytes?)?;
             n += 1;
         }
+    }
+    for (rel, len) in large {
+        let bytes = std::fs::read(cache.join(rel)).map_err(|e| format!("{}: {e}", rel.display()))?;
+        entry(&mut tar, rel, &bytes[..len])?;
     }
     for rel in files.iter().filter(|rel| !rel.starts_with("artifacts")) {
         // A file that is no artifact streams in under a header of a regular file of its size alone, as the others do.

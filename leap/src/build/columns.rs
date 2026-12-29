@@ -447,7 +447,7 @@ pub(crate) fn encode(files: &[&[u8]]) -> Vec<u8> {
     for column in &columns { out.extend_from_slice(&(column.len() as u64).to_le_bytes()); }
     for column in &columns { out.extend_from_slice(column); }
     let mut left = files.iter();
-    decode(&out, |file| if left.next().is_some_and(|f| *f == file) { Ok(()) } else { Err("another file".into()) })
+    decode(&out, usize::MAX, |file| if left.next().is_some_and(|f| *f == file) { Ok(()) } else { Err("another file".into()) })
         .unwrap_or_else(|e| panic!("a group that does not decode to its files: {e}"));
     out
 }
@@ -789,8 +789,9 @@ impl<'a> Read<'a> {
     fn len(&mut self) -> Result<usize, String> { usize::try_from(self.number()?).map_err(|_| "a length out of range".into()) }
 }
 
-/// The files of the group `group`, as [`encode`] had them, each given to `file` in order.
-pub(crate) fn decode(group: &[u8], mut file: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+/// The files of the group `group`, as [`encode`] had them, each given to `file` in order; refused when they have more than `limit` bytes together,
+/// before any is made. What is made never outgrows its file's length, whatever the columns say.
+pub(crate) fn decode(group: &[u8], limit: usize, mut file: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
     let mut rest = Read(group);
     let count = u32::from_le_bytes(rest.take(4)?.try_into().expect("4 bytes")) as usize;
     let mut word = || -> Result<usize, String> {
@@ -800,11 +801,11 @@ pub(crate) fn decode(group: &[u8], mut file: impl FnMut(&[u8]) -> Result<(), Str
     let sizes = (0..COLUMNS).map(|_| word()).collect::<Result<Vec<_>, String>>()?;
     let mut columns: Vec<Read<'_>> = sizes.into_iter().map(|n| rest.take(n).map(Read)).collect::<Result<_, String>>()?;
     if !rest.0.is_empty() { return Err("bytes after the columns".into()); }
+    if lengths.iter().try_fold(0usize, |sum, &n| sum.checked_add(n)).is_none_or(|sum| sum > limit) { return Err("a group of too many bytes".into()); }
     let mut imports: Vec<&[u8]> = Vec::new();
     let mut headers: Vec<u64> = Vec::new();
     let mut out = Vec::new();
     for length in lengths {
-        if u32::try_from(length).is_err() { return Err("a file of 4 GiB or more".into()); }
         out.clear();
         while out.len() < length {
             let coder = columns[Column::Layout as usize].byte()?;
@@ -1523,9 +1524,26 @@ mod tests {
                 let at = dice.below(damaged.len());
                 damaged[at] = dice.below(256) as u8;
             }
-            let _ = decode(&damaged, |_| Ok(()));
+            let _ = decode(&damaged, 1 << 20, |_| Ok(()));
         }
-        for n in (0..group.len()).step_by(97) { assert!(decode(&group[..n], |_| Ok(())).is_err(), "{n}"); }
+        for n in (0..group.len()).step_by(97) { assert!(decode(&group[..n], 1 << 20, |_| Ok(())).is_err(), "{n}"); }
+    }
+
+    /// A group that says it has more bytes than its reader takes is refused before any of it is made.
+    #[test]
+    fn a_group_past_its_limit_is_refused() {
+        let files = files();
+        let size: usize = files.iter().map(Vec::len).sum();
+        let group = encode(&files.iter().map(|f| &f[..]).collect::<Vec<_>>());
+        let made = |group: &[u8], limit: usize| { let mut n = 0; (decode(group, limit, |_| { n += 1; Ok(()) }).is_ok(), n) };
+        assert_eq!(made(&group, size), (true, files.len()));
+        assert_eq!(made(&group, size - 1), (false, 0));
+        // The first file's length, near what a word holds.
+        for length in [u64::MAX, u64::MAX / 2, 1 << 40] {
+            let mut huge = group.clone();
+            huge[4..12].copy_from_slice(&length.to_le_bytes());
+            assert_eq!(made(&huge, size), (false, 0));
+        }
     }
 
     /// Terms decode to their rows, across what is encoded at a time, most without what the kernel derives; and damaged ones
