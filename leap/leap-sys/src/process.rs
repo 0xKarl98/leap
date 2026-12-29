@@ -2613,16 +2613,20 @@ mod tests {
                     exit_now(26);
                 };
                 let Some(stdout) = spawned.ours[1].take() else { exit_now(27) };
-                let mut buf = [0u8; 64];
+                let mut chunk = Vec::new();
                 let mut got = Vec::new();
                 loop {
-                    let (n, e) = stdout.read(&mut buf);
-                    if e != 0 { exit_now(28); }
-                    if n == 0 { break; }
-                    got.extend_from_slice(&buf[..n]);
+                    let (eof, _e) = stdout.read(&mut chunk, 64);
+                    got.extend_from_slice(&chunk);
+                    if eof {
+                        break;
+                    }
+                    if chunk.is_empty() {
+                        exit_now(28);
+                    }
                 }
-                let code = spawned.child.wait();
-                if code != 0 || got != b"256:none" {
+                let Ok(exit) = spawned.child.wait() else { exit_now(29) };
+                if exit.signal || exit.code != 0 || got != b"256:none" {
                     exit_now(29);
                 }
                 if rustix::process::getrlimit(rustix::process::Resource::Nofile).current != raised.current {
