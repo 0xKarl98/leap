@@ -5694,7 +5694,7 @@ impl Workspace {
             // `leap lean`: the imports it built stay, as the `.olean` files of `lake lean` do, and the file, which it checked and
             // did not build, goes. A dependency's own overrides are in no shared set.
             built_raw.retain(|(m, _)| !modules.contains(m));
-            left_out.retain(|m| !modules.contains(m));
+            left_out.retain(|m, _| !modules.contains(m));
             if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); left_out.clear(); }
         }
         if update_set || !built_raw.is_empty() {
@@ -13737,13 +13737,13 @@ fn check_cache_failure(code: Option<i32>, log: &Path) -> Result<(), ProgramError
 
 /// The modules the build in `out` built, in build order, with their artifacts: those with an artifact, whose imports
 /// have one too. Then those whose artifact is over an earlier build of an import, to which the later one is the same.
-fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_hash::FxHashSet<String>) {
-    let (mut built, mut earlier) = (Vec::new(), rustc_hash::FxHashSet::default());
+fn built_modules(out: &Path) -> (Vec<(String, crate::artifact::Hash)>, rustc_hash::FxHashMap<String, String>) {
+    let (mut built, mut earlier) = (Vec::new(), rustc_hash::FxHashMap::default());
     for line in std::fs::read_to_string(out.join("status.jsonl")).expect("the build's status").lines() {
         let row: serde_json::Value = serde_json::from_str(line).expect("a status row");
         let Some(artifact) = row["artifact"].as_str() else { continue };
         let module = row["module"].as_str().expect("a status row's module").to_owned();
-        if row["ifaceHit"] == true { earlier.insert(module); } else { built.push((module, crate::artifact::of_hex(artifact).expect("an artifact hash"))); }
+        if row["ifaceHit"] == true { earlier.insert(module, artifact.to_owned()); } else { built.push((module, crate::artifact::of_hex(artifact).expect("an artifact hash"))); }
     }
     (built, earlier)
 }

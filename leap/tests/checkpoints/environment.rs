@@ -5600,6 +5600,29 @@ fn lsp_references_of_unopened_files_built_by_leap() {
     assert_eq!(open, stock, "an edit built beside the open server");
     same("an edit");
     assert_eq!(ask(&leap_app, &leap, &[]), stock, "an edit");
+    // Lake builds the project where leap did, and leap takes its own build of the edit from the cache again: the last build counts, beside
+    // the open server and for a new one.
+    let first = root.join("First.lean");
+    fs::write(&first, format!("-- one line more\n{dep_src}")).unwrap();
+    fs::copy(&first, stock_app.join("App/Dep.lean")).unwrap();
+    stock_build();
+    let stock_first = ask(&stock_app, &stock_lake, &[]);
+    assert_ne!(stock_first["references unopenedHelperVal"], stock["references unopenedHelperVal"]);
+    let lake_script = "cp \"$0\" App/Dep.lean && \"$1\" build";
+    let lake = ["sh".as_ref(), "-c".as_ref(), lake_script.as_ref(), first.as_os_str(), stock_lake.as_os_str()];
+    assert_eq!(ask(&leap_app, &leap, &lake), stock_first, "Lake's build beside the open server");
+    assert_eq!(ask(&leap_app, &leap, &[]), stock_first, "Lake's build");
+    let open = ask(&leap_app, &leap, &["sh".as_ref(), "-c".as_ref(), script.as_ref(), edited.as_os_str(), leap.as_os_str()]);
+    assert_eq!(open, stock, "leap's build from the cache beside the open server");
+    assert_eq!(ask(&leap_app, &leap, &[]), stock, "leap's build from the cache");
+    // Lake's builds are removed. leap's stay, with the one that the server made of the file as Lake has built it.
+    assert_eq!(ask(&leap_app, &leap, &lake), stock_first, "Lake's build again");
+    let open = ask(&leap_app, &leap, &["sh".as_ref(), "-c".as_ref(), "rm -r .lake/build ../deppkg/custom_build".as_ref()]);
+    assert_eq!(open, stock_first, "Lake's builds gone beside the open server");
+    fs::copy(&edited, leap_app.join("App/Dep.lean")).unwrap();
+    fs::copy(&edited, stock_app.join("App/Dep.lean")).unwrap();
+    stock_build();
+    leap_build();
     // An edit that an importer does not see: its artifact is written again over the new one, not built.
     for app in [&stock_app, &leap_app] {
         fs::write(app.join("App/ModBase.lean"), mod_base_src.replace("n + 4", "n + 5")).unwrap();

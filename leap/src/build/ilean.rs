@@ -651,8 +651,8 @@ pub(crate) enum Stored {
     Deferred,
 }
 
-/// The references of the artifact `hash` in the store `store`, or in the user's when the file in `store` is partial: that is
-/// where an artifact is completed, `store`'s link staying as it is.
+/// The references of the artifact `hash` in the store `store`, or in the user's when the file in `store` is partial, as an artifact is
+/// completed there and `store`'s link stays as it is, or when `store` has none, as a set's of a build that it has lost.
 pub(crate) fn read_section(store: &Path, hash: &Hash) -> Stored {
     let read = |store: &Path| -> Option<Stored> {
         let (_, directory, file) = Artifact::header_file(&crate::artifact::path(store, hash), hash).ok()?;
@@ -663,8 +663,8 @@ pub(crate) fn read_section(store: &Path, hash: &Hash) -> Stored {
         zstd::decode_all(&section[..]).ok().map(Stored::Json)
     };
     match read(store) {
-        Some(Stored::Deferred) => read(&crate::artifact::user_cache().join("artifacts")).unwrap_or(Stored::Deferred),
-        stored => stored.unwrap_or(Stored::None),
+        Some(stored @ (Stored::Json(_) | Stored::None)) => stored,
+        other => read(&crate::artifact::user_cache().join("artifacts")).or(other).unwrap_or(Stored::None),
     }
 }
 

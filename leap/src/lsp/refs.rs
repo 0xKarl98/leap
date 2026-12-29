@@ -291,8 +291,12 @@ pub struct ReferenceIndex {
     workers: BTreeMap<String, WorkerModuleRefs>,
     /// Interned strings shared across all loaded `.ilean` modules.
     pool: StrPool,
-    /// Unopened modules' references loaded from `.ilean` files, keyed by module name.
+    /// Unopened modules' references, keyed by module name: of the last build of each, stock's or leap's.
     ileans: BTreeMap<String, CompactIleanModule>,
+    /// The `.ilean` file of stock's build of each module that has one.
+    stock: FxHashMap<String, PathBuf>,
+    /// Counts the changes of those files. One can make stock's build the last one of a module, or leap's again.
+    stock_epoch: u64,
     /// Whether the initial background `.ilean` scan has completed.
     ileans_loaded: bool,
     /// Workspace modules learned from Lake `Plan`s, keyed by module name.
@@ -365,13 +369,22 @@ impl ReferenceIndex {
         self.ilean_dirs.iter().any(|dir| norm.starts_with(dir))
     }
 
-    /// Remove any loaded `.ilean` whose normalized on-disk path equals `path`.
+    /// The `.ilean` file `path` is gone.
     pub fn remove_ilean_by_path(&mut self, path: &Path) {
         let norm = normalize_ilean_path(path);
+        self.stock.retain(|_, p| *p != norm);
         self.ileans.retain(|_, m| m.path != norm);
+        self.stock_epoch += 1;
     }
 
+    /// Know of stock's builds of `modules`, and take the references of those of which it is the last build.
     pub fn add_ileans(&mut self, modules: Vec<IleanModule>) {
+        for m in &modules { self.stock.insert(m.module.clone(), m.path.clone()); }
+        self.stock_epoch += 1;
+        self.insert(modules.into_iter().filter(|m| !self.builds.iter().any(|b| b.modules.contains_key(&m.module))).collect());
+    }
+
+    fn insert(&mut self, modules: Vec<IleanModule>) {
         for m in modules {
             let mut refs: Vec<CompactRefEntry> = Vec::with_capacity(m.refs.len());
             for (ref_mod, ref_name, info) in m.refs {
@@ -420,11 +433,11 @@ impl ReferenceIndex {
     }
 
     /// leap's builds of which more has been downloaded since the index read them, each given once until its
-    /// [`ReferenceIndex::update_build`].
-    pub fn completed_builds(&mut self) -> Vec<Build> {
+    /// [`ReferenceIndex::update_build`], or again with `is_urgent`.
+    pub fn completed_builds(&mut self, is_urgent: bool) -> Vec<Build> {
         let mut completed = Vec::new();
         for build in &mut self.builds {
-            if !build.is_loading && build.waiting.iter().any(|(hash, len)| stored_len(hash) != *len) {
+            if (is_urgent || !build.is_loading) && build.waiting.iter().any(|(hash, len)| stored_len(hash) != *len) {
                 build.is_loading = true;
                 completed.push(build.clone());
             }
@@ -432,21 +445,34 @@ impl ReferenceIndex {
         completed
     }
 
-    /// leap's builds that are others now than those the index has.
+    /// leap's builds that are others now than those the index has, and all when stock's have changed.
     pub fn changed_builds(&self) -> Vec<Build> {
-        self.builds.iter().filter(|b| build_stamp(&b.set) != b.stamp).cloned().collect()
+        self.builds.iter().filter(|b| b.stock_epoch != self.stock_epoch || crate::build::found::stamp(&b.set) != b.stamp)
+            .map(|b| Build { stock_epoch: self.stock_epoch, ..b.clone() }).collect()
     }
 
-    /// Take the references of `update` for the modules that a build made since the index last read it.
+    /// Take the references of `update`: of the modules that leap built since the index last read the build, and of those that stock did. What
+    /// neither has any more goes.
     pub fn update_build(&mut self, update: BuildUpdate) {
         let store = update.build.set.join("artifacts");
-        let Some(build) = self.builds.iter_mut().find(|b| b.set == update.build.set) else { return };
+        // The index may have taken another read since that one started: what this one left out as known may be known no more.
+        let Some(build) = self.builds.iter_mut().find(|b| b.set == update.build.set && b.revision == update.build.revision) else { return };
         let before = std::mem::replace(build, update.build);
-        let gone = before.modules.iter().filter(|&(module, hash)| build.modules.get(module) != Some(hash)).map(|(module, _)| module);
-        for module in gone {
-            if self.ileans.get(module).is_some_and(|m| m.path.starts_with(&store)) { self.ileans.remove(module); }
+        build.revision += 1;
+        let mut stock = Vec::new();
+        for module in before.modules.iter().filter(|&(module, hash)| build.modules.get(module) != Some(hash)).map(|(module, _)| module) {
+            if !self.ileans.get(module).is_some_and(|m| m.path.starts_with(&store)) { continue; }
+            self.ileans.remove(module);
+            if !build.modules.contains_key(module) && let Some(ilean) = build.later.get(module).or_else(|| self.stock.get(module)) { stock.push(ilean.clone()); }
         }
-        self.add_ileans(update.changed);
+        // The index may have had no other build of these.
+        stock.extend(build.later.iter().filter(|(module, _)| !before.later.contains_key(*module) && !self.ileans.contains_key(*module)).map(|(_, ilean)| ilean.clone()));
+        stock.sort_unstable();
+        stock.dedup();
+        self.insert(update.changed);
+        let stock = crate::build::par::map(&stock, |ilean| parse_ilean_file(ilean));
+        for m in stock.iter().flatten() { self.stock.insert(m.module.clone(), m.path.clone()); }
+        self.insert(stock.into_iter().flatten().collect());
     }
 
     pub fn mark_ileans_loaded(&mut self) {
@@ -2326,10 +2352,16 @@ pub fn collect_ilean_and_src_dirs(workspace_dir: &Path) -> (Vec<PathBuf>, Vec<Pa
 pub struct Build {
     /// The directory of the project's set.
     set: PathBuf,
-    /// The set's list of modules when it was read; none before, and for a project without a build.
-    stamp: Option<(u64, u64, i64, i64)>,
-    /// The artifact of each module but the toolchain's, those that `waiting` has left out.
+    /// The set when it was read ([`crate::build::found::stamp`]).
+    stamp: [Option<crate::build::found::Files>; 3],
+    /// Counts the updates that the index has taken: a read is one of the state that it started from.
+    revision: u64,
+    /// The artifact of each module but the toolchain's of which this is the last build, those that `waiting` has left out.
     modules: FxHashMap<String, crate::artifact::Hash>,
+    /// The `.ilean` file of each module that stock has built since.
+    later: FxHashMap<String, PathBuf>,
+    /// The state of stock's builds that this goes by ([`ReferenceIndex::stock_epoch`]).
+    stock_epoch: u64,
     /// The artifacts whose references come with the rest of a download, each with the length of its file in the user's store.
     waiting: Vec<(crate::artifact::Hash, Option<u64>)>,
     /// Whether a read for those is under way.
@@ -2347,11 +2379,6 @@ pub fn build_set(project: &Path) -> PathBuf {
     project.canonicalize().unwrap_or_else(|_| project.to_path_buf()).join(".lake/leap/set")
 }
 
-fn build_stamp(set: &Path) -> Option<(u64, u64, i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(set.join("modules.txt")).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
-}
-
 /// The length of the file of the artifact `hash` in the user's store, which a completion makes longer.
 fn stored_len(hash: &crate::artifact::Hash) -> Option<u64> {
     std::fs::metadata(crate::artifact::path(&crate::artifact::user_cache().join("artifacts"), hash)).ok().map(|m| m.len())
@@ -2363,17 +2390,25 @@ impl Build {
     /// The build as it is now: an empty one when the set is not there or of another format than this leap's.
     pub fn read(self) -> BuildUpdate {
         // Before the set: a build that ends meanwhile is read again.
-        let stamp = build_stamp(&self.set);
+        let stamp = crate::build::found::stamp(&self.set);
         let ours = crate::artifact::hex(&crate::artifact::toolchain());
-        let readable = stamp.is_some() && std::fs::read_to_string(self.set.join("format")).is_ok_and(|format| format.trim() == ours);
+        let readable = stamp[0].is_some() && std::fs::read_to_string(self.set.join("format")).is_ok_and(|format| format.trim() == ours);
         if !readable {
-            return BuildUpdate { build: Build { set: self.set, stamp, ..Default::default() }, changed: Vec::new() };
+            return BuildUpdate { build: Build { set: self.set, stamp, revision: self.revision, stock_epoch: self.stock_epoch, ..Default::default() }, changed: Vec::new() };
         }
-        // Its lease keeps the artifacts while they are read.
-        let set = crate::build::deps::SetManifest::load(&self.set);
-        let own = set.layers.map_or(set.modules.len(), |l| l.toolchain);
+        // The lease keeps the artifacts while they are read.
+        let _lease = crate::build::deps::acquire_reader_lease(&self.set);
+        // `PROJECT/.lake/leap/set` ([`build_set`]).
+        let project = self.set.ancestors().nth(3).expect("a set's project");
+        let (mut last, mut later) = (Vec::new(), FxHashMap::default());
+        for build in crate::build::found::last_builds(&self.set, project) {
+            match build.later {
+                Some(ilean) => { later.insert(build.module, normalize_ilean_path(&ilean)); }
+                None => last.push((build.module, build.artifact)),
+            }
+        }
         let store = self.set.join("artifacts");
-        let changed: Vec<_> = set.modules[own..].iter().filter(|(module, hash)| self.modules.get(module) != Some(hash)).collect();
+        let changed: Vec<_> = last.iter().filter(|(module, hash)| self.modules.get(module) != Some(hash)).collect();
         use crate::build::ilean::{Stored, read_section};
         let read = crate::build::par::map(&changed, |(_, hash)| {
             // Before the read: a completion that ends meanwhile is seen as one.
@@ -2392,8 +2427,8 @@ impl Build {
             }
         }
         let left_out: FxHashSet<_> = waiting.iter().map(|(hash, _)| *hash).collect();
-        let modules = set.modules[own..].iter().filter(|(_, hash)| !left_out.contains(hash)).cloned().collect();
-        BuildUpdate { build: Build { set: self.set, stamp, modules, waiting, is_loading: false }, changed: references }
+        last.retain(|(_, hash)| !left_out.contains(hash));
+        BuildUpdate { build: Build { set: self.set, stamp, revision: self.revision, modules: last.into_iter().collect(), later, stock_epoch: self.stock_epoch, waiting, is_loading: false }, changed: references }
     }
 }
 
@@ -2442,6 +2477,45 @@ pub fn load_ileans_from_dirs(dirs: &[PathBuf]) -> Vec<IleanModule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of a module's builds, the index has the last one, in whatever order it hears of them. A read of leap's builds that began before the
+    /// index took another one changes nothing.
+    #[test]
+    fn the_last_build_of_a_module_counts_in_any_order() {
+        let set = PathBuf::from("/project/.lake/leap/set");
+        let module = |path: &str, line: u32| {
+            let json = format!(r#"{{"version":6,"module":"M","directImports":[],"references":[[0,"M","def"],{{"definition":[{line},4,{line},7],"usages":[]}}],"decls":{{}}}}"#);
+            IleanModule { path: PathBuf::from(path), ..parse_ilean_bytes(json.as_bytes()).expect("parse ilean") }
+        };
+        let of_leap = |hash: u8, line: u32| module(set.join("artifacts").join(hash.to_string()).to_str().unwrap(), line);
+        let line = |idx: &ReferenceIndex| idx.ileans.get("M").map(|m| m.refs[0].definition.as_ref().unwrap().range.start.line);
+        let modules = |hash: u8| FxHashMap::from_iter([("M".to_owned(), [hash; 32])]);
+        let mut idx = ReferenceIndex::default();
+        assert!(idx.add_build(set.clone()));
+        let [read] = &idx.changed_builds()[..] else { panic!("a build that was not read") };
+        idx.update_build(BuildUpdate { build: Build { modules: modules(1), waiting: vec![([9; 32], Some(1))], ..read.clone() }, changed: vec![of_leap(1, 1)] });
+        // Stock's file, found later than leap's build but made before it.
+        idx.add_ileans(vec![module("/project/.lake/build/lib/lean/M.ilean", 5)]);
+        assert_eq!(line(&idx), Some(1));
+        // Two reads of one state: the first is taken.
+        let [slow] = &idx.completed_builds(false)[..] else { panic!("a finished download") };
+        let slow = slow.clone();
+        assert!(idx.completed_builds(false).is_empty() && idx.completed_builds(true).len() == 1, "an edit does not wait for the other read");
+        let [read] = &idx.changed_builds()[..] else { panic!("stock's files have changed") };
+        idx.update_build(BuildUpdate { build: Build { modules: modules(2), ..read.clone() }, changed: vec![of_leap(2, 2)] });
+        idx.update_build(BuildUpdate { build: Build { modules: modules(1), ..slow }, changed: Vec::new() });
+        assert_eq!(line(&idx), Some(2));
+        assert_eq!(idx.builds[0].modules, modules(2));
+        // Stock's file goes, and leap's build stays.
+        idx.remove_ilean_by_path(Path::new("/project/.lake/build/lib/lean/M.ilean"));
+        assert_eq!(line(&idx), Some(2));
+        // The build has the module no more, and neither has stock.
+        let [read] = &idx.changed_builds()[..] else { panic!("stock's files have changed") };
+        idx.update_build(BuildUpdate { build: Build { modules: Default::default(), ..read.clone() }, changed: Vec::new() });
+        assert_eq!(line(&idx), None);
+        idx.add_ileans(vec![module("/project/.lake/build/lib/lean/M.ilean", 6)]);
+        assert_eq!(line(&idx), Some(6));
+    }
 
     #[test]
     fn private_name_stripping_matches_lean() {

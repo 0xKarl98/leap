@@ -439,16 +439,22 @@ impl Watchdog {
     }
 
     /// Take the references of the modules that leap has built since the last request that needs them. The first read of a
-    /// build is the background's, and so is that of a finished download.
-    fn read_changed_builds(&mut self) {
+    /// build is the background's, and so is that of a finished download, which can be all of Mathlib's: a later request has it. An edit waits
+    /// for it (`is_edit`), as it would leave a use as it was.
+    fn read_changed_builds(&mut self, is_edit: bool) {
         if !self.refs.read().unwrap().ileans_loaded() { return; }
         let changed = self.refs.read().unwrap().changed_builds();
         for build in changed {
             let update = build.read();
             self.refs.write().unwrap().update_build(update);
         }
-        // Those of a finished download can be all of Mathlib's: a later request has them.
-        for build in self.refs.write().unwrap().completed_builds() {
+        let completed = self.refs.write().unwrap().completed_builds(is_edit);
+        for build in completed {
+            if is_edit {
+                let update = build.read();
+                self.refs.write().unwrap().update_build(update);
+                continue;
+            }
             let tx = self.tx.clone();
             thread::spawn(move || { let _ = tx.send(Event::BuildLoaded(build.read())); });
         }
@@ -671,9 +677,11 @@ impl Watchdog {
         }
         if matches!(method.as_str(), "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" | "workspace/symbol"
             | "textDocument/prepareCallHierarchy" | "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls"
-            | "$/lean/prepareModuleHierarchy" | "$/lean/moduleHierarchy/imports" | "$/lean/moduleHierarchy/importedBy")
+            | "$/lean/prepareModuleHierarchy" | "$/lean/moduleHierarchy/imports" | "$/lean/moduleHierarchy/importedBy"
+            | "textDocument/definition" | "textDocument/declaration" | "textDocument/typeDefinition"
+            | "textDocument/codeAction" | "codeAction/resolve")
         {
-            self.read_changed_builds();
+            self.read_changed_builds(method == "textDocument/rename");
         }
         match method.as_str() {
             "textDocument/references" => {

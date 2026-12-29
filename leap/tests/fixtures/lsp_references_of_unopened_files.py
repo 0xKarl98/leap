@@ -1,6 +1,7 @@
 """What a language server says of files that aren't open, in a project that is built: symbols of the workspace, references,
 renames and calls. `lsp_references_of_unopened_files.py PROJECT COMMAND... [-- REBUILD...]` prints the answers as JSON. With
-REBUILD, a command that changes and builds the project, it asks once, runs REBUILD beside the open server and asks again."""
+REBUILD, a command that changes and builds the project, it asks once, runs REBUILD beside the open server, tells the server of the
+`.ilean` files that this made or changed, as an editor does, and asks again."""
 import json
 import subprocess
 import sys
@@ -97,7 +98,14 @@ try:
     server.request("$/lean/waitForILeans", {"uri": uri, "version": 1})
     result = answers(server, uri, source)
     if rebuild:
+        files = lambda: {f: f.stat().st_mtime_ns for f in project.parent.rglob("*.ilean")}
+        before = files()
         subprocess.run(rebuild, cwd=project, check=True, stdout=sys.stderr)
+        after = files()
+        changes = [{"uri": f.resolve().as_uri(), "type": 1 if f not in before else 2 if f in after else 3}
+                   for f in sorted(before.keys() | after.keys()) if before.get(f) != after.get(f)]
+        if changes:
+            server.notify("workspace/didChangeWatchedFiles", {"changes": changes})
         result = answers(server, uri, source)
     server.did_close(uri)
     assert server.shutdown_and_exit() == 0

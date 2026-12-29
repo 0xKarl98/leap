@@ -35,7 +35,7 @@ const PACKAGE_ID: &str = ".lake/leap/package-id";
 const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
 
 /// A digest of which of a module's files are there, and which files they are: zero when there are none.
-type Files = [u8; 16];
+pub(crate) type Files = [u8; 16];
 
 /// A package's directory that a build was made in: by the ID that it holds, and its `leanLibDir`, relative to the workspace when it is
 /// in there, as the workspace may move.
@@ -70,7 +70,16 @@ struct Part {
     /// Of each of its modules, in their order.
     rows: Vec<Option<Row>>,
     /// Modules that the set had once and has no more as the package's, or that a build found up to date and left out.
-    lost: Vec<(String, Row)>,
+    lost: Vec<Lost>,
+}
+
+/// A build that a set has not.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug)]
+struct Lost {
+    module: String,
+    row: Row,
+    /// Its artifact, as the set's manifest had it. The user's cache may have it.
+    artifact: String,
 }
 
 impl Part {
@@ -82,10 +91,10 @@ impl Part {
     }
 
     /// With those of `packages` that its rows are of.
-    fn new(manifest: Hash, packages: &[Package], mut rows: Vec<Option<Row>>, mut lost: Vec<(String, Row)>) -> Part {
+    fn new(manifest: Hash, packages: &[Package], mut rows: Vec<Option<Row>>, mut lost: Vec<Lost>) -> Part {
         let mut index = vec![None; packages.len()];
         let mut used = Vec::new();
-        for row in rows.iter_mut().flatten().chain(lost.iter_mut().map(|(_, row)| row)) {
+        for row in rows.iter_mut().flatten().chain(lost.iter_mut().map(|lost| &mut lost.row)) {
             let k = row.package as usize;
             row.package = *index[k].get_or_insert_with(|| { used.push(packages[k].clone()); used.len() as u32 - 1 });
         }
@@ -105,7 +114,7 @@ struct Places {
     /// Of the modules of the set's base, in its order, and of the others.
     base: Vec<Option<Row>>,
     own: Vec<Option<Row>>,
-    lost: Vec<(String, Row)>,
+    lost: Vec<Lost>,
 }
 
 impl Places {
@@ -115,7 +124,7 @@ impl Places {
         let (base, mut own) = (Part::load(dir, BASE_PLACES, base), Part::load(dir, PLACES, own));
         let mut packages = base.packages;
         let index: Vec<u32> = own.packages.into_iter().map(|package| position(&mut packages, package)).collect();
-        for row in own.rows.iter_mut().flatten().chain(own.lost.iter_mut().map(|(_, row)| row)) { row.package = index[row.package as usize]; }
+        for row in own.rows.iter_mut().flatten().chain(own.lost.iter_mut().map(|lost| &mut lost.row)) { row.package = index[row.package as usize]; }
         // The other rows keep their places where the base's file is missing or of another manifest.
         let mut base = base.rows;
         base.resize(manifest.base, None);
@@ -157,7 +166,11 @@ struct Manifest {
 
 impl Manifest {
     fn of(set: &Path, text: String) -> Manifest {
-        let (toolchain, base) = super::deps::Layers::read(set).map_or((0, 0), |layers| (layers.toolchain, layers.base));
+        Manifest::with(super::deps::Layers::read(set), text)
+    }
+
+    fn with(layers: Option<super::deps::Layers>, text: String) -> Manifest {
+        let (toolchain, base) = layers.map_or((0, 0), |layers| (layers.toolchain, layers.base));
         let base_len = base.checked_sub(1).map_or(0, |last| text.match_indices('\n').nth(last).map_or(text.len(), |(at, _)| at + 1));
         Manifest { text, toolchain, base, base_len }
     }
@@ -283,8 +296,9 @@ pub(crate) struct Made<'a> {
     pub sources: &'a Sources,
     /// Those of the set that it made, beside the set's base.
     pub names: &'a rustc_hash::FxHashSet<String>,
-    /// Those that it made or found up to date over an earlier build of an import, to which the later one is the same. The set has none of them.
-    pub left_out: &'a rustc_hash::FxHashSet<String>,
+    /// Those that it made or found up to date over an earlier build of an import, to which the later one is the same, with their artifacts.
+    /// The set has none of them.
+    pub left_out: &'a FxHashMap<String, String>,
     /// When the command began to read the sources.
     pub begun: SystemTime,
 }
@@ -340,28 +354,28 @@ pub(crate) fn record(set: &Path, earlier: &Earlier, made: &Made<'_>) -> Result<(
     // A build that the set has no more, or has of another package's module of the name. Most are where they were.
     let of = |row: &Option<Row>| row.map(|row| row.package);
     let mut after = modules_of(now).map(|(m, _)| m).zip(&rows);
-    let mut lost: Vec<(String, Row)> = modules_of(before).enumerate().filter_map(|(at, (module, _))| {
+    let mut lost: Vec<Lost> = modules_of(before).enumerate().filter_map(|(at, (module, artifact))| {
         let row = was(first + at);
         if after.next().is_some_and(|(m, now)| m == module && of(now) == of(&row)) { return None; }
-        Some((module.to_owned(), row?))
+        Some(Lost { module: module.to_owned(), row: row?, artifact: artifact.to_owned() })
     }).collect();
     if !lost.is_empty() || !places.lost.is_empty() {
         let mut has: rustc_hash::FxHashSet<(&str, u32)> = modules_of(now).zip(&rows).filter_map(|((m, _), row)| Some((m, of(row)?))).collect();
-        lost.retain(|(m, row)| !has.contains(&(m.as_str(), row.package)));
+        lost.retain(|l| !has.contains(&(l.module.as_str(), l.row.package)));
         let first = lost.clone();
-        has.extend(first.iter().map(|(m, row)| (m.as_str(), row.package)));
-        lost.extend(places.lost.iter().filter(|(m, row)| !has.contains(&(m.as_str(), row.package))).cloned());
+        has.extend(first.iter().map(|l| (l.module.as_str(), l.row.package)));
+        lost.extend(places.lost.iter().filter(|l| !has.contains(&(l.module.as_str(), l.row.package))).cloned());
     }
     // One that is left out has a place as well, unless stock has files of it, which may be its last build.
     let in_set: rustc_hash::FxHashSet<&str> = if made.left_out.is_empty() { Default::default() } else { modules_of(&manifest.text).map(|(m, _)| m).collect() };
-    let left_out: Vec<(&str, &Path)> = made.sources.iter().filter(|(m, _)| made.left_out.contains(*m) && !in_set.contains(m)).collect();
+    let left_out: Vec<(&str, &Path)> = made.sources.iter().filter(|(m, _)| made.left_out.contains_key(*m) && !in_set.contains(m)).collect();
     if !left_out.is_empty() {
         let owners = made.workspace.owners(left_out.iter().map(|(m, file)| (*m, Some(*file))));
         let libs: Vec<PathBuf> = made.workspace.packages.iter().map(|p| made.dir.join(&p.lean_lib_dir)).collect();
         let owned: Vec<(&str, usize)> = left_out.iter().zip(owners).filter_map(|((m, _), k)| Some((*m, k?))).collect();
         let files = files_of_all(&owned.iter().map(|(m, k)| (*m, libs[*k].as_path())).collect::<Vec<_>>(), None);
         let mut index: FxHashMap<usize, Option<u32>> = FxHashMap::default();
-        let had: FxHashMap<(&str, u32), usize> = lost.iter().enumerate().map(|(k, (m, row))| ((m.as_str(), row.package), k)).collect();
+        let had: FxHashMap<(&str, u32), usize> = lost.iter().enumerate().map(|(k, l)| ((l.module.as_str(), l.row.package), k)).collect();
         let mut now: Vec<(Option<usize>, &str, u32)> = Vec::new();
         for ((module, k), files) in owned.into_iter().zip(files) {
             if files != Some(Files::default()) { continue; }
@@ -373,10 +387,10 @@ pub(crate) fn record(set: &Path, earlier: &Earlier, made: &Made<'_>) -> Result<(
             now.push((had.get(&(module, package)).copied(), module, package));
         }
         for (k, module, package) in now {
-            let row = Row { package, files: Files::default() };
+            let left = Lost { module: module.to_owned(), row: Row { package, files: Files::default() }, artifact: made.left_out[module].clone() };
             match k {
-                Some(k) => lost[k].1 = row,
-                None => lost.push((module.to_owned(), row)),
+                Some(k) => lost[k] = left,
+                None => lost.push(left),
             }
         }
     }
@@ -394,6 +408,40 @@ fn has_root_of_lean(dir: &Path, root: &str, libs: &[PathBuf]) -> bool {
     let olean = format!("{root}.olean");
     libs.iter().any(|lib| [root, &olean].iter().all(|file| real(dir.join(file)) == real(lib.join(file))))
         || real(dir.to_path_buf()).is_some_and(|dir| dir.ends_with("lib/lean") && dir.join("../../bin/lean").is_file()) && crate::cli::is_stock_build(&dir.join("Init.olean"))
+}
+
+/// Which files a set's builds and the record of their places are in: others after each change of one.
+pub(crate) fn stamp(set: &Path) -> [Option<Files>; 3] {
+    ["modules.txt", BASE_PLACES, PLACES].map(|name| identity([set.join(name)], None).filter(|files| *files != Files::default()))
+}
+
+/// leap's last build of a module ([`last_builds`]).
+pub(crate) struct LastBuild {
+    pub module: String,
+    pub artifact: Hash,
+    /// The `.ilean` file of stock's build, when stock has built the module since.
+    pub later: Option<PathBuf>,
+}
+
+/// leap's last build of each module of the set `set` of the workspace `dir` but the toolchain's, and of those that the set has lost. This is
+/// for a reader that has no plan: whether the workspace still has a build's package is not asked. Another process may be writing the set or
+/// removing it: a file that is not there or not whole makes no build of what it is about.
+pub(crate) fn last_builds(set: &Path, dir: &Path) -> Vec<LastBuild> {
+    let Some(layers) = super::deps::Layers::read_meanwhile(set) else { return Vec::new() };
+    let manifest = Manifest::with(Some(layers), std::fs::read_to_string(set.join("modules.txt")).unwrap_or_default());
+    let places = Places::load(set, &manifest);
+    let rows = places.base.iter().chain(&places.own).copied().chain(std::iter::repeat(None));
+    let mut builds: Vec<(&str, &str, Option<Row>)> = modules_of(&manifest.text).zip(rows).skip(manifest.toolchain).map(|((module, artifact), row)| (module, artifact, row)).collect();
+    let in_set: rustc_hash::FxHashSet<&str> = if places.lost.is_empty() { Default::default() } else { builds.iter().map(|(module, ..)| *module).collect() };
+    builds.extend(places.lost.iter().filter(|l| !in_set.contains(l.module.as_str())).map(|l| (l.module.as_str(), l.artifact.as_str(), Some(l.row))));
+    let libs: Vec<PathBuf> = places.packages.iter().map(|package| dir.join(&package.lib)).collect();
+    let placed: Vec<(usize, Row)> = builds.iter().enumerate().filter_map(|(k, (_, _, row))| Some((k, (*row)?))).collect();
+    let files = files_of_all(&placed.iter().map(|(k, row)| (builds[*k].0, libs[row.package as usize].as_path())).collect::<Vec<_>>(), None);
+    let mut later: FxHashMap<usize, PathBuf> = placed.into_iter().zip(files).filter(|((_, row), files)| files.is_some_and(|files| files != row.files))
+        .map(|((k, row), _)| (k, libs[row.package as usize].join(crate::name::module_file(builds[k].0, "ilean")))).filter(|(_, ilean)| ilean.is_file()).collect();
+    builds.iter().enumerate().filter_map(|(k, (module, artifact, _))| {
+        Some(LastBuild { module: (*module).to_owned(), artifact: crate::artifact::of_hex(artifact).ok()?, later: later.remove(&k) })
+    }).collect()
 }
 
 /// The builds of a workspace's set as `lean` finds them, on the search path of a plan.
@@ -449,7 +497,7 @@ impl FoundBuilds {
             .map(|(root, built)| (root.clone(), super::lsp_env::find_root(root, &search_path, built).map(str::to_owned))).collect();
         builds.retain(|module, lib| looks[root_of(module)].as_ref() == Some(lib));
         let waiting = waiting.into_iter().filter(|(root, lib)| looks[root_of(&root.module)].as_ref() == Some(lib)).map(|(root, _)| root).collect();
-        let last: Vec<(String, Row)> = places.lost.into_iter().filter(|(_, row)| now[row.package as usize].is_some()).collect();
+        let last: Vec<(String, Row)> = places.lost.into_iter().filter(|l| now[l.row.package as usize].is_some()).map(|l| (l.module, l.row)).collect();
         let files = files_of_all(&last.iter().map(|(m, row)| (m.as_str(), libs[row.package as usize].as_path())).collect::<Vec<_>>(), None);
         let lib = |row: &Row| now[row.package as usize].expect("a package of the workspace").lean_lib_dir.clone();
         let last = last.into_iter().zip(files).filter(|((_, row), files)| *files == Some(row.files)).map(|((module, row), _)| (module, lib(&row), row.files));
@@ -722,7 +770,7 @@ mod tests {
             let file = self.dir.join("ws/set/modules.txt");
             let had = std::fs::read_to_string(&file).unwrap_or_default();
             let kept = had.lines().filter(|l| !modules.contains(&l.split(' ').next().unwrap()));
-            let text: String = kept.map(|l| format!("{l}\n")).chain(modules.iter().map(|m| format!("{m} {version}\n"))).collect();
+            let text: String = kept.map(|l| format!("{l}\n")).chain(modules.iter().map(|m| format!("{m} {version:064x}\n"))).collect();
             std::fs::write(file, text).unwrap();
         }
 
@@ -782,6 +830,46 @@ mod tests {
         }
     }
 
+    /// Of each module, leap's last build, also of one that the set has lost, and whether stock has built the module since.
+    #[test]
+    fn the_last_build_of_a_module_is_known_without_a_plan() {
+        let f = Fixture::new("last");
+        let ws = f.layout(&[("ws", &["Lib"])]);
+        let set = f.dir.join("ws/set");
+        let last = || {
+            let mut last: Vec<_> = last_builds(&set, &f.dir.join("ws")).into_iter().map(|b| (b.module, b.artifact[31], b.later.is_some())).collect();
+            last.sort();
+            last
+        };
+        let is = |rows: &[(&str, u8, bool)]| assert_eq!(last(), rows.iter().map(|(m, version, later)| ((*m).to_owned(), *version, *later)).collect::<Vec<_>>());
+        is(&[]);
+        std::fs::write(set.join("layers"), "toolchain 0\nbase 0\n").unwrap();
+        f.build(&ws, &["Lib", "Lib.A"], 1);
+        is(&[("Lib", 1, false), ("Lib.A", 1, false)]);
+        // A build of stock's without references can't stand in for leap's.
+        f.stock("ws", "Lib/A.olean", "1");
+        is(&[("Lib", 1, false), ("Lib.A", 1, false)]);
+        f.stock("ws", "Lib/A.ilean", "1");
+        is(&[("Lib", 1, false), ("Lib.A", 1, true)]);
+        // The same build of leap's once more, as from the cache.
+        f.build(&ws, &["Lib.A"], 1);
+        is(&[("Lib", 1, false), ("Lib.A", 1, false)]);
+        f.stock("ws", "Lib/A.olean", "2, and later");
+        is(&[("Lib", 1, false), ("Lib.A", 1, true)]);
+        std::fs::remove_dir_all(f.lib("ws")).unwrap();
+        is(&[("Lib", 1, false), ("Lib.A", 1, false)]);
+        // The set has it no more, as after a build that kept it over another build of an import.
+        let earlier = Earlier::read(&set);
+        std::fs::write(set.join("modules.txt"), format!("Lib {:064x}\n", 2)).unwrap();
+        record(&set, &earlier, &Made { dir: &f.dir.join("ws"), workspace: &ws, sources: &Sources::default(), names: &Default::default(), left_out: &Default::default(), begun: SystemTime::now() }).unwrap();
+        is(&[("Lib", 2, false), ("Lib.A", 1, false)]);
+        // A set that is being written or removed.
+        for layers in ["toolchain 0\nba", ""] {
+            std::fs::write(set.join("layers"), layers).unwrap();
+            is(&[]);
+        }
+    }
+
     #[test]
     fn a_build_that_the_set_has_lost_was_made() {
         let f = Fixture::new("lost-made");
@@ -791,7 +879,7 @@ mod tests {
             let earlier = Earlier::read(&set);
             let mut sources = Sources::default();
             sources.add(modules.iter().map(|m| (*m, Path::new(*m))));
-            let left_out = modules.iter().map(|m| (*m).to_owned()).collect();
+            let left_out = modules.iter().map(|m| ((*m).to_owned(), format!("{:064x}", 2))).collect();
             record(&set, &earlier, &Made { dir: &f.dir.join("ws"), workspace: &ws, sources: &sources, names: &Default::default(), left_out: &left_out, begun: SystemTime::now() }).unwrap();
         };
         let lost = |module: &str| {
