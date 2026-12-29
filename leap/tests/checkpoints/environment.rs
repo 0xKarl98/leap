@@ -959,8 +959,8 @@ fn frontend_lakefiles_check_in_separate_environments() {
 }
 
 /// Whatever command is a workspace's first, it works without a manifest: Lake's update then runs the packages' `post_update`
-/// hooks, but for Mathlib's, which builds a program, while the user has not set its switch. No code or program finds the
-/// switch set that the user has not set (#1464).
+/// hooks, which can build a program and start `lake`, but for Mathlib's while the user has not set its switch. No code or
+/// program finds the switch set that the user has not set (#1464).
 #[test]
 fn first_commands_run_without_a_manifest_and_with_update_hooks() {
     const SWITCH: &str = "MATHLIB_NO_CACHE_ON_UPDATE";
@@ -981,6 +981,8 @@ fn first_commands_run_without_a_manifest_and_with_update_hooks() {
             ("mathlib/Dep.lean", "def dep : Nat := 1\n"),
             ("mathlib/Tool.lean", "import Dep\ndef main : IO Unit := IO.println dep\n"),
             ("other/lakefile.lean", include_str!("../fixtures/update_hook/other/lakefile.lean")),
+            ("other/Other.lean", "def other : String := \"other\"\n"),
+            ("other/OtherTool.lean", "import Other\ndef main : IO Unit := IO.println other\n"),
         ] {
             std::fs::write(dir.join(path), source).unwrap();
         }
@@ -997,9 +999,10 @@ fn first_commands_run_without_a_manifest_and_with_update_hooks() {
     };
     let read = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{}/{file}: {e}", dir.display()));
 
-    let first: [(&str, &std::path::Path, &[&str]); 5] = [
+    let first: [(&str, &std::path::Path, &[&str]); 6] = [
         ("build", &leap, &["build"]), ("update", &lake, &["update"]), ("env", &lake, &["env", "true"]),
         ("lean", &leap, &["lean", "Root.lean"]), ("exe", &lake, &["exe", "app"]),
+        ("check-test", &lake, &["check-test"]),
     ];
     std::thread::scope(|scope| {
         for (name, bin, args) in first {
@@ -1008,7 +1011,8 @@ fn first_commands_run_without_a_manifest_and_with_update_hooks() {
                 let dir = workspace(name);
                 run(&dir, bin, args, None);
                 assert!(dir.join("lake-manifest.json").is_file(), "{name}");
-                assert_eq!([read(&dir, "hook.txt"), read(&dir, "hook-child.txt")], ["none", "none"], "{name}");
+                let hook = ["hook.txt", "hook-child.txt", "hook-program.txt", "hook-lake.txt"].map(|file| read(&dir, file));
+                assert_eq!(hook, ["none", "none", "other\n", "ran\n"], "{name}");
                 run(&dir, leap, &["build"], None);
                 for file in ["configuration.txt", "target.txt", "target-child.txt"] { assert_eq!(read(&dir, file), "none", "{name}: {file}"); }
                 // With the manifest there, the hooks run when Lake is asked to update it.
@@ -1027,7 +1031,7 @@ fn first_commands_run_without_a_manifest_and_with_update_hooks() {
 
     let dir = workspace("user");
     run(&dir, &leap, &["build"], Some("mine"));
-    assert_eq!(read(&dir, "mathlib-hook.txt"), "ran");
+    assert_eq!(read(&dir, "mathlib-hook.txt"), "1\n");
     for file in ["hook.txt", "configuration.txt", "target.txt"] { assert_eq!(read(&dir, file), "(some mine)", "{file}"); }
     for file in ["hook-child.txt", "target-child.txt"] { assert_eq!(read(&dir, file), "mine", "{file}"); }
 

@@ -1579,7 +1579,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             }
             let ws = workspace_at(&opts.workspace_dir().0);
             let cfg = BuildCfg::new(LogStream::Other, &opts);
-            let driver = ws.driver(kind);
+            let driver = ws.driver(kind, cfg);
             if cmd.starts_with("check-") {
                 return if driver.kind != "none" || driver.builtin_lint { 0 } else { 1 };
             }
@@ -4217,7 +4217,7 @@ impl Workspace {
     /// [`Workspace::run_jobs`], its output shown as it comes.
     fn run_jobs_live(&self, set: &Path, args: &[String], app: &Path, env: &[(&str, String)]) -> i32 {
         assert!(self.runs_jobs(), "{:?} in a command that may not run the project's jobs", args.first());
-        run_resolver_live(set, args, app, &self.dir, env)
+        run_resolver_io(set, args, app, &self.dir, env, ProgramIo::Followed).0
     }
 
     fn flush_plan_store(&self) {
@@ -4898,6 +4898,7 @@ impl Workspace {
             log_progress(cfg, "Resolving workspace...");
             *announced_resolving = true;
         }
+        self.update_without_manifest(cfg)?;
         let run_tag = leap_sys::fs::unique_name();
         // Under `--olean-only` or `--no-targets`, never prepare a native sysroot or trigger inline native builds in `LakeOptions meta`.
         let (natives_sysroot_arg, natives_search_opt, natives_out_opt) = if cfg.olean_only || is_no_targets {
@@ -7226,21 +7227,23 @@ impl Workspace {
             .collect()
     }
 
-    /// Prepare a Lake sysroot under `.lake/leap` (`bin/lean` -> leap, `include/lean` headers) atomically and return
-    /// the augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`).
+    /// Prepare a Lake sysroot under `.lake/leap` (`bin/lean` and `bin/lake` -> leap, `include/lean` headers) atomically and
+    /// return the augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`) and hooks (`update`).
     fn prepare_lake_sysroot(&self, leap: &Path) -> (&Path, String) {
         let sysroot = &self.state;
         let bin = sysroot.join("bin");
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| fail(&format!("{}: {e}", bin.display())));
-        let lean = bin.join("lean");
-        if std::fs::read_link(&lean).ok().as_deref() != Some(leap) {
-            let tmp_link = bin.join(format!("lean.tmp-{}", leap_sys::fs::unique_name()));
-            let _ = std::fs::remove_file(&tmp_link);
-            std::os::unix::fs::symlink(leap, &tmp_link).unwrap_or_else(|e| fail(&format!("{}: {e}", tmp_link.display())));
-            std::fs::rename(&tmp_link, &lean).unwrap_or_else(|e| {
+        for name in ["lean", "lake"] {
+            let program = bin.join(name);
+            if std::fs::read_link(&program).ok().as_deref() != Some(leap) {
+                let tmp_link = bin.join(format!("{name}.tmp-{}", leap_sys::fs::unique_name()));
                 let _ = std::fs::remove_file(&tmp_link);
-                fail(&format!("{}: {e}", lean.display()))
-            });
+                std::os::unix::fs::symlink(leap, &tmp_link).unwrap_or_else(|e| fail(&format!("{}: {e}", tmp_link.display())));
+                std::fs::rename(&tmp_link, &program).unwrap_or_else(|e| {
+                    let _ = std::fs::remove_file(&tmp_link);
+                    fail(&format!("{}: {e}", program.display()))
+                });
+            }
         }
         let include = sysroot.join("include/lean");
         std::fs::create_dir_all(&include).unwrap_or_else(|e| fail(&format!("{}: {e}", include.display())));
@@ -7276,7 +7279,8 @@ impl Workspace {
     }
 
     /// The root package's `kind` driver (`test` or `lint`), as Lake resolves it (LakeOptions' `driver`).
-    fn driver(&self, kind: &str) -> Driver {
+    fn driver(&self, kind: &str, cfg: BuildCfg) -> Driver {
+        if let Err(error) = self.update_without_manifest(cfg) { self.planned(Err(error), &[]); }
         let out = self.state.join(format!("{kind}-driver-{}.json", leap_sys::fs::unique_name()));
         let _out_guard = TempPath::new(out.clone());
         let leap = leap_sys::process::current_exe().expect("this executable");
@@ -8654,10 +8658,28 @@ impl Workspace {
         resolver(&self.base)
     }
 
-    /// `lake update PACKAGE…` (all of the root's dependencies when `packages` is empty), run by Lake in the resolver
-    /// (LakeOptions' `update`): the exit status, Lake's output printed as it runs.
+    /// `lake update PACKAGE…` (all of the root's dependencies when `packages` is empty): the exit status, Lake's output
+    /// printed as it runs.
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
+        assert!(self.runs_jobs(), "an update in a command that may not run the project's jobs");
+        self.run_update(packages, cfg, ProgramIo::Followed).0
+    }
+
+    /// Lake updates a workspace without a manifest before it loads it, for any command. An update of leap's own does it
+    /// ([`Workspace::run_update`]), before Lake loads the workspace: its hooks can build with leap, and start it.
+    fn update_without_manifest(&self, cfg: BuildCfg) -> Result<(), PlanError> {
+        if has_manifest(&self.dir) { return Ok(()); }
+        // Lake's output is shown where a run of the resolver shows it (`print_resolver_output`), and as it comes: a hook
+        // can take minutes.
+        let shown = cfg.show_info() || cfg.is_raw_lean();
+        let (code, output) = self.run_update(&[], cfg, if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured });
+        if code == 0 { Ok(()) } else { Err(PlanError::Failed(if shown { Vec::new() } else { output })) }
+    }
+
+    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`): the exit status
+    /// and Lake's output.
+    fn run_update(&self, packages: &[String], cfg: BuildCfg, io: ProgramIo) -> (i32, Vec<u8>) {
         let leap = leap_sys::process::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
         let args: Vec<String> = [
@@ -8673,7 +8695,8 @@ impl Workspace {
         env.push(("LAKE_NO_CACHE", "1".into()));
         env.push(("PATH", search));
         clear_any_transient();
-        self.run_jobs_live(&resolver, &args, &leap, &env)
+        let (code, _, output) = run_resolver_io(&resolver, &args, &leap, &self.dir, &env, io);
+        (code, output)
     }
 
     /// `leap cache get`: the workspace's dependency packages from the release server's cache, unless the user's cache
@@ -13624,10 +13647,12 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     Ok(built)
 }
 
-/// The new bytes of a file another process writes, copied to standard output as they come ([`quiet_build_with_poll`]).
+/// The new bytes of a file another process writes, copied as they come ([`quiet_build_with_poll`]) to where the build log
+/// `to` goes.
 struct Follow {
     path: PathBuf,
     offset: u64,
+    to: LogStream,
 }
 
 impl Follow {
@@ -13639,9 +13664,11 @@ impl Follow {
         let mut new = Vec::new();
         if file.read_to_end(&mut new).is_err() || new.is_empty() { return; }
         self.offset += new.len() as u64;
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(&new).expect("print the program's output");
-        stdout.flush().expect("print the program's output");
+        let mut out: Box<dyn Write> = match self.to {
+            LogStream::Build => Box::new(std::io::stdout().lock()),
+            LogStream::Other => Box::new(std::io::stderr().lock()),
+        };
+        out.write_all(&new).and_then(|()| out.flush()).expect("print the program's output");
     }
 }
 
@@ -13927,6 +13954,8 @@ enum ProgramIo {
     Captured,
     /// This process's input. Its output and errors, both, are copied to standard output as they come.
     Followed,
+    /// No input. Its output and errors, both, are copied as they come to where the command's build log goes.
+    Logged(LogStream),
     /// Input from a pipe that this process writes ([`run_resolver_interactive`]). Its output is the run's result.
     Piped,
     /// This process's own three streams, which the build around the program writes nothing to.
@@ -13973,20 +14002,18 @@ fn fetch_sources(
 fn run_resolver(set: &Path, args: &[String], app: &Path, cwd: &Path, env: &[(&str, String)])
     -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>)
 {
-    plan_cache::invalidate_query_cache();
-    let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone()))).collect();
-    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, ProgramIo::Captured, true, |_| {}).unwrap_or_else(|e| e.exit());
-    plan_cache::invalidate_query_cache();
-    res
+    run_resolver_io(set, args, app, cwd, env, ProgramIo::Captured)
 }
 
-/// [`run_resolver`] with live output streaming (`lake update`, script drivers).
-fn run_resolver_live(set: &Path, args: &[String], app: &Path, cwd: &Path, env: &[(&str, String)]) -> i32 {
+/// [`run_resolver`] with the standard streams `io` (`lake update` and script drivers show their output as it comes).
+fn run_resolver_io(set: &Path, args: &[String], app: &Path, cwd: &Path, env: &[(&str, String)], io: ProgramIo)
+    -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>)
+{
     plan_cache::invalidate_query_cache();
     let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone()))).collect();
-    let code = run_program_core(set, "LakeOptions", args, app, cwd, &env, ProgramIo::Followed, true, |_| {}).unwrap_or_else(|e| e.exit()).0;
+    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, io, true, |_| {}).unwrap_or_else(|e| e.exit());
     plan_cache::invalidate_query_cache();
-    code
+    res
 }
 
 /// [`run_resolver`] with piped stdin and a poll callback so the parent can exchange data with the running resolver
@@ -14117,9 +14144,14 @@ fn run_program_core(
             build.env("LEAP_LAKE_CONFIG_TO", cwd.join(".lake/leap/config"));
         }
     }
-    let follow = (io == ProgramIo::Followed).then(|| Follow { path: out.join(format!("{run_main}.run")), offset: 0 });
+    let to = match io {
+        ProgramIo::Followed => Some(LogStream::Build),
+        ProgramIo::Logged(stream) => Some(stream),
+        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => None,
+    };
+    let follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to });
     let stdin = match io {
-        ProgramIo::Captured => Stdio::null(),
+        ProgramIo::Captured | ProgramIo::Logged(_) => Stdio::null(),
         ProgramIo::Piped => Stdio::piped(),
         ProgramIo::Followed | ProgramIo::Attached => Stdio::inherit(),
     };
