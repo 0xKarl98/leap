@@ -82,14 +82,14 @@ pub fn borrow_worker_sym(name: &ExeName, summary: BorrowWorkerSummary) -> String
     )
 }
 
-/// Audited allowlist of pure, total read-only C extern symbols: each is a pure total function of
-/// its arguments' contents, contains no `lean_is_exclusive` / `m_rc == 1` branch in either
-/// `lean.h` (`exe_lean_h.rs`) or `libleanrt.a`, performs no IO/blocking/panic side effects, and
-/// cannot observe object drop timing.
+/// Audited closed allowlist of pure, total read-only C extern symbols: each is a pure total
+/// function of its arguments' contents, contains no `lean_is_exclusive` / `m_rc == 1` branch in
+/// either `lean.h` (`exe_lean_h.rs`) or `libleanrt.a`, performs no IO/blocking/non-OOM panic
+/// side effects, and cannot observe object drop timing. No prefix matching is used.
 ///
 /// Format: `(lean_name_hint, c_sym, purity_reason)`.
 pub const PURE_TOTAL_C_EXTERNS: &[(&str, &str, &str)] = &[
-    // String read-only comparisons, lengths, hashes, and UTF-8 accessors (total, no mutation).
+    // String read-only comparisons, lengths, hashes, and UTF-8 accessors (total, no mutation/panic).
     ("String.decEq", "lean_string_dec_eq", "compares string bytes only"),
     ("String.beq", "lean_string_eq", "compares string bytes only"),
     ("String.decLt", "lean_string_dec_lt", "lexicographic byte compare only"),
@@ -107,7 +107,8 @@ pub const PURE_TOTAL_C_EXTERNS: &[(&str, &str, &str)] = &[
     ("String.getByteFast", "lean_string_get_byte_fast", "reads single byte at valid offset"),
     ("String.ugetByteFast", "lean_string_uget_byte_fast", "reads single byte at valid USize offset"),
     ("String.memcmp", "lean_string_memcmp", "compares byte slices only"),
-    // Nat pure total arithmetic, bitwise ops, comparisons, and hashes (div/mod by 0 yields 0).
+    // Nat pure total arithmetic, bitwise ops, comparisons, and hashes (excludes shiftl/shiftr/pow
+    // which call `lean_internal_panic` on >32-bit exponents in Lean 4.37 `object.cpp`).
     ("Nat.decEq", "lean_nat_dec_eq", "pure Nat equality"),
     ("Nat.decLt", "lean_nat_dec_lt", "pure Nat less-than"),
     ("Nat.decLe", "lean_nat_dec_le", "pure Nat less-or-equal"),
@@ -121,9 +122,6 @@ pub const PURE_TOTAL_C_EXTERNS: &[(&str, &str, &str)] = &[
     ("Nat.land", "lean_nat_land", "pure bitwise Nat AND"),
     ("Nat.lor", "lean_nat_lor", "pure bitwise Nat OR"),
     ("Nat.xor", "lean_nat_lxor", "pure bitwise Nat XOR"),
-    ("Nat.shiftLeft", "lean_nat_shiftl", "pure Nat left shift"),
-    ("Nat.shiftRight", "lean_nat_shiftr", "pure Nat right shift"),
-    ("Nat.pow", "lean_nat_pow", "pure Nat exponentiation"),
     ("Nat.gcd", "lean_nat_gcd", "pure Nat GCD"),
     ("Nat.log2", "lean_nat_log2", "pure Nat log2"),
     ("Nat.hash", "lean_nat_hash", "pure Nat hash"),
@@ -158,31 +156,313 @@ pub const PURE_TOTAL_C_EXTERNS: &[(&str, &str, &str)] = &[
     ("ByteArray.hash", "lean_byte_array_hash", "hashes byte array contents"),
     ("ByteArray.decEq", "lean_sarray_dec_eq", "compares scalar array bytes"),
     ("ByteArray.decLt", "lean_byte_array_dec_lt", "lexicographic byte array compare"),
+    ("ByteArray.lt", "lean_byte_array_lt", "lexicographic byte array compare"),
     ("FloatArray.size", "lean_float_array_size", "reads float array m_size field"),
     ("FloatArray.uget", "lean_float_array_uget", "reads in-bounds float element"),
     ("FloatArray.fget", "lean_float_array_fget", "reads in-bounds float element"),
     // Lean Name/Expr read-only structural comparisons & hashes.
     ("Lean.Name.beq", "lean_name_eq", "compares Name structure only"),
-    ("Lean.Name.hash", "lean_name_hash_ptr", "reads cached Name hash"),
+    ("Lean.Name.hash", "lean_name_hash", "reads cached Name hash"),
+    ("Lean.Name.hashPtr", "lean_name_hash_ptr", "reads cached Name hash"),
     ("Lean.Expr.eqv", "lean_expr_eqv", "compares Expr structure only"),
     ("Lean.Expr.equal", "lean_expr_equal", "compares Expr structure and binder info"),
     ("Lean.Expr.hash", "lean_expr_hash", "reads cached Expr hash"),
     ("Lean.Expr.data", "lean_expr_data", "reads cached Expr data word"),
-    // Fixed-width integer / Float / Bool pure conversions, arithmetic, comparisons, and hashes.
-    ("UInt8.ofNat", "lean_uint8_of_nat", "pure Nat to UInt8 truncation"),
-    ("UInt16.ofNat", "lean_uint16_of_nat", "pure Nat to UInt16 truncation"),
-    ("UInt32.ofNat", "lean_uint32_of_nat", "pure Nat to UInt32 truncation"),
-    ("UInt64.ofNat", "lean_uint64_of_nat", "pure Nat to UInt64 truncation"),
-    ("USize.ofNat", "lean_usize_of_nat", "pure Nat to USize truncation"),
-    ("UInt8.toNat", "lean_uint8_to_nat", "pure UInt8 to Nat boxing"),
-    ("UInt16.toNat", "lean_uint16_to_nat", "pure UInt16 to Nat boxing"),
-    ("UInt32.toNat", "lean_uint32_to_nat", "pure UInt32 to Nat boxing"),
-    ("UInt64.toNat", "lean_uint64_to_nat", "pure UInt64 to Nat boxing"),
-    ("USize.toNat", "lean_usize_to_nat", "pure USize to Nat boxing"),
+    // Bool / hash index pure scalar ops.
+    ("strictAnd", "lean_strict_and", "pure Bool bitwise AND"),
+    ("strictOr", "lean_strict_or", "pure Bool bitwise OR"),
+    ("Bool.toUInt8", "lean_bool_to_uint8", "pure Bool to UInt8"),
+    ("Bool.toUInt16", "lean_bool_to_uint16", "pure Bool to UInt16"),
+    ("Bool.toUInt32", "lean_bool_to_uint32", "pure Bool to UInt32"),
+    ("Bool.toUInt64", "lean_bool_to_uint64", "pure Bool to UInt64"),
+    ("Bool.toUSize", "lean_bool_to_usize", "pure Bool to USize"),
+    ("Bool.toInt8", "lean_bool_to_int8", "pure Bool to Int8"),
+    ("Bool.toInt16", "lean_bool_to_int16", "pure Bool to Int16"),
+    ("Bool.toInt32", "lean_bool_to_int32", "pure Bool to Int32"),
+    ("Bool.toInt64", "lean_bool_to_int64", "pure Bool to Int64"),
+    ("Bool.toISize", "lean_bool_to_isize", "pure Bool to ISize"),
     ("UInt64.mixHash", "lean_uint64_mix_hash", "pure 64-bit hash mixing"),
     ("USize.mixHash", "lean_usize_mix_hash", "pure pointer-size hash mixing"),
     ("Std.HashMap.mkIdx", "lean_hashmap_mk_idx", "pure bitmask index computation"),
     ("Std.HashSet.mkIdx", "lean_hashset_mk_idx", "pure bitmask index computation"),
+    // UInt8 pure scalar ops.
+    ("UInt8.ofNat", "lean_uint8_of_nat", "pure Nat to UInt8 truncation"),
+    ("UInt8.toNat", "lean_uint8_to_nat", "pure UInt8 to Nat boxing"),
+    ("UInt8.add", "lean_uint8_add", "pure wrapping UInt8 addition"),
+    ("UInt8.sub", "lean_uint8_sub", "pure wrapping UInt8 subtraction"),
+    ("UInt8.mul", "lean_uint8_mul", "pure wrapping UInt8 multiplication"),
+    ("UInt8.div", "lean_uint8_div", "pure total UInt8 division (div 0 = 0)"),
+    ("UInt8.mod", "lean_uint8_mod", "pure total UInt8 remainder"),
+    ("UInt8.land", "lean_uint8_land", "pure bitwise UInt8 AND"),
+    ("UInt8.lor", "lean_uint8_lor", "pure bitwise UInt8 OR"),
+    ("UInt8.xor", "lean_uint8_xor", "pure bitwise UInt8 XOR"),
+    ("UInt8.shiftLeft", "lean_uint8_shift_left", "pure masked UInt8 left shift"),
+    ("UInt8.shiftRight", "lean_uint8_shift_right", "pure masked UInt8 right shift"),
+    ("UInt8.complement", "lean_uint8_complement", "pure bitwise UInt8 NOT"),
+    ("UInt8.neg", "lean_uint8_neg", "pure wrapping UInt8 negation"),
+    ("UInt8.log2", "lean_uint8_log2", "pure UInt8 log2"),
+    ("UInt8.decEq", "lean_uint8_dec_eq", "pure UInt8 equality"),
+    ("UInt8.decLt", "lean_uint8_dec_lt", "pure UInt8 less-than"),
+    ("UInt8.decLe", "lean_uint8_dec_le", "pure UInt8 less-or-equal"),
+    ("UInt8.toUInt16", "lean_uint8_to_uint16", "pure UInt8 to UInt16 cast"),
+    ("UInt8.toUInt32", "lean_uint8_to_uint32", "pure UInt8 to UInt32 cast"),
+    ("UInt8.toUInt64", "lean_uint8_to_uint64", "pure UInt8 to UInt64 cast"),
+    ("UInt8.toUSize", "lean_uint8_to_usize", "pure UInt8 to USize cast"),
+    ("UInt8.toFloat", "lean_uint8_to_float", "pure UInt8 to Float cast"),
+    ("UInt8.toFloat32", "lean_uint8_to_float32", "pure UInt8 to Float32 cast"),
+    // UInt16 pure scalar ops.
+    ("UInt16.ofNat", "lean_uint16_of_nat", "pure Nat to UInt16 truncation"),
+    ("UInt16.toNat", "lean_uint16_to_nat", "pure UInt16 to Nat boxing"),
+    ("UInt16.add", "lean_uint16_add", "pure wrapping UInt16 addition"),
+    ("UInt16.sub", "lean_uint16_sub", "pure wrapping UInt16 subtraction"),
+    ("UInt16.mul", "lean_uint16_mul", "pure wrapping UInt16 multiplication"),
+    ("UInt16.div", "lean_uint16_div", "pure total UInt16 division (div 0 = 0)"),
+    ("UInt16.mod", "lean_uint16_mod", "pure total UInt16 remainder"),
+    ("UInt16.land", "lean_uint16_land", "pure bitwise UInt16 AND"),
+    ("UInt16.lor", "lean_uint16_lor", "pure bitwise UInt16 OR"),
+    ("UInt16.xor", "lean_uint16_xor", "pure bitwise UInt16 XOR"),
+    ("UInt16.shiftLeft", "lean_uint16_shift_left", "pure masked UInt16 left shift"),
+    ("UInt16.shiftRight", "lean_uint16_shift_right", "pure masked UInt16 right shift"),
+    ("UInt16.complement", "lean_uint16_complement", "pure bitwise UInt16 NOT"),
+    ("UInt16.neg", "lean_uint16_neg", "pure wrapping UInt16 negation"),
+    ("UInt16.log2", "lean_uint16_log2", "pure UInt16 log2"),
+    ("UInt16.decEq", "lean_uint16_dec_eq", "pure UInt16 equality"),
+    ("UInt16.decLt", "lean_uint16_dec_lt", "pure UInt16 less-than"),
+    ("UInt16.decLe", "lean_uint16_dec_le", "pure UInt16 less-or-equal"),
+    ("UInt16.toUInt8", "lean_uint16_to_uint8", "pure UInt16 to UInt8 cast"),
+    ("UInt16.toUInt32", "lean_uint16_to_uint32", "pure UInt16 to UInt32 cast"),
+    ("UInt16.toUInt64", "lean_uint16_to_uint64", "pure UInt16 to UInt64 cast"),
+    ("UInt16.toUSize", "lean_uint16_to_usize", "pure UInt16 to USize cast"),
+    ("UInt16.toFloat", "lean_uint16_to_float", "pure UInt16 to Float cast"),
+    ("UInt16.toFloat32", "lean_uint16_to_float32", "pure UInt16 to Float32 cast"),
+    // UInt32 pure scalar ops.
+    ("UInt32.ofNat", "lean_uint32_of_nat", "pure Nat to UInt32 truncation"),
+    ("UInt32.toNat", "lean_uint32_to_nat", "pure UInt32 to Nat boxing"),
+    ("UInt32.add", "lean_uint32_add", "pure wrapping UInt32 addition"),
+    ("UInt32.sub", "lean_uint32_sub", "pure wrapping UInt32 subtraction"),
+    ("UInt32.mul", "lean_uint32_mul", "pure wrapping UInt32 multiplication"),
+    ("UInt32.div", "lean_uint32_div", "pure total UInt32 division (div 0 = 0)"),
+    ("UInt32.mod", "lean_uint32_mod", "pure total UInt32 remainder"),
+    ("UInt32.land", "lean_uint32_land", "pure bitwise UInt32 AND"),
+    ("UInt32.lor", "lean_uint32_lor", "pure bitwise UInt32 OR"),
+    ("UInt32.xor", "lean_uint32_xor", "pure bitwise UInt32 XOR"),
+    ("UInt32.shiftLeft", "lean_uint32_shift_left", "pure masked UInt32 left shift"),
+    ("UInt32.shiftRight", "lean_uint32_shift_right", "pure masked UInt32 right shift"),
+    ("UInt32.complement", "lean_uint32_complement", "pure bitwise UInt32 NOT"),
+    ("UInt32.neg", "lean_uint32_neg", "pure wrapping UInt32 negation"),
+    ("UInt32.log2", "lean_uint32_log2", "pure UInt32 log2"),
+    ("UInt32.decEq", "lean_uint32_dec_eq", "pure UInt32 equality"),
+    ("UInt32.decLt", "lean_uint32_dec_lt", "pure UInt32 less-than"),
+    ("UInt32.decLe", "lean_uint32_dec_le", "pure UInt32 less-or-equal"),
+    ("UInt32.toUInt8", "lean_uint32_to_uint8", "pure UInt32 to UInt8 cast"),
+    ("UInt32.toUInt16", "lean_uint32_to_uint16", "pure UInt32 to UInt16 cast"),
+    ("UInt32.toUInt64", "lean_uint32_to_uint64", "pure UInt32 to UInt64 cast"),
+    ("UInt32.toUSize", "lean_uint32_to_usize", "pure UInt32 to USize cast"),
+    ("UInt32.toFloat", "lean_uint32_to_float", "pure UInt32 to Float cast"),
+    ("UInt32.toFloat32", "lean_uint32_to_float32", "pure UInt32 to Float32 cast"),
+    // UInt64 pure scalar ops.
+    ("UInt64.ofNat", "lean_uint64_of_nat", "pure Nat to UInt64 truncation"),
+    ("UInt64.toNat", "lean_uint64_to_nat", "pure UInt64 to Nat boxing"),
+    ("UInt64.add", "lean_uint64_add", "pure wrapping UInt64 addition"),
+    ("UInt64.sub", "lean_uint64_sub", "pure wrapping UInt64 subtraction"),
+    ("UInt64.mul", "lean_uint64_mul", "pure wrapping UInt64 multiplication"),
+    ("UInt64.div", "lean_uint64_div", "pure total UInt64 division (div 0 = 0)"),
+    ("UInt64.mod", "lean_uint64_mod", "pure total UInt64 remainder"),
+    ("UInt64.land", "lean_uint64_land", "pure bitwise UInt64 AND"),
+    ("UInt64.lor", "lean_uint64_lor", "pure bitwise UInt64 OR"),
+    ("UInt64.xor", "lean_uint64_xor", "pure bitwise UInt64 XOR"),
+    ("UInt64.shiftLeft", "lean_uint64_shift_left", "pure masked UInt64 left shift"),
+    ("UInt64.shiftRight", "lean_uint64_shift_right", "pure masked UInt64 right shift"),
+    ("UInt64.complement", "lean_uint64_complement", "pure bitwise UInt64 NOT"),
+    ("UInt64.neg", "lean_uint64_neg", "pure wrapping UInt64 negation"),
+    ("UInt64.log2", "lean_uint64_log2", "pure UInt64 log2"),
+    ("UInt64.decEq", "lean_uint64_dec_eq", "pure UInt64 equality"),
+    ("UInt64.decLt", "lean_uint64_dec_lt", "pure UInt64 less-than"),
+    ("UInt64.decLe", "lean_uint64_dec_le", "pure UInt64 less-or-equal"),
+    ("UInt64.toUInt8", "lean_uint64_to_uint8", "pure UInt64 to UInt8 cast"),
+    ("UInt64.toUInt16", "lean_uint64_to_uint16", "pure UInt64 to UInt16 cast"),
+    ("UInt64.toUInt32", "lean_uint64_to_uint32", "pure UInt64 to UInt32 cast"),
+    ("UInt64.toUSize", "lean_uint64_to_usize", "pure UInt64 to USize cast"),
+    ("UInt64.toFloat", "lean_uint64_to_float", "pure UInt64 to Float cast"),
+    ("UInt64.toFloat32", "lean_uint64_to_float32", "pure UInt64 to Float32 cast"),
+    // USize pure scalar ops.
+    ("USize.ofNat", "lean_usize_of_nat", "pure Nat to USize truncation"),
+    ("USize.toNat", "lean_usize_to_nat", "pure USize to Nat boxing"),
+    ("USize.add", "lean_usize_add", "pure wrapping USize addition"),
+    ("USize.sub", "lean_usize_sub", "pure wrapping USize subtraction"),
+    ("USize.mul", "lean_usize_mul", "pure wrapping USize multiplication"),
+    ("USize.div", "lean_usize_div", "pure total USize division (div 0 = 0)"),
+    ("USize.mod", "lean_usize_mod", "pure total USize remainder"),
+    ("USize.land", "lean_usize_land", "pure bitwise USize AND"),
+    ("USize.lor", "lean_usize_lor", "pure bitwise USize OR"),
+    ("USize.xor", "lean_usize_xor", "pure bitwise USize XOR"),
+    ("USize.shiftLeft", "lean_usize_shift_left", "pure masked USize left shift"),
+    ("USize.shiftRight", "lean_usize_shift_right", "pure masked USize right shift"),
+    ("USize.complement", "lean_usize_complement", "pure bitwise USize NOT"),
+    ("USize.neg", "lean_usize_neg", "pure wrapping USize negation"),
+    ("USize.log2", "lean_usize_log2", "pure USize log2"),
+    ("USize.decEq", "lean_usize_dec_eq", "pure USize equality"),
+    ("USize.decLt", "lean_usize_dec_lt", "pure USize less-than"),
+    ("USize.decLe", "lean_usize_dec_le", "pure USize less-or-equal"),
+    ("USize.toUInt8", "lean_usize_to_uint8", "pure USize to UInt8 cast"),
+    ("USize.toUInt16", "lean_usize_to_uint16", "pure USize to UInt16 cast"),
+    ("USize.toUInt32", "lean_usize_to_uint32", "pure USize to UInt32 cast"),
+    ("USize.toUInt64", "lean_usize_to_uint64", "pure USize to UInt64 cast"),
+    ("USize.toFloat", "lean_usize_to_float", "pure USize to Float cast"),
+    ("USize.toFloat32", "lean_usize_to_float32", "pure USize to Float32 cast"),
+    // Int8 pure scalar ops.
+    ("Int8.ofNat", "lean_int8_of_nat", "pure Nat to Int8 truncation"),
+    ("Int8.ofInt", "lean_int8_of_int", "pure Int to Int8 truncation"),
+    ("Int8.toInt", "lean_int8_to_int", "pure Int8 to Int boxing"),
+    ("Int8.add", "lean_int8_add", "pure wrapping Int8 addition"),
+    ("Int8.sub", "lean_int8_sub", "pure wrapping Int8 subtraction"),
+    ("Int8.mul", "lean_int8_mul", "pure wrapping Int8 multiplication"),
+    ("Int8.div", "lean_int8_div", "pure total Int8 division"),
+    ("Int8.mod", "lean_int8_mod", "pure total Int8 remainder"),
+    ("Int8.land", "lean_int8_land", "pure bitwise Int8 AND"),
+    ("Int8.lor", "lean_int8_lor", "pure bitwise Int8 OR"),
+    ("Int8.xor", "lean_int8_xor", "pure bitwise Int8 XOR"),
+    ("Int8.shiftLeft", "lean_int8_shift_left", "pure masked Int8 left shift"),
+    ("Int8.shiftRight", "lean_int8_shift_right", "pure masked Int8 right shift"),
+    ("Int8.complement", "lean_int8_complement", "pure bitwise Int8 NOT"),
+    ("Int8.neg", "lean_int8_neg", "pure wrapping Int8 negation"),
+    ("Int8.abs", "lean_int8_abs", "pure wrapping Int8 abs"),
+    ("Int8.decEq", "lean_int8_dec_eq", "pure Int8 equality"),
+    ("Int8.decLt", "lean_int8_dec_lt", "pure Int8 less-than"),
+    ("Int8.decLe", "lean_int8_dec_le", "pure Int8 less-or-equal"),
+    ("Int8.toInt16", "lean_int8_to_int16", "pure Int8 to Int16 cast"),
+    ("Int8.toInt32", "lean_int8_to_int32", "pure Int8 to Int32 cast"),
+    ("Int8.toInt64", "lean_int8_to_int64", "pure Int8 to Int64 cast"),
+    ("Int8.toISize", "lean_int8_to_isize", "pure Int8 to ISize cast"),
+    ("Int8.toFloat", "lean_int8_to_float", "pure Int8 to Float cast"),
+    ("Int8.toFloat32", "lean_int8_to_float32", "pure Int8 to Float32 cast"),
+    // Int16 pure scalar ops.
+    ("Int16.ofNat", "lean_int16_of_nat", "pure Nat to Int16 truncation"),
+    ("Int16.ofInt", "lean_int16_of_int", "pure Int to Int16 truncation"),
+    ("Int16.toInt", "lean_int16_to_int", "pure Int16 to Int boxing"),
+    ("Int16.add", "lean_int16_add", "pure wrapping Int16 addition"),
+    ("Int16.sub", "lean_int16_sub", "pure wrapping Int16 subtraction"),
+    ("Int16.mul", "lean_int16_mul", "pure wrapping Int16 multiplication"),
+    ("Int16.div", "lean_int16_div", "pure total Int16 division"),
+    ("Int16.mod", "lean_int16_mod", "pure total Int16 remainder"),
+    ("Int16.land", "lean_int16_land", "pure bitwise Int16 AND"),
+    ("Int16.lor", "lean_int16_lor", "pure bitwise Int16 OR"),
+    ("Int16.xor", "lean_int16_xor", "pure bitwise Int16 XOR"),
+    ("Int16.shiftLeft", "lean_int16_shift_left", "pure masked Int16 left shift"),
+    ("Int16.shiftRight", "lean_int16_shift_right", "pure masked Int16 right shift"),
+    ("Int16.complement", "lean_int16_complement", "pure bitwise Int16 NOT"),
+    ("Int16.neg", "lean_int16_neg", "pure wrapping Int16 negation"),
+    ("Int16.abs", "lean_int16_abs", "pure wrapping Int16 abs"),
+    ("Int16.decEq", "lean_int16_dec_eq", "pure Int16 equality"),
+    ("Int16.decLt", "lean_int16_dec_lt", "pure Int16 less-than"),
+    ("Int16.decLe", "lean_int16_dec_le", "pure Int16 less-or-equal"),
+    ("Int16.toInt8", "lean_int16_to_int8", "pure Int16 to Int8 cast"),
+    ("Int16.toInt32", "lean_int16_to_int32", "pure Int16 to Int32 cast"),
+    ("Int16.toInt64", "lean_int16_to_int64", "pure Int16 to Int64 cast"),
+    ("Int16.toISize", "lean_int16_to_isize", "pure Int16 to ISize cast"),
+    ("Int16.toFloat", "lean_int16_to_float", "pure Int16 to Float cast"),
+    ("Int16.toFloat32", "lean_int16_to_float32", "pure Int16 to Float32 cast"),
+    // Int32 pure scalar ops.
+    ("Int32.ofNat", "lean_int32_of_nat", "pure Nat to Int32 truncation"),
+    ("Int32.ofInt", "lean_int32_of_int", "pure Int to Int32 truncation"),
+    ("Int32.toInt", "lean_int32_to_int", "pure Int32 to Int boxing"),
+    ("Int32.add", "lean_int32_add", "pure wrapping Int32 addition"),
+    ("Int32.sub", "lean_int32_sub", "pure wrapping Int32 subtraction"),
+    ("Int32.mul", "lean_int32_mul", "pure wrapping Int32 multiplication"),
+    ("Int32.div", "lean_int32_div", "pure total Int32 division"),
+    ("Int32.mod", "lean_int32_mod", "pure total Int32 remainder"),
+    ("Int32.land", "lean_int32_land", "pure bitwise Int32 AND"),
+    ("Int32.lor", "lean_int32_lor", "pure bitwise Int32 OR"),
+    ("Int32.xor", "lean_int32_xor", "pure bitwise Int32 XOR"),
+    ("Int32.shiftLeft", "lean_int32_shift_left", "pure masked Int32 left shift"),
+    ("Int32.shiftRight", "lean_int32_shift_right", "pure masked Int32 right shift"),
+    ("Int32.complement", "lean_int32_complement", "pure bitwise Int32 NOT"),
+    ("Int32.neg", "lean_int32_neg", "pure wrapping Int32 negation"),
+    ("Int32.abs", "lean_int32_abs", "pure wrapping Int32 abs"),
+    ("Int32.decEq", "lean_int32_dec_eq", "pure Int32 equality"),
+    ("Int32.decLt", "lean_int32_dec_lt", "pure Int32 less-than"),
+    ("Int32.decLe", "lean_int32_dec_le", "pure Int32 less-or-equal"),
+    ("Int32.toInt8", "lean_int32_to_int8", "pure Int32 to Int8 cast"),
+    ("Int32.toInt16", "lean_int32_to_int16", "pure Int32 to Int16 cast"),
+    ("Int32.toInt64", "lean_int32_to_int64", "pure Int32 to Int64 cast"),
+    ("Int32.toISize", "lean_int32_to_isize", "pure Int32 to ISize cast"),
+    ("Int32.toFloat", "lean_int32_to_float", "pure Int32 to Float cast"),
+    ("Int32.toFloat32", "lean_int32_to_float32", "pure Int32 to Float32 cast"),
+    // Int64 pure scalar ops.
+    ("Int64.ofNat", "lean_int64_of_nat", "pure Nat to Int64 truncation"),
+    ("Int64.ofInt", "lean_int64_of_int", "pure Int to Int64 truncation"),
+    ("Int64.toInt", "lean_int64_to_int_sint", "pure Int64 to Int boxing"),
+    ("Int64.add", "lean_int64_add", "pure wrapping Int64 addition"),
+    ("Int64.sub", "lean_int64_sub", "pure wrapping Int64 subtraction"),
+    ("Int64.mul", "lean_int64_mul", "pure wrapping Int64 multiplication"),
+    ("Int64.div", "lean_int64_div", "pure total Int64 division"),
+    ("Int64.mod", "lean_int64_mod", "pure total Int64 remainder"),
+    ("Int64.land", "lean_int64_land", "pure bitwise Int64 AND"),
+    ("Int64.lor", "lean_int64_lor", "pure bitwise Int64 OR"),
+    ("Int64.xor", "lean_int64_xor", "pure bitwise Int64 XOR"),
+    ("Int64.shiftLeft", "lean_int64_shift_left", "pure masked Int64 left shift"),
+    ("Int64.shiftRight", "lean_int64_shift_right", "pure masked Int64 right shift"),
+    ("Int64.complement", "lean_int64_complement", "pure bitwise Int64 NOT"),
+    ("Int64.neg", "lean_int64_neg", "pure wrapping Int64 negation"),
+    ("Int64.abs", "lean_int64_abs", "pure wrapping Int64 abs"),
+    ("Int64.decEq", "lean_int64_dec_eq", "pure Int64 equality"),
+    ("Int64.decLt", "lean_int64_dec_lt", "pure Int64 less-than"),
+    ("Int64.decLe", "lean_int64_dec_le", "pure Int64 less-or-equal"),
+    ("Int64.toInt8", "lean_int64_to_int8", "pure Int64 to Int8 cast"),
+    ("Int64.toInt16", "lean_int64_to_int16", "pure Int64 to Int16 cast"),
+    ("Int64.toInt32", "lean_int64_to_int32", "pure Int64 to Int32 cast"),
+    ("Int64.toISize", "lean_int64_to_isize", "pure Int64 to ISize cast"),
+    ("Int64.toFloat", "lean_int64_to_float", "pure Int64 to Float cast"),
+    ("Int64.toFloat32", "lean_int64_to_float32", "pure Int64 to Float32 cast"),
+    // ISize pure scalar ops.
+    ("ISize.ofNat", "lean_isize_of_nat", "pure Nat to ISize truncation"),
+    ("ISize.ofInt", "lean_isize_of_int", "pure Int to ISize truncation"),
+    ("ISize.toInt", "lean_isize_to_int", "pure ISize to Int boxing"),
+    ("ISize.add", "lean_isize_add", "pure wrapping ISize addition"),
+    ("ISize.sub", "lean_isize_sub", "pure wrapping ISize subtraction"),
+    ("ISize.mul", "lean_isize_mul", "pure wrapping ISize multiplication"),
+    ("ISize.div", "lean_isize_div", "pure total ISize division"),
+    ("ISize.mod", "lean_isize_mod", "pure total ISize remainder"),
+    ("ISize.land", "lean_isize_land", "pure bitwise ISize AND"),
+    ("ISize.lor", "lean_isize_lor", "pure bitwise ISize OR"),
+    ("ISize.xor", "lean_isize_xor", "pure bitwise ISize XOR"),
+    ("ISize.shiftLeft", "lean_isize_shift_left", "pure masked ISize left shift"),
+    ("ISize.shiftRight", "lean_isize_shift_right", "pure masked ISize right shift"),
+    ("ISize.complement", "lean_isize_complement", "pure bitwise ISize NOT"),
+    ("ISize.neg", "lean_isize_neg", "pure wrapping ISize negation"),
+    ("ISize.abs", "lean_isize_abs", "pure wrapping ISize abs"),
+    ("ISize.decEq", "lean_isize_dec_eq", "pure ISize equality"),
+    ("ISize.decLt", "lean_isize_dec_lt", "pure ISize less-than"),
+    ("ISize.decLe", "lean_isize_dec_le", "pure ISize less-or-equal"),
+    ("ISize.toInt8", "lean_isize_to_int8", "pure ISize to Int8 cast"),
+    ("ISize.toInt16", "lean_isize_to_int16", "pure ISize to Int16 cast"),
+    ("ISize.toInt32", "lean_isize_to_int32", "pure ISize to Int32 cast"),
+    ("ISize.toInt64", "lean_isize_to_int64", "pure ISize to Int64 cast"),
+    ("ISize.toFloat", "lean_isize_to_float", "pure ISize to Float cast"),
+    ("ISize.toFloat32", "lean_isize_to_float32", "pure ISize to Float32 cast"),
+    // Float & Float32 pure IEEE-754 scalar ops.
+    ("Float.add", "lean_float_add", "pure IEEE-754 f64 addition"),
+    ("Float.sub", "lean_float_sub", "pure IEEE-754 f64 subtraction"),
+    ("Float.mul", "lean_float_mul", "pure IEEE-754 f64 multiplication"),
+    ("Float.div", "lean_float_div", "pure IEEE-754 f64 division"),
+    ("Float.neg", "lean_float_negate", "pure IEEE-754 f64 negation"),
+    ("Float.beq", "lean_float_beq", "pure IEEE-754 f64 equality"),
+    ("Float.decLt", "lean_float_decLt", "pure IEEE-754 f64 less-than"),
+    ("Float.decLe", "lean_float_decLe", "pure IEEE-754 f64 less-or-equal"),
+    ("Float.toBits", "lean_float_to_bits", "pure f64 bitcast to UInt64"),
+    ("Float.ofBits", "lean_float_of_bits", "pure UInt64 bitcast to f64"),
+    ("Float.toFloat32", "lean_float_to_float32", "pure f64 to f32 cast"),
+    ("Float32.add", "lean_float32_add", "pure IEEE-754 f32 addition"),
+    ("Float32.sub", "lean_float32_sub", "pure IEEE-754 f32 subtraction"),
+    ("Float32.mul", "lean_float32_mul", "pure IEEE-754 f32 multiplication"),
+    ("Float32.div", "lean_float32_div", "pure IEEE-754 f32 division"),
+    ("Float32.neg", "lean_float32_negate", "pure IEEE-754 f32 negation"),
+    ("Float32.beq", "lean_float32_beq", "pure IEEE-754 f32 equality"),
+    ("Float32.decLt", "lean_float32_decLt", "pure IEEE-754 f32 less-than"),
+    ("Float32.decLe", "lean_float32_decLe", "pure IEEE-754 f32 less-or-equal"),
+    ("Float32.toBits", "lean_float32_to_bits", "pure f32 bitcast to UInt32"),
+    ("Float32.ofBits", "lean_float32_of_bits", "pure UInt32 bitcast to f32"),
+    ("Float32.toFloat", "lean_float32_to_float", "pure f32 to f64 cast"),
 ];
 
 fn is_pure_scalar_ty(ty: Ty) -> bool {
@@ -193,73 +473,36 @@ fn is_pure_scalar_ty(ty: Ty) -> bool {
 }
 
 fn is_pure_total_c_sym(sym: &str) -> bool {
-    if PURE_TOTAL_C_EXTERNS.iter().any(|&(_, c, _)| c == sym) {
+    PURE_TOTAL_C_EXTERNS.iter().any(|&(_, c, _)| c == sym)
+}
+
+/// Match only the exact pure scalar inline patterns lowered by `eval_inline_extern` (`#k`,
+/// integer literal, or `#a op #b` with `+`, `-`, `*`, `&`, `|`, `^`).
+fn is_pure_inline_pattern(pat: &str, arity: usize) -> bool {
+    let is_atom = |tok: &str| -> bool {
+        let t = tok.trim();
+        if let Some(rest) = t.strip_prefix('#') {
+            rest.parse::<usize>().is_ok_and(|k| k >= 1 && k <= arity)
+        } else {
+            t.parse::<i64>().is_ok()
+        }
+    };
+    let trimmed = pat.trim();
+    if is_atom(trimmed) {
         return true;
     }
-    // Fixed-width scalar integer/float/bool pure operations from `lean.h`.
-    for pfx in [
-        "lean_bool_to_",
-        "lean_uint8_",
-        "lean_uint16_",
-        "lean_uint32_",
-        "lean_uint64_",
-        "lean_usize_",
-        "lean_int8_",
-        "lean_int16_",
-        "lean_int32_",
-        "lean_int64_",
-        "lean_isize_",
-        "lean_float_",
-        "lean_float32_",
-    ] {
-        if let Some(rest) = sym.strip_prefix(pfx) {
-            if matches!(
-                rest,
-                "add"
-                    | "sub"
-                    | "mul"
-                    | "div"
-                    | "mod"
-                    | "land"
-                    | "lor"
-                    | "xor"
-                    | "shift_left"
-                    | "shift_right"
-                    | "complement"
-                    | "neg"
-                    | "negate"
-                    | "dec_eq"
-                    | "dec_lt"
-                    | "dec_le"
-                    | "beq"
-                    | "decLt"
-                    | "decLe"
-                    | "to_uint8"
-                    | "to_uint16"
-                    | "to_uint32"
-                    | "to_uint64"
-                    | "to_usize"
-                    | "to_int8"
-                    | "to_int16"
-                    | "to_int32"
-                    | "to_int64"
-                    | "to_isize"
-                    | "to_float"
-                    | "to_float32"
-                    | "of_nat"
-                    | "to_nat"
-                    | "of_int"
-                    | "to_int"
-                    | "mix_hash"
-            ) {
-                return true;
-            }
+    for op_str in [" + ", " - ", " * ", " & ", " | ", " ^ "] {
+        if let Some((lhs, rhs)) = trimmed.split_once(op_str)
+            && is_atom(lhs)
+            && is_atom(rhs)
+        {
+            return true;
         }
     }
     false
 }
 
-/// Whether an `extern` declaration is admitted to the pure-total allowlist.
+/// Whether an `extern` declaration is admitted to the closed pure-total allowlist.
 pub fn is_pure_total_extern(
     name: &ExeName,
     ext_kind: Option<&ExternEntryKind>,
@@ -285,12 +528,11 @@ pub fn is_pure_total_extern(
     }
     match ext_kind {
         Some(ExternEntryKind::Standard(sym)) => is_pure_total_c_sym(sym),
-        Some(ExternEntryKind::Inline(_)) => {
-            // Pure scalar-only inline extern (all params scalar/erased, scalar return, non-IO):
-            // cannot touch any heap object's RC or observe drop effects.
+        Some(ExternEntryKind::Inline(pat)) => {
             !params.is_empty()
                 && params.iter().all(|&ty| is_pure_scalar_ty(ty))
                 && is_pure_scalar_ty(ret)
+                && is_pure_inline_pattern(pat, params.len())
         }
         _ => false,
     }
@@ -1874,13 +2116,18 @@ mod tests {
                 );
             }
         }
-        // Negative check: `lean_is_exclusive_obj` and `lean_string_push` are NOT allowlisted and
-        // DO contain exclusivity checks.
+        // Negative checks: exclusivity tests, mutating helpers, and non-OOM panicking ops are excluded.
         assert!(!is_pure_total_c_sym("lean_is_exclusive_obj"));
         assert!(!is_pure_total_c_sym("lean_string_push"));
         assert!(!is_pure_total_c_sym("lean_array_push"));
         assert!(!is_pure_total_c_sym("lean_array_uset"));
+        assert!(!is_pure_total_c_sym("lean_array_get_borrowed"));
+        assert!(!is_pure_total_c_sym("lean_nat_shiftl"));
+        assert!(!is_pure_total_c_sym("lean_nat_shiftr"));
+        assert!(!is_pure_total_c_sym("lean_nat_pow"));
         assert!(!is_pure_total_c_sym("lean_panic_fn"));
+        assert!(!is_pure_inline_pattern("side_effect(#1)", 1));
+        assert!(is_pure_inline_pattern("#1 + #2", 2));
         let excl_ir = crate::exe::test_emit_lean_h_inline_ir("lean_is_exclusive_obj")
             .expect("lean_is_exclusive_obj inline");
         assert!(excl_ir.contains("icmp eq i32"), "{excl_ir}");
