@@ -2964,6 +2964,7 @@ fn file_module(name: &str, file: &Path, is_module: bool, imports: Vec<crate::bui
         cli_defines: Vec::new(),
         raw_lean: false,
         by_src_owner: false,
+        plugins: Vec::new(),
         native: None,
     }
 }
@@ -3225,7 +3226,16 @@ fn find_cached_exe_target<'a>(plan: &'a Plan, name: &str) -> Option<&'a crate::b
     })
 }
 
-/// Keep of `plan`'s modules `targets`, what they import, and those that `keeps` says, and of its native parts those of a module kept. Whether
+/// Configure the requested modules `targets` of `plan` for `mode` ([`apply_lean_invocation`]). A plugin that `lean` doesn't load
+/// leaves the plan with the modules that only it needs.
+fn apply_lean_invocation_to_plan(plan: &mut Plan, targets: &[String], mode: LeanInvocationMode, defines: &[(String, String)]) {
+    let before: rustc_hash::FxHashSet<String> = transitive_module_closure(plan, targets).into_iter().map(str::to_owned).collect();
+    for m in plan.modules.iter_mut().filter(|m| targets.contains(&m.name)) { apply_lean_invocation(m, mode, defines); }
+    if transitive_module_closure(plan, targets).len() == before.len() { return; }
+    retain_modules_below(plan, targets, |m| !before.contains(&m.name));
+}
+
+/// Keep of `plan`'s modules `targets`, what they import or have as plugins, and those that `keeps` says, and of its native parts those of a module kept. Whether
 /// any module went.
 fn retain_modules_below(plan: &mut Plan, targets: &[String], keeps: impl Fn(&crate::build::plan::Module) -> bool) -> bool {
     let by_name: rustc_hash::FxHashMap<&str, usize> = plan.modules.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
@@ -3233,7 +3243,7 @@ fn retain_modules_below(plan: &mut Plan, targets: &[String], keeps: impl Fn(&cra
     let mut below = vec![false; plan.modules.len()];
     while let Some(i) = stack.pop() {
         if std::mem::replace(&mut below[i], true) { continue; }
-        stack.extend(plan.modules[i].imports.iter().filter_map(|imp| by_name.get(imp.module.as_str()).copied()).filter(|&j| !below[j]));
+        stack.extend(plan.modules[i].dependencies().filter_map(|name| by_name.get(name).copied()).filter(|&j| !below[j]));
     }
     let before = plan.modules.len();
     let mut below = below.into_iter();
@@ -3459,11 +3469,7 @@ fn run_leap_lean(
                 if mode == LeanInvocationMode::LakeSetup {
                     for m in &modules { plan.strip_target_weak_lean_args(m); }
                 }
-                for m in &mut plan.modules {
-                    if modules.iter().any(|name| name == &m.name) {
-                        apply_lean_invocation(m, mode, defines);
-                    }
-                }
+                apply_lean_invocation_to_plan(&mut plan, &modules, mode, defines);
                 plan.source_hash = None;
                 let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                 log_progress(cfg, "Using cached workspace plan.");
@@ -3500,10 +3506,8 @@ fn run_leap_lean(
                     false
                 };
                 let keep_external_deps = (!is_ad_hoc && !stripped_weak) || target_is_root;
+                apply_lean_invocation_to_plan(&mut plan, std::slice::from_ref(&target_name), mode, defines);
                 restrict_plan_to_module(&mut plan, &target_name, keep_external_deps);
-                if let Some(target_mod) = plan.modules.iter_mut().find(|m| m.name == target_name) {
-                    apply_lean_invocation(target_mod, mode, defines);
-                }
                 plan.source_hash = None;
                 let target_name = named_by_lean(&ws, &mut plan, target_name);
                 log_progress(cfg, "Using cached workspace plan.");
@@ -3517,11 +3521,7 @@ fn run_leap_lean(
                     if mode == LeanInvocationMode::LakeSetup {
                         for m in &modules { plan.strip_target_weak_lean_args(m); }
                     }
-                    for m in &mut plan.modules {
-                        if modules.iter().any(|name| name == &m.name) {
-                            apply_lean_invocation(m, mode, defines);
-                        }
-                    }
+                    apply_lean_invocation_to_plan(&mut plan, &modules, mode, defines);
                     plan.source_hash = None;
                     let modules: Vec<String> = modules.into_iter().map(|m| named_by_lean(&ws, &mut plan, m)).collect();
                     return build_file(&mut plan, &modules);
@@ -3530,14 +3530,15 @@ fn run_leap_lean(
                     // Standalone scratch file (or file outside declared library roots): build against workspace imports below.
                 }
                 Err(PlanError::Failed(output)) => {
-                    if let Some((is_module, header)) = &raw_header {
-                        let base = load_manifest(&ws.base);
-                        let imports: Vec<String> = header.iter().map(|i| i.module.clone()).filter(|m| !base.names().any(|name| name == m)).collect();
-                        if ws.plan_imports(&imports, true, cfg, &mut announced_resolving).is_err() { return over_builds(*is_module, header); }
-                    }
-                    let formatted = format_resolver_output(&output);
-                    let _ = std::io::Write::write_all(&mut std::io::stderr(), formatted.as_bytes());
-                    return 1;
+                    let Some((is_module, header)) = &raw_header else {
+                        let formatted = format_resolver_output(&output);
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), formatted.as_bytes());
+                        return 1;
+                    };
+                    let base = load_manifest(&ws.base);
+                    let imports: Vec<String> = header.iter().map(|i| i.module.clone()).filter(|m| !base.names().any(|name| name == m)).collect();
+                    if ws.plan_imports(&imports, true, cfg, &mut announced_resolving).is_err() { return over_builds(*is_module, header); }
+                    // What failed is nothing that `lean` reads, such as a plugin of the file's library: the file over its imports, below.
                 }
             }
         }
@@ -6559,7 +6560,7 @@ impl Workspace {
             };
             // The plan has the build itself for a module whose source is gone ([`crate::build::plan::Headers`]).
             let current = m.file == olean || match chosen {
-                Some(_) => is_fetched(&m.name) && m.imports.iter().all(|i| is_fetched(&i.module)) && crate::build::plan::is_pinned_build(&m.file, &olean, &pinned),
+                Some(_) => is_fetched(&m.name) && m.dependencies().all(|d| is_fetched(d)) && crate::build::plan::is_pinned_build(&m.file, &olean, &pinned),
                 None => crate::build::plan::source_traced(&m.name, &m.file, &olean),
             };
             Some((olean, current))
@@ -6572,7 +6573,7 @@ impl Workspace {
             loop {
                 let before = old.len();
                 for m in &modules {
-                    if m.imports.iter().any(|i| old.contains(i.module.as_str())) { old.insert(&m.name); }
+                    if m.dependencies().any(|d| old.contains(d)) { old.insert(&m.name); }
                 }
                 if old.len() == before { break; }
             }
@@ -8076,7 +8077,7 @@ impl Workspace {
         let mut imports: std::collections::HashMap<&str, std::collections::BTreeSet<&str>> = Default::default();
         for m in &deps {
             let Some(p) = m.package.as_deref() else { continue };
-            imports.entry(p).or_default().extend(m.imports.iter().filter_map(|i| package_of.get(i.module.as_str()).copied()).filter(|&q| q != p));
+            imports.entry(p).or_default().extend(m.dependencies().filter_map(|d| package_of.get(d).copied()).filter(|&q| q != p));
         }
         let mut closure = std::collections::BTreeSet::new();
         let mut todo = vec![package.to_string()];
@@ -9229,7 +9230,7 @@ impl Workspace {
             // is, which a consumer plans itself.
             let dependencies: std::collections::HashSet<&str> = plan.dependencies().into_iter().map(|m| m.name.as_str()).collect();
             let mut roots: Vec<String> = plan.modules.iter().filter(|m| m.package == plan.root)
-                .flat_map(|m| m.imports.iter().map(|i| i.module.clone())).filter(|i| dependencies.contains(i.as_str())).collect();
+                .flat_map(|m| m.dependencies()).filter(|d| dependencies.contains(d)).map(str::to_owned).collect();
             roots.sort();
             roots.dedup();
             let closure = plan.closure(&roots).expect("the roots, dependency modules");
@@ -9781,7 +9782,7 @@ fn dependency_graph(plan: &Plan) -> crate::build::dependency_cache::DependencyGr
     let deps = plan.dependencies();
     let names: std::collections::HashSet<&str> = deps.iter().map(|m| m.name.as_str()).collect();
     crate::build::dependency_cache::DependencyGraph(deps.iter().map(|m| {
-        (m.name.clone(), m.imports.iter().map(|i| i.module.clone()).filter(|i| names.contains(i.as_str())).collect())
+        (m.name.clone(), m.dependencies().map(str::to_owned).filter(|i| names.contains(i.as_str())).collect())
     }).collect())
 }
 
@@ -10017,7 +10018,7 @@ fn pack_canonical_dependency_set_in(
         deps.iter().enumerate().map(|(k, m)| (m.name.as_str(), k)).collect();
     let order = crate::artifact::canonical_order(
         &(0..deps.len()).collect::<Vec<_>>(),
-        &|k| deps[k].imports.iter().filter_map(|i| index.get(i.module.as_str()).copied()).collect(),
+        &|k| deps[k].dependencies().filter_map(|d| index.get(d).copied()).collect(),
         &|k| deps[k].name.clone(),
     );
     let modules: Vec<(String, crate::artifact::Hash)> =
@@ -10107,13 +10108,13 @@ fn waiting_row(row: &serde_json::Value) -> crate::build::Waits {
 fn waiting_dir(state: &Path) -> PathBuf { state.join("waiting") }
 
 impl WaitingRoots {
-    /// Those of the modules `missing`, which the cache lacks, that no module of `plan` imports and that Lake warns of
-    /// nothing in, over the dependencies `base`. `keys` are the digest of a module's source and its key in the cache.
+    /// Those of the modules `missing`, which the cache lacks, that no module of `plan` imports or has as a plugin, whose
+    /// library has no plugins and that Lake warns of nothing in, over the dependencies `base`. `keys` are the digest of a module's source and its key in the cache.
     fn new<'a>(state: &Path, plan: &Plan, base: crate::artifact::Hash, workspace: &Path, missing: impl Iterator<Item = &'a crate::build::plan::Module>,
         keys: impl Fn(&crate::build::plan::Module) -> Option<(crate::artifact::Hash, crate::artifact::Hash)>) -> Self {
         let modules: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> = plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
-        let imported: rustc_hash::FxHashSet<&str> = plan.modules.iter().flat_map(|m| m.imports.iter().map(|i| i.module.as_str())).collect();
-        let roots = missing.filter(|m| !imported.contains(m.name.as_str()) && m.warnings.is_empty()).filter_map(|m| {
+        let imported: rustc_hash::FxHashSet<&str> = plan.modules.iter().flat_map(|m| m.dependencies()).collect();
+        let roots = missing.filter(|m| !imported.contains(m.name.as_str()) && m.plugins.is_empty() && m.warnings.is_empty()).filter_map(|m| {
             let (source, key) = keys(m)?;
             let key = *blake3::Hasher::new_derive_key("leap waiting root v2").update(&base).update(&key).update(workspace.as_os_str().as_encoded_bytes()).update(b"\0").update(m.file.as_os_str().as_encoded_bytes()).finalize().as_bytes();
             let (mut left, mut closure) = (vec![m], std::collections::BTreeSet::new());
@@ -10219,7 +10220,7 @@ impl<'a, 'm> ReportScope<'a, 'm> {
                 .modules
                 .iter()
                 .filter(|m| needed.contains(m.name.as_str()))
-                .flat_map(|m| m.imports.iter().map(|imp| imp.module.as_str()))
+                .flat_map(|m| m.dependencies())
                 .collect();
             plan.elab_only_targets
                 .iter()
@@ -10240,6 +10241,17 @@ impl<'a, 'm> ReportScope<'a, 'm> {
 /// Transitive import closure of `roots` within `plan.modules`, used to scope diagnostic replay and
 /// failure gating to modules actually imported by (or equal to) the user-requested targets.
 fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash::FxHashSet<&'a str> {
+    closure_over(plan, roots, |m, add| m.dependencies().for_each(add))
+}
+
+/// The modules whose code an executable with the root module `root` links: it and those it imports, of a library with plugins
+/// not the plugins.
+fn linked_modules<'a>(plan: &'a Plan, root: &String) -> rustc_hash::FxHashSet<&'a str> {
+    closure_over(plan, std::slice::from_ref(root), |m, add| m.imports.iter().map(|i| i.module.as_str()).for_each(add))
+}
+
+/// `roots` and the modules of `plan` that `next` leads to from them: it gives those of a module to its second argument.
+fn closure_over<'a>(plan: &'a Plan, roots: &[String], next: impl Fn(&'a super::build::plan::Module, &mut dyn FnMut(&'a str))) -> rustc_hash::FxHashSet<&'a str> {
     let by_name: rustc_hash::FxHashMap<&'a str, usize> = plan
         .modules
         .iter()
@@ -10258,13 +10270,13 @@ fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash
         if !visited.insert(m.name.as_str()) {
             continue;
         }
-        for imp in &m.imports {
-            if let Some(&j) = by_name.get(imp.module.as_str())
+        next(m, &mut |name| {
+            if let Some(&j) = by_name.get(name)
                 && !visited.contains(plan.modules[j].name.as_str())
             {
                 stack.push(j);
             }
-        }
+        });
     }
     visited
 }
@@ -11257,8 +11269,8 @@ fn lake_fresh_for(
     let mut seen: rustc_hash::FxHashSet<&str> = live_targets.iter().map(|m| m.name.as_str()).collect();
     let mut stack: Vec<&crate::build::plan::Module> = live_targets.clone();
     while let Some(m) = stack.pop() {
-        for imp in &m.imports {
-            if let Some(&dep) = by_name.get(imp.module.as_str())
+        for name in m.dependencies() {
+            if let Some(&dep) = by_name.get(name)
                 && seen.insert(dep.name.as_str())
             {
                 closure.push(dep);
@@ -11281,7 +11293,7 @@ fn lake_fresh_for(
         if let Some(&f) = memo.get(name) { return f; }
         let m = by_name[name];
         let own = own_map.get(name).copied().unwrap_or(false);
-        let f = own && m.imports.iter().all(|i| !by_name.contains_key(i.module.as_str()) || fresh(i.module.as_str(), by_name, own_map, memo));
+        let f = own && m.dependencies().all(|d| !by_name.contains_key(d) || fresh(d, by_name, own_map, memo));
         memo.insert(name, f);
         f
     }
@@ -11511,7 +11523,7 @@ fn portable_pack_indices(
     let mut kept = Vec::with_capacity(entries.len());
     for (i, (dep, (name, _, entry))) in dependencies.iter().zip(entries).enumerate() {
         debug_assert_eq!(dep.name, *name);
-        if entry.path_dependent || entry.has_external_abs || dep.imports.iter().any(|imp| omitted.contains(imp.module.as_str())) {
+        if entry.path_dependent || entry.has_external_abs || dep.dependencies().any(|d| omitted.contains(d)) {
             omitted.insert(dep.name.as_str());
             continue;
         }
@@ -11627,7 +11639,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     let known = |import: &str| base_hashes.get(import).or_else(|| prior_ws_hashes.get(import)).copied();
     let needs: Vec<Vec<usize>> = modules.iter().enumerate().map(|(idx, m)| {
         if !use_spec { return Vec::new(); }
-        m.imports.iter().filter(|i| known(&i.module).is_none()).filter_map(|i| at.get(i.module.as_str()).copied()).filter(|&i| i < idx).collect()
+        m.dependencies().filter(|d| known(d).is_none()).filter_map(|d| at.get(d).copied()).filter(|&i| i < idx).collect()
     }).collect();
     if modules.len() >= 8 && cache.has_index_entries() {
         cache.preload_stamps(&canon_ws);
@@ -11648,10 +11660,9 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             };
             let (norm_src, real_src) = &canon_paths[idx];
             let spec = if use_spec {
-                m.imports
-                    .iter()
-                    .map(|i| known(&i.module).or_else(|| {
-                        let (_, spec) = done[*at.get(i.module.as_str()).filter(|&&i| i < idx)?].get()?;
+                m.dependencies()
+                    .map(|d| known(d).or_else(|| {
+                        let (_, spec) = done[*at.get(d).filter(|&&i| i < idx)?].get()?;
                         Some(spec.as_ref()?.1.as_ref()?.artifact)
                     }))
                     .collect::<Option<Vec<_>>>()
@@ -11690,12 +11701,12 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             candidates.push(None);
             continue;
         };
-        let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
+        let Some(imports) = m.dependencies().map(|d| hashes.get(d).copied()).collect::<Option<Vec<_>>>() else {
             candidates.push(None);
             continue;
         };
         let exact_key = crate::build::user_cache::UserCache::key(mk, &imports);
-        let dep_iface = allow_interface && m.imports.iter().any(|i| iface_hit.contains(i.module.as_str()));
+        let dep_iface = allow_interface && m.dependencies().any(|d| iface_hit.contains(d));
         let reject_stand_in = check_stock_oleans
             && native_keys.get(&m.name).is_some_and(|k| k.is_unverified())
             && m.olean.is_none();
@@ -11746,7 +11757,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                     else {
                         continue;
                     };
-                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(prev_m.module, edges);
+                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(prev_m.module, edges, []);
                     let self_d = prev_cand
                         .self_digests
                         .unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(prev_cand.artifact));
@@ -11771,7 +11782,8 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                     ))
                 })
                 .collect::<Option<Vec<_>>>()
-                .map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges));
+                .zip(m.plugin_digests(|p| dmap.get(p).copied()))
+                .map(|(edges, plugins)| crate::build::interface::compute_import_and_trans(m.module, edges, plugins));
             let Some((trace, _)) = trans_info.as_ref() else {
                 candidates.push(None);
                 continue;
@@ -11813,7 +11825,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                         ))
                     })
                     .collect::<Option<Vec<_>>>()
-                    .map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges).1)
+                    .map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges, []).1)
             });
             if let Some(trans_d) = trans_d {
                 let self_d = cand.self_digests.unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(cand.artifact));
@@ -11887,7 +11899,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     let mut tainted: rustc_hash::FxHashSet<&str> = Default::default();
     let mut entries = Vec::with_capacity(modules.len());
     for (i, ((m, pre_m), slot)) in modules.iter().zip(&pre).zip(validated).enumerate() {
-        let dep_tainted = m.imports.iter().any(|imp| tainted.contains(imp.module.as_str()));
+        let dep_tainted = m.dependencies().any(|d| tainted.contains(d));
         if !dep_tainted && !had_candidate[i] {
             continue;
         }
@@ -11916,7 +11928,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                     })
                     .collect::<Option<Vec<_>>>()
                 {
-                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(m.module, edges);
+                    let (_, trans_d) = crate::build::interface::compute_import_and_trans(m.module, edges, []);
                     let self_d = e
                         .self_digests
                         .unwrap_or_else(|| crate::build::interface::SelfDigests::opaque(e.artifact));
@@ -11928,14 +11940,15 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
         }
         tainted.insert(&m.name);
         let Some((mk, norm_src, real_src)) = pre_m else { continue };
-        let Some(imports) = m.imports.iter().map(|imp| final_hashes.get(imp.module.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let Some(imports) = m.dependencies().map(|d| final_hashes.get(d).copied()).collect::<Option<Vec<_>>>() else { continue };
         let exact_ck = crate::build::user_cache::UserCache::key(mk, &imports);
-        let dep_iface = allow_interface && m.imports.iter().any(|imp| final_iface.contains(imp.module.as_str()));
+        let dep_iface = allow_interface && m.dependencies().any(|d| final_iface.contains(d));
         let trans_info = if allow_interface {
             m.imports.iter().map(|imp| {
                 let d = final_digests.get(imp.module.as_str()).copied()?;
                 Some((crate::build::interface::ImportEdge { module: &imp.module, public: imp.is_exported, all: imp.import_all, meta: imp.is_meta }, d))
-            }).collect::<Option<Vec<_>>>().map(|edges| crate::build::interface::compute_import_and_trans(m.module, edges))
+            }).collect::<Option<Vec<_>>>().zip(m.plugin_digests(|p| final_digests.get(p).copied()))
+                .map(|(edges, plugins)| crate::build::interface::compute_import_and_trans(m.module, edges, plugins))
         } else {
             None
         };
@@ -12104,6 +12117,7 @@ fn dep_memo_inputs(
             inputs.update(&[0u8]);
         }
         for i in &m.imports { inputs.update(i.module.as_bytes()).update(i.flags().as_bytes()).update(b"\0"); }
+        for p in &m.plugins { inputs.update(b"plugin").update(p.as_bytes()).update(b"\0"); }
         inputs.update(&[u8::from(m.module)]);
     });
     inputs.update(&evictions.to_le_bytes());
@@ -14868,6 +14882,8 @@ pub(crate) struct LspWorkspaceSetup {
     pub module_settings: Option<String>,
     pub natives: Vec<(String, String)>,
     pub precompiled: Vec<String>,
+    /// The modules of the plugins of the file's library, which are built and in the set as its imports are.
+    pub plugins: Vec<String>,
     pub src_search_path: String,
     /// Lean `.olean` search path (`Lean.initSearchPath`: `LEAN_PATH` entries + `<toolchain>/lib/lean`).
     pub olean_search_path: Vec<String>,
@@ -15626,7 +15642,7 @@ fn has_any_cached_artifact(
     let mut hashes: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = base.hashes_map();
     for m in modules {
         let Ok(source) = std::fs::read(&m.file) else { continue };
-        let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
+        let Some(imports) = m.dependencies().map(|d| hashes.get(d).copied()).collect::<Option<Vec<_>>>() else {
             continue;
         };
         let module_key = crate::build::user_cache::UserCache::key(
@@ -15759,6 +15775,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
                 module_settings: None,
                 natives: Vec::new(),
                 precompiled: Vec::new(),
+                plugins: Vec::new(),
                 src_search_path: plan_src_search_path(None),
                 olean_search_path: plan_olean_search_path(None, None),
                 workspace_roots: None,
@@ -15777,6 +15794,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         module_settings: None,
         natives: Vec::new(),
         precompiled: Vec::new(),
+        plugins: Vec::new(),
         src_search_path: plan_src_search_path(None),
         olean_search_path: plan_olean_search_path(None, try_toolchain_prefix().ok().as_deref()),
         workspace_roots: None,
@@ -15845,6 +15863,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         module_settings: None,
         natives: Vec::new(),
         precompiled: Vec::new(),
+        plugins: Vec::new(),
         src_search_path: plan_src_search_path(None),
         olean_search_path: plan_olean_search_path(None, Some(&ws.prefix)),
         workspace_roots: None,
@@ -15964,6 +15983,10 @@ pub(crate) fn resolve_lsp_document_with_progress(
             }
         }
     }
+    let plugins: Vec<String> = plan.modules.iter().find(|m| configured && m.name == module_name).map(|m| m.plugins.clone()).unwrap_or_default();
+    for plugin in &plugins {
+        if !base_modules.contains(plugin) && !needed_ws_imports.contains(plugin) { needed_ws_imports.push(plugin.clone()); }
+    }
     let precompiled: Vec<String> = plan
         .modules
         .iter()
@@ -15997,6 +16020,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
             module_settings,
             natives: Vec::new(),
             precompiled,
+            plugins,
             src_search_path: plan_src_search_path(Some(&plan)),
             olean_search_path: plan_olean_search_path(Some(&plan), Some(&ws.prefix)),
             workspace_roots: None,
@@ -16017,9 +16041,9 @@ pub(crate) fn resolve_lsp_document_with_progress(
         if let Some(pm) = plan_by_name.get(mod_name.as_str()) {
             let dep_canon = pm.file.canonicalize().unwrap_or_else(|_| pm.file.clone());
             import_closure.push(crate::lsp::protocol::path_to_uri(&dep_canon));
-            for imp in &pm.imports {
-                if !base_modules.contains(&imp.module) && plan_by_name.contains_key(imp.module.as_str()) {
-                    queue.push_back(imp.module.clone());
+            for name in pm.dependencies() {
+                if !base_modules.contains(name) && plan_by_name.contains_key(name) {
+                    queue.push_back(name.to_owned());
                 }
             }
         }
@@ -16139,6 +16163,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
             module_settings,
             natives: Vec::new(),
             precompiled,
+            plugins,
             src_search_path: plan_src_search_path(Some(&plan)),
             olean_search_path: plan_olean_search_path(Some(&plan), Some(&ws.prefix)),
             workspace_roots: None,
@@ -16180,6 +16205,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
         module_settings,
         natives,
         precompiled,
+        plugins,
         src_search_path,
         olean_search_path,
         workspace_roots,
@@ -18097,6 +18123,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mut plan = super::Plan {
@@ -18199,6 +18226,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         super::write_kept_dependencies(&path, &[&dep]);
@@ -18287,6 +18315,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |name: &str, id: u8, path_dependent: bool| (
@@ -18548,6 +18577,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let lake_settings = r#"[{"name":"weak.maxHeartbeats","value":20000,"frontend":true}]"#;
@@ -18677,6 +18707,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let target_mod = crate::build::plan::Module {
@@ -18703,6 +18734,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let all = [&dep_mod, &target_mod];
@@ -18751,6 +18783,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let plan = crate::build::plan::Plan {
@@ -18830,6 +18863,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let strict_settings = r#"[{"name":"maxHeartbeats","value":20000,"frontend":true},{"name":"warningAsError","value":true,"frontend":true}]"#;
@@ -18981,17 +19015,13 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
-        let plan = super::Plan {
+        let mk_plan = |modules: Vec<crate::build::plan::Module>| super::Plan {
             root: Some("app".into()),
             targets: Vec::new(),
-            modules: vec![
-                mk_mod("Ext.WarnA", "ext", &[]),
-                mk_mod("Ext.CleanB", "ext", &[]),
-                mk_mod("App.UsesA", "app", &["Ext.WarnA"]),
-                mk_mod("App.UsesB", "app", &["Ext.CleanB"]),
-            ],
+            modules,
             env: Vec::new(),
             natives: Vec::new(),
             native_files: None,
@@ -19008,6 +19038,12 @@ package dep
             workspace: Default::default(),
             source_hash: None,
         };
+        let plan = mk_plan(vec![
+            mk_mod("Ext.WarnA", "ext", &[]),
+            mk_mod("Ext.CleanB", "ext", &[]),
+            mk_mod("App.UsesA", "app", &["Ext.WarnA"]),
+            mk_mod("App.UsesB", "app", &["Ext.CleanB"]),
+        ]);
         let closure_a = super::transitive_module_closure(&plan, &["App.UsesA".into()]);
         assert!(closure_a.contains("App.UsesA"));
         assert!(closure_a.contains("Ext.WarnA"));
@@ -19018,6 +19054,15 @@ package dep
         assert!(closure_b.contains("App.UsesB"));
         assert!(closure_b.contains("Ext.CleanB"));
         assert!(!closure_b.contains("Ext.WarnA"));
+
+        // A plugin of a module's library is built before the module, and no executable links it.
+        let mut lib = mk_mod("Ext.Lib", "ext", &[]);
+        lib.plugins = vec!["Ext.Plugin".into()];
+        let plugged = mk_plan(vec![mk_mod("Ext.Plugin", "ext", &[]), lib, mk_mod("App.Main", "app", &["Ext.Lib"])]);
+        let main = "App.Main".to_owned();
+        assert!(super::transitive_module_closure(&plugged, std::slice::from_ref(&main)).contains("Ext.Plugin"));
+        assert_eq!(super::linked_modules(&plugged, &main), ["App.Main", "Ext.Lib"].into_iter().collect());
+        assert_eq!(plugged.dependencies().iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Ext.Plugin", "Ext.Lib"]);
 
         // Verify emit_status_row_to_writers honors replay_deps, fail_level (--wfail), and RawLean
         // stock stdout/stderr formatting using captured buffers.
@@ -19265,6 +19310,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: true,
+            plugins: Vec::new(),
             native: None,
         };
         let mut plan = super::Plan {
@@ -19380,6 +19426,7 @@ package dep
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 by_src_owner,
+                plugins: Vec::new(),
                 native: None,
             }],
             env: Vec::new(),
@@ -19579,6 +19626,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let m_a = mk_mod("Ws.A", &[]);
@@ -19681,6 +19729,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
 
@@ -20101,6 +20150,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |artifact: crate::artifact::Hash, stand_in: Option<bool>| crate::build::user_cache::Entry {
@@ -20292,6 +20342,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |artifact: crate::artifact::Hash| crate::build::user_cache::Entry {
@@ -20551,6 +20602,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mut plan = super::Plan {
@@ -20634,6 +20686,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let mk_entry = |artifact: crate::artifact::Hash, stand_in: Option<bool>, messages: &str| {
@@ -20769,6 +20822,7 @@ package dep
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 by_src_owner: false,
+                plugins: Vec::new(),
                 native: None,
             }],
             env: Vec::new(),
@@ -21007,6 +21061,7 @@ package dep
             raw_lean: false,
             precompile: false,
             by_src_owner: true,
+            plugins: Vec::new(),
             native: None,
         };
         let mut planned: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> = Default::default();
@@ -21142,6 +21197,7 @@ package dep
                 raw_lean: false,
                 precompile: false,
                 by_src_owner: true,
+                plugins: Vec::new(),
                 native: None,
             }
         };
@@ -21377,6 +21433,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner: false,
+            plugins: Vec::new(),
             native: None,
         };
         let plan = super::Plan {
