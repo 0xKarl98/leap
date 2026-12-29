@@ -44,7 +44,9 @@ namespace Succeeds
 #trees_in example (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
 end Succeeds
 namespace Declines
-@[scoped term_elab Lean.Parser.Term.«match»] def forMatch : TermElab := fun _ _ => throwUnsupportedSyntax
+@[scoped term_elab Lean.Parser.Term.«match»] def forMatch : TermElab := fun stx _ => do
+  addTermInfo' stx (mkNatLit 17) (elaborator := `Declines.beforeDecline)
+  throwUnsupportedSyntax
 @[scoped term_elab Lean.Parser.Term.typeAscription] def forAscription : TermElab := fun _ _ => throwUnsupportedSyntax
 @[scoped term_elab Lean.Parser.Term.nomatch] def forNomatch : TermElab := fun _ _ => throwUnsupportedSyntax
 #trees_in example (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
