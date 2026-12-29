@@ -1799,8 +1799,9 @@ mod lanes {
     }
 
     /// Lane counts and module count. Use `LEAP_BUILD_LANES` when set, otherwise as many lanes as the cores, the
-    /// cgroup-aware available memory and the modules to build allow, up to [`MAX_LANES`] for source builds and
-    /// [`MAX_OLEAN_LANES`] when converting stock `.olean` files.
+    /// cgroup-aware initial memory budget ([`leap_sys::memory::plan_available_memory`]) and the modules to build
+    /// allow, up to [`MAX_LANES`] for source builds and [`MAX_OLEAN_LANES`] when converting stock `.olean` files.
+    /// Live fork admission still checks [`leap_sys::memory::available_memory`] before every fork.
     pub(super) fn plan(layout: &super::super::layout::Layout, targets: &super::super::Targets<'_>) -> ((usize, usize), usize) {
         let closure = layout.closure(&targets.only);
         let modules = closure.iter().filter(|&&taken| taken).count();
@@ -1812,7 +1813,7 @@ mod lanes {
             .filter(|&(k, &taken)| taken && layout.oleans.get(k).is_some_and(Option::is_some))
             .count();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let available = leap_sys::memory::available_memory();
+        let available = leap_sys::memory::plan_available_memory();
         (plan_counts(cores, available, modules, olean_modules), modules)
     }
 
@@ -2056,6 +2057,9 @@ mod tests {
         // Cores and module count still cap the lane count.
         assert_eq!(lanes::plan_count(4, 32 * gib, 100), 4);
         assert_eq!(lanes::plan_count(8, 32 * gib, 3), 3);
+        // Small 7-8 GiB Mac plan budgets (total minus wired & compressor) allow 3 lanes instead of 1.
+        assert_eq!(lanes::plan_count(3, 6 * gib + (270 << 20), 9211), 3);
+        assert_eq!(lanes::plan_count(8, 6 * gib + (512 << 20), 100), 3);
     }
 
     #[test]

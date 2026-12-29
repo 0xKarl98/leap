@@ -89,10 +89,23 @@ fn macos_host_port() -> libc::mach_port_t {
     cached.1
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_available_from_pages(total: u64, page: u64, internal: u32, purgeable: u32, wire: u32, compressor: u32) -> u64 {
+    let used = u64::from(internal).saturating_sub(u64::from(purgeable))
+        + u64::from(wire)
+        + u64::from(compressor);
+    total.saturating_sub(used.saturating_mul(page))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_plan_memory_from_pages(total: u64, page: u64, wire: u32, compressor: u32) -> u64 {
+    let fixed = u64::from(wire) + u64::from(compressor);
+    total.saturating_sub(fixed.saturating_mul(page))
+}
+
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn macos_available_memory() -> Option<u64> {
-    let total = macos_total_memory()?;
+fn macos_vm_statistics() -> Option<libc::vm_statistics64> {
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: `host_statistics64` fills the plain C struct `vm_statistics64` on the cached host port.
     let (rc, vm) = unsafe {
@@ -100,14 +113,23 @@ fn macos_available_memory() -> Option<u64> {
         let rc = libc::host_statistics64(macos_host_port(), libc::HOST_VM_INFO64, (&raw mut vm).cast(), &mut count);
         (rc, vm)
     };
-    if rc != 0 {
-        return None;
-    }
+    (rc == 0).then_some(vm)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_available_memory() -> Option<u64> {
+    let total = macos_total_memory()?;
+    let vm = macos_vm_statistics()?;
     let page = crate::mmap::page_size() as u64;
-    let used = u64::from(vm.internal_page_count).saturating_sub(u64::from(vm.purgeable_count))
-        + u64::from(vm.wire_count)
-        + u64::from(vm.compressor_page_count);
-    Some(total.saturating_sub(used.saturating_mul(page)))
+    Some(macos_available_from_pages(total, page, vm.internal_page_count, vm.purgeable_count, vm.wire_count, vm.compressor_page_count))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_plan_available_memory() -> Option<u64> {
+    let total = macos_total_memory()?;
+    let vm = macos_vm_statistics()?;
+    let page = crate::mmap::page_size() as u64;
+    Some(macos_plan_memory_from_pages(total, page, vm.wire_count, vm.compressor_page_count))
 }
 
 /// Resident memory and physical footprint of one process on macOS, in bytes (`proc_pid_rusage`).
@@ -220,6 +242,36 @@ pub fn try_available_memory() -> Option<u64> {
             Some(dir) => cgroup_available_in(dir, Path::new("/sys/fs/cgroup"), available),
             None => available,
         })
+    }
+}
+
+/// Memory budget for sizing a build's initial upper lane cap.
+///
+/// On Linux this is [`available_memory`]. On macOS, idle background services often hold several GiB of
+/// uncompressed anonymous pages (`internal_page_count`) that the macOS memory compressor shrinks in RAM
+/// without swapping once a build allocates; subtracting only wired and already-compressed pages from total
+/// RAM avoids capping 7–8 GiB Macs to one lane at startup while live fork admission still gates every fork
+/// on [`available_memory`].
+pub fn plan_available_memory() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        try_plan_available_memory().expect("plan memory from host_statistics64")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        available_memory()
+    }
+}
+
+/// [`plan_available_memory`], or `None` where the system does not tell.
+pub fn try_plan_available_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_plan_available_memory()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        try_available_memory()
     }
 }
 
@@ -337,6 +389,39 @@ mod tests {
         fs::write(child.join("memory.high"), format!("{}\n", 24 * gib)).unwrap();
         assert_eq!(cgroup_limit_in(child.clone(), &root, 64 * gib), 24 * gib);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_plan_memory_excludes_compressible_idle_pages_and_respects_wire_and_compressor() {
+        let gib = 1u64 << 30;
+        let page = 16384u64;
+        let pages = |mib: u64| ((mib << 20) / page) as u32;
+
+        // 7 GiB macOS host at startup with ~3 GiB uncompressed idle internal pages: live available is
+        // ~3.3 GiB (< 4 GiB, which would cap at 1 lane), while plan memory (~6.27 GiB) reflects headroom
+        // after macOS compresses idle pages in RAM.
+        let total_7g = 7 * gib;
+        let avail = macos_available_from_pages(total_7g, page, pages(3077), pages(35), pages(733), pages(18));
+        let plan = macos_plan_memory_from_pages(total_7g, page, pages(733), pages(18));
+        assert!(avail < 4 * gib, "expected live avail < 4 GiB, got {avail}");
+        assert!(plan >= 6 * gib, "expected plan memory >= 6 GiB, got {plan}");
+        assert!(plan >= avail && plan <= total_7g);
+
+        // Once the compressor itself is heavily loaded (2.5 GiB compressed + 1.8 GiB wired on 8 GiB),
+        // plan memory steps down to ~3.7 GiB so even the upper lane cap throttles back.
+        let total_8g = 8 * gib;
+        let pressured_plan = macos_plan_memory_from_pages(total_8g, page, pages(1843), pages(2560));
+        assert!(pressured_plan < 4 * gib, "expected pressured plan < 4 GiB, got {pressured_plan}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_plan_memory_bounds_live_available() {
+        let total = total_memory();
+        let avail = try_available_memory().expect("live macos available memory");
+        let plan = try_plan_available_memory().expect("live macos plan memory");
+        assert!(plan >= avail, "plan memory ({plan}) must be at least live available ({avail})");
+        assert!(plan <= total, "plan memory ({plan}) must not exceed total ({total})");
     }
 
     #[cfg(target_os = "macos")]
