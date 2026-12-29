@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A script that runs with `leap env lean --run FILE` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env`. Before, a script that looked for `.olean` files through them found none (#1108).
+- `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - `leap env lean --run` runs a script again when a module below its imports has got another build that its imports don't see the difference of, as after an edit of a proof in a file with the module system. Before, it said that the object file of an import does not exist, and another `leap build` didn't help. When the imports have to be built again, the error now says that and names `leap build` (#1312).
 
 ## 4.37-0.17, 4.36-0.17

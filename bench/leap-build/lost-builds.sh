@@ -18,7 +18,7 @@ base=$HOME/.cache/leap/toolchains/$LEAN_ELAN
 mkdir -p "$(dirname "$base")"
 ln -s "$scratch/deps/leap/$name" "$base"
 python3 -B - "$leap" "$work" "$here/root/lean-toolchain" "$ELAN_HOME/toolchains/$LEAN_ELAN/bin/lake" <<'PY'
-import os, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 
 leap, work, toolchain, lake = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]).read_text(), sys.argv[4]
@@ -82,6 +82,16 @@ for system in (False, True):
     code, out, err = run(at, "env", "lean", "--run", "T.lean")
     if code != 1 or "Top/New.olean" not in out + err: bad.append(f"{kind}, an import that was never built: {code} {out + err}")
 
+# The build itself elaborates no module that it may only take from the cache, though this one lacks it: a command in it would write a file.
+at = project("guard", False); edit(at / "Top/Mid.lean", 'run_cmd IO.FS.writeFile "written" ""\n'); (at / "Top/Mid.lean").write_text("import Lean\n" + (at / "Top/Mid.lean").read_text())
+build(at); (at / "written").unlink(); names = work / "names"
+none = work / "none/.cache/leap/toolchains"; none.mkdir(parents=True); base = next((Path(os.environ["HOME"]) / ".cache/leap/toolchains").iterdir()); (none / base.name).symlink_to(base.resolve())
+for only, status, wrote in ([f"Other.M{n}" for n in range(9000)] + ["Top.Mid"], "failed", False), ([], "built", True):
+    names.write_text("".join(f"{m}\n" for m in only)); out = work / f"out-{status}"
+    subprocess.run([leap, "build", "--plan", at / ".lake/leap/plan.json", base.resolve(), out], cwd=at, capture_output=True, env={**os.environ, "HOME": str(work / "none"), "LEAP_TOOLCHAIN": str(base.resolve()), "LEAP_ONLY_CACHED": str(names)})
+    rows = {r["module"]: r for r in map(json.loads, (out / "status.jsonl").read_text().splitlines())}
+    if (rows["Top.Mid"]["status"], rows["Top.Mid"].get("stage"), (at / "written").exists()) != (status, "only-cached" if only else None, wrote): bad.append(f"a build with {len(only)} modules only from the cache: {rows['Top.Mid']}, written: {(at / 'written').exists()}")
+
 # Lake's older build of an import has other imports than leap's, which counts: one of them is gone by now.
 at = project("stock", True); top = (at / "Top.lean").read_text()
 (at / "Top/Old.lean").write_text("module\npublic def old : Nat := 5\n"); (at / "Top.lean").write_text("module\npublic import Top.Old\npublic def three : Nat := old\n")
@@ -101,5 +111,18 @@ assert any('"waiting":true' in l for l in (at / ".lake/leap/build/status.jsonl")
 expect("a root that waits", at)
 edit(at / "Lib/M0.lean", "theorem two : 2 = 2 := rfl\n"); build(at, "Lib.M0"); refused("a root that waited", at, "Root")
 build(at); expect("the root is built again", at)
+# A dependency's build is no other one either: another checkout has built what its source is now, over the present build of its import.
+dep = work / "dep"; (dep / "Dep").mkdir(parents=True); (dep / "lean-toolchain").write_text(toolchain)
+(dep / "lakefile.toml").write_text('name = "dep"\n[[lean_lib]]\nname = "Dep"\n')
+word = lambda n: (dep / "Dep/Word.lean").write_text(f'notation "word" => ({n} : Nat)\n')
+word(1); (dep / "Dep/Says.lean").write_text("import Dep.Word\ndef says : Nat := word\n")
+def user(name):
+    at = work / name; at.mkdir(); (at / "lean-toolchain").write_text(toolchain)
+    (at / "lakefile.toml").write_text(f'name = "{name}"\n[[require]]\nname = "dep"\npath = "../dep"\n')
+    (at / "S.lean").write_text('import Dep.Says\ndef main (args : List String) : IO Unit := IO.println s!"ran {says + 2} {args}"\n'); return at
+one, two = user("one"), user("two"); build(one, "@dep/+Dep.Says"); expect("over a dependency", one)
+word(2); build(two, "@dep/+Dep.Says"); expect("over a dependency, in another checkout", two, out="ran 4 [a]\n")
+build(one, "@dep/+Dep.Word"); refused("a dependency that another checkout has built again", one, "Dep.Says")
+word(1); build(one, "@dep/+Dep.Word"); expect("the dependency's import as it was", one)
 if bad: sys.exit("lost builds:\n" + "\n".join(bad))
 PY

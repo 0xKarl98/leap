@@ -55,6 +55,9 @@ pub struct Plan {
     #[serde(default, rename = "gitCheckouts", skip_serializing_if = "Vec::is_empty")]
     pub git_checkouts: Vec<(String, PathBuf)>,
     /// Active Lean patch version (`leap/lean-meta/lean-patches.tsv`) selected by the parent process for this plan.
+    /// The modules that a script's build takes for the workspace's own, each with the package it is of: its settings and key name that one.
+    #[serde(skip)]
+    pub package_of: rustc_hash::FxHashMap<String, Option<String>>,
     #[serde(rename = "leanVersion")]
     pub lean_version: String,
     /// Workspace packages, libraries, and executable roots in Lake search order.
@@ -554,6 +557,7 @@ impl PlanBin {
             });
         }
         Ok(Plan {
+            package_of: Default::default(),
             root: self.root,
             targets: self.targets,
             modules,
@@ -1018,12 +1022,13 @@ impl Plan {
         sync: bool,
         memo: &'b mut rustc_hash::FxHashMap<SettingsMemoKey<'a>, Box<RawValue>>,
     ) -> &'b RawValue {
-        let sync_root = sync && !m.raw_lean && m.package == self.root;
+        let package = self.package_of.get(&m.name).unwrap_or(&m.package);
+        let sync_root = sync && !m.raw_lean && *package == self.root;
         let key = SettingsMemoKey {
             raw_lean: m.raw_lean,
             precompile: m.precompile,
             sync_root,
-            package: m.package.as_deref(),
+            package: package.as_deref(),
             settings: m.settings.get(),
             weak_lean_args: m.weak_lean_args.as_slice(),
             lean_args: m.lean_args.as_slice(),
@@ -1061,7 +1066,7 @@ impl Plan {
                         defs
                     })
                 };
-                let row = settings_row_json(&m.settings, m.package.as_deref(), m.precompile, defines);
+                let row = settings_row_json(&m.settings, package.as_deref(), m.precompile, defines);
                 if m.lean_args.is_empty() { row } else { with_lean_args(&row, &m.lean_args) }
             };
             let row = if sync_root { synchronous(Some(&row)) } else { row };
@@ -2890,6 +2895,7 @@ fn resolve_from_meta_with_kept(
     let workspace = WorkspaceLayout::from_meta(&meta);
 
     let plan = Plan {
+        package_of: Default::default(),
         root: meta.root,
         targets: meta.targets,
         modules: rows,
@@ -3847,6 +3853,7 @@ mod tests {
         // 1. olean_only with no natives.json must not panic, returns empty files, marks unverified,
         // and only assigns fingerprints to modules reaching NatLib (not NatPure).
         let mut plan = Plan {
+            package_of: Default::default(),
             root: Some("r".into()),
             targets: Vec::new(),
             modules: vec![
@@ -4010,6 +4017,7 @@ mod tests {
         // Diamond: Top -> {Left, Right} -> Base, with Base + Left + Right owning native libs, plus an isolated pure branch.
         // Deliberately placed out of topological order to verify order-independence.
         let plan = Plan {
+            package_of: Default::default(),
             root: Some("r".into()),
             targets: Vec::new(),
             modules: vec![
@@ -4083,6 +4091,7 @@ mod tests {
             big_mods.push(mk_mod(&format!("P{i}"), &[&prev]));
         }
         let big_plan = Plan {
+            package_of: Default::default(),
             root: Some("r".into()),
             targets: Vec::new(),
             modules: big_mods,
@@ -4166,6 +4175,7 @@ mod tests {
         )
         .unwrap();
         let mut plan = Plan {
+            package_of: Default::default(),
             root: Some("r".into()),
             targets: Vec::new(),
             modules: vec![
@@ -5275,6 +5285,7 @@ mod tests {
             lake_opts: vec![("errorOnBuild".into(), "msg".into())],
         };
         let plan = Plan {
+            package_of: Default::default(),
             root: Some("ws".into()),
             targets: Vec::new(),
             modules: Vec::new(),
@@ -5365,6 +5376,7 @@ mod tests {
             trace: None,
         };
         let full = Plan {
+            package_of: Default::default(),
             root: Some("ws".into()),
             targets: Vec::new(),
             modules: vec![dep_mod, leaf_mod.clone()],
@@ -5483,6 +5495,7 @@ mod tests {
         use std::path::PathBuf;
 
         let plan = Plan {
+            package_of: Default::default(),
             root: Some("app".into()),
             targets: Vec::new(),
             modules: Vec::new(),

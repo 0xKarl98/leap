@@ -357,12 +357,18 @@ fn lookup_check_only_hit(
     Some(entry.messages)
 }
 
-/// The modules (names, as JSON) that a build takes from the cache or not at all: it elaborates none of them.
+/// The file with the modules, a line each, that a build takes from the cache or not at all: it elaborates none of them.
 pub(crate) const ONLY_CACHED: &str = "LEAP_ONLY_CACHED";
+/// The stage at which such a module fails.
+pub(crate) const ONLY_CACHED_STAGE: &str = "only-cached";
 
 fn is_only_cached(module: &str) -> bool {
-    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| std::env::var(ONLY_CACHED).map_or_else(|_| Vec::new(), |names| serde_json::from_str(&names).expect("names of modules")));
-    NAMES.iter().any(|name| name == module)
+    static NAMES: std::sync::LazyLock<FxHashSet<String>> = std::sync::LazyLock::new(|| {
+        let Some(file) = std::env::var_os(ONLY_CACHED) else { return Default::default() };
+        let names = std::fs::read_to_string(&file).unwrap_or_else(|e| super::output::fatal_message(&format!("{}: {e}", std::path::Path::new(&file).display())));
+        names.lines().map(str::to_owned).collect()
+    });
+    NAMES.contains(module)
 }
 
 /// A build; with `lanes`, the shared dependency load of lanes forked from this process, whose exit code it returns,
@@ -1856,7 +1862,7 @@ fn build_with(
                     let suffix = if untraced_oleans.contains(m) { "no source file" } else { "its source is gone" };
                     Status::Failed { stage: "olean", command: None, line: None, kind: None, reason: format!("{reason} ({suffix})") }
                 } else if is_only_cached(m) {
-                    Status::Failed { stage: "cache", command: None, line: None, kind: None, reason: "its cached build could not be taken".into() }
+                    Status::Failed { stage: ONLY_CACHED_STAGE, command: None, line: None, kind: None, reason: "its cached build could not be taken".into() }
                 } else if lane_batch_len > 1 && lane_batch_done > 0 {
                     break;
                 } else {
