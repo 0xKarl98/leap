@@ -69,6 +69,32 @@ def ordinary : TermElab := fun _ _ => freshHole%
 elab "good%" : term => pure (mkNatLit 1)
 #eval good%
 
+-- Bodies and other definitions with a local variable that isn't theirs.
+elab "freshApp%" : term <= expected => Meta.withLocalDeclD `tmp expected fun x =>
+  return mkApp2 (mkConst ``id [.one]) expected x
+elab "badApp%" : term => freshApp%
+#check String
+example := badApp%
+def recursive (n : Nat) : Nat := match n with
+  | 0 => 0
+  | n + 1 => recursive n + freshHole%
+#print axioms recursive
+macro "badMacroApp%" : term => freshApp%
+example := badMacroApp%
+elab "badCommandApp" : command => freshApp%
+badCommandApp
+elab "badRecApp%" : term => do
+  let rec f (n : Nat) : Nat := freshApp%
+  return mkNatLit (f 1)
+example := badRecApp%
+def ordinaryApp : TermElab := fun _ _ => freshApp%
+#print axioms ordinaryApp
+def withRec (n : Nat) : Nat := f n
+where f (n : Nat) : Nat := freshApp%
+#print axioms withRec
+theorem proof : 1 = 1 := freshApp%
+#print axioms proof
+
 -- One command that makes a definition for each kind of syntax: each has its own errors.
 syntax "firstElab%" : term
 syntax "secondElab%" : term

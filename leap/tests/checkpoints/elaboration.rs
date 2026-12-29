@@ -1586,9 +1586,9 @@ fn check_output_is_stocks(name: &'static str, source: &str, expected: &str, stat
         let mut text = String::new();
         let mut number = false;
         for c in String::from_utf8(out.stdout).unwrap().chars() {
-            if number && c.is_ascii_digit() { continue; }
+            if number && (c.is_ascii_digit() || c == '.') { continue; }
             text.push(c);
-            number = text.ends_with("?m.") || text.ends_with("?u.");
+            number = ["?m.", "?u.", "_fvar."].iter().any(|prefix| text.ends_with(prefix));
         }
         (text, out.status.code())
     };

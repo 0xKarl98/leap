@@ -3432,7 +3432,8 @@ fn indexed_constant_info<C: Core, const KERNEL: bool>(h: &mut H<C>, n: Name) -> 
             if KERNEL && h.elab_ref().m.is_commit_abandoned(i) {
                 return None;
             }
-            if let Some((c, _)) = h.exts.preliminary_consts.get(&i) {
+            // The kernel refused the preliminary constant and has the axiom that replaces it.
+            if !KERNEL && let Some((c, _)) = h.exts.preliminary_consts.get(&i) {
                 return Some(c.clone());
             }
             return indexed_info(h, i, axiom);
@@ -18427,7 +18428,8 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
                 }
                 // The kernel's check of the declarations' terms.
                 if let Some((name, kind, e)) = aux.iter().find_map(|x| rt.elab().lean_const_term_fault(x).map(|(k, e)| (x.name, k, e))) {
-                    let ex = super::kernel_exception::decl_term_exception(rt, kind, name, e)?;
+                    let term = super::handles::term(&mut rt.host, e);
+                    let ex = super::kernel_exception::decl_term_exception(rt, kind, name, term)?;
                     return Ok(Obj::ctor(0, [ex], 0));
                 }
                 // A kernel environment (`Kernel.Environment`, six fields) has no exported view.
@@ -18481,7 +18483,10 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
                 let (lparams, nparams, types, unsafe_) = decode_inductive(rt, d)?;
                 if let Some(refusal) = rt.elab().inductive_term_refusal(&types) {
                     let ex = match refusal {
-                        super::InductRefusal::Term(kind, name, e) => super::kernel_exception::decl_term_exception(rt, kind, name, e)?,
+                        super::InductRefusal::Term(kind, name, e) => {
+                            let term = super::handles::term(&mut rt.host, e);
+                            super::kernel_exception::decl_term_exception(rt, kind, name, term)?
+                        }
                         super::InductRefusal::Other(text) => super::kernel_exception::exception_object(rt, None, &text)?,
                     };
                     return Ok(Obj::ctor(0, [ex], 0));
@@ -19097,7 +19102,8 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
                 if !async_check {
                     return super::kernel_exception::decl_term_error(rt, kind, name, e, opts);
                 }
-                Some(super::kernel_exception::decl_term_text(rt, kind, name, e, opts)?)
+                let term = super::handles::term(&mut rt.host, e);
+                Some(super::kernel_exception::decl_term_text(rt, kind, name, term, opts)?)
             }
             _ => None,
         } {

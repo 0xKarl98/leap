@@ -384,7 +384,7 @@ impl<C: Core> Elab<C> {
         }
         let main = self.prepare_syntax_const(main, None, &mut refusals)?;
         out.insert(at, (main, exported));
-        let has_error = self.has_sorry(x) || self.m.st_ref().ex.has_any_mvar(x);
+        let has_error = self.has_sorry(x) || self.m.st_ref().is_open(x);
         Ok(super::Definition { consts: out, refusals, check_limits, groups, has_error })
     }
 
