@@ -2122,7 +2122,7 @@ pub fn rewrite_caller_calls(
                         break;
                     };
                     let mut cancelled = false;
-                    // Independent root-owner liveness check (Astra + Fable A3):
+                    // Independent root-owner liveness check:
                     // Follow `Proj` & borrowing getters to `root`. None of `chain` may be passed
                     // to any owned arg of this call, consumed earlier on this path, or mutated/reset.
                     let chain = ancestor_chain(v, parent_of);
@@ -2555,7 +2555,7 @@ mod tests {
             },
         };
 
-        // 2. Astra counterexample 1: f(owned x, borrowed y) calls isExclusiveUnsafe(y) before dec x.
+        // 2. Cross-formal exclusivity check before dec: f(owned x, borrowed y) calls isExclusiveUnsafe(y) before dec x.
         let f_ce1 = ExeName::from_strs(&["Test", "ce1"]);
         let h_ce1 = mk_head("Test.ce1", vec![(1, Ty::Object, false), (2, Ty::Object, true)], Ty::U8, None);
         let c_ce1 = Code {
@@ -2571,7 +2571,7 @@ mod tests {
             },
         };
 
-        // 3. Astra counterexample 2: f(owned x, owned y) decs x then tests IsShared(y).
+        // 3. Cross-formal IsShared after dec: f(owned x, owned y) decs x then tests IsShared(y).
         let f_ce2 = ExeName::from_strs(&["Test", "ce2"]);
         let h_ce2 = mk_head("Test.ce2", vec![(1, Ty::Object, false), (2, Ty::Object, false)], Ty::U8, None);
         let c_ce2 = Code {
@@ -2588,7 +2588,7 @@ mod tests {
             },
         };
 
-        // 4. Fable counterexample: f(owned old, owned s) decs old then calls Array.push(s.0, val).
+        // 4. Hidden exclusivity test via callee: f(owned old, owned s) decs old then calls Array.push(s.0, val).
         let f_ce3 = ExeName::from_strs(&["Test", "ce3"]);
         let h_ce3 = mk_head(
             "Test.ce3",
@@ -2676,7 +2676,7 @@ mod tests {
         let lookup_ob = |n: &ExeName| world.orig_borrow_in_closure(n, None);
         let lookup_w = |n: &ExeName| world.borrow_worker_in_closure(n, None);
 
-        // Case 1 (Fable A3 + Astra operand-order): y = Proj(0, w); x = Proj(0, y); Inc(x, 1); f(x, w).
+        // Case 1 (nested projection + owned root in later operand): y = Proj(0, w); x = Proj(0, y); Inc(x, 1); f(x, w).
         // `w` is consumed by arg 1 (owned); cancelling `Inc(x)` would leave `x` dangling during `f`
         // even though `x` appears BEFORE `w` in operand order. The caller rewrite must NOT cancel `Inc(x)`!
         let params_w = vec![Param { x: 1, ty: Ty::Object, borrow: false }];
