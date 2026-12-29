@@ -28,7 +28,8 @@ pub fn self_cgroup_v2_dir() -> Option<PathBuf> {
 
 /// Tighten `available` by every bounded cgroup v2 directory from `dir` up to and including `root` (which may itself
 /// carry `memory.max`/`memory.high` inside a cgroup namespace `0::/`), respecting both `memory.max` and `memory.high`:
-/// what the limit leaves of `memory.current`, without the part of it that the kernel takes back ([`reclaimable`]).
+/// what the limit leaves of `memory.current`, without the part of it that the kernel can take back ([`reclaimable`]), but for what a
+/// child keeps ([`protected_from`]). An estimate: a build that uses all of it makes the kernel reclaim, and read what it dropped again.
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_available_in(mut dir: PathBuf, root: &Path, mut available: u64) -> u64 {
     loop {
@@ -39,7 +40,8 @@ fn cgroup_available_in(mut dir: PathBuf, root: &Path, mut available: u64) -> u64
             (a, b) => a.or(b),
         };
         if let (Some(limit), Some(current)) = (limit, parse_limit("memory.current")) {
-            let used = current.saturating_sub(read("memory.stat").map_or(0, |stat| reclaimable(&stat)));
+            let caches = read("memory.stat").map_or(0, |stat| reclaimable(&stat));
+            let used = current.saturating_sub(caches.saturating_sub(protected_from(&dir)));
             available = available.min(limit.saturating_sub(used));
         }
         if dir == root || !dir.starts_with(root) || !dir.pop() { return available; }
@@ -56,6 +58,23 @@ fn reclaimable(stat: &str) -> u64 {
     let unwritten = bytes("file_dirty").saturating_add(bytes("file_writeback"));
     let file = bytes("active_file").saturating_add(bytes("inactive_file")).saturating_sub(unwritten);
     [file, bytes("slab_reclaimable")].into_iter().map(|n| n - RESERVE.min(n / 2)).fold(0, u64::saturating_add)
+}
+
+/// What the kernel does not take back of the caches below cgroup `dir` when `dir` is at its limit: of each child that has a `memory.min`,
+/// the caches within it. Only the children's own `memory.min` counts there (`mem_cgroup_calculate_protection`): not `dir`'s, which holds
+/// against the limits above `dir`, and of the cgroups below a child no more than the child's.
+#[cfg(any(target_os = "linux", test))]
+fn protected_from(dir: &Path) -> u64 {
+    let Ok(children) = fs::read_dir(dir) else { return 0 };
+    let children = children.flatten().filter(|c| c.file_type().is_ok_and(|t| t.is_dir()));
+    children.map(|c| {
+        let read = |f: &str| fs::read_to_string(c.path().join(f)).unwrap_or_default();
+        let min = read("memory.min");
+        let min = if min.trim() == "max" { u64::MAX } else { min.trim().parse().unwrap_or(0) };
+        if min == 0 { return 0; }
+        let current: u64 = read("memory.current").trim().parse().unwrap_or(0);
+        reclaimable(&read("memory.stat")).saturating_sub(current.saturating_sub(min))
+    }).fold(0, u64::saturating_add)
 }
 
 /// Tighten `limit` by every bounded cgroup v2 directory's `memory.max`/`memory.high` from `dir` up to `root`.
@@ -203,8 +222,8 @@ pub fn total_memory() -> u64 {
     }
 }
 
-/// The memory this process can still take: the system's available memory, within the limit of each cgroup it runs in, where the caches that
-/// the kernel takes back count as available too.
+/// The memory this process can still take, an estimate: the system's available memory, within the limit of each cgroup it runs in, where
+/// the caches that the kernel can take back count as available too.
 pub fn available_memory() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -309,6 +328,44 @@ mod tests {
         assert_eq!(reclaimable(&format!("inactive_file {}\nactive_file 0\n", 100 * mib)), 50 * mib);
         assert_eq!(reclaimable(&format!("file_dirty {}\ninactive_file {}\n", 100 * mib, 40 * mib)), 0);
         assert_eq!(reclaimable(""), 0);
+    }
+
+    #[test]
+    fn caches_that_a_child_keeps_are_not_available() {
+        let root = std::env::temp_dir().join(format!("leap-cgroup-min-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (gib, reserve) = (1u64 << 30, 128u64 << 20);
+        let cgroup = |name: &str, current: u64, anon: u64, cache: u64, min: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("memory.current"), format!("{current}\n")).unwrap();
+            fs::write(dir.join("memory.stat"), format!("anon {anon}\nactive_file {cache}\n")).unwrap();
+            fs::write(dir.join("memory.min"), format!("{min}\n")).unwrap();
+            dir
+        };
+        // A slice of 10 GiB with the build (1 GiB of its own) and a service with 8 GiB of file cache.
+        let slice = cgroup("slice", 9 * gib, gib, 8 * gib, "0");
+        fs::write(slice.join("memory.max"), format!("{}\n", 10 * gib)).unwrap();
+        let build = cgroup("slice/build", gib, gib, 0, "0");
+        let available = || cgroup_available_in(build.clone(), &root, 64 * gib);
+        cgroup("slice/service", 8 * gib, 0, 8 * gib, "0");
+        assert_eq!(available(), 9 * gib - reserve);
+        // The service keeps all of its cache, or the part within its `memory.min`.
+        for min in ["max".to_string(), (9 * gib).to_string(), (8 * gib).to_string()] {
+            cgroup("slice/service", 8 * gib, 0, 8 * gib, &min);
+            assert_eq!(available(), gib, "{min}");
+        }
+        cgroup("slice/service", 8 * gib, 0, 8 * gib, &(3 * gib).to_string());
+        assert_eq!(available(), 6 * gib);
+        // What the slice keeps from the limits above it doesn't matter at its own.
+        cgroup("slice/service", 8 * gib, 0, 8 * gib, "0");
+        fs::write(slice.join("memory.min"), format!("{}\n", 10 * gib)).unwrap();
+        assert_eq!(available(), 9 * gib - reserve);
+        // `memory.high` leaves as much less.
+        cgroup("slice/service", 8 * gib, 0, 8 * gib, "max");
+        fs::write(slice.join("memory.high"), format!("{}\n", 8 * gib)).unwrap();
+        assert_eq!(available(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
