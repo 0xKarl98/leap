@@ -215,8 +215,10 @@ pub(crate) struct LspSession {
     registered_parser_decls: Vec<Name>,
     snapshots: Vec<CommandSnapshot>,
     /// Snapshots an edit took back. Freeing the info trees of a long file takes longer than elaborating a short proof, so
-    /// each command after the edit frees a few of them once its own results are out.
+    /// [`Self::push_snapshot`] frees them bit by bit.
     discarded: Vec<CommandSnapshot>,
+    /// Whether what else the snapshots of `discarded` held is still to be reclaimed once they are gone.
+    collect_taken_back: bool,
     header_key: ParsedHeaderKey,
     header_end: usize,
     last_text: String,
@@ -1536,6 +1538,7 @@ impl LspSession {
             registered_parser_decls: Vec::new(),
             snapshots: vec![snap0],
             discarded: Vec::new(),
+            collect_taken_back: false,
             header_key,
             header_end,
             last_text: text.to_owned(),
@@ -1584,6 +1587,7 @@ impl LspSession {
             .map_or(keep, |first_unchecked| first_unchecked.saturating_sub(1));
         debug_assert!(self.snapshots[..=keep].iter().all(|s| s.kernel_checked));
         let dropped_cmds = self.snapshots.len() - 1 > keep;
+        self.collect_taken_back |= dropped_cmds;
         self.discarded.extend(self.snapshots.drain(keep + 1..));
         self.cached_doc = None;
         let snap = &self.snapshots[keep];
@@ -1644,6 +1648,13 @@ impl LspSession {
             }
         }
         Ok((keep, resubmitted))
+    }
+
+    /// Keep a command's snapshot, and free some of those an edit took back. A snapshot is taken back at most once for each
+    /// time it is kept, so freeing more than one here bounds them, however the elaboration ends.
+    fn push_snapshot(&mut self, snap: CommandSnapshot) {
+        self.snapshots.push(snap);
+        self.discarded.truncate(self.discarded.len().saturating_sub(4));
     }
 
     pub(crate) fn kernel_failure(&self) -> Option<&str> {
@@ -1776,8 +1787,6 @@ impl LspSession {
         let log_startup = std::env::var_os("LEAP_LOG_STARTUP").is_some();
         let (mut t_elab_ns, mut t_kern_ns, mut t_snap_input_ns, mut t_save_snap_ns) = (0u128, 0u128, 0u128, 0u128);
         const MAX_PENDING_IMPORT_LINTS: usize = 16;
-        /// More than one, so that edits in quick succession can't pile snapshots up.
-        const DISCARDED_PER_COMMAND: usize = 4;
         struct PendingKernel {
             snap_idx: usize,
             cmd_start: usize,
@@ -2687,7 +2696,7 @@ impl LspSession {
                 t_save_snap_ns += t0.elapsed().as_nanos();
             }
             let new_snap_idx = self.snapshots.len();
-            self.snapshots.push(snap);
+            self.push_snapshot(snap);
             if imports_in_flight {
                 if captured_lint.is_some() || (!lint_checked && !cmd_const_names.is_empty()) {
                     let import_extra = if captured_lint.is_some() { Vec::new() } else { cmd_const_names };
@@ -2719,7 +2728,6 @@ impl LspSession {
             elaborated_commands += 1;
 
             service_coop!(cmd_raw_end);
-            self.discarded.truncate(self.discarded.len().saturating_sub(DISCARDED_PER_COMMAND));
 
             if terminal {
                 flush_import_lints!(true);
@@ -2748,6 +2756,7 @@ impl LspSession {
             );
         }
         self.discarded.clear();
+        if std::mem::take(&mut self.collect_taken_back) { lean_meta::collect_taken_back(&mut self.cx.e); }
         self.last_text = new_text.to_owned();
         self.doc_complete = true;
         self.cached_doc = None;
@@ -3827,47 +3836,54 @@ mod tests {
             }
             false
         };
-        crate::lsp::set_cancelled(false);
-        let outcome = sess.elaborate(
-            &fm1,
-            1,
-            true,
-            &is_cancelled,
-            |_| {},
-            |_, _, _| {},
-            |end| {
-                if !fired.get() && end >= tail_start {
-                    fired.set(true);
-                    if mode == "before_lint" {
-                        cancel_active.set(true);
-                        crate::lsp::set_cancelled(true);
-                    } else {
-                        cancel_armed.set(true);
+        // Again and again at the same place: the snapshots taken back don't pile up.
+        for round in 0..6 {
+            cancel_armed.set(false);
+            cancel_active.set(false);
+            fired.set(false);
+            crate::lsp::set_cancelled(false);
+            let outcome = sess.elaborate(
+                &fm1,
+                1,
+                round == 0,
+                &is_cancelled,
+                |_| {},
+                |_, _, _| {},
+                |end| {
+                    if !fired.get() && end >= tail_start {
+                        fired.set(true);
+                        if mode == "before_lint" {
+                            cancel_active.set(true);
+                            crate::lsp::set_cancelled(true);
+                        } else {
+                            cancel_armed.set(true);
+                        }
+                        return Some(super::CooperativeAction::Request {
+                            id: crate::lsp::jsonrpc::RequestId::Int(99),
+                            method: "textDocument/codeAction".into(),
+                            params_json: ca_params.into(),
+                        });
                     }
-                    return Some(super::CooperativeAction::Request {
-                        id: crate::lsp::jsonrpc::RequestId::Int(99),
-                        method: "textDocument/codeAction".into(),
-                        params_json: ca_params.into(),
-                    });
+                    None
+                },
+                |_, _| {
+                    responded = true;
+                },
+            );
+            assert!(!responded, "cancelled drain must not send a response before returning Cancelled");
+            match outcome {
+                super::ElaborateOutcome::Cancelled { valid_end, interrupted_request } => {
+                    assert!(
+                        valid_end <= linted_start,
+                        "mode={mode}: expected rollback before `def linted` ({linted_start}), got valid_end={valid_end}"
+                    );
+                    let (id, method, _) = interrupted_request.expect("taken request must be returned on Cancelled");
+                    assert_eq!(id, crate::lsp::jsonrpc::RequestId::Int(99));
+                    assert_eq!(method, "textDocument/codeAction");
                 }
-                None
-            },
-            |_, _| {
-                responded = true;
-            },
-        );
-        assert!(!responded, "cancelled drain must not send a response before returning Cancelled");
-        match outcome {
-            super::ElaborateOutcome::Cancelled { valid_end, interrupted_request } => {
-                assert!(
-                    valid_end <= linted_start,
-                    "mode={mode}: expected rollback before `def linted` ({linted_start}), got valid_end={valid_end}"
-                );
-                let (id, method, _) = interrupted_request.expect("taken request must be returned on Cancelled");
-                assert_eq!(id, crate::lsp::jsonrpc::RequestId::Int(99));
-                assert_eq!(method, "textDocument/codeAction");
+                other => panic!("mode={mode}: expected Cancelled, got {other:?}"),
             }
-            other => panic!("mode={mode}: expected Cancelled, got {other:?}"),
+            assert!(sess.discarded.len() <= 1, "mode={mode}, round {round}: {} discarded snapshots", sess.discarded.len());
         }
 
         // Now elaborate v2 cleanly on the same session and report its diagnostics to the parent.
