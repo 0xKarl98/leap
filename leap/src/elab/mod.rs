@@ -2725,17 +2725,12 @@ impl<C: Core> Elab<C> {
                 }
             };
             for (f, decl) in elabs.iter().flat_map(|e| e.added.iter().copied()) {
-                r = self.with_term_info_context(info_tree::Elaborator::Decl(decl), stx, expected, |me| {
+                r = self.with_added_term_info_context(info_tree::Elaborator::Decl(decl), stx, expected, |me| {
                     let result = me.lean_meta_term_with(stx, expected, f);
                     run(me, result)
                 });
                 if !r.as_ref().is_err_and(Ex::is_unsupported_syntax) {
                     break;
-                }
-                // Lean restores the state without the info trees, so the node that the exception left stays.
-                if self.info.enabled && !self.in_pattern {
-                    let info = self.mk_partial_term_info(info_tree::Elaborator::Decl(decl), stx, expected, None);
-                    self.push_info_leaf(info);
                 }
             }
             if let Some(builtin) = elabs.and_then(|e| e.builtin) {
