@@ -2416,8 +2416,10 @@ pub(super) fn startup_pack_range() -> Option<(usize, usize)> {
 /// most 2 packs suffices. On `> 4 KiB` hosts (e.g. Apple Silicon macOS at 16 KiB), standalone and
 /// single-module builds also rely on packs to avoid CoW-relocating 4 KiB-aligned sections; a fixed
 /// count of 2 thrashes whenever a user switches between two Mathlib projects plus a toolchain-only
-/// build or prewarm. An 8 GiB LRU byte budget keeps two Mathlib packs (~2.3 GiB each) plus a
-/// toolchain pack (~1.5 GiB) resident together (~6.1 GiB) while capping disk usage.
+/// build or prewarm. An 8 GiB byte budget walks packs newest-first and keeps each pack that fits in
+/// the remaining budget (so an older smaller pack, such as the toolchain pack, can stay when a larger
+/// older pack is evicted), keeping two Mathlib packs (~2.3 GiB each) plus a toolchain pack (~1.5 GiB)
+/// resident together (~6.1 GiB) while capping disk usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegionPackBudget {
     Count(usize),
