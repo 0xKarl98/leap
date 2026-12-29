@@ -109,6 +109,11 @@ pub(crate) struct Objects {
     /// Escaped `ST.Ref` (and ref-reaching `Thunk`) addresses reachable from roots in `escaped_with_refs`.
     escaped_ref_cells: FxHashSet<usize>,
     escaped_with_refs_live_after_sweep: usize,
+    /// Whether `escaped_ref_cells` currently tracks at least one locally-owned pending `Task`.
+    /// Checked against [`lean_rt::obj::shared_resolver_epoch`] before trusting `escaped_with_refs`
+    /// so sharing a promise's resolver across threads after tracking invalidates `escaped_with_refs`.
+    has_escaped_pending_task: bool,
+    shared_resolver_epoch: u64,
     /// While a cell's next value is walked: its [`LARGE`] parts that were indexed.
     parts: Option<Vec<ObjId>>,
     /// By cell, the parts indexed for its values. The index is the last owner of those of a value that is gone.
@@ -1057,6 +1062,7 @@ impl Objects {
         self.escaped_with_refs.clear();
         self.escaped_ref_cells.clear();
         self.escaped_with_refs_live_after_sweep = 0;
+        self.has_escaped_pending_task = false;
         self.published.collect(&mut self.persistent);
     }
 
@@ -1071,6 +1077,7 @@ impl Objects {
         self.escaped_with_refs.clear();
         self.escaped_ref_cells.clear();
         self.escaped_with_refs_live_after_sweep = 0;
+        self.has_escaped_pending_task = false;
         self.published.collect_fixpoint(&mut self.persistent);
     }
 
@@ -1153,6 +1160,25 @@ impl Objects {
         self.certify_escaped_inner::<true>(o, hs, im);
     }
 
+    #[inline]
+    fn invalidate_if_shared_resolver(&mut self) {
+        if self.has_escaped_pending_task && lean_rt::obj::shared_resolver_epoch() != self.shared_resolver_epoch {
+            self.escaped_with_refs.clear();
+            self.escaped_ref_cells.clear();
+            self.escaped_with_refs_live_after_sweep = 0;
+            self.has_escaped_pending_task = false;
+        }
+    }
+
+    #[inline]
+    fn note_escaped_pending_task(&mut self, addr: usize) {
+        if !self.has_escaped_pending_task {
+            self.shared_resolver_epoch = lean_rt::obj::shared_resolver_epoch();
+            self.has_escaped_pending_task = true;
+        }
+        self.escaped_ref_cells.insert(addr);
+    }
+
     /// Independently walks `root` without trusting `published`, `persistent`, `escaped`, or `escaped_with_refs`
     /// membership, asserting every invariant required for `LEAP_VERIFY_PURE_PUBLISH`.
     fn verify_escaped_graph(&self, root: Ref<'_>, allow_refs: bool, pure_only: bool, owner_id: Option<usize>, images: &mut super::ImageRanges) {
@@ -1200,6 +1226,8 @@ impl Objects {
                         if let Some(expected_owner) = owner_id {
                             assert_eq!(st.owner, expected_owner, "verify_escaped_graph saw foreign-owned pending Task");
                         }
+                        assert!(!n.task_has_shared_resolver(), "verify_escaped_graph saw pending Task with shared resolver");
+                        assert!(!n.task_has_foreign_observer(), "verify_escaped_graph saw foreign-observed pending Task");
                         assert!(n.task_has_escaped_observer(), "verify_escaped_graph saw unobserved pending Task");
                         assert!(self.escaped_ref_cells.contains(&n.addr()), "verify_escaped_graph saw untracked pending Task");
                     } else {
@@ -1225,6 +1253,7 @@ impl Objects {
     }
 
     fn certify_escaped_inner<const ALLOW_REFS: bool>(&mut self, o: Ref<'_>, hs: &mut super::Handles, im: &lean_rt::images::Images) {
+        self.invalidate_if_shared_resolver();
         if o.is_scalar() || o.is_persistent() {
             return;
         }
@@ -1317,7 +1346,16 @@ impl Objects {
     }
 
     pub(crate) fn is_escaped(&self, o: Ref<'_>) -> bool {
-        !o.is_scalar() && (self.escaped.contains(&o.id()) || self.escaped_with_refs.contains(&o.id()))
+        if o.is_scalar() {
+            return false;
+        }
+        if self.escaped.contains(&o.id()) {
+            return true;
+        }
+        if self.has_escaped_pending_task && lean_rt::obj::shared_resolver_epoch() != self.shared_resolver_epoch {
+            return false;
+        }
+        self.escaped_with_refs.contains(&o.id())
     }
 
     /// Certify `o` as immutable without mutating it; returns `false` if any reachable node is mutable or local.
@@ -1382,6 +1420,7 @@ impl Objects {
     }
 
     pub(crate) fn copy_import_checked_escaped<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, root: Ref, previous: Ref) -> R<(Obj, bool, EscapedKind)> {
+        self.invalidate_if_shared_resolver();
         rt.host.hs.images.update(&rt.host.im);
         let previous = if !previous.is_scalar()
             && (self.is_certified_in(previous, &mut rt.host.hs.images)
@@ -1399,6 +1438,7 @@ impl Objects {
     /// have been freed unless certified). A value the cell kept without converting it (written before the cell escaped)
     /// can hold local handles, so the previous value is a predecessor only with a certificate.
     pub(crate) fn copy_cell<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, target: usize, root: Ref, previous: usize) -> R<Obj> {
+        self.invalidate_if_shared_resolver();
         let raw_previous = previous;
         // An object's address is even, and a scalar is odd.
         let replaces = previous != 0 && previous % 2 == 0;
@@ -1574,7 +1614,7 @@ impl Objects {
                 let state = o.task_state();
                 if !state.completed {
                     if ALLOW_REFS && state.owner == owner_id && o.task_observe_escaped() {
-                        self.escaped_ref_cells.insert(o.addr());
+                        self.note_escaped_pending_task(o.addr());
                         if is_root || o.ref_count() != 1 {
                             self.escaped_with_refs.insert(Root::of(o));
                         }
@@ -1705,6 +1745,7 @@ impl Objects {
     }
 
     fn copy_graph<C: Core, const PUBLISH: bool, const PORTABLE: bool>(&mut self, rt: &mut Rt<MetaHost<C>>, root: Ref, previous: Ref) -> R<(Obj, bool, EscapedKind)> {
+        self.invalidate_if_shared_resolver();
         let _meter = super::super::meters::enter(super::super::meters::Kind::Terms);
         if root.is_scalar() { return Ok((root.to_owned(), true, EscapedKind::ThunksOnly)); }
         // This memo owns both graphs. Its entries are only a conversion shortcut; live realization values
@@ -1925,7 +1966,7 @@ impl Objects {
                             let mut state = o.task_state();
                             if !state.completed {
                                 if PUBLISH && !defer_mutations && state.owner == rt.tasks.owner_id() && o.task_observe_escaped() {
-                                    self.escaped_ref_cells.insert(key);
+                                    self.note_escaped_pending_task(key);
                                     if o.same(root) || rc != 1 {
                                         self.escaped_with_refs.insert(Root::of(o));
                                     }
@@ -3412,6 +3453,48 @@ mod tests {
             assert!(!foreign_task2.borrow().task_has_escaped_observer());
             assert!(!objects.escaped_ref_cells.contains(&foreign_task2.borrow().addr()));
             assert!(!objects.escaped_with_refs.contains(&bad_map.borrow().id()));
+        });
+    }
+
+    #[test]
+    fn copy_cell_skips_and_invalidates_shared_resolver_promises() {
+        type Native = crate::meta::Meta;
+        let (mut rt, _) = crate::elab::lean_meta::load_rt::<Native>(lean_rt::images::Images::new(Vec::new()), None);
+        let mut elab = crate::elab::Elab::new(Native::new(
+            crate::env::Store::empty(),
+            crate::env::Env::new(Vec::new()),
+            crate::info::Info::default(),
+        ));
+        rt.with_test_elab(&mut elab, |rt| {
+            let mut objects = Objects::default();
+            let cell = Obj::new_cell(Obj::scalar(0));
+            let cell_addr = cell.borrow().addr();
+            let shared_branch = Obj::ctor(0, [Obj::string("branch")], 0);
+
+            // Case 1: promise resolver already shared before its task enters an escaped cell.
+            let prom1 = lean_rt::tasks::new_promise(rt);
+            let task1 = prom1.borrow().task().to_owned();
+            prom1.mark_mt();
+            assert!(task1.borrow().task_has_shared_resolver());
+            let map1 = Obj::ctor(0, [shared_branch.clone(), task1.clone()], 0);
+            let _ = objects.copy_cell(rt, cell_addr, map1.borrow(), 0).unwrap();
+            assert!(!objects.escaped_ref_cells.contains(&task1.borrow().addr()));
+            assert!(!objects.escaped_with_refs.contains(&map1.borrow().id()));
+
+            // Case 2: local promise task tracked first, then its resolver is shared across threads later.
+            let prom2 = lean_rt::tasks::new_promise(rt);
+            let task2 = prom2.borrow().task().to_owned();
+            let map2 = Obj::ctor(0, [shared_branch, task2.clone()], 0);
+            let _ = objects.copy_cell(rt, cell_addr, map2.borrow(), 0).unwrap();
+            assert!(objects.is_escaped(map2.borrow()));
+            assert!(objects.escaped_ref_cells.contains(&task2.borrow().addr()));
+
+            prom2.mark_mt();
+            assert!(!objects.is_escaped(map2.borrow()), "sharing a promise resolver must invalidate escaped_with_refs");
+            let pure = Obj::ctor(0, [Obj::string("next")], 0);
+            let _ = objects.copy_cell(rt, cell_addr, pure.borrow(), 0).unwrap();
+            assert!(objects.escaped_with_refs.is_empty());
+            assert!(objects.escaped_ref_cells.is_empty());
         });
     }
 }

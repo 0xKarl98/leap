@@ -1108,6 +1108,15 @@ fn alloc_cell(tag: u8, v: Option<Obj>, f: Option<Obj>, context: usize, shared: b
 // Heap values are eight-byte aligned and boxed scalars are odd, so these words cannot be Lean values.
 const OBSERVED_PENDING_TASK: O = std::ptr::without_provenance_mut(2);
 const ESCAPED_PENDING_TASK: O = std::ptr::without_provenance_mut(4);
+/// Monotonic counter bumped whenever any promise's resolver is marked shared across threads, so a runtime
+/// tracking locally-escaped pending tasks can invalidate its escaped-ref cache if a resolver later escapes.
+static SHARED_RESOLVER_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current epoch of cross-thread promise-resolver sharing (`task_mark_shared_resolver`).
+#[inline(always)]
+pub fn shared_resolver_epoch() -> u64 {
+    SHARED_RESOLVER_EPOCH.load(Ordering::Acquire)
+}
 
 #[inline(always)]
 fn is_pending_task_sentinel(p: O) -> bool {
@@ -4463,7 +4472,8 @@ mod tests {
         assert!(!task2.borrow().task_has_foreign_observer());
         task2.mark_mt();
         assert!(task2.borrow().task_has_foreign_observer());
-        assert!(task2.borrow().task_has_escaped_observer());
+        assert!(!task2.borrow().task_has_escaped_observer());
+        assert!(!task2.borrow().task_observe_escaped());
         let payload2 = Obj::ctor(0, [Obj::string("upgraded")], 0);
         assert!(matches!(task2.borrow().task_try_publish_local(payload2), TaskLocalPublish::Observed(_)));
     }
@@ -6169,19 +6179,23 @@ impl<'a> Ref<'a> {
     }
     /// Mark a pending task owned by this runtime as locally escaped so completion runs `stored`
     /// without marking the result thread-shared unless a foreign observer also arrives.
-    /// Returns `true` if the task is still pending (locally or foreign observed), `false` if already completed.
+    /// Returns `true` only if the task is still pending locally (neither completed, foreign-observed,
+    /// nor backed by a shared promise resolver that another runtime could resolve).
     pub fn task_observe_escaped(self) -> bool {
         assert!(self.heap_tag() == Some(TASK), "a task");
-        match self.cell_val_atomic().compare_exchange(ptr::null_mut(), ESCAPED_PENDING_TASK, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => true,
-            Err(current) => current == ESCAPED_PENDING_TASK || current == OBSERVED_PENDING_TASK,
+        if self.task_has_shared_resolver() {
+            return false;
         }
+        let ok = match self.cell_val_atomic().compare_exchange(ptr::null_mut(), ESCAPED_PENDING_TASK, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(current) => current == ESCAPED_PENDING_TASK,
+        };
+        ok && !self.task_has_shared_resolver()
     }
-    /// Whether this pending task has a local escaped or foreign observer.
+    /// Whether this pending task carries the local escaped-cell marker (not foreign-observed).
     pub fn task_has_escaped_observer(self) -> bool {
         assert!(self.heap_tag() == Some(TASK), "a task");
-        let current = self.cell_val_atomic().load(Ordering::Acquire);
-        current == ESCAPED_PENDING_TASK || current == OBSERVED_PENDING_TASK
+        self.cell_val_atomic().load(Ordering::Acquire) == ESCAPED_PENDING_TASK
     }
     /// Whether this pending task has been observed by a foreign runtime.
     pub fn task_has_foreign_observer(self) -> bool {
@@ -6194,6 +6208,7 @@ impl<'a> Ref<'a> {
         if let Some(ctx) = self.task_context_atomic() {
             ctx.fetch_or(SHARED_PROMISE_RESOLVER, Ordering::Release);
         }
+        SHARED_RESOLVER_EPOCH.fetch_add(1, Ordering::Release);
     }
     /// Whether this task's promise (`PROMISE`) has been marked shared across threads.
     pub fn task_has_shared_resolver(self) -> bool {
