@@ -2470,11 +2470,12 @@ mod tests {
         let part = |definition: String, usages: String, decls: &str| {
             format!(r#"{{"references":[{{"ident":{{"kind":"c","m":"M","n":"foo"}},"definition":{definition},"usages":[{usages}]}}],"decls":{{{decls}}}}}"#)
         };
-        // A use before the definition's command, the definition, and uses after it.
+        // A use before the definition's command, the definition, and uses after it. Of two definitions the first counts, of two
+        // declarations of a name the last.
         let parts = [
             part("null".into(), at(0), ""),
             part(at(1), String::new(), r#""foo":[1,0,1,9,1,0,1,3]"#),
-            part("null".into(), format!("{},{}", at(2), at(3)), r#""bar":[2,0,3,9,2,0,2,3]"#),
+            part(at(4), format!("{},{}", at(2), at(3)), r#""bar":[2,0,3,9,2,0,2,3],"foo":[5,0,5,9,5,0,5,3]"#),
         ];
         let payload = format!(r#"{{"version":1,"module":"M","isSetupFailure":false,"directImports":[],"parts":[{}]}}"#, parts.join(","));
         let mut idx = ReferenceIndex::default();
@@ -2486,6 +2487,7 @@ mod tests {
         assert_eq!(foo.definition.as_ref().map(|d| d.range.start.line), Some(1));
         assert_eq!(foo.usages.iter().map(|u| u.range.start.line).collect::<Vec<_>>(), [0, 2, 3]);
         assert_eq!(worker.decls.keys().map(String::as_str).collect::<Vec<_>>(), ["bar", "foo"]);
+        assert_eq!(worker.decls["foo"].range.start.line, 5);
     }
 
     #[test]
