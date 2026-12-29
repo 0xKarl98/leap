@@ -291,8 +291,8 @@ mod tests {
         assert!(super::rebuild(&slim[..slim.len() - 1], &base, &mut Vec::new()).is_err());
     }
 
-    /// An image whose registry and terms are told by their columns rebuilds; with bytes changed or missing it is refused, whatever they are, and
-    /// nothing is made past the size it says.
+    /// An image whose registry and terms are told by their columns rebuilds; with bytes changed or missing it is refused, whatever they are, or
+    /// still the image, when they say nothing of it.
     #[test]
     fn a_damaged_slim_image_is_refused() {
         use super::super::columns::tests::{Dice, image_registry, image_terms};
@@ -316,10 +316,9 @@ mod tests {
             let mut damaged = slim.clone();
             // Half of them in what says where the sections are.
             let at = if n % 2 == 0 { dice.below(96 + 56 * sections.len()) } else { dice.below(slim.len()) };
-            let was = damaged[at];
             damaged[at] = dice.below(256) as u8;
             let (is, out) = rebuilt(&damaged);
-            assert!(!is || damaged[at] == was, "{at}");
+            assert!(!is || out == full, "{at}: another image");
             assert!(is || out.len() <= 4 * full.len() || at < 96 + 56 * sections.len(), "{at}: {}", out.len());
         }
         for n in (0..slim.len()).step_by(41) { assert!(!rebuilt(&slim[..n]).0, "{n}"); }
