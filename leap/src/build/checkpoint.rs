@@ -8342,6 +8342,8 @@ mod tests {
         assert_eq!(choose(&[(2, vec![0])], far(mid_2)), none);
         assert_eq!(choose(&[], far(mid_2)), mid_alone);
         assert_eq!(choose(&[(2, vec![0])], far([9; 32])), none);
+        // The parts of a file are taken to agree, as leap writes them: of a `Far` that says `F_2` beside a `Mid` over `F_0`, the files below it count.
+        assert_eq!(choose(&[(2, vec![0])], far(mid_0)), mid_alone);
         fs::remove_dir_all(&dir).unwrap();
     }
 
