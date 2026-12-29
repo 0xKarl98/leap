@@ -2014,7 +2014,7 @@ struct DiagnosticContexts {
     /// What Lean calls the kept variables, with their indices.
     names: (Vec<(Obj<lean::Name>, Option<usize>)>, Vec<(Obj<lean::Name>, Option<usize>)>),
     /// The local contexts and instances of the kept declarations.
-    locals: Vec<(Ctx, Obj<lean::LocalContext>, Obj<Array<lean::LocalInstance>>)>,
+    locals: FxHashMap<Ctx, (Obj<lean::LocalContext>, Obj<Array<lean::LocalInstance>>)>,
 }
 
 /// The context of the variables a diagnostic reaches (`variables`), as they were when it arose: its own copy, which
@@ -2067,7 +2067,7 @@ impl DiagnosticContexts {
             let i = self.variables.levels[k].0;
             if !super::handles::level_name(&mut rt.host, i).borrow().eq(name.borrow()) || rt.host.sync.level_indices.get(i) != *index { return Ok(false); }
         }
-        for (c, lctx, insts) in &self.locals {
+        for (c, (lctx, insts)) in &self.locals {
             if !lean_lctx(rt, *c)?.borrow().same(lctx.borrow()) || !lean_insts(rt, *c)?.borrow().same(insts.borrow()) { return Ok(false); }
         }
         Ok(true)
@@ -2083,8 +2083,9 @@ impl DiagnosticContexts {
         for (i, decl, ..) in exprs {
             let index = rt.host.sync.expr_indices.get(*i);
             self.names.0.push((mvar_name(&mut rt.host, *i), index));
-            if decl.declared() && !self.locals.iter().rev().any(|(c, ..)| *c == decl.lctx) {
-                self.locals.push((decl.lctx, lean_lctx(rt, decl.lctx)?, lean_insts(rt, decl.lctx)?));
+            if decl.declared() && !self.locals.contains_key(&decl.lctx) {
+                let local = (lean_lctx(rt, decl.lctx)?, lean_insts(rt, decl.lctx)?);
+                self.locals.insert(decl.lctx, local);
             }
         }
         for (i, ..) in levels {

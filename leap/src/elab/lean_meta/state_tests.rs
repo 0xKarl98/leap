@@ -2470,6 +2470,34 @@ fn diagnostics_share_only_the_same_universe_assignment() {
     });
 }
 
+/// Diagnostics of the same variables, at other depths and under other counters, as those of a forwarded command: each
+/// context has its own diagnostic's, also after later ones.
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn a_diagnostic_context_keeps_its_counters_and_depths() {
+    level_input_fixture(|rt| {
+        let levels: Vec<_> = (0..3).map(|_| {
+            let u = rt.elab().m.new_lmvar();
+            let crate::level::LNode::MVar(i) = rt.elab().m.st.lv.get(u) else { unreachable!() };
+            (i, 0, None)
+        }).collect();
+        let first = projection_counters(rt);
+        let past = levels.iter().map(|l| rt.host.sync.level_indices.get(l.0).unwrap() + 1).max().unwrap();
+        let mut made = Vec::new();
+        for (counters, depth, level_assign_depth) in [(first, 0, 0), (first, 2, 1), ((first.0 + 40, first.1 + 50), 2, 1), ((0, 0), 1, 1), (first, 0, 0)] {
+            replace_projection_counters(rt, counters);
+            let variables = crate::meta::projection::Metavariables { depth, level_assign_depth, levels: levels.clone(), ..Default::default() };
+            let context = diagnostic_context(rt, variables).unwrap();
+            made.push((context, [counters.0, counters.1.max(past), depth as usize, level_assign_depth as usize]));
+            for (context, expected) in &made {
+                let c = context.borrow();
+                let own = [c.mvar_counter(), c.lmvar_counter(), c.depth(), c.level_assign_depth()].map(|n| n.to_machine::<usize>().unwrap());
+                assert_eq!(own, *expected);
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn a_diagnostic_context_has_only_its_own_variables() {
