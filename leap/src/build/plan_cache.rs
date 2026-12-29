@@ -1162,14 +1162,13 @@ fn run_query(s: &Spawn, cache: Option<&Mutex<QueryCacheState>>) -> (Option<i32>,
         };
     }
     let res = if s.capture_stdout {
-        c.stdout(std::process::Stdio::piped());
-        match leap_sys::process::spawn_with_original_open_file_limit(&mut c).and_then(|child| child.wait_with_output()) {
+        match c.output() {
             Ok(out) => (out.status.code(), blake3::hash(&out.stdout).to_hex().to_string()),
             Err(_) => (None, String::new()),
         }
     } else {
         c.stdout(std::process::Stdio::null());
-        match leap_sys::process::spawn_with_original_open_file_limit(&mut c).and_then(|mut child| child.wait()) {
+        match c.status() {
             Ok(st) => (st.code(), String::new()),
             Err(_) => (None, String::new()),
         }

@@ -261,7 +261,6 @@ pub(crate) fn ensure(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());
-    leap_sys::process::pass_original_open_file_limit(&mut cmd);
     if let Some(tc) = toolchain_override {
         cmd.env("LEAP_TOOLCHAIN", tc).env_remove("LEAP_LEAN_PATH");
     }

@@ -1751,10 +1751,8 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let mut command = std::process::Command::new(prog);
             command.args(prog_args);
             change_env(&mut command, &env_vars);
-            let mut child = leap_sys::process::spawn_with_original_open_file_limit(&mut command)
-                .unwrap_or_else(|e| fail(&format!("{prog}: {e}")));
-            let status = child
-                .wait()
+            let status = command
+                .status()
                 .unwrap_or_else(|e| fail(&format!("{prog}: {e}")));
             status.code().unwrap_or(1)
         }
@@ -2814,7 +2812,6 @@ fn run_exe(ws: &Workspace, name: &str, rest: &[String], cfg: BuildCfg, reuse_nat
             clear_any_transient();
             let mut command = std::process::Command::new(&file);
             change_env(&mut command, &env);
-            leap_sys::process::restore_open_file_limit_for_exec(&mut command);
             let err = command.args(rest).exec();
             fail(&format!("{}: {err}", file.display()));
         }
@@ -13790,7 +13787,6 @@ fn rerun_past_cache_misses_with_stdin(spool_stdin: bool) -> i32 {
         if let Some((_, ref stdin_path)) = spooled_stdin {
             run.env(STDIN_FILE_VAR, stdin_path);
         }
-        leap_sys::process::pass_original_open_file_limit(&mut run);
         leap_sys::process::die_with_parent_cmd(&mut run);
         let mut child = run.spawn().unwrap_or_else(|e| fail(&format!("{}: {e}", exe.display())));
         // The run's pid leads no process group, so that the signal handler's kill of its group reaches nothing and the
@@ -13904,7 +13900,6 @@ fn lend_env(build: &mut Command, env: &[(String, Option<String>)]) {
 fn own_build(cmd: &mut Command) {
     for v in crate::build::recovery::LANE_VARIABLES { cmd.env_remove(v); }
     cmd.env_remove(crate::build::DEFER_ROOTS).env_remove(crate::build::ONLY_CACHED);
-    leap_sys::process::pass_original_open_file_limit(cmd);
 }
 
 /// Module `module`'s `main` run from the dependency set `set` with the arguments `args` in the directory `cwd`, as its

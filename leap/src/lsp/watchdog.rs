@@ -296,7 +296,6 @@ impl Watchdog {
         if crate::cli::is_verbose() {
             cmd.env("LEAP_VERBOSE", "1");
         }
-        leap_sys::process::pass_original_open_file_limit(&mut cmd);
         leap_sys::process::die_with_parent_cmd(&mut cmd);
         let mut child = cmd.spawn()?;
 

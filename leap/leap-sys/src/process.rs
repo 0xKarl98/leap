@@ -250,12 +250,7 @@ pub fn spawn(argv: Vec<CString>, env: Vec<CString>, cwd: Option<CString>, setsid
         });
         let ptrs = |args: &[CString]| args.iter().map(|s| s.as_ptr()).chain([std::ptr::null()]).collect::<Vec<_>>();
         let args = ptrs(&argv);
-        let envp: Vec<*const libc::c_char> = env
-            .iter()
-            .filter(|e| !e.as_bytes().starts_with(b"LEAP_ORIG_NOFILE="))
-            .map(|s| s.as_ptr())
-            .chain([std::ptr::null()])
-            .collect();
+        let envp = ptrs(&env);
         let mut opts = ProcessOptions {
             exit_cb: None, file: args[0], args: args.as_ptr(), env: envp.as_ptr(),
             cwd: cwd.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
@@ -287,11 +282,8 @@ pub fn spawn(argv: Vec<CString>, env: Vec<CString>, cwd: Option<CString>, setsid
         };
         let result = {
             // Serialize with `spawn_with_inherited_fds` so a user `IO.Process.spawn` child never
-            // inherits descriptors temporarily cleared of `FD_CLOEXEC` for a Leap helper spawn,
-            // and temporarily restore the caller's original soft `RLIMIT_NOFILE` on macOS so
-            // user children see the limit their shell had.
+            // inherits descriptors temporarily cleared of `FD_CLOEXEC` for a Leap helper spawn.
             let _fd_guard = SPAWN_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let _nofile_guard = OriginalOpenFileLimitGuard::enter();
             match launch(&opts) {
                 Err(libc::ENOEXEC) => retry_with_shell(&mut opts, &argv, &env, launch),
                 other => other,
@@ -595,51 +587,6 @@ pub fn harden_kernel_worker(parent: Option<libc::pid_t>) -> bool {
     configure_process_prctl(parent, true)
 }
 
-const ORIG_NOFILE_ENV: &str = "LEAP_ORIG_NOFILE";
-
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
-struct NofileState {
-    original: rustix::process::Rlimit,
-    raised: rustix::process::Rlimit,
-}
-
-#[cfg(target_os = "macos")]
-static NOFILE_STATE: Mutex<Option<NofileState>> = Mutex::new(None);
-
-#[cfg(target_os = "macos")]
-struct OriginalOpenFileLimitGuard(Option<rustix::process::Rlimit>);
-
-#[cfg(target_os = "macos")]
-impl OriginalOpenFileLimitGuard {
-    fn enter() -> Self {
-        let state = *NOFILE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = state else { return Self(None) };
-        if rustix::process::setrlimit(rustix::process::Resource::Nofile, state.original).is_ok() {
-            Self(Some(state.raised))
-        } else {
-            Self(None)
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for OriginalOpenFileLimitGuard {
-    fn drop(&mut self) {
-        if let Some(raised) = self.0.take() {
-            let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, raised);
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-struct OriginalOpenFileLimitGuard;
-
-#[cfg(not(target_os = "macos"))]
-impl OriginalOpenFileLimitGuard {
-    fn enter() -> Self { Self }
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn desired_open_file_limit(current: Option<u64>, maximum: Option<u64>, target: u64) -> Option<u64> {
     let cur = current?;
@@ -647,10 +594,7 @@ fn desired_open_file_limit(current: Option<u64>, maximum: Option<u64>, target: u
     (cur < want).then_some(want)
 }
 
-/// Raise the process's soft `RLIMIT_NOFILE` on macOS up to `min(hard, 10240)` (`OPEN_MAX`),
-/// recording the caller's original soft limit so user-facing child processes (`IO.Process.spawn`,
-/// `leap env`, `lake exe`) see the limit the user's shell had while Leap's own helpers keep the
-/// raised limit.
+/// Raise the process's soft `RLIMIT_NOFILE` on macOS up to `min(hard, 10240)` (`OPEN_MAX`).
 ///
 /// macOS user shells (Terminal.app, VS Code) default to a soft open-file limit of 256 with an
 /// unlimited hard limit, which multi-lane builds and multi-file LSP sessions can exhaust.
@@ -658,73 +602,19 @@ fn desired_open_file_limit(current: Option<u64>, maximum: Option<u64>, target: u
 #[cfg(target_os = "macos")]
 pub fn raise_open_file_limit() {
     let lim = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    let inherited_orig = std::env::var_os(ORIG_NOFILE_ENV)
-        .and_then(|v| v.to_str()?.parse::<u64>().ok())
-        .map(|v| lim.maximum.map_or(v, |max| max.min(v)));
-    let orig_cur = inherited_orig.or(lim.current);
-    let mut final_cur = lim.current;
     for target in [10_240u64, 4_096, 1_024] {
         let Some(want) = desired_open_file_limit(lim.current, lim.maximum, target) else {
-            break;
+            return;
         };
         let next = rustix::process::Rlimit { current: Some(want), maximum: lim.maximum };
         if rustix::process::setrlimit(rustix::process::Resource::Nofile, next).is_ok() {
-            final_cur = Some(want);
-            break;
+            return;
         }
     }
-    let state = match (orig_cur, final_cur) {
-        (Some(orig), Some(raised)) if orig < raised => Some(NofileState {
-            original: rustix::process::Rlimit { current: Some(orig), maximum: lim.maximum },
-            raised: rustix::process::Rlimit { current: Some(raised), maximum: lim.maximum },
-        }),
-        _ => None,
-    };
-    *NOFILE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn raise_open_file_limit() {}
-
-/// Forward the user's original soft `RLIMIT_NOFILE` to an internal Leap helper process on macOS so
-/// user programs it later spawns still see the caller's original limit.
-pub fn pass_original_open_file_limit(cmd: &mut std::process::Command) {
-    #[cfg(target_os = "macos")]
-    if let Some(state) = *NOFILE_STATE.lock().unwrap_or_else(|e| e.into_inner())
-        && let Some(orig) = state.original.current
-    {
-        cmd.env(ORIG_NOFILE_ENV, orig.to_string());
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = cmd;
-}
-
-/// Remove the internal `LEAP_ORIG_NOFILE` variable and restore the caller's original soft
-/// `RLIMIT_NOFILE` on macOS right before `exec`-ing a user program (such as `leap exe`/`lake exe`).
-pub fn restore_open_file_limit_for_exec(cmd: &mut std::process::Command) {
-    cmd.env_remove(ORIG_NOFILE_ENV);
-    #[cfg(target_os = "macos")]
-    if let Some(state) = *NOFILE_STATE.lock().unwrap_or_else(|e| e.into_inner()) {
-        let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, state.original);
-    }
-}
-
-/// Spawn a user-facing `Command` with the caller's original soft `RLIMIT_NOFILE` (and without
-/// `LEAP_ORIG_NOFILE` in its environment) on macOS, restoring Leap's raised limit immediately
-/// after `spawn()` returns.
-pub fn spawn_with_original_open_file_limit(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
-    cmd.env_remove(ORIG_NOFILE_ENV);
-    #[cfg(target_os = "macos")]
-    {
-        let _fd_guard = SPAWN_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _nofile_guard = OriginalOpenFileLimitGuard::enter();
-        cmd.spawn()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        cmd.spawn()
-    }
-}
 
 fn configure_child_cmd(cmd: &mut std::process::Command, new_pgrp: bool) {
     #[cfg(unix)]
@@ -2567,57 +2457,6 @@ mod tests {
                 assert!(
                     libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
                     "raise_open_file_limit child failed with status {st:#x}"
-                );
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn user_children_inherit_original_open_file_limit_on_macos() {
-        let initial = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-        match fork_process().unwrap() {
-            None => {
-                let low = rustix::process::Rlimit { current: Some(256), maximum: initial.maximum };
-                if rustix::process::setrlimit(rustix::process::Resource::Nofile, low).is_err() {
-                    exit_now(20);
-                }
-                raise_open_file_limit();
-                let raised = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-                if raised.current.is_none_or(|c| c < 1_024) {
-                    exit_now(21);
-                }
-                // 1. `spawn_with_original_open_file_limit` (used by `leap env` and plan-cache replays).
-                let mut cmd = std::process::Command::new("/bin/sh");
-                cmd.args(["-c", "printf '%s:%s' \"$(ulimit -Sn)\" \"${LEAP_ORIG_NOFILE:-none}\""])
-                    .env(ORIG_NOFILE_ENV, "256")
-                    .stdout(std::process::Stdio::piped());
-                let Ok(child) = spawn_with_original_open_file_limit(&mut cmd) else { exit_now(22) };
-                let Ok(out) = child.wait_with_output() else { exit_now(23) };
-                if !out.status.success() || out.stdout != b"256:none" {
-                    exit_now(24);
-                }
-                if rustix::process::getrlimit(rustix::process::Resource::Nofile).current != raised.current {
-                    exit_now(25);
-                }
-                // 2. `restore_open_file_limit_for_exec` (used by `leap exe`/`lake exe`).
-                let mut exec_cmd = std::process::Command::new("/bin/sh");
-                exec_cmd
-                    .args(["-c", "printf '%s:%s' \"$(ulimit -Sn)\" \"${LEAP_ORIG_NOFILE:-none}\""])
-                    .env(ORIG_NOFILE_ENV, "256")
-                    .stdout(std::process::Stdio::piped());
-                restore_open_file_limit_for_exec(&mut exec_cmd);
-                let Ok(out) = exec_cmd.output() else { exit_now(26) };
-                if !out.status.success() || out.stdout != b"256:none" {
-                    exit_now(27);
-                }
-                exit_now(0);
-            }
-            Some(pid) => {
-                let st = wait(pid).unwrap();
-                assert!(
-                    libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
-                    "user_children_inherit_original_open_file_limit_on_macos failed with status {st:#x}"
                 );
             }
         }
