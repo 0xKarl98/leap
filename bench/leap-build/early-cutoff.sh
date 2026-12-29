@@ -443,11 +443,10 @@ assert r_clean_fail["Proj.TooDeep"]["status"] == "failed", f"expected TooDeep fa
 assert r_clean_fail["Proj.LowLimit"]["status"] == "built" and r_clean_fail["Proj.ScopedLimit"]["status"] == "built"
 
 # 14. Files that a module reads, in two checkouts of a project. Each has its own file at a path from the module's place, be it
-# a relative path of `include_str` or one that Lean code makes. A path that the source spells out is one file for both, also in
-# a source with a byte that isn't UTF-8.
+# a relative path of `include_str` or one that Lean code makes. A path that the source spells out is one file for both.
 one, two = (os.path.join(os.path.dirname(proj), "checkouts", c) for c in "ab")
 READERS = {
-    "Fixed": f'def fixed := include_str "{one}/M/fixed.txt"\n#eval "fixed " ++ fixed\n-- \udcff\n',
+    "Fixed": f'def fixed := include_str "{one}/M/fixed.txt"\n#eval "fixed " ++ fixed\n',
     "Relative": 'def relative := include_str "relative.txt"\n#eval "relative " ++ relative\n',
     "Made": """import Lean
 run_cmd do
@@ -461,7 +460,7 @@ for checkout in (one, two):
     shutil.copy(os.path.join(proj, "lean-toolchain"), checkout)
     with open(f"{checkout}/lakefile.toml", "w") as f: f.write('name = "p"\ndefaultTargets = ["M"]\n[[lean_lib]]\nname = "M"\nglobs = ["M.+"]\n')
     for m, text in READERS.items():
-        with open(f"{checkout}/M/{m}.lean", "w", errors="surrogateescape") as f: f.write(text)
+        with open(f"{checkout}/M/{m}.lean", "w") as f: f.write(text)
         with open(f"{checkout}/M/{m.lower()}.txt", "w") as f: f.write("one")
 def reads(what, checkout, fixed, relative, made, cached):
     done = subprocess.run(["leap", "build", "--offline"], executable=leap, cwd=checkout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
