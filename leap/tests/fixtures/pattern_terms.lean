@@ -48,3 +48,18 @@ open T
 #terms_in example (x : Option (Nat × Nat)) : Nat := Id.run do
   let some (a, b) := x | return 0
   return a + b
+
+-- Literals that are written as applications.
+#terms_in example (i : Float) : Nat := match i with | Neg.neg 1.5 => 1 | _ => 0
+#terms_in example (i : Int) : Nat := match i with | Neg.neg 2 => 1 | _ => 0
+#terms_in example (i : Int) : Nat := match i with | -2 => 1 | _ => 0
+#terms_in example (i : Int) : Nat := match i with | Int.ofNat 3 => 1 | Int.negSucc 4 => 2 | _ => 0
+#terms_in example (n : Nat) : Nat := match n with | Nat.succ (Nat.succ k) => k | Nat.zero => 1 | _ => 0
+#terms_in example (n : Nat) : Nat := match n with | HAdd.hAdd k 2 => k | _ => 0
+#terms_in example (n : Nat) : Nat := match n with | Nat.add k 2 => k | _ => 0
+#terms_in example (b : BitVec 8) : Nat := match b with | BitVec.ofNat 8 3 => 1 | 4#8 => 2 | 0x5#8 => 3 | _ => 0
+#terms_in example (b : BitVec 8) : Nat := match b with | BitVec.ofNat _ 3 => 1 | _ => 0
+#terms_in example (c : Char) : Nat := match c with | Char.ofNat 97 => 1 | 'b' => 2 | _ => 0
+#terms_in example (x : Float32) : Nat := match x with | Neg.neg 2 => 1 | 1.5 => 2 | _ => 0
+#terms_in example (xs : List Nat) : Nat := match xs with | List.cons 1 (List.cons b List.nil) => b | _ => 0
+#terms_in example (xs : Array Nat) : Nat := match xs with | List.toArray [1, a] => a | _ => 0
