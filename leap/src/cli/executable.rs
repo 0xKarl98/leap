@@ -1895,7 +1895,9 @@ impl Programs {
                                 &t.flags,
                                 &o_tmp,
                                 |c_src, shim_bc| {
-                                    let shim_c = shim_bc.with_extension("c");
+                                    let mut shim_c = shim_bc.as_os_str().to_os_string();
+                                    shim_c.push(".c");
+                                    let shim_c = PathBuf::from(shim_c);
                                     std::fs::write(&shim_c, c_src)
                                         .map_err(|e| format!("writing {}: {e}", shim_c.display()))?;
                                     let shim_cc = kit.join("bin/clang");

@@ -470,7 +470,7 @@ pub fn compile_ll_str_with_bc_to_obj(
         std::fs::write(&ll, ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
     }
     let linked = if let Some(shim_bc) = extra_bc {
-        let linked_bc = ll.with_extension("linked.bc");
+        let linked_bc = obj.with_extension(format!("linked.{}.bc", leap_sys::fs::unique_name()));
         let link_res = crate::run(
             Command::new(bin.join("llvm-link"))
                 .arg(&ll)
@@ -491,7 +491,7 @@ pub fn compile_ll_str_with_bc_to_obj(
 }
 
 fn compile_ll_to_o(bin: &Path, ll: &Path, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
-    let bc = ll.with_extension("bc");
+    let bc = obj.with_extension(format!("opt.{}.bc", leap_sys::fs::unique_name()));
     let tmp = obj.with_extension(format!("o.tmp{}", leap_sys::fs::unique_name()));
     let opt_args = flags.opt_args();
     let llc_args = flags.llc_args();
