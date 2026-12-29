@@ -137,6 +137,7 @@ impl<C: Core> Elab<C> {
             let refusal = self.open_term_refusal(p.name, &[p.value])?.expect("a value with a free variable");
             let (reference, ty) = (p.ref_.clone(), p.ty);
             p.value = self.with_ref(&reference, |me| { me.log_exception(refusal)?; me.mk_labeled_sorry(ty, true, true) })?;
+            p.termination = TerminationHints::none();
         }
         if self.m.st_ref().has_fvar(p.ty) || !self.in_file && self.m.st_ref().has_fvar(p.value) {
             let mut names = Vec::new();
@@ -260,13 +261,6 @@ impl<C: Core> Elab<C> {
                     out = Some(e);
                 }
                 self.warn_unused_termination_hints(&hints, "not recursive")?;
-            } else if let Some(p) = clique.iter().find(|p| self.m.st_ref().has_fvar(p.value)) {
-                // A metavariable's context has them. The recursion compilers keep the bodies past the command, which free
-                // variables don't outlive, and the kernel would refuse what they make of such a body.
-                let (reference, name, value) = (p.ref_.clone(), p.name, p.value);
-                let refusal = self.open_term_refusal(name, &[value])?.expect("a term with a free variable");
-                self.with_ref(&reference, |me| me.log_exception(refusal))?;
-                if let Some(e) = self.recover_recursive_clique(&clique, target, false)? { out = Some(e); }
             } else if clique.iter().any(|p| p.modifiers.unsafe_) {
                 // The clique's declarations under `withRef preDefs[0].ref`, as `addAndCompileUnsafe` and the recursion
                 // compilers add them.
@@ -283,6 +277,13 @@ impl<C: Core> Elab<C> {
                     out = Some(e);
                 }
                 for p in &clique { self.warn_unused_termination_hints(&p.termination, "partial")?; }
+            } else if let Some(p) = clique.iter().find(|p| self.m.st_ref().has_fvar(p.value) || self.m.st_ref().ex.has_mvar(p.value)) {
+                // The recursion compilers keep the bodies past the command, which metavariables and the free variables of their
+                // contexts don't outlive, and the kernel would refuse what they make of such a body.
+                let (reference, name, value) = (p.ref_.clone(), p.name, p.value);
+                let refusal = self.open_term_refusal(name, &[value])?.expect("a term with a metavariable or a free variable");
+                self.with_ref(&reference, |me| me.log_exception(refusal))?;
+                if let Some(e) = self.recover_recursive_clique(&clique, target, false)? { out = Some(e); }
             } else {
                 let mut clique = clique;
                 let marker = self.m.n("_recApp");
