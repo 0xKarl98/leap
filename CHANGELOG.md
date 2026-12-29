@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
+- `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - `leap env lean FILE` and `leap lean FILE` no longer build modules of dependencies that the file doesn't import, when the leap cache doesn't have them. In Clean, which uses two packages that the cache lacks, a first file over parts of Mathlib takes 10.6 s instead of 21.4 s. `leap lean FILE` also runs no more jobs of libraries that the file doesn't import, such as those that a library `needs` (#1403).

@@ -1271,7 +1271,7 @@ pub fn configure_release_env() {
 }
 
 pub(crate) fn exe_root() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = leap_sys::process::current_exe().ok()?;
     let bin = exe.parent()?;
     bin.parent().map(Path::to_path_buf)
 }
@@ -3107,7 +3107,7 @@ fn run_standalone_plan_build(
     let json = serde_json::to_string(plan).expect("serialize standalone plan");
     std::fs::write(&plan_path, json).unwrap_or_else(|e| fail(&format!("{}: {e}", plan_path.display())));
     let out = temp.path().join("build");
-    let mut build = Command::new(std::env::current_exe().expect("this executable"));
+    let mut build = Command::new(leap_sys::process::current_exe().expect("this executable"));
     own_build(&mut build);
     build
         .arg("build")
@@ -4231,7 +4231,7 @@ impl Workspace {
         if cfg.reconfigure {
             return None;
         }
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let resolver = self.resolver_path();
         let entry = self.state.join("plans").join(plan_cache::key(&resolver, &leap, &self.dir, &self.prefix, targets));
         let cached = plan_cache::lookup(&entry, &resolver_given(&resolver, &self.base));
@@ -4248,7 +4248,7 @@ impl Workspace {
         if cfg.reconfigure {
             return None;
         }
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let resolver = self.resolver_path();
         let ctx = plan_cache::context_key(&resolver, &leap, &self.dir, &self.prefix);
         let skip_owned: Vec<String> = skip_targets
@@ -4754,7 +4754,7 @@ impl Workspace {
     fn plan_of_configuration(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Option<Result<Plan, PlanError>> {
         let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let resolver = self.resolver_path();
         let given = resolver_given(&resolver, &self.base);
         let entry = self.state.join("plans").join(plan_cache::key(&resolver, &leap, &self.dir, &self.prefix, targets));
@@ -4812,7 +4812,7 @@ impl Workspace {
         let cfg = BuildCfg { olean_only: cfg.olean_only || !self.runs_jobs(), ..cfg };
         let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let resolver = self.resolver_path();
         let given = resolver_given(&resolver, &self.base);
         let entry = self.state.join("plans").join(plan_cache::key(&resolver, &leap, &self.dir, &self.prefix, targets));
@@ -5552,12 +5552,12 @@ impl Workspace {
                 // What it takes is there.
             } else if dep_count == 0 {
                 // A workspace that imports none of its dependency packages yet has them ready for when it does.
-                self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg);
+                self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), &self.base, cfg), cfg);
             } else if !matches!(dep_match, DependencySetMatch::Complete(_)) {
                 let dep_mods = plan.dependencies();
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
-                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), cfg), cfg) {
+                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), &self.base, cfg), cfg) {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -5885,7 +5885,7 @@ impl Workspace {
         let log_path = work.join("warm.log");
         let Ok(log_file) = std::fs::File::create(&log_path) else { return };
         let Ok(err_file) = log_file.try_clone() else { return };
-        let Ok(exe) = std::env::current_exe() else { return };
+        let Ok(exe) = leap_sys::process::current_exe() else { return };
         let mut build = Command::new(exe);
         own_build(&mut build);
         build
@@ -6297,7 +6297,7 @@ impl Workspace {
                 (!is_deps && oleans.is_empty()).then_some((&present, &ws_covered_names, &*native_keys)),
                 cfg,
             );
-            let mut build = Command::new(std::env::current_exe().expect("this executable"));
+            let mut build = Command::new(leap_sys::process::current_exe().expect("this executable"));
             own_build(&mut build);
             build.arg("build").arg("--plan").arg(run_plan_guard.path()).arg(&build_base).arg(out);
             if let Some(file) = checked { build.arg("--lean-file").arg(file); }
@@ -6725,7 +6725,7 @@ impl Workspace {
         let names: String = modules.iter().map(|m| format!("{}\n", m.name)).collect();
         std::fs::write(&list, names).unwrap_or_else(|e| fail(&format!("{}: {e}", list.display())));
         let _ = std::fs::remove_file(&out);
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let res = resolver(&self.base);
         let args = [String::from("stock"), list.display().to_string(), out.display().to_string(), self.prefix.display().to_string(),
             String::from(lean_rt::patches::active().githash)];
@@ -6755,7 +6755,7 @@ impl Workspace {
         if !program_set_cached(&self.base, "resolver", "LakeOptions", LAKE_OPTIONS) {
             return None;
         }
-        let leap = std::env::current_exe().ok()?;
+        let leap = leap_sys::process::current_exe().ok()?;
         let res = resolver(&self.base);
         let mut names: Vec<String> = modules.iter().map(|m| m.name.clone()).collect();
         names.sort();
@@ -6828,7 +6828,7 @@ impl Workspace {
         if !program_set_cached(&self.base, "resolver", "LakeOptions", LAKE_OPTIONS) {
             return None;
         }
-        let leap = std::env::current_exe().ok()?;
+        let leap = leap_sys::process::current_exe().ok()?;
         let res = resolver(&self.base);
         let githash = resolver_githash(&res);
         let given = self.native_check_given(&res);
@@ -7208,7 +7208,7 @@ impl Workspace {
     fn driver(&self, kind: &str) -> Driver {
         let out = self.state.join(format!("{kind}-driver-{}.json", leap_sys::fs::unique_name()));
         let _out_guard = TempPath::new(out.clone());
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let args = [String::from("driver"), kind.into(), out.display().to_string(), self.prefix.display().to_string()];
         let res = resolver(&self.base);
         let mut env = resolver_given(&res, &self.base).to_vec();
@@ -7225,7 +7225,7 @@ impl Workspace {
     /// Run package `package`'s script `name` with the arguments `args`, as `lake test` and `lake lint` run a script
     /// driver: its exit status, its output printed as it runs.
     fn run_script(&self, package: &str, name: &str, args: &[String]) -> i32 {
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
         let args: Vec<String> = ["script", package, name, &self.prefix.display().to_string(), &sysroot.display().to_string()]
             .into_iter()
@@ -7253,7 +7253,7 @@ impl Workspace {
         let _env_start_tmp_guard = TempPath::new(env_start_tmp);
         let lines: String = plan.custom_targets.iter().map(|t| format!("{} {}\n", t.package, t.target)).collect();
         std::fs::write(&list, &lines).unwrap_or_else(|e| fail(&format!("{}: {e}", list.display())));
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
         let env_start_abs = std::path::absolute(&env_start).unwrap_or_else(|_| env_start.clone());
         let args = [
@@ -7317,7 +7317,7 @@ impl Workspace {
         // The Lean installation the resolver's Lake runs with (`loadWorkspaceHere`'s install path): `bin/lean`, leap, and
         // `include/lean`, Lean's C headers, which a package's `buildO` compiles against (`getLeanIncludeDir`), as stock's
         // toolchain has them.
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
         let _ = std::fs::remove_file(&built);
         let res = resolver(&self.base);
@@ -8131,14 +8131,10 @@ impl Workspace {
                         let got = staged.admit(&cache, &keys)?;
                         // What the build derived from the dependency set, of the top package, once the package is admitted:
                         // one that does not come leaves the package's admission as it is.
-                        // The derived image is slim over this binary's toolchain image: a release bundles it, and a
-                        // home of another binary makes it when it has none.
-                        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
                         let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
                             .filter(|(others, _)| staged.derived_roots().is_some_and(|roots| !has_roots(plan, &package, roots) && has_roots(others, &package, roots)))
                             .unwrap_or((plan, native_keys));
-                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg),
-                            || toolchain_startup_snapshots(&self.base, &home)) {
+                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, cfg)) {
                             Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
                             Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
                             None => {}
@@ -8211,12 +8207,16 @@ impl Workspace {
         }
         let mut modules: Vec<crate::build::dependency_cache::SetModule> = Vec::with_capacity(toolchain.modules.len() + closure.len());
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut add = |name: &str, artifact: crate::artifact::Hash, path: PathBuf, header: &crate::artifact::Header, directory: &crate::artifact::Directory|
+        // Where an artifact has its constants, and its kernel section's hash.
+        let places = |name: &str, directory: &crate::artifact::Directory| -> Result<((u64, u64), crate::artifact::Hash), String> {
+            let (offset, len, _) = directory.place(Section::Constants).map_err(|e| format!("module {name}: {e}"))?;
+            let (_, _, kernel) = directory.place(Section::Kernel).map_err(|e| format!("module {name}: {e}"))?;
+            Ok(((offset as u64, len as u64), kernel))
+        };
+        let mut add = |name: &str, artifact: crate::artifact::Hash, path: PathBuf, header: &crate::artifact::Header, (constants, kernel): ((u64, u64), crate::artifact::Hash)|
             -> Result<(), String>
         {
             if header.module != name { return Err(format!("module {name}: an artifact of {}", header.module)); }
-            let (offset, len, _) = directory.place(Section::Constants).map_err(|e| format!("module {name}: {e}"))?;
-            let (_, _, kernel) = directory.place(Section::Kernel).map_err(|e| format!("module {name}: {e}"))?;
             let imports = header.direct.iter().map(|d| {
                 let j = *index.get(&d.module).ok_or_else(|| format!("module {name}: it imports {}, not before it in the set", d.module))?;
                 let flags = [(d.public, 'p'), (d.all, 'a'), (d.meta, 'm')].into_iter().filter(|(on, _)| *on).map(|(_, c)| c).collect();
@@ -8224,19 +8224,24 @@ impl Workspace {
             }).collect::<Result<_, String>>()?;
             index.insert(name.to_string(), modules.len());
             modules.push(crate::build::dependency_cache::SetModule {
-                name: name.to_string(), artifact, path, constants: (offset as u64, len as u64), kernel, imports,
+                name: name.to_string(), artifact, path, constants, kernel, imports,
             });
             Ok(())
         };
         for m in &toolchain.modules {
-            add(&m.header.module, m.hash, m.path.clone(), &m.header, &m.directory)?;
+            add(&m.header.module, m.hash, m.path.clone(), &m.header, places(&m.header.module, &m.directory)?)?;
         }
         let toolchain_len = toolchain.modules.len();
         let mut authority = Vec::new();
-        for (m, (name, _, entry, _)) in closure.iter().zip(hits) {
+        let headers = crate::build::par::map(&hits, |(name, _, entry, _)| {
             let path = crate::artifact::path(user.store(), &entry.artifact);
             let a = crate::artifact::Artifact::map(&path, &entry.artifact).map_err(|e| format!("module {name}: {e}"))?;
-            add(&name, entry.artifact, path, &a.header, a.directory())?;
+            let places = places(name, a.directory())?;
+            Ok::<_, String>((path, a.header, places))
+        });
+        for ((m, (name, _, entry, _)), header) in closure.iter().zip(hits).zip(headers) {
+            let (path, header, places) = header?;
+            add(&name, entry.artifact, path, &header, places)?;
             if m.package.as_deref() == Some(top) { authority.push(entry.artifact); }
         }
         let key = crate::build::deps::DependencySet::key_of(modules.iter().map(|m| &m.artifact));
@@ -8582,7 +8587,7 @@ impl Workspace {
     /// (LakeOptions' `update`): the exit status, Lake's output printed as it runs.
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
-        let leap = std::env::current_exe().expect("this executable");
+        let leap = leap_sys::process::current_exe().expect("this executable");
         let (sysroot, search) = self.prepare_lake_sysroot(&leap);
         let args: Vec<String> = [
             "update".to_string(),
@@ -8953,7 +8958,7 @@ impl Workspace {
         let log = self.state.join("completion.log");
         let Ok(out) = std::fs::File::create(&log) else { return };
         let Ok(err) = out.try_clone() else { return };
-        let mut child = std::process::Command::new(std::env::current_exe().expect("this executable"));
+        let mut child = std::process::Command::new(leap_sys::process::current_exe().expect("this executable"));
         std::os::unix::process::CommandExt::arg0(&mut child, "leap");
         std::os::unix::process::CommandExt::process_group(&mut child, 0);
         // A command of its own, not of this build's: neither its evictions' file nor its language server's set.
@@ -9122,7 +9127,7 @@ impl Workspace {
             let graph = dependency_graph(&plan);
             let top: Vec<_> = self.archive_keys(&plan).into_iter()
                 .filter(|(_, key, top)| *top && crate::build::dependency_cache::derived_missing(key, &cache, &graph)).collect();
-            if !top.is_empty() { self.admit_archives(&plan, &native_keys, download_archives(top, graph, cfg), cfg); }
+            if !top.is_empty() { self.admit_archives(&plan, &native_keys, download_archives(top, graph, &self.base, cfg), cfg); }
             return Ok((plan, native_keys));
         }
         let keys = self.archive_keys(&plan);
@@ -9132,7 +9137,7 @@ impl Workspace {
         // left to `leap build`.
         let dependency_modules: rustc_hash::FxHashSet<String> = plan.dependencies().into_iter().map(|m| m.name.clone()).collect();
         plan.natives.retain(|n| n.modules.iter().any(|m| dependency_modules.contains(m)));
-        let downloads = download_archives(keys, dependency_graph(&plan), cfg);
+        let downloads = download_archives(keys, dependency_graph(&plan), &self.base, cfg);
         if pinned { self.natives(&plan, cfg); }
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
@@ -9187,7 +9192,11 @@ impl Workspace {
             let (_, key, entry) = &entries[i];
             let path = root.join("index").join(crate::artifact::hex(key));
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-            let value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+            // Another process may have replaced the entry since, by one of an artifact that the pack would not hold.
+            if value["artifact"] != crate::artifact::hex(&entry.artifact) {
+                fail(&format!("{}: the entry changed while its package was packed", path.display()));
+            }
             manifest.index.insert(crate::artifact::hex(key), value);
             let artifact = crate::artifact::path(cache.store(), &entry.artifact);
             artifacts.push(artifact.strip_prefix(&root).expect("the store in the user's cache").to_path_buf());
@@ -9679,7 +9688,7 @@ impl Workspace {
         let base = crate::build::deps::Layers::read(&self.set())
             .unwrap_or_else(|| fail(&format!("{}: a workspace set without layers", self.set().display()))).base;
         let toolchain = crate::build::deps::DependencySet::read_key(&self.base);
-        let runtime = std::env::current_exe().expect("this executable").display().to_string();
+        let runtime = leap_sys::process::current_exe().expect("this executable").display().to_string();
         crate::launch::write_executable(&self.exe_path(exe), &crate::launch::Payload {
             runtime,
             toolchain: crate::artifact::hex(&toolchain),
@@ -9699,8 +9708,9 @@ impl Workspace {
 /// eight small ones began beside it and 8 s alone). Each download runs on its own thread, and they come in the order of
 /// `keys`, each as it ends, so that the archives that came first are admitted while the others still download.
 /// The top package's download also brings what its build derived from the dependency set, for a workspace of the
-/// dependency modules `graph`.
-fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, cfg: BuildCfg)
+/// dependency modules `graph` over the toolchain set `base`, whose image the derived one is slim over: a release bundles it, and a home of
+/// another binary makes it when it has none.
+fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, base: &Path, cfg: BuildCfg)
     -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)>
 {
     use crate::build::dependency_cache::Fetched;
@@ -9710,11 +9720,12 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
     let others = keys.iter().filter(|(_, _, top)| !top).count();
     let (ended, others_ended) = std::sync::mpsc::channel::<()>();
     let mut others_ended = Some(others_ended);
+    let toolchain = load_manifest(base).key();
     let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = keys.into_iter().map(|(package, key, top)| {
         let home = home.clone();
         let ended = (!top).then(|| ended.clone());
         let others_ended = top.then(|| others_ended.take().expect("one top package"));
-        let graph = top.then(|| graph.clone());
+        let derived = top.then(|| (graph.clone(), base.to_path_buf()));
         std::thread::spawn(move || {
             let fetched = match home {
                 Some(home) => if crate::build::dependency_cache::had(&key, &home) { Fetched::Had } else { Fetched::Missing },
@@ -9731,7 +9742,11 @@ fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: cr
                         log_line(cfg, &format!("Downloading {package} from the leap cache..."));
                     };
                     // The top package's archive, the largest, shows its progress.
-                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), graph.as_ref(), top, downloading)
+                    let derived = derived.as_ref().map(|(graph, base)| (graph, crate::build::dependency_cache::ToolchainImage {
+                        artifacts: toolchain,
+                        make: Box::new({ let base = base.clone(); move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default())) }),
+                    }));
+                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), derived, top, downloading)
                         .unwrap_or_else(|e| { log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")); Fetched::Missing })
                 }
             };
@@ -11569,8 +11584,9 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     let canon_ws = crate::build::user_cache::canonical_path(workspace);
 
     // Phase 1: read & hash each `.lean` source and canonicalize its path in parallel (dropping source bytes immediately).
-    // For larger prefixes (>= 16 modules), also speculatively read exact-key UserCache candidates in parallel using
-    // prior artifact hashes from `prior_set/modules.txt`; Phase 2 verifies exact keys before accepting any hit.
+    // For larger prefixes (>= 16 modules), also speculatively read exact-key UserCache candidates in parallel, each with its
+    // imports' prior artifact hashes from `prior_set/modules.txt`, or once their own candidates are read where it has none;
+    // Phase 2 verifies exact keys before accepting any hit.
     let raw_paths: Vec<&Path> = modules.iter().map(|m| m.file.as_path()).collect();
     let canon_paths = crate::build::user_cache::canonicalize_sources(&raw_paths);
     let base_hashes: rustc_hash::FxHashMap<&str, crate::artifact::Hash> = base.hashes_map();
@@ -11595,12 +11611,19 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     } else {
         Default::default()
     };
-    let use_spec = !prior_ws_hashes.is_empty();
+    let use_spec = modules.len() >= 16;
+    let at: rustc_hash::FxHashMap<&str, usize> = if use_spec { modules.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect() } else { Default::default() };
+    let known = |import: &str| base_hashes.get(import).or_else(|| prior_ws_hashes.get(import)).copied();
+    let needs: Vec<Vec<usize>> = modules.iter().enumerate().map(|(idx, m)| {
+        if !use_spec { return Vec::new(); }
+        m.imports.iter().filter(|i| known(&i.module).is_none()).filter_map(|i| at.get(i.module.as_str()).copied()).filter(|&i| i < idx).collect()
+    }).collect();
     if modules.len() >= 8 && cache.has_index_entries() {
         cache.preload_stamps(&canon_ws);
     }
-    let phase1: Vec<(Option<(crate::artifact::Hash, PathBuf, PathBuf)>, Option<(crate::artifact::Hash, Option<crate::build::user_cache::CandidateEntry>)>)> =
-        crate::build::par::map(&(0..modules.len()).collect::<Vec<_>>(), |&idx| {
+    type Read = (Option<(crate::artifact::Hash, PathBuf, PathBuf)>, Option<(crate::artifact::Hash, Option<crate::build::user_cache::CandidateEntry>)>);
+    let phase1: Vec<Read> =
+        crate::build::par::after(&needs, |idx, done: &[std::sync::OnceLock<Read>]| {
             let m = modules[idx];
             let Some(mk) = cache.module_key_for_file(
                 &m.file,
@@ -11616,12 +11639,10 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             let spec = if use_spec {
                 m.imports
                     .iter()
-                    .map(|i| {
-                        base_hashes
-                            .get(i.module.as_str())
-                            .or_else(|| prior_ws_hashes.get(&i.module))
-                            .copied()
-                    })
+                    .map(|i| known(&i.module).or_else(|| {
+                        let (_, spec) = done[*at.get(i.module.as_str()).filter(|&&i| i < idx)?].get()?;
+                        Some(spec.as_ref()?.1.as_ref()?.artifact)
+                    }))
                     .collect::<Option<Vec<_>>>()
                     .map(|spec_imports| {
                         let spec_key = crate::build::user_cache::UserCache::key(&mk, &spec_imports);
@@ -12670,7 +12691,7 @@ fn resolver_given(resolver: &Path, base: &Path) -> [(&'static str, String); 2] {
 pub(crate) fn lake_options(dir: &Path, modules: &[&str]) -> serde_json::Map<String, serde_json::Value> {
     let toolchain = std::env::var_os("LEAP_TOOLCHAIN").map_or_else(toolchain_set, PathBuf::from);
     let resolver_path = resolver_path_for(&toolchain);
-    let leap = std::env::current_exe().expect("this executable");
+    let leap = leap_sys::process::current_exe().expect("this executable");
     let prefix = toolchain_prefix();
     let entry = crate::elab::lean_meta::cache_dir().join("options")
         .join(plan_cache::key(&resolver_path, &leap, dir, &prefix, &[]));
@@ -12849,7 +12870,7 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
         let manifest_path = dest.join("built.json");
         write_output(&manifest_path, serde_json::to_vec(&manifest).expect("serialize bundled program manifest"));
         if kind == "resolver" {
-            let leap = std::env::current_exe().expect("this executable");
+            let leap = leap_sys::process::current_exe().expect("this executable");
             let cwd = std::env::current_dir().expect("current directory");
             let args = [String::from("frontend-options")];
             let (code, _, output) = run_resolver(&set_dir, &args, &leap, &cwd, &[on.clone(), work_home.clone()]);
@@ -12887,7 +12908,7 @@ fn bundle_prebuilt_pkg_configs(
     toolchain_env: &(&str, String),
     home_env: &(&str, String),
 ) {
-    let leap = std::env::current_exe().expect("this executable");
+    let leap = leap_sys::process::current_exe().expect("this executable");
     let tc_key = crate::artifact::hex(&base_set.key());
     let githash = resolver_githash(resolver_set);
     let temp = TempDir::new("leap-bundle-pkgcfg");
@@ -13067,7 +13088,7 @@ fn toolchain_startup_snapshots(base: &Path, home: &Path) -> Result<(), String> {
     let plan_path = work.join("plan.json");
     write(&plan_path, plan.to_string().as_bytes())?;
     let build_out = work.join("build");
-    let mut build = Command::new(std::env::current_exe().map_err(|e| format!("this executable: {e}"))?);
+    let mut build = Command::new(leap_sys::process::current_exe().map_err(|e| format!("this executable: {e}"))?);
     own_build(&mut build);
     build
         .arg("build")
@@ -13150,7 +13171,7 @@ pub fn meta_export(args: &[String]) -> i32 {
     let program = meta_export_program(&set);
     let mut run = vec![String::from("meta"), out.display().to_string()];
     run.extend(rest.iter().cloned());
-    let leap = std::env::current_exe().expect("this executable");
+    let leap = leap_sys::process::current_exe().expect("this executable");
     let (code, _, output) = run_main(&program, "Leap.TermElab", &run, &leap, &std::env::current_dir().expect("the current directory"), &[]);
     std::io::Write::write_all(&mut std::io::stdout(), &output).expect("print the exporter's output");
     code
@@ -13419,7 +13440,7 @@ fn build_program(base: &Path, work: &Path, module: &str, script: Option<&Path>, 
     std::fs::write(&plan_path, plan.to_string()).map_err(|e| format!("{}: {e}", plan_path.display()))?;
     let out = work.join("build");
     let exe = {
-        let cur = std::env::current_exe().expect("this executable");
+        let cur = leap_sys::process::current_exe().expect("this executable");
         #[cfg(test)]
         {
             cur.ancestors()
@@ -13612,7 +13633,7 @@ fn rerun_past_cache_misses_with_stdin(spool_stdin: bool) -> i32 {
     let mut argv = std::env::args_os();
     let arg0 = argv.next().expect("the command's name");
     let rest: Vec<std::ffi::OsString> = argv.collect();
-    let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("this program's path: {e}")));
+    let exe = leap_sys::process::current_exe().unwrap_or_else(|e| fail(&format!("this program's path: {e}")));
     leap_sys::process::install_managed_child_signals();
     let mut retried = std::collections::BTreeSet::new();
     let mut without_baselines = false;
@@ -13921,7 +13942,7 @@ fn run_program_core(
     let plan_path = dir.join("plan.json");
     write_atomic(&plan_path, plan.to_string().as_bytes()).map_err(|e| format!("{}: {e}", plan_path.display()))?;
     let out = dir.join("build");
-    let mut build = Command::new(std::env::current_exe().map_err(|e| format!("this executable: {e}"))?);
+    let mut build = Command::new(leap_sys::process::current_exe().map_err(|e| format!("this executable: {e}"))?);
     own_build(&mut build);
     build.arg("build").arg("--plan").arg(plan_path).arg(set).arg(&out).arg(&run_main).arg("--app-path").arg(app)
         .arg("--run-main").args(args)
@@ -14340,7 +14361,7 @@ fn run_lean_script(
         Err(e) => e.exit(),
     };
     print(&messages, json_messages.as_deref());
-    let leap = std::env::current_exe().expect("this executable");
+    let leap = leap_sys::process::current_exe().expect("this executable");
     run_main_attached(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), lake_env)
 }
 
@@ -14725,7 +14746,7 @@ fn normalize_workspace_env(
     patch: &lean_rt::patches::LeanPatch,
     no_cache: bool,
 ) {
-    let exe = std::env::current_exe().ok();
+    let exe = leap_sys::process::current_exe().ok();
     let root = exe_root();
     let caller_githash = caller_lean_githash(patch);
     let caller_toolchain = std::env::var("ELAN_TOOLCHAIN").unwrap_or_else(|_| patch.toolchain());
@@ -15124,7 +15145,7 @@ fn try_workspace_plan_with_progress(
     targets: &[String],
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<Plan, (String, Option<crate::build::plan::WorkspaceLayout>)> {
-    let leap = std::env::current_exe().map_err(|e| (e.to_string(), None))?;
+    let leap = leap_sys::process::current_exe().map_err(|e| (e.to_string(), None))?;
     let resolver_path = ws.resolver_path();
     let githash = resolver_githash(&resolver_path);
     let given = resolver_given(&resolver_path, &ws.base);
@@ -15693,7 +15714,7 @@ fn try_cached_lsp_plan(ws: &Workspace, file_in_ws: &Path, file_spec: &str) -> (O
     if !program_set_cached(&ws.base, "resolver", "LakeOptions", LAKE_OPTIONS) {
         return (None, None);
     }
-    let Ok(leap) = std::env::current_exe() else {
+    let Ok(leap) = leap_sys::process::current_exe() else {
         return (None, None);
     };
     let resolver = resolver(&ws.base);
@@ -16020,7 +16041,7 @@ pub(crate) fn resolve_lsp_document_with_progress(
                 // Build (or, under `never`, only convert/restore existing stock `.olean`s and cached
                 // artifacts for) ONLY the imported modules (never the open file itself) via a child
                 // `leap` build so any failure cannot abort the worker process and progress streams live.
-                let mut cmd = Command::new(std::env::current_exe().expect("current exe"));
+                let mut cmd = Command::new(leap_sys::process::current_exe().expect("current exe"));
                 own_build(&mut cmd);
                 cmd.arg("-d")
                     .arg(&ws.dir)
