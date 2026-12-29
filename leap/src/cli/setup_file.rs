@@ -641,7 +641,7 @@ fn verify_setup_import_arts(
     let nodes = given.iter()
         .map(|i| crate::build::import_closure::Node { module: &i.module, hash: i.hash, stand_in: i.stand_in, direct: &i.direct }).collect();
     let closures = crate::build::import_closure::Closures::of(nodes, 0..given.len(), |m| base_hashes.contains_key(m))
-        .map_err(|e| format!("importArts: {e}"))?;
+        .map_err(|e| format!("importArts closure is incomplete or has a cycle: {e}"))?;
     for (k, item) in given.iter().enumerate() {
         let is = closures.imports(k);
         if item.imports == is { continue; }
