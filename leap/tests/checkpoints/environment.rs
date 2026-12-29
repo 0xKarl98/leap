@@ -5650,7 +5650,11 @@ fn lsp_references_of_unopened_files_built_by_leap() {
     let open = ask(&leap_app, &leap, &["sh".as_ref(), "-c".as_ref(), script.as_ref(), edited.as_os_str(), leap.as_os_str()]);
     assert_eq!(open, stock, "leap's build from the cache beside the open server");
     assert_eq!(ask(&leap_app, &leap, &[]), stock, "leap's build from the cache");
-    // Lake's builds are removed. leap's stay, with the one that the server made of the file as Lake has built it.
+    // Another version, which Lake has to build. Then its builds are removed, and leap's stay, with the one that the server made of this version.
+    fs::write(&first, format!("-- two lines\n-- more\n{dep_src}")).unwrap();
+    fs::copy(&first, stock_app.join("App/Dep.lean")).unwrap();
+    stock_build();
+    let stock_first = ask(&stock_app, &stock_lake, &[]);
     assert_eq!(ask(&leap_app, &leap, &lake), stock_first, "Lake's build again");
     let open = ask(&leap_app, &leap, &["sh".as_ref(), "-c".as_ref(), "rm -r .lake/build ../deppkg/custom_build".as_ref()]);
     assert_eq!(open, stock_first, "Lake's builds gone beside the open server");
