@@ -32,25 +32,6 @@ pub(super) enum LVal {
     Field(Name, Vec<Level>, Option<Name>, Syntax, Option<IdentComponent>),
 }
 
-/// `Syntax.splitNameLit`: the places in `raw` of a name's components, which dots outside of `«…»` separate.
-fn split_name_lit(raw: &str) -> Vec<(usize, usize)> {
-    let mut comps = Vec::new();
-    let (mut start, mut quoted) = (0, false);
-    for (i, c) in raw.char_indices() {
-        match c {
-            '«' => quoted = true,
-            '»' => quoted = false,
-            '.' if !quoted => {
-                comps.push((start, i));
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    comps.push((start, raw.len()));
-    comps
-}
-
 /// A component of a dotted identifier. `fields` keeps the remaining prefix as one identifier.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct IdentComponent {
@@ -1448,10 +1429,12 @@ impl<C: Core> Elab<C> {
         Ok(lv)
     }
 
-    /// `Syntax.identComponents`: the part `component` of the identifier `stx`, without macro scopes and preresolved names. A part of an
-    /// identifier of the file has its own place there.
+    /// The syntax that a term's info or a pattern's term keeps for the part `component` of the identifier `stx`: that of
+    /// `Syntax.identComponents`, without macro scopes and preresolved names. A part of an identifier of the file has its own place there.
+    /// `stx` itself when neither is recorded.
     fn ident_component_syntax(&mut self, stx: &Syntax, component: Option<IdentComponent>) -> Syntax {
         use crate::syntax::{IdentMeta, Info, Node};
+        if !self.in_pattern && !self.info.enabled { return stx.clone(); }
         let Some(comp) = component else { return stx.clone() };
         let Node::Ident(name, meta) = &*stx.0 else { return stx.clone() };
         let names = &mut self.m.st().names;
@@ -1460,30 +1443,42 @@ impl<C: Core> Elab<C> {
         if parts.len() <= 1 {
             return Syntax::with_info(Node::Ident(erased, IdentMeta::new(Vec::new(), meta.raw_arc())), stx.1);
         }
-        // With a number of fields, all parts before them are one.
+        // `nameComps`: with a number of fields, all parts before them are one.
         let n_prefix = comp.fields.map_or(1, |n| parts.len().saturating_sub(n));
         let prefix = parts[..n_prefix].iter().fold(Name::ANON, |acc, &part| names.mk(acc, part));
-        let mut comps = vec![prefix];
-        for &part in &parts[n_prefix..] { comps.push(names.mk(Name::ANON, part)); }
-        let Some(&sub_name) = comps.get(comp.index) else { return stx.clone() };
-        let info = match stx.1 {
-            Info::Orig { lead, pos, end, trail } => {
-                let raw = self.file_text.get(pos as usize..end as usize).unwrap_or_default();
-                let mut raw_comps = split_name_lit(raw);
-                let raw_prefix = comp.fields.map_or(1, |n| raw_comps.len().saturating_sub(n)).max(1);
-                raw_comps.splice(..raw_prefix, [(0, raw_comps[raw_prefix - 1].1)]);
-                match raw_comps.get(comp.index) {
-                    Some(&(start, stop)) if raw_comps.len() == comps.len() => {
-                        let (sub_pos, sub_end) = (pos + start as u32, pos + stop as u32);
-                        Info::Orig { lead: if start == 0 { lead } else { sub_pos }, pos: sub_pos, end: sub_end, trail: if stop == raw.len() { trail } else { sub_end } }
-                    }
-                    // The text isn't the name: every part has the whole's place.
-                    _ => stx.1,
-                }
-            }
-            info => info,
+        let count = 1 + parts.len() - n_prefix;
+        let Some(sub_name) = (if comp.index == 0 { Some(prefix) } else { parts.get(n_prefix + comp.index - 1).map(|&part| names.mk(Name::ANON, part)) })
+            else { return stx.clone() };
+        let Info::Orig { lead, pos, end, trail } = stx.1 else {
+            return Syntax::with_info(Node::Ident(sub_name, IdentMeta::EMPTY), stx.1);
         };
-        Syntax::with_info(Node::Ident(sub_name, IdentMeta::EMPTY), info)
+        // `rawStr`: a macro can give an identifier with a place in the file a spelling of its own.
+        let own = meta.raw_arc();
+        let raw = own.as_deref().unwrap_or_else(|| &self.file_text[pos as usize..end as usize]);
+        let place = crate::parse::chars::split_name_lit(raw).and_then(|mut comps| {
+            if let Some(n) = comp.fields {
+                let n_prefix = comps.len().saturating_sub(n);
+                let stop = comps[..n_prefix].last().map_or(0, |c| c.end);
+                comps.splice(..n_prefix, [0..stop]);
+            }
+            (comps.len() == count).then(|| comps[comp.index].clone())
+        });
+        match place {
+            Some(place) => {
+                let (sub_pos, sub_end) = (pos + place.start as u32, pos + place.end as u32);
+                let info = Info::Orig {
+                    lead: if place.start == 0 { lead } else { sub_pos }, pos: sub_pos, end: sub_end,
+                    trail: if place.end == raw.len() { trail.max(sub_end) } else { sub_end },
+                };
+                let raw = own.as_deref().map(|raw| raw[place].into());
+                Syntax::with_info(Node::Ident(sub_name, IdentMeta::new(Vec::new(), raw)), info)
+            }
+            // The spelling isn't the name's: every part has the whole's place.
+            None => {
+                let raw = crate::pretty::names::to_string(&self.m.st_ref().names, sub_name).into();
+                Syntax::with_info(Node::Ident(sub_name, IdentMeta::new(Vec::new(), Some(raw))), stx.1)
+            }
+        }
     }
 
     /// `addProjTermInfo`: the projection's field `stx`, as an `identProj` node, elaborated to `e` ([`Elab::term_with_info`]).
