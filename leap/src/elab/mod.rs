@@ -2602,7 +2602,15 @@ impl<C: Core> Elab<C> {
         {
             // `elabTermAux`'s `expandMacroImpl?`, before implicit lambdas and elaborators: the expansion elaborated in turn.
             if let Some(x) = me.term_macro_expansion(stx)? {
-                let el = info_tree::Elaborator::Anonymous;
+                let el = if me.info.enabled {
+                    let kind = me.syntax_kind(stx);
+                    match *me.macro_candidates(kind) {
+                        [(_, _, decl)] => info_tree::Elaborator::Decl(decl),
+                        _ => info_tree::Elaborator::Anonymous,
+                    }
+                } else {
+                    info_tree::Elaborator::Anonymous
+                };
                 if me.in_pattern {
                     return me.elab_term(&x, expected, catch_postpone, implicit_lambda);
                 }
@@ -2695,7 +2703,18 @@ impl<C: Core> Elab<C> {
         // `elabUsingElabFnsAux`: a postponed term is the info node's result, its hole.
         // `Syntax.getKind`: an identifier's is `ident`.
         let kind = if stx.is_ident() { self.m.st().names.of("ident") } else { stx.kind() };
-        let r = self.with_term_info_context(info_tree::Elaborator::TermKind(kind), stx, expected, |me| {
+        let mut elaborator = info_tree::Elaborator::TermKind(kind);
+        if kind == self.k.match_ && !self.is_syntax_match(stx) {
+            // `match` has two elaborators. The first, for quotations (`elabMatchSyntax`), leaves this one to the second.
+            if self.info.enabled && !self.in_pattern {
+                let info = self.mk_partial_term_info(elaborator, stx, expected, None);
+                self.push_info_leaf(info);
+            }
+            elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.elabMatch"));
+        } else if kind == self.k.type_ascription && self.has_cdot(&stx.arg(1), self.hygiene_info_of(&stx.arg(0))) {
+            elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.expandTypeAscription"));
+        }
+        let r = self.with_term_info_context(elaborator, stx, expected, |me| {
             match (me.elab_dispatch(stx, expected), &s) {
                 (Err(ex), Some(s)) if ex.is_postpone() && me.may_postpone => {
                     me.restore_elab(s);

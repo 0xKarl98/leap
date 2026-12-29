@@ -1,0 +1,54 @@
+import Lean
+open Lean Elab Command
+
+/-- `text` without the numbers of metavariables, which depend on how many an implementation makes. -/
+def withoutNumbers (text : String) : String := Id.run do
+  let mut out := ""
+  let mut digits := false
+  for c in text.toList do
+    if digits && c.isDigit then continue
+    out := out.push c
+    digits := ["?m.", "?u.", "_uniq.", "_hyg."].any (out.endsWith ·)
+  return out
+
+/-- A command's info trees as `#info_trees` prints them. -/
+elab "#trees_in " c:command : command => do
+  elabCommand c
+  for tree in ← getInfoTrees do
+    logInfo (withoutNumbers (← tree.format).pretty)
+
+structure Bar where
+  a : Nat
+  b : Option Nat := none
+structure Foo where
+  a : Nat
+def bar : Bar := { a := 1 }
+
+#trees_in example (y : Foo) (h : y.a = bar.a) : Nat := match y, h with | ⟨.(bar.1)⟩, rfl => 0
+#trees_in example (xs : List Nat) : Nat := match xs with | t@(b :: _) => t.length + b | [] => 0
+#trees_in example (p : Nat × Nat) : Nat := match p with | (a, b) => a.succ.add b
+#trees_in example (x : Option Nat) : Option Nat := match x with | some (a + 1) | .some a => pure a | none => none
+#trees_in example : Bar := ⟨(⟨1, none⟩ : Bar).a, bar.b⟩
+#trees_in example (n : Nat) : Nat := (match n with | 0 => fun x => x | n + 1 => fun x => x + n) 3
+#trees_in example (s : Bar) : Nat := match s with | { a, b := some c } => a + c | { a := n, .. } => n
+#trees_in example (s : Bar) : Nat := match s with | .mk (b := none) (a := x) => x | Bar.mk a (some _) => a
+#trees_in example (x : Nat × Nat) : Nat := match h : x.1, x.2 with | 0, _ | _, 0 => 1 | a + 1, b + 1 => a + b
+#trees_in example (x : Option Nat) : Nat := match x with | @some _ a => a | @none .(_) => 0
+#trees_in example (x : Nat) (h : x + 1 = 0) : Nat := nomatch h, (x + 1)
+#trees_in example : (Nat → Nat) × Nat := ((· + 1), (2))
+#trees_in example := (· + 1 : Nat → Nat)
+
+-- The type of each term of a declaration, as a linter sees it once the declaration is over.
+run_cmd addLinter { name := `types, run := fun stx => do
+  unless stx.isOfKind ``Parser.Command.declaration do return
+  for tree in ← getInfoTrees do
+    let rows ← tree.foldInfoM (init := #[]) fun ctx info rows => do
+      let .ofTermInfo i := info | return rows
+      return rows.push <| ← ctx.runMetaM i.lctx do
+        try return s!"{i.elaborator} : {← Meta.ppExpr (← Meta.inferType i.expr)}; {← Meta.ppExpr (← Meta.whnf i.expr)}"
+        catch ex => return s!"{i.elaborator} : {← ex.toMessageData.toString}"
+    logInfo (withoutNumbers ("\n".intercalate rows.toList)) }
+
+example (xs : List Nat) : Nat := match xs with | t@(b :: _) => t.length + b | [] => 0
+example (n : Nat) : Nat := (match n with | 0 => fun x => x | n + 1 => fun x => x + n) 3
+def f (x : Option Nat) : Option Nat := match x with | some (a + 1) | .some a => pure a | none => none
