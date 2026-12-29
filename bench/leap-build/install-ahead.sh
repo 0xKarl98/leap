@@ -35,8 +35,9 @@ def edit(value, waits):
         text += f"""run_cmd do
   IO.FS.writeFile "{started}" ""
   for _ in [0:6000] do
-    if ← System.FilePath.pathExists "{go}" then break
+    if ← System.FilePath.pathExists "{go}" then return
     IO.sleep 20
+  throwError "nothing let this module go on"
 """
     (proj / "Proj/M0.lean").write_text(text)
 
@@ -45,14 +46,22 @@ def start(*targets):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 def finish(build):
-    out = build.communicate(timeout=300)[0]
+    try: out = build.communicate(timeout=300)[0]
+    except subprocess.TimeoutExpired:
+        build.kill()
+        raise
     assert build.returncode == 0, out
     return out
 
 def descendants(pid):
+    """The process and all below it. Threads and processes that end meanwhile are left out."""
     found = [pid]
-    for task in Path(f"/proc/{pid}/task").iterdir():
-        for child in (task / "children").read_text().split(): found += descendants(int(child))
+    try: tasks = list(Path(f"/proc/{pid}/task").iterdir())
+    except (FileNotFoundError, ProcessLookupError): return found
+    for task in tasks:
+        try: children = (task / "children").read_text().split()
+        except (FileNotFoundError, ProcessLookupError): continue
+        for child in children: found += descendants(int(child))
     return found
 
 def bytes_read(build):
@@ -67,15 +76,21 @@ def read_while_waiting(value, *targets):
     for f in (started, go): f.unlink(missing_ok=True)
     edit(value, True)
     build = start(*targets)
+    deadline = time.monotonic() + 60
+    def goes_on(what):
+        assert build.poll() is None, f"the build ended {what}"
+        assert time.monotonic() < deadline, f"no end after 60 s {what}"
     try:
         while not started.exists():
-            assert build.poll() is None, build.communicate()[0]
+            goes_on("before the edited module ran")
             time.sleep(0.02)
         last, since = bytes_read(build), time.monotonic()
         while time.monotonic() - since < 1:
             time.sleep(0.05)
+            goes_on("while the edited module waited")
             now = bytes_read(build)
             if now != last: last, since = now, time.monotonic()
+        goes_on("while the edited module waited")
     finally:
         go.write_text("")
         out = finish(build)
