@@ -65,10 +65,11 @@ pub fn exe_compiler_id() -> [u8; 32] {
 }
 
 /// Machine-code compilation flags mapped from Lake `moreLeancArgs` / `weakLeancArgs` onto
-/// bundled `opt` and `llc`. Non-machine-code C flags (such as `-fbracket-depth=...`,
-/// `-mstackrealign`, `-DNDEBUG`, `-W...`) are ignored without blocking direct LLVM.
-/// Preprocessor flags (`-I`, `-D`, `-U`, `-isystem`, `-include`) are forwarded to `clang`
-/// when compiling companion `@[extern c inline]` shims.
+/// bundled `opt` and `llc`. Harmless C-frontend flags (`-W...`, `-fbracket-depth=...`,
+/// `-mstackrealign`, `-DNDEBUG`, etc.) are accepted quietly; other unrecognized flags are
+/// recorded in `unapplied_flags` so the caller can warn once per target. Preprocessor flags
+/// (`-I`, `-D`, `-U`, `-isystem`, `-include`) are forwarded to `clang` when compiling companion
+/// `@[extern c inline]` shims.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExeCompileFlags {
     pub opt_level: Option<String>,
@@ -77,6 +78,44 @@ pub struct ExeCompileFlags {
     pub debug: bool,
     pub frame_pointer: bool,
     pub c_shim_args: Vec<String>,
+    pub unapplied_flags: Vec<String>,
+}
+
+fn is_quiet_leanc_flag(arg: &str) -> bool {
+    arg == "-w"
+        || arg.starts_with("-W")
+        || arg == "-DNDEBUG"
+        || arg == "-mstackrealign"
+        || arg.starts_with("-fbracket-depth=")
+        || arg.starts_with("-fvisibility=")
+        || arg.starts_with("-fdiagnostics-color")
+        || arg.starts_with("-std=")
+        || arg.starts_with("-ferror-limit=")
+        || arg.starts_with("-ftemplate-depth=")
+        || matches!(
+            arg,
+            "-fPIC"
+                | "-fpic"
+                | "-fPIE"
+                | "-fpie"
+                | "-pipe"
+                | "-c"
+                | "-fno-common"
+                | "-fwrapv"
+                | "-fno-strict-aliasing"
+                | "-ffp-contract=off"
+                | "-fdata-sections"
+                | "-ffunction-sections"
+                | "-m64"
+                | "-fcolor-diagnostics"
+                | "-fno-color-diagnostics"
+                | "-pedantic"
+                | "-pedantic-errors"
+                | "-fexceptions"
+                | "-fno-exceptions"
+                | "-frtti"
+                | "-fno-rtti"
+        )
 }
 
 impl ExeCompileFlags {
@@ -94,6 +133,9 @@ impl ExeCompileFlags {
                 "-g0" => out.debug = false,
                 "-fno-omit-frame-pointer" => out.frame_pointer = true,
                 "-fomit-frame-pointer" => out.frame_pointer = false,
+                "-fbracket-depth" => {
+                    let _ = iter.next();
+                }
                 "-I" | "-D" | "-U" | "-isystem" | "-include" => {
                     if let Some(val) = iter.next() {
                         out.c_shim_args.push(arg.to_owned());
@@ -106,6 +148,9 @@ impl ExeCompileFlags {
                     || arg.starts_with("-U"))
                     && arg.len() > 2 =>
                 {
+                    out.c_shim_args.push(arg.to_owned());
+                }
+                _ if arg.starts_with("-isystem") && arg.len() > 8 => {
                     out.c_shim_args.push(arg.to_owned());
                 }
                 _ => {
@@ -135,6 +180,9 @@ impl ExeCompileFlags {
                             out.mcpu = Some(cpu.to_owned());
                             continue;
                         }
+                    }
+                    if !is_quiet_leanc_flag(arg) && !out.unapplied_flags.iter().any(|u| u == arg) {
+                        out.unapplied_flags.push(arg.to_owned());
                     }
                 }
             }
@@ -166,13 +214,13 @@ impl ExeCompileFlags {
         }
     }
 
-    /// Codegen and preprocessor flags to pass to `clang` when compiling `@[extern c inline]` shims.
+    /// Codegen and preprocessor flags to pass to `clang -emit-llvm` when compiling `@[extern c inline]`
+    /// shims for bitcode linking into the module's `.llvm.o`. Always passes `-g0` so shim bitcode
+    /// has no conflicting DWARF metadata when linked into a `-g` Lean module.
     pub fn shim_clang_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         args.push(self.opt_level.clone().unwrap_or_else(|| "-O3".to_owned()));
-        if self.debug {
-            args.push("-g".to_owned());
-        }
+        args.push("-g0".to_owned());
         if self.frame_pointer {
             args.push("-fno-omit-frame-pointer".to_owned());
         }
@@ -398,6 +446,18 @@ fn apply_size_opt_attrs(ll_src: &str, attr: &str) -> String {
 /// Compile in-memory LLVM IR text directly to a relocatable object file `obj` via bundled `opt`/`llc`,
 /// writing atomically through a temporary file next to `obj`.
 pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
+    compile_ll_str_with_bc_to_obj(ll_src, None, obj, flags)
+}
+
+/// Compile in-memory LLVM IR text, optionally linked with companion LLVM bitcode `extra_bc` via
+/// bundled `llvm-link` (so `@[extern c inline]` shims inline directly into their callers), to a
+/// relocatable object file `obj` via bundled `opt`/`llc`.
+pub fn compile_ll_str_with_bc_to_obj(
+    ll_src: &str,
+    extra_bc: Option<&Path>,
+    obj: &Path,
+    flags: &ExeCompileFlags,
+) -> Result<(), String> {
     let bin = crate::tools();
     if let Some(parent) = obj.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -409,7 +469,25 @@ pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path, flags: &ExeCompileFlags) 
     } else {
         std::fs::write(&ll, ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
     }
-    compile_ll_to_o(&bin, &ll, obj, flags)
+    let linked = if let Some(shim_bc) = extra_bc {
+        let linked_bc = ll.with_extension("linked.bc");
+        let link_res = crate::run(
+            Command::new(bin.join("llvm-link"))
+                .arg(&ll)
+                .arg(shim_bc)
+                .arg("-o")
+                .arg(&linked_bc),
+        );
+        let _ = std::fs::remove_file(&ll);
+        if let Err(e) = link_res {
+            let _ = std::fs::remove_file(&linked_bc);
+            return Err(e);
+        }
+        linked_bc
+    } else {
+        ll
+    };
+    compile_ll_to_o(&bin, &linked, obj, flags)
 }
 
 fn compile_ll_to_o(bin: &Path, ll: &Path, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
@@ -618,9 +696,35 @@ mod tests {
         ]);
         assert_eq!(f.opt_level.as_deref(), Some("-O1"));
         assert!(f.debug);
+        assert!(f.unapplied_flags.is_empty(), "{:?}", f.unapplied_flags);
         assert!(f.opt_args().iter().any(|a| a == "-O1"));
         assert!(f.llc_args().iter().any(|a| a == "-O1"));
         assert!(f.llc_args().iter().any(|a| a == "-frame-pointer=all"));
+
+        let f_warn = ExeCompileFlags::from_leanc_args([
+            "-Wall",
+            "-fsanitize=address",
+            "-fprofile-instr-generate",
+            "-fcoverage-mapping",
+            "-ffast-math",
+            "-fstack-protector-strong",
+            "-pg",
+            "-fsanitize=address",
+            "-fbracket-depth=512",
+            "-mstackrealign",
+            "-DNDEBUG",
+        ]);
+        assert_eq!(
+            f_warn.unapplied_flags,
+            vec![
+                "-fsanitize=address",
+                "-fprofile-instr-generate",
+                "-fcoverage-mapping",
+                "-ffast-math",
+                "-fstack-protector-strong",
+                "-pg",
+            ]
+        );
 
         let f_os = ExeCompileFlags::from_leanc_args(["-Os", "-g", "-g0", "-DFOO=1", "-I", "/tmp/inc"]);
         assert_eq!(f_os.opt_level.as_deref(), Some("-Os"));

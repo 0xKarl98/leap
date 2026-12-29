@@ -440,10 +440,6 @@ struct ObjectMeta {
     inputs_hash: Hash,
     o_stamp: FileStamp,
     refused: Option<String>,
-    #[serde(default)]
-    has_shim: bool,
-    #[serde(default)]
-    shim_stamp: Option<FileStamp>,
 }
 
 enum ProgramReady {
@@ -597,19 +593,6 @@ fn module_rel_path_with_ext(name: &str, ext: &str) -> PathBuf {
 }
 
 /// On Linux, all Lean modules for native executables compile via the direct
-/// `Lean.IR -> LLVM IR -> .o` route without emitting C during elaboration.
-/// External native targets (`extern_lib`, `moreLinkObjs`, `moreLinkLibs`, `pkg_bootstrap`)
-/// receive the prebuilt direct-LLVM `.o` files via `LakeOptions.executable`.
-#[cfg(target_os = "linux")]
-fn root_can_use_direct_llvm(
-    _plan: &Plan,
-    _exes: &[&Exe],
-    _root: &str,
-    _needed: &rustc_hash::FxHashSet<&str>,
-) -> bool {
-    true
-}
-
 /// Hash the transitive world state visible to `module_name` from `direct`. Every direct import
 /// must either already appear in `mod_world_hash` (in topological order) or belong to the base
 /// toolchain set (`base_modules`, covered by `base_key`); an unknown or out-of-order import fails
@@ -642,11 +625,6 @@ fn compute_import_world_hash(
         }
     }
     Ok(ih.finalize().into())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn root_can_use_direct_llvm(_plan: &Plan, _exes: &[&Exe], _root: &str, _needed: &rustc_hash::FxHashSet<&str>) -> bool {
-    false
 }
 
 fn toolchain_cc(kit: &Path) -> (PathBuf, bool) {
@@ -869,7 +847,9 @@ impl Programs {
                 this.refused.insert(root, "no current native build plan".into());
                 continue;
             }
-            let is_llvm = root_can_use_direct_llvm(plan, exes, &root, &needed);
+            // On Linux, all executables compile Lean modules via the direct LLVM route without
+            // emitting C during elaboration.
+            let is_llvm = cfg!(target_os = "linux");
             if !is_llvm && !cached_deps.is_empty() {
                 let mut missing: Vec<&str> = Vec::new();
                 let mut postponed: Option<&str> = None;
@@ -1382,8 +1362,6 @@ impl Programs {
                                 inputs_hash: *o_inputs_hash,
                                 o_stamp,
                                 refused: refused.clone(),
-                                has_shim: false,
-                                shim_stamp: None,
                             })
                         {
                             let _ = super::write_atomic(meta_path, &meta_bytes);
@@ -1583,6 +1561,26 @@ impl Programs {
                     .map(String::as_str),
             ));
         }
+        if !check {
+            let mut unapplied: Vec<&str> = Vec::new();
+            for flags in &mod_flags {
+                for flag in &flags.unapplied_flags {
+                    if !unapplied.contains(&flag.as_str()) {
+                        unapplied.push(flag.as_str());
+                    }
+                }
+            }
+            if !unapplied.is_empty() {
+                log_warn(
+                    cfg,
+                    &format!(
+                        "warning: {}: ignoring unapplied C compiler flag(s) for Lean modules: {}",
+                        exe.root,
+                        unapplied.join(" ")
+                    ),
+                );
+            }
+        }
 
         let mut user_link_args = Vec::with_capacity(
             link.exe_only_link_args.len() + link.weak_link_args.len() + link.link_args.len(),
@@ -1691,19 +1689,16 @@ impl Programs {
             art_hash: Hash,
             art_path: PathBuf,
             o_path: PathBuf,
-            shim_path: PathBuf,
             meta_path: PathBuf,
             world_path: PathBuf,
             flags: lean_native::exe_build::ExeCompileFlags,
             o_inputs_hash: Hash,
             cached_refused: Option<Option<String>>,
-            has_shim: bool,
         }
 
         let mut tasks: Vec<LlvmTask<'_>> = Vec::with_capacity(mod_artifacts.len());
         for ((name, art_hash, art_path), flags) in mod_artifacts.into_iter().zip(mod_flags) {
             let o_path = module_llvm_o_path(&ir_dir, &obj_dir, &exe.root, name);
-            let shim_path = o_path.with_extension("shim.o");
             let meta_path = o_path.with_extension("o.meta");
             let world_path = o_path.with_extension("o.world");
             tasks.push(LlvmTask {
@@ -1712,13 +1707,11 @@ impl Programs {
                 art_hash,
                 art_path,
                 o_path,
-                shim_path,
                 meta_path,
                 world_path,
                 flags,
                 o_inputs_hash: [0; 32],
                 cached_refused: None,
-                has_shim: false,
             });
         }
 
@@ -1816,11 +1809,8 @@ impl Programs {
                 && let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&bytes)
                 && meta.inputs_hash == t.o_inputs_hash
                 && file_stamp(&t.o_path) == Some(meta.o_stamp)
-                && (!meta.has_shim
-                    || (meta.shim_stamp.is_some() && file_stamp(&t.shim_path) == meta.shim_stamp))
             {
                 t.cached_refused = Some(meta.refused);
-                t.has_shim = meta.has_shim;
             } else {
                 dirty_indices.push(idx);
             }
@@ -1866,7 +1856,7 @@ impl Programs {
             }
 
             enum LlvmOutcome {
-                Ok(bool),
+                Ok,
                 Refused(String),
                 Failed(String),
             }
@@ -1895,7 +1885,7 @@ impl Programs {
                                 continue;
                             }
                             let o_tmp = t.o_path.with_extension(format!("o.tmp.{}", leap_sys::fs::unique_name()));
-                            let (ir_refs, inline_c_shims) = match llvm::compile_module_from_artifact(
+                            let ir_refs = match llvm::compile_module_from_artifact(
                                 &t.art_path,
                                 &t.art_hash,
                                 t.name,
@@ -1904,11 +1894,50 @@ impl Programs {
                                 world_ref,
                                 &t.flags,
                                 &o_tmp,
+                                |c_src, shim_bc| {
+                                    let shim_c = shim_bc.with_extension("c");
+                                    std::fs::write(&shim_c, c_src)
+                                        .map_err(|e| format!("writing {}: {e}", shim_c.display()))?;
+                                    let shim_cc = kit.join("bin/clang");
+                                    let kit_str = kit.to_string_lossy();
+                                    let mut shim_cmd = Command::new(&shim_cc);
+                                    shim_cmd
+                                        .current_dir(ws_dir)
+                                        .arg("-I")
+                                        .arg(kit.join("include"))
+                                        .args(split_flags(lean_rt::prims::sys::LEANC_EXTRA_FLAGS))
+                                        .arg("-Wno-unused-command-line-argument")
+                                        .arg("-Wno-unused-parameter")
+                                        .args(
+                                            split_flags(lean_rt::prims::sys::LEANC_INTERNAL_FLAGS)
+                                                .map(|tok| tok.replace("ROOT", &kit_str)),
+                                        )
+                                        .args(t.flags.shim_clang_args())
+                                        .arg("-DLEAN_EXPORTING")
+                                        .arg("-x")
+                                        .arg("c")
+                                        .arg("-emit-llvm")
+                                        .arg("-c")
+                                        .arg("-o")
+                                        .arg(shim_bc)
+                                        .arg(&shim_c);
+                                    let out = shim_cmd.output();
+                                    let _ = std::fs::remove_file(&shim_c);
+                                    match out {
+                                        Ok(o) if o.status.success() => Ok(()),
+                                        Ok(o) => {
+                                            let diag = format!(
+                                                "{}{}",
+                                                String::from_utf8_lossy(&o.stdout),
+                                                String::from_utf8_lossy(&o.stderr)
+                                            );
+                                            Err(format!("compiling inline C shim: {}", diag.trim()))
+                                        }
+                                        Err(e) => Err(format!("running {}: {e}", shim_cc.display())),
+                                    }
+                                },
                             ) {
-                                Ok(llvm::CompileArtifact::Compiled {
-                                    ir_refs,
-                                    inline_c_shims,
-                                }) => (ir_refs, inline_c_shims),
+                                Ok(llvm::CompileArtifact::Compiled(ir_refs)) => ir_refs,
                                 Ok(llvm::CompileArtifact::Refused(reason)) => {
                                     let _ = std::fs::remove_file(&o_tmp);
                                     local.push((pos, LlvmOutcome::Refused(reason)));
@@ -1933,99 +1962,6 @@ impl Programs {
                                     }
                                 };
                             }
-                            let has_shim = !inline_c_shims.is_empty();
-                            let shim_stamp = if has_shim {
-                                let shim_c = t
-                                    .shim_path
-                                    .with_extension(format!("c.tmp.{}", leap_sys::fs::unique_name()));
-                                let shim_tmp = t
-                                    .shim_path
-                                    .with_extension(format!("o.tmp.{}", leap_sys::fs::unique_name()));
-                                let c_src = llvm::render_inline_c_shims_source(&inline_c_shims);
-                                if let Err(e) = std::fs::write(&shim_c, &c_src) {
-                                    let _ = std::fs::remove_file(&o_tmp);
-                                    local.push((pos, LlvmOutcome::Failed(format!("writing {}: {e}", shim_c.display()))));
-                                    continue;
-                                }
-                                let shim_cc = kit.join("bin/clang");
-                                let kit_str = kit.to_string_lossy();
-                                let mut shim_cmd = Command::new(&shim_cc);
-                                shim_cmd
-                                    .current_dir(ws_dir)
-                                    .arg("-I")
-                                    .arg(kit.join("include"))
-                                    .args(split_flags(lean_rt::prims::sys::LEANC_EXTRA_FLAGS))
-                                    .arg("-Wno-unused-command-line-argument")
-                                    .arg("-Wno-unused-parameter")
-                                    .args(
-                                        split_flags(lean_rt::prims::sys::LEANC_INTERNAL_FLAGS)
-                                            .map(|tok| tok.replace("ROOT", &kit_str)),
-                                    )
-                                    .args(t.flags.shim_clang_args())
-                                    .arg("-DLEAN_EXPORTING")
-                                    .arg("-x")
-                                    .arg("c")
-                                    .arg("-c")
-                                    .arg("-o")
-                                    .arg(&shim_tmp)
-                                    .arg(&shim_c);
-                                let out = shim_cmd.output();
-                                let _ = std::fs::remove_file(&shim_c);
-                                match out {
-                                    Ok(o) if o.status.success() => {}
-                                    Ok(o) => {
-                                        let _ = std::fs::remove_file(&o_tmp);
-                                        let _ = std::fs::remove_file(&shim_tmp);
-                                        let diag = format!(
-                                            "{}{}",
-                                            String::from_utf8_lossy(&o.stdout),
-                                            String::from_utf8_lossy(&o.stderr)
-                                        );
-                                        local.push((
-                                            pos,
-                                            LlvmOutcome::Failed(format!(
-                                                "compiling inline C shim for {}: {}",
-                                                t.name,
-                                                diag.trim()
-                                            )),
-                                        ));
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        let _ = std::fs::remove_file(&o_tmp);
-                                        let _ = std::fs::remove_file(&shim_tmp);
-                                        local.push((
-                                            pos,
-                                            LlvmOutcome::Failed(format!("running {}: {e}", shim_cc.display())),
-                                        ));
-                                        continue;
-                                    }
-                                }
-                                if refused.is_none() {
-                                    refused = match inspect_object_file(kit, &shim_tmp, symbols) {
-                                        Ok(r) => r,
-                                        Err(e) => {
-                                            let _ = std::fs::remove_file(&o_tmp);
-                                            let _ = std::fs::remove_file(&shim_tmp);
-                                            local.push((pos, LlvmOutcome::Failed(e)));
-                                            continue;
-                                        }
-                                    };
-                                }
-                                if let Err(e) = std::fs::rename(&shim_tmp, &t.shim_path) {
-                                    let _ = std::fs::remove_file(&o_tmp);
-                                    let _ = std::fs::remove_file(&shim_tmp);
-                                    local.push((
-                                        pos,
-                                        LlvmOutcome::Failed(format!("writing {}: {e}", t.shim_path.display())),
-                                    ));
-                                    continue;
-                                }
-                                file_stamp(&t.shim_path)
-                            } else {
-                                let _ = std::fs::remove_file(&t.shim_path);
-                                None
-                            };
                             if let Err(e) = std::fs::rename(&o_tmp, &t.o_path) {
                                 let _ = std::fs::remove_file(&o_tmp);
                                 local.push((pos, LlvmOutcome::Failed(format!("writing {}: {e}", t.o_path.display()))));
@@ -2036,8 +1972,6 @@ impl Programs {
                                     inputs_hash: t.o_inputs_hash,
                                     o_stamp,
                                     refused: refused.clone(),
-                                    has_shim,
-                                    shim_stamp,
                                 })
                             {
                                 let _ = super::write_atomic(&t.meta_path, &meta_bytes);
@@ -2046,7 +1980,7 @@ impl Programs {
                                 pos,
                                 match refused.filter(|_| t.is_checked) {
                                     Some(reason) => LlvmOutcome::Refused(reason),
-                                    None => LlvmOutcome::Ok(has_shim),
+                                    None => LlvmOutcome::Ok,
                                 },
                             ));
                         }
@@ -2062,9 +1996,9 @@ impl Programs {
                 ordered
             });
 
-            for (pos, outcome) in outcomes.into_iter().enumerate() {
+            for outcome in outcomes {
                 match outcome.expect("llvm outcome present") {
-                    LlvmOutcome::Ok(has_shim) => tasks[dirty_indices[pos]].has_shim = has_shim,
+                    LlvmOutcome::Ok => {}
                     LlvmOutcome::Refused(reason) => return Err(reason),
                     LlvmOutcome::Failed(msg) => fail(&format!("building {}: {msg}", file.display())),
                 }
@@ -2074,11 +2008,6 @@ impl Programs {
 
         if needs_lake {
             let req_objects: Vec<(&str, &Path)> = tasks.iter().map(|t| (t.name, t.o_path.as_path())).collect();
-            let extra_objects: Vec<(&str, &Path)> = tasks
-                .iter()
-                .filter(|t| t.has_shim)
-                .map(|t| (t.name, t.shim_path.as_path()))
-                .collect();
             let req_checked: Vec<&str> = tasks
                 .iter()
                 .filter_map(|t| t.is_checked.then_some(t.name))
@@ -2093,7 +2022,6 @@ impl Programs {
                 "dir": dir,
                 "sources": [],
                 "objects": req_objects,
-                "extraObjects": extra_objects,
                 "checked": req_checked,
                 "jobs": jobs,
                 "checkOnly": check,
@@ -2143,13 +2071,7 @@ impl Programs {
             }
         }
 
-        let mut object_paths: Vec<&Path> = Vec::with_capacity(tasks.len());
-        for t in &tasks {
-            object_paths.push(t.o_path.as_path());
-            if t.has_shim {
-                object_paths.push(t.shim_path.as_path());
-            }
-        }
+        let object_paths: Vec<&Path> = tasks.iter().map(|t| t.o_path.as_path()).collect();
         self.link_direct_program(
             ws,
             kit,
@@ -2242,7 +2164,7 @@ impl Programs {
             .filter_map(|(n, _, _)| checked.contains(*n).then_some(*n))
             .collect();
         let mut request = serde_json::json!({"root":exe.root,"file":file,"dir":dir,"sources":req_files,
-            "objects":[],"extraObjects":[],"checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
+            "objects":[],"checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
         if let Some(sdk_lib) = sdk_lib {
             request["sdkLibDir"] = serde_json::json!(sdk_lib);
         }
@@ -2663,89 +2585,5 @@ mod tests {
         let err = compute_import_world_hash(&base_key, "Main", &[imp("OutOfOrder")], &mod_hashes, &base_modules)
             .expect_err("unknown or out-of-order import must fail");
         assert!(err.contains("OutOfOrder"), "unexpected error: {err}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn root_can_use_direct_llvm_checks_flags_and_ndebug() {
-        let mk_plan_and_exe = |leanc_args: &[&str]| {
-            let spec = NativeCompileSpec {
-                weak_leanc_args: Vec::new(),
-                leanc_args: leanc_args.iter().map(|s| (*s).to_owned()).collect(),
-                backend_llvm: false,
-                custom_native_facet: None,
-                has_link_inputs: false,
-                pkg_bootstrap: false,
-            };
-            let exe = Exe {
-                root: "Main".into(),
-                file: PathBuf::from(".lake/build/bin/app"),
-                link: Some(ExeLinkSpec {
-                    support_interpreter: false,
-                    shared_lean: false,
-                    exe_only_link_args: Vec::new(),
-                    weak_link_args: Vec::new(),
-                    link_args: Vec::new(),
-                    has_extern_libs: false,
-                    root_native: spec.clone(),
-                }),
-            };
-            let plan = Plan {
-                package_of: Default::default(),
-                root: Some("app".into()),
-                targets: Vec::new(),
-                modules: vec![crate::build::plan::Module {
-                    name: "Main".into(),
-                    file: PathBuf::from("Main.lean"),
-                    package: Some("app".into()),
-                    module: false,
-                    imports: Vec::new(),
-                    settings: serde_json::value::RawValue::from_string("[]".into()).unwrap(),
-                    precompile: false,
-                    warnings: Vec::new(),
-                    olean: None,
-                    lean_args: Vec::new(),
-                    weak_lean_args: Vec::new(),
-                    server_options: None,
-                    skip_stock_olean: false,
-                    olean_as_is: None,
-                    untraced_olean: false,
-                    cli_defines: Vec::new(),
-                    raw_lean: false,
-                    by_src_owner: false,
-                    plugins: Vec::new(),
-                    native: Some(spec),
-                }],
-                env: Vec::new(),
-                natives: Vec::new(),
-                leap_only: false,
-                olean_only: false,
-                custom_targets: Vec::new(),
-                elab_only_targets: Vec::new(),
-                native_files: None,
-                root_lean_options: None,
-                root_lean_args: Vec::new(),
-                more_global_server_args: Vec::new(),
-                root_server_options: None,
-                git_checkouts: Vec::new(),
-                lean_version: "4.37.0".into(),
-                workspace: Default::default(),
-                source_hash: None,
-            };
-            (plan, exe)
-        };
-        let needed: rustc_hash::FxHashSet<&str> = ["Main"].into_iter().collect();
-
-        let (p, e) = mk_plan_and_exe(&["-O3", "-DNDEBUG"]);
-        assert!(root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
-
-        let (p, e) = mk_plan_and_exe(&["-O2", "-DNDEBUG"]);
-        assert!(root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
-
-        let (p, e) = mk_plan_and_exe(&["-O1", "-march=native", "-g"]);
-        assert!(root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
-
-        let (p, e) = mk_plan_and_exe(&["-fbracket-depth=512"]);
-        assert!(root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
     }
 }

@@ -10,8 +10,8 @@ use crate::artifact::{Artifact, DirectImport, Hash, Section, hex};
 use crate::build::const_section::ConstSection;
 use crate::build::deps::SetManifest;
 use crate::expr::E;
-use lean_native::exe::{EmittedExeModule, InlineCShim, emit_exe_module_with_refs, render_inline_c_shims};
-use lean_native::exe_build::{ExeCompileFlags, compile_ll_str_to_obj};
+use lean_native::exe::{EmittedExeModule, emit_exe_module_with_refs, render_inline_c_shims};
+use lean_native::exe_build::{ExeCompileFlags, compile_ll_str_with_bc_to_obj};
 use lean_native::exe_meta::{
     ExeImport, ExeModuleInfo, ExeName, ExeWorld, FlatBaseWorld, InitEntry, ModuleWorldDelta,
     extract_ir_decls_from_entries, extract_world_delta, has_postponed_compile_entries,
@@ -252,21 +252,15 @@ pub(super) fn load_or_extract_module_delta(
 }
 
 pub(super) enum CompileArtifact {
-    Compiled {
-        ir_refs: Vec<String>,
-        inline_c_shims: Vec<InlineCShim>,
-    },
+    Compiled(Vec<String>),
     Refused(String),
 }
 
-pub(super) fn render_inline_c_shims_source(shims: &[InlineCShim]) -> String {
-    render_inline_c_shims(shims)
-}
-
-/// Emit LLVM IR from a checked `.oleap` artifact, compile it to relocatable object `o_tmp`, and
-/// return the external IR symbol names (`world.c_name`) referenced by the module (or a launcher
-/// refusal if a non-`module` file left declarations deferred under `compiler.postponeCompile`),
-/// along with any `@[extern c inline "..."]` shims that require a companion C helper object.
+/// Emit LLVM IR from a checked `.oleap` artifact, link any `@[extern c inline "..."]` shims via
+/// `compile_shim_bc` + `llvm-link` so `opt` inlines them into their callers, compile to relocatable
+/// object `o_tmp`, and return the external IR symbol names (`world.c_name`) referenced by the module
+/// (or a launcher refusal if a non-`module` file left declarations deferred under
+/// `compiler.postponeCompile`).
 pub(super) fn compile_module_from_artifact(
     artifact_path: &Path,
     hash: &Hash,
@@ -276,6 +270,7 @@ pub(super) fn compile_module_from_artifact(
     world: &ExeWorld,
     flags: &ExeCompileFlags,
     o_tmp: &Path,
+    compile_shim_bc: impl Fn(&str, &Path) -> Result<(), String>,
 ) -> Result<CompileArtifact, String> {
     let artifact = Artifact::map(artifact_path, hash)?;
     let is_module = read_is_module(&artifact);
@@ -425,9 +420,18 @@ pub(super) fn compile_module_from_artifact(
         ir_refs,
         inline_c_shims,
     } = emit_exe_module_with_refs(&info, world, flags.debug);
-    compile_ll_str_to_obj(&ll_ir, o_tmp, flags)?;
-    Ok(CompileArtifact::Compiled {
-        ir_refs,
-        inline_c_shims,
-    })
+    if inline_c_shims.is_empty() {
+        compile_ll_str_with_bc_to_obj(&ll_ir, None, o_tmp, flags)?;
+    } else {
+        let shim_bc = o_tmp.with_file_name(format!(
+            "{module_name}.llvm.shim.bc.tmp.{}",
+            leap_sys::fs::unique_name()
+        ));
+        let c_src = render_inline_c_shims(&inline_c_shims);
+        let res = compile_shim_bc(&c_src, &shim_bc)
+            .and_then(|()| compile_ll_str_with_bc_to_obj(&ll_ir, Some(&shim_bc), o_tmp, flags));
+        let _ = std::fs::remove_file(&shim_bc);
+        res?;
+    }
+    Ok(CompileArtifact::Compiled(ir_refs))
 }

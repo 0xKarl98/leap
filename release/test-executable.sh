@@ -730,6 +730,7 @@ LEAN
   test "$("$file")" = "warn-ok 34 1 0"
   if [ "$(uname -s)" = Linux ]; then
     test ! -e .lake/leap/executables/sources
+    ! grep -F 'ignoring unapplied C compiler flag' warn.log
     readelf -S "$file" | grep -q '\.debug_info'
     kit=$(dirname "$(echo "$HOME"/.cache/leap/executable-kits/*/abi.tsv)")
     cat >"$work/cc_wrapper.sh" <<WRAP
@@ -759,6 +760,12 @@ WRAP
     if launcher; then echo 'expected native code for -O0' >&2; exit 1; fi
     test "$("$file")" = "warn-ok 34 1 0"
     test ! -e .lake/leap/executables/sources
+    # Unapplied code-changing flags warn once per target instead of being silently ignored.
+    sed -i 's/"-O0"/"-O0", "-ffast-math"/' lakefile.toml
+    build warn_exe >unapplied.log 2>&1 || { cat unapplied.log; exit 1; }
+    grep -F 'warning: Main: ignoring unapplied C compiler flag(s) for Lean modules: -ffast-math' unapplied.log
+    if launcher; then echo 'expected native code with unapplied-flag warning' >&2; exit 1; fi
+    test "$("$file")" = "warn-ok 34 1 0"
   else
     grep -F 'Wleap-test-unknown-warning' warn.log
   fi

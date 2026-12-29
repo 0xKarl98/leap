@@ -103,11 +103,11 @@ ls "$root/bin/native/"*.so > /dev/null
 host_sysroot=$(cd "$repo/leap" && rustc --print sysroot)
 tools=lib/rustlib/$arch-unknown-linux-gnu/bin
 mkdir -p "$root/sysroot/$tools"
-cp "$host_sysroot/$tools/opt" "$host_sysroot/$tools/llc" "$host_sysroot/$tools/rust-lld" "$root/sysroot/$tools/"
+cp "$host_sysroot/$tools/opt" "$host_sysroot/$tools/llc" "$host_sysroot/$tools/llvm-link" "$host_sysroot/$tools/rust-lld" "$root/sysroot/$tools/"
 # Each tool finds libLLVM through its RUNPATH, relative to itself: copy what they resolve to at the same places.
 # Several RUNPATHs can name identical bytes. GNU tar preserves hard links within the archive.
 libraries=()
-for tool in opt llc rust-lld; do
+for tool in opt llc llvm-link rust-lld; do
   resolved=$(ldd "$host_sysroot/$tools/$tool" | awk '/libLLVM/ {print $3}')
   while read -r lib; do
     [ -n "$lib" ] || continue
@@ -125,7 +125,7 @@ for tool in opt llc rust-lld; do
     libraries+=("$dest")
   done <<< "$resolved"
 done
-for tool in opt llc rust-lld; do
+for tool in opt llc llvm-link rust-lld; do
   tool_libs=$(ldd "$root/sysroot/$tools/$tool")
   ! grep -q 'not found' <<< "$tool_libs" || { echo "release/build.sh: $tool misses a library" >&2; exit 1; }
 done

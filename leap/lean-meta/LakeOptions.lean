@@ -809,7 +809,6 @@ private structure ExecutableBuild where
   dir : System.FilePath
   sources : Array (String × System.FilePath) := #[]
   objects : Array (String × System.FilePath) := #[]
-  extraObjects : Array (String × System.FilePath) := #[]
   checked : Array String
   jobs : Nat
   checkOnly : Bool
@@ -876,14 +875,8 @@ private def buildExecutable (kit : System.FilePath) (cfg : ExecutableBuild)
     let infoJob ← exe.root.linkInfoNoExport.fetch
     infoJob.mapM fun info => do
       let args := exe.exeOnlyLinkArgs ++ info.args
-      let checked := Std.HashSet.ofArray cfg.checked
-      let extraPaths := cfg.extraObjects.map (·.2)
-      let objs := info.objs ++ extraPaths
-      let mut skip ← uncheckedObjs.get
-      for (modName, extra) in cfg.extraObjects do
-        unless checked.contains modName do
-          skip := skip.insert extra
-      let checkedObjs := objs.filter (!skip.contains ·)
+      let skip ← uncheckedObjs.get
+      let checkedObjs := info.objs.filter (!skip.contains ·)
       let inputs := cfg.dir / "inputs.json"
       let libs ← mkLinkOrder info.libs
       IO.FS.writeFile inputs (Json.mkObj [
@@ -894,16 +887,15 @@ private def buildExecutable (kit : System.FilePath) (cfg : ExecutableBuild)
       unless result.stdout.isEmpty do
         if cfg.checkOnly then error "native inputs refused"
         return Json.mkObj [("reason", toJson result.stdout.trimAscii.toString)]
-      -- Trace extra shim objects and raw object arguments so replacing any invalidates the exe.
-      for extra in extraPaths do
-        addTrace (← computeTrace extra)
+      -- Lake traces a raw object argument as a string. Trace its contents
+      -- too, so replacing that object invalidates a native executable.
       for arg in args do
         let path := System.FilePath.mk arg
         if !arg.startsWith "-" && (← path.pathExists) && !(← path.isDir) then
           addTrace (← computeTrace path)
       addPureTrace exe.exeOnlyLinkArgs "LeanExe.exeOnlyLinkArgs"
       addPureTrace cfg.checked "Leap.checkedModules"
-      let file ← buildLeanExeSync (cfg.dir / "program") objs info.libs args exe.sharedLean
+      let file ← buildLeanExeSync (cfg.dir / "program") info.objs info.libs args exe.sharedLean
       return Json.mkObj [("program", toJson file)]
 
 unsafe def executable (ws : Workspace) (kit input out : System.FilePath) : IO Unit := do
