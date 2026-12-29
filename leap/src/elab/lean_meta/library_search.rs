@@ -418,6 +418,13 @@ impl BucketStore {
     }
 }
 
+/// Root-bucket cache key for `LEAP_VERIFY_LS_INDEX` whole-bucket trees.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum VerifyRootKey {
+    Eq,
+    Const(Name, u32),
+}
+
 /// Stage 1 + Stage 2 imported search index shared by `LibrarySearch` and `Rewrites`.
 struct SearchIndex {
     header: Obj<lean::EnvironmentHeader>,
@@ -425,6 +432,7 @@ struct SearchIndex {
     mod_meta: Vec<ModOrderMeta>,
     buckets: BucketStore,
     matches: Matches,
+    verify_trees: FxHashMap<VerifyRootKey, Obj<ImportTree>>,
     context: Option<ImportContext>,
 }
 
@@ -436,6 +444,7 @@ impl SearchIndex {
             mod_meta: Vec::with_capacity(module_data_len),
             buckets: BucketStore::default(),
             matches: Matches::default(),
+            verify_trees: FxHashMap::default(),
             context: None,
         }
     }
@@ -4055,39 +4064,50 @@ fn verify_query_against_whole_bucket<C: Core>(
     cctx: Ref<'_, lean::CoreContext>,
     cstate: Ref<'_, StRef<lean::CoreState>>,
 ) -> R<()> {
-    let Some(mut whole_entries) = collect_whole_root_bucket_entries(&index_ref(rt, kind).buckets, query_key) else {
-        return Ok(());
+    let verify_key = match query_key {
+        QueryKey::Eq { .. } => VerifyRootKey::Eq,
+        QueryKey::ConstSub { c, nargs, .. } => VerifyRootKey::Const(c, nargs),
+        _ => return Ok(()),
     };
-    if kind == SearchKind::LibrarySearch {
-        whole_entries.extend(collect_entries_for_star_lemmas(&index_ref(rt, kind).buckets));
-    }
-    sort_entries(rt, kind, &mut whole_entries, |&e| e);
-    whole_entries.dedup();
-
     let tmp_mstate: Obj<StRef<lean::MetaState>> = rt.new_ref(mstate.get(rt).to_owned());
     let tmp_cstate: Obj<StRef<lean::CoreState>> = rt.new_ref(cstate.get(rt).to_owned());
-    let whole_res: R<Result<Obj<MatchBuckets>, Obj<Any>>> = (|| {
-        let (tree, _failures) = super::env::import_work(rt, |rt| {
-            populate(rt, kind, &whole_entries, header, act, None)
-        })?;
-        let tree = tree.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?;
-        let tree = match kind {
-            SearchKind::LibrarySearch => {
-                let extracted = calls::lazy_discr_extract_keys(
-                    rt, Erased, tree, dropped_keys, mctx, tmp_mstate.borrow(), cctx, tmp_cstate.borrow(), Erased,
-                )?;
-                match extracted.into_result() {
-                    Ok(pair) => pair.borrow().snd().to_owned(),
-                    Err(exc) => return Ok(Err(exc)),
-                }
+    let cached_tree = index_ref(rt, kind).verify_trees.get(&verify_key).cloned();
+    let whole_res: R<Result<(Obj<MatchBuckets>, Obj<ImportTree>), Obj<Any>>> = (|| {
+        let mut prev_whole = cached_tree.clone();
+        let tree = if let Some(t) = cached_tree {
+            t.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?
+        } else {
+            let Some(mut whole_entries) = collect_whole_root_bucket_entries(&index_ref(rt, kind).buckets, query_key) else {
+                unreachable!()
+            };
+            if kind == SearchKind::LibrarySearch {
+                whole_entries.extend(collect_entries_for_star_lemmas(&index_ref(rt, kind).buckets));
             }
-            SearchKind::Rewrites => {
-                let dropped = calls::lazy_discr_drop_keys(
-                    rt, Erased, tree, dropped_keys.to_owned(), mctx, tmp_mstate.borrow(), cctx, tmp_cstate.borrow(), Erased,
-                )?;
-                match dropped.into_result() {
-                    Ok(t) => t,
-                    Err(exc) => return Ok(Err(exc)),
+            sort_entries(rt, kind, &mut whole_entries, |&e| e);
+            whole_entries.dedup();
+            let (tree, _failures) = super::env::import_work(rt, |rt| {
+                populate(rt, kind, &whole_entries, header, act, None)
+            })?;
+            prev_whole = Some(tree.clone());
+            let tree = tree.erase().downcast::<lean::LazyDiscrTree<Any>>().map_err(Trap)?;
+            match kind {
+                SearchKind::LibrarySearch => {
+                    let extracted = calls::lazy_discr_extract_keys(
+                        rt, Erased, tree, dropped_keys, mctx, tmp_mstate.borrow(), cctx, tmp_cstate.borrow(), Erased,
+                    )?;
+                    match extracted.into_result() {
+                        Ok(pair) => pair.borrow().snd().to_owned(),
+                        Err(exc) => return Ok(Err(exc)),
+                    }
+                }
+                SearchKind::Rewrites => {
+                    let dropped = calls::lazy_discr_drop_keys(
+                        rt, Erased, tree, dropped_keys.to_owned(), mctx, tmp_mstate.borrow(), cctx, tmp_cstate.borrow(), Erased,
+                    )?;
+                    match dropped.into_result() {
+                        Ok(t) => t,
+                        Err(exc) => return Ok(Err(exc)),
+                    }
                 }
             }
         };
@@ -4095,19 +4115,33 @@ fn verify_query_against_whole_bucket<C: Core>(
             rt, Erased, tree, ty, mctx, tmp_mstate.borrow(), cctx, tmp_cstate.borrow(), Erased,
         )?;
         match out.into_result() {
-            Ok(pair) => Ok(Ok(pair.borrow().fst().to_owned())),
+            Ok(pair) => {
+                let buckets = pair.borrow().fst().to_owned();
+                let new_tree_ref = pair.borrow().snd();
+                let new_tree = if prev_whole.as_ref().is_some_and(|p| p.borrow().erase().same(new_tree_ref.erase())) {
+                    prev_whole.unwrap()
+                } else {
+                    let prev = prev_whole.as_ref().map_or_else(|| Ref::scalar(0), |p| p.borrow().erase());
+                    super::env::retain_updated_value(rt, new_tree_ref, prev)?
+                        .erase()
+                        .downcast::<ImportTree>()
+                        .map_err(Trap)?
+                };
+                Ok(Ok((buckets, new_tree)))
+            }
             Err(exc) => Ok(Err(exc)),
         }
     })();
 
-    let whole_buckets = match whole_res? {
-        Ok(b) => b,
+    let (whole_buckets, updated_whole_tree) = match whole_res? {
+        Ok(pair) => pair,
         Err(_) => {
             return Err(Trap(format!(
                 "LEAP_VERIFY_LS_INDEX: whole-root-bucket match threw exception on {kind:?} {query_key:?}"
             )));
         }
     };
+    index_mut(rt, kind).verify_trees.insert(verify_key, updated_whole_tree);
     let narrowed = canonical_match_entries(rt, kind, narrowed_buckets)?;
     let whole = canonical_match_entries(rt, kind, whole_buckets.borrow())?;
     if narrowed != whole {
