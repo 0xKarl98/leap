@@ -240,13 +240,13 @@ fn imports_of_two_declarations_of_a_name() {
     let out = run_fixture_command(&mut command);
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(1), "{text}");
+    let lines: std::collections::HashSet<&str> = text.lines().collect();
     for (a, b) in pairs() {
-        let refusal = format!("import S.{} failed, environment already contains 'X' from S.{}", b.0, a.0);
-        let module = format!("S/{}Then{}.lean", a.0, b.0);
-        assert_eq!(text.lines().any(|line| line.contains(&module) && line.contains(&refusal)), !(a.2 && b.2), "{module}:\n{text}");
-    }
-    for (a, b) in pairs().filter(|(a, b)| a.2 && b.2) {
-        assert!(!text.lines().any(|line| line.starts_with("error") && line.contains(&format!("{}Then{}", a.0, b.0))), "{text}");
+        let module = format!("S.{}Then{}", a.0, b.0);
+        let refusal = format!("error: {module}: import S.{} failed, environment already contains 'X' from S.{}", b.0, a.0);
+        let refused = !(a.2 && b.2);
+        assert_eq!(lines.contains(refusal.as_str()), refused, "{module}:\n{text}");
+        assert_eq!(lines.contains(format!("- {module}").as_str()), refused, "{module}:\n{text}");
     }
 }
 
