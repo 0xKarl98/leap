@@ -14000,13 +14000,6 @@ pub(super) fn note_extern_resolved<C: Core>(rt: &mut Rt<H<C>>, f: u32) {
     rt.host.exts.resolved_externs.insert(f);
 }
 
-/// Whether the current module's environment alone vouches for the declaration of the [`lean_rt::native::encode_name`]-encoded
-/// function name: one that resolved to an `extern` ([`Exts::resolved_externs`]).
-pub(super) fn is_resolved_extern_encoded<C: Core>(rt: &Rt<H<C>>, encoded: &[u8]) -> bool {
-    !rt.host.exts.resolved_externs.is_empty()
-        && rt.find_name_encoded(encoded).is_some_and(|f| rt.host.exts.resolved_externs.contains(&f))
-}
-
 /// Collect function IDs shared across colliding dependency image pairs (`rt.ir_dup_collisions`) and
 /// their owning dependency image indices so `enter_module` rebinds them per importer without touching
 /// single-owner dependency functions.

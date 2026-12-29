@@ -4596,7 +4596,7 @@ pub fn save_learned(dir: &std::path::Path, module: &str, misses: Vec<(u32, crate
     let region_bounds: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions()[..regions].iter().map(|r| (r.begin, r.size)).collect();
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..images], &region_bounds);
     let learned: Vec<_> = raw_learned.into_iter()
-        .filter(|(n, _, _)| !env::is_multi_owner_encoded(&meta.rt, n) && !env::is_resolved_extern_encoded(&meta.rt, n))
+        .filter(|(n, _, _)| !env::is_multi_owner_encoded(&meta.rt, n))
         .map(|(n, a, c)| (n, inherited_address(&ranges, a), c))
         .collect();
     let bytes = bincode::serialize(&(learned, slots, tables, misses)).expect("encode what a process learned");
