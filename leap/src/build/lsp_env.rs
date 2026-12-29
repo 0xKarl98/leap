@@ -214,6 +214,9 @@ pub(crate) struct LspSession {
     parser_entries: Vec<(Option<Name>, ParserEntry)>,
     registered_parser_decls: Vec<Name>,
     snapshots: Vec<CommandSnapshot>,
+    /// Snapshots an edit took back. Freeing the info trees of a long file takes longer than elaborating a short proof, so
+    /// each command after the edit frees a few of them once its own results are out.
+    discarded: Vec<CommandSnapshot>,
     header_key: ParsedHeaderKey,
     header_end: usize,
     last_text: String,
@@ -1532,6 +1535,7 @@ impl LspSession {
             parser_entries: Vec::new(),
             registered_parser_decls: Vec::new(),
             snapshots: vec![snap0],
+            discarded: Vec::new(),
             header_key,
             header_end,
             last_text: text.to_owned(),
@@ -1580,7 +1584,7 @@ impl LspSession {
             .map_or(keep, |first_unchecked| first_unchecked.saturating_sub(1));
         debug_assert!(self.snapshots[..=keep].iter().all(|s| s.kernel_checked));
         let dropped_cmds = self.snapshots.len() - 1 > keep;
-        self.snapshots.truncate(keep + 1);
+        self.discarded.extend(self.snapshots.drain(keep + 1..));
         self.cached_doc = None;
         let snap = &self.snapshots[keep];
 
@@ -1772,6 +1776,8 @@ impl LspSession {
         let log_startup = std::env::var_os("LEAP_LOG_STARTUP").is_some();
         let (mut t_elab_ns, mut t_kern_ns, mut t_snap_input_ns, mut t_save_snap_ns) = (0u128, 0u128, 0u128, 0u128);
         const MAX_PENDING_IMPORT_LINTS: usize = 16;
+        /// More than one, so that edits in quick succession can't pile snapshots up.
+        const DISCARDED_PER_COMMAND: usize = 4;
         struct PendingKernel {
             snap_idx: usize,
             cmd_start: usize,
@@ -2713,6 +2719,7 @@ impl LspSession {
             elaborated_commands += 1;
 
             service_coop!(cmd_raw_end);
+            self.discarded.truncate(self.discarded.len().saturating_sub(DISCARDED_PER_COMMAND));
 
             if terminal {
                 flush_import_lints!(true);
@@ -2740,6 +2747,7 @@ impl LspSession {
                 t_save_snap_ns / 1_000_000,
             );
         }
+        self.discarded.clear();
         self.last_text = new_text.to_owned();
         self.doc_complete = true;
         self.cached_doc = None;

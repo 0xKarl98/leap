@@ -12,6 +12,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
+- After an edit in the middle of a long file, the editor shows the result of the edited theorem sooner. In a Strata file of 9,800 lines, what every such edit cost besides the proof itself went from 0.67 s to 0.08 s (#1123).
 
 ## 4.37-0.17, 4.36-0.17
 

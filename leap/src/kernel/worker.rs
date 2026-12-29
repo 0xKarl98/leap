@@ -6137,7 +6137,15 @@ fn requests(
                     }
                 }
             }
-            Request::Retract(depth) => tentative.retract(kernel, depth as usize).map(|()| Vec::new()),
+            Request::Retract(depth) => {
+                // Undoing hundreds of layers takes longer than a short proof. The client needs only that it is done before its
+                // next request, which this loop reads after it. A failure ends the connection: nothing runs over a layer left behind.
+                cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
+                send(output, &endpoint.response(Ok(Vec::new()), None, false))?;
+                tentative.retract(kernel, depth as usize)?;
+                reset_request_terms(kernel, store.as_mut().unwrap());
+                continue;
+            }
             Request::KernelQuery(bytes, nlocals, op) => {
                 let mut cs = decode(&mut store, &bytes);
                 drop(bytes);
