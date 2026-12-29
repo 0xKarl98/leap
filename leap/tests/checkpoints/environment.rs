@@ -6800,6 +6800,7 @@ fn definitions_with_free_variables_are_refused() {
     for (name, source) in [
         ("exposed_recursive_failed_proof", include_str!("../fixtures/exposed_recursive_failed_proof.lean")),
         ("leaked_free_variables", include_str!("../fixtures/leaked_free_variables.lean")),
+        ("syntax_section_variable", include_str!("../fixtures/syntax_section_variable.lean")),
     ] {
         let [stock, leap] = lean_messages_of_both(name, source);
         // The commands that have an error, each by the line it starts at.

@@ -113,8 +113,8 @@ pub struct PreDef {
 
 impl<C: Core> Elab<C> {
     /// Lean's `ensureNoUnassignedMVarsAtPreDef`: when the errors of `p`'s unassigned metavariables are logged, its value
-    /// becomes `sorry`, and the command aborts if its type still has some. Metavariables without error info, and free
-    /// variables in the value, are left to `addDecl` in file builds.
+    /// becomes `sorry`, and the command aborts if its type still has some. Metavariables without error info are left
+    /// to `addDecl` in file builds, with the free variables of their contexts.
     fn ensure_no_unassigned_mvars_at_pre_def(&mut self, p: &mut PreDef) -> R<()> {
         let unassigned = |me: &Self, p: &PreDef| me.m.st_ref().ex.has_mvar(p.ty) || me.m.st_ref().ex.has_mvar(p.value);
         if unassigned(self, p) {
@@ -130,6 +130,13 @@ impl<C: Core> Elab<C> {
         }
         if !self.in_file && (self.m.st_ref().ex.has_any_mvar(p.ty) || self.m.st_ref().ex.has_mvar(p.value)) {
             return err(format!("declaration {} has unassigned metavariables", self.m.st_ref().names.display(p.name)));
+        }
+        // The kernel would refuse a value with a free variable and no metavariable. It is reported here: what follows keeps
+        // parts of the value past the command, which a free variable doesn't outlive.
+        if self.in_file && self.m.st_ref().has_fvar(p.value) && !self.m.st_ref().ex.has_any_mvar(p.value) {
+            let refusal = self.open_term_refusal(p.name, &[p.value])?.expect("a value with a free variable");
+            let (reference, ty) = (p.ref_.clone(), p.ty);
+            p.value = self.with_ref(&reference, |me| { me.log_exception(refusal)?; me.mk_labeled_sorry(ty, true, true) })?;
         }
         if self.m.st_ref().has_fvar(p.ty) || !self.in_file && self.m.st_ref().has_fvar(p.value) {
             let mut names = Vec::new();
@@ -254,8 +261,8 @@ impl<C: Core> Elab<C> {
                 }
                 self.warn_unused_termination_hints(&hints, "not recursive")?;
             } else if let Some(p) = clique.iter().find(|p| self.m.st_ref().has_fvar(p.value)) {
-                // The recursion compilers keep the bodies past the command, which free variables don't outlive. The kernel
-                // would refuse what they make of such a body.
+                // A metavariable's context has them. The recursion compilers keep the bodies past the command, which free
+                // variables don't outlive, and the kernel would refuse what they make of such a body.
                 let (reference, name, value) = (p.ref_.clone(), p.name, p.value);
                 let refusal = self.open_term_refusal(name, &[value])?.expect("a term with a free variable");
                 self.with_ref(&reference, |me| me.log_exception(refusal))?;

@@ -38,14 +38,5 @@ def withLetRec (n : Nat) : Nat :=
     | n + 1 => go n
   go n
 
-section
-variable (n : Nat)
-elab "byAux" : term => do
-  let rec f : Nat → Nat
-    | 0 => n
-    | Nat.succ k => f k + 1
-  return mkNatLit (f 3)
-end
-
 example : value = value := rfl
 #check Nat.succ
