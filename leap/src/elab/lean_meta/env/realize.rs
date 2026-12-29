@@ -143,7 +143,7 @@ impl lean_rt::containers::ExternalKind for Root {
 
 /// The persistent extension (`PersistentEnvExtension`) of each extension taking the module's records, with the record
 /// revision its states hold them through.
-pub(in crate::elab::lean_meta) type Applied = FxHashMap<usize, (State, usize)>;
+pub(in crate::elab::lean_meta) type Applied = im::HashMap<usize, (State, usize), rustc_hash::FxBuildHasher>;
 
 /// The extension view's states and logs, copied on write: a saved view shares them with the current one until
 /// either changes.
@@ -161,7 +161,7 @@ pub(super) struct View {
     scoped_dependency_layer: usize,
     scoped_entries_layer: usize,
     entries_layer: usize,
-    applied: Shared<Applied>,
+    applied: Applied,
     found: super::Found,
     found_imported: super::Found,
     found_imported_public: super::Found,
@@ -179,8 +179,8 @@ pub(super) struct Selection {
     added_at: BoundConstants,
     main_module: Option<ModuleId>,
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
-    scope_log: Shared<Vec<super::LoggedScopeOp>>,
-    scope_seen: Shared<FxHashMap<usize, usize>>,
+    scope_log: super::ScopeLog,
+    scope_seen: super::ScopeSeen,
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
     record_module: Option<(Name, String)>,
@@ -255,9 +255,23 @@ impl View {
     /// A realization starts its own record layer. Its caller supplies the
     /// declaration map of the environment being frozen, absent at import.
     fn for_context(exts: &Exts, declared: Option<State>) -> Self {
+        thread_local! {
+            static EMPTY_RECORD_LAYERS: Shared<super::RecordLayers> = Default::default();
+            static EMPTY_LAYERED_BASES: Shared<FxHashMap<usize, super::LayeredBase>> = Default::default();
+        }
+        let record_layers = if exts.record_layers.bound.is_empty() && exts.record_layers.selected.is_empty() && exts.record_layers.frame_selection.is_none() {
+            exts.record_layers.clone()
+        } else {
+            EMPTY_RECORD_LAYERS.with(Clone::clone)
+        };
+        let layered_bases = if exts.layered_bases.is_empty() {
+            exts.layered_bases.clone()
+        } else {
+            EMPTY_LAYERED_BASES.with(Clone::clone)
+        };
         Self {
             declared, forwarded_prefix: None, forwarded_exts: None,
-            record_layers: Default::default(), layered_bases: Default::default(),
+            record_layers, layered_bases,
             ..Self::capture(exts)
         }
     }
@@ -282,12 +296,12 @@ impl View {
         self.base.ptr_eq(&exts.base) && self.forwarded_exts == exts.forwarded_exts
             && self.dependency_layer == exts.dependency_layer && self.layers_ready == exts.layers_ready
             && self.main_module == exts.main_module && Shared::ptr_eq(&self.order, &exts.order) && self.scoped_dependency_layer == exts.scoped_dependency_layer
-            && self.scoped_entries_layer == exts.scoped_entries_layer && Shared::ptr_eq(&self.scope_log, &exts.scope_log)
-            && Shared::ptr_eq(&self.scope_seen, &exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
+            && self.scoped_entries_layer == exts.scoped_entries_layer && super::ScopeLog::same(&self.scope_log, &exts.scope_log)
+            && self.scope_seen.ptr_eq(&exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
             && Shared::ptr_eq(&self.replay_local, &exts.replay_local) && self.record_module == exts.record_module
             && same(&self.visible, &exts.visible) && self.module_error == exts.module_error
             && Shared::ptr_eq(&self.project, &exts.project) && Shared::ptr_eq(&self.carried, &exts.carried)
-            && self.entries_layer == exts.entries_layer && Shared::ptr_eq(&self.applied, &exts.applied)
+            && self.entries_layer == exts.entries_layer && self.applied.ptr_eq(&exts.applied)
             && Shared::ptr_eq(&self.record_layers, &exts.record_layers) && Shared::ptr_eq(&self.layered_bases, &exts.layered_bases)
     }
     /// Whether the current view is this one, captured and not changed since.
@@ -299,12 +313,12 @@ impl View {
         self.declared == exts.realizations.declared && self.base.ptr_eq(&exts.base) && self.current_epoch == exts.current_epoch && self.frames_epoch == exts.frames_epoch && self.forwarded_prefix == exts.forwarded_prefix && self.forwarded_exts == exts.forwarded_exts && self.added_at.ptr_eq(&exts.added_at)
             && self.dependency_layer == exts.dependency_layer && self.layers_ready == exts.layers_ready
             && self.main_module == exts.main_module && Shared::ptr_eq(&self.order, &exts.order) && self.scoped_dependency_layer == exts.scoped_dependency_layer
-            && self.scoped_entries_layer == exts.scoped_entries_layer && Shared::ptr_eq(&self.scope_log, &exts.scope_log)
-            && Shared::ptr_eq(&self.scope_seen, &exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
+            && self.scoped_entries_layer == exts.scoped_entries_layer && super::ScopeLog::same(&self.scope_log, &exts.scope_log)
+            && self.scope_seen.ptr_eq(&exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
             && Shared::ptr_eq(&self.replay_local, &exts.replay_local) && self.record_module == exts.record_module
             && same(&self.visible, &exts.visible) && self.module_error == exts.module_error
             && Shared::ptr_eq(&self.project, &exts.project) && Shared::ptr_eq(&self.carried, &exts.carried)
-            && self.entries_layer == exts.entries_layer && Shared::ptr_eq(&self.applied, &exts.applied)
+            && self.entries_layer == exts.entries_layer && self.applied.ptr_eq(&exts.applied)
             && Shared::ptr_eq(&self.record_layers, &exts.record_layers) && Shared::ptr_eq(&self.layered_bases, &exts.layered_bases)
     }
 }

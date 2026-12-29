@@ -753,8 +753,8 @@ pub(super) type ExtensionStates = im::HashMap<usize, State, rustc_hash::FxBuildH
 pub(super) struct BuiltStateStamp {
     base: ExtensionStates,
     version: ExtensionStates,
-    scope_log: crate::shared::Identity<Vec<LoggedScopeOp>>,
-    applied: crate::shared::Identity<realize::Applied>,
+    scope_log: u64,
+    applied: realize::Applied,
     record_revision: usize,
     import_states_len: usize,
     active_realization: usize,
@@ -1603,8 +1603,8 @@ pub struct Exts {
     diagnostic_env: Option<DiagnosticEnvironment>,
     /// The current module's scope changes in order (`section`, `namespace`, `end`, `open`, `in`), and how many of
     /// them each scoped extension's state has had applied: a state takes them when it is read.
-    scope_log: Shared<Vec<LoggedScopeOp>>,
-    scope_seen: Shared<FxHashMap<usize, usize>>,
+    scope_log: ScopeLog,
+    scope_seen: ScopeSeen,
     /// Each extension's state with the scope changes it lacked, as the last deferred diagnostic that pinned the
     /// extension took it (`caught_up_pins`), with what it was made from. A native backtracking point restores the
     /// module's states (`restore_checkpoint`), dropping the scope changes they took; the next diagnostic it pins from
@@ -1845,7 +1845,7 @@ pub struct Exts {
     /// The cached states of those extensions (by index), with their `PersistentEnvExtension` and the revision of the
     /// current module's latest record they hold (they hold every record of its log logged by then): a record Lean code
     /// drops before it leaves the position of those after it to them.
-    pub applied: Shared<realize::Applied>,
+    pub applied: realize::Applied,
     /// The Lean names `contains` found in this declaration and module (a constant found stays found until either
     /// changes).
     pub found: Found,
@@ -2214,7 +2214,10 @@ impl Exts {
             let dead = std::mem::take(&mut *self.dead_versions.borrow_mut());
             if dead.is_empty() { break; }
             for version in dead {
-                self.versions[version - 1] = self.empty_version.clone();
+                let prev = std::mem::replace(&mut self.versions[version - 1], self.empty_version.clone());
+                for state in prev.values() {
+                    self.realizations.objects_mut().note_superseded(state.ref_handle());
+                }
                 self.checked_views.remove(&version);
                 self.frozen_lsp_versions.remove(&version);
                 self.version_undo.retain(|u| u.version != version);
@@ -2653,9 +2656,9 @@ pub(super) struct DiagnosticEnvironmentInput {
 struct PinnedStates {
     states: ExtensionStates,
     /// The records the states had taken (`Exts::applied` then).
-    applied: Shared<realize::Applied>,
+    applied: realize::Applied,
     scope_log: usize,
-    scope_seen: Shared<FxHashMap<usize, usize>>,
+    scope_seen: ScopeSeen,
 }
 
 struct DiagnosticEnvironment {
@@ -2682,7 +2685,7 @@ struct PinnedCatchUp {
     applied: Option<usize>,
     records: super::RecordKey,
     seen: usize,
-    scope_log: Shared<Vec<LoggedScopeOp>>,
+    scope_log: ScopeLog,
     caught_up: State,
     /// `caught_up` with the module's records it lacked, through a revision, as the last version that held it took
     /// them (`sync_version`): the diagnostics that pin it take them once.
@@ -2712,7 +2715,7 @@ fn caught_up_pins<C: Core>(rt: &mut Rt<H<C>>, pinned: &PinnedStates) -> R<(Exten
         let applied = exts.applied.get(&i).map(|&(_, n)| n);
         let seen = exts.scope_seen.get(&i).copied().unwrap_or(0);
         let made = exts.pinned_catch_ups.get(&i).filter(|c| c.from == from && c.applied == applied && c.records == records
-            && c.seen == seen && Shared::ptr_eq(&c.scope_log, &exts.scope_log));
+            && c.seen == seen && ScopeLog::same(&c.scope_log, &exts.scope_log));
         let caught_up = match made {
             Some(c) => c.caught_up.clone(),
             None => {
@@ -4599,9 +4602,9 @@ struct Forwarded {
 /// applied and the states before the record layers they had taken up.
 pub struct ForwardedStart {
     base: ExtensionStates,
-    applied: Shared<realize::Applied>,
+    applied: realize::Applied,
     carried: Shared<rustc_hash::FxHashSet<usize>>,
-    scope_seen: Shared<FxHashMap<usize, usize>>,
+    scope_seen: ScopeSeen,
     layered_bases: Shared<FxHashMap<usize, LayeredBase>>,
 }
 
@@ -9407,7 +9410,7 @@ impl<C: Core> crate::elab::Elab<C> {
         if !super::Meta::<C>::loaded() { return Ok(()); }
         let Some(mut meta) = super::Meta::enter(self) else { return Ok(()) };
         let rt = &mut meta.rt;
-        let open = visible_scope_ops(&rt.host.exts.scope_log[mark..]).fold(0usize, |open, op| match op {
+        let open = visible_scope_ops(rt.host.exts.scope_log.iter_from(mark)).fold(0usize, |open, op| match op {
             ScopeOp::Push => open + 1,
             ScopeOp::Pop => open.saturating_sub(1),
             ScopeOp::Activate(_) | ScopeOp::DelimitsLocal(_) => open,
@@ -9509,8 +9512,8 @@ pub(super) fn built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> R<Built
     Ok(BuiltStateStamp {
         base: exts.base.clone(),
         version: realize::version_states(rt, v),
-        scope_log: Shared::identity(&exts.scope_log),
-        applied: Shared::identity(&exts.applied),
+        scope_log: exts.scope_log.rev(),
+        applied: exts.applied.clone(),
         record_revision: super::record_revision(),
         import_states_len: exts.import_states.len(),
         active_realization: exts.realizations.active,
@@ -9520,8 +9523,8 @@ pub(super) fn built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> R<Built
 pub(super) fn same_built_state<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: &BuiltStateStamp) -> R<bool> {
     let exts = &rt.host.exts;
     if !exts.base.ptr_eq(&stamp.base)
-        || !stamp.scope_log.is(&exts.scope_log)
-        || !stamp.applied.is(&exts.applied)
+        || stamp.scope_log != exts.scope_log.rev()
+        || !exts.applied.ptr_eq(&stamp.applied)
         || stamp.record_revision != super::record_revision()
         || stamp.import_states_len != exts.import_states.len()
         || exts.realizations.active != stamp.active_realization
@@ -9540,8 +9543,8 @@ pub(super) fn try_built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> Opt
     Some(BuiltStateStamp {
         base: exts.base.clone(),
         version: realize::version_states(rt, v),
-        scope_log: Shared::identity(&exts.scope_log),
-        applied: Shared::identity(&exts.applied),
+        scope_log: exts.scope_log.rev(),
+        applied: exts.applied.clone(),
         record_revision: super::record_revision(),
         import_states_len: exts.import_states.len(),
         active_realization: exts.realizations.active,
@@ -9553,8 +9556,8 @@ pub(super) fn same_built_state_opt<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: 
     let Some(stamp) = stamp else { return true };
     let exts = &rt.host.exts;
     if !exts.base.ptr_eq(&stamp.base)
-        || !stamp.scope_log.is(&exts.scope_log)
-        || !stamp.applied.is(&exts.applied)
+        || stamp.scope_log != exts.scope_log.rev()
+        || !exts.applied.ptr_eq(&stamp.applied)
         || stamp.record_revision != super::record_revision()
         || stamp.import_states_len != exts.import_states.len()
         || exts.realizations.active != stamp.active_realization
@@ -9600,7 +9603,7 @@ pub(super) fn same_ext_states<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, stamp: &
         return Ok(true);
     }
     let exts = &rt.host.exts;
-    if !stamp.scope_log.is(&exts.scope_log) || exts.realizations.active != stamp.active_realization {
+    if stamp.scope_log != exts.scope_log.rev() || exts.realizations.active != stamp.active_realization {
         return Ok(false);
     }
     for &(i, expected) in watched {
@@ -9731,6 +9734,9 @@ fn install_state<C: Core>(rt: &mut Rt<H<C>>, index: usize, input: State, path: &
         |r| r.as_ref().is_ok_and(|(o, _)| o.borrow().same(input.ref_handle())))?.0;
     let state = State::from(state);
     rt.host.exts.base.insert(index, state.clone());
+    if let Some(old) = prior {
+        rt.host.exts.realizations.objects_mut().note_superseded(old.ref_handle());
+    }
     Ok(state)
 }
 
@@ -13009,11 +13015,11 @@ fn scope_catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     };
     let exts = &mut rt.host.exts;
     // The state before the first scope change of a layer Lean code can still drop, as `catch_up` keeps it for records.
-    if !exts.layered_bases.contains_key(&i) && exts.scope_log[seen..].iter().any(|logged| logged.layer > exts.settled_record_layer) {
+    if !exts.layered_bases.contains_key(&i) && exts.scope_log.iter_from(seen).any(|logged| logged.layer > exts.settled_record_layer) {
         let taken = exts.applied.get(&i).map_or(0, |&(_, taken)| taken);
         exts.layered_bases.insert(i, LayeredBase::new(s.clone(), taken, seen));
     }
-    let pending = pending_scope_ops(visible_scope_ops(&exts.scope_log[seen..]));
+    let pending = pending_scope_ops(visible_scope_ops(exts.scope_log.iter_from(seen)));
     exts.scope_seen.insert(i, n);
     if pending.is_empty() {
         return Ok(s);
@@ -13069,6 +13075,48 @@ fn pending_scope_ops(ops: impl IntoIterator<Item = ScopeOp>) -> smallvec::SmallV
     needed
 }
 
+/// Per-extension scope-log watermark, shared structurally across realization contexts.
+pub(super) type ScopeSeen = im::HashMap<usize, usize, rustc_hash::FxBuildHasher>;
+
+/// Chunked append-only log of module scope changes with a monotonic revision for O(1) snapshot equality.
+#[derive(Clone, Default)]
+struct ScopeLog {
+    ops: crate::shared::AppendVec<LoggedScopeOp>,
+    rev: u64,
+}
+
+impl ScopeLog {
+    fn next_rev() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn len(&self) -> usize { self.ops.len() }
+
+    #[inline]
+    fn rev(&self) -> u64 { self.rev }
+
+    #[inline]
+    fn same(a: &Self, b: &Self) -> bool { a.rev == b.rev }
+
+    fn push(&mut self, op: LoggedScopeOp) {
+        self.ops.push(op);
+        self.rev = Self::next_rev();
+    }
+
+    fn clear(&mut self) {
+        if !self.ops.is_empty() {
+            self.ops = Default::default();
+            self.rev = Self::next_rev();
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &LoggedScopeOp> { self.ops.iter() }
+
+    fn iter_from(&self, start: usize) -> impl Iterator<Item = &LoggedScopeOp> { self.ops.iter_from(start) }
+}
+
 /// A scope change of the module's log, in the layer of the native work that made it.
 #[derive(Clone, Copy)]
 struct LoggedScopeOp {
@@ -13079,17 +13127,22 @@ struct LoggedScopeOp {
 }
 
 /// Those of `ops` that the selected environment has.
-fn visible_scope_ops(ops: &[LoggedScopeOp]) -> impl Iterator<Item = ScopeOp> + '_ {
-    ops.iter().filter(|logged| logged.visible).map(|logged| logged.op)
+fn visible_scope_ops<'a>(ops: impl Iterator<Item = &'a LoggedScopeOp> + 'a) -> impl Iterator<Item = ScopeOp> + 'a {
+    ops.filter(|logged| logged.visible).map(|logged| logged.op)
 }
 
 /// Make the scope changes of the layers that `visibility` names visible or not: the position of the first one that changed.
 pub(super) fn select_scope_ops(exts: &mut Exts, visibility: &dyn Fn(RecordLayer) -> Option<bool>) -> Option<usize> {
     let changes = |logged: &LoggedScopeOp| visibility(logged.layer).is_some_and(|visible| visible != logged.visible);
     let first = exts.scope_log.iter().position(changes)?;
-    for logged in &mut exts.scope_log[first..] {
-        if let Some(visible) = visibility(logged.layer) { logged.visible = visible; }
+    let len = exts.scope_log.ops.len();
+    for idx in first..len {
+        let layer = exts.scope_log.ops[idx].layer;
+        if let Some(visible) = visibility(layer) {
+            exts.scope_log.ops[idx].visible = visible;
+        }
     }
+    exts.scope_log.rev = ScopeLog::next_rev();
     Some(first)
 }
 

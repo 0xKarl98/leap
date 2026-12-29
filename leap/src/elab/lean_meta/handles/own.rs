@@ -117,6 +117,11 @@ pub(crate) struct Objects {
     scratch_values: FxHashMap<usize, Out>,
     /// Indexed immutable subgraphs whose values contain no runtime-specific handle or closure, by address.
     handoff_pure: FxHashSet<Root>,
+    /// Non-owning IDs of extension/version states replaced during the current declaration; checked at
+    /// `end_declaration` so dead wrappers pinning large arrays are released without scanning all indexed nodes.
+    superseded: Vec<ObjId>,
+    /// `lean_rt::obj::big_object_bytes()` after the last big-object-triggered sweep.
+    big_live_after_sweep: usize,
     pub(crate) versions: rustc_hash::FxHashSet<usize>,
     /// The extension versions whose states the declaration has made lasting, and those states' addresses. Each entry
     /// holds its version's object: a version's states change in place only while that object is exclusive, and the
@@ -783,23 +788,9 @@ impl Published {
         self.live_after_sweep = self.nodes.len();
     }
 
-    /// Dropping an indexed root can leave its children with no other owner.
-    fn release(&mut self, mut dead: Vec<ObjId>) {
-        let mut children: Vec<ObjId> = Vec::new();
-        while let Some(id) = dead.pop() {
-            if let Some(root) = self.nodes.take(&id) {
-                // Only indexed children remain alive after the parent is dropped.
-                children.clear();
-                children.extend(
-                    root.ref_handle().children_slice().iter()
-                        .filter(|c| !c.is_scalar())
-                        .map(|c| c.id())
-                        .filter(|cid| self.nodes.contains(cid)),
-                );
-                drop(root);
-                dead.extend(children.iter().copied().filter(|cid| self.nodes.get(cid).is_some_and(|n| n.ref_handle().is_sole_reference())));
-            }
-        }
+    /// Dropping an indexed root can leave its children (direct or behind sole-ref unindexed wrappers) with no other owner.
+    fn release(&mut self, dead: Vec<ObjId>) {
+        release_root_set_cascade(&mut self.nodes, dead);
     }
 
     /// Release indexed nodes to a fixpoint across unindexed wrappers and non-compound holders (`Task`/`Thunk`/`External`).
@@ -823,6 +814,52 @@ impl Published {
             }
         }
         self.live_after_sweep = self.nodes.len();
+    }
+}
+
+/// Drop `dead` roots from `set`, cascading to indexed descendants reachable directly or through
+/// sole-referenced unindexed small compound wrappers that `drop(root)` is about to free.
+fn release_root_set_cascade(set: &mut FxHashSet<Root>, mut dead: Vec<ObjId>) {
+    let mut children: Vec<ObjId> = Vec::new();
+    while let Some(id) = dead.pop() {
+        if let Some(root) = set.take(&id) {
+            children.clear();
+            {
+                let mut walk: Vec<Ref<'_>> = Vec::new();
+                for &c in root.ref_handle().children_slice() {
+                    if c.is_scalar() { continue; }
+                    let cid = c.id();
+                    if set.contains(&cid) {
+                        children.push(cid);
+                    } else if c.is_sole_reference()
+                        && let GraphNode::Compound(fs) = c.graph_node()
+                        && fs.len() <= 64
+                    {
+                        walk.push(c);
+                    }
+                }
+                while let Some(cur) = walk.pop() {
+                    if let GraphNode::Compound(fs) = cur.graph_node() {
+                        for &c in fs {
+                            if c.is_scalar() { continue; }
+                            let cid = c.id();
+                            if set.contains(&cid) {
+                                children.push(cid);
+                            } else if c.is_sole_reference()
+                                && let GraphNode::Compound(sub) = c.graph_node()
+                                && sub.len() <= 64
+                            {
+                                walk.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+            drop(root);
+            dead.extend(children.iter().copied().filter(|cid| {
+                set.get(cid).is_some_and(|n| n.ref_handle().is_sole_reference())
+            }));
+        }
     }
 }
 
@@ -993,25 +1030,81 @@ impl Objects {
         std::mem::forget(std::mem::take(&mut self.scratch_values));
     }
 
+    /// Record a non-owning ID of a replaced extension or version state so `end_declaration` can
+    /// immediately drop its index entry if no snapshot still references it.
+    #[inline]
+    pub(crate) fn note_superseded(&mut self, o: Ref<'_>) {
+        if !o.is_scalar() && !o.is_persistent() {
+            self.superseded.push(o.id());
+        }
+    }
+
     pub(crate) fn end_declaration(&mut self) {
         self.published.declarations = None;
         self.owned_states.clear();
         self.owned_versions.clear();
         self.clear_memo();
-        if self.published.nodes.len() >= self.published.live_after_sweep.saturating_mul(2).max(4096) {
+        if !self.superseded.is_empty() {
+            let ids = std::mem::take(&mut self.superseded);
+            let dead_esc_refs: Vec<ObjId> = ids.iter().copied()
+                .filter(|id| self.escaped_with_refs.get(id).is_some_and(|n| n.ref_handle().is_sole_reference()))
+                .collect();
+            if !dead_esc_refs.is_empty() { release_root_set_cascade(&mut self.escaped_with_refs, dead_esc_refs); }
+            let dead_esc: Vec<ObjId> = ids.iter().copied()
+                .filter(|id| self.escaped.get(id).is_some_and(|n| n.ref_handle().is_sole_reference()))
+                .collect();
+            if !dead_esc.is_empty() { release_root_set_cascade(&mut self.escaped, dead_esc); }
+            let dead_pub: Vec<ObjId> = ids.iter().copied()
+                .filter(|id| self.published.nodes.get(id).is_some_and(|n| n.ref_handle().is_sole_reference()))
+                .collect();
+            if !dead_pub.is_empty() { self.published.release(dead_pub); }
+        }
+        let big_now = lean_rt::obj::big_object_bytes();
+        let big_growth = big_now >= self.big_live_after_sweep.saturating_add((self.big_live_after_sweep / 2).max(8 << 20));
+        if big_growth {
             self.handoff_pure.retain(|o| {
                 let rc = o.ref_handle().ref_count();
-                rc == 0 || !matches!(rc, 2 | -2)
+                rc == 0 || rc.unsigned_abs() > 2
             });
+            Self::collect_root_set_fixpoint(&mut self.escaped_with_refs, &mut self.escaped_with_refs_live_after_sweep);
+            Self::collect_root_set_fixpoint(&mut self.escaped, &mut self.escaped_live_after_sweep);
+            self.published.collect_fixpoint(&mut self.persistent);
+            self.big_live_after_sweep = lean_rt::obj::big_object_bytes();
+        } else {
+            if self.published.nodes.len() >= self.published.live_after_sweep.saturating_mul(2).max(4096) {
+                self.handoff_pure.retain(|o| {
+                    let rc = o.ref_handle().ref_count();
+                    rc == 0 || rc.unsigned_abs() > 2
+                });
+            }
+            Self::collect_root_set_grown(&mut self.escaped_with_refs, &mut self.escaped_with_refs_live_after_sweep);
+            Self::collect_root_set_grown(&mut self.escaped, &mut self.escaped_live_after_sweep);
+            self.published.collect_grown(&mut self.persistent);
+            if big_now < self.big_live_after_sweep {
+                self.big_live_after_sweep = big_now;
+            }
         }
-        Self::collect_root_set_grown(&mut self.escaped_with_refs, &mut self.escaped_with_refs_live_after_sweep);
-        Self::collect_root_set_grown(&mut self.escaped, &mut self.escaped_live_after_sweep);
-        self.published.collect_grown(&mut self.persistent);
         self.published.shrink_scratch();
         crate::shared::clear_map(&mut self.stable);
         if self.scratch_values.capacity() > 4096 {
             self.scratch_values = FxHashMap::default();
         }
+    }
+
+    fn collect_root_set_fixpoint(set: &mut FxHashSet<Root>, live_after_sweep: &mut usize) {
+        let mut dead: Vec<ObjId> = Vec::new();
+        loop {
+            set.retain(|node| {
+                let rc = node.ref_handle().ref_count();
+                if rc == 0 { return false; }
+                if rc == 1 || rc == -1 { dead.push(node.id()); }
+                true
+            });
+            if dead.is_empty() || !release_root_set_fixpoint(set, &mut dead) {
+                break;
+            }
+        }
+        *live_after_sweep = set.len();
     }
 
     fn collect_root_set_grown(set: &mut FxHashSet<Root>, live_after_sweep: &mut usize) {
@@ -1029,25 +1122,13 @@ impl Objects {
             }
             true
         });
-        let mut children: Vec<ObjId> = Vec::new();
-        while let Some(id) = dead.pop() {
-            if let Some(root) = set.take(&id) {
-                children.clear();
-                children.extend(
-                    root.ref_handle().children_slice().iter()
-                        .filter(|c| !c.is_scalar())
-                        .map(|c| c.id())
-                        .filter(|cid| set.contains(cid)),
-                );
-                drop(root);
-                dead.extend(children.iter().copied().filter(|cid| set.get(cid).is_some_and(|n| n.ref_handle().is_sole_reference())));
-            }
-        }
+        release_root_set_cascade(set, dead);
         *live_after_sweep = set.len();
     }
 
     /// After a module, whose extension states the next one no longer reads: release what only the index keeps.
     pub(crate) fn end_module(&mut self) {
+        self.superseded.clear();
         self.end_declaration();
         self.cell_parts.clear();
         self.handoff_pure.clear();
@@ -1058,6 +1139,7 @@ impl Objects {
         self.escaped_ref_cells.clear();
         self.escaped_with_refs_live_after_sweep = 0;
         self.published.collect(&mut self.persistent);
+        self.big_live_after_sweep = lean_rt::obj::big_object_bytes();
     }
 
     /// Reclaim unreferenced conversion-cache entries on LSP rollback, where `end_module` never runs.
@@ -3264,6 +3346,43 @@ mod tests {
             assert!(objects.owned_versions.contains_key(&v));
 
             ref_cell.borrow().set_cell(Obj::scalar(0));
+        });
+    }
+
+    #[test]
+    fn superseded_state_releases_pinned_big_array_at_end_declaration() {
+        type Native = crate::meta::Meta;
+        let (mut rt, _) = crate::elab::lean_meta::load_rt::<Native>(lean_rt::images::Images::new(Vec::new()), None);
+        let mut elab = crate::elab::Elab::new(Native::new(
+            crate::env::Store::empty(),
+            crate::env::Env::new(Vec::new()),
+            crate::info::Info::default(),
+        ));
+        rt.with_test_elab(&mut elab, |rt| {
+            let mut objects = Objects::default();
+            // Simulate an extension state wrapper pinning a large (>512B) backing array behind an unindexed inner ctor.
+            let big = Obj::array((0..1024usize).map(Obj::scalar));
+            let big_sz = big.borrow().cell_size();
+            assert!(big_sz > 512);
+            let inner = Obj::ctor(0, [big], 0);
+            let state = Obj::ctor(0, [inner], 0);
+
+            let (kept, stable) = objects.copy_delta(rt, state.borrow(), Ref::scalar(0)).unwrap();
+            assert!(stable);
+            assert!(objects.published.contains(kept.borrow()));
+            let id = kept.borrow().id();
+
+            // Replace the state and drop all external handles: only `published.nodes` still holds it.
+            objects.note_superseded(kept.borrow());
+            drop(kept);
+            drop(state);
+            assert!(objects.published.nodes.contains(&id));
+
+            let before = lean_rt::obj::big_object_bytes();
+            objects.end_declaration();
+            let after = lean_rt::obj::big_object_bytes();
+            assert!(!objects.published.nodes.contains(&id), "superseded wrapper should be released at end_declaration");
+            assert!(after + big_sz <= before, "backing big array should be freed with its superseded wrapper");
         });
     }
 }
