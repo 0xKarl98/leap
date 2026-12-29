@@ -1501,10 +1501,6 @@ fn lean_runs_no_job_before_its_imports_are_there() {
 #[test]
 fn targets_build_the_lean_code_that_they_need() {
     use std::fs;
-    let fixture = Project::temporary("lean-needs");
-    let root = &fixture.0;
-    let (leap, leap_home, elan) = leap_install(root);
-    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
     let toml = "name = \"p\"\n[[input_file]]\nname = \"data\"\npath = \"data.txt\"\n[[lean_lib]]\nname = \"Lib\"\n[[lean_lib]]\nname = \"Extra\"\n\
         [[lean_lib]]\nname = \"Mid\"\nneeds = [\"Extra\"]\n[[lean_exe]]\nname = \"tool\"\nroot = \"Tool\"\n\
         [[lean_exe]]\nname = \"app\"\nroot = \"App\"\nneeds = [\"Lib\", \"tool\", \"data\"]\n";
@@ -1513,6 +1509,11 @@ fn targets_build_the_lean_code_that_they_need() {
         lean_exe app where\n  root := `App\n  needs := #[Lib, tool, data]\n";
     let modules = ["Lib.A", "Lib.B", "Lib", "Extra", "Mid", "Tool", "App"];
     for (config, text) in [("lakefile.toml", toml), ("lakefile.lean", lean)] {
+        // Each has a cache of its own: the modules are the same.
+        let fixture = Project::temporary("lean-needs");
+        let root = &fixture.0;
+        let (leap, leap_home, elan) = leap_install(root);
+        let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
         let build = |bin: &std::path::Path| {
             let dir = root.join(format!("{}-{config}", bin.file_name().unwrap().to_str().unwrap()));
             let write = |path: &str, text: &str| {
