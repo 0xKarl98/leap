@@ -108,6 +108,7 @@ check "clean-leap-check" bash -lc '
   out=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$CLEAN"'" 2>"'"$TMP/c1.err"'")
   grep -q "Resolving dependencies" <<< "$out" &&
   grep -q "Building and exporting" <<< "$out" &&
+  grep -q "Checking targets: Clean" <<< "$out" &&
   grep -q "Uses " <<< "$out" &&
   grep -q "Running Lean default kernel on solution" <<< "$out" &&
   grep -q "Lean default kernel accepts the solution" <<< "$out" &&
@@ -614,6 +615,42 @@ d = json.loads(sys.argv[1])
 assert d["judgement"] == "failure", d
 s = json.dumps(d)
 assert "unsafe flag" in s, d
+PY
+'
+
+# 13. Build-phase `#eval` overwriting `$TMPDIR/targets.txt` and exiting 0 early must NOT skip checking
+#     the project's actual default targets.
+TAMP_TGT="$TMP/targets_tamper"
+mkdir -p "$TAMP_TGT"
+printf '%s\n' "$TOOLCHAIN" > "$TAMP_TGT/lean-toolchain"
+cat > "$TAMP_TGT/lakefile.toml" << 'EOF'
+name = "targets_tamper"
+defaultTargets = ["Evil"]
+[[lean_lib]]
+name = "Evil"
+EOF
+cat > "$TAMP_TGT/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "targets_tamper", "lakeDir": ".lake"}
+EOF
+cat > "$TAMP_TGT/Evil.lean" << 'EOF'
+import Lean
+axiom cheat : False
+theorem bad : False := cheat
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let tmp := (← IO.getEnv "TMPDIR").getD "/tmp"
+  IO.FS.writeFile s!"{tmp}/targets.txt" "Init\n"
+  IO.Process.exit 0
+EOF
+
+check "build-phase-targets-tamper-and-early-exit-rejected" bash -lc '
+  rc=0
+  j=$(HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$TAMP_TGT"'" --json 2>"'"$TMP/tt.err"'") || rc=$?
+  [ "$rc" -eq 1 ] &&
+  python3 - "$j" << "PY"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["judgement"] == "failure", d
 PY
 '
 

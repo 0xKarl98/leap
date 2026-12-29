@@ -1360,17 +1360,25 @@ pub fn lake_main(args: &[String]) -> i32 {
 
 /// Phase 1 of `leap check` / `lake check`: resolve and materialize workspace dependencies
 /// inside the online sandbox without building project targets.
-pub(crate) fn run_check_resolve(project_dir: &Path) -> i32 {
+/// Phase 1 of `leap check` / `lake check`: resolve dependencies and record the workspace's
+/// default target root modules in `targets_file` (outside the build phase's writable paths).
+pub(crate) fn run_check_resolve(project_dir: &Path, targets_file: &Path) -> i32 {
     let opts = CliOptions { dir: Some(project_dir.to_path_buf()), ..CliOptions::default() };
     let ws = workspace_at(project_dir);
     let cfg = BuildCfg::new(LogStream::Build, &opts);
-    ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut false);
+    let plan = ws.plan_with_state(&[], cfg, &mut false);
+    let modules = plan_modules(&plan);
+    let content = if modules.is_empty() { String::new() } else { modules.join("\n") + "\n" };
+    if let Err(e) = std::fs::write(targets_file, content) {
+        eprintln!("error: {}: {e}", targets_file.display());
+        return 1;
+    }
     0
 }
 
 /// Phase 2 of `leap check` / `lake check`: build the workspace's default targets offline
-/// inside the sandbox and write their root module names to `targets_file`.
-pub(crate) fn run_check_build(project_dir: &Path, targets_file: &Path) -> i32 {
+/// inside the sandbox (without access to Phase 1's `targets_file`).
+pub(crate) fn run_check_build(project_dir: &Path) -> i32 {
     let opts = CliOptions {
         dir: Some(project_dir.to_path_buf()),
         offline: true,
@@ -1387,11 +1395,6 @@ pub(crate) fn run_check_build(project_dir: &Path, targets_file: &Path) -> i32 {
     }
     let failed = ws.build(&mut plan, &modules, cfg, true);
     if failed {
-        return 1;
-    }
-    let content = modules.join("\n") + "\n";
-    if let Err(e) = std::fs::write(targets_file, content) {
-        eprintln!("error: {}: {e}", targets_file.display());
         return 1;
     }
     0
