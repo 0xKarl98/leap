@@ -864,6 +864,13 @@ fn public_scope_skips_privately_imported_default_instances() {
     ]);
 }
 
+/// Direct `defaultInstanceExtension.setState` mutations (temporary inside elaborators or persistent across commands)
+/// are observed by native default-instance synthesis and restored on exit.
+#[test]
+fn default_instance_set_state_overlay() {
+    check_project(&[("CompPoly", include_str!("../fixtures/default_instance_set_state.lean"))]);
+}
+
 /// A source with CRLF line endings parses as its LF form.
 #[test]
 fn crlf_sources_parse_as_lf() {
