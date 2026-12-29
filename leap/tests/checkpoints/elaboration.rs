@@ -1624,13 +1624,13 @@ fn matches_have_stocks_info() {
 /// `succ _` in a pattern are stock's.
 #[test]
 fn terms_of_functions_in_patterns_are_stocks() {
-    check_output_is_stocks("pattern_offsets", include_str!("../fixtures/pattern_offsets.lean"), "truncate.eq_def");
+    check_output_is_stocks("pattern_offsets", include_str!("../fixtures/pattern_offsets.lean"), "truncate.eq_def", 0);
 }
 
 /// The info of an identifier's parts has the syntax that stock gives them, also when a macro made the identifier.
 #[test]
 fn parts_of_identifiers_have_stocks_syntax() {
-    check_output_is_stocks("ident_info", include_str!("../fixtures/ident_info.lean"), "raw=alias width=5");
+    check_output_is_stocks("ident_info", include_str!("../fixtures/ident_info.lean"), "raw=alias width=5", 0);
 }
 
 /// Restoring after a postponed synthetic metavariable re-postpones (`resumePostponed`,
