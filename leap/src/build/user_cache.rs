@@ -1852,41 +1852,31 @@ impl UserCache {
 ///
 /// Lean code gets the absolute path of a file in the checkout from the module's own place, or it is written out: then the
 /// module reads that very file in every checkout. A source that spells out its checkout's path may do either, so the entry
-/// has both files.
+/// has both files, with one hash. A linter's path is not the source's.
 fn recorded_reads(files: &FileReads, norm_src: &Path, canon_ws: &Path, roots: &[PathBuf]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, bool) {
-    let mut untracked = files.untracked;
-    let mut recorded = |reads: &[ObservedRead]| -> Vec<serde_json::Value> {
-        let rows: Vec<_> = reads.iter().filter_map(|read| recorded_read(read, norm_src, canon_ws, roots)).collect();
-        untracked |= rows.len() < reads.len();
-        rows
-    };
-    let (mut reads, linter_reads) = (recorded(&files.files), recorded(&files.linter_files));
-    let source = std::cell::LazyCell::new(|| std::fs::read_to_string(norm_src).unwrap_or_default());
-    for read in files.files.iter().filter(|read| read.raw.is_absolute() && !read.source_relative) {
+    // As the build decodes it (`driver::module`). One that is gone could have had any path.
+    let source = std::cell::LazyCell::new(|| std::fs::read(norm_src).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()));
+    let is_spelled_out = |read: &ObservedRead| {
         let checkout = read.raw.ancestors().take_while(|dir| in_checkout(&normalize_source(dir), norm_src, canon_ws, roots)).last();
-        if checkout.is_some_and(|checkout| source.contains(&*checkout.to_string_lossy())) {
-            let file = normalize_source(&read.abs);
-            match recorded_hash(&file) {
-                Some(hash) => reads.push(serde_json::json!({"kind": "external_abs", "path": file.to_string_lossy(), "hash": hash})),
-                None => untracked = true,
-            }
-        }
-    }
+        read.raw.is_absolute() && !read.source_relative
+            && checkout.is_some_and(|checkout| source.as_ref().is_none_or(|source| source.contains(&*checkout.to_string_lossy())))
+    };
+    let mut untracked = files.untracked;
+    let mut recorded = |reads: &[ObservedRead], by_linters: bool| -> Vec<serde_json::Value> {
+        let rows: Vec<_> = reads.iter().filter_map(|read| recorded_read(read, norm_src, canon_ws, roots).map(|row| (read, row))).collect();
+        untracked |= rows.len() < reads.len();
+        rows.into_iter().flat_map(|(read, row)| {
+            let fixed = (!by_linters && is_spelled_out(read)).then(|| serde_json::json!({"kind": "external_abs", "path": normalize_source(&read.abs).to_string_lossy(), "hash": row["hash"]}));
+            [Some(row), fixed].into_iter().flatten()
+        }).collect()
+    };
+    let (reads, linter_reads) = (recorded(&files.files, false), recorded(&files.linter_files, true));
     (reads, linter_reads, untracked)
 }
 
 /// Whether `file` is in the workspace, in the module's directory or in one of `roots`.
 fn in_checkout(file: &Path, norm_src: &Path, canon_ws: &Path, roots: &[PathBuf]) -> bool {
     file.starts_with(canon_ws) || file.starts_with(norm_src.parent().expect("a source's directory")) || roots.iter().any(|r| file.starts_with(r))
-}
-
-/// The hash of the file at `file` as an index entry has it, null when there is none. None when it cannot be hashed.
-fn recorded_hash(file: &Path) -> Option<Option<String>> {
-    match std::fs::metadata(file) {
-        Ok(meta) if meta.is_file() => Some(Some(crate::artifact::hex(&file_digest(file)?))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-        _ => None,
-    }
 }
 
 /// The index entry's row of the file `read` that the module of source `norm_src` in the workspace `canon_ws` read, with the
@@ -1914,7 +1904,12 @@ fn recorded_read(read: &ObservedRead, norm_src: &Path, canon_ws: &Path, roots: &
         }
         (if up == 0 { "source_rel" } else { "parent_rel" }, rel)
     };
-    Some(serde_json::json!({"kind": kind, "path": stored_path.to_string_lossy(), "hash": recorded_hash(&file)?}))
+    let hash = match std::fs::metadata(&file) {
+        Ok(meta) if meta.is_file() => Some(crate::artifact::hex(&file_digest(&file)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return None,
+    };
+    Some(serde_json::json!({"kind": kind, "path": stored_path.to_string_lossy(), "hash": hash}))
 }
 
 fn leading_parents(path: &Path) -> usize {
@@ -3210,6 +3205,20 @@ mod tests {
         std::fs::write(&lit_file, "{\"b\": []}\n").unwrap();
         assert!(cache.lookup_in(&key_lit, &src_lit2, &wt2.join("app"), false).is_none(), "the file that the source names has changed");
         std::fs::write(&lit_file, &lit_text).unwrap();
+        // Also a source that isn't UTF-8 spells it out, and one that is gone may have.
+        let rows = |read: std::path::PathBuf| {
+            let files = FileReads { files: vec![abs_read(read)], ..Default::default() };
+            let (rows, _, untracked) = super::recorded_reads(&files, &src_lit1, &wt1.join("app"), &[wt1.join("deps/mathlib")]);
+            assert!(!untracked && rows.iter().all(|row| row["hash"] == rows[0]["hash"]));
+            rows.iter().map(|row| row["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        std::fs::write(&src_lit1, [lit_body.as_bytes(), b"-- \xff\n"].concat()).unwrap();
+        assert_eq!(rows(lit_file.clone()), ["parent_rel", "external_abs"]);
+        assert_eq!(rows(tool_bin.clone()), ["external_abs"]);
+        std::fs::write(&src_lit1, "def p := 1\n").unwrap();
+        assert_eq!(rows(lit_file.clone()), ["parent_rel"]);
+        std::fs::remove_file(&src_lit1).unwrap();
+        assert_eq!(rows(lit_file.clone()), ["parent_rel", "external_abs"]);
         // Lean code made the path from the source's place: the file of the other checkout doesn't matter.
         let key_made = [86; 32];
         assert!(cache.record_with_interface(
