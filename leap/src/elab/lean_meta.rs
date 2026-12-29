@@ -10739,13 +10739,21 @@ impl<C: Core> Elab<C> {
         }
     }
 
+    /// The first of `c`'s type and value that has metavariables or free variables, and which of them the kernel refuses it
+    /// for (`declHasMVars`, 3, or `declHasFVars`, 4), as its `check_no_metavar_no_fvar` finds them.
+    fn open_term(&self, c: &crate::env::Const) -> Option<(usize, Expr)> {
+        let ex = &self.m.st_ref().ex;
+        std::iter::once(c.ty).chain(c.eager_value()).find_map(|e| {
+            if ex.has_any_mvar(e) { Some((3, e)) } else { ex.has_fvar(e).then_some((4, e)) }
+        })
+    }
+
     pub(super) fn native_decl_term_refusal(&mut self, c: &crate::env::Const) -> R<Option<(String, env::State)>> {
-        let st = self.m.st_ref();
-        let Some(term) = std::iter::once(c.ty).chain(c.eager_value()).find(|&e| st.ex.has_any_mvar(e)) else { return Ok(None) };
+        let Some((kind, term)) = self.open_term(c) else { return Ok(None) };
         let mut meta = Meta::enter(self).ok_or_else(|| crate::meta::Ex::error("kernel refusal without the meta layer"))?;
         let rt = &mut meta.rt;
         let opts = options::caller(rt).map_err(crate::meta::Ex::trap)?;
-        let text = kernel_exception::decl_term_text(rt, 3, c.name, term, opts.borrow()).map_err(crate::meta::Ex::trap)?;
+        let text = kernel_exception::decl_term_text(rt, kind, c.name, term, opts.borrow()).map_err(crate::meta::Ex::trap)?;
         let info = env::preliminary_constant(rt, c).map_err(crate::meta::Ex::trap)?;
         Ok(Some((text, info)))
     }
@@ -10753,17 +10761,7 @@ impl<C: Core> Elab<C> {
     /// Reject a declaration carrying metavariables or free variables before sending it to the kernel,
     /// matching stock Lean's `declHasMVars` / `declHasFVars` kernel exceptions.
     pub(super) fn native_decl_open_refusal(&mut self, c: &crate::env::Const) -> R<Option<crate::meta::Ex>> {
-        let st = self.m.st_ref();
-        let found = std::iter::once(c.ty).chain(c.eager_value()).find_map(|e| {
-            if st.ex.has_any_mvar(e) {
-                Some((3usize, e, "declaration has metavariables"))
-            } else if st.ex.has_fvar(e) {
-                Some((4usize, e, "declaration has free variables"))
-            } else {
-                None
-            }
-        });
-        let Some((kind, term, fallback)) = found else { return Ok(None) };
+        let Some((kind, term)) = self.open_term(c) else { return Ok(None) };
         if let Some(mut meta) = Meta::enter(self) {
             let rt = &mut meta.rt;
             let opts = options::caller(rt).map_err(crate::meta::Ex::trap)?;
@@ -10771,7 +10769,8 @@ impl<C: Core> Elab<C> {
             return Ok(Some(crate::meta::Ex::error(format!("(kernel) {text}"))));
         }
         let name = self.m.st_ref().names.display(c.name);
-        Ok(Some(crate::meta::Ex::error(format!("(kernel) {fallback} '{name}'"))))
+        let has = if kind == 3 { "metavariables" } else { "free variables" };
+        Ok(Some(crate::meta::Ex::error(format!("(kernel) declaration has {has} '{name}'"))))
     }
 
     pub(super) fn preliminary_decl_info(&mut self, c: &crate::env::Const) -> R<env::State> {
