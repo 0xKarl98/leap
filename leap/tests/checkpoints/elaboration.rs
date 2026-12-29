@@ -1611,6 +1611,12 @@ fn terms_of_functions_in_patterns_are_stocks() {
     check_output_is_stocks("pattern_offsets", include_str!("../fixtures/pattern_offsets.lean"), "truncate.eq_def");
 }
 
+/// The info of an identifier's parts has the syntax that stock gives them, also when a macro made the identifier.
+#[test]
+fn parts_of_identifiers_have_stocks_syntax() {
+    check_output_is_stocks("ident_info", include_str!("../fixtures/ident_info.lean"), "raw=alias width=5");
+}
+
 /// Restoring after a postponed synthetic metavariable re-postpones (`resumePostponed`,
 /// `SavedState.restore (restoreInfo := true)`) drops the partial info written by `withInfoHole`,
 /// so enclosing `withSaveParentDeclInfoContext` (`let rec` / `where`) does not substitute a stale
