@@ -299,8 +299,10 @@ impl Images {
     /// Append the ranges mapped since `before`, a generation of these images, and return the present one; `None` for one of others.
     pub fn mapped_since(&self, before: Generation, ranges: &mut Vec<(usize, usize)>) -> Option<Generation> {
         if before.images != self.mapped.number { return None; }
-        ranges.extend_from_slice(&self.mapped.mapping.lock().unwrap()[before.logged..]);
-        Some(self.generation())
+        // Under one lock: a range logged after the copy is of a later generation.
+        let log = self.mapped.mapping.lock().unwrap();
+        ranges.extend_from_slice(&log[before.logged..]);
+        Some(Generation { images: self.mapped.number, logged: log.len() })
     }
 
     /// Log the regions `mapped`, before they are given to others, under the lock whose `log` this is.
@@ -897,6 +899,26 @@ fn module_parts(path: &std::path::Path) -> Result<[Region; 3], region::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generation_has_the_ranges_that_came_with_it_while_others_map() {
+        const RANGES: usize = 200_000;
+        let images = Images::new(Vec::new());
+        let region = |i: usize| Region { base: 0, begin: (i + 1) * 4096, size: 8, map_begin: 0, map_len: 0, root: std::ptr::null_mut(), fingerprint: [0; 32] };
+        std::thread::scope(|scope| {
+            let (reader, writer) = (images.clone(), images.clone());
+            scope.spawn(move || for i in 0..RANGES { writer.log(&mut writer.mapped.mapping.lock().unwrap(), &[region(i)]); });
+            let (mut at, mut ranges) = (reader.generation(), Vec::new());
+            at = Generation { logged: 0, ..at };
+            while ranges.len() < RANGES {
+                let before = ranges.len();
+                let now = reader.mapped_since(at, &mut ranges).unwrap();
+                assert_eq!(now.logged, at.logged + ranges.len() - before);
+                at = now;
+            }
+            assert!(ranges.iter().enumerate().all(|(i, r)| *r == range_of(&region(i)).unwrap()));
+        });
+    }
 
     #[test]
     fn imported_images_share_lazy_mappings_and_extension_index() {
