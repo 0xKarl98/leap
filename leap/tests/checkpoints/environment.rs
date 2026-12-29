@@ -1992,6 +1992,22 @@ fn a_files_commands_see_lakes_environment() {
         let (code, out, err) = run(&leap, &["lean", "Near.lean"]);
         assert!(code == Some(0) && out.contains("none, true"), "{out}\n{err}");
     }
+    // Nor does a dependency's build, and a check of its file takes nothing from that.
+    fs::create_dir(dir.join("within")).unwrap();
+    for (file, text) in [
+        ("within/lakefile.toml", "name = \"within\"\n[[lean_lib]]\nname = \"Inner\"\n"), ("within/lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("within/Inner.lean", "#eval show IO Bool from return (← IO.getEnv \"LEAN_SRC_PATH\").isSome\n"), ("Outer.lean", "import Inner\n"),
+        ("lakefile.toml", "name = \"p\"\n[[require]]\nname = \"within\"\npath = \"within\"\n[[lean_lib]]\nname = \"Outer\"\n"),
+    ] {
+        fs::write(dir.join(file), text).unwrap();
+    }
+    assert_eq!(run(&stock, &["update"]).0, Some(0));
+    for (args, seen) in [(["build", "Outer"], "false"), (["lean", "within/Inner.lean"], "true"), (["lean", "within/Inner.lean"], "true"), (["build", "Inner"], "false")] {
+        for bin in [&stock, &leap] {
+            let (code, out, err) = run(bin, &args);
+            assert!(code == Some(0) && out.contains(seen), "{bin:?} {args:?}: {out}\n{err}");
+        }
+    }
 }
 
 /// A project can have modules of its own below a root of Lean's own: `lean` finds those, and of Lean's own ones below that root none
