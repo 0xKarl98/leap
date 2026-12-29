@@ -3102,6 +3102,13 @@ impl LspSession {
         self.code_action_docs.remove(id);
     }
 
+    /// `version` has the text of the last pass, which got to its end.
+    pub(crate) fn adopt_version(&mut self, version: i64) {
+        crate::lsp::start_pass(version);
+        self.doc_version = version;
+        self.cached_doc = None;
+    }
+
     /// Advance background `$/leap/moduleRefs` collection by at most one uncached snapshot so
     /// interactive requests and edits can preempt between snapshots; once every snapshot is cached,
     /// encode and return the notification JSON for `version`.
