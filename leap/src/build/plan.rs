@@ -34,6 +34,9 @@ pub struct Plan {
     /// no `irArts` job for them unless a module it builds imports them.
     #[serde(default)]
     pub elab_only_targets: Vec<String>,
+    /// What the planned modules' libraries need built before them, each after what its own targets need.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<Needs>,
     /// Resolved native library mappings for this build invocation, embedded directly into a per-invocation plan file
     /// so child builds never race on a shared `natives.json` and `--olean-only` builds never panic when natives are
     /// absent or stale.
@@ -268,6 +271,16 @@ pub struct Target {
     pub exe: Option<Exe>,
 }
 
+/// The Lean code of the workspace that a library, or an executable, needs built before its first module (`needs`,
+/// `extraDepTargets`, its package's).
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Needs {
+    /// The modules of the plan that wait for it: the library's, or the executable's root.
+    pub waiting: Vec<String>,
+    /// The needed libraries' modules as one target, and the needed executables.
+    pub targets: Vec<Target>,
+}
+
 /// Native C-compilation specification of a workspace module (matching Lake's `Module.recBuildLeanCToOExport`
 /// and `LakeOptions.executable` checks).
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -389,8 +402,8 @@ impl Module {
     }
 }
 
-const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0011";
-const RUN_PLAN_BIN_MAGIC: &[u8; 8] = b"LPRN0011";
+const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0012";
+const RUN_PLAN_BIN_MAGIC: &[u8; 8] = b"LPRN0012";
 
 /// Extra metadata carried alongside a per-invocation run plan (`RUN_PLAN_BIN_MAGIC`) so trimmed workspace run plans
 /// preserve precomputed native keys and precompiled dependency module names without shipping full dependency rows.
@@ -438,6 +451,7 @@ pub(crate) struct PlanBin {
     custom_targets: Vec<CustomTarget>,
     #[serde(default)]
     elab_only_targets: Vec<String>,
+    needs: Vec<Needs>,
     native_files: Option<Vec<NativeFileBin>>,
     root_lean_options: Option<String>,
     root_lean_args: Vec<String>,
@@ -523,6 +537,7 @@ impl PlanBin {
             olean_only: plan.olean_only,
             custom_targets: plan.custom_targets.clone(),
             elab_only_targets: plan.elab_only_targets.clone(),
+            needs: plan.needs.clone(),
             native_files: plan.native_files.as_ref().map(|rows| {
                 rows.iter()
                     .map(|r| NativeFileBin {
@@ -599,6 +614,7 @@ impl PlanBin {
             olean_only: self.olean_only,
             custom_targets: self.custom_targets,
             elab_only_targets: self.elab_only_targets,
+            needs: self.needs,
             native_files: self.native_files.map(|rows| {
                 rows.into_iter()
                     .map(|r| NativeFile {
@@ -2559,6 +2575,48 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
     resolve_from_meta_with_kept(meta, kept_path, cwd, None, super::plan_cache::CapturedObs::default())
 }
 
+/// The order of `needed`, what libraries need with the modules of theirs in the plan, in which each is after what its own modules
+/// need. An error when some need each other, as in Lake.
+fn in_order_of_needs(needed: &[(&NeedsMeta, Vec<String>)], rows: &[Module]) -> Result<Vec<usize>, String> {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    if needed.is_empty() { return Ok(Vec::new()); }
+    let by_name: FxHashMap<&str, &Module> = rows.iter().map(|m| (m.name.as_str(), m)).collect();
+    let waits: FxHashMap<&str, usize> = needed.iter().enumerate().flat_map(|(i, (_, waiting))| waiting.iter().map(move |m| (m.as_str(), i))).collect();
+    // For each, those that a module it takes waits for.
+    let below: Vec<Vec<usize>> = needed.iter().map(|(n, _)| {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut todo: Vec<&str> = n.modules.iter().map(String::as_str).collect();
+        while let Some(m) = todo.pop() {
+            if seen.insert(m) && let Some(module) = by_name.get(m) { todo.extend(module.dependencies()); }
+        }
+        let mut below: Vec<usize> = seen.iter().filter_map(|m| waits.get(m).copied()).collect();
+        below.sort_unstable();
+        below.dedup();
+        below
+    }).collect();
+    let mut order = Vec::new();
+    // The path from a first one to the one at hand, with the next of each to look at.
+    for first in 0..needed.len() {
+        if order.contains(&first) { continue; }
+        let mut path = vec![(first, 0)];
+        while let Some(&(at, next)) = path.last() {
+            let Some(&to) = below[at].get(next) else {
+                order.push(at);
+                path.pop();
+                continue;
+            };
+            path.last_mut().expect("the one at hand").1 += 1;
+            if let Some(from) = path.iter().position(|&(i, _)| i == to) {
+                let names: Vec<String> = path[from..].iter().map(|&(i, _)| i).chain([to])
+                    .map(|i| format!("  {}/{}:extraDep", needed[i].0.package, needed[i].0.library)).collect();
+                return Err(format!("build cycle detected:\n{}", names.join("\n")));
+            }
+            if !order.contains(&to) { path.push((to, 0)); }
+        }
+    }
+    Ok(order)
+}
+
 fn resolve_from_meta_with_kept(
     mut meta: WorkspaceMeta,
     kept_path: &Path,
@@ -2990,7 +3048,7 @@ fn resolve_from_meta_with_kept(
     }
 
     // What the planned modules' libraries need first, and what the modules of that need.
-    let mut needed: Vec<&NeedsMeta> = Vec::new();
+    let mut needed: Vec<(&NeedsMeta, Vec<String>)> = Vec::new();
     let mut looked_at = 0;
     while looked_at < rows.len() {
         let name = rows[looked_at].name.clone();
@@ -3003,26 +3061,28 @@ fn resolve_from_meta_with_kept(
             }
         };
         let Some(&n) = needs.get(&owner) else { continue };
-        if needed.iter().any(|m| std::ptr::eq(*m, n)) { continue; }
-        needed.push(n);
+        if let Some((_, waiting)) = needed.iter_mut().find(|(m, _)| std::ptr::eq(*m, n)) {
+            waiting.push(name);
+            continue;
+        }
+        needed.push((n, vec![name]));
         for module in &n.modules {
             visiting.clear();
             visit(module, true, &meta, &parsed_libs, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives)?;
         }
     }
-    let mut needed_targets: Vec<Target> = needed.iter()
-        .map(|n| Target { target: n.library.clone(), modules: n.modules.clone(), exe: None }).collect();
-    for (package, name) in needed.iter().flat_map(|n| &n.exes) {
-        let exe = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name).expect("a needed executable of the workspace");
-        let root = &exe.root.name;
-        if meta.targets.iter().chain(&needed_targets).any(|t| t.exe.as_ref().is_some_and(|e| e.root == *root)) { continue; }
-        needed_targets.push(Target {
-            target: name.clone(), modules: vec![root.clone()],
-            exe: Some(Exe { root: root.clone(), file: exe.file.clone(), link: exe.link.clone() }),
+    let planned_needs = in_order_of_needs(&needed, &rows)?.into_iter().map(|i| {
+        let (n, waiting) = &needed[i];
+        let exes = n.exes.iter().map(|(package, name)| {
+            let exe = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name).expect("a needed executable of the workspace");
+            Target {
+                target: name.clone(), modules: vec![exe.root.name.clone()],
+                exe: Some(Exe { root: exe.root.name.clone(), file: exe.file.clone(), link: exe.link.clone() }),
+            }
         });
-    }
-    let needed_modules: FxHashSet<&str> = needed.iter().flat_map(|n| &n.modules).map(String::as_str).collect();
-    let elab_only_targets = meta.elab_only_targets.iter().filter(|m| !needed_modules.contains(m.as_str())).cloned().collect();
+        let modules = Target { target: n.library.clone(), modules: n.modules.clone(), exe: None };
+        Needs { waiting: waiting.clone(), targets: std::iter::once(modules).chain(exes).collect() }
+    }).collect();
 
     // Group planned modules whose library has native inputs (`hasNatives`).
     let standalone_by_pkg: FxHashMap<&str, StandaloneNativePkg> = meta
@@ -3051,14 +3111,15 @@ fn resolve_from_meta_with_kept(
     let plan = Plan {
         package_of: Default::default(),
         root: meta.root,
-        targets: meta.targets.into_iter().chain(needed_targets).collect(),
+        targets: meta.targets,
         modules: rows,
         env: meta.env,
         natives,
         leap_only: false,
         olean_only: false,
         custom_targets: meta.custom_targets,
-        elab_only_targets,
+        elab_only_targets: meta.elab_only_targets,
+        needs: planned_needs,
         native_files: None,
         root_lean_options: meta.root_lean_options.filter(|o| o.get() != "[]"),
         root_lean_args: meta.root_lean_args,
@@ -4030,6 +4091,7 @@ mod tests {
             olean_only: true,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -4194,6 +4256,7 @@ mod tests {
             ],
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             leap_only: false,
             olean_only: false,
             native_files: None,
@@ -4257,6 +4320,7 @@ mod tests {
             natives: vec![Natives { package: "r".into(), library: "N0".into(), modules: vec!["N0".into()], standalone: None }],
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             leap_only: false,
             olean_only: false,
             native_files: None,
@@ -4410,6 +4474,7 @@ mod tests {
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: Some(RawValue::from_string(
                 r#"[{"name":"pp.proofs","value":true,"frontend":true}]"#.into(),
@@ -5460,6 +5525,7 @@ mod tests {
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -5485,7 +5551,7 @@ mod tests {
         let plan = |package: &str, package_of: rustc_hash::FxHashMap<String, Option<String>>| super::Plan {
             package_of,
             root: Some("app".into()), targets: Vec::new(), modules: vec![module(package)], env: Vec::new(), natives: Vec::new(), leap_only: false, olean_only: false,
-            custom_targets: Vec::new(), elab_only_targets: Vec::new(), native_files: None, root_lean_options: None, root_lean_args: Vec::new(),
+            custom_targets: Vec::new(), elab_only_targets: Vec::new(), needs: Vec::new(), native_files: None, root_lean_options: None, root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(), root_server_options: None, git_checkouts: Vec::new(), lean_version: lean_rt::patches::base().version.to_owned(),
             workspace: super::WorkspaceLayout::default(), source_hash: None,
         };
@@ -5574,6 +5640,7 @@ mod tests {
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: Some(vec![native_row]),
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -5689,6 +5756,7 @@ mod tests {
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),

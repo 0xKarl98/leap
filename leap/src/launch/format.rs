@@ -9,7 +9,7 @@ use std::path::Path;
 /// The last bytes of a program executable.
 pub const MAGIC: &[u8; 8] = b"LEAPEXE1";
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Payload {
     /// The leap-elab binary that runs the program (`run-program`).
     pub runtime: String,
@@ -32,6 +32,16 @@ pub fn append(bytes: &mut Vec<u8>, payload: &Payload) {
     bytes.extend_from_slice(&json);
     bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
     bytes.extend_from_slice(MAGIC);
+}
+
+/// The payload at the end of `bytes`, if they end with one.
+#[allow(dead_code)]
+pub fn payload(bytes: &[u8]) -> Option<Payload> {
+    let rest = bytes.strip_suffix(MAGIC)?;
+    let (rest, len) = rest.split_at_checked(rest.len().checked_sub(8)?)?;
+    let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
+    let json = rest.get(rest.len().checked_sub(len)?..)?;
+    serde_json::from_slice(json).ok()
 }
 
 /// Read the appended payload of `file` if present, inspecting only its trailer first so plain binaries
@@ -70,14 +80,6 @@ pub fn read(file: &Path) -> Result<Payload, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn payload(bytes: &[u8]) -> Option<Payload> {
-        let rest = bytes.strip_suffix(MAGIC)?;
-        let (rest, len) = rest.split_at_checked(rest.len().checked_sub(8)?)?;
-        let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
-        let json = rest.get(rest.len().checked_sub(len)?..)?;
-        serde_json::from_slice(json).ok()
-    }
 
     #[test]
     fn a_payload_reads_back_from_after_the_launcher() {

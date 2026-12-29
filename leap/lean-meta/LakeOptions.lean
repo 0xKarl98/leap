@@ -615,20 +615,31 @@ def pluginsJ (ws : Workspace) (lib : LeanLib) : IO Json :=
       ("module", toJson <| module.map fun mod =>
         Json.mkObj [("name", toJson mod.name.toString), ("file", toJson mod.leanFile.toString)])]
 
-/-- `ws` in which a library or executable stands for its sources, those of its modules and of what they import: fetching one builds
-nothing, and has the trace of the sources. leap builds the Lean code that a library needs itself (`needsJ?`). -/
+/-- `ws` in which a library or executable stands for its sources, those of its modules and of what they import, with what the
+libraries of these need first: fetching one builds no Lean code, and has their trace. leap builds the Lean code that a library needs
+itself, before (`needsJ?`). -/
 def withLeanSources (ws : Workspace) : Workspace :=
   let sources {α : Type} (mods : Array Lake.Module) (a : α) : FetchM (Job α) := do
     let imports ← mods.mapM (·.transImports.fetch)
-    (Job.collectArray imports "imports").mapM fun imports => do
+    (Job.collectArray imports "imports").bindM fun imports => do
       let all := imports.foldl (init := mods) (· ++ ·)
-      let files : NameMap System.FilePath := all.foldl (init := {}) fun files mod => files.insert mod.name mod.leanFile
-      for (_, file) in files do addTrace (← computeTrace (TextFilePath.mk file))
-      return a
+      let mut files : NameMap System.FilePath := {}
+      let mut libs : Array LeanLib := #[]
+      for mod in all do
+        files := files.insert mod.name mod.leanFile
+        unless libs.any fun lib => lib.pkg.baseName == mod.lib.pkg.baseName && lib.name == mod.lib.name do libs := libs.push mod.lib
+      let needs ← libs.mapM (·.extraDep.fetch)
+      (Job.mixArray needs "needs").mapM fun _ => do
+        for (_, file) in files do addTrace (← computeTrace (TextFilePath.mk file))
+        return a
   let library := fun (lib : LeanLib) => do sources (← lib.getModuleArray) ()
   let elabArts : LibraryFacetConfig LeanLib.elabArtsFacet := mkFacetJobConfig library
   let irArts : LibraryFacetConfig LeanLib.irArtsFacet := mkFacetJobConfig library
-  let exe : LeanExeFacetConfig LeanExe.exeFacet := mkFacetJobConfig fun exe => sources #[exe.root] exe.file
+  let exe : LeanExeFacetConfig LeanExe.exeFacet := mkFacetJobConfig fun exe => do
+    (← sources #[exe.root] exe.file).mapM fun file => do
+      unless ← file.pathExists do
+        error s!"the executable {exe.name} is not built: a library or executable whose targets run it has to name it in `needs`"
+      return file
   ws.addFacetConfig elabArts.toFacetConfig |>.addFacetConfig irArts.toFacetConfig |>.addFacetConfig exe.toFacetConfig
 
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the

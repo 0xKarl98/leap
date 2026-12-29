@@ -3025,6 +3025,7 @@ fn file_plan(module: crate::build::plan::Module, leap_only: bool, olean_only: bo
         root: None,
         targets: Vec::new(),
         elab_only_targets: vec![module.name.clone()],
+        needs: Vec::new(),
         modules: vec![module],
         env: Vec::new(),
         natives: Vec::new(),
@@ -3285,16 +3286,11 @@ fn apply_lean_invocation_to_plan(plan: &mut Plan, targets: &[String], mode: Lean
     retain_modules_below(plan, targets, |m| !before.contains(&m.name));
 }
 
-/// Keep of `plan`'s modules `targets`, what they import or have as plugins, and those that `keeps` says, and of its native parts those of a module kept. Whether
-/// any module went.
+/// Keep of `plan`'s modules `targets`, what they import, have as plugins or need built before them, and those that `keeps` says, and
+/// of its native parts those of a module kept. Whether any module went.
 fn retain_modules_below(plan: &mut Plan, targets: &[String], keeps: impl Fn(&crate::build::plan::Module) -> bool) -> bool {
-    let by_name: rustc_hash::FxHashMap<&str, usize> = plan.modules.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
-    let mut stack: Vec<usize> = targets.iter().filter_map(|t| by_name.get(t.as_str()).copied()).collect();
-    let mut below = vec![false; plan.modules.len()];
-    while let Some(i) = stack.pop() {
-        if std::mem::replace(&mut below[i], true) { continue; }
-        stack.extend(plan.modules[i].dependencies().filter_map(|name| by_name.get(name).copied()).filter(|&j| !below[j]));
-    }
+    let below = needed_closure(plan, targets);
+    let below: Vec<bool> = plan.modules.iter().map(|m| below.contains(m.name.as_str())).collect();
     let before = plan.modules.len();
     let mut below = below.into_iter();
     plan.modules.retain(|m| below.next().expect("a mark for each module") || keeps(m));
@@ -3302,6 +3298,8 @@ fn retain_modules_below(plan: &mut Plan, targets: &[String], keeps: impl Fn(&cra
     let kept: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
     for n in &mut plan.natives { n.modules.retain(|m| kept.contains(m.as_str())); }
     plan.natives.retain(|n| !n.modules.is_empty());
+    for n in &mut plan.needs { n.waiting.retain(|m| kept.contains(m.as_str())); }
+    plan.needs.retain(|n| !n.waiting.is_empty());
     plan.modules.len() < before
 }
 
@@ -5120,7 +5118,9 @@ impl Workspace {
                             let _ = write_atomic(&diag_plan_path, json);
                         }
                         if let Some(mut pipe) = stdin.take() {
-                            let (avail_natives, verified_natives) = if !cfg.olean_only && !plan.natives.is_empty() {
+                            // What Lake builds for a library can use what the library needs, which leap builds after the plan.
+                            let builds_natives = !cfg.olean_only && !plan.natives.is_empty() && plan.needs.is_empty();
+                            let (avail_natives, verified_natives) = if builds_natives {
                                 if cfg.reconfigure {
                                     (Vec::new(), rustc_hash::FxHashSet::default())
                                 } else {
@@ -5129,7 +5129,7 @@ impl Workspace {
                             } else {
                                 (Vec::new(), rustc_hash::FxHashSet::default())
                             };
-                            if !cfg.olean_only && !plan.natives.is_empty() {
+                            if builds_natives {
                                 let prev_inline = self.inline_natives.borrow();
                                 let has_prev_inline = |pkg: &str, lib: &str| {
                                     prev_inline.as_ref().is_some_and(|rows| {
@@ -5167,6 +5167,7 @@ impl Workspace {
                                 && !is_no_targets
                                 && natives_out_opt.is_some()
                                 && !plan.custom_targets.is_empty()
+                                && plan.needs.is_empty()
                             {
                                 let custom_lines: String = plan
                                     .custom_targets
@@ -5585,6 +5586,27 @@ impl Workspace {
         self.build_inner(plan, modules, cfg, true, Leaves::WholeSet, None, None, &[])
     }
 
+    /// Build what the libraries of `modules` and of the modules below them need first, one after the other, as Lake does before it
+    /// looks at a module of such a library: the modules' code and jobs find the needed programs. Whether one failed.
+    fn build_needs(&self, plan: &Plan, modules: &[String], cfg: BuildCfg) -> bool {
+        if plan.needs.is_empty() { return false; }
+        let mut own = plan.clone();
+        retain_modules_below(&mut own, modules, |m| m.package != plan.root);
+        // Of a dependency's module that the plan has for another target, nothing is built.
+        let below: rustc_hash::FxHashSet<String> = needed_closure(plan, modules).into_iter().map(str::to_owned).collect();
+        for needs in std::mem::take(&mut own.needs) {
+            if !needs.waiting.iter().any(|m| below.contains(m)) { continue; }
+            let targets: Vec<String> = needs.targets.iter().flat_map(|t| t.modules.iter().cloned()).collect();
+            let mut stage = own.clone();
+            stage.targets = needs.targets;
+            stage.custom_targets.clear();
+            stage.elab_only_targets.clear();
+            retain_modules_below(&mut stage, &targets, |m| m.package != plan.root);
+            if self.build_inner(&mut stage, &targets, cfg, true, Leaves::Needed, None, None, &[]) { return true; }
+        }
+        false
+    }
+
     fn build_inner(
         &self,
         plan: &mut Plan,
@@ -5596,7 +5618,8 @@ impl Workspace {
         over: Option<Over<'_>>,
         dynlibs: &[PathBuf],
     ) -> bool {
-        let link_exes = leaves == Leaves::Programs;
+        if over.is_none() && self.build_needs(plan, modules, cfg) { return true; }
+        let link_exes = matches!(leaves, Leaves::Programs | Leaves::Needed);
         let toolchain = over.map_or(self.base.as_path(), |over| over.base);
         assert!(self.work.get() != ProjectWork::None, "a build before the command may build the project's modules");
         let (native_files, verified_natives) = if cfg.olean_only || !self.runs_jobs() {
@@ -5797,7 +5820,8 @@ impl Workspace {
             let user_store = crate::build::user_cache::UserCache::open().store().to_path_buf();
             let head = base.join("head.jsonl");
             let is_own = set_dir != self.set();
-            let mut sources = self.sources.take();
+            // The build that comes after a needed one reads them too.
+            let mut sources = if leaves == Leaves::Needed { self.sources.borrow().clone() } else { self.sources.take() };
             sources.add(plan.modules.iter().map(|m| (m.name.as_str(), m.file.as_path())));
             // A set of the command's own says nothing of the workspace's builds.
             let waiting = if is_own { Vec::new() } else { self.keep_waiting(&run_out, &built_raw, &plan.workspace) };
@@ -5878,6 +5902,7 @@ impl Workspace {
         }
         // `lake lean` ends as `lean` does: the messages say what failed.
         if lean_file.is_some() && failed == modules { return true; }
+        if leaves == Leaves::Needed && failed.is_empty() { return false; }
         finish_report(&failed, cfg)
     }
 
@@ -6778,6 +6803,7 @@ impl Workspace {
                 olean_only: cfg.olean_only,
                 custom_targets: plan.custom_targets.clone(),
                 elab_only_targets: plan.elab_only_targets.clone(),
+                needs: Vec::new(),
                 native_files: Some(native_files),
                 root_lean_options: plan.root_lean_options.clone(),
                 root_lean_args: plan.root_lean_args.clone(),
@@ -9865,7 +9891,7 @@ impl Workspace {
             modules,
             base,
             lean_version: lean_rt::patches::active().version.to_owned(),
-        });
+        }, exe.link.as_ref().is_some_and(|link| !link.support_interpreter));
     }
 }
 
@@ -10236,6 +10262,8 @@ enum Leaves {
     WholeSet,
     /// Their builds, and the plan's executables.
     Programs,
+    /// The same, for a build that comes after.
+    Needed,
 }
 
 /// The roots of a workspace that wait for the kernel ([`crate::build::DEFER_ROOTS`]). A root that only imports is
@@ -10410,6 +10438,17 @@ impl<'a, 'm> ReportScope<'a, 'm> {
 /// failure gating to modules actually imported by (or equal to) the user-requested targets.
 fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash::FxHashSet<&'a str> {
     closure_over(plan, roots, |m, add| m.dependencies().for_each(add))
+}
+
+/// [`transitive_module_closure`] with what the modules need built before them.
+fn needed_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash::FxHashSet<&'a str> {
+    let mut below = transitive_module_closure(plan, roots);
+    // What one needs comes after what that needs.
+    for needs in plan.needs.iter().rev() {
+        if !needs.waiting.iter().any(|m| below.contains(m.as_str())) { continue; }
+        for target in &needs.targets { below.extend(transitive_module_closure(plan, &target.modules)); }
+    }
+    below
 }
 
 /// The modules whose code an executable with the root module `root` links: it and those it imports, of a library with plugins
@@ -18311,6 +18350,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -18355,6 +18395,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -18783,6 +18824,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             root_lean_options: None,
             root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(),
@@ -18804,6 +18846,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             root_lean_options: None,
             root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(),
@@ -18975,6 +19018,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -19073,6 +19117,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             root_lean_options: None,
             root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(),
@@ -19094,6 +19139,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             root_lean_options: None,
             root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(),
@@ -19141,6 +19187,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             root_lean_options: None,
             root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(),
@@ -19207,6 +19254,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             root_lean_options: None,
             root_lean_args: Vec::new(),
             more_global_server_args: Vec::new(),
@@ -19534,6 +19582,7 @@ package dep
                 target: "auditModules".into(),
             }],
             elab_only_targets: vec!["UsedNat".into()],
+            needs: Vec::new(),
             native_files: Some(Vec::new()),
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -19615,6 +19664,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -20375,6 +20425,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -20561,6 +20612,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -20801,6 +20853,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -20905,6 +20958,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -21016,6 +21070,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -21426,6 +21481,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -21636,6 +21692,7 @@ package dep
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),

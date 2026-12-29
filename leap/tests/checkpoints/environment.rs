@@ -1555,6 +1555,75 @@ fn targets_build_the_lean_code_that_they_need() {
     }
 }
 
+/// What a library or program needs is built before its first module, whichever command builds that: a chain of needs without an
+/// import between them, a needed program that a module looks for as it is elaborated and that the program runs, in `build`, `exe`
+/// and `test`, from a clean checkout and with the needed program gone, and what a change of each rebuilds. Libraries that need each
+/// other are an error.
+#[test]
+fn what_a_target_needs_is_built_before_it() {
+    use std::fs;
+    let fixture = Project::temporary("needs-order");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let config = |extra_needs: &str| format!("name = \"p\"\ndefaultTargets = [\"app\"]\ntestDriver = \"app\"\n[[input_file]]\nname = \"data\"\npath = \"data.txt\"\n\
+        [[lean_lib]]\nname = \"Extra\"\nneeds = [\"{extra_needs}\"]\n[[lean_lib]]\nname = \"Mid\"\nneeds = [\"Extra\"]\n\
+        [[lean_exe]]\nname = \"tool\"\nroot = \"Tool\"\n[[lean_exe]]\nname = \"app\"\nroot = \"App\"\nneeds = [\"Mid\", \"tool\"]\n");
+    let app = "import Lean\nrun_cmd do\n  unless (← System.FilePath.pathExists \".lake/build/bin/tool\") do throwError \"no tool yet\"\n\
+        def main : IO Unit := do\n  IO.print (\"app: \" ++ (← IO.Process.run { cmd := \".lake/build/bin/tool\" }))\n";
+    let run = |bin: &std::path::Path| {
+        let name = bin.file_name().unwrap().to_str().unwrap().to_owned();
+        let project = |dir: &str| {
+            let dir = root.join(format!("{name}-{dir}"));
+            fs::create_dir_all(&dir).unwrap();
+            for (path, source) in [
+                ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), ("lakefile.toml", &config("data")), ("data.txt", "one\n"), ("Extra.lean", "def e := 1\n"),
+                ("Mid.lean", "def m := 1\n"), ("Tool.lean", "def main : IO Unit := IO.println \"tool\"\n"), ("App.lean", app),
+            ] { fs::write(dir.join(path), source).unwrap(); }
+            dir
+        };
+        let command = |dir: &std::path::Path, args: &[&str]| {
+            let mut command = Command::new(bin);
+            command.args(args).current_dir(dir).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false")
+                .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAP_BUILD_CACHE");
+            run_fixture_command(&mut command)
+        };
+        let text = |out: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let mut steps = Vec::new();
+        let dir = project("build");
+        for (step, path, source) in [
+            ("clean", "data.txt", "one\n"), ("nothing", "data.txt", "one\n"), ("the file at the end of the chain", "data.txt", "two\n"),
+            ("its library", "Extra.lean", "def e := 2\n"), ("the program", "Tool.lean", "def main : IO Unit := IO.println \"tool 2\"\n"),
+        ] {
+            fs::write(dir.join(path), source).unwrap();
+            let out = command(&dir, &["build"]);
+            let text = text(&out);
+            assert!(out.status.success(), "{step}, {name}:\n{text}");
+            let built: Vec<&str> = ["Extra", "Mid", "Tool", "App"].into_iter()
+                .filter(|m| text.lines().any(|l| l.split_once("Built ").is_some_and(|(_, l)| l.split(' ').next() == Some(*m)))).collect();
+            steps.push(format!("{step}: {built:?}"));
+        }
+        for verb in ["exe", "test"] {
+            let dir = project(verb);
+            let args: &[&str] = if verb == "exe" { &["exe", "app"] } else { &["test"] };
+            for step in ["clean", "built", "no tool"] {
+                if step == "built" { assert!(command(&dir, &["build"]).status.success(), "{verb}, {name}"); }
+                if step == "no tool" { fs::remove_file(dir.join(".lake/build/bin/tool")).unwrap(); }
+                let out = command(&dir, args);
+                let text = text(&out);
+                assert!(out.status.success(), "{verb}, {step}, {name}:\n{text}");
+                let said: Vec<&str> = text.lines().filter(|l| l.starts_with("app: ")).collect();
+                steps.push(format!("{verb}, {step}: {said:?}"));
+            }
+        }
+        fs::write(dir.join("lakefile.toml"), config("Mid")).unwrap();
+        let out = command(&dir, &["build", "Mid"]);
+        steps.push(format!("a cycle: {} {}", out.status.success(), text(&out).contains("build cycle detected")));
+        steps
+    };
+    assert_eq!(run(&leap), run(&stock));
+}
+
 /// `lake env lean [--run] FILE` runs no job of a built project, whoever built it, though a library there needs a target and links C
 /// code: leap runs that code as it was linked last, and where it never linked it, calling it is an error, as with stock's `lean`.
 #[test]
