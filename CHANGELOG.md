@@ -12,6 +12,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
+- The info of a `match` has stock Lean's types, elaborators and positions, also in an `example`, where linters could not infer the type of a `match`. The types in info trees no longer show universe levels as unsolved that are solved, and parentheses, `·` functions and `nomatch` are recorded as the macros that they are (#1439).
 
 ## 4.37-0.17, 4.36-0.17
 
