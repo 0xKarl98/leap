@@ -12445,7 +12445,8 @@ fn common_ws_prefix_hits<'a>(
         .collect()
 }
 
-/// Whether the last build that made do with the set in `dir`, smaller than its own, wanted the set `key`; from now on it did.
+/// Whether the last build that chose the set in `dir` wanted the set `key`; from now on it did. Workspaces that share the
+/// set share this hint too: it only decides when a larger set is written.
 fn ws_set_wanted_again(dir: &Path, key: &str) -> bool {
     let wanted = dir.join("wanted");
     if std::fs::read_to_string(&wanted).is_ok_and(|last| last == key) { return true; }
@@ -12538,7 +12539,7 @@ fn select_or_create_ws_prefix_set_in(
         // With a smaller set, the rest comes from the cache. Going back and forth between contents wants another set each
         // time, and writing one takes longer than all else in such a build.
         if let Some((covered_count, _, chosen)) = best
-            && (covered_count * 4 >= exact_hits.len() * 3 || !ws_set_wanted_again(&chosen.dir, &key))
+            && (!ws_set_wanted_again(&chosen.dir, &key) || covered_count * 4 >= exact_hits.len() * 3)
         {
             crate::build::deps::DependencySet::renew(&chosen.dir);
             let _ = std::fs::File::options()
@@ -19773,14 +19774,15 @@ package dep
             .expect("reuse non-stand-in ws-set under --no-olean");
         assert_eq!(sel4.dir, sel2.dir);
 
-        // A subset below 75% serves a set wanted for the first time. Wanted again by the next build, the set is written.
+        // A subset below 75% serves a set wanted for the first time, also after a build it serves otherwise. Wanted again by
+        // the very next build, the set is written.
         let h_g = make_art("Ws.G", b"g1", Origin::Built);
         let h_g2 = make_art("Ws.G", b"g2", Origin::Built);
         let (e_g, e_g2) = (mk_entry(h_g, None), mk_entry(h_g2, None));
         let with_g = |g| vec![("Ws.A", &e_a), ("Ws.B", &e_b), ("Ws.C", &e_c), ("Ws.E", &e_e), ("Ws.G", g)];
         let select = |hits: &[_]| super::select_or_create_ws_prefix_set_in(&ws_root, ws_a, base_view, &store, hits, false, 2).expect("a ws-set");
-        for g in [&e_g, &e_g2, &e_g] {
-            assert_eq!(select(&with_g(g)).dir, sel2.dir);
+        for hits in [with_g(&e_g), with_g(&e_g2), with_g(&e_g), hits2.clone(), with_g(&e_g), hits3.clone(), with_g(&e_g)] {
+            assert_eq!(select(&hits).dir, sel2.dir);
         }
         let written = select(&with_g(&e_g));
         assert_eq!(written.covered.len(), 5);
