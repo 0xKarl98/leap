@@ -879,7 +879,7 @@ mod tests {
             let earlier = Earlier::read(&set);
             let mut sources = Sources::default();
             sources.add(modules.iter().map(|m| (*m, Path::new(*m))));
-            let left_out = modules.iter().map(|m| ((*m).to_owned(), format!("{:064x}", 2))).collect();
+            let left_out = modules.iter().map(|m| ((*m).to_owned(), format!("{:064x}", 1))).collect();
             record(&set, &earlier, &Made { dir: &f.dir.join("ws"), workspace: &ws, sources: &sources, names: &Default::default(), left_out: &left_out, begun: SystemTime::now() }).unwrap();
         };
         let lost = |module: &str| {
@@ -998,7 +998,7 @@ mod tests {
         let own = |modules: &[&str], version: u8| {
             let set = f.dir.join("ws/set");
             let earlier = Earlier::read(&set);
-            std::fs::write(set.join("modules.txt"), format!("Dep 1\n{}", modules.iter().map(|m| format!("{m} {version}\n")).collect::<String>())).unwrap();
+            std::fs::write(set.join("modules.txt"), format!("Dep {:064x}\n{}", 1, modules.iter().map(|m| format!("{m} {version:064x}\n")).collect::<String>())).unwrap();
             let names = modules.iter().map(|m| m.to_string()).collect();
             let mut sources = Sources::default();
             sources.add(modules.iter().map(|m| (*m, Path::new(*m))));
@@ -1010,10 +1010,11 @@ mod tests {
         // The dependency leaves the set, and stock's older build of it is not leap's.
         let set = f.dir.join("ws/set");
         let earlier = Earlier::read(&set);
-        std::fs::write(set.join("modules.txt"), "Lib 3\n").unwrap();
+        let manifest = format!("Lib {:064x}\n", 3);
+        std::fs::write(set.join("modules.txt"), &manifest).unwrap();
         std::fs::write(&layers, "toolchain 0\nbase 0\n").unwrap();
         record(&set, &earlier, &Made { dir: &f.dir.join("ws"), workspace: &ws, sources: &Sources::default(), names: &Default::default(), left_out: &Default::default(), begun: SystemTime::now() }).unwrap();
-        let found = FoundBuilds::read(&set, "Lib 3\n", &f.dir.join("ws"), &ws, ws.packages.iter().map(|p| p.lean_lib_dir.clone()).collect(), Vec::new());
+        let found = FoundBuilds::read(&set, &manifest, &f.dir.join("ws"), &ws, ws.packages.iter().map(|p| p.lean_lib_dir.clone()).collect(), Vec::new());
         assert!(found.has("Lib") && !found.has("Dep") && found.is_superseded("Dep", &f.lib("a").join("Dep.olean")));
     }
 
