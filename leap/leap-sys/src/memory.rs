@@ -40,8 +40,8 @@ fn cgroup_available_in(mut dir: PathBuf, root: &Path, mut available: u64) -> u64
             (a, b) => a.or(b),
         };
         if let (Some(limit), Some(current)) = (limit, parse_limit("memory.current")) {
-            let caches = read("memory.stat").map_or(0, |stat| reclaimable(&stat));
-            let used = current.saturating_sub(caches.saturating_sub(protected_from(&dir)));
+            let reclaimable = read("memory.stat").map_or(0, |stat| reclaimable(&stat));
+            let used = current.saturating_sub(reclaimable.saturating_sub(protected_from(&dir)));
             available = available.min(limit.saturating_sub(used));
         }
         if dir == root || !dir.starts_with(root) || !dir.pop() { return available; }
@@ -49,20 +49,27 @@ fn cgroup_available_in(mut dir: PathBuf, root: &Path, mut available: u64) -> u64
 }
 
 /// What the kernel can take back of the memory of a cgroup with the `memory.stat` text `stat`, as it estimates `MemAvailable` for the
-/// whole system: the file cache, whether used once or often, but for what has still to be written, and the kernel's caches of names and
-/// inodes, each less a reserve. Shared memory is in neither: it is no `active_file` or `inactive_file`.
+/// whole system: its [`caches`], each less a reserve.
 #[cfg(any(target_os = "linux", test))]
 fn reclaimable(stat: &str) -> u64 {
     const RESERVE: u64 = 128 << 20;
-    let bytes = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok()).unwrap_or(0);
-    let unwritten = bytes("file_dirty").saturating_add(bytes("file_writeback"));
-    let file = bytes("active_file").saturating_add(bytes("inactive_file")).saturating_sub(unwritten);
-    [file, bytes("slab_reclaimable")].into_iter().map(|n| n - RESERVE.min(n / 2)).fold(0, u64::saturating_add)
+    caches(stat).into_iter().map(|n| n - RESERVE.min(n / 2)).fold(0, u64::saturating_add)
 }
 
-/// What the kernel does not take back of the caches below cgroup `dir` when `dir` is at its limit: of each child that has a `memory.min`,
-/// the caches within it. Only the children's own `memory.min` counts there (`mem_cgroup_calculate_protection`): not `dir`'s, which holds
-/// against the limits above `dir`, and of the cgroups below a child no more than the child's.
+/// The caches in the `memory.stat` text `stat` that can go without being written: the file cache, whether used once or often, but for what
+/// has still to be written, and the kernel's caches of names and inodes. Shared memory is in neither: it is no `active_file` or
+/// `inactive_file`.
+#[cfg(any(target_os = "linux", test))]
+fn caches(stat: &str) -> [u64; 2] {
+    let bytes = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok()).unwrap_or(0);
+    let unwritten = bytes("file_dirty").saturating_add(bytes("file_writeback"));
+    [bytes("active_file").saturating_add(bytes("inactive_file")).saturating_sub(unwritten), bytes("slab_reclaimable")]
+}
+
+/// At most how much of the caches below cgroup `dir` the kernel keeps when `dir` is at its limit: of each child that has a `memory.min`, that
+/// much. Only the children's own `memory.min` counts there (`mem_cgroup_calculate_protection`): not `dir`'s, which holds against the limits
+/// above `dir`, and the cgroups below a child share the child's. They can have all of it for their caches, so it is not split between the
+/// child's caches and its other memory.
 #[cfg(any(target_os = "linux", test))]
 fn protected_from(dir: &Path) -> u64 {
     let Ok(children) = fs::read_dir(dir) else { return 0 };
@@ -71,9 +78,7 @@ fn protected_from(dir: &Path) -> u64 {
         let read = |f: &str| fs::read_to_string(c.path().join(f)).unwrap_or_default();
         let min = read("memory.min");
         let min = if min.trim() == "max" { u64::MAX } else { min.trim().parse().unwrap_or(0) };
-        if min == 0 { return 0; }
-        let current: u64 = read("memory.current").trim().parse().unwrap_or(0);
-        reclaimable(&read("memory.stat")).saturating_sub(current.saturating_sub(min))
+        if min == 0 { 0 } else { caches(&read("memory.stat")).into_iter().fold(0, u64::saturating_add).min(min) }
     }).fold(0, u64::saturating_add)
 }
 
@@ -356,7 +361,17 @@ mod tests {
             assert_eq!(available(), gib, "{min}");
         }
         cgroup("slice/service", 8 * gib, 0, 8 * gib, &(3 * gib).to_string());
-        assert_eq!(available(), 6 * gib);
+        assert_eq!(available(), 6 * gib - reserve);
+        // A service whose own `memory.min` a part of it can have for its caches alone, while the rest holds memory that can't be dropped.
+        cgroup("slice", 9 * gib, 5 * gib, 4 * gib, "0");
+        cgroup("slice/service", 8 * gib, 4 * gib, 4 * gib, &(5 * gib).to_string());
+        assert_eq!(available(), gib);
+        // Many small services: the reserve is the slice's, once.
+        cgroup("slice", 9 * gib, gib, 8 * gib, "0");
+        fs::remove_dir_all(root.join("slice/service")).unwrap();
+        for i in 0..32 { cgroup(&format!("slice/small{i}"), gib / 4, 0, gib / 4, &(gib / 2).to_string()); }
+        assert_eq!(available(), gib);
+        for i in 0..32 { fs::remove_dir_all(root.join(format!("slice/small{i}"))).unwrap(); }
         // What the slice keeps from the limits above it doesn't matter at its own.
         cgroup("slice/service", 8 * gib, 0, 8 * gib, "0");
         fs::write(slice.join("memory.min"), format!("{}\n", 10 * gib)).unwrap();
