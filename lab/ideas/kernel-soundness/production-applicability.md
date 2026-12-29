@@ -124,7 +124,7 @@ Although the binary links Lean’s runtime, the worker enters at `leap/src/main.
 
 ### Reading untrusted module files
 
-For compiled modules, `spawn_decoder_child` starts a fresh executable with `--leanchecker-decode-child`. The child decodes Lean’s `.olean` files or Leap’s module and constants data. The parent reads framed values from a pipe with `WireReader` and constructs kernel handles locally. Process separation alone does not establish that the frames faithfully represent the input files. Check the parent’s validation and the host assumptions for the entire replay. The child applies filesystem and network restrictions only when the request supplies `sandbox_ro_paths`.
+For compiled modules, `spawn_decoder_child` starts the same executable again as a child process with `--leanchecker-decode-child`. The child decodes Lean’s `.olean` files or Leap’s module and constants data. The parent reads framed values from a pipe with `WireReader` and constructs kernel handles locally. Process separation alone does not establish that the frames faithfully represent the input files. Check the parent’s validation and the host assumptions for the entire replay. The child applies filesystem and network restrictions only when the request supplies `sandbox_ro_paths`.
 
 For `--from-export`, `parse_export_reader` parses line-delimited JSON in the checking process. Its translation and the parent’s stream handling both lie outside the kernel proof.
 
@@ -178,7 +178,7 @@ Every successful image load requires an earlier successful image write, in the s
 
 Replay constructs declarations from the input files. It imports no kernel section and loads no bootstrap image. This includes core declarations read from Leap’s shipped artifacts. The kernel theorem needs no earlier producer for those files.
 
-Default replay can use a flat input or module views. With views, `replay_views_isolated_from` names modules and obtains dependency hashes from earlier commits in this run. It opens each module, submits declarations, flushes and checks the generated declarations. It rolls back a final target with no dependents. For other modules it commits a section and registers any unexposed definitions outside the transaction. The sections stay within the run. The multi-process theorem’s collision alternative still applies to these commits.
+Default replay can use a flat input or module views. With views, `replay_views_isolated_from` names modules and obtains dependency hashes from earlier commits in this run. It opens each module, submits declarations, flushes and checks the generated declarations. It rolls back a final target with no dependents. For other modules it commits a section. Where a later module imports it with definitions hidden, the checker registers those definitions after the commit. The sections stay within the run. The multi-process theorem’s collision alternative still applies to these commits.
 
 ### A module built from source
 
@@ -240,7 +240,7 @@ The conditions above apply to each use. For runs that load saved kernel state, i
 | Build (`leap build` or `lake build`) | Each published module contains the committed kernel section. A failed source build publishes no artifact from that attempt. After an edit, a root that only imports can wait for its commit. It is elaborated, which checks its imports for clashing names, and declares nothing, but has no artifact, is in no set and is not published. No kernel has then accepted its imports together. The first build that needs it commits it as any other module. Suppressing a refusal diagnostic with `suppressElabErrors` still fails the source build. On success, check which declarations the module retained. Lean code can catch an exception or capture a diagnostic. The kernel checks any replacement separately. |
 | Command line (`leap`, `leap exe`, `--run-main`) | Checking and building carry the same guarantee as a build. Running a checked program gives no guarantee about its runtime behavior. The standalone `leap-kernel` reader for line-delimited JSON (`read_and_check` in `kernel/src/main.rs`) is outside the claim. |
 | Language server | For a completed document version, the editor receives the checking diagnostics for the submitted declarations, and an error-free result covers that version’s retained declarations. The server publishes no compiled module. |
-| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. Imported theorem proofs may be omitted and their statements accepted as axioms. |
+| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. The checker can omit imported proofs and accept their statements as axioms. Soundness then holds relative to those axioms. The consistency result does not cover declarations that depend on such extra axioms. |
 | `leanchecker --fresh`, `leap check` and `lake check` | Fresh replay includes proofs from transitive imports. The check commands can reject an axiom before completing kernel replay. Only declarations actually accepted are covered. |
 | Replay with `--from-export` | The typed calls used to check the export are covered, independently of the standalone `leap-kernel` reader. |
 
