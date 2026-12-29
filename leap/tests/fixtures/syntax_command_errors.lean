@@ -1,0 +1,52 @@
+import Lean
+open Lean Elab Command Term
+
+/-! Errors in the bodies of commands that extend the syntax. -/
+
+elab "#a" : command => do
+  let mark := ""
+  if ["?m."].any mark.endsWith then logInfo "x"
+elab "#b" : command => do
+  logInfo (1 + "x")
+elab "c%" : term => do
+  let x ← foo
+  return x
+elab "d%" x:term : term => do
+  elabTerm x (some 3)
+macro "e%" x:term : term => do
+  let y := x.foo
+  `($y)
+macro_rules
+  | `(d% $x) => return (3 : Nat)
+elab_rules : term
+  | `(d% $x) => do logInfo (1 + "x"); throwUnsupportedSyntax
+elab "f%" : term => do
+  let rec g (n : Nat) : Nat := n + "a"
+  return mkNatLit (g 1)
+elab "g%" : term => do
+  let x := none
+  return mkNatLit 1
+elab "h%" x:term : term <= t => do
+  exact elabTerm x t
+macro "i%" : term => `(1) + 1
+elab "j%" x:term : term => (fun y => y) x
+elab "k%" : tactic => do
+  let y : Nat := ← Tactic.getMainGoal
+elab "l%" : term => do
+  throwError "at {(← read).nothing}"
+elab "m%" : command => fun x => x
+elab "n%" : term => return _
+elab "o%" : term => sorry
+macro "p%" x:ident : command => `(def $x := $y)
+
+-- The commands themselves, whose elaborators failed.
+#a
+example := c%
+example := d% 2
+example : Nat := h% 3
+example := f%
+
+-- A `let` without a type in an ordinary definition.
+def g : TermElabM Expr := do
+  let x := none
+  return mkNatLit 1

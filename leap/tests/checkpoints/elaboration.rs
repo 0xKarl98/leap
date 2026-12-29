@@ -1572,22 +1572,31 @@ fn elab_general_compat_matches_stock() {
     ]);
 }
 
-/// leap's output for the file `source` is stock's, which contains `expected`.
+/// leap's output for the file `source` and its exit status are stock's, but for the numbers of metavariables: these
+/// depend on how many an implementation makes. Stock's output contains `expected`.
 #[track_caller]
 fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
     let fixture = Project::temporary(name);
     let root = &fixture.0;
     let (leap, home, elan) = leap_install(root);
     std::fs::write(root.join("Test.lean"), source).unwrap();
-    let messages = |command: &mut Command| {
+    let run = |command: &mut Command| {
         let out = run_fixture_command(command.current_dir(root).arg("Test.lean").env("ELAN_HOME", &elan).env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
             .env_remove("LEAP_BUILD_CACHE").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
-        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap()
+        let mut text = String::new();
+        let mut number = false;
+        for c in String::from_utf8(out.stdout).unwrap().chars() {
+            if number && c.is_ascii_digit() { continue; }
+            text.push(c);
+            number = text.ends_with("?m.") || text.ends_with("?u.");
+        }
+        (text, out.status.code())
     };
-    let stock = messages(&mut Command::new(elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lean")));
-    assert!(stock.contains(expected), "{stock}");
-    assert_eq!(messages(Command::new(&leap).args(["env", "lean"]).env("HOME", &home)), stock);
+    let stock = run(&mut Command::new(elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lean")));
+    assert!(stock.0.contains(expected), "{}", stock.0);
+    let leap = run(Command::new(&leap).args(["env", "lean"]).env("HOME", &home));
+    assert_eq!(leap.0, stock.0);
+    assert_eq!(leap.1, stock.1);
 }
 
 /// The identifiers and projections of a pattern have the info that stock gives them, which linters and the editor read: functions with their
@@ -1595,6 +1604,13 @@ fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
 #[test]
 fn terms_of_patterns_have_stocks_info() {
     check_output_is_stocks("pattern_terms", include_str!("../fixtures/pattern_terms.lean"), "2: Bar.b false");
+}
+
+/// The body of an `elab`, `macro`, `macro_rules` or `elab_rules` command that fails has stock's errors at their places,
+/// and no others (#1460).
+#[test]
+fn bodies_of_syntax_commands_have_stocks_errors() {
+    check_output_is_stocks("syntax_command_errors", include_str!("../fixtures/syntax_command_errors.lean"), "failed to infer `let` declaration type");
 }
 
 /// A `match` and what its elaboration expands to have stock's info: types, elaborators and positions, and the types a
