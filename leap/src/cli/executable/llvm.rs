@@ -275,7 +275,7 @@ pub(super) fn load_base_world(
     Ok(ExeWorld::with_base(flat))
 }
 
-const CACHED_DELTA_VERSION: u32 = 2;
+const CACHED_DELTA_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CachedModuleDelta {
@@ -283,10 +283,42 @@ pub(super) struct CachedModuleDelta {
     build_id: String,
     compiler_id: [u8; 32],
     artifact_hash: Hash,
+    pub(super) content_hash: Hash,
     pub(super) import_world_hash: Hash,
     pub(super) delta_hash: Hash,
     pub(super) delta: ModuleWorldDelta,
     pub(super) direct: Vec<DirectImport>,
+}
+
+/// Manifest-independent content hash of an `.oleap` artifact (header fields plus every section's
+/// length and blake3 hash from the directory, excluding the transitive `Manifest` dep hashes that
+/// are already covered by `import_world_hash`).
+fn artifact_content_hash(
+    header: &crate::artifact::Header,
+    dir: &crate::artifact::Directory,
+) -> Hash {
+    let mut h = blake3::Hasher::new();
+    h.update(b"direct-llvm-content-v1\0");
+    h.update(&(header.module.len() as u64).to_le_bytes())
+        .update(header.module.as_bytes());
+    h.update(&[header.origin as u8]);
+    h.update(&header.base);
+    h.update(&(header.direct.len() as u64).to_le_bytes());
+    for imp in &header.direct {
+        h.update(&(imp.module.len() as u64).to_le_bytes())
+            .update(imp.module.as_bytes());
+        h.update(&[u8::from(imp.public), u8::from(imp.all), u8::from(imp.meta)]);
+    }
+    for sec in crate::artifact::SECTIONS {
+        if let Ok((_, len, sec_hash)) = dir.place(sec) {
+            h.update(&[1u8, sec as u8]);
+            h.update(&(len as u64).to_le_bytes());
+            h.update(&sec_hash);
+        } else {
+            h.update(&[0u8, sec as u8]);
+        }
+    }
+    h.finalize().into()
 }
 
 fn extract_delta_from_artifact(
@@ -315,28 +347,40 @@ fn extract_delta_from_artifact(
     Ok((delta, header.direct))
 }
 
-/// Fast-path probe of a module's cached sidecar (`<o_path>.o.world`) and direct imports: returns
-/// `(Some(cached), direct)` if `version`, `build_id`, `compiler_id`, and `artifact_hash` all match
-/// (caller still validates `import_world_hash` in topological order), or `(None, header.direct)`
-/// reading only the tiny `.oleap` header.
+/// Fast-path probe of a module's cached sidecar (`<o_path>.o.world`), manifest-independent content
+/// hash, and direct imports: returns `(Some(cached), content_hash, direct)` without opening the
+/// `.oleap` when `artifact_hash` matches, or after reading only the tiny `.oleap` header when an
+/// upstream edit re-keyed the artifact manifest without changing this module's sections (caller
+/// still validates `import_world_hash` in topological order).
 pub(super) fn probe_module_delta_and_imports(
     artifact_path: &Path,
     hash: &Hash,
     compiler_id: &[u8; 32],
     cache_path: &Path,
-) -> Result<(Option<CachedModuleDelta>, Vec<DirectImport>), String> {
-    if let Ok(bytes) = std::fs::read(cache_path)
-        && let Ok(cached) = bincode::deserialize::<CachedModuleDelta>(&bytes)
-        && cached.version == CACHED_DELTA_VERSION
-        && cached.build_id == env!("LEAP_BUILD_ID")
-        && cached.compiler_id == *compiler_id
+) -> Result<(Option<CachedModuleDelta>, Hash, Vec<DirectImport>), String> {
+    let valid_cached = std::fs::read(cache_path)
+        .ok()
+        .and_then(|bytes| bincode::deserialize::<CachedModuleDelta>(&bytes).ok())
+        .filter(|c| {
+            c.version == CACHED_DELTA_VERSION
+                && c.build_id == env!("LEAP_BUILD_ID")
+                && c.compiler_id == *compiler_id
+        });
+    if let Some(cached) = valid_cached.as_ref()
         && cached.artifact_hash == *hash
     {
+        let content_hash = cached.content_hash;
         let direct = cached.direct.clone();
-        return Ok((Some(cached), direct));
+        return Ok((valid_cached, content_hash, direct));
     }
-    let (header, _) = Artifact::header(artifact_path, hash)?;
-    Ok((None, header.direct))
+    let (header, dir) = Artifact::header(artifact_path, hash)?;
+    let content_hash = artifact_content_hash(&header, &dir);
+    if let Some(cached) = valid_cached
+        && cached.content_hash == content_hash
+    {
+        return Ok((Some(cached), content_hash, header.direct));
+    }
+    Ok((None, content_hash, header.direct))
 }
 
 /// Extract a finalized `ModuleWorldDelta` (including `ownership::check`-verified borrow workers)
@@ -345,6 +389,7 @@ pub(super) fn probe_module_delta_and_imports(
 pub(super) fn finalize_and_cache_module_delta(
     artifact_path: &Path,
     hash: &Hash,
+    content_hash: Hash,
     module_name: &str,
     compiler_id: &[u8; 32],
     import_world_hash: Hash,
@@ -371,6 +416,7 @@ pub(super) fn finalize_and_cache_module_delta(
         build_id: env!("LEAP_BUILD_ID").to_owned(),
         compiler_id: *compiler_id,
         artifact_hash: *hash,
+        content_hash,
         import_world_hash,
         delta_hash,
         delta: delta.clone(),

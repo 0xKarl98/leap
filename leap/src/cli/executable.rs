@@ -1691,6 +1691,7 @@ impl Programs {
             name: &'a str,
             is_checked: bool,
             art_hash: Hash,
+            content_hash: Hash,
             art_path: PathBuf,
             o_path: PathBuf,
             meta_path: PathBuf,
@@ -1708,6 +1709,7 @@ impl Programs {
                 name,
                 is_checked: checked.contains(name),
                 art_hash,
+                content_hash: [0; 32],
                 art_path,
                 o_path,
                 meta_path,
@@ -1720,6 +1722,7 @@ impl Programs {
         // Phase 1: probe cached `.o.world` sidecars (or tiny `.oleap` headers) in parallel.
         type ProbedDelta = (
             Option<llvm::CachedModuleDelta>,
+            Hash,
             Vec<crate::artifact::DirectImport>,
         );
         let next_delta = AtomicUsize::new(0);
@@ -1790,10 +1793,11 @@ impl Programs {
         let mut max_level = 0usize;
 
         for &idx in &topo_indices {
-            let (cached_opt, direct) = probed[idx]
+            let (cached_opt, content_hash, direct) = probed[idx]
                 .take()
                 .expect("probed")
                 .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+            tasks[idx].content_hash = content_hash;
             let mut closure = lean_native::exe_meta::ModSet::default();
             let mut lvl = 0usize;
             for imp in &direct {
@@ -1898,6 +1902,7 @@ impl Programs {
                                 let res = llvm::finalize_and_cache_module_delta(
                                     &t.art_path,
                                     &t.art_hash,
+                                    t.content_hash,
                                     t.name,
                                     &compiler_id,
                                     iwh_ref[pos],
@@ -1931,12 +1936,12 @@ impl Programs {
 
                 let t = &mut tasks[idx];
                 let mut oh = blake3::Hasher::new();
-                oh.update(b"direct-llvm-obj-v1\0");
+                oh.update(b"direct-llvm-obj-v2\0");
                 oh.update(env!("LEAP_BUILD_ID").as_bytes()).update(b"\0");
                 oh.update(&compiler_id);
                 oh.update(&self.base_key);
                 oh.update(self.abi_sha256.as_bytes()).update(b"\0");
-                oh.update(&t.art_hash);
+                oh.update(&t.content_hash);
                 oh.update(&import_world_hash);
                 t.o_inputs_hash = oh.finalize().into();
 
