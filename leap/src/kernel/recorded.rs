@@ -673,6 +673,10 @@ fn judge(listing: &ConstSection<'_>, levels: &[u128], proofs: &[(u32, u128)], ow
                 if let Some(row) = row { found.entry(id).or_default().push((import.clone(), row)); }
             }
         }
+        // The kernel sees a theorem over what other imports have of its name.
+        for found in found.values_mut().filter(|found| found.len() > 1) {
+            if found.iter().any(|(import, row)| import.proof(*row).is_some()) { found.retain(|(import, row)| import.proof(*row).is_some()); }
+        }
         let place = |row: u32| Place { doubt: Doubt::Sure, module: own.module, row };
         let mut places = match &own.rows {
             ById::All(rows) => ById::All(rows.iter().map(|row| row.map(place)).collect()),
@@ -1674,6 +1678,35 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A proof has the theorem of a name that another import has an axiom of. That is no choice to try, however many such names there are.
+    #[test]
+    fn a_proof_has_the_theorems_over_the_axioms() {
+        let mut st = Store::empty();
+        let [p, ax, alt, goal] = ["P", "ax", "alt", "goal"].map(|n| st.names.of(n));
+        let names: Vec<Name> = (0..9).map(|i| st.names.of(&format!("h{i}"))).collect();
+        let (prop, of_p, by_ax, by_alt) = (st.prop(), st.cnst(p, &[]), st.cnst(ax, &[]), st.cnst(alt, &[]));
+        let axiom = |name, ty| Const { name, lparams: vec![], ty, kind: K::Axiom, unsafe_: false };
+        let theorem = |name, value: Expr| Const { kind: K::Thm { value: value.into(), all: Block::Alone }, ..axiom(name, of_p) };
+        let mut proof = |start: Expr| names.iter().fold(start, |e, &h| {
+            let (f, h) = (st.lam(Name::ANON, BI::Default, of_p, e), st.cnst(h, &[]));
+            st.app(f, h)
+        });
+        let (proof, another) = (proof(by_ax), proof(by_alt));
+        let Built { dir, stored, kernel, mut meta, index, .. } = built("theorems", st, &[
+            ("Base", &[], &[], vec![axiom(p, prop), axiom(ax, of_p), axiom(alt, of_p)]),
+            ("A", &[0], &[], names.iter().map(|&h| theorem(h, by_ax)).collect()),
+            ("Z", &[0], &[], names.iter().map(|&h| axiom(h, of_p)).collect()),
+            ("N", &[1, 2], &[], vec![theorem(goal, proof)]),
+        ]);
+        let mut check = |value| {
+            let bytes = listing(&meta.st, &[theorem(goal, value)]);
+            super::check("N", Route::Built, &bytes, &kernel, &[], &mut Stored { dir: &dir, modules: stored.clone(), closure: vec![0, 1, 2], of: vec![] }, &mut meta, index[3], false).map(|checked| checked.compared)
+        };
+        assert_eq!(check(proof), Ok(Compared { recorded: 1, proofs: 1, ..Compared::default() }));
+        assert_eq!(check(another), Err("the module lists goal with another proof than the kernel has".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A constant without a row must be the one an import has, the same in type and value.
