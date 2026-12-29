@@ -27,8 +27,8 @@ pub fn self_cgroup_v2_dir() -> Option<PathBuf> {
 }
 
 /// Tighten `available` by every bounded cgroup v2 directory from `dir` up to and including `root` (which may itself
-/// carry `memory.max`/`memory.high` inside a cgroup namespace `0::/`), respecting both `memory.max` and `memory.high`
-/// and crediting reclaimable `inactive_file` pages bounded by `memory.current`.
+/// carry `memory.max`/`memory.high` inside a cgroup namespace `0::/`), respecting both `memory.max` and `memory.high`:
+/// what the limit leaves of `memory.current`, without the part of it that the kernel takes back ([`reclaimable`]).
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_available_in(mut dir: PathBuf, root: &Path, mut available: u64) -> u64 {
     loop {
@@ -39,14 +39,23 @@ fn cgroup_available_in(mut dir: PathBuf, root: &Path, mut available: u64) -> u64
             (a, b) => a.or(b),
         };
         if let (Some(limit), Some(current)) = (limit, parse_limit("memory.current")) {
-            let inactive_file = read("memory.stat")
-                .and_then(|stat| stat.lines().find_map(|l| l.strip_prefix("inactive_file ")?.parse::<u64>().ok()))
-                .unwrap_or(0)
-                .min(current);
-            available = available.min(limit.saturating_add(inactive_file).saturating_sub(current));
+            let used = current.saturating_sub(read("memory.stat").map_or(0, |stat| reclaimable(&stat)));
+            available = available.min(limit.saturating_sub(used));
         }
         if dir == root || !dir.starts_with(root) || !dir.pop() { return available; }
     }
+}
+
+/// What the kernel can take back of the memory of a cgroup with the `memory.stat` text `stat`, as it estimates `MemAvailable` for the
+/// whole system: the file cache, whether used once or often, but for what has still to be written, and the kernel's caches of names and
+/// inodes, each less a reserve. Shared memory is in neither: it is no `active_file` or `inactive_file`.
+#[cfg(any(target_os = "linux", test))]
+fn reclaimable(stat: &str) -> u64 {
+    const RESERVE: u64 = 128 << 20;
+    let bytes = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok()).unwrap_or(0);
+    let unwritten = bytes("file_dirty").saturating_add(bytes("file_writeback"));
+    let file = bytes("active_file").saturating_add(bytes("inactive_file")).saturating_sub(unwritten);
+    [file, bytes("slab_reclaimable")].into_iter().map(|n| n - RESERVE.min(n / 2)).fold(0, u64::saturating_add)
 }
 
 /// Tighten `limit` by every bounded cgroup v2 directory's `memory.max`/`memory.high` from `dir` up to `root`.
@@ -194,8 +203,8 @@ pub fn total_memory() -> u64 {
     }
 }
 
-/// The memory this process can still take: the system's available memory, within the limit of each cgroup it runs in (its
-/// headroom there counts the inactive file pages, which the kernel reclaims first).
+/// The memory this process can still take: the system's available memory, within the limit of each cgroup it runs in, where the caches that
+/// the kernel takes back count as available too.
 pub fn available_memory() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -257,21 +266,22 @@ mod tests {
         fs::create_dir_all(&leaf).unwrap();
 
         let gib = 1u64 << 30;
+        let reserve = 128u64 << 20;
         // Unbounded cgroup returns host MemAvailable unchanged.
         fs::write(user_slice.join("memory.max"), "max\n").unwrap();
         fs::write(user_slice.join("memory.high"), "max\n").unwrap();
         fs::write(user_slice.join("memory.current"), format!("{}\n", 2 * gib)).unwrap();
         assert_eq!(cgroup_available_in(leaf.clone(), &root, 30 * gib), 30 * gib);
 
-        // Ancestor memory.max tighter than host MemAvailable, crediting inactive_file.
+        // Ancestor memory.max tighter than host MemAvailable. The file cache counts as available, less a reserve.
         fs::write(user_slice.join("memory.max"), format!("{}\n", 12 * gib)).unwrap();
         fs::write(user_slice.join("memory.current"), format!("{}\n", 5 * gib)).unwrap();
-        fs::write(user_slice.join("memory.stat"), format!("anon {}\ninactive_file {}\n", 4 * gib, gib)).unwrap();
-        assert_eq!(cgroup_available_in(leaf.clone(), &root, 30 * gib), 8 * gib);
+        fs::write(user_slice.join("memory.stat"), format!("anon {}\nactive_file {}\ninactive_file {}\n", 4 * gib, gib / 2, gib / 2)).unwrap();
+        assert_eq!(cgroup_available_in(leaf.clone(), &root, 30 * gib), 8 * gib - reserve);
 
         // memory.high tighter than memory.max also bounds available memory.
         fs::write(user_slice.join("memory.high"), format!("{}\n", 10 * gib)).unwrap();
-        assert_eq!(cgroup_available_in(leaf.clone(), &root, 30 * gib), 6 * gib);
+        assert_eq!(cgroup_available_in(leaf.clone(), &root, 30 * gib), 6 * gib - reserve);
 
         // Racy inactive_file > current is clamped so headroom never exceeds the cgroup limit.
         fs::write(user_slice.join("memory.high"), "max\n").unwrap();
@@ -289,6 +299,19 @@ mod tests {
     }
 
     #[test]
+    fn reclaimable_is_what_the_kernel_takes_back() {
+        let (mib, reserve) = (1u64 << 20, 128u64 << 20);
+        // Shared memory is in `file` and not in the two lists.
+        let stat = format!("anon {}\nfile {}\nshmem {}\nfile_mapped {}\nfile_dirty {}\nfile_writeback {}\ninactive_file {}\nactive_file {}\nslab_reclaimable {}\nslab {}\n",
+            400 * mib, 9000 * mib, 200 * mib, 3000 * mib, 70 * mib, 30 * mib, 1700 * mib, 7100 * mib, 500 * mib, 700 * mib);
+        assert_eq!(reclaimable(&stat), (1700 + 7100 - 70 - 30 + 500) * mib - 2 * reserve);
+        // At most half of a small cache is kept back.
+        assert_eq!(reclaimable(&format!("inactive_file {}\nactive_file 0\n", 100 * mib)), 50 * mib);
+        assert_eq!(reclaimable(&format!("file_dirty {}\ninactive_file {}\n", 100 * mib, 40 * mib)), 0);
+        assert_eq!(reclaimable(""), 0);
+    }
+
+    #[test]
     fn cgroup_available_inspects_bounded_root_for_nested_and_root_only_paths() {
         let root = std::env::temp_dir().join(format!("leap-cgroup-root-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -296,20 +319,21 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
 
         let gib = 1u64 << 30;
+        let reserve = 128u64 << 20;
         // Root-only cgroup namespace path (`0::/` resolves to `root` itself).
         assert_eq!(cgroup_v2_rel("0::/\n").map(|rel| root.join(rel.trim_start_matches('/'))), Some(root.clone()));
         fs::write(root.join("memory.max"), format!("{}\n", 8 * gib)).unwrap();
         fs::write(root.join("memory.high"), "max\n").unwrap();
         fs::write(root.join("memory.current"), format!("{}\n", 3 * gib)).unwrap();
         fs::write(root.join("memory.stat"), format!("inactive_file {}\n", gib)).unwrap();
-        assert_eq!(cgroup_available_in(root.clone(), &root, 30 * gib), 6 * gib);
+        assert_eq!(cgroup_available_in(root.clone(), &root, 30 * gib), 6 * gib - reserve);
 
         // Tighter root memory.high bounds both root-only and nested paths when children are unbounded/looser.
         fs::write(nested.join("memory.max"), "max\n").unwrap();
         fs::write(nested.join("memory.current"), format!("{}\n", 2 * gib)).unwrap();
         fs::write(root.join("memory.high"), format!("{}\n", 6 * gib)).unwrap();
-        assert_eq!(cgroup_available_in(root.clone(), &root, 30 * gib), 4 * gib);
-        assert_eq!(cgroup_available_in(nested.clone(), &root, 30 * gib), 4 * gib);
+        assert_eq!(cgroup_available_in(root.clone(), &root, 30 * gib), 4 * gib - reserve);
+        assert_eq!(cgroup_available_in(nested.clone(), &root, 30 * gib), 4 * gib - reserve);
 
         // Tighter nested limit still overrides a looser bounded root.
         fs::write(nested.join("memory.max"), format!("{}\n", 3 * gib)).unwrap();
