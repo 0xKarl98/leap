@@ -1,9 +1,12 @@
 module
 public meta import Lean.Elab.Tactic.BuiltinTactic
 public meta import Lean.Meta.AppBuilder
+public meta import Mathlib.Tactic.Linter.UnusedTactic
 
 /-! The messages of steps that fail in one proof show the goals and assignments of their own failure, whether a tactic
 logs them at once, at its end, or after the state has gone on. -/
+
+set_option linter.unusedTactic false
 
 open Lean Meta Elab Tactic
 
