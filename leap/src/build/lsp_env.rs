@@ -774,6 +774,7 @@ impl LspBase {
                         hash: m.hash,
                         header: m.header.clone(),
                         directory: m.directory.clone(),
+                        cold_exts: m.cold_exts.clone(),
                         is_module: set_data.is_module(k),
                     },
                 )
@@ -805,6 +806,7 @@ impl LspBase {
                     hash: srv_mod.hash,
                     header: srv_mod.header.clone(),
                     directory: srv_mod.directory.clone(),
+                    cold_exts: srv_mod.cold_exts.clone(),
                     is_module: srv_data.is_module(),
                 },
             ));

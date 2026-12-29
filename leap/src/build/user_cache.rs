@@ -726,13 +726,15 @@ pub(crate) struct Facts {
     leap_built: bool,
     pub(crate) header: crate::artifact::Header,
     pub(crate) directory: crate::artifact::Directory,
+    /// [`super::deps::cold_exts`].
+    pub(crate) cold_exts: Option<Vec<String>>,
 }
 
 impl Facts {
     /// What the artifact `artifact` in the store `store` says itself.
     fn read(store: &Path, artifact: &Hash) -> Result<Facts, String> {
         let a = crate::artifact::Artifact::open(store, artifact)?;
-        Ok(Facts { leap_built: is_leap_built(&a)?, header: a.header.clone(), directory: a.directory().clone() })
+        Ok(Facts { leap_built: is_leap_built(&a)?, header: a.header.clone(), directory: a.directory().clone(), cold_exts: super::deps::cold_exts(&a)? })
     }
 
     /// Whether the artifact is made of stock's build ([`crate::artifact::Origin::StandIn`]).
@@ -3463,12 +3465,18 @@ mod tests {
         put(&vec![0; bytes.len()]);
         let hit = cache.lookup_in(&[10; 32], &src, &ws, true).expect("leap's own build over leap's own");
         super::super::deps::keep_facts(hit.sealed.clone().map(|sealed| (own, sealed)).into_iter());
-        let (had, at) = super::super::deps::header_of(&stored, "M", &own);
-        assert_eq!((had, format!("{at:?}")), (header.clone(), format!("{directory:?}")));
+        let kept = super::super::deps::kept_facts(&own).unwrap();
+        let kept = kept.facts().unwrap();
+        assert_eq!((&kept.header, format!("{:?}", kept.directory)), (&header, format!("{directory:?}")));
         // A file of another length is not what the entry speaks of.
         put(&bytes[..bytes.len() - 1]);
         assert!(cache.lookup_in(&[10; 32], &src, &ws, true).is_none(), "a file cut short");
         put(&bytes);
+
+        // The extensions of the cold entries, which the module data names, are among the facts.
+        let cold = crate::artifact::store(&build, &header, &[], &[(Section::Module, br#"{"cold_entries_exts":["someExt"]}"#), (Section::ColdEntries, b"cold")]).unwrap();
+        assert!(cache.record(&[9; 32], &[19; 32], &cold, "", &[], &src, &ws, &build, false));
+        assert_eq!(cache.lookup_in(&[19; 32], &src, &ws, true).unwrap().facts().unwrap().cold_exts.as_deref(), Some(&["someExt".to_string()][..]));
 
         // What an entry says holds of its very artifact, and only whole: else it says nothing, and the artifact is read.
         let file = |key: u8| cache.index.join(crate::artifact::hex(&[key; 32]));
