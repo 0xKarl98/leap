@@ -5069,6 +5069,12 @@ pub(crate) fn restore_frontend_linters<C: Core>(e: &mut Elab<C>, saved: &Fronten
     rt.host.exts.restore_declared_realizations(saved.declared_realizations.clone());
 }
 
+/// After the last snapshots that an edit took back are gone: what [`restore_frontend_linters`] could not reclaim because
+/// they still held it.
+pub(crate) fn collect_taken_back<C: Core>(e: &mut Elab<C>) {
+    if let Some(mut meta) = Meta::enter(e) { meta.rt.host.exts.collect_taken_back(); }
+}
+
 /// The source backing the positioned syntax of a corpus diagnostic.
 pub fn diagnostic_file<C: Core>(e: &mut Elab<C>, file: &str, text: &str) -> Result<(), String> {
     let Some(mut meta) = Meta::enter(e) else { return Ok(()) };
