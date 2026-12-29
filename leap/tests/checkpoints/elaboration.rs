@@ -1574,7 +1574,7 @@ fn elab_general_compat_matches_stock() {
 
 /// leap's output for the file `source` is stock's, which contains `expected`.
 #[track_caller]
-fn check_output_is_stocks(name: &str, source: &str, expected: &str) {
+fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
     let fixture = Project::temporary(name);
     let root = &fixture.0;
     let (leap, home, elan) = leap_install(root);
