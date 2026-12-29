@@ -1572,14 +1572,13 @@ fn elab_general_compat_matches_stock() {
     ]);
 }
 
-/// The identifiers and projections of a pattern have the info that stock gives them, which linters and the editor read: functions with their
-/// arguments, projections in inaccessible terms, and what binds a variable (#1243).
-#[test]
-fn terms_of_patterns_have_stocks_info() {
-    let fixture = Project::temporary("pattern_terms");
+/// leap's output for the file `source` is stock's, which contains `expected`.
+#[track_caller]
+fn check_output_is_stocks(name: &'static str, source: &str, expected: &str) {
+    let fixture = Project::temporary(name);
     let root = &fixture.0;
     let (leap, home, elan) = leap_install(root);
-    std::fs::write(root.join("Test.lean"), include_str!("../fixtures/pattern_terms.lean")).unwrap();
+    std::fs::write(root.join("Test.lean"), source).unwrap();
     let messages = |command: &mut Command| {
         let out = run_fixture_command(command.current_dir(root).arg("Test.lean").env("ELAN_HOME", &elan).env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1")
             .env_remove("LEAP_BUILD_CACHE").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
@@ -1587,8 +1586,28 @@ fn terms_of_patterns_have_stocks_info() {
         String::from_utf8(out.stdout).unwrap()
     };
     let stock = messages(&mut Command::new(elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lean")));
-    assert!(stock.contains("2: Bar.b false"), "{stock}");
+    assert!(stock.contains(expected), "{stock}");
     assert_eq!(messages(Command::new(&leap).args(["env", "lean"]).env("HOME", &home)), stock);
+}
+
+/// The identifiers and projections of a pattern have the info that stock gives them, which linters and the editor read: functions with their
+/// arguments, projections in inaccessible terms, and what binds a variable (#1243).
+#[test]
+fn terms_of_patterns_have_stocks_info() {
+    check_output_is_stocks("pattern_terms", include_str!("../fixtures/pattern_terms.lean"), "2: Bar.b false");
+}
+
+/// A function in an inaccessible pattern doesn't hide a number's offset: the equations, values and binder names of definitions with
+/// `succ _` in a pattern are stock's.
+#[test]
+fn terms_of_functions_in_patterns_are_stocks() {
+    check_output_is_stocks("pattern_offsets", include_str!("../fixtures/pattern_offsets.lean"), "truncate.eq_def");
+}
+
+/// The info of an identifier's parts has the syntax that stock gives them, also when a macro made the identifier.
+#[test]
+fn parts_of_identifiers_have_stocks_syntax() {
+    check_output_is_stocks("ident_info", include_str!("../fixtures/ident_info.lean"), "raw=alias width=5");
 }
 
 /// Restoring after a postponed synthetic metavariable re-postpones (`resumePostponed`,
