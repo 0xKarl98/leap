@@ -354,6 +354,28 @@ impl Layout {
         Some(old_to_new)
     }
 
+    /// How the header of module `k`'s source `text` differs from the one that the build was planned with, for its user: none when it has the
+    /// same imports. A header with an error has its own messages.
+    pub(super) fn header_changed(&self, k: usize, text: &str) -> Option<String> {
+        use std::collections::BTreeSet;
+        if self.sourceless[k] { return None; }
+        let (is_module, imports) = super::plan::lake_imports(text).ok()?;
+        let now: BTreeSet<(&str, &str)> = imports.iter().map(|i| (i.module.as_str(), i.flags())).collect();
+        let planned: BTreeSet<(&str, &str)> = self.imports[k].iter().map(|&(j, flags)| (self.names[j].as_str(), flags)).collect();
+        if now == planned && is_module == self.module[k] { return None; }
+        let only_in = |a: &BTreeSet<(&str, &str)>, b: &BTreeSet<(&str, &str)>| {
+            let names: BTreeSet<&str> = a.iter().map(|(m, _)| *m).filter(|m| !b.iter().any(|(n, _)| n == m)).collect();
+            names.into_iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
+        };
+        let what = match (only_in(&now, &planned), only_in(&planned, &now)) {
+            (added, removed) if !added.is_empty() && !removed.is_empty() => format!("it imports {added} now, and no longer {removed}"),
+            (added, _) if !added.is_empty() => format!("it also imports {added} now"),
+            (_, removed) if !removed.is_empty() => format!("it no longer imports {removed}"),
+            _ => "it imports the same modules in another way now".to_owned(),
+        };
+        Some(format!("the file's header changed after this build began: {what}. Run the build again to build the file as it is now."))
+    }
+
     /// The modules that are built before module `k`: those it imports, and its library's plugins.
     pub fn dependencies(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
         self.imports[k].iter().map(|&(j, _)| j).chain(self.plugins.get(&k).into_iter().flatten().copied())

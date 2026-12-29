@@ -1184,7 +1184,7 @@ fn build_with(
         (Some(parser_cache), restored, ps)
     };
     startup_phase("parser tables", &mut phase);
-    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, supervised: recovery.active(), reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_helpers: FxHashMap::default(), stock_oleans: FxHashMap::default(), search_path, stock_auxiliaries: FxHashMap::default(),
+    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, source_read: None, header_changed: None, unloaded: None, supervised: recovery.active(), reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_helpers: FxHashMap::default(), stock_oleans: FxHashMap::default(), search_path, stock_auxiliaries: FxHashMap::default(),
         out: out.to_path_buf(), replay_notice: run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE)), recovery_image: RecoveryImage::new(&set.dir, cache_source, &artifacts), artifacts, plugin_modules };
     // From here on the parser reads the elaborator, whose meta layer runs the parsers written in Lean.
     let defer_dep_parsers = lanes.is_some() && parser_cache.is_none() && !toolchain;
@@ -1657,7 +1657,9 @@ fn build_with(
             let target_emit_ilean = emit_ilean_path.filter(|_| is_only_target);
             let mod_cache = if display_name.is_some() || target_emit_c.is_some() || target_emit_ilean.is_some() { None } else { cache.as_ref() };
             // The module's module key and key in the user's cache, and the cache's artifact of it.
-            let module_key = mod_cache.map(|_| module_cache_key(&layout, &base, k, settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(|n| n.key.as_str())));
+            let source = mod_cache.map(|_| *blake3::hash(&std::fs::read(&layout.files[k]).unwrap_or_default()).as_bytes());
+            let module_key = source.map(|source| super::user_cache::UserCache::module_key_with_natives_from_digest(&base, m, &source,
+                settings.as_deref().map_or("", |raw| raw.get()), native_keys.get(m).map(|n| n.key.as_str())));
             // When any direct import is restored on a kernel-equivalent baseline substitute (`V_0` for `V_1`), `key`
             // names the baseline closure rather than the present imports, so entries marked `no_interface` (dynamic
             // `Lean.importModules`) must not reuse an exact-key hit over that baseline.
@@ -1899,7 +1901,7 @@ fn build_with(
                     && cx.reference.is_none();
                 let defer_program_inits = run_main.is_some() && only.first().is_some_and(|t| t == m);
                 if is_only_target && !lean_env.is_empty() { lean_rt::prims::io::change_environment(lean_env.clone()); }
-                let s = module(&mut cx, &layout.files[k], display_name, m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, module_check_only, target_emit_c, target_emit_ilean, &mut stages);
+                let s = module(&mut cx, &layout, &layout.files[k], display_name, m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), drop_export_after_start, forget_lane_state, defer_program_inits, module_check_only, target_emit_c, target_emit_ilean, &mut stages);
                 if is_only_target && !lean_env.is_empty() { lean_rt::prims::io::change_environment(Vec::new()); }
                 if cx.artifacts.waiting[k] {
                     set_waiting_root(&mut cx, None);
@@ -1924,7 +1926,10 @@ fn build_with(
                     let jtext = jmsgs.join("\n") + "\n";
                     publish_json_messages(&cx.out, top_out, m, &jtext);
                 }
-                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (mod_cache, &module_key, &key, &reads, &s) {
+                if let (Some(cache), Some(module), Some(key), Some(reads), Status::Built { .. }) = (mod_cache, &module_key, &key, &reads, &s)
+                    // The key is of the text that was elaborated, not of one that an edit replaced in between.
+                    && source == cx.source_read
+                {
                     // A module it imported dynamically outside its imports is one of the set's: no other is loaded. The
                     // toolchain's are in every key.
                     let toolchain_end = set.layers.map_or(set_hashes.len(), |l| l.toolchain).min(layout.deps);
@@ -4177,6 +4182,10 @@ pub(super) struct Cx {
     pub(super) ps: Lent<crate::parse::parsers::Parsers>,
     pub(super) parser_boot: Option<std::rc::Rc<(crate::expr::Exprs, crate::env::Env)>>,
     pub(super) export: crate::parse::state::Export,
+    /// The digest of the last module's source as its build read it.
+    pub(super) source_read: Option<crate::artifact::Hash>,
+    /// How its header differed from the one it was planned with.
+    pub(super) header_changed: Option<String>,
     /// Why the kernel is unavailable, if it failed to load or was retired.
     pub(super) unloaded: Option<String>,
     /// A supervisor can restart this worker at its recorded module and phase.
@@ -4397,7 +4406,7 @@ fn set_waiting_root(cx: &mut Cx, root: Option<(String, crate::artifact::Hash)>) 
 /// Build module `m` of the project: its header, then each command parsed with the parser state the commands
 /// before it left, elaborated, and its constants checked; then its output written and compared with stock's.
 #[allow(clippy::too_many_arguments)]
-fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, check_only: bool, emit_c_path: Option<&Path>, emit_ilean_path: Option<&Path>, stages: &mut Stages) -> Status {
+fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>, m: &str, k: usize, stock: usize, start: usize, settings: Option<&str>, drop_export_after_start: bool, forget_lane_state: bool, defer_program_inits: bool, check_only: bool, emit_c_path: Option<&Path>, emit_ilean_path: Option<&Path>, stages: &mut Stages) -> Status {
     use crate::parse::module::Frontend;
     use crate::parse::parsers::Src;
     let mut mod_phase = crate::instr::raw();
@@ -4408,10 +4417,12 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
     // `lean` reads its file as bytes and decodes them lossily (`decodeLossyUTF8`); `mkInputContext` normalizes its line
     // endings (`String.crlfToLf`, which keeps every character's line and column).
     let waiting = cx.artifacts.waiting[k];
-    let mut source = None;
+    (cx.source_read, cx.header_changed) = (None, None);
     let text = std::fs::read(file).map(|b| {
-        if waiting { source = Some(*blake3::hash(&b).as_bytes()); }
+        cx.source_read = Some(*blake3::hash(&b).as_bytes());
         let s = crlf_to_lf(decode_lossy_utf8(&b));
+        // A file can be edited while the build runs, and what the module sees was settled by the header it had when the build was planned.
+        if cx.reference.is_none() { cx.header_changed = layout.header_changed(k, &s); }
         match crate::parse::module::strip_hash_lang(&s) {
             Ok(rest) if rest.len() != s.len() => rest.to_owned(),
             _ => s,
@@ -4423,6 +4434,10 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
         Ok(t) => t,
         Err(e) => return Status::Failed { stage: "load", command: None, line: None, kind: None, reason: e.to_string() },
     };
+    if let Some(reason) = cx.header_changed.take() {
+        return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
+    }
+    let source = cx.source_read.filter(|_| waiting);
     if let Some(source) = source {
         if !super::plan::only_imports(&text) { super::commit_root(m, &source); }
         set_waiting_root(cx, Some((m.to_owned(), source)));
