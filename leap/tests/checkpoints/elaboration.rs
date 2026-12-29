@@ -1620,6 +1620,19 @@ fn matches_have_stocks_info() {
     check_output_is_stocks("match_info", include_str!("../fixtures/match_info.lean"), "Lean.Elab.Term.elabMatch : Option Nat", 0);
 }
 
+/// A function in an inaccessible pattern doesn't hide a number's offset: the equations, values and binder names of definitions with
+/// `succ _` in a pattern are stock's.
+#[test]
+fn terms_of_functions_in_patterns_are_stocks() {
+    check_output_is_stocks("pattern_offsets", include_str!("../fixtures/pattern_offsets.lean"), "truncate.eq_def");
+}
+
+/// The info of an identifier's parts has the syntax that stock gives them, also when a macro made the identifier.
+#[test]
+fn parts_of_identifiers_have_stocks_syntax() {
+    check_output_is_stocks("ident_info", include_str!("../fixtures/ident_info.lean"), "raw=alias width=5");
+}
+
 /// Restoring after a postponed synthetic metavariable re-postpones (`resumePostponed`,
 /// `SavedState.restore (restoreInfo := true)`) drops the partial info written by `withInfoHole`,
 /// so enclosing `withSaveParentDeclInfoContext` (`let rec` / `where`) does not substitute a stale
