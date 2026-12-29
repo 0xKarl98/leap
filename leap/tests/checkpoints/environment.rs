@@ -10482,3 +10482,9 @@ fn a_library_builds_without_what_leap_does_not_load() {
 fn staged_add_decl_rejects_already_declared_under_async() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/add_decl_already_declared_async.lean"))]);
 }
+
+/// A goal about a variable declared again as a `let` finds the instances of the value it has there (#1534).
+#[test]
+fn instances_of_a_variable_declared_again_follow_its_value() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/redeclared_let_instances.lean"))]);
+}
