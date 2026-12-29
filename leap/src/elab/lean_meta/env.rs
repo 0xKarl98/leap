@@ -2219,10 +2219,7 @@ impl Exts {
             let dead = std::mem::take(&mut *self.dead_versions.borrow_mut());
             if dead.is_empty() { break; }
             for version in dead {
-                let prev = std::mem::replace(&mut self.versions[version - 1], self.empty_version.clone());
-                for state in prev.values() {
-                    self.realizations.objects_mut().note_superseded(state.ref_handle());
-                }
+                self.versions[version - 1] = self.empty_version.clone();
                 self.checked_views.remove(&version);
                 self.frozen_lsp_versions.remove(&version);
                 self.version_undo.retain(|u| u.version != version);
