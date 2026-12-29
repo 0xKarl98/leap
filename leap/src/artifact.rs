@@ -260,25 +260,32 @@ impl Imports {
     /// Those of a module whose header names the imports `direct`, in order, and whose import closure outside the toolchain is `closure`,
     /// sorted by module name: an order that the toolchain's modules have no part in, so that everyone who knows the closure makes the same
     /// hash.
-    pub fn over<'a>(direct: impl Iterator<Item = &'a str> + Clone, closure: impl ExactSizeIterator<Item = ImportRef<'a>>) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key("leap module artifact: import closure");
-        hasher.update(&(closure.len() as u64).to_le_bytes());
-        let mut wanted: rustc_hash::FxHashMap<&str, Option<Import>> = direct.clone().map(|d| (d, None)).collect();
+    pub fn over<'a>(direct: impl Iterator<Item = &'a str>, closure: impl ExactSizeIterator<Item = ImportRef<'a>>) -> Self {
+        // The distinct direct imports by name, each with its place among them and what is found of it.
+        let mut wanted: Vec<(&str, usize, Option<Import>)> = direct.enumerate().map(|(place, module)| (module, place, None)).collect();
+        wanted.sort_unstable_by_key(|(module, place, _)| (*module, *place));
+        wanted.dedup_by_key(|(module, ..)| *module);
+        let mut next = 0;
+        // Hashed in one go: a closure can have thousands of modules, and a build makes this for each module.
+        let mut bytes = Vec::with_capacity(8 + 96 * closure.len());
+        bytes.extend_from_slice(&(closure.len() as u64).to_le_bytes());
         let (mut stand_ins, mut before) = (false, None);
         for i in closure {
             assert!(before.is_none_or(|b| b < i.module), "an import closure sorted by name, each module once: {} after {before:?}", i.module);
             before = Some(i.module);
-            let mut entry = [0; 41];
-            entry[..32].copy_from_slice(&i.hash);
-            entry[32] = u8::from(i.stand_in);
-            entry[33..].copy_from_slice(&(i.module.len() as u64).to_le_bytes());
-            hasher.update(&entry);
-            hasher.update(i.module.as_bytes());
+            bytes.extend_from_slice(&i.hash);
+            bytes.push(u8::from(i.stand_in));
+            bytes.extend_from_slice(&(i.module.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(i.module.as_bytes());
             stand_ins |= i.stand_in;
-            if let Some(found) = wanted.get_mut(i.module) { *found = Some(Import { module: i.module.to_owned(), hash: i.hash, stand_in: i.stand_in }); }
+            while wanted.get(next).is_some_and(|(module, ..)| *module < i.module) { next += 1; }
+            if let Some((_, _, found)) = wanted.get_mut(next).filter(|(module, ..)| *module == i.module) {
+                *found = Some(Import { module: i.module.to_owned(), hash: i.hash, stand_in: i.stand_in });
+            }
         }
-        let direct = direct.filter_map(|d| wanted.get_mut(d).and_then(Option::take)).collect();
-        Imports { direct, closure: *hasher.finalize().as_bytes(), stand_ins }
+        wanted.sort_unstable_by_key(|(_, place, _)| *place);
+        let direct = wanted.into_iter().filter_map(|(.., found)| found).collect();
+        Imports { direct, closure: blake3::derive_key("leap module artifact: import closure", &bytes), stand_ins }
     }
 
     /// [`Imports::over`] of the header's imports `direct` and `closure` in any order.
