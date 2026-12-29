@@ -131,15 +131,21 @@ impl<C: Core> Elab<C> {
         if !self.in_file && (self.m.st_ref().ex.has_any_mvar(p.ty) || self.m.st_ref().ex.has_mvar(p.value)) {
             return err(format!("declaration {} has unassigned metavariables", self.m.st_ref().names.display(p.name)));
         }
-        // The kernel would refuse a value with a free variable and no metavariable. It is reported here: what follows keeps
-        // parts of the value past the command, which a free variable doesn't outlive.
-        if self.in_file && self.m.st_ref().has_fvar(p.value) && !self.m.st_ref().ex.has_any_mvar(p.value) {
-            let refusal = self.open_term_refusal(p.name, &[p.value])?.expect("a value with a free variable");
-            let (reference, ty) = (p.ref_.clone(), p.ty);
-            p.value = self.with_ref(&reference, |me| { me.log_exception(refusal)?; me.mk_labeled_sorry(ty, true, true) })?;
-            p.termination = TerminationHints::none();
-        }
-        if self.m.st_ref().has_fvar(p.ty) || !self.in_file && self.m.st_ref().has_fvar(p.value) {
+        // What follows keeps parts of the value past the command, which a free variable doesn't outlive. The kernel would refuse
+        // the definition for its type first, which is left to `addDecl`, and then for such a value.
+        if self.in_file {
+            let ex = &self.m.st_ref().ex;
+            let open_type = ex.has_any_mvar(p.ty) || ex.has_fvar(p.ty);
+            if open_type || ex.has_fvar(p.value) && !ex.has_any_mvar(p.value) {
+                let refusal = if open_type { None } else { self.open_term_refusal(p.name, &[p.value])? };
+                let (reference, ty) = (p.ref_.clone(), p.ty);
+                p.value = self.with_ref(&reference, |me| {
+                    if let Some(refusal) = refusal { me.log_exception(refusal)?; }
+                    me.mk_labeled_sorry(ty, true, true)
+                })?;
+                p.termination = TerminationHints::none();
+            }
+        } else if self.m.st_ref().has_fvar(p.ty) || self.m.st_ref().has_fvar(p.value) {
             let mut names = Vec::new();
             let mut seen = rustc_hash::FxHashSet::default();
             let mut stack = vec![p.ty, p.value];

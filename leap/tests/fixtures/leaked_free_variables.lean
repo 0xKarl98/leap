@@ -40,3 +40,9 @@ def withLetRec (n : Nat) : Nat :=
 
 example : value = value := rfl
 #check Nat.succ
+
+def T (_ : Nat) := Nat
+def typeAndValue : T leaked := leaked
+def typeOnly : T leaked := show Nat from 0
+def recursiveType (i : Nat) : T leaked := show Nat from match i with | 0 => 0 | k+1 => recursiveType k
+#check Nat.succ

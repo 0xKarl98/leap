@@ -45,3 +45,15 @@ def withLetRec (n : Nat) : { n : Nat // n = 0 } :=
     | n + 1 => go n
   go n
 #check Nat.succ
+
+def T (_ : 0 = 0) := Nat
+def openType (i : Nat) : T (by fail) :=
+  show Nat from
+    match i with
+    | 0 => 0
+    | k+1 => openType k
+termination_by structural i
+#check Nat.succ
+
+def openTypeOnly : T (by fail) := show Nat from 0
+#check Nat.succ
