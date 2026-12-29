@@ -13,6 +13,7 @@
 - Builds after an edit in a project with many modules are about 0.1–0.2 s faster: while the edited modules are built, leap already loads the modules that the project's root imports. A small edit in Strata takes 0.99 s instead of 1.17 s, in CompPoly 0.67 s instead of 0.78 s.
 - After an edit in the middle of a long file, the editor shows the edited theorem's result at once: after 0.04 s instead of 0.45 s in the median of edits in two Strata files of 7,000 and 9,800 lines. Before, leap first cleared away the results of everything below it (#1123).
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
+- Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 
