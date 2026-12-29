@@ -432,7 +432,8 @@ impl Artifacts {
         closure
     }
 
-    /// Whether `artifact` is one of module `k` over the artifacts that the environment has.
+    /// Whether `artifact` is one of module `k` over the artifacts that the environment has. It is not when a direct import is not in the
+    /// environment; when only one further below is missing, this panics ([`Artifacts::imports`]).
     pub(super) fn is_over_present(&self, k: usize, artifact: &crate::artifact::Artifact) -> Result<bool, String> {
         let had = artifact.imports()?;
         // The direct imports first: they answer most often when it is not, and without the whole closure.
