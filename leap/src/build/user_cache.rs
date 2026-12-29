@@ -674,8 +674,8 @@ struct RawIndexEntry {
     #[serde(default, deserialize_with = "deserialize_opt_bool")]
     stand_in: Option<bool>,
     /// [`Facts::seal`].
-    #[serde(default)]
-    facts: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_raw_opt_string")]
+    facts: RawOptString,
     #[serde(default, deserialize_with = "deserialize_opt_bool")]
     untracked: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_vec")]
@@ -1448,7 +1448,7 @@ impl UserCache {
         if crate::build::partial::evicted(&artifact, &stored) {
             return None;
         }
-        let facts = entry.facts.and_then(|text| Facts::unseal(&text, &artifact, file.len())).map(std::sync::Arc::new);
+        let facts = entry.facts.as_str().and_then(|text| Facts::unseal(text, &artifact, file.len())).map(std::sync::Arc::new);
         let mut reads = entry.reads.expect("an index entry's reads");
         if strict { reads.extend(entry.linter_reads.unwrap_or_default()); }
         let messages = match entry.messages {
@@ -1459,7 +1459,7 @@ impl UserCache {
         let stand_in = if from_stand_in {
             Some(true)
         } else {
-            entry.stand_in
+            facts.as_ref().map(|facts| facts.header.origin == crate::artifact::Origin::StandIn).or(entry.stand_in)
         };
         Some(CandidateEntry {
             artifact,
@@ -3460,6 +3460,15 @@ mod tests {
             with(&short.into());
             assert!(facts(11).is_none(), "cut to {} digits", short.len());
         }
+        for no_text in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!(1), serde_json::json!([]), serde_json::json!({})] {
+            with(&no_text);
+            assert!(facts(11).is_none(), "{no_text}");
+        }
+        // They speak for themselves on stock's builds, whatever the entry says beside them.
+        let mut contrary = of_other.clone();
+        contrary["stand_in"] = true.into();
+        cache.write_index(&[11; 32], &contrary);
+        assert_eq!(cache.lookup_in(&[11; 32], &src, &ws, false).unwrap().stand_in, Some(false));
         with(&of_other["facts"]);
         assert!(facts(11).is_some());
 
