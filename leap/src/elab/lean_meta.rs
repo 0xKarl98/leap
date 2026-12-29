@@ -10739,17 +10739,15 @@ impl<C: Core> Elab<C> {
         }
     }
 
-    /// The first of `c`'s type and value that has metavariables or free variables, and which of them the kernel refuses it
-    /// for (`declHasMVars`, 3, or `declHasFVars`, 4), as its `check_no_metavar_no_fvar` finds them.
-    fn open_term(&self, c: &crate::env::Const) -> Option<(usize, Expr)> {
+    /// The first of a declaration's `terms`, its type and value, that has metavariables or free variables, and which of
+    /// them the kernel refuses it for (`declHasMVars`, 3, or `declHasFVars`, 4), as `check_no_metavar_no_fvar` finds them.
+    fn open_term(&self, terms: impl IntoIterator<Item = Expr>) -> Option<(usize, Expr)> {
         let ex = &self.m.st_ref().ex;
-        std::iter::once(c.ty).chain(c.eager_value()).find_map(|e| {
-            if ex.has_any_mvar(e) { Some((3, e)) } else { ex.has_fvar(e).then_some((4, e)) }
-        })
+        terms.into_iter().find_map(|e| if ex.has_any_mvar(e) { Some((3, e)) } else { ex.has_fvar(e).then_some((4, e)) })
     }
 
     pub(super) fn native_decl_term_refusal(&mut self, c: &crate::env::Const) -> R<Option<(String, env::State)>> {
-        let Some((kind, term)) = self.open_term(c) else { return Ok(None) };
+        let Some((kind, term)) = self.open_term(std::iter::once(c.ty).chain(c.eager_value())) else { return Ok(None) };
         let mut meta = Meta::enter(self).ok_or_else(|| crate::meta::Ex::error("kernel refusal without the meta layer"))?;
         let rt = &mut meta.rt;
         let opts = options::caller(rt).map_err(crate::meta::Ex::trap)?;
@@ -10758,19 +10756,18 @@ impl<C: Core> Elab<C> {
         Ok(Some((text, info)))
     }
 
-    /// Reject a declaration carrying metavariables or free variables before sending it to the kernel,
-    /// matching stock Lean's `declHasMVars` / `declHasFVars` kernel exceptions.
-    pub(super) fn native_decl_open_refusal(&mut self, c: &crate::env::Const) -> R<Option<crate::meta::Ex>> {
-        let Some((kind, term)) = self.open_term(c) else { return Ok(None) };
+    /// Stock Lean's `declHasMVars` or `declHasFVars` kernel exception for a declaration `name` of `terms` that never gets to
+    /// the kernel.
+    pub(super) fn open_term_refusal(&mut self, name: crate::name::Name, terms: &[Expr]) -> R<Option<crate::meta::Ex>> {
+        let Some((kind, term)) = self.open_term(terms.iter().copied()) else { return Ok(None) };
         if let Some(mut meta) = Meta::enter(self) {
             let rt = &mut meta.rt;
             let opts = options::caller(rt).map_err(crate::meta::Ex::trap)?;
-            let text = kernel_exception::decl_term_text(rt, kind, c.name, term, opts.borrow()).map_err(crate::meta::Ex::trap)?;
+            let text = kernel_exception::decl_term_text(rt, kind, name, term, opts.borrow()).map_err(crate::meta::Ex::trap)?;
             return Ok(Some(crate::meta::Ex::error(format!("(kernel) {text}"))));
         }
-        let name = self.m.st_ref().names.display(c.name);
         let has = if kind == 3 { "metavariables" } else { "free variables" };
-        Ok(Some(crate::meta::Ex::error(format!("(kernel) declaration has {has} '{name}'"))))
+        Ok(Some(crate::meta::Ex::error(format!("(kernel) declaration has {has} '{}'", self.m.st_ref().names.display(name)))))
     }
 
     pub(super) fn preliminary_decl_info(&mut self, c: &crate::env::Const) -> R<env::State> {

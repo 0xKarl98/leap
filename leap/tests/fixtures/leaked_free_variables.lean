@@ -1,8 +1,8 @@
 import Lean
 open Lean Elab Term
 
-/-! An elaborator that gives out a local variable of its own: the kernel refuses each definition whose value has it, a
-recursive one before or in place of its own errors. -/
+/-! An elaborator that gives out a local variable of its own: each definition whose value has it is refused, and the next
+command runs. -/
 
 /-- `id x` for a variable `x` that nobody else has. -/
 elab "leaked" : term =>
@@ -48,3 +48,4 @@ elab "byAux" : term => do
 end
 
 example : value = value := rfl
+#check Nat.succ

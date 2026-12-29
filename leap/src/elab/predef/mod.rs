@@ -114,7 +114,7 @@ pub struct PreDef {
 impl<C: Core> Elab<C> {
     /// Lean's `ensureNoUnassignedMVarsAtPreDef`: when the errors of `p`'s unassigned metavariables are logged, its value
     /// becomes `sorry`, and the command aborts if its type still has some. Metavariables without error info, and free
-    /// variables, reach `addDecl` in file builds.
+    /// variables in the value, are left to `addDecl` in file builds.
     fn ensure_no_unassigned_mvars_at_pre_def(&mut self, p: &mut PreDef) -> R<()> {
         let unassigned = |me: &Self, p: &PreDef| me.m.st_ref().ex.has_mvar(p.ty) || me.m.st_ref().ex.has_mvar(p.value);
         if unassigned(self, p) {
@@ -131,7 +131,7 @@ impl<C: Core> Elab<C> {
         if !self.in_file && (self.m.st_ref().ex.has_any_mvar(p.ty) || self.m.st_ref().ex.has_mvar(p.value)) {
             return err(format!("declaration {} has unassigned metavariables", self.m.st_ref().names.display(p.name)));
         }
-        if !self.in_file && (self.m.st_ref().has_fvar(p.ty) || self.m.st_ref().has_fvar(p.value)) {
+        if self.m.st_ref().has_fvar(p.ty) || !self.in_file && self.m.st_ref().has_fvar(p.value) {
             let mut names = Vec::new();
             let mut seen = rustc_hash::FxHashSet::default();
             let mut stack = vec![p.ty, p.value];
@@ -253,6 +253,13 @@ impl<C: Core> Elab<C> {
                     out = Some(e);
                 }
                 self.warn_unused_termination_hints(&hints, "not recursive")?;
+            } else if let Some(p) = clique.iter().find(|p| self.m.st_ref().has_fvar(p.value)) {
+                // The recursion compilers keep the bodies past the command, which free variables don't outlive. The kernel
+                // would refuse what they make of such a body.
+                let (reference, name, value) = (p.ref_.clone(), p.name, p.value);
+                let refusal = self.open_term_refusal(name, &[value])?.expect("a term with a free variable");
+                self.with_ref(&reference, |me| me.log_exception(refusal))?;
+                if let Some(e) = self.recover_recursive_clique(&clique, target, false)? { out = Some(e); }
             } else if clique.iter().any(|p| p.modifiers.unsafe_) {
                 // The clique's declarations under `withRef preDefs[0].ref`, as `addAndCompileUnsafe` and the recursion
                 // compilers add them.
@@ -292,7 +299,7 @@ impl<C: Core> Elab<C> {
                         // `wfRecursion`'s `withoutModifyingEnv`): the recovery's declarations are found, not them.
                         self.m.truncate_aux(provisional);
                         self.log_exception(ex)?;
-                        self.recover_recursive_clique(&clique, target)?
+                        self.recover_recursive_clique(&clique, target, true)?
                     }
                 };
                 if result.is_some() { out = result; }
@@ -364,14 +371,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// A failed recursive definition still supplies declarations to subsequent commands.
-    /// `addAndCompilePartial` retains executable mutual code when compilation succeeds.
-    fn recover_recursive_clique(&mut self, clique: &[PreDef], target: Name) -> R<Option<Elaborated>> {
+    /// `addAndCompilePartial` retains executable mutual code when compilation succeeds, which isn't tried unless `compile`.
+    fn recover_recursive_clique(&mut self, clique: &[PreDef], target: Name, compile: bool) -> R<Option<Elaborated>> {
         let definitions = clique.iter().all(|p| matches!(p.kind, DeclKind::Def | DeclKind::Instance))
             || clique.iter().all(|p| p.kind == DeclKind::Abbrev);
         if !definitions && !clique.iter().all(|p| p.kind == DeclKind::Theorem) { return Ok(None); }
         let saved = self.save_elab();
         let lctx = self.m.lctx();
-        if definitions {
+        if definitions && compile {
             let compiled_groups = self.compile_queue.len();
             let scope = self.command.scope.options.clone();
             let async_ = self.m.opts().elab_async;
