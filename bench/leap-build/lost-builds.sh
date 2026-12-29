@@ -118,11 +118,15 @@ word = lambda n: (dep / "Dep/Word.lean").write_text(f'notation "word" => ({n} : 
 word(1); (dep / "Dep/Says.lean").write_text("import Dep.Word\ndef says : Nat := word\n")
 def user(name):
     at = work / name; at.mkdir(); (at / "lean-toolchain").write_text(toolchain)
-    (at / "lakefile.toml").write_text(f'name = "{name}"\n[[require]]\nname = "dep"\npath = "../dep"\n')
+    (at / "lakefile.toml").write_text(f'name = "{name}"\n[[require]]\nname = "dep"\npath = "../dep"\n[[lean_lib]]\nname = "Loc"\n')
     (at / "S.lean").write_text('import Dep.Says\ndef main (args : List String) : IO Unit := IO.println s!"ran {says + 2} {args}"\n'); return at
 one, two = user("one"), user("two"); build(one, "@dep/+Dep.Says"); expect("over a dependency", one)
 word(2); build(two, "@dep/+Dep.Says"); expect("over a dependency, in another checkout", two, out="ran 4 [a]\n")
 build(one, "@dep/+Dep.Word"); refused("a dependency that another checkout has built again", one, "Dep.Says")
 word(1); build(one, "@dep/+Dep.Word"); expect("the dependency's import as it was", one)
+# With a build of Lake's beside it, which has to be taken in, the build's own process looks the dependency's module up again.
+(one / "Loc.lean").write_text(f"-- {work}\ndef loc : Nat := 2\n"); subprocess.run([lake, "build", "Loc"], cwd=one, check=True, stdout=subprocess.DEVNULL, env={**os.environ, "LAKE_NO_CACHE": "1"})
+word(2); build(one, "@dep/+Dep.Word"); word(1); build(one, "@dep/+Dep.Word")
+(one / "S.lean").write_text('import Dep.Says\nimport Loc\ndef main (args : List String) : IO Unit := IO.println s!"ran {says + loc} {args}"\n'); expect("a dependency beside a build of Lake's", one)
 if bad: sys.exit("lost builds:\n" + "\n".join(bad))
 PY
