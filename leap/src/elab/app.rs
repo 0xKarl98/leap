@@ -1452,9 +1452,10 @@ impl<C: Core> Elab<C> {
         let Info::Orig { lead, pos, end, trail } = stx.1 else {
             return Syntax::with_info(Node::Ident(sub_name, IdentMeta::EMPTY), stx.1);
         };
-        // `rawStr`: a macro can give an identifier with a place in the file a spelling of its own.
+        // `rawStr`: a macro can give an identifier with a place in the file a spelling of its own. A place that the file doesn't have has no
+        // text to split.
         let own = meta.raw_arc();
-        let raw = own.as_deref().unwrap_or_else(|| &self.file_text[pos as usize..end as usize]);
+        let raw = own.as_deref().or_else(|| self.file_text.get(pos as usize..end as usize)).unwrap_or_default();
         let place = crate::parse::chars::split_name_lit(raw).and_then(|mut comps| {
             if let Some(n) = comp.fields {
                 let n_prefix = comps.len().saturating_sub(n);
@@ -1468,7 +1469,8 @@ impl<C: Core> Elab<C> {
                 let (sub_pos, sub_end) = (pos + place.start as u32, pos + place.end as u32);
                 let info = Info::Orig {
                     lead: if place.start == 0 { lead } else { sub_pos }, pos: sub_pos, end: sub_end,
-                    trail: if place.end == raw.len() { trail.max(sub_end) } else { sub_end },
+                    // What follows the identifier in the file follows a part that ends with it.
+                    trail: if sub_end == end { trail } else { sub_end },
                 };
                 let raw = own.as_deref().map(|raw| raw[place].into());
                 Syntax::with_info(Node::Ident(sub_name, IdentMeta::new(Vec::new(), raw)), info)
