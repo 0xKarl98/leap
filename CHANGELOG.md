@@ -17,6 +17,7 @@
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - "Find references", "rename", symbol search and the call hierarchy also cover files that are not open in the editor: `leap build` records the references of each module, and the language server reads them. In ArkLib, with 12,367 modules, the server then uses 0.6 GB where stock's uses 2.9 GB, and it knows the references as soon as the file is checked, where stock needs 19 s more. A full build takes about 1% longer for it (32.7 s instead of 32.4 s in Clean, 111.3 s instead of 109.9 s in Strata), a rebuild after an edit as long as before. The format of built modules changes, so the first build after the update downloads or builds them once more (#686).
 - The `.oleap` files are 20 to 25 % smaller, because the terms in them take less space: Strata's own modules need 1.0 GB instead of 1.34 GB, Clean's 219 MB instead of 288 MB, Mathlib's 4.5 GB instead of 5.9 GB. The first build with this version makes or downloads every module again.
+- An `.oleap` file names its direct imports and one hash over everything below them, instead of listing every module it is built over. Mathlib's files take about 0.9 GB less on top of that, Clean's 34 MB, CompPoly's 65 MB.
 
 ## 4.37-0.18, 4.36-0.18
 
