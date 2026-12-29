@@ -1059,8 +1059,12 @@ impl Objects {
                 .collect();
             if !dead_pub.is_empty() { self.published.release(dead_pub); }
         }
-        let big_now = lean_rt::obj::big_object_bytes();
-        let big_growth = big_now >= self.big_live_after_sweep.saturating_add((self.big_live_after_sweep / 2).max(8 << 20));
+        let sets_grew = self.published.nodes.len() > self.published.live_after_sweep.saturating_add(64)
+            || self.escaped.len() > self.escaped_live_after_sweep.saturating_add(32)
+            || self.escaped_with_refs.len() > self.escaped_with_refs_live_after_sweep.saturating_add(32);
+        let big_growth = sets_grew
+            && lean_rt::obj::big_object_bytes()
+                >= self.big_live_after_sweep.saturating_add((self.big_live_after_sweep / 2).max(16 << 20));
         if big_growth {
             self.handoff_pure.retain(|o| {
                 let rc = o.ref_handle().ref_count();
@@ -1080,9 +1084,6 @@ impl Objects {
             Self::collect_root_set_grown(&mut self.escaped_with_refs, &mut self.escaped_with_refs_live_after_sweep);
             Self::collect_root_set_grown(&mut self.escaped, &mut self.escaped_live_after_sweep);
             self.published.collect_grown(&mut self.persistent);
-            if big_now < self.big_live_after_sweep {
-                self.big_live_after_sweep = big_now;
-            }
         }
         self.published.shrink_scratch();
         crate::shared::clear_map(&mut self.stable);
