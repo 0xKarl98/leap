@@ -17,7 +17,7 @@
 //! independent root-owner liveness check, and requires `ownership::check == Ok(true)`.
 #![forbid(unsafe_code)]
 
-use crate::exe_meta::{ExeName, ExeWorld, ExternEntryKind, NameSeg};
+use crate::exe_meta::{ExeName, ExeWorld, ExternEntryKind, ModSet, NameSeg};
 use lean_rt::ir::{Arg, Block, Code, DeclHead, Expr, Instr, Param, Term, Ty};
 use lean_rt::ownership;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -640,6 +640,20 @@ impl ClosureInfo {
     };
 }
 
+/// Zero-allocation check for stock Lean's three borrowing `Array` getters, returning the array
+/// argument index (`1` for `getInternalBorrowed`/`ugetBorrowed`, `2` for `get!InternalBorrowed`).
+#[inline]
+fn borrowing_array_getter_arg_idx(name: &ExeName) -> Option<usize> {
+    match name.0.as_slice() {
+        [NameSeg::Str(a), NameSeg::Str(b)] if a == "Array" => match b.as_str() {
+            "getInternalBorrowed" | "ugetBorrowed" => Some(1),
+            "get!InternalBorrowed" => Some(2),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Compute `FnExcl`, `closed_pap`, and finalized, `ownership::check`-verified borrow workers for
 /// one module, consulting ONLY `world` restricted to `allowed_mods` (this module's import closure
 /// plus stock base world) and declarations in this module itself.
@@ -647,11 +661,12 @@ pub fn analyze_module_borrow(
     decls: &[BorrowDeclInput<'_>],
     callees: &[ExeName],
     world: &ExeWorld,
-    allowed_mods: Option<&FxHashSet<ExeName>>,
+    allowed_mods: Option<&ModSet>,
     is_stock_core: bool,
 ) -> ModuleBorrowAnalysis {
     let n = decls.len();
     let mut local_idx: FxHashMap<&ExeName, usize> = FxHashMap::default();
+    local_idx.reserve(n);
     for (i, d) in decls.iter().enumerate() {
         local_idx.insert(d.name, i);
     }
@@ -667,17 +682,11 @@ pub fn analyze_module_borrow(
         }
     }
 
-    // Helper: look up arity, orig_borrow, and FnExcl for any declaration in local module or import closure.
-    let lookup_arity = |name: &ExeName| -> Option<usize> {
-        if let Some(&li) = local_idx.get(name) {
-            Some(decls[li].head.params.len())
-        } else {
-            world.arity_in_closure(name, allowed_mods)
-        }
-    };
-    let lookup_orig_borrow = |name: &ExeName| -> Option<u64> {
-        if let Some(&li) = local_idx.get(name) {
-            let ps = &decls[li].head.params;
+    // Precompute local orig_borrow bitmasks once.
+    let local_orig_borrows: Vec<Option<u64>> = decls
+        .iter()
+        .map(|d| {
+            let ps = &d.head.params;
             if ps.len() > 64 {
                 return None;
             }
@@ -688,6 +697,20 @@ pub fn analyze_module_borrow(
                 }
             }
             Some(m)
+        })
+        .collect();
+
+    // Helper closures for `verify_ownership` / `rewrite_worker_code`.
+    let lookup_arity = |name: &ExeName| -> Option<usize> {
+        if let Some(&li) = local_idx.get(name) {
+            Some(decls[li].head.params.len())
+        } else {
+            world.arity_in_closure(name, allowed_mods)
+        }
+    };
+    let lookup_orig_borrow = |name: &ExeName| -> Option<u64> {
+        if let Some(&li) = local_idx.get(name) {
+            local_orig_borrows[li]
         } else {
             world.orig_borrow_in_closure(name, allowed_mods)
         }
@@ -702,20 +725,65 @@ pub fn analyze_module_borrow(
             world.decl_sig_in_closure(name, allowed_mods)
         }
     };
-    let lookup_closed_pap = |name: &ExeName| -> Option<ExeName> {
-        if let Some(t) = local_closed_pap.get(name) {
-            Some(t.clone())
+
+    // Pre-resolve every `cid` in `callees` ONCE into dense `Vec`s so the `FnExcl` fixed point
+    // does zero `ExeName` hashing and zero `String`/`ExeName` cloning.
+    let ncallees = callees.len();
+    let mut cid_local: Vec<Option<usize>> = Vec::with_capacity(ncallees);
+    let mut cid_arity: Vec<Option<usize>> = Vec::with_capacity(ncallees);
+    let mut cid_ext_excl: Vec<FnExcl> = Vec::with_capacity(ncallees);
+    // For nullary closed-term `Pap(target, [])`: `(target_arity, target_local_idx, target_ext_excl)`.
+    let mut cid_closed_pap: Vec<Option<(usize, Option<usize>, FnExcl)>> = Vec::with_capacity(ncallees);
+
+    for cn in callees {
+        if let Some(&li) = local_idx.get(cn) {
+            cid_local.push(Some(li));
+            cid_arity.push(Some(decls[li].head.params.len()));
+            cid_ext_excl.push(FnExcl::OnlyVia(0));
+            let cp = local_closed_pap.get(cn).and_then(|target| {
+                let ta = lookup_arity(target)?;
+                let tl = local_idx.get(target).copied();
+                let te = if tl.is_some() {
+                    FnExcl::OnlyVia(0)
+                } else {
+                    world.fn_excl_in_closure(target, allowed_mods)
+                };
+                Some((ta, tl, te))
+            });
+            cid_closed_pap.push(cp);
         } else {
-            world.closed_pap_in_closure(name, allowed_mods)
+            cid_local.push(None);
+            let (arity, excl, cp_name) = world.callee_borrow_info(cn, allowed_mods);
+            cid_arity.push(arity);
+            cid_ext_excl.push(excl);
+            let cp = cp_name.and_then(|target| {
+                let ta = lookup_arity(&target)?;
+                let tl = local_idx.get(&target).copied();
+                let te = if tl.is_some() {
+                    FnExcl::OnlyVia(0)
+                } else {
+                    world.fn_excl_in_closure(&target, allowed_mods)
+                };
+                Some((ta, tl, te))
+            });
+            cid_closed_pap.push(cp);
         }
-    };
+    }
 
     // Step 1: Intra-module fixed point for whole-function `FnExcl`.
     let mut local_excl: Vec<FnExcl> = vec![FnExcl::OnlyVia(0); n];
+    let mut local_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut needs_var_ci = vec![false; n];
+
+    // Fast single pre-pass: classify externs, immediately mark decls with direct mutation/reset/
+    // unknown-callee/`MayTest`-external-callee as `MayTest`, and record local call deps for the
+    // remaining decls so later iterations skip unaffected decls completely.
     for (i, d) in decls.iter().enumerate() {
         if d.head.params.len() > 64 {
             local_excl[i] = FnExcl::MayTest;
-        } else if d.head.ext.is_some() || d.code.is_none() {
+            continue;
+        }
+        if d.head.ext.is_some() || d.code.is_none() {
             let ptys: Vec<Ty> = d.head.params.iter().map(|p| p.ty).collect();
             let first_sym = d.head.ext.as_ref().and_then(|v| v.first()).map(String::as_str);
             local_excl[i] = if is_pure_total_extern(d.name, d.ext_kind, first_sym, &ptys, d.head.ret)
@@ -724,191 +792,272 @@ pub fn analyze_module_borrow(
             } else {
                 FnExcl::MayTest
             };
+            continue;
+        }
+        let code = d.code.unwrap();
+        let mut is_may = false;
+        let mut has_ap = false;
+        let mut has_cmask_dep = false;
+        let mut deps: Vec<usize> = Vec::new();
+        visit_code_instrs(code, &mut |ins| {
+            if is_may {
+                return;
+            }
+            match ins {
+                Instr::VDecl(_, _, Expr::Reset(..) | Expr::Reuse(..) | Expr::IsShared(..))
+                | Instr::Set(..)
+                | Instr::SetTag(..)
+                | Instr::USet(..)
+                | Instr::SSet(..)
+                | Instr::Del(..) => {
+                    is_may = true;
+                }
+                Instr::VDecl(_, _, Expr::Ap(..)) => {
+                    has_ap = true;
+                }
+                Instr::VDecl(_, _, Expr::Pap(cid, _)) => {
+                    if let Some(Some(li)) = cid_local.get(*cid as usize)
+                        && !deps.contains(li)
+                    {
+                        deps.push(*li);
+                    }
+                }
+                Instr::VDecl(_, _, Expr::Fap(cid, args)) => {
+                    let ci = *cid as usize;
+                    let Some(Some(arity)) = cid_arity.get(ci) else {
+                        is_may = true;
+                        return;
+                    };
+                    if *arity != args.len() || args.len() > 64 {
+                        is_may = true;
+                        return;
+                    }
+                    if let Some(li) = cid_local[ci] {
+                        if !deps.contains(&li) {
+                            deps.push(li);
+                        }
+                        if !args.is_empty() {
+                            has_cmask_dep = true;
+                        }
+                    } else {
+                        match cid_ext_excl[ci] {
+                            FnExcl::MayTest => is_may = true,
+                            FnExcl::OnlyVia(0) => {}
+                            FnExcl::OnlyVia(_) => has_cmask_dep = true,
+                        }
+                    }
+                    if args.is_empty()
+                        && let Some((_, Some(tl), _)) = cid_closed_pap[ci]
+                        && !deps.contains(&tl)
+                    {
+                        deps.push(tl);
+                    }
+                }
+                _ => {}
+            }
+        });
+        if is_may {
+            local_excl[i] = FnExcl::MayTest;
+        } else {
+            local_deps[i] = deps;
+            needs_var_ci[i] = has_ap || has_cmask_dep;
         }
     }
 
+    // Build reverse dependency edges so only decls whose callees changed are re-evaluated.
+    let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, deps) in local_deps.iter().enumerate() {
+        for &dep in deps {
+            rev_deps[dep].push(i);
+        }
+    }
+    let mut dirty: Vec<bool> = (0..n)
+        .map(|i| local_excl[i] != FnExcl::MayTest && decls[i].code.is_some() && decls[i].head.ext.is_none())
+        .collect();
+    let mut next_dirty = vec![false; n];
+
     for _ in 0..32 {
         let mut changed = false;
+        next_dirty.fill(false);
         for (i, d) in decls.iter().enumerate() {
-            if local_excl[i] == FnExcl::MayTest {
+            if !dirty[i] || local_excl[i] == FnExcl::MayTest {
                 continue;
             }
             let Some(code) = d.code else { continue };
             let nvars = code.nvars as usize;
-            let mut var_ci = vec![ClosureInfo::UNKNOWN; nvars];
-            for (pi, &px) in code.params.iter().enumerate() {
-                if pi < 64 && (px as usize) < nvars {
-                    var_ci[px as usize] = ClosureInfo {
-                        excl: FnExcl::OnlyVia(1u64 << pi),
-                        remaining_arity: None,
-                    };
-                }
-            }
 
-            let lookup_excl = |name: &ExeName, local_excl: &[FnExcl]| -> FnExcl {
-                if let Some(&li) = local_idx.get(name) {
-                    local_excl[li]
-                } else {
-                    world.fn_excl_in_closure(name, allowed_mods)
+            let mut cur = FnExcl::OnlyVia(0);
+            if !needs_var_ci[i] {
+                // Fast path: no `Ap` and no non-zero `OnlyVia` callee dependency — only propagate
+                // `MayTest` from local callees!
+                for &dep in &local_deps[i] {
+                    if local_excl[dep] == FnExcl::MayTest {
+                        cur = FnExcl::MayTest;
+                        break;
+                    }
                 }
-            };
+            } else {
+                let mut var_ci = vec![ClosureInfo::UNKNOWN; nvars];
+                for (pi, &px) in code.params.iter().enumerate() {
+                    if pi < 64 && (px as usize) < nvars {
+                        var_ci[px as usize] = ClosureInfo {
+                            excl: FnExcl::OnlyVia(1u64 << pi),
+                            remaining_arity: None,
+                        };
+                    }
+                }
 
-            // Propagate known Pap and nullary closed-term Pap closure info within this function.
-            let eval_pap = |target: &ExeName,
-                            captured: &[Arg],
-                            local_excl: &[FnExcl],
-                            var_ci: &[ClosureInfo]|
-             -> ClosureInfo {
-                let Some(arity) = lookup_arity(target) else {
-                    return ClosureInfo::UNKNOWN;
-                };
-                if arity > 64 || captured.len() > arity {
-                    return ClosureInfo::UNKNOWN;
-                }
-                let rem = arity - captured.len();
-                match lookup_excl(target, local_excl) {
-                    FnExcl::MayTest => ClosureInfo::UNKNOWN,
-                    FnExcl::OnlyVia(cmask) => {
-                        let mut out = FnExcl::OnlyVia(0);
-                        let mut m = cmask;
-                        while m != 0 {
-                            let cj = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            if cj < captured.len() {
-                                if let Some(cv) = arg_var(&captured[cj]) {
-                                    let cvi = cv as usize;
-                                    if cvi < var_ci.len() {
-                                        out = out.join(var_ci[cvi].excl);
+                let eval_pap_resolved = |arity: usize,
+                                         target_excl: FnExcl,
+                                         captured: &[Arg],
+                                         var_ci: &[ClosureInfo]|
+                 -> ClosureInfo {
+                    if arity > 64 || captured.len() > arity {
+                        return ClosureInfo::UNKNOWN;
+                    }
+                    let rem = arity - captured.len();
+                    match target_excl {
+                        FnExcl::MayTest => ClosureInfo::UNKNOWN,
+                        FnExcl::OnlyVia(cmask) => {
+                            let mut out = FnExcl::OnlyVia(0);
+                            let mut m = cmask;
+                            while m != 0 {
+                                let cj = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                if cj < captured.len() {
+                                    if let Some(cv) = arg_var(&captured[cj]) {
+                                        let cvi = cv as usize;
+                                        if cvi < var_ci.len() {
+                                            out = out.join(var_ci[cvi].excl);
+                                        } else {
+                                            return ClosureInfo::UNKNOWN;
+                                        }
                                     } else {
                                         return ClosureInfo::UNKNOWN;
                                     }
                                 } else {
                                     return ClosureInfo::UNKNOWN;
                                 }
-                            } else {
-                                // Depends on an unapplied closure argument -> unknown at PAP site.
-                                return ClosureInfo::UNKNOWN;
+                            }
+                            ClosureInfo {
+                                excl: out,
+                                remaining_arity: Some(rem),
                             }
                         }
-                        ClosureInfo {
-                            excl: out,
-                            remaining_arity: Some(rem),
+                    }
+                };
+
+                loop {
+                    let mut cchg = false;
+                    visit_code_instrs(code, &mut |ins| {
+                        if let Instr::VDecl(y, _, expr) = ins {
+                            let yi = *y as usize;
+                            if yi >= nvars {
+                                return;
+                            }
+                            let nc = match expr {
+                                Expr::Pap(cid, cap) => {
+                                    let ci = *cid as usize;
+                                    if let Some(Some(arity)) = cid_arity.get(ci) {
+                                        let texcl = match cid_local[ci] {
+                                            Some(li) => local_excl[li],
+                                            None => cid_ext_excl[ci],
+                                        };
+                                        eval_pap_resolved(*arity, texcl, cap, &var_ci)
+                                    } else {
+                                        ClosureInfo::UNKNOWN
+                                    }
+                                }
+                                Expr::Fap(cid, args) if args.is_empty() => {
+                                    let ci = *cid as usize;
+                                    if let Some(Some((ta, tl, te))) = cid_closed_pap.get(ci) {
+                                        let texcl = match tl {
+                                            Some(li) => local_excl[*li],
+                                            None => *te,
+                                        };
+                                        eval_pap_resolved(*ta, texcl, &[], &var_ci)
+                                    } else {
+                                        ClosureInfo::UNKNOWN
+                                    }
+                                }
+                                _ => ClosureInfo::UNKNOWN,
+                            };
+                            if nc.excl != FnExcl::MayTest && var_ci[yi].excl != nc.excl {
+                                var_ci[yi] = nc;
+                                cchg = true;
+                            }
                         }
+                    });
+                    if !cchg {
+                        break;
                     }
                 }
-            };
 
-            loop {
-                let mut cchg = false;
                 visit_code_instrs(code, &mut |ins| {
-                    if let Instr::VDecl(y, _, expr) = ins {
-                        let yi = *y as usize;
-                        if yi >= nvars {
-                            return;
-                        }
-                        let nc = match expr {
-                            Expr::Pap(cid, cap) => callees
-                                .get(*cid as usize)
-                                .map_or(ClosureInfo::UNKNOWN, |t| {
-                                    eval_pap(t, cap, &local_excl, &var_ci)
-                                }),
-                            Expr::Fap(cid, args) if args.is_empty() => callees
-                                .get(*cid as usize)
-                                .and_then(|t| lookup_closed_pap(t))
-                                .map_or(ClosureInfo::UNKNOWN, |pt| {
-                                    eval_pap(&pt, &[], &local_excl, &var_ci)
-                                }),
-                            _ => ClosureInfo::UNKNOWN,
-                        };
-                        if nc.excl != FnExcl::MayTest && var_ci[yi].excl != nc.excl {
-                            var_ci[yi] = nc;
-                            cchg = true;
-                        }
+                    if cur == FnExcl::MayTest {
+                        return;
                     }
-                });
-                if !cchg {
-                    break;
-                }
-            }
-
-            let mut cur = FnExcl::OnlyVia(0);
-            visit_code_instrs(code, &mut |ins| {
-                if cur == FnExcl::MayTest {
-                    return;
-                }
-                match ins {
-                    Instr::VDecl(_, _, Expr::Reset(..) | Expr::Reuse(..) | Expr::IsShared(..))
-                    | Instr::Set(..)
-                    | Instr::SetTag(..)
-                    | Instr::USet(..)
-                    | Instr::SSet(..)
-                    | Instr::Del(..) => {
-                        cur = FnExcl::MayTest;
-                    }
-                    Instr::VDecl(_, _, Expr::Ap(c, ap_args)) => {
-                        let ci = *c as usize;
-                        if ci >= var_ci.len() {
-                            cur = FnExcl::MayTest;
-                            return;
+                    match ins {
+                        Instr::VDecl(_, _, Expr::Ap(c, ap_args)) => {
+                            let ci = *c as usize;
+                            if ci >= var_ci.len() {
+                                cur = FnExcl::MayTest;
+                                return;
+                            }
+                            let info = var_ci[ci];
+                            if let Some(rem) = info.remaining_arity
+                                && rem != ap_args.len()
+                            {
+                                cur = FnExcl::MayTest;
+                                return;
+                            }
+                            cur = cur.join(info.excl);
                         }
-                        let info = var_ci[ci];
-                        // For a known PAP closure, require exact saturation so overapplication /
-                        // partial-application stages stay conservatively `MayTest`.
-                        if let Some(rem) = info.remaining_arity
-                            && rem != ap_args.len()
-                        {
-                            cur = FnExcl::MayTest;
-                            return;
-                        }
-                        cur = cur.join(info.excl);
-                    }
-                    Instr::VDecl(_, _, Expr::Fap(cid, args)) => {
-                        let Some(callee_name) = callees.get(*cid as usize) else {
-                            cur = FnExcl::MayTest;
-                            return;
-                        };
-                        let Some(arity) = lookup_arity(callee_name) else {
-                            cur = FnExcl::MayTest;
-                            return;
-                        };
-                        if arity != args.len() || args.len() > 64 {
-                            cur = FnExcl::MayTest;
-                            return;
-                        }
-                        match lookup_excl(callee_name, &local_excl) {
-                            FnExcl::MayTest => cur = FnExcl::MayTest,
-                            FnExcl::OnlyVia(cmask) => {
-                                let mut m = cmask;
-                                while m != 0 {
-                                    let cj = m.trailing_zeros() as usize;
-                                    m &= m - 1;
-                                    if let Some(Some(cv)) = args.get(cj).map(arg_var) {
-                                        let cvi = cv as usize;
-                                        if cvi < var_ci.len() {
-                                            cur = cur.join(var_ci[cvi].excl);
+                        Instr::VDecl(_, _, Expr::Fap(cid, args)) => {
+                            let ci = *cid as usize;
+                            let cexcl = match cid_local[ci] {
+                                Some(li) => local_excl[li],
+                                None => cid_ext_excl[ci],
+                            };
+                            match cexcl {
+                                FnExcl::MayTest => cur = FnExcl::MayTest,
+                                FnExcl::OnlyVia(cmask) => {
+                                    let mut m = cmask;
+                                    while m != 0 {
+                                        let cj = m.trailing_zeros() as usize;
+                                        m &= m - 1;
+                                        if let Some(Some(cv)) = args.get(cj).map(arg_var) {
+                                            let cvi = cv as usize;
+                                            if cvi < var_ci.len() {
+                                                cur = cur.join(var_ci[cvi].excl);
+                                            } else {
+                                                cur = FnExcl::MayTest;
+                                            }
                                         } else {
                                             cur = FnExcl::MayTest;
                                         }
-                                    } else {
-                                        cur = FnExcl::MayTest;
                                     }
                                 }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            });
+                });
+            }
 
             let joined = local_excl[i].join(cur);
             if joined != local_excl[i] {
                 local_excl[i] = joined;
                 changed = true;
+                for &caller in &rev_deps[i] {
+                    next_dirty[caller] = true;
+                }
             }
         }
         if !changed {
             break;
         }
+        std::mem::swap(&mut dirty, &mut next_dirty);
     }
 
     let mut fn_excl_out: Vec<(ExeName, FnExcl)> = decls
@@ -948,7 +1097,7 @@ pub fn analyze_module_borrow(
             continue;
         }
         let code = d.code.unwrap();
-        let orig_borrow = lookup_orig_borrow(d.name).unwrap_or(0);
+        let orig_borrow = local_orig_borrows[i].unwrap_or(0);
         let add_mask = compute_candidate_add_mask(
             d.name,
             d.head,
@@ -965,16 +1114,16 @@ pub fn analyze_module_borrow(
         }
     }
 
-    // Step 3: Rewrite, check profitability, and verify each candidate worker with
-    // `lean_rt::ownership::check == Ok(true)`. Iterate until stable so no finalized worker calls
-    // a sibling local worker that was later rejected by profitability or ownership verification.
+    // Step 3: Rewrite, prune zero-savings candidates/cycles BEFORE calling `ownership::check`,
+    // and verify surviving workers with `lean_rt::ownership::check == Ok(true)`. Cache verified
+    // workers across iterations and only invalidate a worker if one of its own redirected local
+    // callees was dropped.
     let mut finalized: Vec<Option<BorrowWorkerSummary>> = cand_masks;
     let mut verified_bodies: FxHashMap<ExeName, (BorrowWorkerSummary, Code, Vec<CalleeTarget>)> =
         FxHashMap::default();
+    let mut verified_local_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     loop {
-        let mut dropped = false;
-        verified_bodies.clear();
         let mut local_workers_map: FxHashMap<&ExeName, BorrowWorkerSummary> = FxHashMap::default();
         for (i, d) in decls.iter().enumerate() {
             if let Some(s) = finalized[i] {
@@ -989,11 +1138,20 @@ pub fn analyze_module_borrow(
             }
         };
 
+        // 3a. Rewrite all not-yet-verified candidates and collect savings + forwarding edges.
         let mut direct_savings = vec![false; n];
         let mut fwd_deps: Vec<Vec<ExeName>> = (0..n).map(|_| Vec::new()).collect();
+        let mut pending: Vec<Option<(BorrowWorkerSummary, Code, Vec<CalleeTarget>, Vec<usize>)>> =
+            (0..n).map(|_| None).collect();
+        let mut dropped_any = false;
 
         for (i, d) in decls.iter().enumerate() {
             let Some(summary) = finalized[i] else { continue };
+            if verified_bodies.contains_key(d.name) {
+                // Already verified with still-valid local deps; preserve its savings status.
+                direct_savings[i] = true;
+                continue;
+            }
             let code = d.code.unwrap();
             let Some((rewritten, targets, has_direct, redirects)) = rewrite_worker_code(
                 d.name,
@@ -1006,14 +1164,62 @@ pub fn analyze_module_borrow(
                 &lookup_worker,
             ) else {
                 finalized[i] = None;
-                dropped = true;
+                dropped_any = true;
                 continue;
             };
             if !has_direct && redirects.is_empty() {
                 finalized[i] = None;
-                dropped = true;
+                dropped_any = true;
                 continue;
             }
+            let local_dep_ids: Vec<usize> = redirects
+                .iter()
+                .filter_map(|dep| local_idx.get(dep).copied())
+                .collect();
+            direct_savings[i] = has_direct;
+            fwd_deps[i] = redirects;
+            pending[i] = Some((summary, rewritten, targets, local_dep_ids));
+        }
+
+        // 3b. Propagate real RC savings across zero-overhead forwarding wrappers BEFORE running
+        // expensive `ownership::check`, dropping unprofitable wrappers and witnessless cycles.
+        let mut has_savings = direct_savings;
+        for _ in 0..n.max(1) {
+            let mut chg = false;
+            for i in 0..n {
+                if has_savings[i] || finalized[i].is_none() {
+                    continue;
+                }
+                let reaches_savings = fwd_deps[i].iter().any(|dep| match local_idx.get(dep) {
+                    Some(&di) => has_savings[di],
+                    None => true,
+                });
+                if reaches_savings {
+                    has_savings[i] = true;
+                    chg = true;
+                }
+            }
+            if !chg {
+                break;
+            }
+        }
+        let mut newly_dropped: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if finalized[i].is_some() && !has_savings[i] {
+                finalized[i] = None;
+                newly_dropped.push(i);
+                dropped_any = true;
+            }
+        }
+
+        // 3c. Run `ownership::check` ONLY on profitable surviving pending candidates.
+        for (i, d) in decls.iter().enumerate() {
+            if finalized[i].is_none() {
+                continue;
+            }
+            let Some((summary, rewritten, targets, local_dep_ids)) = pending[i].take() else {
+                continue;
+            };
             let worker_params: Vec<Param> = d
                 .head
                 .params
@@ -1033,45 +1239,30 @@ pub fn analyze_module_borrow(
                 &lookup_orig_borrow,
             ) {
                 finalized[i] = None;
-                dropped = true;
+                newly_dropped.push(i);
+                dropped_any = true;
                 continue;
             }
-            direct_savings[i] = has_direct;
-            fwd_deps[i] = redirects;
+            verified_local_deps[i] = local_dep_ids;
             verified_bodies.insert(d.name.clone(), (summary, rewritten, targets));
         }
 
-        // Propagate real RC savings across zero-overhead forwarding wrappers (e.g.
-        // `instDecidableEqFoo` -> `Foo.decEq`), rejecting witnessless zero-savings cycles.
-        let mut has_savings = direct_savings;
-        for _ in 0..n.max(1) {
-            let mut chg = false;
-            for i in 0..n {
-                if has_savings[i] || finalized[i].is_none() {
-                    continue;
-                }
-                let reaches_savings = fwd_deps[i].iter().any(|dep| match local_idx.get(dep) {
-                    Some(&di) => has_savings[di],
-                    None => true, // Imported finalized worker already passed profitability.
-                });
-                if reaches_savings {
-                    has_savings[i] = true;
-                    chg = true;
-                }
-            }
-            if !chg {
-                break;
-            }
-        }
-        for i in 0..n {
-            if finalized[i].is_some() && !has_savings[i] {
-                finalized[i] = None;
-                verified_bodies.remove(decls[i].name);
-                dropped = true;
-            }
-        }
-        if !dropped {
+        if !dropped_any {
             break;
+        }
+        // Only invalidate already-verified workers that depended on a dropped local worker.
+        if !newly_dropped.is_empty() {
+            for (i, d) in decls.iter().enumerate() {
+                if finalized[i].is_some()
+                    && verified_bodies.contains_key(d.name)
+                    && verified_local_deps[i]
+                        .iter()
+                        .any(|dep| newly_dropped.contains(dep))
+                {
+                    verified_bodies.remove(d.name);
+                    verified_local_deps[i].clear();
+                }
+            }
         }
     }
 
@@ -1088,6 +1279,113 @@ pub fn analyze_module_borrow(
         workers: workers_out,
         worker_bodies: verified_bodies,
     }
+}
+
+/// Fast emission-time reconstruction of already-finalized local borrow workers (computed once in
+/// `extract_world_delta_with_borrow` / cached in `.o.world`), skipping module-wide `FnExcl` and
+/// candidate discovery completely while still verifying every rewritten worker with
+/// `lean_rt::ownership::check == Ok(true)`.
+pub fn rewrite_precomputed_workers(
+    decls: &[BorrowDeclInput<'_>],
+    callees: &[ExeName],
+    world: &ExeWorld,
+    allowed_mods: Option<&ModSet>,
+    precomputed: &[(ExeName, BorrowWorkerSummary)],
+) -> FxHashMap<ExeName, (BorrowWorkerSummary, Code, Vec<CalleeTarget>)> {
+    if precomputed.is_empty() {
+        return FxHashMap::default();
+    }
+    let mut local_idx: FxHashMap<&ExeName, usize> = FxHashMap::default();
+    for (i, d) in decls.iter().enumerate() {
+        local_idx.insert(d.name, i);
+    }
+    let mut local_workers_map: FxHashMap<&ExeName, BorrowWorkerSummary> = FxHashMap::default();
+    for (n, ws) in precomputed {
+        local_workers_map.insert(n, *ws);
+    }
+    let lookup_arity = |name: &ExeName| -> Option<usize> {
+        if let Some(&li) = local_idx.get(name) {
+            Some(decls[li].head.params.len())
+        } else {
+            world.arity_in_closure(name, allowed_mods)
+        }
+    };
+    let lookup_orig_borrow = |name: &ExeName| -> Option<u64> {
+        if let Some(&li) = local_idx.get(name) {
+            let ps = &decls[li].head.params;
+            if ps.len() > 64 {
+                return None;
+            }
+            let mut m = 0u64;
+            for (i, p) in ps.iter().enumerate() {
+                if p.borrow {
+                    m |= 1u64 << i;
+                }
+            }
+            Some(m)
+        } else {
+            world.orig_borrow_in_closure(name, allowed_mods)
+        }
+    };
+    let lookup_sig = |name: &ExeName| -> Option<(Vec<Ty>, Ty)> {
+        if let Some(&li) = local_idx.get(name) {
+            Some((
+                decls[li].head.params.iter().map(|p| p.ty).collect(),
+                decls[li].head.ret,
+            ))
+        } else {
+            world.decl_sig_in_closure(name, allowed_mods)
+        }
+    };
+    let lookup_worker = |name: &ExeName| -> Option<BorrowWorkerSummary> {
+        if let Some(&s) = local_workers_map.get(name) {
+            Some(s)
+        } else {
+            world.borrow_worker_in_closure(name, allowed_mods)
+        }
+    };
+
+    let mut out = FxHashMap::default();
+    for (wname, summary) in precomputed {
+        let Some(&li) = local_idx.get(wname) else {
+            continue;
+        };
+        let d = &decls[li];
+        let Some(code) = d.code else { continue };
+        let Some((rewritten, targets, _, _)) = rewrite_worker_code(
+            d.name,
+            d.head,
+            code,
+            callees,
+            *summary,
+            &lookup_arity,
+            &lookup_orig_borrow,
+            &lookup_worker,
+        ) else {
+            continue;
+        };
+        let worker_params: Vec<Param> = d
+            .head
+            .params
+            .iter()
+            .enumerate()
+            .map(|(pi, p)| Param {
+                x: p.x,
+                ty: p.ty,
+                borrow: p.borrow || ((summary.add_borrow & (1u64 << pi)) != 0),
+            })
+            .collect();
+        if verify_ownership(
+            &rewritten,
+            &worker_params,
+            &targets,
+            &lookup_sig,
+            &lookup_orig_borrow,
+        ) {
+            out.insert(wname.clone(), (*summary, rewritten, targets));
+        }
+    }
+    out
 }
 
 fn compute_derived(code: &Code, def_count: &[u32], seed_vars: &[u32]) -> Vec<bool> {
@@ -1626,10 +1924,42 @@ pub fn rewrite_caller_calls(
     head_params: &[Param],
     code: &Code,
     base_targets: &[CalleeTarget],
+    precomputed_target_workers: Option<&[Option<BorrowWorkerSummary>]>,
     lookup_sig: &dyn Fn(&ExeName) -> Option<(Vec<Ty>, Ty)>,
     lookup_orig_borrow: &dyn Fn(&ExeName) -> Option<u64>,
     lookup_worker: &dyn Fn(&ExeName) -> Option<BorrowWorkerSummary>,
 ) -> Option<(Code, Vec<CalleeTarget>)> {
+    // Instant fast-exit: check whether `code` actually calls any target with a borrow worker
+    // before allocating any analysis structures.
+    let owned_tw: Vec<Option<BorrowWorkerSummary>>;
+    let target_workers: &[Option<BorrowWorkerSummary>] = if let Some(tw) = precomputed_target_workers {
+        tw
+    } else {
+        owned_tw = base_targets
+            .iter()
+            .map(|t| match t {
+                CalleeTarget::Normal(n) => lookup_worker(n),
+                CalleeTarget::BorrowWorker(_, _) => None,
+            })
+            .collect();
+        &owned_tw
+    };
+    if !target_workers.iter().any(Option::is_some) {
+        return None;
+    }
+    let mut has_candidate_call = false;
+    visit_code_instrs(code, &mut |ins| {
+        if !has_candidate_call
+            && let Instr::VDecl(_, _, Expr::Fap(cid, _)) = ins
+            && target_workers.get(*cid as usize).copied().flatten().is_some()
+        {
+            has_candidate_call = true;
+        }
+    });
+    if !has_candidate_call {
+        return None;
+    }
+
     let nvars = code.nvars as usize;
     let def_count = compute_def_counts(code);
 
@@ -1646,18 +1976,11 @@ pub fn rewrite_caller_calls(
         Instr::VDecl(y, _, Expr::Fap(cid, args))
             if (*y as usize) < nvars && def_count[*y as usize] == 1 =>
         {
-            if let Some(t) = base_targets.get(*cid as usize) {
-                let dname = fmt_name_dotted(t.name());
-                let arr_idx = match dname.as_str() {
-                    "Array.getInternalBorrowed" | "Array.ugetBorrowed" => Some(1),
-                    "Array.get!InternalBorrowed" => Some(2),
-                    _ => None,
-                };
-                if let Some(ai) = arr_idx
-                    && let Some(Arg::Var(arr)) = args.get(ai)
-                {
-                    parent_of[*y as usize] = Some(*arr);
-                }
+            if let Some(t) = base_targets.get(*cid as usize)
+                && let Some(ai) = borrowing_array_getter_arg_idx(t.name())
+                && let Some(Arg::Var(arr)) = args.get(ai)
+            {
+                parent_of[*y as usize] = Some(*arr);
             }
         }
         Instr::VDecl(_, _, Expr::Reset(_, x) | Expr::Reuse(x, _, _, _) | Expr::IsShared(x))
@@ -1754,8 +2077,10 @@ pub fn rewrite_caller_calls(
                     if matches!(b.term.as_ref(), Term::Ret(Arg::Var(rv)) if rv == r));
 
             if let Instr::VDecl(r, ret_ty, Expr::Fap(cid, args)) = ins
-                && let Some(CalleeTarget::Normal(cn)) = targets.get(*cid as usize).cloned()
-                && let Some(ws) = lookup_worker(&cn)
+                && let Some((cn, ws)) = match targets.get(*cid as usize) {
+                    Some(CalleeTarget::Normal(n)) => lookup_worker(n).map(|w| (n.clone(), w)),
+                    _ => None,
+                }
             {
                 let eff_b = ws.eff_borrow();
                 // Collect all variables passed to OWNED parameters of this call.
@@ -2013,8 +2338,11 @@ pub fn verify_ownership(
     lookup_sig: &dyn Fn(&ExeName) -> Option<(Vec<Ty>, Ty)>,
     lookup_orig_borrow: &dyn Fn(&ExeName) -> Option<u64>,
 ) -> bool {
-    // Fail closed if any non-nullary `Fap` in `code` lacks an exact known contract (`arity <= 64`).
+    // Fail closed if any non-nullary `Fap` in `code` lacks an exact known contract (`arity <= 64`),
+    // and precompute dense `params_by_cid` ONCE so `ownership::check` does zero hash lookups or
+    // `Vec<Ty>`/`Vec<Param>` allocations during path exploration.
     let mut all_known = true;
+    let mut params_by_cid: Vec<Option<Vec<Param>>> = vec![None; targets.len()];
     visit_code_instrs(code, &mut |ins| {
         if !all_known {
             return;
@@ -2022,17 +2350,37 @@ pub fn verify_ownership(
         if let Instr::VDecl(_, _, Expr::Fap(cid, args)) = ins
             && !args.is_empty()
         {
-            let ok = targets.get(*cid as usize).is_some_and(|t| {
-                lookup_sig(t.name()).is_some_and(|(ptys, _)| {
-                    ptys.len() == args.len()
-                        && ptys.len() <= 64
-                        && match t {
-                            CalleeTarget::Normal(n) => lookup_orig_borrow(n).is_some(),
-                            CalleeTarget::BorrowWorker(_, _) => true,
-                        }
-                })
-            });
-            if !ok {
+            let ci = *cid as usize;
+            if let Some(slot) = params_by_cid.get_mut(ci) {
+                if let Some(ps) = slot.as_ref() {
+                    if ps.len() != args.len() {
+                        all_known = false;
+                    }
+                    return;
+                }
+                let t = &targets[ci];
+                if let Some((ptys, _)) = lookup_sig(t.name())
+                    && ptys.len() == args.len()
+                    && ptys.len() <= 64
+                    && let Some(borrow_mask) = match t {
+                        CalleeTarget::Normal(n) => lookup_orig_borrow(n),
+                        CalleeTarget::BorrowWorker(_, ws) => Some(ws.eff_borrow()),
+                    }
+                {
+                    *slot = Some(
+                        ptys.into_iter()
+                            .enumerate()
+                            .map(|(i, ty)| Param {
+                                x: i as u32,
+                                ty,
+                                borrow: (borrow_mask & (1u64 << i)) != 0,
+                            })
+                            .collect(),
+                    );
+                } else {
+                    all_known = false;
+                }
+            } else {
                 all_known = false;
             }
         }
@@ -2042,32 +2390,27 @@ pub fn verify_ownership(
     }
 
     let callee_params = |cid: u32| -> Option<Vec<Param>> {
-        let target = targets.get(cid as usize)?;
-        let (ptys, _) = lookup_sig(target.name())?;
-        if ptys.len() > 64 {
-            return None;
-        }
-        let borrow_mask = match target {
-            CalleeTarget::Normal(n) => lookup_orig_borrow(n)?,
-            CalleeTarget::BorrowWorker(_, ws) => ws.eff_borrow(),
-        };
-        Some(
-            ptys.into_iter()
-                .enumerate()
-                .map(|(i, ty)| Param {
-                    x: i as u32,
-                    ty,
-                    borrow: (borrow_mask & (1u64 << i)) != 0,
-                })
-                .collect(),
-        )
+        params_by_cid.get(cid as usize).and_then(|o| o.clone())
     };
     let callee_name = |cid: u32| -> String {
         targets
             .get(cid as usize)
             .map_or_else(|| format!("unknown#{cid}"), |t| fmt_name_dotted(t.name()))
     };
-    matches!(ownership::check(code, params, &callee_params, &callee_name), Ok(true))
+    /// Per-function block budget for ownership verification during executable compilation.
+    /// Functions exceeding this budget fail closed (`Ok(false)` -> decline rewrite) in <2 ms
+    /// instead of spending seconds on combinatorial join-point graphs.
+    const VERIFY_OWNERSHIP_BUDGET: u32 = 8_192;
+    matches!(
+        ownership::check_with_budget(
+            code,
+            params,
+            &callee_params,
+            &callee_name,
+            VERIFY_OWNERSHIP_BUDGET,
+        ),
+        Ok(true)
+    )
 }
 
 #[cfg(test)]
@@ -2353,7 +2696,7 @@ mod tests {
         };
         // In tail position, since `Inc(3)` cannot be cancelled, redirecting would need a post-call Dec -> MUST NOT redirect!
         assert!(
-            rewrite_caller_calls(&params_w, &code_nested_proj, &base_targets, &lookup_sig, &lookup_ob, &lookup_w)
+            rewrite_caller_calls(&params_w, &code_nested_proj, &base_targets, None, &lookup_sig, &lookup_ob, &lookup_w)
                 .is_none(),
             "must refuse tail redirect when Inc(x) cannot be cancelled due to consumed root owner w"
         );
@@ -2378,6 +2721,7 @@ mod tests {
             &params_w,
             &code_nested_nontail,
             &base_targets,
+            None,
             &lookup_sig,
             &lookup_ob,
             &lookup_w,
@@ -2409,7 +2753,7 @@ mod tests {
             },
         };
         assert!(
-            rewrite_caller_calls(&params_w, &code_rep, &base_targets, &lookup_sig, &lookup_ob, &lookup_w)
+            rewrite_caller_calls(&params_w, &code_rep, &base_targets, None, &lookup_sig, &lookup_ob, &lookup_w)
                 .is_none(),
             "must refuse cancelling Inc(x) when x is also passed to an owned arg of the same call"
         );
@@ -2433,7 +2777,7 @@ mod tests {
             },
         };
         assert!(
-            rewrite_caller_calls(&params_arr, &code_getter, &base_targets, &lookup_sig, &lookup_ob, &lookup_w)
+            rewrite_caller_calls(&params_arr, &code_getter, &base_targets, None, &lookup_sig, &lookup_ob, &lookup_w)
                 .is_none(),
             "must refuse cancelling Inc(x) when Array.getInternalBorrowed owner arr is consumed"
         );
@@ -2461,6 +2805,7 @@ mod tests {
             &params_clean,
             &code_clean,
             &base_targets,
+            None,
             &lookup_sig,
             &lookup_ob,
             &lookup_w,
@@ -2501,13 +2846,12 @@ mod tests {
         };
         world.apply_delta(&ds, false);
 
-        let allowed_empty = FxHashSet::default();
+        let allowed_empty = ModSet::default();
         assert_eq!(world.borrow_worker_in_closure(&fn_s, Some(&allowed_empty)), None);
         assert_eq!(world.fn_excl_in_closure(&fn_s, Some(&allowed_empty)), FnExcl::MayTest);
         assert_eq!(world.orig_borrow_in_closure(&fn_s, Some(&allowed_empty)), None);
 
-        let mut allowed_s = FxHashSet::default();
-        allowed_s.insert(mod_s);
+        let allowed_s = world.build_mod_set([&mod_s]);
         assert_eq!(world.borrow_worker_in_closure(&fn_s, Some(&allowed_s)), Some(ws));
         assert_eq!(world.fn_excl_in_closure(&fn_s, Some(&allowed_s)), FnExcl::OnlyVia(0));
         assert_eq!(world.orig_borrow_in_closure(&fn_s, Some(&allowed_s)), Some(0));

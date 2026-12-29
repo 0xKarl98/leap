@@ -15,7 +15,7 @@
 
 use crate::exe_borrow::{
     BorrowDeclInput, BorrowWorkerSummary, CalleeTarget, analyze_module_borrow, borrow_worker_sym,
-    rewrite_caller_calls,
+    rewrite_caller_calls, rewrite_precomputed_workers,
 };
 use crate::exe_lean_h::emit_lean_h_inline;
 use lean_rt::ir::*;
@@ -37,7 +37,7 @@ const LEAN_RC_STICKY_I32: i32 = i32::MIN + 0x1000_0000;
 
 pub use crate::exe_meta::{
     CExternSig, ExeImport, ExeModuleInfo, ExeName, ExeWorld, ExternEntryKind, InitEntry, InitPhase,
-    NameSeg, mk_module_init_fn, to_c_name,
+    ModSet, NameSeg, mk_module_init_fn, to_c_name,
 };
 
 /// Internal function symbol for direct calls between compiled modules.
@@ -1811,7 +1811,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
 pub fn emit_exe_module_with_refs_in_closure(
     info: &ExeModuleInfo<'_>,
     world: &ExeWorld,
-    allowed_mods: Option<&FxHashSet<ExeName>>,
+    allowed_mods: Option<&ModSet>,
 ) -> (String, Vec<String>) {
     let mut m = ModuleEmitter::new(world);
     let mut callees = Callees::default();
@@ -1852,38 +1852,68 @@ pub fn emit_exe_module_with_refs_in_closure(
         raw_decls.push((head, code, fname));
     }
 
-    // Finalize this module's borrowed-argument workers using strictly `allowed_mods` (its own
-    // import closure) and require `lean_rt::ownership::check == Ok(true)` on every emitted worker.
-    let borrow_analysis = {
-        let extern_kinds: Vec<Option<ExternEntryKind>> = extern_heads
-            .iter()
-            .map(|(_, fname)| world.c_extern(fname).map(|s| s.kind))
-            .collect();
-        let mut inputs: Vec<BorrowDeclInput<'_>> =
-            Vec::with_capacity(raw_decls.len() + extern_heads.len());
-        for (head, code, fname) in &raw_decls {
-            inputs.push(BorrowDeclInput {
-                name: fname,
-                head,
-                code: Some(code),
-                ext_kind: None,
-            });
-        }
-        for ((head, fname), ext_kind) in extern_heads.iter().zip(extern_kinds.iter()) {
-            inputs.push(BorrowDeclInput {
-                name: fname,
-                head,
-                code: None,
-                ext_kind: ext_kind.as_ref(),
-            });
-        }
-        analyze_module_borrow(&inputs, &callees.names, world, allowed_mods, false)
-    };
+    // Reconstruct or finalize this module's borrowed-argument workers using strictly `allowed_mods`
+    // (its own import closure) and require `lean_rt::ownership::check == Ok(true)` on every emitted
+    // worker. When `world` already recorded this module's finalized workers via `apply_delta`,
+    // skip module-wide `FnExcl` + candidate discovery completely (empty for ~95% of modules).
     let mut local_workers_map: FxHashMap<ExeName, BorrowWorkerSummary> = FxHashMap::default();
-    for (wname, ws) in &borrow_analysis.workers {
-        local_workers_map.insert(wname.clone(), *ws);
-        m.defined_borrow_workers.insert((wname.clone(), *ws));
-    }
+    let worker_bodies: FxHashMap<ExeName, (BorrowWorkerSummary, Code, Vec<CalleeTarget>)> =
+        if let Some(precomputed) = world.module_borrow_workers.get(&info.module_name) {
+            if precomputed.is_empty() {
+                FxHashMap::default()
+            } else {
+                let inputs: Vec<BorrowDeclInput<'_>> = raw_decls
+                    .iter()
+                    .map(|(head, code, fname)| BorrowDeclInput {
+                        name: fname,
+                        head,
+                        code: Some(code),
+                        ext_kind: None,
+                    })
+                    .collect();
+                let bodies = rewrite_precomputed_workers(
+                    &inputs,
+                    &callees.names,
+                    world,
+                    allowed_mods,
+                    precomputed,
+                );
+                for (wname, (ws, _, _)) in &bodies {
+                    local_workers_map.insert(wname.clone(), *ws);
+                    m.defined_borrow_workers.insert((wname.clone(), *ws));
+                }
+                bodies
+            }
+        } else {
+            let extern_kinds: Vec<Option<ExternEntryKind>> = extern_heads
+                .iter()
+                .map(|(_, fname)| world.c_extern(fname).map(|s| s.kind))
+                .collect();
+            let mut inputs: Vec<BorrowDeclInput<'_>> =
+                Vec::with_capacity(raw_decls.len() + extern_heads.len());
+            for (head, code, fname) in &raw_decls {
+                inputs.push(BorrowDeclInput {
+                    name: fname,
+                    head,
+                    code: Some(code),
+                    ext_kind: None,
+                });
+            }
+            for ((head, fname), ext_kind) in extern_heads.iter().zip(extern_kinds.iter()) {
+                inputs.push(BorrowDeclInput {
+                    name: fname,
+                    head,
+                    code: None,
+                    ext_kind: ext_kind.as_ref(),
+                });
+            }
+            let analysis = analyze_module_borrow(&inputs, &callees.names, world, allowed_mods, false);
+            for (wname, ws) in &analysis.workers {
+                local_workers_map.insert(wname.clone(), *ws);
+                m.defined_borrow_workers.insert((wname.clone(), *ws));
+            }
+            analysis.worker_bodies
+        };
 
     // `Lean.IR.declMapExt` exports declarations sorted by `Name.quickLt`, not declaration order
     // (`IR/CompilerM.lean:91`), so e.g. `table` precedes `table._closed_0`. Run a fixed-point pass
@@ -2127,6 +2157,36 @@ pub fn emit_exe_module_with_refs_in_closure(
         body_out.push_str("}\n");
     };
 
+    let lookup_sig = |n: &ExeName| -> Option<(Vec<Ty>, Ty)> {
+        if let Some(s) = local_all_sigs.get(n) {
+            Some(s.clone())
+        } else {
+            world.decl_sig_in_closure(n, allowed_mods)
+        }
+    };
+    let lookup_ob = |n: &ExeName| -> Option<u64> {
+        if let Some(&ob) = local_orig_borrows.get(n) {
+            Some(ob)
+        } else {
+            world.orig_borrow_in_closure(n, allowed_mods)
+        }
+    };
+    let lookup_worker = |n: &ExeName| -> Option<BorrowWorkerSummary> {
+        if let Some(&ws) = local_workers_map.get(n) {
+            Some(ws)
+        } else {
+            world.borrow_worker_in_closure(n, allowed_mods)
+        }
+    };
+    let normal_target_workers: Vec<Option<BorrowWorkerSummary>> = normal_targets
+        .iter()
+        .map(|t| match t {
+            CalleeTarget::Normal(n) => lookup_worker(n),
+            CalleeTarget::BorrowWorker(_, _) => None,
+        })
+        .collect();
+    let module_has_worker_callee = normal_target_workers.iter().any(Option::is_some);
+
     for (head, code, fname) in &fdecls {
         let nparams = head.params.len();
         let sym = if nparams == 0 {
@@ -2136,35 +2196,14 @@ pub fn emit_exe_module_with_refs_in_closure(
         };
         let linkage = if nparams == 0 { "internal " } else { "dso_local hidden " };
 
-        let lookup_sig = |n: &ExeName| -> Option<(Vec<Ty>, Ty)> {
-            if let Some(s) = local_all_sigs.get(n) {
-                Some(s.clone())
-            } else {
-                world.decl_sig_in_closure(n, allowed_mods)
-            }
-        };
-        let lookup_ob = |n: &ExeName| -> Option<u64> {
-            if let Some(&ob) = local_orig_borrows.get(n) {
-                Some(ob)
-            } else {
-                world.orig_borrow_in_closure(n, allowed_mods)
-            }
-        };
-        let lookup_worker = |n: &ExeName| -> Option<BorrowWorkerSummary> {
-            if let Some(&ws) = local_workers_map.get(n) {
-                Some(ws)
-            } else {
-                world.borrow_worker_in_closure(n, allowed_mods)
-            }
-        };
-
         // Emit the full owned-convention `@t_<mangled>` body (redirecting eligible non-tail /
         // zero-dec calls to verified `@b_*` workers when `ownership::check == Ok(true)`).
-        let caller_rewritten = if nparams > 0 {
+        let caller_rewritten = if nparams > 0 && module_has_worker_callee {
             rewrite_caller_calls(
                 &head.params,
                 code,
                 &normal_targets,
+                Some(&normal_target_workers),
                 &lookup_sig,
                 &lookup_ob,
                 &lookup_worker,
@@ -2197,7 +2236,7 @@ pub fn emit_exe_module_with_refs_in_closure(
         }
 
         // Emit the second `dso_local hidden` `@b_<orig>_<eff>_<mangled>` worker body if finalized.
-        if let Some((ws, wcode, wtargets)) = borrow_analysis.worker_bodies.get(fname) {
+        if let Some((ws, wcode, wtargets)) = worker_bodies.get(fname) {
             let wsym = borrow_worker_sym(fname, *ws);
             let worker_params: Vec<Param> = head
                 .params
@@ -2209,14 +2248,19 @@ pub fn emit_exe_module_with_refs_in_closure(
                     borrow: p.borrow || ((ws.add_borrow & (1u64 << pi)) != 0),
                 })
                 .collect();
-            let w_caller = rewrite_caller_calls(
-                &worker_params,
-                wcode,
-                wtargets,
-                &lookup_sig,
-                &lookup_ob,
-                &lookup_worker,
-            );
+            let w_caller = if module_has_worker_callee {
+                rewrite_caller_calls(
+                    &worker_params,
+                    wcode,
+                    wtargets,
+                    None,
+                    &lookup_sig,
+                    &lookup_ob,
+                    &lookup_worker,
+                )
+            } else {
+                None
+            };
             if let Some((rc, rt)) = &w_caller {
                 emit_ir_fn(
                     &mut m,

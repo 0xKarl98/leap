@@ -13,10 +13,11 @@ use crate::expr::E;
 use lean_native::exe::emit_exe_module_with_refs_in_closure;
 use lean_native::exe_build::compile_ll_str_to_obj;
 use lean_native::exe_meta::{
-    ExeImport, ExeModuleInfo, ExeName, ExeWorld, FlatBaseWorld, InitEntry, ModuleWorldDelta,
-    extract_ir_decls_from_entries, extract_world_delta_with_borrow, has_postponed_compile_entries,
-    merge_init_entries, read_decl_positions_from_entries, read_export_attr_from_entries,
-    read_init_attr_from_entries, read_init_order_from_entries, read_meta_ext_from_entries,
+    ExeImport, ExeModuleInfo, ExeName, ExeWorld, FlatBaseWorld, InitEntry, ModSet,
+    ModuleWorldDelta, extract_ir_decls_from_entries, extract_world_delta_with_borrow,
+    has_postponed_compile_entries, merge_init_entries, read_decl_positions_from_entries,
+    read_export_attr_from_entries, read_init_attr_from_entries, read_init_order_from_entries,
+    read_meta_ext_from_entries,
 };
 use lean_rt::ir::decode_head;
 use lean_rt::obj::Ref;
@@ -126,7 +127,7 @@ impl MappedSections {
 pub(super) fn load_base_world(
     ws_base: &Path,
     base_key: &Hash,
-    _jobs: usize,
+    jobs: usize,
 ) -> Result<ExeWorld, String> {
     let compiler_id = lean_native::exe_build::exe_compiler_id();
     let mut key_h = blake3::Hasher::new();
@@ -149,28 +150,125 @@ pub(super) fn load_base_world(
     let manifest = SetManifest::load(ws_base);
     let artifacts_dir = ws_base.join("artifacts");
     let modules = &manifest.modules;
+    let nmods = modules.len();
 
-    // Extract base deltas in topological import order so `FnExcl` and `closed_pap` summaries
-    // propagate cleanly across stock core modules (`Init` -> `Std` -> `Lean` -> `Lake`).
-    let mut entries: Vec<(ModuleWorldDelta, bool)> = Vec::with_capacity(modules.len());
-    let mut uses_lean: FxHashMap<ExeName, bool> = FxHashMap::default();
-    let mut world = ExeWorld::default();
-    for (name, hash) in modules {
-        let path = crate::artifact::path(&artifacts_dir, hash);
-        let (delta, direct) =
-            extract_delta_from_artifact(&path, hash, name, &world, None, true)?;
-        let mname = delta.module_name.clone();
-        let ul = direct.iter().any(|imp| {
-            if imp.meta {
-                return false;
+    // Read tiny `.oleap` headers in parallel to build topological waves so `FnExcl` and
+    // `closed_pap` propagate identically to sequential topological order while utilizing all cores.
+    let next_hdr = std::sync::atomic::AtomicUsize::new(0);
+    let workers = jobs.min(nmods).max(1);
+    let mut direct_imports: Vec<Option<Result<Vec<DirectImport>, String>>> =
+        (0..nmods).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_hdr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= nmods {
+                        break;
+                    }
+                    let (_, hash) = &modules[idx];
+                    let path = crate::artifact::path(&artifacts_dir, hash);
+                    let res = Artifact::header(&path, hash).map(|(h, _)| h.direct);
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            for (idx, res) in h.join().expect("base header worker panicked") {
+                direct_imports[idx] = Some(res);
             }
-            let im = parse_module_name(&imp.module);
-            im.is_in_namespace("Lean") || uses_lean.get(&im).copied().unwrap_or(false)
-        });
-        uses_lean.insert(mname, ul);
-        world.apply_delta(&delta, true);
-        entries.push((delta, ul));
+        }
+    });
+
+    let mut idx_by_name: FxHashMap<&str, usize> = FxHashMap::default();
+    idx_by_name.reserve(nmods);
+    for (i, (name, _)) in modules.iter().enumerate() {
+        idx_by_name.insert(name.as_str(), i);
     }
+    let mut levels = vec![0usize; nmods];
+    let mut uses_lean = vec![false; nmods];
+    let mut max_level = 0usize;
+    for i in 0..nmods {
+        let direct = direct_imports[i].take().expect("header")?;
+        let mut lvl = 0usize;
+        let mut ul = false;
+        for imp in &direct {
+            if let Some(&dep) = idx_by_name.get(imp.module.as_str()) {
+                if dep < i {
+                    lvl = lvl.max(levels[dep] + 1);
+                }
+                if !imp.meta && (imp.module == "Lean" || imp.module.starts_with("Lean.") || uses_lean[dep]) {
+                    ul = true;
+                }
+            } else if !imp.meta && (imp.module == "Lean" || imp.module.starts_with("Lean.")) {
+                ul = true;
+            }
+        }
+        levels[i] = lvl;
+        uses_lean[i] = ul;
+        max_level = max_level.max(lvl);
+    }
+
+    let mut waves: Vec<Vec<usize>> = vec![Vec::new(); max_level + 1];
+    for (i, &lvl) in levels.iter().enumerate() {
+        waves[lvl].push(i);
+    }
+
+    let mut entries: Vec<Option<(ModuleWorldDelta, bool)>> = (0..nmods).map(|_| None).collect();
+    let mut world = ExeWorld::default();
+    for wave in &waves {
+        if wave.is_empty() {
+            continue;
+        }
+        let next_w = std::sync::atomic::AtomicUsize::new(0);
+        let w_workers = jobs.min(wave.len()).max(1);
+        let world_ref = &world;
+        let mut wave_deltas: Vec<Option<Result<ModuleWorldDelta, String>>> =
+            (0..wave.len()).map(|_| None).collect();
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(w_workers);
+            for _ in 0..w_workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = next_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= wave.len() {
+                            break;
+                        }
+                        let idx = wave[pos];
+                        let (name, hash) = &modules[idx];
+                        let path = crate::artifact::path(&artifacts_dir, hash);
+                        let res = extract_delta_from_artifact(
+                            &path,
+                            hash,
+                            name,
+                            world_ref,
+                            None,
+                            true,
+                        )
+                        .map(|(d, _)| d);
+                        local.push((pos, res));
+                    }
+                    local
+                }));
+            }
+            for h in handles {
+                for (pos, res) in h.join().expect("base world worker panicked") {
+                    wave_deltas[pos] = Some(res);
+                }
+            }
+        });
+        for (pos, &idx) in wave.iter().enumerate() {
+            let delta = wave_deltas[pos].take().expect("wave delta")?;
+            world.apply_delta(&delta, true);
+            entries[idx] = Some((delta, uses_lean[idx]));
+        }
+    }
+    let entries: Vec<(ModuleWorldDelta, bool)> =
+        entries.into_iter().map(|e| e.expect("entry")).collect();
 
     let flat = FlatBaseWorld::build(env!("LEAP_BUILD_ID"), &eff_base_key, &entries)?;
     let _ = crate::cli::write_atomic(&cache_path, flat.as_bytes());
@@ -196,7 +294,7 @@ fn extract_delta_from_artifact(
     hash: &Hash,
     module_name: &str,
     world: &ExeWorld,
-    allowed_mods: Option<&FxHashSet<ExeName>>,
+    allowed_mods: Option<&ModSet>,
     is_stock_core: bool,
 ) -> Result<(ModuleWorldDelta, Vec<DirectImport>), String> {
     let (header, _) = Artifact::header(path, hash)?;
@@ -251,7 +349,7 @@ pub(super) fn finalize_and_cache_module_delta(
     compiler_id: &[u8; 32],
     import_world_hash: Hash,
     world: &ExeWorld,
-    allowed_mods: &FxHashSet<ExeName>,
+    allowed_mods: &ModSet,
     cache_path: &Path,
 ) -> Result<(ModuleWorldDelta, Hash), String> {
     let (delta, direct) = extract_delta_from_artifact(
@@ -298,7 +396,7 @@ pub(super) fn compile_module_from_artifact(
     module_name: &str,
     direct: &[DirectImport],
     uses_lean_pkg: bool,
-    allowed_mods: &FxHashSet<ExeName>,
+    allowed_mods: &ModSet,
     world: &ExeWorld,
     o_tmp: &Path,
 ) -> Result<CompileArtifact, String> {

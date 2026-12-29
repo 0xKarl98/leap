@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use crate::exe::emit_exe_module_with_refs_in_closure;
-use crate::exe_meta::{ExeModuleInfo, ExeName, ExeWorld};
+use crate::exe_meta::{ExeModuleInfo, ExeWorld};
 use lean_rt::native::hex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,22 +97,31 @@ pub fn compile_exe_modules(
     world.hash_global_abi(&mut world_abi_hasher);
     let world_abi_hash = *world_abi_hasher.finalize().as_bytes();
 
-    let mut mod_imports: FxHashMap<&ExeName, Vec<&ExeName>> = FxHashMap::default();
+    let mut mod_imports: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for m in modules {
-        mod_imports.insert(
-            &m.module_name,
-            m.imports.iter().map(|imp| &imp.module).collect(),
-        );
+        if let Some(mid) = world.module_id(&m.module_name) {
+            let imps: Vec<u32> = m
+                .imports
+                .iter()
+                .filter_map(|imp| world.module_id(&imp.module))
+                .collect();
+            mod_imports.insert(mid, imps);
+        }
     }
 
     for m in modules {
-        let mut closure: FxHashSet<ExeName> = FxHashSet::default();
-        let mut stack: Vec<&ExeName> = m.imports.iter().map(|imp| &imp.module).collect();
+        let mut closure = crate::exe_meta::ModSet::default();
+        let mut stack: Vec<u32> = m
+            .imports
+            .iter()
+            .filter_map(|imp| world.module_id(&imp.module))
+            .collect();
         while let Some(cur) = stack.pop() {
-            if closure.insert(cur.clone())
-                && let Some(imps) = mod_imports.get(cur)
-            {
-                stack.extend(imps.iter().copied());
+            if !closure.contains(cur) {
+                closure.insert(cur);
+                if let Some(imps) = mod_imports.get(&cur) {
+                    stack.extend(imps.iter().copied());
+                }
             }
         }
         let ll = emit_exe_module_with_refs_in_closure(m, world, Some(&closure)).0;
