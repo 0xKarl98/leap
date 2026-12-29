@@ -2165,6 +2165,51 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A pack whose groups say more than they hold, or hold more than a reader takes, is refused; so is one that holds another file than it
+    /// names, by the file's hash.
+    #[test]
+    fn a_pack_of_bad_groups_is_refused() {
+        let root = std::env::temp_dir().join(format!("leap-dependency-cache-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let hash = super::super::partial::tests::artifact_with(&root.join("artifacts"), b"records", &[4; 5000]);
+        let artifact = std::fs::read(crate::artifact::path(&root.join("artifacts"), &hash)).unwrap();
+        let good = group(&[(hash, &artifact)]);
+        let mut left = 0;
+        let mut taken = |entries: Vec<(&str, u64, Box<dyn Read>)>| -> Result<(), String> {
+            let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap());
+            for (name, size, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(size);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, name, bytes.take(size)).unwrap();
+            }
+            let pack = tar.into_inner().unwrap().finish().unwrap();
+            left += 1;
+            let staging = root.join(left.to_string());
+            stage_pack(extract(&pack[..], "pack", &staging, Role::Artifacts)?, "pack", &staging, "").map(|_| ())
+        };
+        let of = |bytes: &[u8]| -> (u64, Box<dyn Read>) { (bytes.len() as u64, Box::new(std::io::Cursor::new(bytes.to_vec()))) };
+        let one = |bytes: &[u8]| { let (size, bytes) = of(bytes); vec![("groups/0", size, bytes)] };
+        assert_eq!(taken(one(&good)), Ok(()));
+        // By itself, as a pack has one too large for a group.
+        let (size, bytes) = of(&artifact);
+        let name = format!("artifacts/{}.oleap", crate::artifact::hex(&hash));
+        assert_eq!(taken(vec![(&name, size, bytes)]), Ok(()));
+        let e = taken(vec![("groups/0", GROUP_COLUMNS + 1, Box::new(std::io::repeat(0)))]).unwrap_err();
+        assert!(e.contains("a group of"), "{e}");
+        assert!(taken(one(&good[..good.len() - 1])).is_err());
+        // More artifacts than it has names of, and another file under the name.
+        for (at, x) in [(0, 2), (0, 255), (4, good[4] ^ 1), (good.len() - 1, good[good.len() - 1] ^ 1)] {
+            let mut bad = good.clone();
+            bad[at] = x;
+            assert!(taken(one(&bad)).is_err(), "byte {at}");
+        }
+        let twice = [("groups/0", of(&good)), ("groups/1", of(&good))].into_iter().map(|(name, (size, bytes))| (name, size, bytes)).collect();
+        assert!(taken(twice).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// What the build derived is had apart: a manifest taken without it, as a package a top package depends on, is asked
     /// for it as the top package's. A workspace of other modules than the set's takes no snapshot, and once the manifest's
     /// derived files are in the cache as far as it takes them, its next get asks the server nothing; a workspace of the

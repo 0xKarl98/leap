@@ -191,6 +191,12 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
         from_outside += gap;
         put(base.get(base_offset..base_offset.checked_add(shared).ok_or("out of range")?).ok_or("a prefix outside the toolchain image")?)?;
         let rest = rests[k];
+        let mut made = shared;
+        let mut put = |b: &[u8]| -> Result<(), String> {
+            made += b.len();
+            if made > size { return Err("a section past its size".into()); }
+            put(b)
+        };
         match form {
             PLAIN => put(rest)?,
             TRANSPOSED => {
@@ -207,7 +213,8 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
             TERMS => super::columns::decode_terms(rest, u32::try_from(shared / TERM).map_err(|_| "a term out of range")?, &mut put)?,
             _ => return Err("an unknown section form".into()),
         }
-        written = offset + size;
+        if made != size { return Err("a section short of its size".into()); }
+        written = offset.checked_add(size).ok_or("a size out of range")?;
     }
     put(&outside[from_outside..])?;
     if written + outside.len() - from_outside != len { return Err("not the image's length".into()); }
@@ -282,6 +289,40 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         assert!(super::rebuild(&damaged, &base, &mut Vec::new()).unwrap_err().contains("not the image"));
         assert!(super::rebuild(&slim[..slim.len() - 1], &base, &mut Vec::new()).is_err());
+    }
+
+    /// An image whose registry and terms are told by their columns rebuilds; with bytes changed or missing it is refused, whatever they are, and
+    /// nothing is made past the size it says.
+    #[test]
+    fn a_damaged_slim_image_is_refused() {
+        use super::super::columns::tests::{Dice, image_registry, image_terms};
+        let mut dice = Dice(5);
+        let terms = image_terms(&mut dice, 3000);
+        let mut sections = vec![(16, terms[..16 * 700].to_vec())];
+        sections.extend((1..super::REGISTRY_SECTION).map(|k| (4, records(4, 5 + k, k as u8))));
+        sections.push((1, image_registry(&mut dice)));
+        let base = image(&sections);
+        sections[0].1 = terms;
+        sections[super::REGISTRY_SECTION].1 = image_registry(&mut dice);
+        sections[3].1.extend(records(4, 200, 8));
+        let full = image(&sections);
+        let mut slim = Vec::new();
+        super::write(&full, &base, &mut slim).unwrap();
+        let forms: Vec<u64> = (0..sections.len()).map(|k| u64::from_le_bytes(slim[96 + 56 * k + 40..][..8].try_into().unwrap())).collect();
+        assert_eq!((forms[super::TERMS_SECTION], forms[super::REGISTRY_SECTION]), (super::TERMS as u64, super::REGISTRY as u64));
+        let rebuilt = |slim: &[u8]| { let mut out = Vec::new(); (super::rebuild(slim, &base, &mut out).is_ok(), out) };
+        assert!(rebuilt(&slim) == (true, full.clone()));
+        for n in 0..4000 {
+            let mut damaged = slim.clone();
+            // Half of them in what says where the sections are.
+            let at = if n % 2 == 0 { dice.below(96 + 56 * sections.len()) } else { dice.below(slim.len()) };
+            let was = damaged[at];
+            damaged[at] = dice.below(256) as u8;
+            let (is, out) = rebuilt(&damaged);
+            assert!(!is || damaged[at] == was, "{at}");
+            assert!(is || out.len() <= 4 * full.len() || at < 96 + 56 * sections.len(), "{at}: {}", out.len());
+        }
+        for n in (0..slim.len()).step_by(41) { assert!(!rebuilt(&slim[..n]).0, "{n}"); }
     }
 
     #[test]

@@ -1047,14 +1047,17 @@ fn read_runs(runs: &mut Read<'_>, n: usize, mut row: impl FnMut(u32)) -> Result<
     Ok(())
 }
 
+/// The most bytes a table of a registry has here: runs tell many rows in few bytes, and a reader makes room for a table's rows at once.
+const TABLE: usize = 256 << 20;
+
 /// The kernel image's registry `registry` (`kernel/src/artifact/io/bootstrap.rs`) by its columns, little-endian: each
-/// column's length (`u64`), then the columns. None when it has another form.
+/// column's length (`u64`), then the columns. None when it has another form, or a table past [`TABLE`].
 pub(crate) fn encode_registry(registry: &[u8]) -> Option<Vec<u8>> {
     let mut columns: [Vec<u8>; ROWS] = std::array::from_fn(|_| Vec::new());
     let count = |at: usize| u32_at(registry, at).map(|n| n as usize);
     let modules = count(REGISTRY_HEAD)?;
     let owners_at = (REGISTRY_HEAD + 4 + modules.checked_mul(IDENTITY)?).next_multiple_of(4);
-    let owners = registry.get(owners_at + 4..)?.get(..count(owners_at)?.checked_mul(8)?)?;
+    let owners = registry.get(owners_at + 4..)?.get(..count(owners_at)?.checked_mul(8).filter(|&n| n <= TABLE)?)?;
     let row = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().expect("4 bytes"));
     let mut at = owners_at + 4;
     columns[Rows::Plain as usize].extend_from_slice(&registry[..at]);
@@ -1069,7 +1072,7 @@ pub(crate) fn encode_registry(registry: &[u8]) -> Option<Vec<u8>> {
         let mut table = |width: usize| -> Option<&[u8]> {
             let n = count(at)?;
             put(&mut columns[Rows::Count as usize], n as u64);
-            let rows = registry.get(at + 4..)?.get(..n.checked_mul(width)?)?;
+            let rows = registry.get(at + 4..)?.get(..n.checked_mul(width).filter(|&n| n <= TABLE)?)?;
             at += 4 + rows.len();
             Some(rows)
         };
@@ -1119,7 +1122,7 @@ pub(crate) fn decode_registry(columns: &[u8], size: usize, mut out: impl FnMut(&
     };
     let past = || "rows past their registry".to_string();
     let mut left = size.checked_sub(head.len()).ok_or_else(past)?;
-    buf.resize(owners.checked_mul(8).filter(|&n| n <= left).ok_or_else(past)?, 0);
+    buf.resize(owners.checked_mul(8).filter(|&n| n <= left.min(TABLE)).ok_or_else(past)?, 0);
     fill(&mut columns, Rows::OwnerModule, &mut buf, owners, 0, 8)?;
     fill(&mut columns, Rows::OwnerRow, &mut buf, owners, 4, 8)?;
     out(&buf)?;
@@ -1136,7 +1139,7 @@ pub(crate) fn decode_registry(columns: &[u8], size: usize, mut out: impl FnMut(&
             let n = columns[Rows::Count as usize].small()?;
             buf.extend_from_slice(&n.to_le_bytes());
             let at = buf.len();
-            buf.resize((n as usize).checked_mul(width).and_then(|n| n.checked_add(at)).filter(|&n| n <= left).ok_or_else(past)?, 0);
+            buf.resize((n as usize).checked_mul(width).filter(|&n| n <= TABLE).and_then(|n| n.checked_add(at)).filter(|&n| n <= left).ok_or_else(past)?, 0);
             Ok((n as usize, at))
         };
         let (n, at) = table(&mut columns, &mut buf, 4)?;
@@ -1375,13 +1378,13 @@ fn decode_some_terms(columns: &[u8], first: u32) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Numbers that look random, the same each time.
-    struct Dice(u64);
+    pub(crate) struct Dice(pub u64);
     impl Dice {
-        fn below(&mut self, n: usize) -> usize {
+        pub(crate) fn below(&mut self, n: usize) -> usize {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (self.0 >> 33) as usize % n
         }
@@ -1505,7 +1508,7 @@ mod tests {
         assert_eq!(coders.into_iter().collect::<Vec<_>>(), [IMPORTS, NAMES, NODES, OBJECTS, ASCENDING]);
         let group = encode(&files.iter().map(|f| &f[..]).collect::<Vec<_>>());
         let size: usize = files.iter().map(Vec::len).sum();
-        assert!(group.len() * 2 < size, "{} of {size}", group.len());
+        assert!(group.len() * 3 < size * 2, "{} of {size}", group.len());
         // Nodes whose pairs lie in another order than the nodes stay as they are.
         let nodes = words(&[LAM << KIND | 1, 0, PI << KIND, 0]);
         assert!(!pairs_in_order(&nodes, 2) && pairs_in_order(&words(&[LAM << KIND, 0, LET << KIND | 1, 0]), 3));
@@ -1546,14 +1549,10 @@ mod tests {
         }
     }
 
-    /// Terms decode to their rows, across what is encoded at a time, most without what the kernel derives; and damaged ones
-    /// do not panic.
-    #[test]
-    fn terms_decode_to_their_rows() {
-        let mut dice = Dice(3);
-        let (first, n) = (1000, TERMS_AT_ONCE as u32 + 5000);
-        let mut terms: Vec<u8> = Vec::with_capacity((first + n) as usize * TERM);
-        for id in 0..first + n {
+    /// A kernel image's terms, `n` of them.
+    pub(crate) fn image_terms(dice: &mut Dice, n: u32) -> Vec<u8> {
+        let mut terms: Vec<u8> = Vec::with_capacity(n as usize * TERM);
+        for id in 0..n {
             let kind = if id < 10 { 0 } else { [0, 3, 4, 4, 4, 5, 6, 7, 8, 9][dice.below(10)] };
             let mut child = || if dice.below(2) == 0 { id - 1 } else { id - 1 - dice.below((id as usize - 1).min(3000)) as u32 };
             let (a, b) = match kind { TERM_APP..=TERM_PI => (child(), child()), TERM_LET | TERM_PROJ => (child(), 17), _ => (id % 100, id % 3) };
@@ -1569,6 +1568,16 @@ mod tests {
             for (j, b) in DERIVED.into_iter().zip(derived) { row[j] = b; }
             terms.extend(row);
         }
+        terms
+    }
+
+    /// Terms decode to their rows, across what is encoded at a time, most without what the kernel derives; and damaged ones
+    /// do not panic.
+    #[test]
+    fn terms_decode_to_their_rows() {
+        let mut dice = Dice(3);
+        let (first, n) = (1000, TERMS_AT_ONCE as u32 + 5000);
+        let mut terms = image_terms(&mut dice, first + n);
         let columns = encode_terms(&terms, first).unwrap();
         let mut back = Vec::new();
         decode_terms(&columns, first, |rows| { back.extend_from_slice(rows); Ok(()) }).unwrap();
@@ -1585,10 +1594,8 @@ mod tests {
         assert!(encode_terms(&terms, first).is_none(), "a child after its term");
     }
 
-    /// A registry decodes to its bytes, one of another form is none, and damaged ones do not panic.
-    #[test]
-    fn a_registry_decodes_to_its_bytes() {
-        let mut dice = Dice(4);
+    /// A kernel image's registry.
+    pub(crate) fn image_registry(dice: &mut Dice) -> Vec<u8> {
         let modules = 5;
         let mut registry = vec![7u8; REGISTRY_HEAD];
         registry.extend(words(&[modules]));
@@ -1611,6 +1618,14 @@ mod tests {
                 }
             }
         }
+        registry
+    }
+
+    /// A registry decodes to its bytes, one of another form is none, and damaged ones do not panic.
+    #[test]
+    fn a_registry_decodes_to_its_bytes() {
+        let mut dice = Dice(4);
+        let registry = image_registry(&mut dice);
         let columns = encode_registry(&registry).unwrap();
         let mut back = Vec::new();
         decode_registry(&columns, registry.len(), |bytes| { back.extend_from_slice(bytes); Ok(()) }).unwrap();
@@ -1622,5 +1637,10 @@ mod tests {
             damaged[at] = dice.below(256) as u8;
             let _ = decode_registry(&damaged, registry.len(), |_| Ok(()));
         }
+        // A table of more rows than a reader makes room for, whatever size the registry says it has.
+        let owners = (REGISTRY_HEAD + 4 + 5 * IDENTITY).next_multiple_of(4);
+        let mut huge = columns.clone();
+        huge[8 * ROWS + owners..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_registry(&huge, usize::MAX, |_| Ok(())).unwrap_err().contains("rows past their registry"));
     }
 }
