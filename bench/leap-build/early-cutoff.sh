@@ -476,7 +476,8 @@ for name in ("fixed", "relative", "made"): put(one, name, "two")
 reads("the second one, after a change in the first", two, "two", "one", "one", ["Relative", "Made"])
 reads("the first one, after its change", one, "two", "two", "two", ["Fixed"])
 put(two, "relative", "three")
-reads("the second one, after its own change", two, "two", "three", "one", ["Fixed", "Made"])
+# The cache has one entry for a module's text, now with the files of the first checkout.
+reads("the second one, after its own change", two, "two", "three", "one", ["Fixed"])
 
 print("leap-build early-cutoff: pass")
 PY
