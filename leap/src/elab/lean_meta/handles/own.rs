@@ -1200,7 +1200,7 @@ impl Objects {
                         if let Some(expected_owner) = owner_id {
                             assert_eq!(st.owner, expected_owner, "verify_escaped_graph saw foreign-owned pending Task");
                         }
-                        assert!(n.task_has_foreign_observer(), "verify_escaped_graph saw unobserved pending Task");
+                        assert!(n.task_has_escaped_observer(), "verify_escaped_graph saw unobserved pending Task");
                         assert!(self.escaped_ref_cells.contains(&n.addr()), "verify_escaped_graph saw untracked pending Task");
                     } else {
                         assert!(st.converted, "verify_escaped_graph saw unconverted Task");
@@ -1573,7 +1573,7 @@ impl Objects {
             lean_rt::obj::GraphNode::Task => {
                 let state = o.task_state();
                 if !state.completed {
-                    if ALLOW_REFS && state.owner == owner_id && o.task_observe_pending() {
+                    if ALLOW_REFS && state.owner == owner_id && o.task_observe_escaped() {
                         self.escaped_ref_cells.insert(o.addr());
                         if is_root || o.ref_count() != 1 {
                             self.escaped_with_refs.insert(Root::of(o));
@@ -1924,7 +1924,7 @@ impl Objects {
                         lean_rt::obj::GraphNode::Task => {
                             let mut state = o.task_state();
                             if !state.completed {
-                                if PUBLISH && !defer_mutations && state.owner == rt.tasks.owner_id() && o.task_observe_pending() {
+                                if PUBLISH && !defer_mutations && state.owner == rt.tasks.owner_id() && o.task_observe_escaped() {
                                     self.escaped_ref_cells.insert(key);
                                     if o.same(root) || rc != 1 {
                                         self.escaped_with_refs.insert(Root::of(o));
@@ -2971,7 +2971,8 @@ mod tests {
                 assert!(objects.escaped_with_refs.contains(&with_ref.borrow().id()));
                 assert!(objects.escaped.contains(&pub1.borrow().id()));
                 let _ = objects.copy_cell(rt, rf.borrow().addr(), pending_task.borrow(), 0).unwrap();
-                assert!(pending_task.borrow().task_has_foreign_observer());
+                assert!(pending_task.borrow().task_has_escaped_observer());
+                assert!(!pending_task.borrow().task_has_foreign_observer());
                 assert!(objects.escaped_ref_cells.contains(&pending_task.borrow().addr()));
                 assert!(objects.escaped_with_refs.contains(&with_ref.borrow().id()));
                 let _ = objects.copy_cell(rt, rf.borrow().addr(), promise.borrow(), 0).unwrap();
@@ -3342,7 +3343,8 @@ mod tests {
             let map1_id = map1.borrow().id();
             let out1 = objects.copy_cell(rt, cell_addr, map1.borrow(), 0).unwrap();
             assert!(out1.borrow().same(map1.borrow()));
-            assert!(task1.borrow().task_has_foreign_observer());
+            assert!(task1.borrow().task_has_escaped_observer());
+            assert!(!task1.borrow().task_has_foreign_observer());
             assert!(objects.escaped_ref_cells.contains(&task1.borrow().addr()));
             assert!(objects.escaped_with_refs.contains(&map1_id));
 
@@ -3355,7 +3357,8 @@ mod tests {
             let map2_id = map2.borrow().id();
             let out2 = objects.copy_cell(rt, cell_addr, map2.borrow(), map1_addr).unwrap();
             assert!(out2.borrow().same(map2.borrow()));
-            assert!(task2.borrow().task_has_foreign_observer());
+            assert!(task2.borrow().task_has_escaped_observer());
+            assert!(!task2.borrow().task_has_foreign_observer());
             assert!(objects.escaped_ref_cells.contains(&task2.borrow().addr()));
             assert!(objects.escaped_with_refs.contains(&map2_id));
             assert!(!objects.escaped_with_refs.contains(&map1_id), "replaced sole-ref prior must be evicted");
@@ -3390,7 +3393,7 @@ mod tests {
             let map1 = Obj::ctor(0, [shared_branch.clone(), foreign_task1.clone()], 0);
             let out1 = objects.copy_cell(rt, cell_addr, map1.borrow(), 0).unwrap();
             assert!(out1.borrow().same(map1.borrow()));
-            assert!(!foreign_task1.borrow().task_has_foreign_observer());
+            assert!(!foreign_task1.borrow().task_has_escaped_observer());
             assert!(!objects.escaped_ref_cells.contains(&foreign_task1.borrow().addr()));
             assert!(!objects.escaped_with_refs.contains(&map1.borrow().id()));
 
@@ -3406,7 +3409,7 @@ mod tests {
             let foreign_task2 = Obj::pending_task(Obj::scalar(0), foreign_owner);
             let bad_map = Obj::ctor(0, [shared_branch, foreign_task2.clone()], 0);
             let _ = objects.copy_cell(rt, cell_addr, bad_map.borrow(), good_addr).unwrap();
-            assert!(!foreign_task2.borrow().task_has_foreign_observer());
+            assert!(!foreign_task2.borrow().task_has_escaped_observer());
             assert!(!objects.escaped_ref_cells.contains(&foreign_task2.borrow().addr()));
             assert!(!objects.escaped_with_refs.contains(&bad_map.borrow().id()));
         });
