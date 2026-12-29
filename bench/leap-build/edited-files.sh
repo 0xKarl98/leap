@@ -67,13 +67,27 @@ case("a `#lang` line above the imports", T, "#lang lean4\n" + X, 2, [CHANGED + "
 # The last module of a build is built in the process that all others are copied from.
 case("the only file left", T, T + X, 1, [CHANGED + "it also imports `Extra` now"], others=())
 
-# Files that nobody edits, whose imports are not planned as their text has them for Lake: with a `#lang` line, or with a setup file.
+# Files that nobody edits, whose imports are not planned as their text has them for Lake: with a `#lang` line, or with a setup file, whose
+# imports take the place of the file's, and whose `isModule` makes the file a module. Both say what stock's `lean` says.
+import json
 at = work / "alone"; at.mkdir(); (at / "lean-toolchain").write_text(toolchain); (at / "lakefile.toml").write_text('name = "alone"\n')
 (at / "Lang.lean").write_text('#lang lean4\nimport Lean\n#check Lean.Name\ndef main : IO Unit := IO.println s!"{(`a : Lean.Name)}"\n')
-(at / "Plain.lean").write_text("import Init\n#check Lean.Name\n"); (at / "Module.lean").write_text("#check Nat\n")
-(at / "imports.json").write_text('{"name": "Plain", "imports": [{"module": "Init"}, {"module": "Lean"}]}'); (at / "module.json").write_text('{"name": "Module", "isModule": true}')
-for args in (["lean", "Lang.lean"], ["lean", "--run", "Lang.lean"], ["lean", "--setup", "imports.json", "Plain.lean"], ["lean", "--setup", "module.json", "Module.lean"]):
+(at / "Plain.lean").write_text("import OmittedModule\n#check Nat\n")
+HEADER = """open Lean
+def hidden := 1
+#eval show CoreM Unit from do logInfo m!"{(← getEnv).header.isModule} {(← getEnv).header.imports.map (·.module)} {isPrivateName (← resolveGlobalConstNoOverload (mkIdent `hidden))}"
+"""
+(at / "Replaced.lean").write_text("import OmittedModule\n" + HEADER); (at / "Module.lean").write_text("import Lean\n" + HEADER)
+def setup(file, name, is_module, *imports):
+    given = {"imports": [{"module": m, "importAll": False, "isExported": True, "isMeta": meta} for m, meta in imports]} if imports else {}
+    (at / file).write_text(json.dumps({"name": name, "package": None, "isModule": is_module, "importArts": {}, "dynlibs": [], "plugins": [], "options": {}} | given))
+    return ["lean", "--setup", file, f"{name}.lean"]
+INIT = [("Init", False), ("Init", True)]
+for args, says in ((["lean", "Lang.lean"], "Lean.Name : Type"), (["lean", "--run", "Lang.lean"], "a"), (setup("plain.json", "Plain", False, *INIT), "Nat : Type"),
+                   (setup("imports.json", "Replaced", False, *INIT, ("Lean", False)), "false [Init, Init, Lean] false"),
+                   (setup("both.json", "Replaced", True, *INIT, ("Lean", False), ("Lean", True)), "true [Init, Init, Lean, Lean] true"),
+                   (setup("module.json", "Module", True), "true [Init, Init, Lean] true")):
     r = subprocess.run([work / "leap", "env", *args], cwd=at, capture_output=True, text=True)
-    if r.returncode or "header changed" in r.stdout + r.stderr: bad.append(f"{args}: exit {r.returncode}\n{r.stdout}{r.stderr}")
+    if r.returncode or says not in r.stdout: bad.append(f"{args}: exit {r.returncode}\n{r.stdout}{r.stderr}")
 print("\n".join(bad) if bad else "leap-build edited-files: pass"); sys.exit(bool(bad))
 PY

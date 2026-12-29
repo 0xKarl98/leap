@@ -15,6 +15,7 @@
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - A file whose imports change while `leap build` runs no longer ends the build, and can no longer pass with imports that it doesn't have any more: it fails with a message that asks to run the build again, and the other modules are built (#1486).
+- `lean --setup` takes the imports and `isModule` of the setup file for parsing and elaborating too, as stock's `lean` does. Before, a file that names an import which the setup file leaves out ended with a panic.
 
 ## 4.37-0.18, 4.36-0.18
 

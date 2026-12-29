@@ -388,6 +388,17 @@ impl Layout {
         Some(format!("the file's header changed after this build began: {what}. Run the build again to build the file as it is now."))
     }
 
+    /// Module `k`'s planned imports as the parser takes them, each module once for its terms and its code.
+    pub(super) fn parser_imports(&self, k: usize) -> Vec<crate::parse::state::Import> {
+        let mut imports: Vec<crate::parse::state::Import> = Vec::new();
+        for &(j, flags) in &self.imports[k] {
+            let (module, exported, all) = (&self.names[j], flags.contains('p'), flags.contains('a'));
+            if imports.iter().any(|i| i.module == *module && i.exported == exported && i.all == all) { continue; }
+            imports.push(crate::parse::state::Import { module: module.clone(), exported, all });
+        }
+        imports
+    }
+
     /// The modules that are built before module `k`: those it imports, and its library's plugins.
     pub fn dependencies(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
         self.imports[k].iter().map(|&(j, _)| j).chain(self.plugins.get(&k).into_iter().flatten().copied())

@@ -4450,7 +4450,11 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
     };
     let mut fe = Box::new(fe);
     stages.parse += delta(crate::instr::raw(), i0);
-    cx.e.new_file(name, header.to_syntax().has_atom("module"));
+    // What a setup file gives stands in the place of what the file's header says, in the parser's state and for the elaborator.
+    let given = cx.given_headers.get(m).copied().unwrap_or_default();
+    if given.imports { fe.imports = layout.parser_imports(k); }
+    fe.is_module |= given.module;
+    cx.e.new_file(name, fe.is_module);
     cx.e.set_max_errors(Some(crate::elab::log::DEFAULT_MAX_ERRORS));
     cx.e.file_text = fe.file.src.clone();
     (*cx.e.file_lines).clone_from(&fe.file.lines);
@@ -4473,7 +4477,6 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
     // A file can be edited while the build runs, and what the module sees was settled by the header it had when the build was planned.
     if cx.reference.is_none() {
         let with_lang = (text.len() != whole.len()).then_some(&*whole);
-        let given = cx.given_headers.get(m).copied().unwrap_or_default();
         let unfit = match crate::parse::module::header_of(&mut e.m.st.names, &header) {
             Ok(header) => layout.header_changed(k, &header, with_lang, given),
             Err(errors) => Some(errors.into_iter().map(|(_, _, message)| message).collect::<Vec<_>>().join("\n")),
