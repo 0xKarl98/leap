@@ -70,7 +70,8 @@ const NODES: u8 = 3;
 const OBJECTS: u8 = 4;
 const ASCENDING: u8 = 5;
 
-const NODE: usize = 20;
+/// A node of a Constants section, and a pair of words that belongs to one (`super::const_section`).
+const NODE: usize = 8;
 const NAME: usize = 16;
 /// A name's shape, besides how its prefix is told: its last part is a number, or the first symbol that no name before has;
 /// or its record is no such name's and follows whole.
@@ -321,6 +322,8 @@ struct Range {
     coder: u8,
     at: usize,
     len: usize,
+    /// Of nodes: how many pairs of words come before them.
+    pairs: usize,
 }
 
 /// Where the coded ranges of the artifact (or its prefix) `file` lie: none in a file of another form.
@@ -330,7 +333,7 @@ fn ranges(file: &[u8]) -> Vec<Range> {
         if file.get(..8)? != crate_magic() { return None; }
         let header = u32_at(file, 12)? as usize;
         let (imports, end) = import_list(file, header)?;
-        out.push(Range { coder: IMPORTS, at: imports, len: end - imports });
+        out.push(Range { coder: IMPORTS, at: imports, len: end - imports, pairs: 0 });
         // The directory ends the header: its count, then an entry each of section, offset, length and hash.
         let count = u32_at(file, end)? as usize;
         for i in 0..count {
@@ -343,7 +346,7 @@ fn ranges(file: &[u8]) -> Vec<Range> {
             let Some(bytes) = file.get(at..at + len) else { continue };
             match section {
                 1 => constants(bytes, at, &mut out),
-                3 | 6 | 8 => out.extend(region(bytes).map(|len| Range { coder: OBJECTS, at, len })),
+                3 | 6 | 8 => out.extend(region(bytes).map(|len| Range { coder: OBJECTS, at, len, pairs: 0 })),
                 _ => {}
             }
         }
@@ -388,14 +391,18 @@ fn import_end(file: &[u8], at: usize) -> Option<usize> {
 /// places of its constants' records and its nodes (`super::const_section`).
 fn constants(bytes: &[u8], at: usize, out: &mut Vec<Range>) {
     let word = |i: usize| u32_at(bytes, 8 + 4 * i).map(|x| x as usize);
-    let Some(nodes) = word(29) else { return };
     for (coder, from, count, width) in [(NAMES, 17, 4, NAME), (ASCENDING, 18, 5, 4), (ASCENDING, 20, 1, 4)] {
         let (Some(from), Some(count)) = (word(from), word(count)) else { return };
         let Some(len) = count.checked_mul(width).filter(|len| len.checked_add(from).is_some_and(|end| end <= bytes.len())) else { continue };
         if coder == ASCENDING && !ascending(&bytes[from..from + len]) { continue; }
-        out.push(Range { coder, at: at + from, len });
+        out.push(Range { coder, at: at + from, len, pairs: 0 });
     }
-    if nodes <= bytes.len() { out.push(Range { coder: NODES, at: at + nodes, len: (bytes.len() - nodes) / NODE * NODE }); }
+    // The nodes that no proof alone has, right after their pairs. Those of the proofs are in no pack's prefix.
+    let (Some(first), Some(pairs), Some(nodes), Some(count)) = (word(32), word(30), word(29), word(12)) else { return };
+    let Some(end) = count.checked_mul(NODE).and_then(|n| nodes.checked_add(n)).filter(|&end| end <= bytes.len()) else { return };
+    if pairs.checked_mul(NODE).and_then(|n| first.checked_add(n)) == Some(nodes) && pairs_in_order(&bytes[nodes..end], pairs) {
+        out.push(Range { coder: NODES, at: at + first, len: end - first, pairs });
+    }
 }
 
 /// Whether the numbers (`u32`) of `bytes` never descend.
@@ -427,7 +434,7 @@ pub(crate) fn encode(files: &[&[u8]]) -> Vec<u8> {
                         last = x;
                     }
                 }
-                NODES => encode_nodes(&mut columns, bytes),
+                NODES => encode_nodes(&mut columns, bytes, r.pairs),
                 _ => encode_objects(&mut columns, bytes, &mut headers),
             }
             at = r.at + r.len;
@@ -535,40 +542,79 @@ fn decode_names(columns: &mut [Read<'_>], n: usize, out: &mut Vec<u8>) -> Result
     Ok(())
 }
 
-fn encode_nodes(columns: &mut [Vec<u8>; COLUMNS], bytes: &[u8]) {
+/// A node's kind, above the bits of its first word that hold a field or the place of its pairs.
+const KIND: u32 = 28;
+const LOW: u32 = (1 << KIND) - 1;
+const LET: u32 = crate::expr::T_LET;
+const WHOLE_NODE: u32 = 15;
+
+/// How many pairs of words a node of the kind `kind` has.
+fn pairs_of(kind: u32) -> usize {
+    match kind {
+        LAM | PI => 1,
+        LET | WHOLE_NODE => 2,
+        _ => 0,
+    }
+}
+
+fn words_at(b: &[u8], i: usize) -> [u32; 2] { [0, 4].map(|j| u32::from_le_bytes(b[NODE * i + j..NODE * i + j + 4].try_into().expect("4 bytes"))) }
+
+/// Whether each of the nodes `nodes` has its pairs right after those of the node before, and they are the `pairs` pairs.
+fn pairs_in_order(nodes: &[u8], pairs: usize) -> bool {
+    let mut next = 0;
+    for i in 0..nodes.len() / NODE {
+        let [head, _] = words_at(nodes, i);
+        let n = pairs_of(head >> KIND);
+        if n > 0 && (head & LOW) as usize != next { return false; }
+        next += n;
+    }
+    next == pairs
+}
+
+/// The nodes of a Constants section that no proof alone has: `bytes` is their `count` pairs of words, which are in the nodes' order, then the nodes.
+fn encode_nodes(columns: &mut [Vec<u8>; COLUMNS], bytes: &[u8], count: usize) {
+    put(&mut columns[Column::Layout as usize], count as u64);
+    let (pairs, nodes) = bytes.split_at(NODE * count);
     let mut references = References::default();
-    references.start(2 * (bytes.len() / NODE));
+    references.start(2 * (nodes.len() / NODE));
     let child = |columns: &mut [Vec<u8>; COLUMNS], column: Column, references: &mut References, node: u32, next: u32| -> u8 {
         let (told, number) = references.tell(node, next);
         if told != Told::Latest { put(&mut columns[column as usize], number.into()); }
         told as u8
     };
-    for (i, node) in bytes.chunks_exact(NODE).enumerate() {
-        let w = |k: usize| u32::from_le_bytes(node[4 * k..4 * k + 4].try_into().expect("4 bytes"));
-        let (tag, a, b, c, d) = (w(0), w(1), w(2), w(3), w(4));
-        let (i, kind) = (i as u32, tag & 0xff);
+    let mut at = 0;
+    for i in 0..nodes.len() / NODE {
+        let [head, b] = words_at(nodes, i);
+        let (kind, x) = (head >> KIND, head & LOW);
+        let own = at..at + pairs_of(kind);
+        at = own.end;
+        let i = i as u32;
         let shape = match kind {
             // The second child is told first: it was written last.
-            APP if tag == APP && a < i && b < i && c == 0 && d == 0 => {
+            APP if x < i && b < i => {
                 let argument = child(columns, Column::Argument, &mut references, b, i);
-                let function = child(columns, Column::Function, &mut references, a, i);
+                let function = child(columns, Column::Function, &mut references, x, i);
                 SHAPE_APP | function << 3 | argument << 5
             }
-            CONST if tag == CONST && c == 0 && d == 0 => {
-                put(&mut columns[Column::Constant as usize], a.into());
+            CONST => {
+                put(&mut columns[Column::Constant as usize], x.into());
                 put(&mut columns[Column::ConstantLevels as usize], b.into());
                 SHAPE_CONST
             }
-            LAM | PI if tag >> 8 < 256 && b < i && c < i && d == 0 => {
-                let info = (tag >> 8) as u8;
-                put(&mut columns[Column::BinderName as usize], a.into());
+            LAM | PI if words_at(pairs, own.start)[1] < i && b < i => {
+                let [name, ty] = words_at(pairs, own.start);
+                let info = (name >> KIND) as u8;
+                put(&mut columns[Column::BinderName as usize], (name & LOW).into());
                 if info != 0 { columns[Column::BinderInfo as usize].push(info); }
-                let body = child(columns, Column::BinderBody, &mut references, c, i);
-                let ty = child(columns, Column::BinderType, &mut references, b, i);
+                let body = child(columns, Column::BinderBody, &mut references, b, i);
+                let ty = child(columns, Column::BinderType, &mut references, ty, i);
                 (if kind == LAM { SHAPE_LAM } else { SHAPE_PI }) | ty << 3 | body << 5 | if info != 0 { BINDER_INFO } else { 0 }
             }
             _ => {
-                for x in [tag, a, b, c, d] { put(&mut columns[Column::Other as usize], x.into()); }
+                let other = &mut columns[Column::Other as usize];
+                put(other, kind.into());
+                if own.is_empty() { put(other, x.into()); }
+                for y in std::iter::once(b).chain(own.flat_map(|p| words_at(pairs, p))) { put(other, y.into()); }
                 SHAPE_WHOLE
             }
         };
@@ -775,7 +821,7 @@ pub(crate) fn decode(group: &[u8], mut file: impl FnMut(&[u8]) -> Result<(), Str
                         out.extend_from_slice(&last.to_le_bytes());
                     }
                 }
-                NODES => decode_nodes(&mut columns, len / NODE, &mut out)?,
+                NODES => decode_nodes(&mut columns, len, &mut out)?,
                 OBJECTS => decode_objects(&mut columns, end, &mut headers, &mut out)?,
                 _ => return Err(format!("a range of an unknown coder {coder}")),
             }
@@ -806,42 +852,64 @@ fn decode_imports<'a>(columns: &mut [Read<'a>], end: usize, seen: &mut Vec<&'a [
     Ok(())
 }
 
-fn decode_nodes(columns: &mut [Read<'_>], n: usize, out: &mut Vec<u8>) -> Result<(), String> {
+/// The `len` bytes that [`encode_nodes`] split.
+fn decode_nodes(columns: &mut [Read<'_>], len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let count = columns[Column::Layout as usize].len()?;
+    let n = (len / NODE).checked_sub(count).ok_or("more pairs of words than their range holds")?;
+    // Each node has a shape, and at most two pairs: what is there bounds what is made of it.
     let shapes = columns[Column::NodeShape as usize].take(n)?;
+    if count > 2 * n { return Err("more pairs of words than the nodes have".into()); }
+    let base = out.len();
+    out.resize(base + NODE * (count + n), 0);
+    let (pairs, nodes) = out[base..].split_at_mut(NODE * count);
+    let set = |to: &mut [u8], i: usize, [a, b]: [u32; 2]| {
+        to[NODE * i..NODE * i + 4].copy_from_slice(&a.to_le_bytes());
+        to[NODE * i + 4..NODE * (i + 1)].copy_from_slice(&b.to_le_bytes());
+    };
     let mut references = References::default();
     references.start(2 * n);
     let child = |columns: &mut [Read<'_>], column: Column, references: &mut References, told: u8, next: u32| {
         references.follow(Told::of(told), || columns[column as usize].small(), next)
     };
-    for (i, &shape) in shapes.iter().enumerate() {
-        let i = i as u32;
-        let mut node = [0u32; 5];
-        match shape & 7 {
+    let low = |x: u32| if x <= LOW { Ok(x) } else { Err("a field past 28 bits".to_string()) };
+    let mut at = 0;
+    for (k, &shape) in shapes.iter().enumerate() {
+        let i = k as u32;
+        // The node's kind, its field below the kind when it has no pairs, its second word, and its pairs.
+        let (kind, x, b, own) = match shape & 7 {
             SHAPE_APP => {
-                node[0] = APP;
-                node[2] = child(columns, Column::Argument, &mut references, shape >> 5, i)?;
-                node[1] = child(columns, Column::Function, &mut references, shape >> 3, i)?;
+                let argument = child(columns, Column::Argument, &mut references, shape >> 5, i)?;
+                (APP, child(columns, Column::Function, &mut references, shape >> 3, i)?, argument, [[0; 2]; 2])
             }
-            SHAPE_CONST => {
-                node[0] = CONST;
-                node[1] = columns[Column::Constant as usize].small()?;
-                node[2] = columns[Column::ConstantLevels as usize].small()?;
-            }
+            SHAPE_CONST => (CONST, columns[Column::Constant as usize].small()?, columns[Column::ConstantLevels as usize].small()?, [[0; 2]; 2]),
             binder @ (SHAPE_LAM | SHAPE_PI) => {
                 let info = if shape & BINDER_INFO != 0 { columns[Column::BinderInfo as usize].byte()? } else { 0 };
-                node[0] = if binder == SHAPE_LAM { LAM } else { PI } | u32::from(info) << 8;
-                node[1] = columns[Column::BinderName as usize].small()?;
-                node[3] = child(columns, Column::BinderBody, &mut references, shape >> 5, i)?;
-                node[2] = child(columns, Column::BinderType, &mut references, shape >> 3, i)?;
+                if info >= 16 { return Err("binder information past 4 bits".into()); }
+                let name = low(columns[Column::BinderName as usize].small()?)?;
+                let body = child(columns, Column::BinderBody, &mut references, shape >> 5, i)?;
+                let ty = child(columns, Column::BinderType, &mut references, shape >> 3, i)?;
+                (if binder == SHAPE_LAM { LAM } else { PI }, 0, body, [[u32::from(info) << KIND | name, ty], [0; 2]])
             }
-            SHAPE_WHOLE => for x in &mut node { *x = columns[Column::Other as usize].small()?; },
+            SHAPE_WHOLE => {
+                let other = &mut columns[Column::Other as usize];
+                let kind = other.small()?;
+                if kind > WHOLE_NODE { return Err(format!("a node of the kind {kind}")); }
+                let x = if pairs_of(kind) == 0 { other.small()? } else { 0 };
+                let b = other.small()?;
+                let mut own = [[0; 2]; 2];
+                for word in own[..pairs_of(kind)].as_flattened_mut() { *word = other.small()?; }
+                (kind, x, b, own)
+            }
             _ => return Err(format!("a node of an unknown shape {shape}")),
-        }
+        };
+        let has = pairs_of(kind);
+        if at + has > count { return Err("more pairs of words than the range says".into()); }
+        set(nodes, k, [kind << KIND | if has == 0 { low(x)? } else { low(at as u32)? }, b]);
+        for (j, pair) in own[..has].iter().enumerate() { set(pairs, at + j, *pair); }
+        at += has;
         references.written(i);
-        let mut bytes = [0u8; NODE];
-        for (to, x) in bytes.chunks_exact_mut(4).zip(node) { to.copy_from_slice(&x.to_le_bytes()); }
-        out.extend_from_slice(&bytes);
     }
+    if at != count { return Err("fewer pairs of words than the range says".into()); }
     Ok(())
 }
 
@@ -1330,23 +1398,40 @@ mod tests {
             names.extend(words(&[dice.below(i as usize) as u32, number]));
             names.extend(longs(&[part]));
         }
-        let mut nodes = Vec::new();
+        let (mut nodes, mut pairs) = (Vec::new(), Vec::new());
         for i in 0..n as u32 {
             let mut child = |near: bool| if near { i - 1 } else { dice.below(i as usize) as u32 };
-            nodes.extend(match i % 5 {
-                0 => words(&[CONST, i % 50, i % 3, 0, 0]),
-                1 => words(&[LAM | (i % 4) << 8, i % 50, child(false), child(true), 0]),
-                2 => words(&[APP, child(false), child(true), 0, 0]),
-                3 => words(&[APP, child(true), child(false), 0, 0]),
-                _ => words(&[8, i % 50, child(false), child(false), child(true)]),
+            let at = |pairs: &Vec<u32>| pairs.len() as u32 / 2;
+            nodes.extend(match i % 6 {
+                0 => [CONST << KIND | i % 50, i % 3],
+                1 => {
+                    let node = [LAM << KIND | at(&pairs), child(true)];
+                    pairs.extend([(i % 4) << KIND | i % 50, child(false)]);
+                    node
+                }
+                2 => [APP << KIND | child(false), child(true)],
+                3 => [APP << KIND | child(true), child(false)],
+                4 => {
+                    let node = [LET << KIND | at(&pairs), child(true)];
+                    pairs.extend([i % 50, child(false), child(false), 0]);
+                    node
+                }
+                // One whose fields fit no other form, and an application that is not of nodes before it.
+                _ if i % 12 == 5 => {
+                    let node = [WHOLE_NODE << KIND | at(&pairs), 9];
+                    pairs.extend([u32::MAX, i, 0, 7]);
+                    node
+                }
+                _ => [APP << KIND | (i + 9), i],
             });
         }
+        let (count, (nodes, pairs)) = (pairs.len() / 2, (words(&nodes), words(&pairs)));
         let ends = words(&(0..40).map(|i| i * 3).collect::<Vec<_>>());
         let places = words(&[0, 12, 12, 90]);
-        let mut header = [0u32; 32];
-        let at = |table: usize| 128 + [0, names.len(), names.len() + ends.len(), names.len() + ends.len() + places.len()][table];
-        for (word, value) in [(1, 4), (4, 50), (5, 40), (17, at(0)), (18, at(1)), (20, at(2)), (29, at(3))] { header[2 + word] = value as u32; }
-        [words(&header), names, ends, places, nodes].concat()
+        let mut header = [0u32; 35];
+        let at = |table: usize| 140 + [&names, &ends, &places, &pairs, &nodes][..table].iter().map(|t| t.len()).sum::<usize>();
+        for (word, value) in [(1, 4), (4, 50), (5, 40), (17, at(0)), (18, at(1)), (20, at(2)), (32, at(3)), (29, at(4)), (30, count), (12, n)] { header[2 + word] = value as u32; }
+        [words(&header), names, ends, places, pairs, nodes].concat()
     }
 
     /// A compacted region: names with their hashes, one of them another than its own, strings, arrays, numbers, and an
@@ -1420,6 +1505,9 @@ mod tests {
         let group = encode(&files.iter().map(|f| &f[..]).collect::<Vec<_>>());
         let size: usize = files.iter().map(Vec::len).sum();
         assert!(group.len() * 2 < size, "{} of {size}", group.len());
+        // Nodes whose pairs lie in another order than the nodes stay as they are.
+        let nodes = words(&[LAM << KIND | 1, 0, PI << KIND, 0]);
+        assert!(!pairs_in_order(&nodes, 2) && pairs_in_order(&words(&[LAM << KIND, 0, LET << KIND | 1, 0]), 3));
         assert_eq!(encode(&[]).len(), 4 + 8 * COLUMNS);
     }
 
