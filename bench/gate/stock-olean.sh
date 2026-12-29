@@ -45,9 +45,9 @@ S=${SCRATCH:-$HOME/code/leap-scratch}
 BIN=$repo/leap/target/release/leap-elab
 TC=$HOME/.elan/toolchains/$LEAN_ELAN/bin
 set=$S/deps/leap/$(python3 -B bench/leapmeta-key.py dir HEAD)
-w=/tmp/gate-stock-olean
-rm -rf "$out" "$w"; mkdir -p "$out" "$w"
+w=$(mktemp -d "${TMPDIR:-/tmp}/gate-stock-olean-XXXXXX") || exit 1
 trap 'rm -rf "$w"' EXIT
+rm -rf "$out"; mkdir -p "$out"
 results=$out/results.jsonl
 row() { python3 -c 'import json, sys; print(json.dumps({"case": sys.argv[1], "pass": sys.argv[2] == "1", "detail": sys.argv[3]}))' "$@" >> "$results"; }
 # A `leap build` in DIR with the HOME of HOME_NAME (by default NAME, a fresh one), its output in OUT/NAME.log; the leap
