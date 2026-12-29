@@ -6763,7 +6763,7 @@ run_cmd do
 }
 
 /// What `lean` prints for `fixture`, which has errors: stock's, and leap's.
-fn lean_messages_of_both(name: &str, source: &str) -> [String; 2] {
+fn lean_messages_of_both(name: &'static str, source: &str) -> [String; 2] {
     let fixture = Project::temporary(name);
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);

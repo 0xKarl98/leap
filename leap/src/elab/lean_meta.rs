@@ -10741,7 +10741,7 @@ impl<C: Core> Elab<C> {
 
     /// The first of a declaration's `terms`, its type and value, that has metavariables or free variables, and which of
     /// them the kernel refuses it for (`declHasMVars`, 3, or `declHasFVars`, 4), as `check_no_metavar_no_fvar` finds them.
-    fn open_term(&self, terms: impl IntoIterator<Item = Expr>) -> Option<(usize, Expr)> {
+    fn open_term(&self, terms: impl IntoIterator<Item = crate::expr::Expr>) -> Option<(usize, crate::expr::Expr)> {
         let ex = &self.m.st_ref().ex;
         terms.into_iter().find_map(|e| if ex.has_any_mvar(e) { Some((3, e)) } else { ex.has_fvar(e).then_some((4, e)) })
     }
@@ -10758,7 +10758,7 @@ impl<C: Core> Elab<C> {
 
     /// Stock Lean's `declHasMVars` or `declHasFVars` kernel exception for a declaration `name` of `terms` that never gets to
     /// the kernel.
-    pub(super) fn open_term_refusal(&mut self, name: crate::name::Name, terms: &[Expr]) -> R<Option<crate::meta::Ex>> {
+    pub(super) fn open_term_refusal(&mut self, name: crate::name::Name, terms: &[crate::expr::Expr]) -> R<Option<crate::meta::Ex>> {
         let Some((kind, term)) = self.open_term(terms.iter().copied()) else { return Ok(None) };
         if let Some(mut meta) = Meta::enter(self) {
             let rt = &mut meta.rt;
