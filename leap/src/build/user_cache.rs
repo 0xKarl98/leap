@@ -706,7 +706,7 @@ pub(crate) struct CandidateEntry {
     pub(crate) from_stand_in: bool,
     no_interface: bool,
     stand_in: Option<bool>,
-    facts: Option<std::sync::Arc<Facts>>,
+    sealed: Option<std::sync::Arc<Sealed>>,
     pub(crate) self_digests: Option<crate::build::interface::SelfDigests>,
 }
 
@@ -733,6 +733,11 @@ impl Facts {
     fn read(store: &Path, artifact: &Hash) -> Result<Facts, String> {
         let a = crate::artifact::Artifact::open(store, artifact)?;
         Ok(Facts { leap_built: is_leap_built(&a)?, header: a.header.clone(), directory: a.directory().clone() })
+    }
+
+    /// Whether the artifact is made of stock's build ([`crate::artifact::Origin::StandIn`]).
+    pub(crate) fn is_stand_in(&self) -> bool {
+        self.header.origin == crate::artifact::Origin::StandIn
     }
 
     fn checksum(artifact: &Hash, bytes: &[u8]) -> Hash {
@@ -766,7 +771,7 @@ impl Facts {
         entry["artifact"] = crate::artifact::hex(artifact).into();
         Self::remove(entry);
         let Ok(facts) = Self::read(store, artifact) else { return };
-        entry["stand_in"] = (facts.header.origin == crate::artifact::Origin::StandIn).into();
+        entry["stand_in"] = facts.is_stand_in().into();
         entry["facts"] = facts.seal(artifact).into();
     }
 
@@ -777,6 +782,22 @@ impl Facts {
             entry.remove("stand_in");
             entry.remove("facts");
         }
+    }
+}
+
+/// An entry's facts as the entry has them, unsealed when one is asked for: a build that opens no artifact for them asks for none.
+#[derive(Debug)]
+pub(crate) struct Sealed {
+    text: String,
+    artifact: Hash,
+    /// The length of the artifact's file.
+    len: u64,
+    facts: std::sync::OnceLock<Option<Facts>>,
+}
+
+impl Sealed {
+    pub(crate) fn facts(&self) -> Option<&Facts> {
+        self.facts.get_or_init(|| Facts::unseal(&self.text, &self.artifact, self.len)).as_ref()
     }
 }
 
@@ -798,12 +819,19 @@ pub(crate) struct Entry {
     pub(crate) has_external_abs: bool,
     /// Cached stand-in origin flag (`Origin::StandIn`) when recorded in the index entry, avoiding per-hit artifact opens.
     pub(crate) stand_in: Option<bool>,
-    pub(crate) facts: Option<std::sync::Arc<Facts>>,
+    pub(crate) sealed: Option<std::sync::Arc<Sealed>>,
     /// Whether elaboration dynamically imported modules (`Lean.importModules`) outside `import_trace`:
     /// exact-key lookup must not reuse this entry over a baseline-substituted import (`on_baseline_override`).
     pub(crate) no_interface: bool,
     /// Cached per-level interface digests (`pub`, `meta`, `all`) when recorded by the producer.
     pub(crate) self_digests: Option<crate::build::interface::SelfDigests>,
+}
+
+impl Entry {
+    /// What the entry says of its artifact, if that is sealed for it.
+    pub(crate) fn facts(&self) -> Option<&Facts> {
+        self.sealed.as_ref()?.facts()
+    }
 }
 
 enum StandInLookup {
@@ -1222,7 +1250,7 @@ impl UserCache {
                     inputs,
                     self.is_lean_file(norm_src),
                 )
-                && (!leap_only || cand.facts.as_ref().map_or_else(|| leap_built_artifact(self, &cand.artifact), |facts| facts.leap_built))
+                && (!leap_only || cand.sealed.as_ref().and_then(|sealed| sealed.facts()).map_or_else(|| leap_built_artifact(self, &cand.artifact), |facts| facts.leap_built))
             {
                 return Some(cand);
             }
@@ -1397,7 +1425,7 @@ impl UserCache {
             path_dependent: cand.path_dependent,
             has_external_abs,
             stand_in: cand.stand_in,
-            facts: cand.facts.clone(),
+            sealed: cand.sealed.clone(),
             no_interface: cand.no_interface,
             self_digests: cand.self_digests,
         })
@@ -1448,7 +1476,10 @@ impl UserCache {
         if crate::build::partial::evicted(&artifact, &stored) {
             return None;
         }
-        let facts = entry.facts.as_str().and_then(|text| Facts::unseal(text, &artifact, file.len())).map(std::sync::Arc::new);
+        let sealed = match entry.facts {
+            RawOptString::Str(text) => Some(std::sync::Arc::new(Sealed { text, artifact, len: file.len(), facts: Default::default() })),
+            RawOptString::Missing | RawOptString::Other => None,
+        };
         let mut reads = entry.reads.expect("an index entry's reads");
         if strict { reads.extend(entry.linter_reads.unwrap_or_default()); }
         let messages = match entry.messages {
@@ -1459,7 +1490,7 @@ impl UserCache {
         let stand_in = if from_stand_in {
             Some(true)
         } else {
-            facts.as_ref().map(|facts| facts.header.origin == crate::artifact::Origin::StandIn).or(entry.stand_in)
+            entry.stand_in
         };
         Some(CandidateEntry {
             artifact,
@@ -1471,7 +1502,7 @@ impl UserCache {
             from_stand_in,
             no_interface: entry.no_interface == Some(true),
             stand_in,
-            facts,
+            sealed,
             self_digests,
         })
     }
@@ -2172,7 +2203,7 @@ fn is_leap_built(artifact: &crate::artifact::Artifact) -> Result<bool, String> {
 /// Whether the artifact of `entry` is leap's own build over leap's own builds: not a stand-in of stock's build of the
 /// module, and none in its import closure (its manifest's `stand_in` marks).
 pub(crate) fn leap_built(cache: &UserCache, entry: &Entry) -> bool {
-    entry.facts.as_ref().map_or_else(|| leap_built_artifact(cache, &entry.artifact), |facts| facts.leap_built)
+    entry.facts().map_or_else(|| leap_built_artifact(cache, &entry.artifact), |facts| facts.leap_built)
 }
 
 /// `path` (absolute) relative to the directory `dir` (absolute): `..` for each of `dir`'s components past their common
@@ -3431,7 +3462,7 @@ mod tests {
         let put = |bytes: &[u8]| { std::fs::remove_file(&stored).unwrap(); std::fs::write(&stored, bytes).unwrap(); };
         put(&vec![0; bytes.len()]);
         let hit = cache.lookup_in(&[10; 32], &src, &ws, true).expect("leap's own build over leap's own");
-        super::super::deps::keep_facts(hit.facts.clone().map(|facts| (own, facts)).into_iter());
+        super::super::deps::keep_facts(hit.sealed.clone().map(|sealed| (own, sealed)).into_iter());
         let (had, at) = super::super::deps::header_of(&stored, "M", &own);
         assert_eq!((had, format!("{at:?}")), (header.clone(), format!("{directory:?}")));
         // A file of another length is not what the entry speaks of.
@@ -3442,7 +3473,7 @@ mod tests {
         // What an entry says holds of its very artifact, and only whole: else it says nothing, and the artifact is read.
         let file = |key: u8| cache.index.join(crate::artifact::hex(&[key; 32]));
         let entry = |key: u8| -> serde_json::Value { serde_json::from_slice(&std::fs::read(file(key)).unwrap()).unwrap() };
-        let facts = |key: u8| cache.lookup_in(&[key; 32], &src, &ws, false).unwrap().facts;
+        let facts = |key: u8| cache.lookup_in(&[key; 32], &src, &ws, false).unwrap().sealed.filter(|sealed| sealed.facts().is_some());
         assert!(facts(10).is_some() && facts(11).is_some());
         let (of_own, of_other) = (entry(10), entry(11));
         let with = |facts: &serde_json::Value| { let mut entry = of_other.clone(); entry["facts"] = facts.clone(); cache.write_index(&[11; 32], &entry); };
@@ -3468,7 +3499,7 @@ mod tests {
         let mut contrary = of_other.clone();
         contrary["stand_in"] = true.into();
         cache.write_index(&[11; 32], &contrary);
-        assert_eq!(cache.lookup_in(&[11; 32], &src, &ws, false).unwrap().stand_in, Some(false));
+        assert!(!cache.lookup_in(&[11; 32], &src, &ws, false).unwrap().facts().unwrap().is_stand_in());
         with(&of_other["facts"]);
         assert!(facts(11).is_some());
 
@@ -3493,7 +3524,7 @@ mod tests {
         std::fs::copy(crate::artifact::path(&build, &unread), &place).unwrap();
         assert!(cache.lookup_in(&[17; 32], &src, &ws, true).is_none(), "the old closure's answer");
         let hit = cache.lookup_in(&[17; 32], &src, &ws, false).unwrap();
-        assert!(hit.artifact == unread && hit.facts.is_none(), "what was said of the old artifact");
+        assert!(hit.artifact == unread && hit.facts().is_none(), "what was said of the old artifact");
 
         // A run that caches apart from the home cache has the new artifact in its own store alone.
         let split = UserCache::open_in(root.join("run"), Some(root.clone()));

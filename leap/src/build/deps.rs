@@ -181,16 +181,16 @@ impl SetIndexEntry {
 
 /// What the cache's entries say of their artifacts, by the artifacts' hashes, for the sets this process writes: a set takes a header from
 /// here where it would open each of a workspace's artifacts.
-static FACTS: std::sync::Mutex<Option<rustc_hash::FxHashMap<Hash, std::sync::Arc<super::user_cache::Facts>>>> = std::sync::Mutex::new(None);
+static FACTS: std::sync::Mutex<Option<rustc_hash::FxHashMap<Hash, std::sync::Arc<super::user_cache::Sealed>>>> = std::sync::Mutex::new(None);
 
-pub(crate) fn keep_facts(facts: impl Iterator<Item = (Hash, std::sync::Arc<super::user_cache::Facts>)>) {
+pub(crate) fn keep_facts(facts: impl Iterator<Item = (Hash, std::sync::Arc<super::user_cache::Sealed>)>) {
     FACTS.lock().expect("the entries' facts").get_or_insert_default().extend(facts);
 }
 
 /// The header and directory of module `module`'s artifact `hash` at `path`.
 pub(crate) fn header_of(path: &Path, module: &str, hash: &Hash) -> (Header, crate::artifact::Directory) {
     let kept = FACTS.lock().expect("the entries' facts").as_ref().and_then(|all| all.get(hash).cloned());
-    match kept {
+    match kept.as_ref().and_then(|sealed| sealed.facts()) {
         Some(facts) => (facts.header.clone(), facts.directory.clone()),
         None => Artifact::header(path, hash).unwrap_or_else(|e| panic!("{module}: {e}")),
     }
