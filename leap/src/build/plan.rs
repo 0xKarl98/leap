@@ -1157,22 +1157,19 @@ impl Plan {
 
     /// Match stock `lake lean` (`Lake/Build/Module.lean:1733`, `prepareLeanCommand`) for the target module: pass
     /// `mod.leanArgs` without `mod.weakLeanArgs` (while keeping `weakLeanArgs` on imported dependencies).
-    /// Returns `true` iff `weakLeanArgs` contained `-D` options (or a malformed `-D`), in which case `skip_stock_olean`
-    /// is also set on the target module so it is elaborated cleanly rather than reusing a `weakLeanArgs` `.olean`.
+    /// Returns whether the module is then not the one that a build makes: when `weakLeanArgs` contained `-D` options (or a malformed
+    /// `-D`), or in a dependency, whose builds are shared and taken as they are, though the file is checked with Lake's variables in its
+    /// environment. `skip_stock_olean` is set on it so that it is elaborated rather than taken from a build.
     pub fn strip_target_weak_lean_args(&mut self, module: &str) -> bool {
         let Some(m) = self.modules.iter_mut().find(|m| m.name == module) else {
             return false;
         };
-        if m.weak_lean_args.is_empty() {
-            return false;
-        }
         let had_defines = !matches!(extract_lean_arg_defines(&m.weak_lean_args, true), Ok(ref v) if v.is_empty());
+        let is_apart = had_defines || m.package != self.root;
+        if is_apart || !m.weak_lean_args.is_empty() { self.source_hash = None; }
         m.weak_lean_args.clear();
-        if had_defines {
-            m.skip_stock_olean = true;
-        }
-        self.source_hash = None;
-        had_defines
+        m.skip_stock_olean |= is_apart;
+        is_apart
     }
 }
 
