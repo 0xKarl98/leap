@@ -29,14 +29,33 @@ pub(super) fn parse_module_name(name: &str) -> ExeName {
     ExeName::from_strs(&name.split('.').collect::<Vec<_>>())
 }
 
+fn read_is_module_from_slice(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|val| val["visibility"]["module"].as_bool())
+        .unwrap_or(false)
+}
+
 fn read_is_module(artifact: &Artifact) -> bool {
     let Ok(bytes) = artifact.section(Section::Module) else {
         return false;
     };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    read_is_module_from_slice(bytes)
+}
+
+fn read_is_module_from_file(path: &Path, dir: &crate::artifact::Directory) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok((offset, len, _)) = dir.place(Section::Module) else {
         return false;
     };
-    val["visibility"]["module"].as_bool().unwrap_or(false)
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; len];
+    if file.read_exact_at(&mut buf, offset as u64).is_err() {
+        return false;
+    }
+    read_is_module_from_slice(&buf)
 }
 
 /// Detect whether `main` in the root module's `Section::Constants` returns `IO UInt32`.
@@ -275,7 +294,7 @@ pub(super) fn load_base_world(
     Ok(ExeWorld::with_base(flat))
 }
 
-const CACHED_DELTA_VERSION: u32 = 3;
+const CACHED_DELTA_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CachedModuleDelta {
@@ -290,18 +309,20 @@ pub(super) struct CachedModuleDelta {
     pub(super) direct: Vec<DirectImport>,
 }
 
-/// Manifest-independent content hash of an `.oleap` artifact (header fields plus every section's
-/// length and blake3 hash from the directory, excluding the transitive `Manifest` dep hashes that
-/// are already covered by `import_world_hash`).
+/// Content hash of the exact `.oleap` inputs read by direct LLVM emission: `header` fields,
+/// `is_module`, and the lengths and blake3 hashes of `Section::{Ir, Entries, ColdEntries,
+/// Constants}` (excluding `Manifest` and unrelated `Module`/`Kernel`/`States` metadata that can
+/// change when an upstream module's private body is edited without changing this module's code).
 fn artifact_content_hash(
+    artifact_path: &Path,
     header: &crate::artifact::Header,
     dir: &crate::artifact::Directory,
 ) -> Hash {
     let mut h = blake3::Hasher::new();
-    h.update(b"direct-llvm-content-v1\0");
+    h.update(b"direct-llvm-content-v2\0");
     h.update(&(header.module.len() as u64).to_le_bytes())
         .update(header.module.as_bytes());
-    h.update(&[header.origin as u8]);
+    h.update(&[header.origin as u8, u8::from(read_is_module_from_file(artifact_path, dir))]);
     h.update(&header.base);
     h.update(&(header.direct.len() as u64).to_le_bytes());
     for imp in &header.direct {
@@ -309,7 +330,12 @@ fn artifact_content_hash(
             .update(imp.module.as_bytes());
         h.update(&[u8::from(imp.public), u8::from(imp.all), u8::from(imp.meta)]);
     }
-    for sec in crate::artifact::SECTIONS {
+    for sec in [
+        Section::Ir,
+        Section::Entries,
+        Section::ColdEntries,
+        Section::Constants,
+    ] {
         if let Ok((_, len, sec_hash)) = dir.place(sec) {
             h.update(&[1u8, sec as u8]);
             h.update(&(len as u64).to_le_bytes());
@@ -374,7 +400,7 @@ pub(super) fn probe_module_delta_and_imports(
         return Ok((valid_cached, content_hash, direct));
     }
     let (header, dir) = Artifact::header(artifact_path, hash)?;
-    let content_hash = artifact_content_hash(&header, &dir);
+    let content_hash = artifact_content_hash(artifact_path, &header, &dir);
     if let Some(cached) = valid_cached
         && cached.content_hash == content_hash
     {

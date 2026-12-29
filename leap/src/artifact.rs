@@ -162,7 +162,7 @@ fn in_file_order<'a>(sections: &[(Section, &'a [u8])]) -> Vec<(Section, &'a [u8]
     ordered
 }
 
-pub const SECTIONS: [Section; 8] = [
+const SECTIONS: [Section; 8] = [
     Section::Constants, Section::Records, Section::Entries, Section::Module, Section::Kernel,
     Section::Ir, Section::States, Section::ColdEntries,
 ];
