@@ -179,37 +179,21 @@ impl SetIndexEntry {
     fn row(&self) -> IndexRow<'_> { (&self.hash, &self.header, &self.directory) }
 }
 
-/// An artifact's header and directory as an entry of the user's cache records them.
-#[derive(Clone)]
-pub(crate) struct RecordedHeader(Vec<u8>);
+/// What the cache's entries say of their artifacts, by the artifacts' hashes, for the sets this process writes: a set takes a header from
+/// here where it would open each of a workspace's artifacts.
+static FACTS: std::sync::Mutex<Option<rustc_hash::FxHashMap<Hash, std::sync::Arc<super::user_cache::Facts>>>> = std::sync::Mutex::new(None);
 
-impl RecordedHeader {
-    pub(crate) fn of(header: &(Header, crate::artifact::Directory)) -> Self {
-        Self(bincode::serialize(header).expect("an artifact's header"))
-    }
-
-    pub(crate) fn to_hex(&self) -> String { self.0.iter().map(|b| format!("{b:02x}")).collect() }
-
-    pub(crate) fn from_hex(text: &str) -> Option<Self> {
-        let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
-        let digits = text.as_bytes();
-        (digits.len() % 2 == 0).then(|| digits.chunks_exact(2).map(|d| Some(digit(d[0])? << 4 | digit(d[1])?)).collect()).flatten().map(Self)
-    }
-}
-
-/// The headers that the cache's entries recorded, by their artifacts' hashes: a set this process writes takes them from here, where it would
-/// open each of a workspace's artifacts.
-static RECORDED_HEADERS: std::sync::Mutex<Option<rustc_hash::FxHashMap<Hash, RecordedHeader>>> = std::sync::Mutex::new(None);
-
-pub(crate) fn record_headers(headers: impl Iterator<Item = (Hash, RecordedHeader)>) {
-    RECORDED_HEADERS.lock().expect("the recorded headers").get_or_insert_default().extend(headers);
+pub(crate) fn keep_facts(facts: impl Iterator<Item = (Hash, std::sync::Arc<super::user_cache::Facts>)>) {
+    FACTS.lock().expect("the entries' facts").get_or_insert_default().extend(facts);
 }
 
 /// The header and directory of module `module`'s artifact `hash` at `path`.
 pub(crate) fn header_of(path: &Path, module: &str, hash: &Hash) -> (Header, crate::artifact::Directory) {
-    let recorded = RECORDED_HEADERS.lock().expect("the recorded headers").as_ref().and_then(|all| all.get(hash).cloned());
-    recorded.and_then(|header| bincode::deserialize::<(Header, crate::artifact::Directory)>(&header.0).ok()).filter(|(header, _)| header.module == module)
-        .unwrap_or_else(|| Artifact::header(path, hash).unwrap_or_else(|e| panic!("{module}: {e}")))
+    let kept = FACTS.lock().expect("the entries' facts").as_ref().and_then(|all| all.get(hash).cloned());
+    match kept {
+        Some(facts) => (facts.header.clone(), facts.directory.clone()),
+        None => Artifact::header(path, hash).unwrap_or_else(|e| panic!("{module}: {e}")),
+    }
 }
 
 fn cache_index_path(manifest_hash: &Hash) -> PathBuf {

@@ -744,7 +744,7 @@ fn download_from(server: &str, key: &Hash, cache: &Path, derived: Option<(&Depen
                     .ok_or_else(|| format!("{url}: {name}: not an index entry"))?;
                 let to = index.join(crate::artifact::hex(&key));
                 let mut entry = (*entry).clone();
-                super::user_cache::Known::remove(&mut entry);
+                super::user_cache::Facts::remove(&mut entry);
                 std::fs::write(&to, serde_json::to_vec(&entry).expect("an index entry")).map_err(|e| format!("{}: {e}", to.display()))?;
                 Ok((key, artifact))
             }).into_iter().collect::<Result<_, String>>()?;
@@ -1710,7 +1710,7 @@ pub(super) mod tests {
         let (id, _) = write_pack(&from, std::slice::from_ref(&artifact), &out, 2).unwrap();
         let claiming = {
             let mut entry = entry(&hash);
-            (entry["leap_built"], entry["header"]) = (true.into(), "00".into());
+            (entry["stand_in"], entry["facts"]) = (true.into(), "00".into());
             entry
         };
         let index = [own, other].iter().map(|k| (crate::artifact::hex(k), claiming.clone())).collect();

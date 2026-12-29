@@ -6107,7 +6107,7 @@ impl Workspace {
         let mut hits = long_phase(cfg, cacheable_unbuilt.len(),
             |_| format!("Looking up modules in the cache ({}/{})...", looked_up.load(std::sync::atomic::Ordering::Relaxed), cacheable_unbuilt.len()),
             || cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins, &looked_up));
-        crate::build::deps::record_headers(hits.iter().filter_map(|(_, _, entry, _)| Some((entry.artifact, entry.known.header()?))));
+        crate::build::deps::keep_facts(hits.iter().filter_map(|(_, _, entry, _)| Some((entry.artifact, entry.facts.clone()?))));
         // `UserCache` stores text messages without `SerialMessage` JSON metadata (`kind`, `caption`, `keepFullRange`).
         // Clean targets with no messages have empty JSON output and reuse the cache; targets with messages elaborate
         // so `--json` emits exact `SerialMessage` JSON lines.
@@ -9273,7 +9273,7 @@ impl Workspace {
             if value["artifact"] != crate::artifact::hex(&entry.artifact) {
                 fail(&format!("{}: the entry changed while its package was packed", path.display()));
             }
-            crate::build::user_cache::Known::remove(&mut value);
+            crate::build::user_cache::Facts::remove(&mut value);
             manifest.index.insert(crate::artifact::hex(key), value);
             let artifact = crate::artifact::path(cache.store(), &entry.artifact);
             artifacts.push(artifact.strip_prefix(&root).expect("the store in the user's cache").to_path_buf());
@@ -18483,7 +18483,7 @@ package dep
                 path_dependent,
                 has_external_abs: false,
                 stand_in: None,
-                known: Default::default(),
+                facts: None,
                 no_interface: false,
                 self_digests: None,
             },
@@ -19684,7 +19684,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in: None,
-            known: Default::default(),
+            facts: None,
             no_interface: false,
             self_digests: sd,
         };
@@ -19871,7 +19871,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in: None,
-            known: Default::default(),
+            facts: None,
             no_interface: false,
             self_digests: None,
         };
@@ -20327,7 +20327,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in,
-            known: Default::default(),
+            facts: None,
             no_interface: false,
             self_digests: Some(crate::build::interface::SelfDigests::opaque(artifact)),
         };
@@ -20521,7 +20521,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in: Some(false),
-            known: Default::default(),
+            facts: None,
             no_interface: false,
             self_digests: Some(crate::build::interface::SelfDigests::opaque(artifact)),
         };
@@ -20869,7 +20869,7 @@ package dep
                 path_dependent: false,
                 has_external_abs: false,
                 stand_in,
-                known: Default::default(),
+                facts: None,
                 no_interface: false,
                 self_digests: None,
             }

@@ -673,11 +673,9 @@ struct RawIndexEntry {
     workspace: RawOptString,
     #[serde(default, deserialize_with = "deserialize_opt_bool")]
     stand_in: Option<bool>,
-    /// [`Known`]'s.
-    #[serde(default, deserialize_with = "deserialize_opt_bool")]
-    leap_built: Option<bool>,
+    /// [`Facts::seal`].
     #[serde(default)]
-    header: Option<String>,
+    facts: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_bool")]
     untracked: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_vec")]
@@ -708,7 +706,7 @@ pub(crate) struct CandidateEntry {
     pub(crate) from_stand_in: bool,
     no_interface: bool,
     stand_in: Option<bool>,
-    known: Known,
+    facts: Option<std::sync::Arc<Facts>>,
     pub(crate) self_digests: Option<crate::build::interface::SelfDigests>,
 }
 
@@ -722,36 +720,63 @@ impl CandidateEntry {
 
 /// What an index entry says of its artifact besides its hash, which spares a build of many cached modules opening every artifact. An entry
 /// without it is as good: the artifact is read.
-#[derive(Clone, Default)]
-pub(crate) struct Known {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Facts {
     /// Whether the artifact and its whole import closure are leap's own builds ([`leap_built`]).
-    leap_built: Option<bool>,
-    /// The artifact's header and directory ([`super::deps::RecordedHeader`]), in hexadecimal digits.
-    header: Option<String>,
+    leap_built: bool,
+    pub(crate) header: crate::artifact::Header,
+    pub(crate) directory: crate::artifact::Directory,
 }
 
-impl Known {
+impl Facts {
+    /// What the artifact `artifact` in the store `store` says itself.
+    fn read(store: &Path, artifact: &Hash) -> Result<Facts, String> {
+        let a = crate::artifact::Artifact::open(store, artifact)?;
+        Ok(Facts { leap_built: is_leap_built(&a)?, header: a.header.clone(), directory: a.directory().clone() })
+    }
+
+    fn checksum(artifact: &Hash, bytes: &[u8]) -> Hash {
+        let mut h = blake3::Hasher::new_derive_key("leap index entry v1: the facts of an artifact");
+        h.update(artifact);
+        h.update(bytes);
+        *h.finalize().as_bytes()
+    }
+
+    /// The facts of the artifact `artifact` as its entry has them: in hexadecimal digits, after a checksum over them and the artifact's hash.
+    fn seal(&self, artifact: &Hash) -> String {
+        let bytes = bincode::serialize(self).expect("the facts of an artifact");
+        Self::checksum(artifact, &bytes).iter().chain(&bytes).flat_map(|b| [b >> 4, b & 15]).map(|d| char::from_digit(d.into(), 16).expect("a digit")).collect()
+    }
+
+    /// The facts `text` of the artifact `artifact`, whose file has `len` bytes: none when they are not sealed for it, or it has another length.
+    fn unseal(text: &str, artifact: &Hash, len: u64) -> Option<Facts> {
+        let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+        let digits = text.as_bytes();
+        if digits.len() % 2 != 0 { return None; }
+        let bytes = digits.chunks_exact(2).map(|d| Some(digit(d[0])? << 4 | digit(d[1])?)).collect::<Option<Vec<u8>>>()?;
+        let (checksum, bytes) = bytes.split_first_chunk::<32>()?;
+        if *checksum != Self::checksum(artifact, bytes) { return None; }
+        let facts: Facts = bincode::deserialize(bytes).ok()?;
+        facts.directory.readable(artifact, usize::try_from(len).ok()?).is_ok().then_some(facts)
+    }
+
     /// Make `entry` one of the artifact `artifact`, which `store` has: what the entry said of another goes, and it says only what is read
     /// of this one now, so nothing when that fails.
     fn name(entry: &mut serde_json::Value, store: &Path, artifact: &Hash) {
         entry["artifact"] = crate::artifact::hex(artifact).into();
         Self::remove(entry);
-        let Ok(a) = crate::artifact::Artifact::map(&crate::artifact::path(store, artifact), artifact) else { return };
-        let Ok(leap_built) = is_leap_built(&a) else { return };
-        entry["leap_built"] = leap_built.into();
-        entry["header"] = super::deps::RecordedHeader::of(&(a.header.clone(), a.directory().clone())).to_hex().into();
+        let Ok(facts) = Self::read(store, artifact) else { return };
+        entry["stand_in"] = (facts.header.origin == crate::artifact::Origin::StandIn).into();
+        entry["facts"] = facts.seal(artifact).into();
     }
 
-    /// Take it out of `entry`, as of one that a package brings or takes along: a machine believes only what it read of an artifact itself.
+    /// Take out of `entry` what it says of its artifact, as of one that a package brings or takes along: a machine believes only what it read
+    /// of an artifact itself.
     pub(crate) fn remove(entry: &mut serde_json::Value) {
         if let Some(entry) = entry.as_object_mut() {
-            entry.remove("leap_built");
-            entry.remove("header");
+            entry.remove("stand_in");
+            entry.remove("facts");
         }
-    }
-
-    pub(crate) fn header(&self) -> Option<super::deps::RecordedHeader> {
-        super::deps::RecordedHeader::from_hex(self.header.as_deref()?)
     }
 }
 
@@ -773,7 +798,7 @@ pub(crate) struct Entry {
     pub(crate) has_external_abs: bool,
     /// Cached stand-in origin flag (`Origin::StandIn`) when recorded in the index entry, avoiding per-hit artifact opens.
     pub(crate) stand_in: Option<bool>,
-    pub(crate) known: Known,
+    pub(crate) facts: Option<std::sync::Arc<Facts>>,
     /// Whether elaboration dynamically imported modules (`Lean.importModules`) outside `import_trace`:
     /// exact-key lookup must not reuse this entry over a baseline-substituted import (`on_baseline_override`).
     pub(crate) no_interface: bool,
@@ -1197,7 +1222,7 @@ impl UserCache {
                     inputs,
                     self.is_lean_file(norm_src),
                 )
-                && (!leap_only || cand.known.leap_built.unwrap_or_else(|| leap_built_artifact(self, &cand.artifact)))
+                && (!leap_only || cand.facts.as_ref().map_or_else(|| leap_built_artifact(self, &cand.artifact), |facts| facts.leap_built))
             {
                 return Some(cand);
             }
@@ -1372,7 +1397,7 @@ impl UserCache {
             path_dependent: cand.path_dependent,
             has_external_abs,
             stand_in: cand.stand_in,
-            known: cand.known.clone(),
+            facts: cand.facts.clone(),
             no_interface: cand.no_interface,
             self_digests: cand.self_digests,
         })
@@ -1419,9 +1444,11 @@ impl UserCache {
         let artifact = crate::artifact::of_hex(entry.artifact.as_str().expect("an index entry's artifact"))
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let stored = crate::artifact::path(&self.read_store, &artifact);
-        if regular_file(&stored).is_none() || crate::build::partial::evicted(&artifact, &stored) {
+        let file = regular_file(&stored)?;
+        if crate::build::partial::evicted(&artifact, &stored) {
             return None;
         }
+        let facts = entry.facts.and_then(|text| Facts::unseal(&text, &artifact, file.len())).map(std::sync::Arc::new);
         let mut reads = entry.reads.expect("an index entry's reads");
         if strict { reads.extend(entry.linter_reads.unwrap_or_default()); }
         let messages = match entry.messages {
@@ -1444,7 +1471,7 @@ impl UserCache {
             from_stand_in,
             no_interface: entry.no_interface == Some(true),
             stand_in,
-            known: Known { leap_built: entry.leap_built, header: entry.header },
+            facts,
             self_digests,
         })
     }
@@ -1684,7 +1711,7 @@ impl UserCache {
             return false;
         }
         let mut entry = serde_json::json!({"messages": messages, "reads": reads});
-        Known::name(&mut entry, &self.store, artifact);
+        Facts::name(&mut entry, &self.store, artifact);
         if !linter_reads.is_empty() { entry["linter_reads"] = linter_reads.into(); }
         if untracked { entry["untracked"] = true.into(); }
         if observed.files.path_observed {
@@ -1696,9 +1723,6 @@ impl UserCache {
             if !imported.is_empty() {
                 entry["imported"] = imported.iter().map(|(m, hash)| serde_json::json!([m, crate::artifact::hex(hash)])).collect();
             }
-        }
-        if let Ok(origin) = crate::artifact::Artifact::read_origin(&crate::artifact::path(&self.store, artifact)) {
-            entry["stand_in"] = (origin == crate::artifact::Origin::StandIn).into();
         }
         if let Some(d) = self_digests {
             entry["self_digests"] = serde_json::to_value(d).expect("self_digests");
@@ -1862,19 +1886,19 @@ impl UserCache {
         }
         match kind {
             Kind::Portable(mut e) => {
-                Known::name(&mut e, &self.store, new_artifact);
+                Facts::name(&mut e, &self.store, new_artifact);
                 self.write_index(exact_key, &e);
                 self.write_index(iface_key, &e);
             }
             Kind::PathScoped(mut e) => {
-                Known::name(&mut e, &self.store, new_artifact);
+                Facts::name(&mut e, &self.store, new_artifact);
                 self.write_index(&key_for_path(exact_key, &norm_src, &real_src), &e);
                 self.write_index(exact_key, &serde_json::json!({"path_dependent": true}));
                 self.write_index(&key_for_path(iface_key, &norm_src, &real_src), &e);
                 self.write_index(iface_key, &serde_json::json!({"path_dependent": true}));
             }
             Kind::StandIn(mut e) => {
-                Known::name(&mut e, &self.store, new_artifact);
+                Facts::name(&mut e, &self.store, new_artifact);
                 self.write_index(&stand_in_key(exact_key, &canon_ws, &norm_src, &real_src), &e);
                 self.write_index(&stand_in_key(iface_key, &canon_ws, &norm_src, &real_src), &e);
             }
@@ -2148,7 +2172,7 @@ fn is_leap_built(artifact: &crate::artifact::Artifact) -> Result<bool, String> {
 /// Whether the artifact of `entry` is leap's own build over leap's own builds: not a stand-in of stock's build of the
 /// module, and none in its import closure (its manifest's `stand_in` marks).
 pub(crate) fn leap_built(cache: &UserCache, entry: &Entry) -> bool {
-    entry.known.leap_built.unwrap_or_else(|| leap_built_artifact(cache, &entry.artifact))
+    entry.facts.as_ref().map_or_else(|| leap_built_artifact(cache, &entry.artifact), |facts| facts.leap_built)
 }
 
 /// `path` (absolute) relative to the directory `dir` (absolute): `..` for each of `dir`'s components past their common
@@ -3385,7 +3409,7 @@ mod tests {
     #[test]
     fn an_entry_says_what_a_build_needs_of_its_artifact() {
         use crate::artifact::{Artifact, DirectImport, Header, Import, Origin, Section};
-        let root = std::env::temp_dir().join(format!("leap-user-cache-known-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("leap-user-cache-facts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cache = UserCache::open_in(root.clone(), None);
         let (build, ws) = (root.join("build"), root.join("ws"));
@@ -3401,14 +3425,44 @@ mod tests {
         assert!(cache.record(&[9; 32], &[10; 32], &own, "", &[], &src, &ws, &build, false));
         assert!(cache.record(&[9; 32], &[11; 32], &over_stock, "", &[], &src, &ws, &build, false));
 
-        // The artifact's bytes are gone: whoever opens it fails.
+        // The artifact's bytes are gone, its length is not: whoever opens it fails.
         let stored = crate::artifact::path(&cache.store, &own);
-        std::fs::remove_file(&stored).unwrap();
-        std::fs::write(&stored, b"unreadable").unwrap();
+        let bytes = std::fs::read(&stored).unwrap();
+        let put = |bytes: &[u8]| { std::fs::remove_file(&stored).unwrap(); std::fs::write(&stored, bytes).unwrap(); };
+        put(&vec![0; bytes.len()]);
         let hit = cache.lookup_in(&[10; 32], &src, &ws, true).expect("leap's own build over leap's own");
-        super::super::deps::record_headers(hit.known.header().map(|h| (own, h)).into_iter());
+        super::super::deps::keep_facts(hit.facts.clone().map(|facts| (own, facts)).into_iter());
         let (had, at) = super::super::deps::header_of(&stored, "M", &own);
         assert_eq!((had, format!("{at:?}")), (header.clone(), format!("{directory:?}")));
+        // A file of another length is not what the entry speaks of.
+        put(&bytes[..bytes.len() - 1]);
+        assert!(cache.lookup_in(&[10; 32], &src, &ws, true).is_none(), "a file cut short");
+        put(&bytes);
+
+        // What an entry says holds of its very artifact, and only whole: else it says nothing, and the artifact is read.
+        let file = |key: u8| cache.index.join(crate::artifact::hex(&[key; 32]));
+        let entry = |key: u8| -> serde_json::Value { serde_json::from_slice(&std::fs::read(file(key)).unwrap()).unwrap() };
+        let facts = |key: u8| cache.lookup_in(&[key; 32], &src, &ws, false).unwrap().facts;
+        assert!(facts(10).is_some() && facts(11).is_some());
+        let (of_own, of_other) = (entry(10), entry(11));
+        let with = |facts: &serde_json::Value| { let mut entry = of_other.clone(); entry["facts"] = facts.clone(); cache.write_index(&[11; 32], &entry); };
+        with(&of_own["facts"]);
+        assert!(facts(11).is_none(), "the facts of another build of the module");
+        assert!(cache.lookup_in(&[11; 32], &src, &ws, true).is_none(), "a build over stock's that claims to be leap's own");
+        let text = of_other["facts"].as_str().unwrap().to_owned();
+        for at in [0, 63, 64, text.len() / 2, text.len() - 1] {
+            let mut digits = text.clone().into_bytes();
+            digits[at] = if digits[at] == b'0' { b'1' } else { b'0' };
+            with(&String::from_utf8(digits).unwrap().into());
+            assert!(facts(11).is_none(), "digit {at} changed");
+        }
+        for short in ["", "0", "00", &text[..text.len() - 2], &text[..64]] {
+            with(&short.into());
+            assert!(facts(11).is_none(), "cut to {} digits", short.len());
+        }
+        with(&of_other["facts"]);
+        assert!(facts(11).is_some());
+
         assert!(cache.lookup_in(&[11; 32], &src, &ws, false).is_some());
         assert!(cache.lookup_in(&[11; 32], &src, &ws, true).is_none(), "a build over stock's");
 
@@ -3430,7 +3484,7 @@ mod tests {
         std::fs::copy(crate::artifact::path(&build, &unread), &place).unwrap();
         assert!(cache.lookup_in(&[17; 32], &src, &ws, true).is_none(), "the old closure's answer");
         let hit = cache.lookup_in(&[17; 32], &src, &ws, false).unwrap();
-        assert!(hit.artifact == unread && hit.known.header().is_none(), "the old artifact's header");
+        assert!(hit.artifact == unread && hit.facts.is_none(), "what was said of the old artifact");
 
         // A run that caches apart from the home cache has the new artifact in its own store alone.
         let split = UserCache::open_in(root.join("run"), Some(root.clone()));
@@ -3438,7 +3492,7 @@ mod tests {
         let apart = made(false, b"apart");
         assert!(split.record(&[9; 32], &[18; 32], &apart, "", &[], &src, &ws, &build, false));
         let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(split.index.join(crate::artifact::hex(&[18; 32]))).unwrap()).unwrap();
-        assert!(entry["leap_built"] == true && entry["header"].is_string(), "{entry}");
+        assert!(super::Facts::unseal(entry["facts"].as_str().unwrap(), &apart, std::fs::metadata(crate::artifact::path(&split.store, &apart)).unwrap().len()).unwrap().leap_built, "{entry}");
 
         // An entry that says nothing of it: the artifact is read.
         cache.write_index(&[14; 32], &serde_json::json!({"artifact": crate::artifact::hex(&portable), "messages": "", "reads": []}));
