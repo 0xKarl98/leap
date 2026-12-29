@@ -166,8 +166,6 @@ pub trait Core: 'static {
     fn branch_hides(&self, n: Name) -> bool;
     /// The constant `n` of the current environment (`Meta::const_index`).
     fn const_index(&self, n: Name) -> Option<usize>;
-    /// Whether a constant `n` can be added (`Meta::is_free`).
-    fn is_free(&self, n: Name) -> bool;
     /// The installation selected by the current environment.
     fn branch_installation(&self, n: Name) -> Option<u32>;
     fn proof_parent(&self, n: Name) -> Option<(Name, usize)> {
@@ -1197,9 +1195,6 @@ impl Core for Meta {
     }
     fn const_index(&self, n: Name) -> Option<usize> {
         Meta::const_index(self, n)
-    }
-    fn is_free(&self, n: Name) -> bool {
-        Meta::is_free(self, n)
     }
     fn branch_installation(&self, n: Name) -> Option<u32> {
         Meta::branch_installation(self, n)

@@ -10835,11 +10835,6 @@ impl<C: Core> Elab<C> {
         limit: crate::kernel::worker::CheckLimit, replacement: Option<crate::env::Const>,
     ) -> R<()> {
         let name = c.name;
-        // The kernel's `alreadyDeclared`: a constant of the name this module sees, as the caller's environment has
-        // the module's constants.
-        if self.m.sees_name_in_view(name) {
-            return err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(name)));
-        }
         match replacement {
             Some(axiom) => self.install_const_held_with_limit(c, export, limit, axiom)?,
             None => self.install_const_with_limit(c, export, limit)?,

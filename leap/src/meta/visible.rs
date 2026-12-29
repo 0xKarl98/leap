@@ -465,7 +465,7 @@ impl Meta {
         }
         // Another constant of the name is one that this module doesn't see, or one of an environment that the Lean code the engine works for
         // went back from: Lean allows both, and those that see it still have it.
-        assert!(self.is_free(c.name), "{} is already declared", self.st.names.display(c.name));
+        assert!(!self.sees_name_in_view(c.name), "{} is already declared", self.st.names.display(c.name));
         let i = self.env.push_with_proof(c.clone(), proof);
         if self.environment_limit != usize::MAX { self.environment_limit = self.env.len(); }
         if let Some(modules) = &mut self.modules {
@@ -487,7 +487,7 @@ impl Meta {
     /// terms or constant record.
     pub(crate) fn add_lazy_const(&mut self, name: Name, source: (u32, u32), lparams: u32, export: Exported) {
         self.environment_generation += 1;
-        assert!(self.is_free(name), "{} is already declared", self.st.names.display(name));
+        assert!(!self.sees_name_in_view(name), "{} is already declared", self.st.names.display(name));
         let i = self.env.push_lazy(name, source, lparams);
         if self.environment_limit != usize::MAX { self.environment_limit = self.env.len(); }
         if let Some(modules) = &mut self.modules {
@@ -1084,12 +1084,10 @@ impl Meta {
     /// of an environment that the Lean code the engine works for went back from.
     #[inline]
     pub fn const_index(&self, n: Name) -> Option<usize> {
-        if self.branch_hides(n) { return self.branch_installation(n).map(|i| i as usize); }
-        self.env.unseen_index_of(n).filter(|&i| self.sees_const(i))
-    }
-    /// Whether a constant `n` can be added: the environment has none, or it left the one that the constant index has.
-    pub fn is_free(&self, n: Name) -> bool {
-        self.branch_hides(n) || self.const_index(n).is_none()
+        match self.branch_view.get(&n) {
+            Some(&selected) if self.branch_viewing => selected.map(|i| i as usize),
+            _ => self.env.unseen_index_of(n).filter(|&i| self.sees_const(i)),
+        }
     }
     /// Whether a constant named `n` is in the current module's import closure or the module itself.
     pub fn sees_name(&self, n: Name) -> bool {
@@ -1512,6 +1510,25 @@ pub(crate) fn alpha_eq(st: &crate::env::Store, a: Expr, b: Expr, seen: &mut rust
 mod tests {
     use super::*;
     use crate::env::{Env, Hints, Store};
+
+    /// Of two installations of a name, a saved environment has the earlier one, the later one or neither, and none can be declared again
+    /// where it has one.
+    #[test]
+    fn a_name_is_looked_up_in_the_selected_environment() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let name = m.st.names.of("twice");
+        let ty = m.st.prop();
+        let add = |m: &mut Meta| m.env.push(Const { name, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
+        let (first, second) = (add(&mut m), add(&mut m));
+        assert_eq!(m.env.copies(name), Some(&[first as u32, second as u32][..]));
+        for selected in [None, Some(first), Some(second)] {
+            let view = [(name, selected.map(|i| i as u32))].into_iter().collect();
+            let outer = m.replace_branch_view(std::sync::Arc::new(view));
+            assert_eq!((m.const_index(name), m.sees_name_in_view(name), m.branch_hides(name)), (selected, selected.is_some(), true));
+            m.leave_branch_view(outer);
+        }
+        assert_eq!((m.const_index(name), m.branch_hides(name)), (Some(second), false));
+    }
 
     #[test]
     fn final_constant_supersedes_recursive_axiom_and_rolls_back() {

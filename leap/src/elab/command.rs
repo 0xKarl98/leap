@@ -2911,9 +2911,9 @@ impl<C: Core> Elab<C> {
     pub(super) fn install_const_with_limit(
         &mut self, c: crate::env::Const, exported: crate::modules::Exported, limits: crate::kernel::worker::CheckLimit,
     ) -> R<()> {
+        self.ensure_free(c.name)?;
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
-        self.ensure_free(c.name)?;
         // A deferred kernel check belongs to this declaration's scope, even after a
         // local option has expired or a branch has restored another installation.
         let name = c.name;
@@ -2924,7 +2924,7 @@ impl<C: Core> Elab<C> {
 
     /// The kernel's error when the environment has a constant `n` already.
     fn ensure_free(&self, n: Name) -> R<()> {
-        if self.m.is_free(n) { return Ok(()); }
+        if !self.m.sees_name_in_view(n) { return Ok(()); }
         err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(n)))
     }
 
@@ -2932,9 +2932,9 @@ impl<C: Core> Elab<C> {
         &mut self, c: crate::env::Const, exported: crate::modules::Exported,
         limits: crate::kernel::worker::CheckLimit, replacement: crate::env::Const,
     ) -> R<()> {
+        self.ensure_free(c.name)?;
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
-        self.ensure_free(c.name)?;
         let name = c.name;
         self.m.add_const_held(c, exported, replacement);
         self.m.limit_pending_declarations(&[name], limits.heartbeats, limits.max_rec_depth);

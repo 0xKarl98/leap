@@ -2826,12 +2826,9 @@ impl Meta {
     pub fn resume_branch_view(&mut self, viewing: bool) {
         self.branch_viewing = viewing;
     }
-    /// `sees_name` in the view of the Lean code the engine works for (`branch_view`).
+    /// Whether the current environment has a constant `n` ([`Meta::const_index`]), so that no other can be declared.
     pub fn sees_name_in_view(&self, n: Name) -> bool {
-        match self.branch_view.get(&n) {
-            Some(seen) if self.branch_viewing => seen.is_some(),
-            _ => self.sees_name(n),
-        }
+        self.const_index(n).is_some()
     }
     /// Work for Lean code with view `view` from now on; the view before. What the engine found and cached under
     /// another view is stale.
