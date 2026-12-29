@@ -2469,6 +2469,7 @@ mod tests {
             native: None,
         };
         let plan = Plan {
+            package_of: Default::default(),
             root: Some("app".into()),
             targets: Vec::new(),
             modules: vec![
@@ -2565,6 +2566,7 @@ mod tests {
                 }),
             };
             let plan = Plan {
+                package_of: Default::default(),
                 root: Some("app".into()),
                 targets: Vec::new(),
                 modules: vec![crate::build::plan::Module {
