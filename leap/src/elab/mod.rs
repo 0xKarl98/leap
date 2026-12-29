@@ -2732,6 +2732,11 @@ impl<C: Core> Elab<C> {
                 if !r.as_ref().is_err_and(Ex::is_unsupported_syntax) {
                     break;
                 }
+                // Lean restores the state without the info trees, so the node that the exception left stays.
+                if self.info.enabled && !self.in_pattern {
+                    let info = self.mk_partial_term_info(info_tree::Elaborator::Decl(decl), stx, expected, None);
+                    self.push_info_leaf(info);
+                }
             }
             if let Some(builtin) = elabs.and_then(|e| e.builtin) {
                 elaborator = info_tree::Elaborator::Decl(builtin);
