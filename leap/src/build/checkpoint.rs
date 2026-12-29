@@ -5635,7 +5635,9 @@ fn inputs_changed(
     // Another earlier artifact of some module than the importers before it had: its own alone.
     let mut own = SameForKernel::default();
     if let Err(why) = compare_below(artifacts, k, &imports, &mut own, &mut compare) { return Some(why); }
-    if over(&own).as_ref() == Ok(&imports) { None } else { Some("other imports") }
+    if over(&own).as_ref() != Ok(&imports) { return Some("other imports"); }
+    same.extend(own);
+    None
 }
 
 /// Compare the modules below module `k`, which was built over `imports`, that have another artifact now, but for those that `same` has with the
