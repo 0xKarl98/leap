@@ -35,6 +35,7 @@ mod units;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    leap_sys::process::raise_open_file_limit();
     cli::configure_release_env();
     kernel::configure_rules();
     // The kernel's worker reports to the process that started it.
