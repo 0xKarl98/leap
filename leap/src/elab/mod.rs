@@ -2703,28 +2703,60 @@ impl<C: Core> Elab<C> {
         // `elabUsingElabFnsAux`: a postponed term is the info node's result, its hole.
         // `Syntax.getKind`: an identifier's is `ident`.
         let kind = if stx.is_ident() { self.m.st().names.of("ident") } else { stx.kind() };
+        // `elabFn.value stx expectedType?` under the handlers of `elabUsingElabFnsAux`'s inner `try`.
+        let run = |me: &mut Self, r: R<Expr>| match (r, &s) {
+            (Err(ex), Some(s)) if ex.is_postpone() && me.may_postpone => {
+                me.restore_elab(s);
+                me.postpone_elab(stx, expected)
+            }
+            (r, _) => me.recover_elab_fn(r, expected),
+        };
         let mut elaborator = info_tree::Elaborator::TermKind(kind);
-        if self.info.enabled {
-            if kind == self.k.match_ && !self.is_syntax_match(stx) {
-                // `match` has two elaborators. The first, for quotations (`elabMatchSyntax`), leaves this one to the second.
-                if !self.in_pattern {
-                    let info = self.mk_partial_term_info(elaborator, stx, expected, None);
-                    self.push_info_leaf(info);
+        let mut r = Err(Ex::unsupported_syntax());
+        // Lean expands parentheses and an ascription that is a `·` function before it tries an elaborator.
+        let is_macro = kind == self.k.paren || kind == self.k.type_ascription && self.has_cdot(&stx.arg(1), self.hygiene_info_of(&stx.arg(0)));
+        if !is_macro {
+            // The kind's added elaborators first: each has its info node, a partial one when it declines.
+            let elabs = match self.added_term_elabs(stx) {
+                Ok(elabs) => elabs,
+                Err(ex) => {
+                    self.depth -= 1;
+                    return self.recover_elab_fn(Err(ex), expected);
                 }
-                elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.elabMatch"));
-            } else if kind == self.k.type_ascription && self.has_cdot(&stx.arg(1), self.hygiene_info_of(&stx.arg(0))) {
-                elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.expandTypeAscription"));
+            };
+            for (f, decl) in elabs.iter().flat_map(|e| e.added.iter().copied()) {
+                r = self.with_term_info_context(info_tree::Elaborator::Decl(decl), stx, expected, |me| {
+                    let result = me.lean_meta_term_with(stx, expected, f);
+                    run(me, result)
+                });
+                if !r.as_ref().is_err_and(Ex::is_unsupported_syntax) {
+                    break;
+                }
+            }
+            if let Some(builtin) = elabs.and_then(|e| e.builtin) {
+                elaborator = info_tree::Elaborator::Decl(builtin);
             }
         }
-        let r = self.with_term_info_context(elaborator, stx, expected, |me| {
-            match (me.elab_dispatch(stx, expected), &s) {
-                (Err(ex), Some(s)) if ex.is_postpone() && me.may_postpone => {
-                    me.restore_elab(s);
-                    me.postpone_elab(stx, expected)
+        // The builtin (the native one) after.
+        if r.as_ref().is_err_and(Ex::is_unsupported_syntax) {
+            if self.info.enabled {
+                if kind == self.k.match_ && !self.is_syntax_match(stx) {
+                    // `match` has two builtin elaborators. The first, for quotations, leaves this one to the second.
+                    if !self.in_pattern {
+                        let first = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.Quotation.elabMatchSyntax"));
+                        let info = self.mk_partial_term_info(first, stx, expected, None);
+                        self.push_info_leaf(info);
+                    }
+                    elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.elabMatch"));
+                } else if kind == self.k.type_ascription && is_macro {
+                    elaborator = info_tree::Elaborator::Decl(self.m.n("Lean.Elab.Term.expandTypeAscription"));
                 }
-                (r, _) => me.recover_elab_fn(r, expected),
             }
-        });
+            r = self.with_term_info_context(elaborator, stx, expected, |me| {
+                let result = me.elab_dispatch(stx, expected);
+                run(me, result)
+            });
+        }
         let r = match r {
             Err(ex) if ex.is_unsupported_syntax() => self.elab_term_without_builtin(stx, expected, s.as_ref(), catch_postpone, implicit_lambda),
             r => r,

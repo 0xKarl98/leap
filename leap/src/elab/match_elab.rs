@@ -308,7 +308,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `elabNoMatch`: `nomatch d₁, …, dₙ`, the match of the discriminants without alternatives, the
     /// non-atomic ones bound first by `let_mvar%`.
     pub(super) fn elab_no_match(&mut self, stx: &Syntax, expected: Option<Expr>) -> R<Expr> {
-        let discrs: Vec<Syntax> = stx.arg(1).args().iter().filter(|d| d.atom_val() != Some(",")).cloned().collect();
+        let discrs: Vec<Syntax> = stx.arg(1).args().iter().step_by(2).cloned().collect();
         if discrs.iter().all(|d| self.is_atomic_discr(d)) {
             let expected = self.wait_expected_type(expected)?;
             // Wait for the discriminants' types.
@@ -368,7 +368,7 @@ impl<C: Core> Elab<C> {
             lifted.push(replace(d, Syntax::node(self.k.synthetic_hole, vec![atom("?"), x.clone()]).quoted_at(info)));
             lets.push((x, t));
         }
-        let mut body = stx.set_arg(at, Syntax::sep(self.k.null, lifted, atom(",")));
+        let mut body = stx.set_arg(at, Syntax::sep(self.k.null, lifted, atom(", ")));
         for (x, t) in lets.into_iter().rev() {
             body = Syntax::node(self.k.let_mvar, vec![atom("let_mvar%"), atom("?"), x, atom(":="), t, atom(";"), body]).quoted_at(info);
         }

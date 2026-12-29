@@ -1,5 +1,5 @@
 import Lean
-open Lean Elab Command
+open Lean Elab Command Term
 
 /-- `text` without the numbers of metavariables, which depend on how many an implementation makes. -/
 def withoutNumbers (text : String) : String := Id.run do
@@ -37,6 +37,21 @@ def bar : Bar := { a := 1 }
 #trees_in example (x : Nat) (h : x + 1 = 0) : Nat := nomatch h, (x + 1)
 #trees_in example : (Nat → Nat) × Nat := ((· + 1), (2))
 #trees_in example := (· + 1 : Nat → Nat)
+
+-- Elaborators that a file declares come before Lean's own, each with its node; the last one that is tried elaborates the term.
+namespace Succeeds
+@[scoped term_elab Lean.Parser.Term.«match»] def forMatch : TermElab := fun _ _ => pure (mkNatLit 42)
+#trees_in example (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
+end Succeeds
+namespace Declines
+@[scoped term_elab Lean.Parser.Term.«match»] def forMatch : TermElab := fun _ _ => throwUnsupportedSyntax
+@[scoped term_elab Lean.Parser.Term.typeAscription] def forAscription : TermElab := fun _ _ => throwUnsupportedSyntax
+@[scoped term_elab Lean.Parser.Term.nomatch] def forNomatch : TermElab := fun _ _ => throwUnsupportedSyntax
+#trees_in example (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
+#trees_in example (n : Nat) : Nat := (n : Nat)
+#trees_in example := (· + 1 : Nat → Nat)
+#trees_in example (n : Nat) (h : n + 1 = 0) : Nat := nomatch (n + 1), h
+end Declines
 
 -- The type of each term of a declaration, as a linter sees it once the declaration is over.
 run_cmd addLinter { name := `types, run := fun stx => do

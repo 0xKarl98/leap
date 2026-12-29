@@ -35,12 +35,13 @@ impl<C: Core> Elab<C> {
     /// applications it makes (`Syntax.mkApp`) have none, and the syntax of `stx` it returns or splices in keeps its own.
     pub(super) fn collect_pattern(&mut self, stx: &Syntax, vars: &mut Vec<Syntax>) -> R<Syntax> {
         self.with_ref(stx, |me| {
-            me.fresh_macro_scope();
-            me.collect_pattern_at(stx, vars)
+            let scope = me.fresh_macro_scope();
+            me.collect_pattern_at(stx, vars, scope)
         })
     }
 
-    fn collect_pattern_at(&mut self, stx: &Syntax, vars: &mut Vec<Syntax>) -> R<Syntax> {
+    /// `collect` with the macro scope `scope` of its `withFreshMacroScope`.
+    fn collect_pattern_at(&mut self, stx: &Syntax, vars: &mut Vec<Syntax>, scope: u64) -> R<Syntax> {
         let k = stx.kind();
         let kk = &self.k;
         if stx.is_ident() {
@@ -83,11 +84,15 @@ impl<C: Core> Elab<C> {
             let id = stx.arg(0);
             self.pattern_process_var(&id, vars)?;
             // Without a name, the quotation `(h)`: a hygienic `h`.
-            let h = if stx.arg(2).nargs() == 0 { Syntax::ident(self.macro_scoped("h")).quoted_at(info) } else { stx.arg(2).arg(0) };
+            let scoped = |me: &mut Self, n: &str| {
+                let n = me.m.n(n);
+                me.add_scope(n, scope)
+            };
+            let h = if stx.arg(2).nargs() == 0 { Syntax::ident(scoped(self, "h")).quoted_at(info) } else { stx.arg(2).arg(0) };
             let p = self.collect_pattern(&stx.arg(3), vars)?;
             self.pattern_process_var(&h, vars)?;
             let pre = vec![crate::syntax::Pre::Decl(self.m.n("namedPattern"), Vec::new())];
-            let f = Syntax::with_info(crate::syntax::Node::Ident(self.macro_scoped("_root_.namedPattern"), crate::syntax::IdentMeta::from_pre(pre)), info);
+            let f = Syntax::with_info(crate::syntax::Node::Ident(scoped(self, "_root_.namedPattern"), crate::syntax::IdentMeta::from_pre(pre)), info);
             let args = Syntax::node(self.k.null, vec![id, p, h]).quoted_at(info);
             return Ok(Syntax::node(self.k.app, vec![f, args]).quoted_at(info));
         }
