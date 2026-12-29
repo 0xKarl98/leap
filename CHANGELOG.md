@@ -14,6 +14,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
+- Under a memory limit, as in a container, on CI or in a systemd slice, `leap build` uses as many lanes as fit. Before, it counted file cache that the system can take back as used memory, and could build one module at a time to the end (#1500).
 
 ## 4.37-0.18, 4.36-0.18
 
