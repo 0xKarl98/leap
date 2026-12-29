@@ -712,10 +712,10 @@ defaultTargets = ["warn_exe"]
 [[lean_exe]]
 name = "warn_exe"
 root = "Main"
-moreLeancArgs = ["-Wleap-test-unknown-warning", "-fbracket-depth=512", "-O1", "-g"]
+moreLeancArgs = ["-Wleap-test-unknown-warning", "-fbracket-depth=512", "-O1", "-g", "-DLEAP_SHIM_BIAS=7"]
 TOML
   cat >Main.lean <<'LEAN'
-@[extern c inline "((#1 << 2) ^ (#2 + 7))"]
+@[extern c inline "((#1 << 2) ^ (#2 + LEAP_SHIM_BIAS))"]
 opaque mixBits (a b : UInt64) : UInt64
 
 @[extern c inline "(lean_is_scalar(#1) ? 1 : 0)"]
@@ -736,8 +736,62 @@ LEAN
     if launcher; then echo 'expected native code under LEAN_CC' >&2; exit 1; fi
     test "$("$file")" = "warn-ok 34 1 0"
     test ! -e .lake/leap/executables/sources
+    # Exercise `-O0`, `-Os`, and arch flags on Linux direct LLVM.
+    if [ "$(uname -m)" = x86_64 ]; then
+      arch_flag='"-march=x86-64"'
+    else
+      arch_flag='"-mcpu=generic"'
+    fi
+    sed -i "s/\"-O1\", \"-g\"/\"-Os\", $arch_flag/" lakefile.toml
+    build warn_exe
+    if launcher; then echo 'expected native code for -Os' >&2; exit 1; fi
+    test "$("$file")" = "warn-ok 34 1 0"
+    test ! -e .lake/leap/executables/sources
+    sed -i 's/"-Os"/"-O0"/' lakefile.toml
+    build warn_exe
+    if launcher; then echo 'expected native code for -O0' >&2; exit 1; fi
+    test "$("$file")" = "warn-ok 34 1 0"
+    test ! -e .lake/leap/executables/sources
   else
     grep -F 'Wleap-test-unknown-warning' warn.log
+  fi
+)
+
+# `extern_lib` (`buildStaticLib`) builds and links cleanly on Linux without emitting Lean C.
+mkdir "$work/extern_lib_test"
+cp lean-toolchain "$work/extern_lib_test/"
+(
+  cd "$work/extern_lib_test"
+  cat >lakefile.lean <<'LEAN'
+import Lake
+open Lake DSL
+
+package extern_lib_test
+
+target ext_o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "ext.o"
+  let srcJob ← inputTextFile <| pkg.dir / "ext.c"
+  buildO oFile srcJob #["-O2"]
+
+extern_lib libext pkg := do
+  let name := nameToStaticLib "ext"
+  let oJob ← ext_o.fetch
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
+lean_exe ext_exe where
+  root := `Main
+LEAN
+  echo 'unsigned long long ext_triple(unsigned long long x) { return x * 3 + 1; }' > ext.c
+  cat >Main.lean <<'LEAN'
+@[extern "ext_triple"] opaque extTriple (x : UInt64) : UInt64
+def main : IO Unit := IO.println (extTriple 14)
+LEAN
+  build ext_exe
+  file=.lake/build/bin/ext_exe
+  if launcher; then echo 'expected native code for extern_lib exe' >&2; exit 1; fi
+  test "$("$file")" = 43
+  if [ "$(uname -s)" = Linux ]; then
+    test ! -e .lake/leap/executables/sources
   fi
 )
 

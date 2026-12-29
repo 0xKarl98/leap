@@ -809,7 +809,7 @@ private structure ExecutableBuild where
   dir : System.FilePath
   sources : Array (String × System.FilePath) := #[]
   objects : Array (String × System.FilePath) := #[]
-  extraObjects : Array System.FilePath := #[]
+  extraObjects : Array (String × System.FilePath) := #[]
   checked : Array String
   jobs : Nat
   checkOnly : Bool
@@ -876,8 +876,13 @@ private def buildExecutable (kit : System.FilePath) (cfg : ExecutableBuild)
     let infoJob ← exe.root.linkInfoNoExport.fetch
     infoJob.mapM fun info => do
       let args := exe.exeOnlyLinkArgs ++ info.args
-      let objs := info.objs ++ cfg.extraObjects
-      let skip ← uncheckedObjs.get
+      let checked := Std.HashSet.ofArray cfg.checked
+      let extraPaths := cfg.extraObjects.map (·.2)
+      let objs := info.objs ++ extraPaths
+      let mut skip ← uncheckedObjs.get
+      for (modName, extra) in cfg.extraObjects do
+        unless checked.contains modName do
+          skip := skip.insert extra
       let checkedObjs := objs.filter (!skip.contains ·)
       let inputs := cfg.dir / "inputs.json"
       let libs ← mkLinkOrder info.libs
@@ -890,7 +895,7 @@ private def buildExecutable (kit : System.FilePath) (cfg : ExecutableBuild)
         if cfg.checkOnly then error "native inputs refused"
         return Json.mkObj [("reason", toJson result.stdout.trimAscii.toString)]
       -- Trace extra shim objects and raw object arguments so replacing any invalidates the exe.
-      for extra in cfg.extraObjects do
+      for extra in extraPaths do
         addTrace (← computeTrace extra)
       for arg in args do
         let path := System.FilePath.mk arg

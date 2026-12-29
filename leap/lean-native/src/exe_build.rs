@@ -67,6 +67,8 @@ pub fn exe_compiler_id() -> [u8; 32] {
 /// Machine-code compilation flags mapped from Lake `moreLeancArgs` / `weakLeancArgs` onto
 /// bundled `opt` and `llc`. Non-machine-code C flags (such as `-fbracket-depth=...`,
 /// `-mstackrealign`, `-DNDEBUG`, `-W...`) are ignored without blocking direct LLVM.
+/// Preprocessor flags (`-I`, `-D`, `-U`, `-isystem`, `-include`) are forwarded to `clang`
+/// when compiling companion `@[extern c inline]` shims.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExeCompileFlags {
     pub opt_level: Option<String>,
@@ -74,13 +76,15 @@ pub struct ExeCompileFlags {
     pub mattrs: Vec<String>,
     pub debug: bool,
     pub frame_pointer: bool,
+    pub c_shim_args: Vec<String>,
 }
 
 impl ExeCompileFlags {
     /// Parse machine-code flags from Lake `weakLeancArgs` followed by `leancArgs` (later flags win).
     pub fn from_leanc_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Self {
         let mut out = Self::default();
-        for arg in args {
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
             match arg {
                 "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" => {
                     out.opt_level = Some(arg.to_owned());
@@ -90,7 +94,20 @@ impl ExeCompileFlags {
                 "-g0" => out.debug = false,
                 "-fno-omit-frame-pointer" => out.frame_pointer = true,
                 "-fomit-frame-pointer" => out.frame_pointer = false,
+                "-I" | "-D" | "-U" | "-isystem" | "-include" => {
+                    if let Some(val) = iter.next() {
+                        out.c_shim_args.push(arg.to_owned());
+                        out.c_shim_args.push(val.to_owned());
+                    }
+                }
                 _ if arg.starts_with("-gdwarf-") => out.debug = true,
+                _ if (arg.starts_with("-I")
+                    || arg.starts_with("-D")
+                    || arg.starts_with("-U"))
+                    && arg.len() > 2 =>
+                {
+                    out.c_shim_args.push(arg.to_owned());
+                }
                 _ => {
                     if cfg!(target_arch = "x86_64") {
                         if let Some(arch) = arg.strip_prefix("-march=")
@@ -135,15 +152,60 @@ impl ExeCompileFlags {
             h.update(&(a.len() as u64).to_le_bytes()).update(a.as_bytes());
         }
         h.update(&[u8::from(self.debug), u8::from(self.frame_pointer)]);
+        h.update(&(self.c_shim_args.len() as u64).to_le_bytes());
+        for a in &self.c_shim_args {
+            h.update(&(a.len() as u64).to_le_bytes()).update(a.as_bytes());
+        }
+    }
+
+    fn size_opt_attr(&self) -> Option<&'static str> {
+        match self.opt_level.as_deref() {
+            Some("-Os") => Some("optsize"),
+            Some("-Oz") => Some("minsize optsize"),
+            _ => None,
+        }
+    }
+
+    /// Codegen and preprocessor flags to pass to `clang` when compiling `@[extern c inline]` shims.
+    pub fn shim_clang_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        args.push(self.opt_level.clone().unwrap_or_else(|| "-O3".to_owned()));
+        if self.debug {
+            args.push("-g".to_owned());
+        }
+        if self.frame_pointer {
+            args.push("-fno-omit-frame-pointer".to_owned());
+        }
+        if let Some(cpu) = &self.mcpu {
+            if cfg!(target_arch = "x86_64") {
+                args.push(format!("-march={cpu}"));
+            } else if cfg!(target_arch = "aarch64") {
+                args.push(format!("-mcpu={cpu}"));
+            }
+        }
+        for attr in &self.mattrs {
+            if let Some(feat) = attr.strip_prefix('+') {
+                args.push(format!("-m{feat}"));
+            } else if let Some(feat) = attr.strip_prefix('-') {
+                args.push(format!("-mno-{feat}"));
+            }
+        }
+        args.extend(self.c_shim_args.iter().cloned());
+        args
     }
 
     fn opt_args(&self) -> Vec<String> {
         let mut args: Vec<String> = EXE_OPT.iter().map(|s| (*s).to_owned()).collect();
         if let Some(opt) = &self.opt_level {
+            // LLVM `opt` dropped `-Os`/`-Oz` in favor of `-O2` + `optsize`/`minsize` function attributes.
+            let opt_flag = match opt.as_str() {
+                "-Os" | "-Oz" => "-O2",
+                other => other,
+            };
             if let Some(slot) = args.iter_mut().find(|a| a.starts_with("-O")) {
-                *slot = opt.clone();
+                *slot = opt_flag.to_owned();
             } else {
-                args.push(opt.clone());
+                args.push(opt_flag.to_owned());
             }
         }
         if let Some(cpu) = &self.mcpu {
@@ -309,6 +371,30 @@ pub fn compile_exe_modules(
     ))
 }
 
+/// Attach `optsize` or `minsize optsize` function attributes to every `define` line for `-Os`/`-Oz`.
+fn apply_size_opt_attrs(ll_src: &str, attr: &str) -> String {
+    let mut out = String::with_capacity(ll_src.len() + 1024);
+    for line in ll_src.lines() {
+        if line.starts_with("define ") && line.ends_with(" {") {
+            if let Some(pos) = line.rfind(" !dbg ") {
+                out.push_str(&line[..pos]);
+                out.push(' ');
+                out.push_str(attr);
+                out.push_str(&line[pos..]);
+            } else {
+                out.push_str(&line[..line.len() - 2]);
+                out.push(' ');
+                out.push_str(attr);
+                out.push_str(" {");
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Compile in-memory LLVM IR text directly to a relocatable object file `obj` via bundled `opt`/`llc`,
 /// writing atomically through a temporary file next to `obj`.
 pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
@@ -317,7 +403,12 @@ pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path, flags: &ExeCompileFlags) 
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let ll = obj.with_extension(format!("ll.tmp.{}", leap_sys::fs::unique_name()));
-    std::fs::write(&ll, ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
+    if let Some(attr) = flags.size_opt_attr() {
+        let patched = apply_size_opt_attrs(ll_src, attr);
+        std::fs::write(&ll, &patched).map_err(|e| format!("{}: {e}", ll.display()))?;
+    } else {
+        std::fs::write(&ll, ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
+    }
     compile_ll_to_o(&bin, &ll, obj, flags)
 }
 
@@ -531,11 +622,26 @@ mod tests {
         assert!(f.llc_args().iter().any(|a| a == "-O1"));
         assert!(f.llc_args().iter().any(|a| a == "-frame-pointer=all"));
 
-        let f_os = ExeCompileFlags::from_leanc_args(["-Os", "-g", "-g0"]);
+        let f_os = ExeCompileFlags::from_leanc_args(["-Os", "-g", "-g0", "-DFOO=1", "-I", "/tmp/inc"]);
         assert_eq!(f_os.opt_level.as_deref(), Some("-Os"));
         assert!(!f_os.debug);
-        assert!(f_os.opt_args().iter().any(|a| a == "-Os"));
+        assert_eq!(f_os.size_opt_attr(), Some("optsize"));
+        assert!(f_os.opt_args().iter().any(|a| a == "-O2"));
         assert!(f_os.llc_args().iter().any(|a| a == "-O2"));
+        assert_eq!(f_os.c_shim_args, vec!["-DFOO=1", "-I", "/tmp/inc"]);
+        assert!(f_os.shim_clang_args().iter().any(|a| a == "-Os"));
+        assert!(f_os.shim_clang_args().iter().any(|a| a == "-DFOO=1"));
+
+        let f_oz = ExeCompileFlags::from_leanc_args(["-Oz"]);
+        assert_eq!(f_oz.size_opt_attr(), Some("minsize optsize"));
+        let patched = apply_size_opt_attrs(
+            "define dso_local i32 @f(i32 %x) nounwind !dbg !6 {\n  ret i32 %x\n}\n",
+            "optsize",
+        );
+        assert!(
+            patched.contains("define dso_local i32 @f(i32 %x) nounwind optsize !dbg !6 {"),
+            "{patched}"
+        );
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -545,5 +651,26 @@ mod tests {
             assert!(f_arch.opt_args().iter().any(|a| a == "-mcpu=x86-64-v3"));
             assert!(f_arch.llc_args().iter().any(|a| a == "-mattr=+avx2,-fma"));
         }
+    }
+
+    #[test]
+    fn compile_ll_str_to_obj_handles_opt_levels_and_size_attrs() {
+        let dir = std::env::temp_dir().join(format!("leap-opt-flags-{}", leap_sys::fs::unique_name()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = "define dso_local i32 @f(i32 %x) nounwind {\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
+        for args in [
+            vec!["-O0"],
+            vec!["-O1"],
+            vec!["-O2"],
+            vec!["-O3"],
+            vec!["-Os"],
+            vec!["-Oz"],
+        ] {
+            let flags = ExeCompileFlags::from_leanc_args(args.iter().copied());
+            let obj = dir.join(format!("out{}.o", args[0]));
+            compile_ll_str_to_obj(ll, &obj, &flags).unwrap_or_else(|e| panic!("failed {:?}: {e}", args));
+            assert!(obj.is_file());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1949,12 +1949,12 @@ impl Programs {
                                 let shim_cc = kit.join("bin/clang");
                                 let out = Command::new(&shim_cc)
                                     .arg("-c")
-                                    .arg("-O3")
                                     .arg("-DNDEBUG")
                                     .arg("-fPIC")
                                     .arg("-Wno-unused-parameter")
                                     .arg("-I")
                                     .arg(kit.join("include"))
+                                    .args(t.flags.shim_clang_args())
                                     .arg("-o")
                                     .arg(&shim_tmp)
                                     .arg(&shim_c)
@@ -2063,10 +2063,10 @@ impl Programs {
 
         if needs_lake {
             let req_objects: Vec<(&str, &Path)> = tasks.iter().map(|t| (t.name, t.o_path.as_path())).collect();
-            let extra_objects: Vec<&Path> = tasks
+            let extra_objects: Vec<(&str, &Path)> = tasks
                 .iter()
                 .filter(|t| t.has_shim)
-                .map(|t| t.shim_path.as_path())
+                .map(|t| (t.name, t.shim_path.as_path()))
                 .collect();
             let req_checked: Vec<&str> = tasks
                 .iter()
