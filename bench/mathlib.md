@@ -20,6 +20,8 @@ leap was measured on 2026-12-28 and the new project, both by leap and by stock, 
 | Mathlib from source, as a project's dependency | 2.45 GiB | 1.89 GiB | 1.30× |
 | New project importing Mathlib, cache download + build | 0.54 GiB | 0.61 GiB | 0.88× |
 
+Stock's peak memory for Mathlib as the workspace is one build's, and it varies: another build with the same Lean, Mathlib and machine peaked at 2.80 GiB, 1.50× leap's.
+
 ## 16 cores
 
 | Time | Stock Lean | leap | Ratio |
