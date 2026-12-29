@@ -568,6 +568,7 @@ fn build_with(
     let workspace = std::env::current_dir().unwrap_or_default();
     let set_hashes: Vec<crate::artifact::Hash> = set.modules.iter().map(|m| m.hash).collect();
     let set_stand_ins: Vec<bool> = set.modules.iter().map(|m| m.header.origin == crate::artifact::Origin::StandIn).collect();
+    let set_toolchain = set.toolchain_len();
     let mut set_digests = super::interface::dep_set_digests(&set);
     // The toolchain's set the build lies over, which its artifacts and cache keys name, whatever of the rest the
     // dependency set holds.
@@ -662,7 +663,7 @@ fn build_with(
             base,
             set_hashes: &set_hashes,
             set_stand_ins: &set_stand_ins,
-            set_toolchain: set.toolchain_len(),
+            set_toolchain,
             set_digests: &set_digests,
             settings: &settings,
             native_keys: &native_keys,
@@ -1318,7 +1319,7 @@ fn build_with(
                 cache_source: cache_source.to_path_buf(),
                 dep_end: layout.dep_end,
             });
-        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, set_stand_ins: &set_stand_ins, set_toolchain: set.toolchain_len(), set_digests: &set_digests, settings: &settings, native_keys: &native_keys, leap_only, preferred_stand_ins: &preferred_stand_ins });
+        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, set_stand_ins: &set_stand_ins, set_toolchain, set_digests: &set_digests, settings: &settings, native_keys: &native_keys, leap_only, preferred_stand_ins: &preferred_stand_ins });
         let ws_kernel_source = (defer_kernel_init
             && matches!(inputs, super::Inputs::Plan { .. })
             && !toolchain

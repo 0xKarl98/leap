@@ -3248,36 +3248,11 @@ impl<'a> Zygote<'a> {
     /// imports others, and the forms in which it exports its declarations ([`import_changed_for_kernel`]). `k` is an
     /// interface hit: its source, its settings and the interfaces of its imports are those it was built with.
     fn kernel_inputs_changed(&mut self, k: usize, old: &Artifact) -> Option<&'static str> {
-        const OTHER: Option<&str> = Some("other imports");
-        let artifacts = &self.cx.artifacts;
-        let imports = old.imports().unwrap_or_else(|e| panic!("{}: {e}", self.layout.names[k]));
-        if old.header.direct != artifacts.header(k, old.header.origin).direct { return OTHER; }
         let cache = self.cache.as_ref().expect("the user's cache the module came from").cache.store();
+        let artifacts = &self.cx.artifacts;
         let stores = [artifacts.dir.as_path(), cache];
-        // The modules below `k` that have another artifact now, with the one that `old` was built over: those that are direct imports, then those
-        // of the ones found, which are each compared once in a build.
-        let mut was: FxHashMap<usize, (crate::artifact::Hash, bool)> = Default::default();
-        let mut below: Vec<(usize, std::rc::Rc<[crate::artifact::Import]>)> = vec![(k, imports.direct().into())];
-        while let Some((m, had)) = below.pop() {
-            let has = artifacts.direct_outside_toolchain(m);
-            if has.len() != had.len() { return OTHER; }
-            for (j, import) in has.into_iter().zip(had.iter()) {
-                let (hash, stand_in) = artifacts.present(j).unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", artifacts.name(m), artifacts.name(j)));
-                if artifacts.name(j) != import.module || stand_in != import.stand_in { return OTHER; }
-                if hash == import.hash { continue; }
-                match was.insert(j, (import.hash, stand_in)) {
-                    None => {}
-                    Some((earlier, _)) if earlier == import.hash => continue,
-                    Some(_) => return OTHER,
-                }
-                match self.compared_imports.entry((import.hash, hash)).or_insert_with(|| import_changed_for_kernel(&stores, &import.hash, &hash)) {
-                    Ok(direct) => below.push((j, direct.clone())),
-                    Err(why) => return Some(*why),
-                }
-            }
-        }
-        // `old` was built over exactly these and the present artifacts of the others: no module that changed was missed.
-        if artifacts.imports_over(k, |j| was.get(&j).copied().or_else(|| artifacts.present(j))).as_ref() == Ok(&imports) { None } else { OTHER }
+        let compared = &mut self.compared_imports;
+        inputs_changed(artifacts, k, old, |was, is| compared.entry((*was, *is)).or_insert_with(|| import_changed_for_kernel(&stores, was, is)).clone())
     }
 
     /// Bring the manifest of module `k`, an interface hit whose imports have other artifacts now, up to date without
@@ -5635,6 +5610,41 @@ impl<'a> Zygote<'a> {
     }
 }
 
+/// [`Zygote::kernel_inputs_changed`] of module `k`, whose artifact `old` was, where `compare` is [`import_changed_for_kernel`] of an import's
+/// earlier artifact and its present one.
+fn inputs_changed(
+    artifacts: &super::artifacts::Artifacts, k: usize, old: &Artifact,
+    mut compare: impl FnMut(&crate::artifact::Hash, &crate::artifact::Hash) -> Result<std::rc::Rc<[crate::artifact::Import]>, &'static str>,
+) -> Option<&'static str> {
+    const OTHER: Option<&str> = Some("other imports");
+    let imports = old.imports().unwrap_or_else(|e| panic!("{}: {e}", artifacts.name(k)));
+    if old.header.direct != artifacts.header(k, old.header.origin).direct { return OTHER; }
+    // The modules below `k` that have another artifact now, with the one that `old` was built over: among the direct imports, and among those of
+    // each one found.
+    let mut was: FxHashMap<usize, (crate::artifact::Hash, bool)> = Default::default();
+    let mut below: Vec<(usize, std::rc::Rc<[crate::artifact::Import]>)> = vec![(k, imports.direct().into())];
+    while let Some((m, had)) = below.pop() {
+        let has = artifacts.direct_outside_toolchain(m);
+        if has.len() != had.len() { return OTHER; }
+        for (j, import) in has.into_iter().zip(had.iter()) {
+            let (hash, stand_in) = artifacts.present(j).unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", artifacts.name(m), artifacts.name(j)));
+            if artifacts.name(j) != import.module || stand_in != import.stand_in { return OTHER; }
+            if hash == import.hash { continue; }
+            match was.insert(j, (import.hash, stand_in)) {
+                None => {}
+                Some((earlier, _)) if earlier == import.hash => continue,
+                Some(_) => return OTHER,
+            }
+            match compare(&import.hash, &hash) {
+                Ok(direct) => below.push((j, direct)),
+                Err(why) => return Some(why),
+            }
+        }
+    }
+    // `old` was built over exactly these and the present artifacts of the others: no module that changed was missed.
+    if artifacts.imports_over(k, |j| was.get(&j).copied().or_else(|| artifacts.present(j))).as_ref() == Ok(&imports) { None } else { OTHER }
+}
+
 /// The direct imports of an import whose artifact was `was` and is `is`, each in one of `stores`, as `was` was built over them, when the kernel sees
 /// nothing of it differently, and otherwise what: its section, the flags of its own imports, or the forms in which it exports its declarations.
 fn import_changed_for_kernel(stores: &[&Path], was: &crate::artifact::Hash, is: &crate::artifact::Hash) -> Result<std::rc::Rc<[crate::artifact::Import]>, &'static str> {
@@ -7819,19 +7829,66 @@ mod tests {
         let forms = |axioms: serde_json::Value| serde_json::json!({"module": true, "axioms": axioms});
         let was = make(&one, b"section", serde_json::json!({"visibility": forms(serde_json::json!([])), "parser": 1}));
         let compare = |is: &crate::artifact::Hash| import_changed_for_kernel(&[&one, &two], &was, is);
-        assert_eq!(compare(&make(&two, b"section", serde_json::json!({"visibility": forms(serde_json::json!([])), "parser": 2}))), None);
+        assert_eq!(compare(&make(&two, b"section", serde_json::json!({"visibility": forms(serde_json::json!([])), "parser": 2}))).as_deref(), Ok(&[][..]));
         assert_eq!(compare(&make(&two, b"another", serde_json::json!({"visibility": forms(serde_json::json!([])), "parser": 1}))),
-            Some("an import's kernel section changed"));
+            Err("an import's kernel section changed"));
         assert_eq!(compare(&make(&two, b"section", serde_json::json!({"visibility": forms(serde_json::json!([["M", "hidden"]]))}))),
-            Some("an import exports in other forms"));
+            Err("an import exports in other forms"));
         assert_eq!(compare(&make(&two, b"section", serde_json::json!({"visibility": forms(serde_json::json!([])), "partial_axioms": [["M", "loop"]]}))),
-            Some("an import exports in other forms"));
+            Err("an import exports in other forms"));
         let direct = vec![DirectImport { module: "N".into(), public: true, all: false, meta: false }];
         let header = Header { module: "M".into(), origin: Origin::Built, base: [0; 32], direct };
         let module = serde_json::json!({"visibility": forms(serde_json::json!([])), "parser": 1}).to_string();
         let other = store(&two, &header, &[], &[(Section::Module, module.as_bytes()), (Section::Kernel, b"section")]).unwrap();
-        assert_eq!(compare(&other), Some("an import imports others in another way"));
-        assert_eq!(compare(&[7; 32]), Some("an import's earlier artifact is gone"));
+        assert_eq!(compare(&other), Err("an import imports others in another way"));
+        assert_eq!(compare(&[7; 32]), Err("an import's earlier artifact is gone"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An importer is checked again exactly when some module of its whole import closure changed for the kernel, wherever in the closure; and
+    /// always when the artifact below it was over another module than it itself.
+    #[test]
+    fn an_importer_is_checked_again_for_a_change_anywhere_below_it() {
+        use crate::artifact::{DirectImport, Hash, Header, Import, Origin, store};
+        let dir = std::env::temp_dir().join(format!("leap-inputs-changed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let names = ["A", "B", "C", "D", "Top"];
+        let imports: Vec<Vec<(usize, &'static str)>> = vec![vec![], vec![(0, "p")], vec![(0, "p"), (1, "a")], vec![(2, "p")], vec![(3, "p"), (3, "a")]];
+        let n = names.len();
+        let layout = Layout { plugins: Default::default(), names: names.map(String::from).to_vec(), imports: imports.clone(), stock: vec![usize::MAX; n], files: vec![PathBuf::new(); n],
+            module: vec![true; n], deps: 0, dep_end: 0, unbuildable: Default::default(), missing: Default::default(), sourceless: vec![false; n], oleans: vec![None; n] };
+        let below: [&[usize]; 5] = [&[], &[0], &[0, 1], &[0, 1, 2], &[0, 1, 2, 3]];
+        // Module `k` over `over`: `change` 1 leaves the kernel's view of it as it is, 2 doesn't.
+        let make = |k: usize, change: usize, over: &[Hash]| -> Hash {
+            let header = Header { module: names[k].into(), origin: Origin::Built, base: [0; 32],
+                direct: imports[k].iter().map(|&(j, flags)| DirectImport { module: names[j].into(), public: flags == "p", all: flags == "a", meta: false }).collect() };
+            let closure: Vec<Import> = below[k].iter().map(|&j| Import { module: names[j].into(), hash: over[j], stand_in: false }).collect();
+            let module = serde_json::json!({"visibility": {"module": true, "axioms": []}, "parser": change}).to_string();
+            store(&dir, &header, &closure, &[(Section::Module, module.as_bytes()), (Section::Kernel, if change == 2 { b"another" } else { b"section" })]).unwrap()
+        };
+        let world = |changes: [usize; 5]| (0..n).fold(Vec::new(), |mut made: Vec<Hash>, k| { made.push(make(k, changes[k], &made)); made });
+        let set = super::super::deps::DependencySet { dir: dir.clone(), modules: Vec::new(), layers: None, lossy_modules: Vec::new(), reader_lease: None };
+        let mut asked = 0;
+        let mut again = |old: &Hash, now: &[Hash]| {
+            let mut artifacts = super::super::artifacts::Artifacts::new(dir.clone(), &set, &layout, Vec::new(), Default::default());
+            for k in 0..4 { artifacts.set(k, now[k], Origin::Built); }
+            inputs_changed(&artifacts, 4, &Artifact::open(&dir, old).unwrap(), |a, b| { asked += 1; import_changed_for_kernel(&[&dir], a, b) })
+        };
+        let was = world([0; 5]);
+        assert_eq!(again(&was[4], &was), None);
+        for code in 1..81 {
+            let changes: [usize; 5] = std::array::from_fn(|k| if k == 4 { 0 } else { code / 3usize.pow(k as u32) % 3 });
+            let is = world(changes);
+            let whole_list = (0..4).any(|k| was[k] != is[k] && import_changed_for_kernel(&[&dir], &was[k], &is[k]).is_err());
+            assert_eq!(whole_list, changes.contains(&2));
+            assert_eq!(again(&was[4], &is).is_some(), whole_list, "{changes:?}");
+        }
+        assert!(asked > 80);
+        // `D` as it was over `B`'s first artifact, beside an old importer whose own list had another one: refused, though each pair compares equal.
+        let other = world([0, 1, 0, 0, 0]);
+        let apart = make(4, 0, &[was[0], other[1], was[2], was[3]]);
+        assert_eq!(again(&apart, &was), Some("other imports"));
+        assert_eq!(again(&apart, &world([0, 0, 0, 1, 0])), Some("other imports"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
