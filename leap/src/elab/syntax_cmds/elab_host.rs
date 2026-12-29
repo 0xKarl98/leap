@@ -631,15 +631,17 @@ impl<C: Core> Elab<C> {
         let malformed: Vec<Name> = refusals.iter().filter(|(_, r)| matches!(r, crate::elab::command::Refusal::Malformed { .. })).map(|(n, _)| *n).collect();
         for (c, export) in out.consts {
             let name = c.name;
-            if let Some(refusal) = refusals.remove(&name) {
-                self.publish_prepared(c, export, Some(refusal), out.check_limits.get(&name).copied())?;
-            } else {
-                self.install_const(c.clone(), export)?;
-                self.effects.consts.push(c);
+            let (refusal, limit) = (refusals.remove(&name), out.check_limits.get(&name).copied());
+            // A lifted `let rec` is added at its name.
+            let reference = out.groups.iter().flat_map(|g| &g.refs).find(|(n, _)| *n == name).map_or_else(|| self.get_ref().clone(), |(_, r)| r.clone());
+            self.with_ref(&reference, |me| {
+                if refusal.is_some() { return me.publish_prepared(c, export, refusal, limit); }
+                me.install_const(c.clone(), export)?;
+                me.effects.consts.push(c);
                 // `addDecl`'s `registerNamePrefixes`.
-                self.apply_aux_limit(name, out.check_limits.get(&name).copied());
-                self.register_name_prefixes(name)?;
-            }
+                me.apply_aux_limit(name, limit);
+                me.register_name_prefixes(name)
+            })?;
         }
         for (decl, stx) in out.binder_infos {
             self.add_decl_binder_info(&stx.to_syntax(), decl, true)?;
