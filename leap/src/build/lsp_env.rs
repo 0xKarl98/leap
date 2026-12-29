@@ -57,6 +57,8 @@ pub(crate) struct SessionConfig {
     pub natives: std::collections::HashMap<String, PathBuf>,
     /// Precompiled module names from the Lake plan.
     pub precompiled: Vec<String>,
+    /// The modules of the plugins of the file's library, whose initializers run, in the order in which Lean loads them.
+    pub plugins: Vec<String>,
     /// Lean `.olean` search path (`Lean.initSearchPath`: `LEAN_PATH` + `<toolchain>/lib/lean`).
     pub olean_search_path: Vec<String>,
     /// Workspace dependency set and layout for lazy built-root lookup on missing-import errors.
@@ -212,6 +214,11 @@ pub(crate) struct LspSession {
     parser_entries: Vec<(Option<Name>, ParserEntry)>,
     registered_parser_decls: Vec<Name>,
     snapshots: Vec<CommandSnapshot>,
+    /// Snapshots an edit took back. Freeing the info trees of a long file takes longer than elaborating a short proof, so
+    /// [`Self::push_snapshot`] frees them bit by bit.
+    discarded: Vec<CommandSnapshot>,
+    /// Whether what else the snapshots of `discarded` held is still to be reclaimed once they are gone.
+    collect_taken_back: bool,
     header_key: ParsedHeaderKey,
     header_end: usize,
     last_text: String,
@@ -292,13 +299,14 @@ fn base_set(mut set: DependencySet, of: &BaseOf) -> (DependencySet, Vec<super::d
     }
 }
 
-/// Partition `set` for the session of `target_module` importing `direct_imports`: its base ([`BaseOf`]), the strict
-/// transitive import closure of `direct_imports` among the set's modules after the base (which the session restores),
+/// Partition `set` for the session of `target_module` importing `direct_imports`, with the plugins `plugins`: its base
+/// ([`BaseOf`]), the strict transitive import closure of both among the set's modules after the base (which the session restores),
 /// and the others of them.
 fn partition_dependency_set(
     set: DependencySet,
     target_module: &str,
     direct_imports: &[plan::Import],
+    plugins: &[String],
 ) -> Result<(DependencySet, BaseOf, Vec<super::deps::Module>, Vec<super::deps::Module>), Vec<String>> {
     let all_index: FxHashMap<String, usize> = set
         .modules
@@ -307,7 +315,7 @@ fn partition_dependency_set(
         .map(|(i, m)| (m.header.module.clone(), i))
         .collect();
 
-    let missing: Vec<String> = direct_imports.iter().filter(|i| !all_index.contains_key(&i.module)).map(|i| i.module.clone()).collect();
+    let missing: Vec<String> = direct_imports.iter().map(|i| &i.module).chain(plugins).filter(|m| !all_index.contains_key(*m)).cloned().collect();
     if !missing.is_empty() {
         return Err(missing);
     }
@@ -321,12 +329,12 @@ fn partition_dependency_set(
     let prefix_hashes: FxHashMap<&str, Hash> = set.modules[..prefix_len].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
     let suffix = &set.modules[prefix_len..];
 
-    // Collect the strict transitive import closure of `direct_imports` that lives in `suffix`.
+    // Collect the strict transitive import closure of `direct_imports` and `plugins` that lives in `suffix`.
     let suffix_map: FxHashMap<&str, usize> = suffix.iter().enumerate().map(|(i, m)| (m.header.module.as_str(), i)).collect();
     let mut needed = vec![false; suffix.len()];
     let mut stack: Vec<usize> = Vec::new();
-    for imp in direct_imports {
-        if let Some(&idx) = suffix_map.get(imp.module.as_str())
+    for name in direct_imports.iter().map(|i| &i.module).chain(plugins) {
+        if let Some(&idx) = suffix_map.get(name.as_str())
             && !needed[idx]
         {
             needed[idx] = true;
@@ -368,15 +376,23 @@ fn partition_dependency_set(
 }
 
 /// Where Lean looks for the `.olean` of `module`, whether it is there or not (`findOLean`).
-pub(crate) fn find_olean(module: &str, search_path: &[String], built: &[String]) -> Option<PathBuf> {
-    let dir = find_root(crate::name::module_parts(module).next().unwrap_or(module), search_path, built)?;
+/// Where Lean looks for a module with extension `ext` (`Lean/Util/Path.lean:findWithExt` — used by both
+/// `findOLean` and `findLean`): the first directory of `search_path` containing `root/` or `root.{ext}`,
+/// or listed in `built` (leap's virtual `.olean` roots), joined with the module's relative path whether or
+/// not the target file itself exists.
+pub(crate) fn find_with_ext(module: &str, ext: &str, search_path: &[String], built: &[String]) -> Option<PathBuf> {
+    let dir = find_root_with_ext(crate::name::module_parts(module).next().unwrap_or(module), ext, search_path, built)?;
     // Lean's `/` on paths: an entry that ends in one keeps it.
-    Some(PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, "olean").display())))
+    Some(PathBuf::from(format!("{dir}/{}", crate::name::module_file(module, ext).display())))
 }
 
-/// Where Lean looks for the modules of the root `root` (`findRootWithExt`): the first directory of `search_path` that has anything of
-/// it, or would have, were leap's builds in `.olean` files (`built`).
-pub(crate) fn find_root<'a>(root: &str, search_path: &'a [String], built: &[String]) -> Option<&'a str> {
+pub(crate) fn find_olean(module: &str, search_path: &[String], built: &[String]) -> Option<PathBuf> {
+    find_with_ext(module, "olean", search_path, built)
+}
+
+/// Where Lean looks for the modules of the root `root` with extension `ext` (`findRootWithExt`): the first
+/// directory of `search_path` that has anything of it, or would have, were leap's builds in `.olean` files (`built`).
+pub(crate) fn find_root_with_ext<'a>(root: &str, ext: &str, search_path: &'a [String], built: &[String]) -> Option<&'a str> {
     search_path.iter().map(String::as_str).find(|dir| {
         // Match Lean's `System.FilePath.join`: an empty `LEAN_PATH` entry joins as `/{name}`, never relative to CWD.
         let join = |name: &str| {
@@ -386,13 +402,17 @@ pub(crate) fn find_root<'a>(root: &str, search_path: &'a [String], built: &[Stri
                 Path::new(dir).join(name)
             }
         };
-        join(root).is_dir() || join(&format!("{root}.olean")).exists() || built.iter().any(|b| b == dir)
+        join(root).is_dir() || join(&format!("{root}.{ext}")).exists() || built.iter().any(|b| b == dir)
     })
 }
 
+pub(crate) fn find_root<'a>(root: &str, search_path: &'a [String], built: &[String]) -> Option<&'a str> {
+    find_root_with_ext(root, "olean", search_path, built)
+}
+
 /// Compute the Lake `leanLibDir` entries of workspace packages that have a module under `root`
-/// built in leap's dependency set (`modules.txt`). Called only on the missing-import error path.
-fn built_root_dirs(ws_roots: Option<&WorkspaceRootIndex>, root: &str) -> Vec<String> {
+/// built in leap's dependency set (`modules.txt`).
+pub(crate) fn built_root_dirs(ws_roots: Option<&WorkspaceRootIndex>, root: &str) -> Vec<String> {
     let Some(ws) = ws_roots else { return Vec::new() };
     let Ok(modules_txt) = std::fs::read_to_string(ws.ws_set_dir.join("modules.txt")) else {
         return Vec::new();
@@ -456,6 +476,7 @@ fn build_session_layout(
     target_file: &Path,
     is_module: bool,
     direct_imports: &[plan::Import],
+    target_plugins: &[String],
     search_path: &[String],
     ws_roots: Option<&WorkspaceRootIndex>,
 ) -> Result<Layout, String> {
@@ -494,6 +515,10 @@ fn build_session_layout(
         })?;
         target_imports.push((j, imp.flags()));
     }
+    let mut plugins = FxHashMap::default();
+    if !target_plugins.is_empty() {
+        plugins.insert(names.len(), target_plugins.iter().map(|p| index[p.as_str()]).collect::<Vec<usize>>());
+    }
     names.push(target_module.to_owned());
     imports.push(target_imports);
     stock.push(usize::MAX);
@@ -502,6 +527,7 @@ fn build_session_layout(
     sourceless.push(false);
 
     Ok(Layout {
+        plugins,
         names,
         imports,
         stock,
@@ -753,6 +779,7 @@ impl LspBase {
                         hash: m.hash,
                         header: m.header.clone(),
                         directory: m.directory.clone(),
+                        cold_exts: m.cold_exts.clone(),
                         is_module: set_data.is_module(k),
                     },
                 )
@@ -784,6 +811,7 @@ impl LspBase {
                     hash: srv_mod.hash,
                     header: srv_mod.header.clone(),
                     directory: srv_mod.directory.clone(),
+                    cold_exts: srv_mod.cold_exts.clone(),
                     is_module: srv_data.is_module(),
                 },
             ));
@@ -854,6 +882,7 @@ impl LspBase {
             out: work_dir.0.clone(),
             replay_notice: None,
             recovery_image: driver::RecoveryImage::new(&base.dir, &cache_source, &artifacts),
+            plugin_modules: Default::default(),
             artifacts,
         };
         if restored {
@@ -915,6 +944,7 @@ impl LspBase {
             let info = &mut cx.e.m.info;
             info.red = Default::default();
             info.default_instances = Default::default();
+            info.default_instances_override = None;
             info.custom_eliminators = Default::default();
             info.ext_theorems = Default::default();
             info.congr_thms = Default::default();
@@ -972,18 +1002,18 @@ impl LspBase {
         crate::elab::return_freed_memory();
     }
 
-    /// Open a session of the base's kernel at the abstract socket `name`, for the worker about to be forked.
-    pub(crate) fn fork_kernel(&mut self, name: &str) -> Result<(), String> {
+    /// Open a pre-connected session of the base's kernel for the worker about to be forked.
+    pub(crate) fn fork_kernel(&mut self) -> Result<Option<std::os::unix::net::UnixStream>, String> {
         match self.cx.e.m.kernel.as_mut() {
-            Some(kernel) => kernel.fork(name, 1).map(drop),
-            None => Ok(()),
+            Some(kernel) => kernel.fork(1).map(|(_, stream)| Some(stream)),
+            None => Ok(None),
         }
     }
 
     /// In a worker forked from the base's template: layers of its own over the state it shares with the template, as a
-    /// build's lane takes them, what it learns recorded ([`LspSession::save_learned`]), and the kernel session the
-    /// template opened for it at `kernel` ([`LspBase::fork_kernel`]).
-    pub(crate) fn after_fork(&mut self, kernel: &str) -> Result<(), String> {
+    /// build's lane takes them, what it learns recorded ([`LspSession::save_learned`]), and the pre-connected kernel
+    /// session the template opened for it ([`LspBase::fork_kernel`]).
+    pub(crate) fn after_fork(&mut self, kernel: Option<std::os::unix::net::UnixStream>) -> Result<(), String> {
         crate::instr::after_fork();
         lean_rt::obj::after_fork();
         crate::elab::allocator_after_fork();
@@ -999,12 +1029,14 @@ impl LspBase {
         cx.ps.layer_for_lane();
         lean_meta::layer_for_lane(&mut cx.e);
         lean_meta::begin_learning();
-        // The template's kernel stays the template's: close its inherited pipe fds in this worker
-        // and connect to the session the template opened on that worker.
+        // The template's kernel stays the template's: close its inherited pipe/control fds in this worker
+        // and adopt the pre-connected session opened on that worker.
         if let Some(template_kernel) = cx.e.m.kernel.take() {
             let worker_pid = template_kernel.worker_pid().expect("the template kernel's PID");
+            let cancel = template_kernel.cancel_pipe();
             template_kernel.close_inherited_in_fork();
-            cx.e.m.kernel = Some(crate::kernel::worker::BuildKernel::connect(kernel, worker_pid)?);
+            let stream = kernel.expect("a forked kernel session stream");
+            cx.e.m.kernel = Some(crate::kernel::worker::BuildKernel::from_stream(stream, worker_pid, cancel)?);
         }
         Ok(())
     }
@@ -1031,7 +1063,7 @@ impl Drop for WorkDir {
 fn base_layout(base: &DependencySet) -> Layout {
     let names: Vec<String> = base.names().map(String::from).collect();
     let deps = names.len();
-    Layout {
+    Layout { plugins: Default::default(),
         imports: base.imports(),
         stock: vec![usize::MAX; deps],
         files: vec![PathBuf::new(); deps],
@@ -1057,7 +1089,7 @@ impl LspSession {
     pub(crate) fn opening(config: &SessionConfig, text: &str) -> Result<Opening, (usize, String)> {
         let (_, direct_imports) = plan::parse_imports(text)?;
         let (set, set_text) = DependencySet::load_with_text(&config.set_dir);
-        let (mut base, of, extra, rest) = partition_dependency_set(set, &config.module_name, &direct_imports)
+        let (mut base, of, extra, rest) = partition_dependency_set(set, &config.module_name, &direct_imports, &config.plugins)
             .map_err(|missing| unknown_imports(text, &config.olean_search_path, config.workspace_roots.as_ref(), missing))?;
         // When `base` is a project dependency layer above the toolchain, compute roots from `base` itself
         // (all leaf modules in `base`) so the template specification depends only on `base` and never misses
@@ -1083,7 +1115,7 @@ impl LspSession {
                 &base,
                 suffix()
                     .map(|m| m.header.direct.iter().map(|d| d.module.as_str()).collect::<Vec<_>>())
-                    .chain([direct_imports.iter().map(|i| i.module.as_str()).collect()]),
+                    .chain([direct_imports.iter().map(|i| i.module.as_str()).chain(config.plugins.iter().map(String::as_str)).collect()]),
             )
         };
         // `BUILD_MODULES` only excludes base/stock modules from extension entries when building modules
@@ -1150,6 +1182,7 @@ impl LspSession {
             &config.file_path,
             is_module,
             &direct_imports,
+            &config.plugins,
             &config.olean_search_path,
             config.workspace_roots.as_ref(),
         )
@@ -1252,6 +1285,7 @@ impl LspSession {
                     .collect();
                 modules.add_module(name, &imports, layout.module[k]);
             }
+            cx.plugin_modules = driver::add_plugin_modules(&layout, &mut cx.e.m.st.names, modules);
         }
         cx.e.m.info.plan_views(
             cx.e.m.modules.as_ref().expect("session modules"),
@@ -1302,8 +1336,20 @@ impl LspSession {
                 slots: (0..WINDOW).map(|_| None).collect(),
             });
             let cv = std::sync::Condvar::new();
+            struct CancelOnDrop<'a>(&'a std::sync::Mutex<Shared>, &'a std::sync::Condvar);
+            impl Drop for CancelOnDrop<'_> {
+                fn drop(&mut self) {
+                    let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    g.cancel = true;
+                    for slot in &mut g.slots {
+                        *slot = None;
+                    }
+                    self.1.notify_all();
+                }
+            }
             let mut restore_err: Option<(usize, String)> = None;
-            std::thread::scope(|s| {
+            leap_sys::process::scope(|s| {
+                let _cancel = CancelOnDrop(&shared, &cv);
                 for _ in 0..workers {
                     let shared = &shared;
                     let cv = &cv;
@@ -1442,7 +1488,7 @@ impl LspSession {
         cx.e.file_text = fe.file.src.clone();
         (*cx.e.file_lines).clone_from(&fe.file.lines);
         let server_settings = with_in_server_setting(config.settings.as_deref());
-        lean_meta::begin_module(&mut cx.e, &file_path_str, text, Some(&server_settings))
+        lean_meta::begin_module(&mut cx.e, &file_path_str, text, Some(&server_settings), cx.plugin_modules.get(&target_k).copied())
             .map_err(|e| (0, e))?;
 
         let aliases = lean_meta::parser::registered_aliases(&mut cx.e).map_err(|e| (0, e))?;
@@ -1493,6 +1539,8 @@ impl LspSession {
             parser_entries: Vec::new(),
             registered_parser_decls: Vec::new(),
             snapshots: vec![snap0],
+            discarded: Vec::new(),
+            collect_taken_back: false,
             header_key,
             header_end,
             last_text: text.to_owned(),
@@ -1541,7 +1589,8 @@ impl LspSession {
             .map_or(keep, |first_unchecked| first_unchecked.saturating_sub(1));
         debug_assert!(self.snapshots[..=keep].iter().all(|s| s.kernel_checked));
         let dropped_cmds = self.snapshots.len() - 1 > keep;
-        self.snapshots.truncate(keep + 1);
+        self.collect_taken_back |= dropped_cmds;
+        self.discarded.extend(self.snapshots.drain(keep + 1..));
         self.cached_doc = None;
         let snap = &self.snapshots[keep];
 
@@ -1601,6 +1650,13 @@ impl LspSession {
             }
         }
         Ok((keep, resubmitted))
+    }
+
+    /// Keep a command's snapshot, and free some of those an edit took back. A snapshot is taken back at most once for each
+    /// time it is kept, so freeing more than one here bounds them, however the elaboration ends.
+    fn push_snapshot(&mut self, snap: CommandSnapshot) {
+        self.snapshots.push(snap);
+        self.discarded.truncate(self.discarded.len().saturating_sub(4));
     }
 
     pub(crate) fn kernel_failure(&self) -> Option<&str> {
@@ -2642,7 +2698,7 @@ impl LspSession {
                 t_save_snap_ns += t0.elapsed().as_nanos();
             }
             let new_snap_idx = self.snapshots.len();
-            self.snapshots.push(snap);
+            self.push_snapshot(snap);
             if imports_in_flight {
                 if captured_lint.is_some() || (!lint_checked && !cmd_const_names.is_empty()) {
                     let import_extra = if captured_lint.is_some() { Vec::new() } else { cmd_const_names };
@@ -2701,6 +2757,8 @@ impl LspSession {
                 t_save_snap_ns / 1_000_000,
             );
         }
+        self.discarded.clear();
+        if std::mem::take(&mut self.collect_taken_back) { lean_meta::collect_taken_back(&mut self.cx.e); }
         self.last_text = new_text.to_owned();
         self.doc_complete = true;
         self.cached_doc = None;
@@ -3705,6 +3763,7 @@ mod tests {
             settings: None,
             natives: Default::default(),
             precompiled: Vec::new(),
+            plugins: Vec::new(),
             olean_search_path: Vec::new(),
             workspace_roots: None,
             silent_diagnostic_support: false,
@@ -3779,47 +3838,54 @@ mod tests {
             }
             false
         };
-        crate::lsp::set_cancelled(false);
-        let outcome = sess.elaborate(
-            &fm1,
-            1,
-            true,
-            &is_cancelled,
-            |_| {},
-            |_, _, _| {},
-            |end| {
-                if !fired.get() && end >= tail_start {
-                    fired.set(true);
-                    if mode == "before_lint" {
-                        cancel_active.set(true);
-                        crate::lsp::set_cancelled(true);
-                    } else {
-                        cancel_armed.set(true);
+        // Again and again at the same place: the snapshots taken back don't pile up.
+        for round in 0..6 {
+            cancel_armed.set(false);
+            cancel_active.set(false);
+            fired.set(false);
+            crate::lsp::set_cancelled(false);
+            let outcome = sess.elaborate(
+                &fm1,
+                1,
+                round == 0,
+                &is_cancelled,
+                |_| {},
+                |_, _, _| {},
+                |end| {
+                    if !fired.get() && end >= tail_start {
+                        fired.set(true);
+                        if mode == "before_lint" {
+                            cancel_active.set(true);
+                            crate::lsp::set_cancelled(true);
+                        } else {
+                            cancel_armed.set(true);
+                        }
+                        return Some(super::CooperativeAction::Request {
+                            id: crate::lsp::jsonrpc::RequestId::Int(99),
+                            method: "textDocument/codeAction".into(),
+                            params_json: ca_params.into(),
+                        });
                     }
-                    return Some(super::CooperativeAction::Request {
-                        id: crate::lsp::jsonrpc::RequestId::Int(99),
-                        method: "textDocument/codeAction".into(),
-                        params_json: ca_params.into(),
-                    });
+                    None
+                },
+                |_, _| {
+                    responded = true;
+                },
+            );
+            assert!(!responded, "cancelled drain must not send a response before returning Cancelled");
+            match outcome {
+                super::ElaborateOutcome::Cancelled { valid_end, interrupted_request } => {
+                    assert!(
+                        valid_end <= linted_start,
+                        "mode={mode}: expected rollback before `def linted` ({linted_start}), got valid_end={valid_end}"
+                    );
+                    let (id, method, _) = interrupted_request.expect("taken request must be returned on Cancelled");
+                    assert_eq!(id, crate::lsp::jsonrpc::RequestId::Int(99));
+                    assert_eq!(method, "textDocument/codeAction");
                 }
-                None
-            },
-            |_, _| {
-                responded = true;
-            },
-        );
-        assert!(!responded, "cancelled drain must not send a response before returning Cancelled");
-        match outcome {
-            super::ElaborateOutcome::Cancelled { valid_end, interrupted_request } => {
-                assert!(
-                    valid_end <= linted_start,
-                    "mode={mode}: expected rollback before `def linted` ({linted_start}), got valid_end={valid_end}"
-                );
-                let (id, method, _) = interrupted_request.expect("taken request must be returned on Cancelled");
-                assert_eq!(id, crate::lsp::jsonrpc::RequestId::Int(99));
-                assert_eq!(method, "textDocument/codeAction");
+                other => panic!("mode={mode}: expected Cancelled, got {other:?}"),
             }
-            other => panic!("mode={mode}: expected Cancelled, got {other:?}"),
+            assert!(sess.discarded.len() <= 1, "mode={mode}, round {round}: {} discarded snapshots", sess.discarded.len());
         }
 
         // Now elaborate v2 cleanly on the same session and report its diagnostics to the parent.

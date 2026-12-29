@@ -25,7 +25,10 @@ const LEAN: &[u8; 32] = &{
     a
 };
 const ALIGN: usize = 64;
-const PAGE: usize = 4096;
+/// Page alignment of mapped `.oleap` sections (`4096` bytes). Hosts with a larger OS page size
+/// (such as Apple Silicon macOS at 16 KiB) cannot fixed-map individual sections at 4 KiB boundaries
+/// without CoW relocation, and instead use a shared region pack (`lean_meta::prepare_startup_pack`).
+pub const PAGE: usize = 4096;
 
 pub type Hash = [u8; 32];
 
@@ -418,16 +421,8 @@ pub fn store_refs_prehashed(dir: &Path, header: &Header, manifest: &[ImportRef<'
     let path = path(dir, &hash);
     if path.try_exists()? { return Ok(hash); }
     std::fs::create_dir_all(dir)?;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (temp, file) = loop {
-        let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp = dir.join(format!(".module-{}-{i}", std::process::id()));
-        match std::fs::File::create_new(&temp) {
-            Ok(file) => break (temp, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
+    let temp = dir.join(format!(".module-{}", leap_sys::fs::unique_name()));
+    let file = std::fs::File::create_new(&temp)?;
     let result = write_image_prehashed(&mut io::BufWriter::with_capacity(256 << 10, file), &header, &entries, &ordered)
         .and_then(|()| std::fs::rename(&temp, path));
     if let Err(e) = result {
@@ -653,6 +648,12 @@ impl Artifact {
     pub fn map(path: &Path, hash: &Hash) -> Result<Artifact, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
         let file = std::fs::File::open(path).map_err(|e| fail(leap_sys::mmap::unless_limit(e).to_string()))?;
+        Self::map_file(path, file, hash)
+    }
+
+    /// Map an already-opened artifact file descriptor (avoiding a second open after caller-side checks).
+    pub fn map_file(path: &Path, file: std::fs::File, hash: &Hash) -> Result<Artifact, String> {
+        let fail = |e: String| format!("{}: {e}", path.display());
         let map = map_immutable(&file).map_err(|e| fail(e.to_string()))?;
         advise(&map).map_err(|e| fail(e.to_string()))?;
         let (header, manifest_at, entries, header_len) = Self::read_header_of(hash, &map, &map, 0, map.len()).map_err(fail)?;
@@ -765,6 +766,13 @@ impl Artifact {
     /// The artifact's directory, for [`Artifact::remap`].
     pub fn directory(&self) -> &Directory {
         &self.directory
+    }
+
+    /// Whether `other` is of the same elaboration as this one: both have the same imports and the same in every section but the kernel's, which a
+    /// module gets anew when it is checked again over other builds of its imports.
+    pub fn is_elaborated_as(&self, other: &Artifact) -> bool {
+        let sections = |a: &Artifact| -> Vec<(u32, Hash)> { a.directory.entries.iter().filter(|e| e.section != Section::Kernel).map(|e| (e.section as u32, e.hash)).collect() };
+        self.header.module == other.header.module && self.header.direct == other.header.direct && sections(self) == sections(other)
     }
 
     /// Whether the file is a partial artifact's prefix, which lacks the sections past its cut.

@@ -37,6 +37,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     cli::configure_release_env();
     kernel::configure_rules();
+    // Isolated decoder child process spawned by `leanchecker` / `leap check`: dispatch before
+    // `stack::run` creates a second thread so `confine_current_process` runs while the process is
+    // single-threaded and every thread created afterwards inherits Landlock + seccomp.
+    if std::env::args().nth(1).as_deref() == Some("--leanchecker-decode-child") {
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(build::leanchecker_stream::decode_child_main());
+    }
     // The kernel's worker reports to the process that started it.
     if std::env::args_os().nth(1).is_none_or(|command| command != "kernel-worker") { leap_sys::mmap::end_at_limit(build::partial::at_limit); }
     stack::run(command)
@@ -54,6 +61,15 @@ fn fast_exit(code: i32) -> ! {
 
 fn command() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--leap-check-resolve") {
+        let Some(dir) = args.get(2) else { std::process::exit(2) };
+        std::process::exit(cli::run_check_resolve(std::path::Path::new(dir)));
+    }
+    if args.get(1).map(String::as_str) == Some("--leap-check-build") {
+        let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { std::process::exit(2) };
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(cli::run_check_build(std::path::Path::new(dir), std::path::Path::new(out)));
+    }
     // Run as `leap`, the command line that replaces Lake's.
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leap") {
         std::process::exit(cli::main(&args[1..]));
@@ -74,7 +90,8 @@ fn command() {
     }
     // Run as `leanchecker`, verifying `.olean` files and NDJSON exports with Leap's kernel (`build::leanchecker`).
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leanchecker") {
-        std::process::exit(build::leanchecker::main(&args[1..]));
+        leap_sys::allocator::configure_build_allocator();
+        fast_exit(build::leanchecker::main(&args[1..]));
     }
     let command = args.get(1).map(String::as_str);
     if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker" | "lsp-template")) {
@@ -105,7 +122,7 @@ fn command() {
             };
             tactic_dump::init(&build::layout::source(p(2), &args[8]), p(7), args[9].parse().expect("START"), args[10].parse().expect("END"), traces);
             let targets = build::Targets { only: args[8..9].to_vec(), parser_bootstrap: bootstrap, lake_workspace: None, toolchain: false,
-                header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, no_user_cache: false, dynlibs: Vec::new(), check_only: false };
+                header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, emit_c_path: None, emit_ilean_path: None, lean_env: Vec::new(), no_user_cache: false, dynlibs: Vec::new(), check_only: false };
             let (inputs, _) = build::Inputs::parse(&args[2..]);
             build::driver::build(&inputs, p(7), &targets);
         }
@@ -154,6 +171,7 @@ fn command() {
             }
         }
         Some("artifact-changes") => build::changes::command(),
+        Some("import-changes") => build::views::command(std::path::Path::new(args.get(2).expect("import-changes TOOLCHAIN"))),
         Some("cache-identity") => std::process::exit(cli::cache_identity_command()),
         Some("compare-artifacts") => {
             assert_eq!(args.len(), 8, "compare-artifacts SET STATUS STOCK_EXPORT STOCK_META STOCK_PARSE OUT");

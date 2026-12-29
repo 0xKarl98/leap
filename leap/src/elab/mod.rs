@@ -875,6 +875,10 @@ pub struct Elab<C: Core> {
     pub(in crate::elab) linter_realized: rustc_hash::FxHashSet<Name>,
     /// The realizations on the current declaration's branch.
     pub(in crate::elab) branch_realized: rustc_hash::FxHashSet<Name>,
+    /// Where Lean code's environments got a constant of `branch_realized` that an earlier declaration's proof had
+    /// realized: the constants epochs of its replays, one for each branch that asked. An environment that sees none of
+    /// them does not have it yet.
+    pub(in crate::elab) reused_at: rustc_hash::FxHashMap<Name, smallvec::SmallVec<[usize; 1]>>,
     /// Inside `realize_const` for an imported constant (`importRealizationCtx?.env`): module-local caches start empty
     /// at the floor and non-imported constants realized earlier in this module are not yet on this realization branch.
     pub(in crate::elab) in_imported_realization: bool,
@@ -1248,6 +1252,7 @@ impl<C: Core> Elab<C> {
             unlinted_realizations: Default::default(),
             linter_realized: Default::default(),
             branch_realized: Default::default(),
+            reused_at: Default::default(),
             in_imported_realization: false,
             realization_local_consts: Default::default(),
             realization_matcher_skip: (0, 0),
@@ -1653,6 +1658,7 @@ impl<C: Core> Elab<C> {
         self.branch_decls.clear();
         self.proof_branch_starts.clear();
         self.branch_realized.clear();
+        self.reused_at.clear();
         self.realized_undo.clear();
         self.replayed.clear();
         self.pending.clear();
@@ -2234,11 +2240,7 @@ impl<C: Core> Elab<C> {
 
     /// Default instance priorities, highest first.
     fn default_prios(&self) -> Vec<u32> {
-        let mut prios: Vec<u32> = self.m.info().default_instances.values().flatten().map(|&(_, p, _)| p).collect();
-        prios.sort_unstable();
-        prios.dedup();
-        prios.reverse();
-        prios
+        self.m.info().default_instance_prios()
     }
 
     pub(super) fn synthesize_using_default_pub(&mut self) -> R<bool> {
@@ -4038,7 +4040,7 @@ mod aux_layer_tests {
 
         // Overlay A registers a matcher in layer 2 and exits preserving it (as `overlay::leave` does).
         let m_a = e.m.n("mA.match_1");
-        let saved_a = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &empty_r, None, None, &empty_red);
+        let saved_a = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &empty_r, None, None, None, &empty_red);
         let aux_from = e.aux_restore.len();
         push_matcher(&mut e, 2, m_a, dummy_matcher(1));
         let made = e.aux_registrations(aux_from);
@@ -4049,7 +4051,7 @@ mod aux_layer_tests {
         assert!(e.m.info().matchers.contains_key(&m_a));
 
         // Overlay B opens; toggling depth-0 layer 1 replays from depth 0 inside B.
-        let saved_b = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &empty_r, None, None, &empty_red);
+        let saved_b = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &empty_r, None, None, None, &empty_red);
         e.select_native_layers(&|l| (l == 1).then_some(false));
         assert!(e.m.info().matchers.contains_key(&m_a));
         assert_eq!(synth_class(&mut e), None);
@@ -4082,7 +4084,7 @@ mod aux_layer_tests {
         let ov_red: Rc<[(Name, Red)]> = Rc::from([(shadowed_fn, Red::Semireducible)]);
         let mod_inst = inst_record(&mut e, "instMod", 100);
         let dummy_other: Rc<[Record]> = Rc::from([]);
-        let saved1 = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &dummy_other, None, None, &ov_red);
+        let saved1 = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &dummy_other, None, None, None, &ov_red);
         // Promote SimpOnly via an unjournaled `MODULE_LAYER` instance take.
         let outer_mod = e.m.enter_record_layer(MODULE_LAYER);
         e.m.add_held_entry(&mod_inst);
@@ -4105,7 +4107,7 @@ mod aux_layer_tests {
         assert_eq!(e.m.info().red.get(&unshadowed_fn).copied(), None);
 
         // Re-enter an overlay overriding `shadowed_fn` and restore layer 1 inside it.
-        let saved2 = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &dummy_other, None, None, &ov_red);
+        let saved2 = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &dummy_other, None, None, None, &ov_red);
         e.select_native_layers(&|l| (l == 1).then_some(true));
         assert!(e.m.info().matchers.contains_key(&m_reg));
         assert_eq!(e.m.info().red.get(&shadowed_fn).copied(), Some(Red::Semireducible));
@@ -4131,7 +4133,7 @@ mod aux_layer_tests {
         push_matcher(&mut e, 1, m_dup, dummy_matcher(1));
 
         // Depth 1: layer 2 adds an instance (creating a depth-1 journal) and overrides `m_dup` with num_params = 2.
-        let saved1 = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &empty_r, None, None, &empty_red);
+        let saved1 = Core::enter_entries(&mut e.m, &empty_r, &empty_d, &empty_e, &empty_r, None, None, None, &empty_red);
         let r0 = inst_record(&mut e, "inst0", 100);
         let o2 = e.m.enter_record_layer(2);
         e.m.add_held_entry(&r0);

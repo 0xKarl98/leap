@@ -853,7 +853,7 @@ pub(crate) struct Walk {
 const ZYGOTE_CONST_BASE: usize = 0x5c00_0000_0000;
 const ZYGOTE_CONST_CAP: usize = 16 << 30;
 
-static ZYGOTE_CONST_ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
+static ZYGOTE_CONST_ARENA: std::sync::Mutex<Option<Result<lean_rt::region::RegionArena, ()>>> = std::sync::Mutex::new(None);
 
 fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Option<&'static [u8]> {
     if crate::build::recovery::in_lane()
@@ -862,13 +862,13 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
     {
         return None;
     }
-    let mu = ZYGOTE_CONST_ARENA.get_or_init(|| {
+    let mut guard = ZYGOTE_CONST_ARENA.lock().ok()?;
+    let slot = guard.get_or_insert_with(|| {
         let dir = crate::elab::lean_meta::cache_dir().join("region-packs");
-        std::sync::Mutex::new(lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP)
-            .map_err(|e| eprintln!("zygote constant pack: not opened, each process maps the build's constants itself: {e}")))
+        lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP)
+            .map_err(|e| eprintln!("zygote constant pack: not opened, each process maps the build's constants itself: {e}"))
     });
-    let mut guard = mu.lock().ok()?;
-    let Ok(arena) = guard.as_mut() else { return None };
+    let Ok(arena) = slot.as_mut() else { return None };
     arena.append_bytes(file, offset, len).unwrap_or_else(|e| {
         eprintln!("zygote constant pack: a section not appended, each process maps it itself: {e}");
         None
@@ -879,13 +879,14 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
 /// fresh per-worker unlinked pack file; an inherited arena already refuses child appends by
 /// owner PID in [`lean_rt::region::RegionArena::append_bytes`].
 pub(crate) fn after_fork() {
-    let _ = ZYGOTE_CONST_ARENA.set(std::sync::Mutex::new(Err(())));
+    if let Ok(mut guard) = ZYGOTE_CONST_ARENA.lock() {
+        let _ = guard.get_or_insert(Err(()));
+    }
 }
 
 fn zygote_const_used_range() -> Option<lean_rt::region::RegionRange> {
-    let mu = ZYGOTE_CONST_ARENA.get()?;
-    let guard = mu.lock().ok()?;
-    let Ok(arena) = guard.as_ref() else { return None };
+    let guard = ZYGOTE_CONST_ARENA.lock().ok()?;
+    let Ok(arena) = guard.as_ref()? else { return None };
     arena.used_range()
 }
 
@@ -946,13 +947,11 @@ struct ArtifactTable {
     by_hash: rustc_hash::FxHashMap<crate::artifact::Hash, u32>,
 }
 
-fn artifact_table() -> &'static std::sync::Mutex<ArtifactTable> {
-    static TABLE: OnceLock<std::sync::Mutex<ArtifactTable>> = OnceLock::new();
-    TABLE.get_or_init(|| std::sync::Mutex::new(ArtifactTable { hashes: Vec::new(), by_hash: Default::default() }))
-}
+static ARTIFACT_TABLE: std::sync::Mutex<Option<ArtifactTable>> = std::sync::Mutex::new(None);
 
 fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
-    let mut t = artifact_table().lock().expect("artifact table");
+    let mut guard = ARTIFACT_TABLE.lock().expect("artifact table");
+    let t = guard.get_or_insert_with(|| ArtifactTable { hashes: Vec::new(), by_hash: Default::default() });
     if let Some(&id) = t.by_hash.get(&hash) {
         return id;
     }
@@ -963,7 +962,12 @@ fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
 }
 
 pub(crate) fn artifact_hash(id: u32) -> crate::artifact::Hash {
-    artifact_table().lock().expect("artifact table").hashes[id as usize]
+    ARTIFACT_TABLE
+        .lock()
+        .expect("artifact table")
+        .as_ref()
+        .expect("artifact table initialized")
+        .hashes[id as usize]
 }
 
 /// Count distinct lanes that had to map each inherited constant section themselves.
@@ -2983,16 +2987,23 @@ pub(crate) fn replace_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()>
     })
 }
 
+/// Write `path` anew with `write`: a temporary beside it (`NAME.PID.NUMBER.writing`), renamed over it. Its writer has the
+/// temporary locked until then, which tells [`remove_abandoned`] that it is in use. A `NAME.PID.SERIAL.new` is a
+/// temporary of leap 0.16 or before, which locks none and removes those of PIDs that it doesn't find.
 pub(crate) fn replace_with<T>(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>) -> std::io::Result<T> {
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.{}.new", std::process::id(), SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let (tmp, mut f) = loop {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}.writing", leap_sys::fs::unique_name().replace('-', ".")));
+        let tmp = std::path::PathBuf::from(tmp);
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)?;
+        crate::build::cache::lock(&f, libc::LOCK_EX)?;
+        // Unless it was removed before it was locked.
+        if crate::build::cache::same_inode(&f, &tmp)? { break (tmp, f); }
+    };
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)?;
         let value = write(&mut f)?;
         // A cache file whose rename survives a reboot must contain the complete payload.
         f.sync_data()?;
-        drop(f);
         std::fs::rename(&tmp, path)?;
         Ok(value)
     })();
@@ -3002,14 +3013,16 @@ pub(crate) fn replace_with<T>(path: &Path, write: impl FnOnce(&mut std::fs::File
     result
 }
 
-/// Whether `tmp` is a temporary of `replace_with` (`NAME.PID.SERIAL.new`) whose process has exited, so that no rename
-/// will publish it.
-fn abandoned(tmp: &Path) -> bool {
-    let Some(name) = tmp.file_name().and_then(|n| n.to_str()) else { return false };
-    let mut parts = name.rsplitn(4, '.');
-    let (Some("new"), Some(serial), Some(pid), Some(_)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
-    let (Ok(_), Ok(pid)) = (serial.parse::<u64>(), pid.parse::<u32>()) else { return false };
-    pid > 0 && Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists()
+/// Remove `tmp` if it is a temporary of [`replace_with`] whose writer left it behind.
+fn remove_abandoned(tmp: &Path) -> std::io::Result<()> {
+    let mut parts = tmp.file_name().and_then(|n| n.to_str()).unwrap_or_default().rsplitn(4, '.');
+    let number = |part: Option<&str>| part.is_some_and(|p| p.parse::<u64>().is_ok());
+    if parts.next() != Some("writing") || !number(parts.next()) || !number(parts.next()) || parts.next().is_none() { return Ok(()); }
+    let Some(_lock) = crate::build::cache::left_over(tmp)? else { return Ok(()) };
+    match std::fs::remove_file(tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[repr(align(64))]
