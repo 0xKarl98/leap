@@ -6548,7 +6548,7 @@ mod tests {
         let body = |name| Obj::<IrDecl>::fdecl(Obj::<Name>::of_str(name), Obj::array_of(std::iter::empty::<Obj<IrParam>>()), Obj::<IrType>::object(),
             Obj::<IrFnBody>::ret(Obj::<IrArg>::erased()), Obj::<IrDeclInfo>::new(Obj::none(), id(0), id(1))).persist();
         let mut lane = Rt::new(TestHost);
-        lane.begin_learning();
+        lane.learning = Some(Default::default());
         for name in ["Seen.later", "Seen.never"] {
             let without = extern_decl(name).persist();
             lane.add_ir_decl(without);
