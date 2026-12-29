@@ -1025,6 +1025,17 @@ fn first_commands_run_without_a_manifest_and_with_update_hooks() {
             });
         }
     });
+    // The resolution of modules' options, and the language server's.
+    let dir = workspace("options");
+    run(&dir, std::path::Path::new(env!("CARGO_BIN_EXE_leap-elab")), &["lake-options", dir.to_str().unwrap(), "Root"], None);
+    assert_eq!(read(&dir, "hook-program.txt"), "other\n");
+    let dir = workspace("server");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsp_first_open.py");
+    let messages = run(&dir, std::path::Path::new("python3"), &["-B", script.to_str().unwrap(), "App.lean", lake.to_str().unwrap(), "serve"], None);
+    assert_eq!(messages, "[]\n");
+    assert_eq!(read(&dir, "hook-lake.txt"), "ran\n");
+    for name in ["options", "server"] { assert!(!root.join(name).join("mathlib-hook.txt").exists(), "{name}"); }
+
     let dir = root.join("build");
     assert_eq!(run(&dir, &leap, &["env", "sh", "-c", "echo ${MATHLIB_NO_CACHE_ON_UPDATE-none}"], None), "none\n");
     assert!(run(&dir, &lake, &["exe", "app"], None).ends_with("none\n"));
@@ -1042,6 +1053,99 @@ fn first_commands_run_without_a_manifest_and_with_update_hooks() {
     std::fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\n\npackage mathlib\n\npost_update pkg do\n  IO.FS.writeFile (pkg.dir / \"root.txt\") \"ran\"\n").unwrap();
     run(&dir, &lake, &["update"], None);
     assert_eq!(read(&dir, "root.txt"), "ran");
+}
+
+/// `lean FILE` in a workspace without a manifest fails when a hook of its update does, also when the file is good: the
+/// manifest is there by then. The language server says it at the file, and goes on (#1464).
+#[test]
+fn a_failed_update_hook_fails_the_command() {
+    let fixture = Project::temporary("update_fails");
+    let root = &fixture.0;
+    let (_, leap_home, elan) = leap_install(root);
+    let lean = root.join("bin/lean");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), &lean).unwrap();
+    let lake = root.join("bin/lake");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), &lake).unwrap();
+    let workspace = |name: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (path, source) in [
+            ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+            ("lakefile.lean", "import Lake\nopen Lake DSL\n\npackage root\n\nlean_lib Root\n\npost_update _pkg do\n  error \"the hook failed\"\n"),
+            ("Root.lean", "def x := 1\n"),
+        ] {
+            std::fs::write(dir.join(path), source).unwrap();
+        }
+        dir
+    };
+    let run = |dir: &std::path::Path, bin: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(bin);
+        command.current_dir(dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        let out = run_fixture_command(&mut command);
+        (out.status.success(), [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap()).concat())
+    };
+    let dir = workspace("file");
+    let (success, text) = run(&dir, &lean, &["Root.lean"]);
+    assert!(!success && text.contains("the hook failed"), "{text}");
+    assert!(dir.join("lake-manifest.json").is_file());
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsp_first_open.py");
+    let server = ["-B", script.to_str().unwrap(), "Root.lean", lake.to_str().unwrap(), "serve"];
+    let dir = workspace("server");
+    let (success, text) = run(&dir, std::path::Path::new("python3"), &server);
+    assert!(success && text.contains("the hook failed"), "{text}");
+    // An update that leap can't set up is an error at the file too, and doesn't end the server.
+    let dir = workspace("setup");
+    std::fs::create_dir_all(dir.join(".lake/leap/update.lock")).unwrap();
+    let (success, text) = run(&dir, std::path::Path::new("python3"), &server);
+    assert!(success && text.contains("update.lock"), "{text}");
+}
+
+/// Commands that run at once in a workspace without a manifest update it once, and wait for its hook to end, also one that
+/// starts when the manifest is there already. A command that the hook runs doesn't wait (#1464).
+#[test]
+fn commands_wait_for_the_hooks_of_an_update() {
+    let fixture = Project::temporary("update_wait");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lake = root.join("bin/lake");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), &lake).unwrap();
+    let dir = root.join("ws");
+    std::fs::create_dir_all(dir.join("dep")).unwrap();
+    for (path, source) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("lakefile.lean", "import Lake\nopen Lake DSL\n\npackage root\n\nrequire dep from \"dep\"\n\n@[default_target]\nlean_lib Root\n"),
+        ("Root.lean", "import Generated\nexample : generated = 1 := rfl\n"),
+        ("dep/lakefile.lean", include_str!("../fixtures/update_wait.lean")),
+    ] {
+        std::fs::write(dir.join(path), source).unwrap();
+    }
+    let start = |bin: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(bin);
+        command.current_dir(&dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let wait_for = |file: &str| {
+        let from = std::time::Instant::now();
+        while !dir.join(file).exists() {
+            assert!(from.elapsed().as_secs() < 120, "no {file}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let mut commands = vec![("build", start(&leap, &["build"])), ("env", start(&lake, &["env", "true"]))];
+    wait_for("nested.txt");
+    assert!(dir.join("lake-manifest.json").is_file());
+    commands.push(("later build", start(&leap, &["build"])));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    for (name, command) in &mut commands { assert!(command.try_wait().unwrap().is_none(), "{name} didn't wait for the hook"); }
+    std::fs::write(dir.join("gate.txt"), "").unwrap();
+    for (name, command) in commands {
+        let out = command.wait_with_output().unwrap();
+        assert!(out.status.success(), "{name}:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("hooks.txt")).unwrap(), "hook\n");
 }
 
 /// A workspace whose `lakefile.lean` declares a `script update` (colliding with a root-level helper name if

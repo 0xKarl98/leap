@@ -62,8 +62,8 @@ private def runConfigCLI (config : LoadConfig) (act : LoggerIO α) : IO α :=
 elab "lakeInternal% " mod:ident name:ident : term =>
   return .const (mkPrivateNameCore mod.getId name.getId) []
 
-/-- Lake's `Package.runPostUpdateHooks`, but for the hook of a dependency on Mathlib: it fetches the builds of stock's
-Lean, with a program that Lake can't build with leap (#1464). It runs when the user has set its switch, `MATHLIB_NO_CACHE_ON_UPDATE`. -/
+/-- Lake's `Package.runPostUpdateHooks`, but for the hook of a dependency on Mathlib: it downloads the builds of stock's
+Lean, and leap has a cache of its own. It runs when the user has set its switch, `MATHLIB_NO_CACHE_ON_UPDATE`. -/
 def runPostUpdateHooks (pkg : Package) : LakeT LoggerIO PUnit := do
   if !pkg.isRoot && pkg.baseName == `mathlib && (← IO.getEnv "MATHLIB_NO_CACHE_ON_UPDATE").isNone then return
   (lakeInternal% Lake.Load.Resolve Lake.Package.runPostUpdateHooks) pkg

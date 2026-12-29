@@ -3530,7 +3530,7 @@ fn run_leap_lean(
                 Err(PlanError::UnknownTarget) => {
                     // Standalone scratch file (or file outside declared library roots): build against workspace imports below.
                 }
-                Err(PlanError::Failed(output)) => {
+                Err(PlanError::Failed(output) | PlanError::Update(output)) => {
                     let Some((is_module, header)) = &raw_header else {
                         let formatted = format_resolver_output(&output);
                         let _ = std::io::Write::write_all(&mut std::io::stderr(), formatted.as_bytes());
@@ -3739,7 +3739,10 @@ fn print_resolver_output(cfg: BuildCfg, output: &[u8]) {
 
 enum PlanError {
     UnknownTarget,
+    /// The workspace has no plan of the targets, with the resolver's output.
     Failed(Vec<u8>),
+    /// The update of a workspace without a manifest failed, so that no plan can do without it, with Lake's output.
+    Update(Vec<u8>),
 }
 
 /// The module whose source file is `file`, relative to the workspace.
@@ -4836,6 +4839,7 @@ impl Workspace {
         announced_resolving: &mut bool,
         run_custom_targets_inline: bool,
     ) -> Result<Plan, PlanError> {
+        let manifest = self.lake_update().wait(&mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
         // The sources have the plan, unless one is gone.
         if self.headers.get() == crate::build::plan::Headers::SourcesElseBuilds {
             self.headers.set(crate::build::plan::Headers::Sources);
@@ -4892,7 +4896,11 @@ impl Workspace {
             }
             return Ok(plan);
         }
-        if let Some(planned) = self.plan_of_configuration(targets, cfg, announced_resolving) { return planned; }
+        if let Some(planned) = self.plan_of_configuration(targets, cfg, announced_resolving) {
+            // Another command's update made the manifest meanwhile, and its hooks may still run.
+            if !manifest && has_manifest(&self.dir) { return self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline); }
+            return planned;
+        }
         let resolver = self.prepared_resolver(cfg);
         if !*announced_resolving {
             log_progress(cfg, "Resolving workspace...");
@@ -5496,7 +5504,7 @@ impl Workspace {
                 let target_list = targets.join(", ");
                 fail(&format!("unknown target `{target_list}` in {}", self.dir.display()));
             }
-            Err(PlanError::Failed(output)) => {
+            Err(PlanError::Failed(output) | PlanError::Update(output)) => {
                 let formatted = format_resolver_output(&output);
                 if !formatted.is_empty() {
                     let _ = std::io::Write::write_all(&mut std::io::stderr(), formatted.as_bytes());
@@ -7227,55 +7235,8 @@ impl Workspace {
             .collect()
     }
 
-    /// Prepare a Lake sysroot under `.lake/leap` (`bin/lean` and `bin/lake` -> leap, `include/lean` headers) atomically and
-    /// return the augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`) and hooks (`update`).
     fn prepare_lake_sysroot(&self, leap: &Path) -> (&Path, String) {
-        let sysroot = &self.state;
-        let bin = sysroot.join("bin");
-        std::fs::create_dir_all(&bin).unwrap_or_else(|e| fail(&format!("{}: {e}", bin.display())));
-        for name in ["lean", "lake"] {
-            let program = bin.join(name);
-            if std::fs::read_link(&program).ok().as_deref() != Some(leap) {
-                let tmp_link = bin.join(format!("{name}.tmp-{}", leap_sys::fs::unique_name()));
-                let _ = std::fs::remove_file(&tmp_link);
-                std::os::unix::fs::symlink(leap, &tmp_link).unwrap_or_else(|e| fail(&format!("{}: {e}", tmp_link.display())));
-                std::fs::rename(&tmp_link, &program).unwrap_or_else(|e| {
-                    let _ = std::fs::remove_file(&tmp_link);
-                    fail(&format!("{}: {e}", program.display()))
-                });
-            }
-        }
-        let include = sysroot.join("include/lean");
-        std::fs::create_dir_all(&include).unwrap_or_else(|e| fail(&format!("{}: {e}", include.display())));
-        let patch = lean_rt::patches::active();
-        let base = lean_rt::patches::base();
-        for (name, text) in LEAN_HEADERS {
-            // `version.h` names stock's x86-64 platform (`LEAN_PLATFORM_TARGET`) and base patch: C code gets the
-            // host's target and the active Lean patch.
-            let mut text = text.replace("x86_64-unknown-linux-gnu", lean_rt::TARGET_TRIPLE);
-            if name == "version.h" && patch.version != base.version {
-                text = text
-                    .replace(
-                        &format!("#define LEAN_VERSION_PATCH {}", base.patch),
-                        &format!("#define LEAN_VERSION_PATCH {}", patch.patch),
-                    )
-                    .replace(
-                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(base.is_release)),
-                        &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(patch.is_release)),
-                    )
-                    .replace(
-                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", base.special_desc),
-                        &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", patch.special_desc),
-                    )
-                    .replace(base.version, patch.version);
-            }
-            let dest = include.join(name);
-            if std::fs::read_to_string(&dest).ok().as_deref() != Some(text.as_str()) {
-                write_atomic(&dest, text.as_bytes()).unwrap_or_else(|e| fail(&format!("{}: {e}", dest.display())));
-            }
-        }
-        let search = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        (sysroot, search)
+        lake_sysroot(&self.state, leap).unwrap_or_else(|e| fail(&e))
     }
 
     /// The root package's `kind` driver (`test` or `lint`), as Lake resolves it (LakeOptions' `driver`).
@@ -8663,40 +8624,26 @@ impl Workspace {
     fn update(&self, packages: &[String], cfg: BuildCfg) -> i32 {
         log_progress(cfg, "Updating the workspace's dependencies...");
         assert!(self.runs_jobs(), "an update in a command that may not run the project's jobs");
-        self.run_update(packages, cfg, ProgramIo::Followed).0
+        let update = self.lake_update();
+        let _lock = update.lock(true, &mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
+        self.prepared_resolver(cfg);
+        update.run(packages, ProgramIo::Followed).unwrap_or_else(|e| fail(&e)).0
     }
 
-    /// Lake updates a workspace without a manifest before it loads it, for any command. An update of leap's own does it
-    /// ([`Workspace::run_update`]), before Lake loads the workspace: its hooks can build with leap, and start it.
+    fn lake_update(&self) -> LakeUpdate<'_> {
+        LakeUpdate { dir: &self.dir, base: &self.base, prefix: &self.prefix }
+    }
+
+    /// [`LakeUpdate::make_manifest`] for a command. Lake's output is shown where a run of the resolver shows it
+    /// (`print_resolver_output`), and as it comes: a hook can take minutes.
     fn update_without_manifest(&self, cfg: BuildCfg) -> Result<(), PlanError> {
-        if has_manifest(&self.dir) { return Ok(()); }
-        // Lake's output is shown where a run of the resolver shows it (`print_resolver_output`), and as it comes: a hook
-        // can take minutes.
         let shown = cfg.show_info() || cfg.is_raw_lean();
-        let (code, output) = self.run_update(&[], cfg, if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured });
-        if code == 0 { Ok(()) } else { Err(PlanError::Failed(if shown { Vec::new() } else { output })) }
-    }
-
-    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`): the exit status
-    /// and Lake's output.
-    fn run_update(&self, packages: &[String], cfg: BuildCfg, io: ProgramIo) -> (i32, Vec<u8>) {
-        let leap = leap_sys::process::current_exe().expect("this executable");
-        let (sysroot, search) = self.prepare_lake_sysroot(&leap);
-        let args: Vec<String> = [
-            "update".to_string(),
-            self.prefix.display().to_string(),
-            sysroot.display().to_string(),
-        ]
-        .into_iter()
-        .chain(packages.iter().cloned())
-        .collect();
-        let resolver = self.prepared_resolver(cfg);
-        let mut env = resolver_given(&resolver, &self.base).to_vec();
-        env.push(("LAKE_NO_CACHE", "1".into()));
-        env.push(("PATH", search));
-        clear_any_transient();
-        let (code, _, output) = run_resolver_io(&resolver, &args, &leap, &self.dir, &env, io);
-        (code, output)
+        let io = if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured };
+        self.lake_update().make_manifest(io, &mut |line| log_progress(cfg, line))
+            .map_err(|error| match error {
+                UpdateError::Setup(e) => fail(&e),
+                UpdateError::Lake(output) => PlanError::Update(if shown { Vec::new() } else { output }),
+            })
     }
 
     /// `leap cache get`: the workspace's dependency packages from the release server's cache, unless the user's cache
@@ -9763,7 +9710,7 @@ impl Workspace {
                     match self.try_plan_inner(std::slice::from_ref(import), cfg, announced_resolving, false) {
                         Ok(plan) if !built_only || self.unbuilt_import(&plan, std::slice::from_ref(import), cfg).is_none() => {}
                         Ok(plan) => return Err(missing(k, true, plan)),
-                        Err(PlanError::Failed(output)) if !built_only => { self.planned(Err(PlanError::Failed(output)), imports); }
+                        Err(error @ (PlanError::Failed(_) | PlanError::Update(_))) if !built_only => { self.planned(Err(error), imports); }
                         Err(_) => return Err(missing(k, false, self.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, announced_resolving))),
                     }
                 }
@@ -12860,6 +12807,8 @@ pub(crate) fn lake_options(dir: &Path, modules: &[&str]) -> serde_json::Map<Stri
     let resolver_path = resolver_path_for(&toolchain);
     let leap = leap_sys::process::current_exe().expect("this executable");
     let prefix = toolchain_prefix();
+    let update = LakeUpdate { dir, base: &toolchain, prefix: &prefix };
+    let manifest = update.wait(&mut |_| {}).unwrap_or_else(|e| fail(&e));
     let entry = crate::elab::lean_meta::cache_dir().join("options")
         .join(plan_cache::key(&resolver_path, &leap, dir, &prefix, &[]));
     let (mut rows, mut prev) = match plan_cache::lookup_rows_with_snapshot(&entry, &resolver_given(&resolver_path, &toolchain)) {
@@ -12881,6 +12830,8 @@ pub(crate) fn lake_options(dir: &Path, modules: &[&str]) -> serde_json::Map<Stri
             }
             crate::build::toml_workspace::NativeTomlResult::MissingSources(_) | crate::build::toml_workspace::NativeTomlResult::Fallback => None,
         };
+        // Another command's update made the manifest meanwhile, and its hooks may still run.
+        if native.is_some() && !manifest && has_manifest(dir) { return lake_options(dir, modules); }
         let (resolved, run_and_snap): (
             serde_json::Map<String, serde_json::Value>,
             Option<(lean_rt::prims::io::Observed, plan_cache::Snapshot)>,
@@ -12888,6 +12839,8 @@ pub(crate) fn lake_options(dir: &Path, modules: &[&str]) -> serde_json::Map<Stri
             let captured = (!mutated).then_some(snapshot).flatten().map(|s| (run, s));
             (resolved, captured)
         } else {
+            update.make_manifest(ProgramIo::Captured, &mut |_| {})
+                .unwrap_or_else(|e| fail(&e.message(dir)));
             let resolver = resolver(&toolchain);
             let list = entry.with_extension(format!("modules-{}", leap_sys::fs::unique_name()));
             std::fs::create_dir_all(entry.parent().expect("the options' directory")).expect("create the options' directory");
@@ -13994,6 +13947,154 @@ fn fetch_sources(
     });
     plan_cache::invalidate_query_cache();
     results
+}
+
+/// Prepare a Lake sysroot in `sysroot`, a workspace's `.lake/leap` (`bin/lean` and `bin/lake` -> leap, `include/lean` headers) atomically and
+/// return the augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`) and hooks (`update`).
+fn lake_sysroot<'a>(sysroot: &'a Path, leap: &Path) -> Result<(&'a Path, String), String> {
+    let bin = sysroot.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    for name in ["lean", "lake"] {
+        let program = bin.join(name);
+        if std::fs::read_link(&program).ok().as_deref() != Some(leap) {
+            let tmp_link = bin.join(format!("{name}.tmp-{}", leap_sys::fs::unique_name()));
+            let _ = std::fs::remove_file(&tmp_link);
+            std::os::unix::fs::symlink(leap, &tmp_link).map_err(|e| format!("{}: {e}", tmp_link.display()))?;
+            std::fs::rename(&tmp_link, &program).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_link);
+                format!("{}: {e}", program.display())
+            })?;
+        }
+    }
+    let include = sysroot.join("include/lean");
+    std::fs::create_dir_all(&include).map_err(|e| format!("{}: {e}", include.display()))?;
+    let patch = lean_rt::patches::active();
+    let base = lean_rt::patches::base();
+    for (name, text) in LEAN_HEADERS {
+        // `version.h` names stock's x86-64 platform (`LEAN_PLATFORM_TARGET`) and base patch: C code gets the
+        // host's target and the active Lean patch.
+        let mut text = text.replace("x86_64-unknown-linux-gnu", lean_rt::TARGET_TRIPLE);
+        if name == "version.h" && patch.version != base.version {
+            text = text
+                .replace(
+                    &format!("#define LEAN_VERSION_PATCH {}", base.patch),
+                    &format!("#define LEAN_VERSION_PATCH {}", patch.patch),
+                )
+                .replace(
+                    &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(base.is_release)),
+                    &format!("#define LEAN_VERSION_IS_RELEASE {}", u8::from(patch.is_release)),
+                )
+                .replace(
+                    &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", base.special_desc),
+                    &format!("#define LEAN_SPECIAL_VERSION_DESC {:?}", patch.special_desc),
+                )
+                .replace(base.version, patch.version);
+        }
+        let dest = include.join(name);
+        if std::fs::read_to_string(&dest).ok().as_deref() != Some(text.as_str()) {
+            write_atomic(&dest, text.as_bytes()).map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+    }
+    let search = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    Ok((sysroot, search))
+}
+
+/// The workspace, by its canonical path, that an update runs in, for the commands that its hooks run ([`LakeUpdate::lock`]).
+const UPDATED_WORKSPACE: &str = "LEAP_UPDATED_WORKSPACE";
+
+/// Lake's updates of the workspace `dir`, over the toolchain set `base` of the installation `prefix`. Lake updates a
+/// workspace without a manifest when it loads it, for any command, and runs the packages' hooks with the toolchain it loads
+/// with. An update of leap's own makes the manifest first ([`Self::make_manifest`]): its hooks can build with leap and start
+/// it. Whatever has Lake load a workspace, or reads its manifest, goes through this.
+struct LakeUpdate<'a> { dir: &'a Path, base: &'a Path, prefix: &'a Path }
+
+/// Why a workspace was not updated: leap could not set the update up, or Lake's failed, with its output.
+enum UpdateError { Setup(String), Lake(Vec<u8>) }
+
+impl From<String> for UpdateError {
+    fn from(e: String) -> Self { Self::Setup(e) }
+}
+
+impl UpdateError {
+    fn message(&self, dir: &Path) -> String {
+        match self {
+            Self::Setup(e) => e.clone(),
+            Self::Lake(output) => format!("updating the Lake workspace {} failed: {}", dir.display(), format_resolver_output(output).trim()),
+        }
+    }
+}
+
+impl LakeUpdate<'_> {
+    fn state(&self) -> PathBuf { self.dir.join(".lake/leap") }
+
+    fn canonical_dir(&self) -> Result<PathBuf, String> {
+        std::fs::canonicalize(self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))
+    }
+
+    /// The lock that an update holds, its hooks included: exclusive for one that updates, shared for one that waits for its
+    /// end. The manifest is there before the hooks have made what the workspace needs. None in a command that a hook of the
+    /// update runs, which the update waits for, and none for one that waits when there was no update yet.
+    fn lock(&self, exclusive: bool, progress: &mut dyn FnMut(&str)) -> Result<Option<std::fs::File>, String> {
+        if let Some(updated) = std::env::var_os(UPDATED_WORKSPACE) && Path::new(&updated) == self.canonical_dir()? { return Ok(None); }
+        let (state, path) = (self.state(), self.state().join("update.lock"));
+        let error = |e: std::io::Error| format!("{}: {e}", path.display());
+        let file = if exclusive {
+            std::fs::create_dir_all(&state).and_then(|()| std::fs::File::create(&path)).map_err(error)?
+        } else {
+            match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(error(e)),
+            }
+        };
+        if !(if exclusive { file.try_lock().is_ok() } else { file.try_lock_shared().is_ok() }) {
+            progress("Waiting for another command that updates the workspace...");
+            while let Err(e) = if exclusive { file.lock() } else { file.lock_shared() } {
+                if e.kind() != std::io::ErrorKind::Interrupted { return Err(error(e)); }
+            }
+        }
+        Ok(Some(file))
+    }
+
+    /// Wait for the end of an update that another command runs: whether there is a manifest after it.
+    fn wait(&self, progress: &mut dyn FnMut(&str)) -> Result<bool, String> {
+        loop {
+            let manifest = has_manifest(self.dir);
+            drop(self.lock(false, progress)?);
+            // An update that began meanwhile locked before it made the manifest.
+            if manifest || !has_manifest(self.dir) { return Ok(manifest); }
+        }
+    }
+
+    /// Update a workspace without a manifest, or wait for the command that does.
+    fn make_manifest(&self, io: ProgramIo, progress: &mut dyn FnMut(&str)) -> Result<(), UpdateError> {
+        if self.wait(progress)? { return Ok(()); }
+        let _lock = self.lock(true, progress)?;
+        // Another command can have made it meanwhile.
+        if has_manifest(self.dir) { return Ok(()); }
+        match self.run(&[], io)? {
+            (0, _) => Ok(()),
+            (_, output) => Err(UpdateError::Lake(output)),
+        }
+    }
+
+    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`): the exit status
+    /// and Lake's output.
+    fn run(&self, packages: &[String], io: ProgramIo) -> Result<(i32, Vec<u8>), String> {
+        let leap = leap_sys::process::current_exe().map_err(|e| e.to_string())?;
+        let state = self.state();
+        let (sysroot, search) = lake_sysroot(&state, &leap)?;
+        let args: Vec<String> = ["update".to_string(), self.prefix.display().to_string(), sysroot.display().to_string()]
+            .into_iter().chain(packages.iter().cloned()).collect();
+        let resolver = resolver(self.base);
+        let mut env = resolver_given(&resolver, self.base).to_vec();
+        env.push(("LAKE_NO_CACHE", "1".into()));
+        env.push(("PATH", search));
+        env.push((UPDATED_WORKSPACE, self.canonical_dir()?.display().to_string()));
+        if io != ProgramIo::Captured { clear_any_transient(); }
+        let (code, _, output) = run_resolver_io(&resolver, &args, &leap, self.dir, &env, io);
+        Ok((code, output))
+    }
 }
 
 /// Run Leap's internal `LakeOptions` resolver in workspace `cwd`, isolating its Lake config cache under
@@ -15237,6 +15338,9 @@ fn lsp_project(
     let own = find_lake_workspace(file)
         .or_else(|| if lake_mode { find_lake_workspace(client_dir) } else { None })
         .or_else(|| std::env::current_dir().ok().filter(|dir| has_lakefile(dir)));
+    // Before any plan of it is taken, a cached one too: a failed update is an error of its own, also when it has made the
+    // manifest and the workspace can be planned.
+    if let Some(dir) = &own { lsp_update_without_manifest(dir, base, on_progress)?; }
     let alone = |own: Option<PathBuf>| Ok(own.map(|imports| LspProject { imports, plan: None, configured: true, settings: None }));
     let shown = plan_olean_search_path(None, None);
     let entries = std::env::var("LEAN_PATH").map_or(0, |path| path.split(':').count());
@@ -15247,6 +15351,7 @@ fn lsp_project(
     if entries == 0 || !of_projects && !lean_path::shadows_toolchain(&dirs, &libs, &toolchain) { return alone(own); }
     // Where a project has its modules needs no plan of them: one that doesn't concern the file can be broken.
     let mut open = |dir: &Path| {
+        lsp_update_without_manifest(dir, base, on_progress)?;
         let ws = lsp_open_workspace(dir, base)?;
         try_workspace_plan_with_progress(&ws, &[NO_TARGETS_SPEC.to_owned()], on_progress).map_err(|(e, _)| e)
     };
@@ -15276,6 +15381,14 @@ fn lsp_project(
         .map_err(|e| format!("{}\n{e}", lean_path::changed_since_built(&chosen)))?;
     let settings = own_plan.and_then(|plan| plan.external_server_settings()).map(|raw| raw.get().to_owned());
     Ok(Some(LspProject { imports: chosen, plan: Some(plan), configured: false, settings }))
+}
+
+/// [`LakeUpdate::make_manifest`] of the workspace `dir` for the language server.
+fn lsp_update_without_manifest(dir: &Path, base: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+    let dir = crate::build::lean_path::real_path(dir);
+    crate::elab::lean_meta::in_run(&dir)?;
+    let prefix = try_toolchain_prefix()?;
+    LakeUpdate { dir: &dir, base, prefix: &prefix }.make_manifest(ProgramIo::Captured, on_progress).map_err(|e| e.message(&dir))
 }
 
 /// The workspace `dir` for the language server, which goes on without it when it can't be opened.
@@ -15325,6 +15438,7 @@ fn try_workspace_plan_with_progress(
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<Plan, (String, Option<crate::build::plan::WorkspaceLayout>)> {
     let leap = leap_sys::process::current_exe().map_err(|e| (e.to_string(), None))?;
+    let manifest = ws.lake_update().wait(on_progress).map_err(|e| (e, None))?;
     let resolver_path = ws.resolver_path();
     let githash = resolver_githash(&resolver_path);
     let given = resolver_given(&resolver_path, &ws.base);
@@ -15351,6 +15465,8 @@ fn try_workspace_plan_with_progress(
         } else {
             None
         };
+        // Another command's update made the manifest meanwhile, and its hooks may still run.
+        if !manifest && has_manifest(&ws.dir) { return try_workspace_plan_with_progress(ws, targets, on_progress); }
         match crate::build::plan::resolve_targets_from_catalog(&catalog, targets, &ws.kept(), &ws.dir) {
             crate::build::plan::CatalogResolve::Resolved {
                 plan,
@@ -15413,6 +15529,7 @@ fn try_workspace_plan_with_progress(
     if !program_set_cached(&ws.base, "resolver", "LakeOptions", LAKE_OPTIONS) {
         on_progress("Preparing workspace resolver (one-time)...");
     }
+    ws.lake_update().make_manifest(ProgramIo::Captured, on_progress).map_err(|e| (e.message(&ws.dir), None))?;
     let resolver = resolver(&ws.base);
     crate::build::lsp_env::lsp_phase("plan: resolver program set");
     on_progress("Resolving workspace...");
