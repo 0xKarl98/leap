@@ -11,8 +11,8 @@ fn coercion_unfolding_tags_reach_lean_importers() {
 #[test]
 fn a_recursions_argument_position_reaches_lean_code() {
     check_project(&[
-        ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/rec_arg_pos.lean")),
-        ("CompPoly", include_str!("../fixtures/rec_arg_pos_importer.lean")),
+        ("AeneasMeta", include_str!("../fixtures/rec_arg_pos.lean")),
+        ("Aeneas", include_str!("../fixtures/rec_arg_pos_importer.lean")),
     ]);
 }
 
