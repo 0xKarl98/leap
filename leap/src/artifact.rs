@@ -1361,7 +1361,7 @@ mod tests {
             assert!(Artifact::read_header(&bytes[..cut], &bytes[..cut], 0, Extent::Whole(cut)).is_err(), "cut at {cut}");
         }
         let mut other = bytes.clone();
-        other[8] = 9;
+        other[8] = VERSION as u8 + 1;
         assert!(Artifact::read_header(&other, &other, 0, Extent::Whole(other.len())).is_err());
     }
 
