@@ -45,6 +45,8 @@ pub(super) struct Artifacts {
     order: std::cell::RefCell<Option<(Vec<usize>, Vec<usize>)>>,
     /// Lazily memoized transitive import closures indexed by `rank[j]`, avoiding repeated `O(N log N)` DFS+sort.
     closure_bits: std::cell::RefCell<Vec<Option<Box<[u64]>>>>,
+    /// Lazily computed `(rank, module)` in the order of the modules' names.
+    by_name: std::cell::OnceCell<(Vec<usize>, Vec<usize>)>,
     /// The artifact of each module of the build in the environment, and whether it is a stand-in.
     present: Vec<Option<(Hash, bool)>>,
     /// The hash of each installed module's kernel section.
@@ -112,7 +114,7 @@ impl Artifacts {
             }
         }
         Artifacts { dir, cached: None, base: set.toolchain_key(), names: layout.names.clone(), deps: layout.deps, dep_end: layout.dep_end, toolchain: set.toolchain_len(),
-            dep_artifacts, direct, plugins: layout.plugins.clone(), order: std::cell::RefCell::new(None), closure_bits: std::cell::RefCell::new(vec![None; n]),
+            dep_artifacts, direct, plugins: layout.plugins.clone(), order: std::cell::RefCell::new(None), closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(),
             present: vec![None; n], kernel: vec![None; n], digests, own_self_digests: vec![None; n],
             baseline_override: vec![false; n], waiting: vec![false; n], dep_store: set.dir.join("artifacts"), partial_axioms, partial_axioms_gen: 0, unexposed_defs,
             dep_vis: std::cell::RefCell::new(None),
@@ -153,6 +155,7 @@ impl Artifacts {
         self.plugins = Default::default();
         *self.order.borrow_mut() = None;
         *self.closure_bits.borrow_mut() = Vec::new();
+        self.by_name = Default::default();
         *self.dep_vis.borrow_mut() = None;
         self.dep_vis_queries.set((0, 0));
         self.dep_artifacts = Vec::new();
@@ -426,35 +429,8 @@ impl Artifacts {
         closure
     }
 
-    /// Compare `artifact`'s manifest against module `k`'s expected environment manifest without allocating
-    /// `Vec<Import>` or `String` entries.
-    pub(super) fn manifest_matches(&self, k: usize, artifact: &crate::artifact::Artifact) -> Result<bool, String> {
-        self.ensure_closure_bits(k);
-        let order = self.order.borrow();
-        let (_, by_rank) = order.as_ref().expect("canonical order");
-        let cache = self.closure_bits.borrow();
-        let bits = cache[k].as_deref().expect("computed closure bits");
-        let expected = bits.iter().enumerate().flat_map(|(wi, &word)| {
-            let base = wi << 6;
-            let mut w = word;
-            std::iter::from_fn(move || {
-                if w == 0 {
-                    return None;
-                }
-                let b = w.trailing_zeros() as usize;
-                w &= w - 1;
-                Some(by_rank[base + b])
-            })
-        }).filter(|&j| j >= self.toolchain).map(|j| {
-            let (hash, stand_in) = if j < self.deps {
-                self.dep_artifacts[j]
-            } else {
-                self.present[j].unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
-            };
-            (self.names[j].as_str(), hash, stand_in)
-        });
-        artifact.manifest_matches(expected)
-    }
+    /// Whether `artifact` is one of module `k` over the artifacts that the environment has.
+    pub(super) fn is_over_present(&self, k: usize, artifact: &crate::artifact::Artifact) -> Result<bool, String> { Ok(artifact.imports()? == self.imports(k)) }
 
     /// The header of the artifact of module `k` of origin `origin`.
     pub(super) fn header(&self, k: usize, origin: Origin) -> Header {
@@ -470,31 +446,35 @@ impl Artifacts {
         Header { module: self.names[k].clone(), origin, base: self.base, direct }
     }
 
-    /// The manifest of module `k`'s artifact: its import closure outside the toolchain's set, the dependencies' and the
-    /// build's, in canonical order, so that a module's artifact is the same however a build splits the modules over the
+    /// What module `k`'s artifact is over: its import closure outside the toolchain's set, the dependencies' and the
+    /// build's, so that a module's artifact is the same however a build splits the modules over the
     /// toolchain between its dependencies and itself. Every module of the closure is in the environment.
-    pub(super) fn manifest(&self, k: usize) -> Manifest {
-        self.manifest_of(k, |j| self.present[j]).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
+    pub(super) fn imports(&self, k: usize) -> Imports {
+        self.imports_over(k, |j| self.present[j]).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
     }
 
-    pub(super) fn manifest_refs(&self, k: usize) -> Vec<crate::artifact::ImportRef<'_>> {
-        self.closure(k).into_iter().filter(|&j| j >= self.toolchain).map(|j| {
-            let (hash, stand_in) = if j < self.deps {
-                self.dep_artifacts[j]
-            } else {
-                self.present[j].unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
-            };
-            crate::artifact::ImportRef { module: &self.names[j], hash, stand_in }
-        }).collect()
-    }
-
-    /// The manifest of module `k`'s artifact when each module `j` of its closure has the artifact `artifact(j)` (its
+    /// What module `k`'s artifact is over when each module `j` of its closure has the artifact `artifact(j)` (its
     /// hash, and whether it is a stand-in's): the first module of the closure without one when there is one.
-    pub(super) fn manifest_of(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Result<Manifest, usize> {
-        self.closure(k).into_iter().filter(|&j| j >= self.toolchain).map(|j| {
-            let (hash, stand_in) = if j < self.deps { self.dep_artifacts[j] } else { artifact(j).ok_or(j)? };
-            Ok(Import { module: self.names[j].clone(), hash, stand_in })
-        }).collect()
+    pub(super) fn imports_over(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Result<Imports, usize> {
+        let (rank, module) = self.by_name.get_or_init(|| {
+            let mut module: Vec<usize> = (0..self.names.len()).collect();
+            module.sort_unstable_by_key(|&j| &self.names[j]);
+            let mut rank = vec![0; module.len()];
+            for (r, &j) in module.iter().enumerate() { rank[j] = r; }
+            (rank, module)
+        });
+        let mut closure = vec![0u64; self.names.len().div_ceil(64)];
+        for j in self.closure(k) {
+            if j < self.toolchain { continue; }
+            if j >= self.deps && artifact(j).is_none() { return Err(j); }
+            closure[rank[j] / 64] |= 1 << (rank[j] % 64);
+        }
+        let closure: Vec<ImportRef<'_>> = super::import_closure::ones(&closure).map(|r| {
+            let j = module[r];
+            let (hash, stand_in) = if j < self.deps { self.dep_artifacts[j] } else { artifact(j).expect("an artifact that was there") };
+            ImportRef { module: &self.names[j], hash, stand_in }
+        }).collect();
+        Ok(Imports::over(&self.header(k, Origin::Built).direct, closure.into_iter()))
     }
 
     /// Module `k` as the kernel's sections name it: the kernel section of each direct import, in source order, repeats
@@ -916,7 +896,7 @@ mod tests {
             direct: packed_direct,
             plugins: Default::default(),
             order: std::cell::RefCell::new(None),
-            closure_bits: std::cell::RefCell::new(vec![None; names.len()]),
+            closure_bits: std::cell::RefCell::new(vec![None; names.len()]), by_name: Default::default(),
             present: vec![Some(([0; 32], false)), Some(([1; 32], false)), Some(([2; 32], true)), Some(([3; 32], false)), None],
             kernel: vec![None; names.len()],
             digests: vec![None; names.len()],
@@ -931,16 +911,18 @@ mod tests {
             dep_vis_queries: std::cell::Cell::new((0, 0)),
         };
         assert_eq!(artifacts.closure(4), vec![0, 2, 1, 3]);
-        let expected = artifacts.manifest(4);
-        assert_eq!(expected.len(), 3);
-        let h = crate::artifact::store(&dir, &artifacts.header(4, Origin::Built), &expected, &[(crate::artifact::Section::Records, b"")]).unwrap();
-        let a = crate::artifact::Artifact::open(&dir, &h).unwrap();
-        assert!(artifacts.manifest_matches(4, &a).unwrap());
-        let mut wrong = expected.clone();
-        wrong[0].hash = [9; 32];
-        let h_wrong = crate::artifact::store(&dir, &artifacts.header(4, Origin::Built), &wrong, &[(crate::artifact::Section::Records, b"")]).unwrap();
-        let a_wrong = crate::artifact::Artifact::open(&dir, &h_wrong).unwrap();
-        assert!(!artifacts.manifest_matches(4, &a_wrong).unwrap());
+        let import = |module: &str, n: u8, stand_in| crate::artifact::Import { module: module.into(), hash: [n; 32], stand_in };
+        let right = [import(&names[2], 2, true), import(&names[1], 1, false), import(&names[3], 3, false)];
+        let is_over = |closure: &[crate::artifact::Import]| {
+            let h = crate::artifact::store(&dir, &artifacts.header(4, Origin::Built), closure, &[(crate::artifact::Section::Records, b"")]).unwrap();
+            artifacts.is_over_present(4, &crate::artifact::Artifact::open(&dir, &h).unwrap()).unwrap()
+        };
+        assert!(is_over(&right));
+        for at in 0..3 {
+            let changed = |change: &dyn Fn(&mut Vec<crate::artifact::Import>)| { let mut c = right.to_vec(); change(&mut c); is_over(&c) };
+            assert!(!changed(&|c| c[at].hash = [9; 32]) && !changed(&|c| c[at].stand_in ^= true) && !changed(&|c| { c.remove(at); }), "{}", right[at].module);
+        }
+        assert_eq!(artifacts.imports_over(4, |j| (j != 3).then_some(([0; 32], false))), Err(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -970,7 +952,7 @@ mod tests {
             direct: vec![Vec::new(); n],
             plugins: Default::default(),
             order: std::cell::RefCell::new(None),
-            closure_bits: std::cell::RefCell::new(vec![None; n]),
+            closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(),
             present: vec![None; n],
             kernel: vec![None; n],
             digests: vec![None; n],
@@ -1125,7 +1107,7 @@ mod tests {
             direct: vec![Vec::new(); n],
             plugins: Default::default(),
             order: std::cell::RefCell::new(None),
-            closure_bits: std::cell::RefCell::new(vec![None; n]),
+            closure_bits: std::cell::RefCell::new(vec![None; n]), by_name: Default::default(),
             present: vec![None; n],
             kernel: vec![None; n],
             digests: vec![None; n],
