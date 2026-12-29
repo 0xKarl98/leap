@@ -2180,7 +2180,7 @@ pub(crate) fn record_git_checkouts(obs: &mut Observed, checkouts: &[(String, Pat
         let set_url = match set {
             None => None,
             Some(set) => match &obs.spawned[set].args[..] {
-                [_, _, _, new] if is(set, false, &["remote", "set-url", "origin", new]) => Some(new.clone()),
+                [_, _, _, new] if is(set, true, &["remote", "set-url", "origin", new]) => Some(new.clone()),
                 _ => continue,
             },
         };
@@ -3056,7 +3056,7 @@ mod tests {
         // Lake sets the URL that the checkout already has when a rule rewrites git's answer.
         let mut rewritten = obs.clone();
         rewritten.captured.spawned[0] = answer("mirror\n");
-        rewritten.spawned.insert(1, query(&["remote", "set-url", "origin", "local"], false));
+        rewritten.spawned.insert(1, query(&["remote", "set-url", "origin", "local"], true));
         rewritten.captured.spawned.insert(1, Some((Some(0), String::new())));
         let mut elsewhere = rewritten.clone();
         elsewhere.spawned[1].args[3] = "other".into();

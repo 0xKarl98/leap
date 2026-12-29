@@ -14,6 +14,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
+- With a git rule that rewrites the URLs of dependencies (`url.<base>.insteadOf`), leap no longer sets the same URLs again and resolves the workspace anew in every command. In a project with one dependency, a `leap build` with nothing to do started 11 git processes and now starts 1 (#1519).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 
 ## 4.37-0.18, 4.36-0.18
