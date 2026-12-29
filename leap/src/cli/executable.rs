@@ -2080,6 +2080,7 @@ impl Programs {
                 "root": exe.root,
                 "file": file,
                 "dir": dir,
+                "sources": [],
                 "objects": req_objects,
                 "extraObjects": extra_objects,
                 "checked": req_checked,
@@ -2230,7 +2231,7 @@ impl Programs {
             .filter_map(|(n, _, _)| checked.contains(*n).then_some(*n))
             .collect();
         let mut request = serde_json::json!({"root":exe.root,"file":file,"dir":dir,"sources":req_files,
-            "checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
+            "objects":[],"extraObjects":[],"checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
         if let Some(sdk_lib) = sdk_lib {
             request["sdkLibDir"] = serde_json::json!(sdk_lib);
         }
