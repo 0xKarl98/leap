@@ -2704,6 +2704,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A layer of a set was built over the set when each of its modules was over the set's modules, those of the layer itself included, wherever
+    /// below it a module is another one; and not when it is a stand-in.
+    #[test]
+    fn a_layer_is_built_over_the_set_or_not() {
+        use super::*;
+        use crate::artifact::{DirectImport, Header, Import, Origin, Section};
+        let dir = std::env::temp_dir().join(format!("leap-deps-built-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The toolchain's `Init`, the layer `Low`, and the layer of `Mid`, over it, and `Top`, over both.
+        let make = |name: &str, origin: Origin, body: &[u8], imports: &[&str], below: &[&Module]| {
+            let direct = imports.iter().map(|i| DirectImport { module: (*i).to_owned(), public: true, all: false, meta: false }).collect();
+            let closure: Vec<Import> = below.iter().map(|m| Import { module: m.header.module.clone(), hash: m.hash, stand_in: m.header.origin == Origin::StandIn }).collect();
+            let hash = crate::artifact::store(&dir, &Header { module: name.to_owned(), origin, base: [7; 32], direct }, &closure, &[(Section::Module, body)]).unwrap();
+            let path = crate::artifact::path(&dir, &hash);
+            let (header, directory) = Artifact::header(&path, &hash).unwrap();
+            Module { header, hash, path, directory, cold_exts: None }
+        };
+        let init = || make("Init", Origin::Built, b"", &[], &[]);
+        let low = |body: &[u8], origin| make("Low", origin, body, &["Init"], &[]);
+        let mid = |body: &[u8], low: &Module| make("Mid", Origin::Built, body, &["Low"], &[low]);
+        let top = |origin, below: &[&Module]| make("Top", origin, b"", &["Init", "Mid"], below);
+        let built = |modules: Vec<Module>, which: &[usize]| {
+            DependencySet { dir: dir.clone(), modules, layers: Some(Layers { toolchain: 1, base: 2 }), lossy_modules: Vec::new(), reader_lease: None }.built_over_itself(which)
+        };
+        let (l, l2) = (low(b"1", Origin::Built), low(b"2", Origin::Built));
+        let (m, m2) = (mid(b"1", &l), mid(b"2", &l));
+        let set = |l: &[u8], t: Module| vec![init(), low(l, Origin::Built), mid(b"1", &low(b"1", Origin::Built)), t];
+        assert!(built(set(b"1", top(Origin::Built, &[&l, &m])), &[2, 3]));
+        assert!(!built(set(b"2", top(Origin::Built, &[&l, &m])), &[2, 3]), "another module in the layer below");
+        assert!(!built(set(b"2", top(Origin::Built, &[&l2, &m])), &[2, 3]), "`Mid` is over another one than `Top`");
+        assert!(built(set(b"2", top(Origin::Built, &[&l2, &m])), &[3]), "`Top` is over the set's");
+        assert!(!built(set(b"1", top(Origin::Built, &[&l, &m2])), &[3]), "another module in its own layer");
+        assert!(!built(set(b"1", top(Origin::Built, &[&m])), &[3]), "a list without one below");
+        assert!(!built(set(b"1", top(Origin::StandIn, &[&l, &m])), &[3]), "a stand-in");
+        assert!(built(set(b"1", top(Origin::StandIn, &[&l, &m])), &[2]) && built(set(b"1", top(Origin::StandIn, &[&l, &m])), &[]));
+        assert!(!built(vec![init(), mid(b"1", &l)], &[1]), "a module that the set doesn't have");
+        let stand_in = low(b"1", Origin::StandIn);
+        let over = mid(b"1", &stand_in);
+        assert!(built(vec![init(), stand_in, over], &[2]), "over a stand-in that the set has");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn set_data_bin_round_trip_and_invalid_rejection() {
         use super::{SetDataBin, SetModuleData, SetVisibility};
