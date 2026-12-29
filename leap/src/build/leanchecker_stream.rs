@@ -5397,6 +5397,40 @@ fn replay_views_isolated_from(
     k_threads: std::num::NonZeroUsize,
     allowed_axioms_opt: Option<&[&str]>,
 ) -> Result<AxiomCheckResult, String> {
+    let mut child = Some(child);
+    let res = replay_views_stream(
+        &mut reader,
+        header,
+        req,
+        verbose,
+        silent,
+        t_total,
+        emit_timing,
+        k_threads,
+        allowed_axioms_opt,
+        |r| finish_child(child.take().unwrap(), r),
+    );
+    if res.is_err()
+        && let Some(c) = child.take()
+    {
+        kill_child(c);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_views_stream<R: Read>(
+    reader: &mut WireReader<R>,
+    header: PipeHeader,
+    req: &DecodeRequest,
+    verbose: bool,
+    silent: bool,
+    t_total: Instant,
+    emit_timing: bool,
+    k_threads: std::num::NonZeroUsize,
+    allowed_axioms_opt: Option<&[&str]>,
+    on_eof: impl FnOnce(&mut WireReader<R>) -> Result<(), String>,
+) -> Result<AxiomCheckResult, String> {
     let mut input = Input::new(k_threads);
     let mut k_names: Vec<kt::Name> = vec![0];
     let mut k_levels: Vec<kt::Level> = vec![input.level(KUniv::Zero)];
@@ -5418,10 +5452,7 @@ fn replay_views_isolated_from(
 
     let n_mods = header.mods.len();
     for (i, m) in header.mods.iter().enumerate() {
-        if let Err(e) = input.name_native_module(i as u32, &m.name) {
-            kill_child(child);
-            return Err(e.to_string());
-        }
+        input.name_native_module(i as u32, &m.name).map_err(|e| e.to_string())?;
     }
 
     // Precompute transitive imports, `import all` closures, and which modules are ever `import all`'d or depended on.
@@ -5478,25 +5509,20 @@ fn replay_views_isolated_from(
         let m = &header.mods[idx];
         let allow_omit = !req.fresh && req.skip_import_thm_proofs && !m.is_target;
         let t_r = emit_timing.then(Instant::now);
-        let mut pm = match reader.next_module(&mut input, &mut k_names, &mut k_levels, idx as u32, allow_omit) {
-            Ok(StreamEvent::Module(pm)) => pm,
-            Ok(StreamEvent::Eof { .. }) => {
-                kill_child(child);
+        let mut pm = match reader.next_module(&mut input, &mut k_names, &mut k_levels, idx as u32, allow_omit)? {
+            StreamEvent::Module(pm) => pm,
+            StreamEvent::Eof { .. } => {
                 return Err("decoder stream ended before all modules were sent".into());
-            }
-            Err(e) => {
-                kill_child(child);
-                return Err(e);
             }
         };
 
         if allowed_axioms_opt.is_some() {
-            record_module_used_axioms(
+            let _ = record_module_used_axioms(
                 idx as u32,
                 &pm,
                 &k_names,
                 &input,
-                Some(&trans_imports[idx]),
+                &trans_imports[idx],
                 &mut axiom_gids,
                 &mut axiom_best_ref,
                 &allowed_axiom_knames,
@@ -5571,7 +5597,6 @@ fn replay_views_isolated_from(
                     deferred_kernel_err = Some(msg);
                     continue;
                 }
-                kill_child(child);
                 if !req.fresh && m.is_target {
                     eprintln!("leanchecker found a problem in {}", m.name);
                 }
@@ -5618,7 +5643,6 @@ fn replay_views_isolated_from(
                 continue;
             }
             let _ = input.rollback_module_artifact(cp);
-            kill_child(child);
             if !req.fresh && m.is_target {
                 eprintln!("leanchecker found a problem in {}", m.name);
             }
@@ -5643,7 +5667,6 @@ fn replay_views_isolated_from(
                 continue;
             }
             let _ = input.rollback_module_artifact(cp);
-            kill_child(child);
             if !req.fresh && m.is_target {
                 eprintln!("leanchecker found a problem in {}", m.name);
             }
@@ -5653,26 +5676,14 @@ fn replay_views_isolated_from(
         // Only roll back on the final leaf target: rolling back an earlier module pops `Input`'s name/level
         // arenas and would invalidate stream-global `k_names`/`k_levels` interned before it.
         if idx + 1 == n_mods && m.is_target && !has_dependent[idx] {
-            if let Err(e) = input.rollback_module_artifact(cp) {
-                kill_child(child);
-                return Err(e.to_string());
-            }
+            input.rollback_module_artifact(cp).map_err(|e| e.to_string())?;
         } else {
-            let section = match input.commit_module_artifact(cp, &k_mod, Provenance::StandIn) {
-                Ok(s) => s,
-                Err(e) => {
-                    kill_child(child);
-                    return Err(e.to_string());
-                }
-            };
+            let section = input.commit_module_artifact(cp, &k_mod, Provenance::StandIn).map_err(|e| e.to_string())?;
             if has_dependent[idx] {
                 section_hashes[idx] = Some(section.hash);
                 if !pm.unexposed_defs.is_empty() && ever_hidden[idx] {
                     let unexp_knames: Vec<kt::Name> = pm.unexposed_defs.iter().map(|&gid| k_names[gid as usize]).collect();
-                    if let Err(e) = input.register_unexposed_defs(idx as u32, &unexp_knames) {
-                        kill_child(child);
-                        return Err(format!("{}: {e}", m.name));
-                    }
+                    input.register_unexposed_defs(idx as u32, &unexp_knames).map_err(|e| format!("{}: {e}", m.name))?;
                     if ever_exposed_via_ia[idx] {
                         exposable_mods.push(idx as u32);
                     }
@@ -5682,22 +5693,17 @@ fn replay_views_isolated_from(
     }
 
     let (discover_ms, decode_ms, child_rss_kib) =
-        match reader.next_module(&mut input, &mut k_names, &mut k_levels, n_mods as u32, false) {
-            Ok(StreamEvent::Eof { n_mods: eof_n, discover_ms, decode_ms, child_rss_kib })
+        match reader.next_module(&mut input, &mut k_names, &mut k_levels, n_mods as u32, false)? {
+            StreamEvent::Eof { n_mods: eof_n, discover_ms, decode_ms, child_rss_kib }
                 if eof_n as usize == n_mods =>
             {
                 (discover_ms, decode_ms, child_rss_kib)
             }
-            Ok(_) => {
-                kill_child(child);
+            _ => {
                 return Err("decoder stream module count mismatch at EOF".into());
             }
-            Err(e) => {
-                kill_child(child);
-                return Err(e);
-            }
         };
-    finish_child(child, &mut reader)?;
+    on_eof(reader)?;
 
     let (used_axioms, illegal_axioms) = if allowed_axioms_opt.is_some() {
         finalize_axioms(&input, axiom_best_ref, &allowed_axiom_knames)
@@ -5777,41 +5783,43 @@ fn cmp_kname(input: &Input, a: kt::Name, b: kt::Name) -> std::cmp::Ordering {
 
 /// Record direct references to any declared `Axiom` constant from safe non-partial declarations in `pm`,
 /// matching `Lake.Check.usedAxioms` (`Lake/Check/Axioms.lean:62-75`).
+///
+/// Returns `true` if any safe non-partial declaration in `pm` references a name that is declared as
+/// a safe `Axiom` only in modules outside `mod_idx` and `trans_imports`. On the flat path (where the
+/// kernel shares one environment across modules), the caller treats `true` as a views-fallback trigger
+/// so the kernel enforces each module's exact import closure before accepting or ignoring the reference.
 #[allow(clippy::too_many_arguments)]
 fn record_module_used_axioms(
     mod_idx: u32,
     pm: &PipeMod,
     k_names: &[kt::Name],
     input: &Input,
-    trans_imports: Option<&ModBitSet>,
+    trans_imports: &ModBitSet,
     axiom_gids: &mut FxHashMap<u32, SmallVec<[u32; 1]>>,
     axiom_best_ref: &mut FxHashMap<kt::Name, kt::Name>,
     allowed_axioms: &FxHashSet<kt::Name>,
     has_illegal_axiom: &mut bool,
-) {
+) -> bool {
     for c in &pm.consts {
         if !c.unsafe_ && matches!(c.kind, ModKind::Axiom) {
             axiom_gids.entry(c.name).or_default().push(mod_idx);
         }
     }
     if axiom_gids.is_empty() {
-        return;
+        return false;
     }
     let is_visible_ax = |n: u32| -> bool {
         let Some(mods) = axiom_gids.get(&n) else {
             return false;
         };
-        match trans_imports {
-            Some(trans) => mods.iter().any(|&m| m == mod_idx || trans.contains(m)),
-            None => true,
-        }
+        mods.iter().any(|&m| m == mod_idx || trans_imports.contains(m))
     };
     // Single forward pass over `pm.exprs` (wire order guarantees `child < parent`).
     let mut has_ax = vec![false; pm.exprs.len()];
     let mut any_ax = false;
     for (i, ex) in pm.exprs.iter().enumerate() {
         let hit = match ex {
-            ModExpr::Const(n, _, _) => is_visible_ax(*n),
+            ModExpr::Const(n, _, _) => axiom_gids.contains_key(n),
             ModExpr::App(f, a) | ModExpr::Lam(f, a) | ModExpr::Pi(f, a) => {
                 has_ax[*f as usize] || has_ax[*a as usize]
             }
@@ -5825,9 +5833,10 @@ fn record_module_used_axioms(
         any_ax |= hit;
     }
     if !any_ax {
-        return;
+        return false;
     }
 
+    let mut saw_out_of_scope_ax = false;
     let mut stack: Vec<u32> = Vec::new();
     let mut seen_expr: Vec<u32> = vec![0; pm.exprs.len()];
     let mut stamp: u32 = 0;
@@ -5870,19 +5879,25 @@ fn record_module_used_axioms(
             seen_expr[eid as usize] = stamp;
             match &pm.exprs[eid as usize] {
                 ModExpr::Const(n, _, _) => {
-                    if *n != c.name && is_visible_ax(*n) {
-                        let ax_kn = k_names[*n as usize];
-                        if !allowed_axioms.contains(&ax_kn) {
-                            *has_illegal_axiom = true;
-                        }
-                        axiom_best_ref
-                            .entry(ax_kn)
-                            .and_modify(|cur| {
-                                if cmp_kname(input, ref_kn, *cur) == std::cmp::Ordering::Less {
-                                    *cur = ref_kn;
+                    if axiom_gids.contains_key(n) {
+                        if is_visible_ax(*n) {
+                            if *n != c.name {
+                                let ax_kn = k_names[*n as usize];
+                                if !allowed_axioms.contains(&ax_kn) {
+                                    *has_illegal_axiom = true;
                                 }
-                            })
-                            .or_insert(ref_kn);
+                                axiom_best_ref
+                                    .entry(ax_kn)
+                                    .and_modify(|cur| {
+                                        if cmp_kname(input, ref_kn, *cur) == std::cmp::Ordering::Less {
+                                            *cur = ref_kn;
+                                        }
+                                    })
+                                    .or_insert(ref_kn);
+                            }
+                        } else {
+                            saw_out_of_scope_ax = true;
+                        }
                     }
                 }
                 ModExpr::App(f, a) | ModExpr::Lam(f, a) | ModExpr::Pi(f, a) => {
@@ -5913,6 +5928,7 @@ fn record_module_used_axioms(
             }
         }
     }
+    saw_out_of_scope_ax
 }
 
 fn finalize_axioms(
@@ -6141,6 +6157,11 @@ fn intern_dotted_kname(input: &mut Input, dotted: &str) -> kt::Name {
     cur
 }
 
+enum FlatStreamOutcome {
+    Done(AxiomCheckResult),
+    NeedViewsFallback,
+}
+
 fn run_isolated_check_inner(
     req: &DecodeRequest,
     verbose: bool,
@@ -6163,8 +6184,6 @@ fn run_isolated_check_inner(
         }
     };
 
-    let n_mods = header.mods.len();
-    let total_imports = header.mods.iter().filter(|m| !m.is_target).count();
     let any_module_target = !req.fresh && header.mods.iter().any(|m| m.is_target && m.is_module);
     // Module-system targets use exact per-module views directly (reusing the already-spawned
     // decoder child) so hidden definitions and `import all` visibility are checked in one pass.
@@ -6182,6 +6201,51 @@ fn run_isolated_check_inner(
             None,
         );
     }
+
+    let mut child = Some(child);
+    match replay_flat_stream(
+        &mut reader,
+        header,
+        req,
+        verbose,
+        silent,
+        t_total,
+        emit_timing,
+        k_threads,
+        allowed_axioms_opt,
+        |r| finish_child(child.take().unwrap(), r),
+    ) {
+        Ok(FlatStreamOutcome::Done(res)) => Ok(res),
+        Ok(FlatStreamOutcome::NeedViewsFallback) => {
+            if let Some(c) = child.take() {
+                kill_child(c);
+            }
+            replay_views_isolated(req, verbose, silent, k_threads, allowed_axioms_opt)
+        }
+        Err(e) => {
+            if let Some(c) = child.take() {
+                kill_child(c);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_flat_stream<R: Read>(
+    reader: &mut WireReader<R>,
+    header: PipeHeader,
+    req: &DecodeRequest,
+    verbose: bool,
+    silent: bool,
+    t_total: Instant,
+    emit_timing: bool,
+    k_threads: std::num::NonZeroUsize,
+    allowed_axioms_opt: Option<&[&str]>,
+    on_eof: impl FnOnce(&mut WireReader<R>) -> Result<(), String>,
+) -> Result<FlatStreamOutcome, String> {
+    let n_mods = header.mods.len();
+    let total_imports = header.mods.iter().filter(|m| !m.is_target).count();
 
     let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
     if !req.fresh || allowed_axioms_opt.is_some() {
@@ -6223,7 +6287,6 @@ fn run_isolated_check_inner(
 
     let mut checked_imports = 0usize;
     let mut last_progress = Instant::now();
-    let mut need_views_fallback = false;
     let mut pending_fresh_decls = 0usize;
     const FRESH_FLUSH_CHUNK: usize = 8_000;
 
@@ -6232,29 +6295,27 @@ fn run_isolated_check_inner(
         let allow_omit = !req.fresh && req.skip_import_thm_proofs && !m.is_target;
         let trans_ref = if req.fresh { None } else { Some(&mod_trans_imports[idx]) };
         let t_r = emit_timing.then(Instant::now);
-        let mut pm = match reader.next_module(&mut input, &mut k_names, &mut k_levels, idx as u32, allow_omit) {
-            Ok(StreamEvent::Module(pm)) => pm,
-            Ok(StreamEvent::Eof { .. }) => {
-                kill_child(child);
+        let mut pm = match reader.next_module(&mut input, &mut k_names, &mut k_levels, idx as u32, allow_omit)? {
+            StreamEvent::Module(pm) => pm,
+            StreamEvent::Eof { .. } => {
                 return Err("decoder stream ended before all modules were sent".into());
-            }
-            Err(e) => {
-                kill_child(child);
-                return Err(e);
             }
         };
         if allowed_axioms_opt.is_some() {
-            record_module_used_axioms(
+            let saw_out_of_scope_ax = record_module_used_axioms(
                 idx as u32,
                 &pm,
                 &k_names,
                 &input,
-                Some(&mod_trans_imports[idx]),
+                &mod_trans_imports[idx],
                 &mut axiom_gids,
                 &mut axiom_best_ref,
                 &allowed_axiom_knames,
                 &mut has_illegal_axiom,
             );
+            if saw_out_of_scope_ax {
+                return Ok(FlatStreamOutcome::NeedViewsFallback);
+            }
             if has_illegal_axiom || deferred_kernel_err.is_some() {
                 // Keep scanning remaining modules for complete axiom reporting without spending kernel work.
                 continue;
@@ -6299,15 +6360,13 @@ fn run_isolated_check_inner(
         match feed_res {
             Ok(()) => {}
             Err(e) if e == FALLBACK_SENTINEL => {
-                need_views_fallback = true;
-                break;
+                return Ok(FlatStreamOutcome::NeedViewsFallback);
             }
             Err(e) => {
                 if allowed_axioms_opt.is_some() {
                     deferred_kernel_err = Some(e);
                     continue;
                 }
-                kill_child(child);
                 if !req.fresh && m.is_target {
                     eprintln!("leanchecker found a problem in {}", m.name);
                 }
@@ -6325,7 +6384,6 @@ fn run_isolated_check_inner(
                         deferred_kernel_err = Some(e);
                         continue;
                     }
-                    kill_child(child);
                     return Err(e);
                 }
                 timings.flush += t_fl.elapsed();
@@ -6335,7 +6393,6 @@ fn run_isolated_check_inner(
                         deferred_kernel_err = Some(e);
                         continue;
                     }
-                    kill_child(child);
                     return Err(e);
                 }
                 timings.post += t_post.elapsed();
@@ -6351,28 +6408,18 @@ fn run_isolated_check_inner(
         }
     }
 
-    if need_views_fallback {
-        kill_child(child);
-        return replay_views_isolated(req, verbose, silent, k_threads, allowed_axioms_opt);
-    }
-
     let (discover_ms, decode_ms, child_rss_kib) =
-        match reader.next_module(&mut input, &mut k_names, &mut k_levels, n_mods as u32, false) {
-            Ok(StreamEvent::Eof { n_mods: eof_n, discover_ms, decode_ms, child_rss_kib })
+        match reader.next_module(&mut input, &mut k_names, &mut k_levels, n_mods as u32, false)? {
+            StreamEvent::Eof { n_mods: eof_n, discover_ms, decode_ms, child_rss_kib }
                 if eof_n as usize == n_mods =>
             {
                 (discover_ms, decode_ms, child_rss_kib)
             }
-            Ok(_) => {
-                kill_child(child);
+            _ => {
                 return Err("decoder stream module count mismatch at EOF".into());
             }
-            Err(e) => {
-                kill_child(child);
-                return Err(e);
-            }
         };
-    finish_child(child, &mut reader)?;
+    on_eof(reader)?;
 
     // Build sorted `usedAxioms` / `illegalAxioms` before freeing maps or flushing kernel.
     let (used_axioms, illegal_axioms) = if allowed_axioms_opt.is_some() {
@@ -6382,20 +6429,20 @@ fn run_isolated_check_inner(
     };
     if allowed_axioms_opt.is_some() {
         if !illegal_axioms.is_empty() {
-            return Ok(AxiomCheckResult {
+            return Ok(FlatStreamOutcome::Done(AxiomCheckResult {
                 used_release_core: header.used_release_core,
                 used_axioms,
                 illegal_axioms,
                 kernel_error: None,
-            });
+            }));
         }
         if let Some(err) = deferred_kernel_err {
-            return Ok(AxiomCheckResult {
+            return Ok(FlatStreamOutcome::Done(AxiomCheckResult {
                 used_release_core: header.used_release_core,
                 used_axioms,
                 illegal_axioms,
                 kernel_error: Some(err),
-            });
+            }));
         }
     }
 
@@ -6412,12 +6459,12 @@ fn run_isolated_check_inner(
     let t_fl = Instant::now();
     if let Err(e) = input.flush().map_err(|e| e.to_string()) {
         if allowed_axioms_opt.is_some() {
-            return Ok(AxiomCheckResult {
+            return Ok(FlatStreamOutcome::Done(AxiomCheckResult {
                 used_release_core: header.used_release_core,
                 used_axioms,
                 illegal_axioms,
                 kernel_error: Some(e),
-            });
+            }));
         }
         if !req.fresh && let Some(t) = req.targets.first() {
             eprintln!("leanchecker found a problem in {t}");
@@ -6429,12 +6476,12 @@ fn run_isolated_check_inner(
     let t_post = Instant::now();
     if let Err(e) = verify_post_checks(&mut input, &post) {
         if allowed_axioms_opt.is_some() {
-            return Ok(AxiomCheckResult {
+            return Ok(FlatStreamOutcome::Done(AxiomCheckResult {
                 used_release_core: header.used_release_core,
                 used_axioms,
                 illegal_axioms,
                 kernel_error: Some(e),
-            });
+            }));
         }
         if !req.fresh && let Some(t) = req.targets.first() {
             eprintln!("leanchecker found a problem in {t}");
@@ -6463,12 +6510,12 @@ fn run_isolated_check_inner(
         );
     }
 
-    Ok(AxiomCheckResult {
+    Ok(FlatStreamOutcome::Done(AxiomCheckResult {
         used_release_core: header.used_release_core,
         used_axioms,
         illegal_axioms,
         kernel_error: None,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -6877,5 +6924,149 @@ mod tests {
             assert!(!crate::artifact::Artifact::map(&dep_stale, &dep_hash).unwrap().is_partial());
             assert_eq!(std::fs::read(&dep_stale).unwrap(), dep_whole_bytes);
         });
+    }
+
+    #[test]
+    fn crafted_unimported_axiom_triggers_views_and_is_rejected() {
+        fn build_stream(mods: &[(&str, DecodedMod)]) -> Vec<u8> {
+            let hdr_specs: Vec<(&str, bool, bool)> = mods.iter().map(|(n, _)| (*n, false, true)).collect();
+            let mut bytes = encode_header(&hdr_specs);
+            let mut w = WireWriter::new(&mut bytes);
+            for (i, (_, dm)) in mods.iter().enumerate() {
+                w.write_module(i as u32, dm).unwrap();
+            }
+            w.write_eof(mods.len() as u32, 0, 0, 0).unwrap();
+            bytes
+        }
+
+        fn mk_unused_axiom_mod(ax_name: &str) -> DecodedMod {
+            let mut arena = ModArena::new();
+            let n = arena.intern_name(ModName::Str(0, ax_name.into()));
+            let l0 = arena.push_level(ModLevel::Zero);
+            let prop = arena.push_expr(ModExpr::Sort(l0));
+            let b0 = arena.push_expr(ModExpr::BVar(0));
+            let false_ty = arena.push_expr(ModExpr::Pi(prop, b0)); // ∀ (p : Prop), p
+            DecodedMod {
+                consts: vec![ModConst {
+                    name: n,
+                    lparams: vec![],
+                    ty: false_ty,
+                    kind: ModKind::Axiom,
+                    unsafe_: false,
+                    used_consts: vec![],
+                }],
+                arena,
+                unexposed_defs: vec![],
+            }
+        }
+
+        fn mk_crafted_use_mod(thm_name: &str, ax_name: &str) -> DecodedMod {
+            let mut arena = ModArena::new();
+            let tn = arena.intern_name(ModName::Str(0, thm_name.into()));
+            let an = arena.intern_name(ModName::Str(0, ax_name.into()));
+            let l0 = arena.push_level(ModLevel::Zero);
+            let prop = arena.push_expr(ModExpr::Sort(l0));
+            let b0 = arena.push_expr(ModExpr::BVar(0));
+            let false_ty = arena.push_expr(ModExpr::Pi(prop, b0));
+            let ax_ref = arena.push_expr(ModExpr::Const(an, 0, 0));
+            DecodedMod {
+                consts: vec![ModConst {
+                    name: tn,
+                    lparams: vec![],
+                    ty: false_ty,
+                    kind: ModKind::Thm { value: ax_ref, all: vec![tn] },
+                    unsafe_: false,
+                    used_consts: vec![an],
+                }],
+                arena,
+                unexposed_defs: vec![],
+            }
+        }
+
+        fn mk_honest_def_sibling_mod(def_name: &str, thm_name: &str) -> DecodedMod {
+            let mut arena = ModArena::new();
+            let dn = arena.intern_name(ModName::Str(0, def_name.into()));
+            let tn = arena.intern_name(ModName::Str(0, thm_name.into()));
+            let l0 = arena.push_level(ModLevel::Zero);
+            let prop = arena.push_expr(ModExpr::Sort(l0));
+            let b0 = arena.push_expr(ModExpr::BVar(0));
+            let false_ty = arena.push_expr(ModExpr::Pi(prop, b0));
+            let def_ref = arena.push_expr(ModExpr::Const(dn, 0, 0));
+            let id_ty = arena.push_expr(ModExpr::Pi(def_ref, def_ref)); // foo → foo
+            let id_val = arena.push_expr(ModExpr::Lam(def_ref, b0)); // fun h => h
+            DecodedMod {
+                consts: vec![
+                    ModConst {
+                        name: dn,
+                        lparams: vec![],
+                        ty: prop,
+                        kind: ModKind::Def { value: false_ty, hints: Hints::Opaque, all: vec![dn], partial: false },
+                        unsafe_: false,
+                        used_consts: vec![],
+                    },
+                    ModConst {
+                        name: tn,
+                        lparams: vec![],
+                        ty: id_ty,
+                        kind: ModKind::Thm { value: id_val, all: vec![tn] },
+                        unsafe_: false,
+                        used_consts: vec![dn],
+                    },
+                ],
+                arena,
+                unexposed_defs: vec![],
+            }
+        }
+
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let run_flat_and_views = |bytes: &[u8], targets: &[&str], allowed: &[&str]| -> (bool, AxiomCheckResult) {
+            let req = DecodeRequest {
+                fresh: true,
+                skip_import_thm_proofs: false,
+                targets: targets.iter().map(|s| (*s).to_string()).collect(),
+                oleap_set_dir: None,
+                lean_path: vec![],
+                release_core_dir: None,
+                report_target_err: false,
+                decode_threads: Some(1),
+                sandbox_ro_paths: None,
+            };
+            let mut r1 = WireReader::new(bytes);
+            let h1 = r1.read_header(&req.targets).unwrap();
+            match replay_flat_stream(&mut r1, h1, &req, false, true, Instant::now(), false, one, Some(allowed), |_| Ok(())).unwrap() {
+                FlatStreamOutcome::Done(res) => (false, res),
+                FlatStreamOutcome::NeedViewsFallback => {
+                    let mut r2 = WireReader::new(bytes);
+                    let h2 = r2.read_header(&req.targets).unwrap();
+                    let res = replay_views_stream(&mut r2, h2, &req, false, true, Instant::now(), false, one, Some(allowed), |_| Ok(())).unwrap();
+                    (true, res)
+                }
+            }
+        };
+
+        // 1. Crafted artifact: `A` declares unused `axiom cheat`, `M` (not importing `A`) declares
+        //    `theorem bad := cheat`. Flat mode must fall back to views, and views must reject `bad`.
+        let hostile = build_stream(&[("A", mk_unused_axiom_mod("cheat")), ("M", mk_crafted_use_mod("bad", "cheat"))]);
+        for allowed in [&[][..], &["cheat"][..]] {
+            let (fell_back, res) = run_flat_and_views(&hostile, &["A", "M"], allowed);
+            assert!(fell_back, "flat mode must fall back to views on out-of-scope axiom ref (allowed={allowed:?})");
+            let err = res.kernel_error.as_deref().expect("views mode must reject unimported axiom ref");
+            assert!(err.contains("unknown constant 'cheat'"), "unexpected error: {err}");
+        }
+
+        // 2. Honest sibling: `A` declares unused `axiom foo`, `B` (not importing `A`) declares
+        //    `def foo` + `theorem ok : foo → foo`. Both orders fall back to views and are accepted.
+        let order_ab = build_stream(&[("A", mk_unused_axiom_mod("foo")), ("B", mk_honest_def_sibling_mod("foo", "ok"))]);
+        let order_ba = build_stream(&[("B", mk_honest_def_sibling_mod("foo", "ok")), ("A", mk_unused_axiom_mod("foo"))]);
+        for (label, stream, targets) in [
+            ("A,B", &order_ab[..], &["A", "B"][..]),
+            ("B,A", &order_ba[..], &["B", "A"][..]),
+        ] {
+            let (fell_back, res) = run_flat_and_views(stream, targets, &[]);
+            assert!(fell_back, "{label}: flat mode must fall back to views");
+            assert!(res.kernel_error.is_none(), "{label}: unexpected kernel error: {:?}", res.kernel_error);
+            assert!(res.illegal_axioms.is_empty(), "{label}: unexpected illegal axioms: {:?}", res.illegal_axioms);
+            assert!(res.used_axioms.is_empty(), "{label}: unexpected used axioms: {:?}", res.used_axioms);
+        }
     }
 }
