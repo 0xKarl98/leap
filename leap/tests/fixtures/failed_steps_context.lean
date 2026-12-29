@@ -1,5 +1,6 @@
-import Lean.Elab.Tactic.BuiltinTactic
-import Lean.Meta.AppBuilder
+module
+public meta import Lean.Elab.Tactic.BuiltinTactic
+public meta import Lean.Meta.AppBuilder
 
 /-! The messages of steps that fail in one proof show the goals and assignments of their own failure, whether a tactic
 logs them at once, at its end, or after the state has gone on. -/
@@ -12,15 +13,15 @@ class Missing (α : Type) where
 theorem needs {α : Type} [Missing α] {a b : α} (h : a = b) : a = b := h
 
 /-- The message of applying `needs` to `e = e`, for whose type there is no instance. -/
-def failure (e : Expr) : MetaM MessageData := do
+meta def failure (e : Expr) : MetaM MessageData := do
   try discard <| mkAppM ``needs #[← mkEqRefl e]; return m!"no failure"
   catch ex => return ex.toMessageData
 
 /-- An element of `Fin n`. -/
-def element (n : Expr) : MetaM Expr := do mkFreshExprMVar (← mkAppM ``Fin #[n]) (userName := `element)
+meta def element (n : Expr) : MetaM Expr := do mkFreshExprMVar (← mkAppM ``Fin #[n]) (userName := `element)
 
 /-- The local declaration a caller names. -/
-def localNamed (n : Name) : MetaM Expr := do
+meta def localNamed (n : Name) : MetaM Expr := do
   let some d := (← getLCtx).findFromUserName? n | throwError "no {n}"
   return d.toExpr
 
