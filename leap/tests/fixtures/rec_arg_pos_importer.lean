@@ -1,4 +1,4 @@
-import AeneasMeta
+import Aeneas.Command
 
 /-! The position of a structural recursion's argument, for an importer. -/
 
