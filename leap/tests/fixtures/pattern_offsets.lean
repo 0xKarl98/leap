@@ -29,6 +29,14 @@ def smaller : ∀ {n}, Fin2 (succ (n + 1)) → Nat → Fin2 (n + 1)
   | _, Fin2.fs i, Nat.add _ 1 => i
   | _, _, _ => Fin2.fz
 
+/-! A theorem reuses the matcher of an earlier one whose pattern has the same type, also where a notation expands to it. -/
+
+def SetOf {α : Type u} (p : α → Prop) : α → Prop := p
+
+theorem matcher (p : α × β → Prop) (h : ∀ x, ¬ p x) : ∀ x, ¬ SetOf (fun x => match x with | (ab : α × β) => p ab) x := h
+theorem reused (p : α × β → Prop) (h : ∀ x, ¬ p x) : ∀ x, ¬ SetOf (fun x => match x with | (a : α × β) => p a) x := h
+theorem other (p : α × β → Prop) (h : ∀ x, ¬ p x) : ∀ x, ¬ SetOf (fun x => match x with | (a : Prod α β) => p a) x := h
+
 open Lean Meta
 
 /-- `e` with its binder names and annotations. -/
@@ -50,3 +58,5 @@ run_meta
   for n in [``Fin2.insertPerm, ``truncate, ``smaller] do
     for e in (← getEqnsFor? n).get! ++ (← getUnfoldEqnFor? n true).toArray do
       IO.println s!"{e}: {dump (← getConstInfo e).type}"
+  for n in [``matcher, ``reused, ``other] do
+    IO.println s!"{n}: {(← getConstInfo n).type.getUsedConstants}"
