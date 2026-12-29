@@ -26,17 +26,17 @@ use crate::syntax::Syntax;
 
 pub type R<T> = Result<T, Error>;
 
-/// A syntax command's error: its message and the syntax it is at (`throwErrorAt`, or the innermost `withRef`), the
+/// A syntax command's exception and the syntax an error is at (`throwErrorAt`, or the innermost `withRef`), the
 /// command's when none.
 #[derive(Debug)]
 pub struct Error {
-    pub message: crate::meta::ErrMsg,
+    pub ex: crate::meta::Ex,
     pub at: Option<Syntax>,
 }
 
 impl Error {
     pub fn at(stx: &Stx, message: impl Into<String>) -> Error {
-        Error { message: message.into().into(), at: None }.or_at(stx)
+        Error::from(message.into()).or_at(stx)
     }
     /// `withRef stx`: `stx` as the error's syntax unless it has a positioned one.
     pub fn or_at(mut self, stx: &Stx) -> Error {
@@ -49,23 +49,20 @@ impl Error {
 
 impl From<String> for Error {
     fn from(message: String) -> Error {
-        Error { message: message.into(), at: None }
+        Error { ex: crate::meta::Ex::error(message), at: None }
     }
 }
 
-/// An elaborator error: its text, at its reference.
+/// An elaborator's exception, an error at its reference.
 impl From<crate::meta::Ex> for Error {
-    fn from(e: crate::meta::Ex) -> Error {
-        match e.report_message() {
-            Ok(m) => Error { at: m.reference().cloned(), message: m },
-            Err(e) => Error { message: format!("{e:?}").into(), at: None },
-        }
+    fn from(ex: crate::meta::Ex) -> Error {
+        Error { at: ex.error_msg().and_then(|m| m.reference()).cloned(), ex }
     }
 }
 
 impl From<&str> for Error {
     fn from(message: &str) -> Error {
-        Error { message: message.into(), at: None }
+        Error::from(message.to_owned())
     }
 }
 

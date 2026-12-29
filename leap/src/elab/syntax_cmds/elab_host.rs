@@ -66,10 +66,7 @@ impl<C: Core> Host for ElabHost<'_, C> {
                 Arc::make_mut(&mut self.view.scope).kinds.insert(*k);
             }
         }
-        self.e.apply_out(std::mem::take(out)).and_then(|()| self.e.finish_command()).map_err(|e| match e.report_message() {
-            Ok(m) => super::Error { at: None, message: m },
-            Err(_) => "syntax command elaboration postponed or out of fuel".into(),
-        })
+        self.e.apply_out(std::mem::take(out)).and_then(|()| self.e.finish_command()).map_err(super::Error::from)
     }
     fn namespace(&self) -> Name {
         self.e.command.scope.ns
@@ -270,13 +267,19 @@ impl<C: Core> Elab<C> {
         // Retain the instantiated body (`mkBodyInfo`) for consumers of the info tree, as `elabFunValues` does.
         let elab = |me: &mut Self| {
             let ty = me.elab_type(ty)?;
-            let x = me.with_body_info(value, |me| {
+            let body = me.with_body_info(value, |me| {
                 let x = me.elab(value, Some(ty))?;
                 // `elabMutualDef`'s `synthesizeSyntheticMVarsNoPostponing`.
                 me.synthesize(crate::elab::Postpone::No)?;
                 Ok(me.m.instantiate_mvars(x))
-            })?;
-            Ok((ty, x))
+            });
+            match body {
+                Ok(x) => Ok((ty, x)),
+                Err(ex) => {
+                    me.log_fun_values_failure(ex)?;
+                    Ok((ty, me.mk_labeled_sorry(ty, true, true)?))
+                }
+            }
         };
         // `runTermElabM` elaborates the section variables first. The check of a local notation's quotation can name them.
         let vars = self.command.scope.vars.clone();
@@ -292,13 +295,7 @@ impl<C: Core> Elab<C> {
             self.m.set_lctx(lctx);
             r
         };
-        let (ty, mut x) = match r {
-            Ok(r) => r,
-            Err(e) => return Err(match e.report_message() {
-                Ok(m) => format!("elaboration: {}", self.error_text(&m)),
-                Err(_) => "elaboration: postponed or out of fuel".into(),
-            }.into()),
-        };
+        let (ty, mut x) = r?;
         // `elabMutualDef` instantiates elaborated values again after `elabFunValues` (`MutualDef.lean:1404`),
         // resolving delayed metavariables whose pending values became mvar-free during the first pass's write-back.
         x = self.m.instantiate_mvars(x);
@@ -326,13 +323,7 @@ impl<C: Core> Elab<C> {
                 },
                 termination: crate::elab::predef::TerminationHints::none(),
             };
-            let elab = match self.with_command_aux_names(|me| me.let_rec_closure(vec![main])) {
-                Ok(elab) => elab,
-                Err(e) => return Err(match e.report_message() {
-                    Ok(m) => format!("elaboration: {}", self.error_text(&m)),
-                    Err(_) => "elaboration: postponed or out of fuel".into(),
-                }.into()),
-            };
+            let elab = self.with_command_aux_names(|me| me.let_rec_closure(vec![main]))?;
             lparams = elab.lparams;
             ty = elab.ty;
             x = elab.value;
@@ -382,9 +373,14 @@ impl<C: Core> Elab<C> {
         // `instantiateMVarsAtPreDecls` (`MutualDef.lean:1442`) runs before checking for unassigned metavariables.
         ty = self.m.instantiate_mvars(ty);
         x = self.m.instantiate_mvars(x);
-        if self.m.st_ref().ex.has_any_mvar(x) {
-            return Err("elaboration: the value has metavariables left".into());
+        // `addPreDefinitions`' reports of the metavariables that are left.
+        if self.m.st_ref().ex.has_mvar(x) {
+            let pending = self.m.get_mvars(x);
+            if self.log_unassigned_using_error_infos(&pending, None)? {
+                x = self.mk_labeled_sorry(ty, true, true)?;
+            }
         }
+        x = self.recover_predef_levels(decl, x)?;
         let probe = Const { name: decl, lparams, ty, kind: crate::env::Kind::Def { value: x, hints: crate::env::Hints::Opaque, all: crate::env::Block::Alone, partial: false }, unsafe_: false };
         let exported = self.syntax_export_with_exposed(&probe, exposed);
         let hints = custom_hints.unwrap_or_else(|| {
@@ -568,8 +564,8 @@ impl<C: Core> Elab<C> {
     /// A syntax command's error, at its syntax.
     pub(crate) fn syntax_error<T>(&mut self, e: super::Error) -> crate::meta::R<T> {
         match &e.at {
-            Some(at) => self.with_ref(at, |_| Err(crate::meta::Ex::error(e.message))),
-            None => Err(crate::meta::Ex::error(e.message)),
+            Some(at) => self.with_ref(at, |_| Err(e.ex)),
+            None => Err(e.ex),
         }
     }
 
@@ -785,8 +781,9 @@ impl<C: Core> Elab<C> {
         }
         // What the command made stays, after the errors Lean logs, each at its syntax.
         for e in out.errors {
-            let at = e.at.unwrap_or_else(|| self.get_ref().clone());
-            self.log_at(&at, crate::elab::log::Severity::Error, e.message)?;
+            if let Err(ex) = self.syntax_error::<()>(e) {
+                self.log_exception(ex)?;
+            }
         }
         Ok(())
     }
