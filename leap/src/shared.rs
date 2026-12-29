@@ -52,11 +52,11 @@ impl<T, A> FromIterator<A> for Shared<T> where T: FromIterator<A> {
     fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self { T::from_iter(iter).into() }
 }
 
-const APPEND_CHUNK_SHIFT: usize = 5;
+const APPEND_CHUNK_SHIFT: usize = 10;
 const APPEND_CHUNK_LEN: usize = 1 << APPEND_CHUNK_SHIFT;
 const APPEND_CHUNK_MASK: usize = APPEND_CHUNK_LEN - 1;
 
-/// A flat immutable prefix plus fixed-size 32-element copy-on-write chunks and an open tail for O(1) indexing and
+/// A flat immutable prefix plus fixed-size 1024-element copy-on-write chunks and an open tail for O(1) indexing and
 /// O(1) declaration-time environment snapshots without RRB tree traversal.
 #[derive(Clone)]
 pub struct AppendVec<T: Clone> {

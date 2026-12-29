@@ -143,7 +143,7 @@ impl lean_rt::containers::ExternalKind for Root {
 
 /// The persistent extension (`PersistentEnvExtension`) of each extension taking the module's records, with the record
 /// revision its states hold them through.
-pub(in crate::elab::lean_meta) type Applied = im::HashMap<usize, (State, usize), rustc_hash::FxBuildHasher>;
+pub(in crate::elab::lean_meta) type Applied = FxHashMap<usize, (State, usize)>;
 
 /// The extension view's states and logs, copied on write: a saved view shares them with the current one until
 /// either changes.
@@ -161,7 +161,7 @@ pub(super) struct View {
     scoped_dependency_layer: usize,
     scoped_entries_layer: usize,
     entries_layer: usize,
-    applied: Applied,
+    applied: Shared<Applied>,
     found: super::Found,
     found_imported: super::Found,
     found_imported_public: super::Found,
@@ -180,7 +180,7 @@ pub(super) struct Selection {
     main_module: Option<ModuleId>,
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
     scope_log: super::ScopeLog,
-    scope_seen: super::ScopeSeen,
+    scope_seen: Shared<FxHashMap<usize, usize>>,
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
     record_module: Option<(Name, String)>,
@@ -297,11 +297,11 @@ impl View {
             && self.dependency_layer == exts.dependency_layer && self.layers_ready == exts.layers_ready
             && self.main_module == exts.main_module && Shared::ptr_eq(&self.order, &exts.order) && self.scoped_dependency_layer == exts.scoped_dependency_layer
             && self.scoped_entries_layer == exts.scoped_entries_layer && super::ScopeLog::same(&self.scope_log, &exts.scope_log)
-            && self.scope_seen.ptr_eq(&exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
+            && Shared::ptr_eq(&self.scope_seen, &exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
             && Shared::ptr_eq(&self.replay_local, &exts.replay_local) && self.record_module == exts.record_module
             && same(&self.visible, &exts.visible) && self.module_error == exts.module_error
             && Shared::ptr_eq(&self.project, &exts.project) && Shared::ptr_eq(&self.carried, &exts.carried)
-            && self.entries_layer == exts.entries_layer && self.applied.ptr_eq(&exts.applied)
+            && self.entries_layer == exts.entries_layer && Shared::ptr_eq(&self.applied, &exts.applied)
             && Shared::ptr_eq(&self.record_layers, &exts.record_layers) && Shared::ptr_eq(&self.layered_bases, &exts.layered_bases)
     }
     /// Whether the current view is this one, captured and not changed since.
@@ -314,11 +314,11 @@ impl View {
             && self.dependency_layer == exts.dependency_layer && self.layers_ready == exts.layers_ready
             && self.main_module == exts.main_module && Shared::ptr_eq(&self.order, &exts.order) && self.scoped_dependency_layer == exts.scoped_dependency_layer
             && self.scoped_entries_layer == exts.scoped_entries_layer && super::ScopeLog::same(&self.scope_log, &exts.scope_log)
-            && self.scope_seen.ptr_eq(&exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
+            && Shared::ptr_eq(&self.scope_seen, &exts.scope_seen) && Shared::ptr_eq(&self.initial, &exts.initial)
             && Shared::ptr_eq(&self.replay_local, &exts.replay_local) && self.record_module == exts.record_module
             && same(&self.visible, &exts.visible) && self.module_error == exts.module_error
             && Shared::ptr_eq(&self.project, &exts.project) && Shared::ptr_eq(&self.carried, &exts.carried)
-            && self.entries_layer == exts.entries_layer && self.applied.ptr_eq(&exts.applied)
+            && self.entries_layer == exts.entries_layer && Shared::ptr_eq(&self.applied, &exts.applied)
             && Shared::ptr_eq(&self.record_layers, &exts.record_layers) && Shared::ptr_eq(&self.layered_bases, &exts.layered_bases)
     }
 }

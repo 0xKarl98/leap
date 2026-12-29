@@ -792,6 +792,12 @@ fn adjust_big_live_bytes(delta: isize) {
     });
 }
 
+/// Lock-free approximate live bytes in objects larger than `SMALL` (accurate within the 1 MiB per-thread batch).
+#[inline]
+pub fn big_object_bytes_approx() -> usize {
+    BIG_LIVE_BYTES.load(Ordering::Relaxed).max(0) as usize
+}
+
 /// Approximate live bytes currently allocated in objects larger than `SMALL`, flushing this thread's pending delta.
 #[inline]
 pub fn big_object_bytes() -> usize {

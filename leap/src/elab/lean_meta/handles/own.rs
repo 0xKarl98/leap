@@ -117,9 +117,6 @@ pub(crate) struct Objects {
     scratch_values: FxHashMap<usize, Out>,
     /// Indexed immutable subgraphs whose values contain no runtime-specific handle or closure, by address.
     handoff_pure: FxHashSet<Root>,
-    /// Non-owning IDs of extension/version states replaced during the current declaration; checked at
-    /// `end_declaration` so dead wrappers pinning large arrays are released without scanning all indexed nodes.
-    superseded: Vec<ObjId>,
     /// `lean_rt::obj::big_object_bytes()` after the last big-object-triggered sweep.
     big_live_after_sweep: usize,
     pub(crate) versions: rustc_hash::FxHashSet<usize>,
@@ -794,8 +791,7 @@ impl Published {
     }
 
     /// Release indexed nodes to a fixpoint across unindexed wrappers and non-compound holders (`Task`/`Thunk`/`External`).
-    /// Kept separate from single-pass [`Self::collect`] so batch builds do not rescan `Published::nodes`; used on LSP
-    /// rollback where `end_module` never runs.
+    /// Used on LSP rollback where `end_module` never runs, and on geometric `big_object_bytes` growth in batch builds.
     fn collect_fixpoint(&mut self, persistent: &mut super::persistent::Persistent) {
         let mut dead: Vec<ObjId> = Vec::new();
         loop {
@@ -817,44 +813,18 @@ impl Published {
     }
 }
 
-/// Drop `dead` roots from `set`, cascading to indexed descendants reachable directly or through
-/// sole-referenced unindexed small compound wrappers that `drop(root)` is about to free.
+/// Drop `dead` roots from `set`, cascading immediately to indexed direct children that become sole-referenced.
 fn release_root_set_cascade(set: &mut FxHashSet<Root>, mut dead: Vec<ObjId>) {
     let mut children: Vec<ObjId> = Vec::new();
     while let Some(id) = dead.pop() {
         if let Some(root) = set.take(&id) {
             children.clear();
-            {
-                let mut walk: Vec<Ref<'_>> = Vec::new();
-                for &c in root.ref_handle().children_slice() {
-                    if c.is_scalar() { continue; }
-                    let cid = c.id();
-                    if set.contains(&cid) {
-                        children.push(cid);
-                    } else if c.is_sole_reference()
-                        && let GraphNode::Compound(fs) = c.graph_node()
-                        && fs.len() <= 64
-                    {
-                        walk.push(c);
-                    }
-                }
-                while let Some(cur) = walk.pop() {
-                    if let GraphNode::Compound(fs) = cur.graph_node() {
-                        for &c in fs {
-                            if c.is_scalar() { continue; }
-                            let cid = c.id();
-                            if set.contains(&cid) {
-                                children.push(cid);
-                            } else if c.is_sole_reference()
-                                && let GraphNode::Compound(sub) = c.graph_node()
-                                && sub.len() <= 64
-                            {
-                                walk.push(c);
-                            }
-                        }
-                    }
-                }
-            }
+            children.extend(
+                root.ref_handle().children_slice().iter()
+                    .filter(|c| !c.is_scalar())
+                    .map(|c| c.id())
+                    .filter(|cid| set.contains(cid)),
+            );
             drop(root);
             dead.extend(children.iter().copied().filter(|cid| {
                 set.get(cid).is_some_and(|n| n.ref_handle().is_sole_reference())
@@ -863,30 +833,58 @@ fn release_root_set_cascade(set: &mut FxHashSet<Root>, mut dead: Vec<ObjId>) {
     }
 }
 
-/// Drop `dead` roots from `set`, cascading immediately to indexed direct children that become sole-referenced.
-/// Returns `true` if any dropped root may have released an unindexed non-leaf or non-compound holder that owns
-/// other roots in `set`, signaling the caller to scan `set` again.
+/// Drop `dead` roots from `set`, cascading immediately through indexed direct children and sole-referenced
+/// unindexed small compound wrappers. Returns `true` if any dropped root may have released a shared, large,
+/// or non-compound indirect holder that owns other roots in `set`, signaling the caller to scan `set` again.
 fn release_root_set_fixpoint(set: &mut FxHashSet<Root>, dead: &mut Vec<ObjId>) -> bool {
     let mut children: Vec<ObjId> = Vec::new();
     let mut may_reach_indirect = false;
     while let Some(id) = dead.pop() {
         if let Some(root) = set.take(&id) {
             children.clear();
-            match root.ref_handle().graph_node() {
-                GraphNode::Compound(fields) => {
-                    for &c in fields {
-                        if c.is_scalar() { continue; }
-                        let cid = c.id();
-                        if set.contains(&cid) {
-                            children.push(cid);
-                        } else if c.ref_count() != 0 && !matches!(c.graph_node(), GraphNode::Leaf) {
-                            may_reach_indirect = true;
+            {
+                let mut walk: smallvec::SmallVec<[Ref<'_>; 16]> = smallvec::SmallVec::new();
+                match root.ref_handle().graph_node() {
+                    GraphNode::Compound(fields) => {
+                        for &c in fields {
+                            if c.is_scalar() { continue; }
+                            let cid = c.id();
+                            if set.contains(&cid) {
+                                children.push(cid);
+                            } else if c.ref_count() != 0 {
+                                match c.graph_node() {
+                                    GraphNode::Leaf => {}
+                                    GraphNode::Compound(sub) if c.is_sole_reference() && sub.len() <= 64 => {
+                                        walk.push(c);
+                                    }
+                                    _ => { may_reach_indirect = true; }
+                                }
+                            }
                         }
                     }
+                    GraphNode::Leaf => {}
+                    GraphNode::Promise | GraphNode::Ref | GraphNode::Thunk | GraphNode::Task | GraphNode::External => {
+                        may_reach_indirect = true;
+                    }
                 }
-                GraphNode::Leaf => {}
-                GraphNode::Promise | GraphNode::Ref | GraphNode::Thunk | GraphNode::Task | GraphNode::External => {
-                    may_reach_indirect = true;
+                while let Some(cur) = walk.pop() {
+                    if let GraphNode::Compound(fields) = cur.graph_node() {
+                        for &c in fields {
+                            if c.is_scalar() { continue; }
+                            let cid = c.id();
+                            if set.contains(&cid) {
+                                children.push(cid);
+                            } else if c.ref_count() != 0 {
+                                match c.graph_node() {
+                                    GraphNode::Leaf => {}
+                                    GraphNode::Compound(sub) if c.is_sole_reference() && sub.len() <= 64 => {
+                                        walk.push(c);
+                                    }
+                                    _ => { may_reach_indirect = true; }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             drop(root);
@@ -1030,41 +1028,17 @@ impl Objects {
         std::mem::forget(std::mem::take(&mut self.scratch_values));
     }
 
-    /// Record a non-owning ID of a replaced extension or version state so `end_declaration` can
-    /// immediately drop its index entry if no snapshot still references it.
-    #[inline]
-    pub(crate) fn note_superseded(&mut self, o: Ref<'_>) {
-        if !o.is_scalar() && !o.is_persistent() {
-            self.superseded.push(o.id());
-        }
-    }
-
     pub(crate) fn end_declaration(&mut self) {
         self.published.declarations = None;
         self.owned_states.clear();
         self.owned_versions.clear();
         self.clear_memo();
-        if !self.superseded.is_empty() {
-            let ids = std::mem::take(&mut self.superseded);
-            let dead_esc_refs: Vec<ObjId> = ids.iter().copied()
-                .filter(|id| self.escaped_with_refs.get(id).is_some_and(|n| n.ref_handle().is_sole_reference()))
-                .collect();
-            if !dead_esc_refs.is_empty() { release_root_set_cascade(&mut self.escaped_with_refs, dead_esc_refs); }
-            let dead_esc: Vec<ObjId> = ids.iter().copied()
-                .filter(|id| self.escaped.get(id).is_some_and(|n| n.ref_handle().is_sole_reference()))
-                .collect();
-            if !dead_esc.is_empty() { release_root_set_cascade(&mut self.escaped, dead_esc); }
-            let dead_pub: Vec<ObjId> = ids.iter().copied()
-                .filter(|id| self.published.nodes.get(id).is_some_and(|n| n.ref_handle().is_sole_reference()))
-                .collect();
-            if !dead_pub.is_empty() { self.published.release(dead_pub); }
-        }
-        let sets_grew = self.published.nodes.len() > self.published.live_after_sweep.saturating_add(64)
-            || self.escaped.len() > self.escaped_live_after_sweep.saturating_add(32)
-            || self.escaped_with_refs.len() > self.escaped_with_refs_live_after_sweep.saturating_add(32);
+        let sets_grew = self.published.nodes.len() > self.published.live_after_sweep
+            || self.escaped.len() > self.escaped_live_after_sweep
+            || self.escaped_with_refs.len() > self.escaped_with_refs_live_after_sweep;
         let big_growth = sets_grew
-            && lean_rt::obj::big_object_bytes()
-                >= self.big_live_after_sweep.saturating_add((self.big_live_after_sweep / 2).max(16 << 20));
+            && lean_rt::obj::big_object_bytes_approx()
+                >= self.big_live_after_sweep.saturating_add((self.big_live_after_sweep / 2).max(32 << 20));
         if big_growth {
             self.handoff_pure.retain(|o| {
                 let rc = o.ref_handle().ref_count();
@@ -1129,7 +1103,6 @@ impl Objects {
 
     /// After a module, whose extension states the next one no longer reads: release what only the index keeps.
     pub(crate) fn end_module(&mut self) {
-        self.superseded.clear();
         self.end_declaration();
         self.cell_parts.clear();
         self.handoff_pure.clear();
@@ -3351,7 +3324,7 @@ mod tests {
     }
 
     #[test]
-    fn superseded_state_releases_pinned_big_array_at_end_declaration() {
+    fn collect_fixpoint_releases_big_array_behind_unindexed_wrapper() {
         type Native = crate::meta::Meta;
         let (mut rt, _) = crate::elab::lean_meta::load_rt::<Native>(lean_rt::images::Images::new(Vec::new()), None);
         let mut elab = crate::elab::Elab::new(Native::new(
@@ -3363,8 +3336,7 @@ mod tests {
             let mut objects = Objects::default();
             // Simulate an extension state wrapper pinning a large (>512B) backing array behind an unindexed inner ctor.
             let big = Obj::array((0..1024usize).map(Obj::scalar));
-            let big_sz = big.borrow().cell_size();
-            assert!(big_sz > 512);
+            assert!(big.borrow().cell_size() > 512);
             let inner = Obj::ctor(0, [big], 0);
             let state = Obj::ctor(0, [inner], 0);
 
@@ -3372,18 +3344,17 @@ mod tests {
             assert!(stable);
             assert!(objects.published.contains(kept.borrow()));
             let id = kept.borrow().id();
+            let probe = kept.borrow().field(0).field(0).to_owned();
 
-            // Replace the state and drop all external handles: only `published.nodes` still holds it.
-            objects.note_superseded(kept.borrow());
+            // Drop all external handles: only `published.nodes` still pins `kept` and `probe`.
             drop(kept);
             drop(state);
             assert!(objects.published.nodes.contains(&id));
+            assert!(!probe.borrow().is_sole_reference(), "published wrapper should still pin the backing array");
 
-            let before = lean_rt::obj::big_object_bytes();
-            objects.end_declaration();
-            let after = lean_rt::obj::big_object_bytes();
-            assert!(!objects.published.nodes.contains(&id), "superseded wrapper should be released at end_declaration");
-            assert!(after + big_sz <= before, "backing big array should be freed with its superseded wrapper");
+            objects.published.collect_fixpoint(&mut objects.persistent);
+            assert!(!objects.published.nodes.contains(&id), "fixpoint sweep should release dead wrapper");
+            assert!(probe.borrow().is_sole_reference(), "backing big array should be released with its dead wrapper");
         });
     }
 }
