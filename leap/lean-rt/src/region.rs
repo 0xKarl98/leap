@@ -519,10 +519,8 @@ pub struct RegionArena {
 impl RegionArena {
     fn open_inner(dir: &std::path::Path, base: usize, cap: usize, register_immutable: bool) -> Result<Self, Error> {
         std::fs::create_dir_all(dir)?;
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owner_pid = std::process::id();
-        let path = dir.join(format!(".zygote-pack-{owner_pid}-{id}.tmp"));
+        let path = dir.join(format!(".zygote-pack-{}.tmp", leap_sys::fs::unique_name()));
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
         let _ = std::fs::remove_file(&path);
         let mapped = map_file_range(&file, 0, cap, base, true)?;
@@ -1081,7 +1079,7 @@ impl Compactor {
             Error::Format(e) => Error::Format(format!("{}: {e}", path.display())),
             e => e,
         })?;
-        let temp = path.with_extension(format!("tmp{}", std::process::id()));
+        let temp = path.with_extension(format!("tmp{}", leap_sys::fs::unique_name()));
         let mut file = File::options().write(true).create(true).truncate(true).open(&temp)?;
         file.write_all(&part.bytes)?;
         std::fs::rename(&temp, path)?;
@@ -2005,8 +2003,24 @@ mod tests {
             let r = CompactedMapping::read(&path, &[], |_| unreachable!()).unwrap();
             assert_eq!(r.root().field(0).str(), long);
             let begin = r.0.map_begin;
-            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-            assert!(maps.lines().any(|l| l.starts_with(&format!("{begin:x}-")) && l.ends_with(path.to_str().unwrap())), "{maps}");
+            #[cfg(target_os = "linux")]
+            {
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                assert!(maps.lines().any(|l| l.starts_with(&format!("{begin:x}-")) && l.ends_with(path.to_str().unwrap())), "{maps}");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(begin % page_size(), 0, "freed region must have its own page-aligned mapping");
+                let lsof = if std::path::Path::new("/usr/sbin/lsof").is_file() { "/usr/sbin/lsof" } else { "lsof" };
+                let out = std::process::Command::new(lsof)
+                    .args(["-Fn", "-p", &std::process::id().to_string()])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "lsof failed: {}", String::from_utf8_lossy(&out.stderr));
+                let files = String::from_utf8_lossy(&out.stdout);
+                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                assert!(files.lines().any(|l| l.strip_prefix('n').is_some_and(|p| p == path.to_str().unwrap() || p == canon.to_str().unwrap())), "{files}");
+            }
             let (size, base, offset) = r.layout();
             let mut object = Obj::ctor(0, [Obj::string("file"), r.root().to_owned()], 25);
             object.set_scalar_field(2, 0, size);

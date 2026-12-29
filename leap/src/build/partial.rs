@@ -402,9 +402,7 @@ pub(crate) fn record(cache: &Path, hash: &Hash) -> Result<Option<Record>, String
 /// A name for a file written beside its place in `dir` and renamed into it, of the artifact `hash`: one of its own in
 /// this process, so that two writers of the same artifact never share one.
 fn temp(dir: &Path, what: &str, hash: &Hash) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    dir.join(format!(".{what}-{}-{}-{n}", crate::artifact::hex(hash), std::process::id()))
+    dir.join(format!(".{what}-{}-{}", crate::artifact::hex(hash), leap_sys::fs::unique_name()))
 }
 
 /// Write `record`, the record of the partial artifact `hash`, into the user's cache `cache`, replacing it by rename.
@@ -698,6 +696,23 @@ pub(crate) fn whole(path: &Path, hash: &Hash) -> Result<PathBuf, CacheError> {
     Ok(path.to_path_buf())
 }
 
+/// The file of the artifact `hash` at `path`, of the directory `directory`, open, with its section `section` in it: as it is when it
+/// reaches so far, whatever the cache has beside it, else once the artifact is completed ([`whole`]).
+pub(crate) fn open_with(path: &Path, hash: &Hash, directory: &crate::artifact::Directory, section: Section) -> Result<std::fs::File, CacheError> {
+    let fail = |cause: String| CacheError { artifact: *hash, module: None, theorem: None, cause: format!("{}: {cause}", path.display()) };
+    let open = |path: &Path| -> Result<(std::fs::File, usize), CacheError> {
+        let file = std::fs::File::open(path).map_err(|e| fail(leap_sys::mmap::unless_limit(e).to_string()))?;
+        let len = file.metadata().map_err(|e| fail(e.to_string()))?.len() as usize;
+        Ok((file, len))
+    };
+    let (file, len) = open(path)?;
+    if directory.within(section, len) { return Ok(file); }
+    // The very file that is read: a record that was removed meanwhile leaves the prefix.
+    let (file, len) = open(&whole(path, hash)?)?;
+    if !directory.within(section, len) { return Err(fail(format!("{len} bytes, without its {section:?}, and no record admits it as a prefix"))); }
+    Ok(file)
+}
+
 /// [`whole`], ending the process on a cache failure ([`fatal`]).
 pub(crate) fn whole_or_exit(path: &Path, hash: &Hash) -> PathBuf {
     whole(path, hash).unwrap_or_else(|e| fatal(&e))
@@ -961,10 +976,25 @@ pub(crate) mod tests {
         let name = "build::partial::tests::a_limit_on_open_files_is_reported";
         let stderr = in_home(name, EXIT, &[(DIR, dir.to_str().unwrap())], || {
             let dir = of_child.clone().expect("the directory");
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("LEAP_TEST_NOFILE_LOWERED").is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let status = std::process::Command::new("/bin/sh")
+                    .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+                    .arg(&exe)
+                    .args([name, "--exact", "--nocapture", "--test-threads=1"])
+                    .env("LEAP_TEST_NOFILE_LOWERED", "1")
+                    .status()
+                    .unwrap();
+                std::process::exit(status.code().unwrap_or(1));
+            }
             leap_sys::mmap::end_at_limit(at_limit);
             report_failures_to(dir.join("message"), dir.join("failures"));
-            let lowered = std::process::Command::new("prlimit").args(["--pid", &std::process::id().to_string(), "--nofile=64:64"]).status().unwrap();
-            assert!(lowered.success());
+            #[cfg(not(target_os = "macos"))]
+            {
+                let lowered = std::process::Command::new("prlimit").args(["--pid", &std::process::id().to_string(), "--nofile=64:64"]).status().unwrap();
+                assert!(lowered.success());
+            }
             let mut open = Vec::new();
             let e = loop {
                 match std::fs::File::open("/dev/null") { Ok(f) => open.push(f), Err(e) => break e }
@@ -1030,6 +1060,38 @@ pub(crate) mod tests {
             std::fs::remove_file(crate::artifact::partial_record(&cache, &hash)).unwrap();
             assert!(Artifact::map(&path, &hash).is_err() && Artifact::header(&path, &hash).is_err());
             assert!(Artifact::remap(&path, &hash, &header, &directory).is_err());
+        });
+    }
+
+    /// A section of a whole file is read whatever the cache has beside it: a record that doesn't parse, of another cut, or none that can be
+    /// read. Only a prefix without the section is completed, and one that no record admits is an error.
+    #[test]
+    fn a_whole_file_needs_no_record() {
+        in_home("build::partial::tests::a_whole_file_needs_no_record", 0, &[], || {
+            use std::io::Read;
+            let (cache, hash) = user_cache_with_artifact();
+            let served = cache.join("served");
+            std::fs::create_dir_all(&served).unwrap();
+            let url = format!("{}/deferred", super::super::dependency_cache::tests::serve(served.clone()));
+            let path = crate::artifact::path(&cache.join("artifacts"), &hash);
+            let (_, directory) = Artifact::header(&path, &hash).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let read = || open_with(&path, &hash, &directory, Section::ColdEntries).map(|mut f| { let mut b = Vec::new(); f.read_to_end(&mut b).unwrap(); b });
+            let record = crate::artifact::partial_record(&cache, &hash);
+            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+            std::fs::write(&record, "no record").unwrap();
+            assert_eq!(read().unwrap(), bytes);
+            std::fs::remove_dir_all(record.parent().unwrap()).unwrap();
+            std::fs::write(record.parent().unwrap(), "no directory").unwrap();
+            assert_eq!(read().unwrap(), bytes);
+            std::fs::remove_file(record.parent().unwrap()).unwrap();
+            let (_, _, frame) = install(&cache, &hash, &url, false);
+            std::fs::write(served.join("deferred"), &frame).unwrap();
+            assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64);
+            assert_eq!(read().unwrap(), bytes);
+            std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+            assert!(read().unwrap_err().cause.contains("without its ColdEntries"));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64 - 1, "left as it is");
         });
     }
 

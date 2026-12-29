@@ -154,7 +154,7 @@ fn identity(meta: &std::fs::Metadata) -> [u64; 3] {
 /// Hasher seeded with this executable as it is on disk and `LEAP_TOOLCHAIN`.
 fn exe_toolchain_hasher() -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
-    let exe = std::env::current_exe().expect("this executable");
+    let exe = leap_sys::process::current_exe().expect("this executable");
     h.update(exe.as_os_str().as_encoded_bytes());
     if let Ok(meta) = std::fs::metadata(&exe) {
         for x in identity(&meta) {
@@ -215,7 +215,7 @@ fn is_toolchain_file(path: &Path, exe: &Path, toolchain: Option<&Path>) -> bool 
     path.starts_with("/usr/lib") || path.starts_with("/lib")
 }
 
-/// Process `pid` and its descendants.
+/// Process `pid` and its descendants, in the numbers of `/proc` ([`leap_sys::procfs`]).
 fn tree(pid: u32, out: &mut Vec<u32>) {
     out.push(pid);
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return };
@@ -495,12 +495,11 @@ fn read_with_stop(
     if workers <= 1 {
         run_worker();
     } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (1..workers).map(|_| s.spawn(run_worker)).collect();
-            run_worker();
-            for h in handles {
-                h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        leap_sys::process::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(run_worker);
             }
+            run_worker();
         });
     }
 }
@@ -729,7 +728,7 @@ pub(crate) fn snapshot_before_release() {
     SNAPSHOTS.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(by_path) = slot.as_mut() else { return };
-        present_mappings(std::process::id(), leap_sys::mmap::page_size() as u64, by_path);
+        if let Ok(me) = leap_sys::procfs::own_number() { present_mappings(me, leap_sys::mmap::page_size() as u64, by_path); }
     });
 }
 
@@ -744,7 +743,7 @@ pub(super) fn record(inputs: &super::Inputs, started: &mut Started) {
     }
     let page = leap_sys::mmap::page_size() as u64;
     let mut pids = Vec::new();
-    tree(std::process::id(), &mut pids);
+    if let Ok(me) = leap_sys::procfs::own_number() { tree(me, &mut pids); }
     let mut by_path = pre.unwrap_or_default();
     for &p in &pids {
         present_mappings(p, page, &mut by_path);
@@ -777,7 +776,7 @@ pub(super) fn record(inputs: &super::Inputs, started: &mut Started) {
     }
     write_list(&file, &files);
 
-    let exe = std::env::current_exe().expect("this executable");
+    let exe = leap_sys::process::current_exe().expect("this executable");
     let tc_env = std::env::var_os("LEAP_TOOLCHAIN").map(PathBuf::from);
     let tc_added: Vec<Listed> = files
         .into_iter()
@@ -974,13 +973,13 @@ mod tests {
         let (untouched, 0) = crate::artifact::map_immutable_range(&file, 0, page).unwrap() else { panic!("aligned") };
         let (touched, 0) = crate::artifact::map_immutable_range(&file, page * 20, page).unwrap() else { panic!("aligned") };
         let mut before = std::collections::BTreeMap::new();
-        present_mappings(std::process::id(), page as u64, &mut before);
+        present_mappings(leap_sys::procfs::own_number().unwrap(), page as u64, &mut before);
         assert!(before.get(&path).is_none_or(Vec::is_empty), "untouched warm mappings should have no present PTEs");
         // Touch page 20 and verify it is recorded while page 0 in the separate untouched mapping remains absent.
         let val = std::hint::black_box(touched[0]);
         assert_eq!(val, 42);
         let mut after = std::collections::BTreeMap::new();
-        present_mappings(std::process::id(), page as u64, &mut after);
+        present_mappings(leap_sys::procfs::own_number().unwrap(), page as u64, &mut after);
         let ranges = merge(after.get_mut(&path).expect("touched mapping present"), bytes.len() as u64);
         assert!(ranges.iter().any(|&(off, len)| off <= (page * 20) as u64 && off + len >= (page * 21) as u64));
         assert!(ranges.iter().all(|&(off, _)| off > 0), "untouched page 0 should not be recorded");

@@ -13,6 +13,7 @@ pub(in crate::elab) use diagnostics::DeprecationHint;
 pub(in crate::elab) use do_handlers::DoOp;
 mod env;
 pub(crate) mod emit_c;
+pub(crate) mod emit_ilean;
 pub(crate) use env::{SPEC_CACHE_EXT, ignores_imported_entries};
 #[cfg(test)]
 pub(crate) use env::split_entries;
@@ -416,10 +417,15 @@ pub struct MetaHost<C: Core> {
     native_lib: Option<std::path::PathBuf>,
     /// The modules the environment's library has code for but of another image (`LEAP_NATIVE_REPORT`).
     native_stale: Vec<String>,
+    /// Standard grammar closures recognized while registering the builtin parsers.
+    parser_collectors: Option<parser_ext::Collectors>,
     /// The regular `[init]` initializers of each image outside the startup roots' closure ([`STARTUP_ROOTS`]), by
     /// image index: the first import that reaches the image (a module's header, an `importModules` with `loadExts`)
     /// runs them (`env::run_initializers`), as Lean's `runInitAttrs` does at import.
     pending_inits: FxHashMap<usize, Vec<u32>>,
+    /// The `[builtin_init]` initializers of those images, each its declaration and its initializing function: only a library's
+    /// plugin runs them.
+    builtin_inits: FxHashMap<usize, Vec<(u32, Option<u32>)>>,
     /// The static imports of a `--run-main` program outside [`STARTUP_ROOTS`] and `LeapMeta`, in stock
     /// `EmitC.emitInitFn` / `emitLegacyInitFn` order, with the phase-filtered initializers (`[builtin_init]` and
     /// `[init]`) that run for each image entry. They run inside the forked program process (`env::run_module_main`)
@@ -958,6 +964,7 @@ impl<C: Core> Host for MetaHost<C> {
                         Some(decl) => (decl, 0),
                         None => match env::visible_build_ir_decl(rt, raw)
                             .or_else(|| env::visible_dep_ir_decl(rt, id, raw))
+                            .or_else(|| env::plugin_ir_decl(rt, raw))
                         {
                             Some(decl) => (decl, 0),
                             None => match env::enclosing_local_ir_decl(rt, raw) {
@@ -1266,10 +1273,16 @@ pub fn note_record(names: &crate::name::Names, r: &crate::record::Record) {
 }
 
 /// A record Lean code made, with its entries of the extensions whose module states take the module's records
-/// (`LeapMeta.newRecords`).
-struct LeanRecord {
-    record: String,
-    entries: Obj<lean_rt::view::Array<Any>>,
+/// (`LeapMeta.newRecords`), or a `defaultInstanceExtension` state view from a direct `setState`.
+enum LeanRecord {
+    Entry {
+        record: String,
+        entries: Obj<lean_rt::view::Array<Any>>,
+    },
+    DefaultInstances {
+        view: std::sync::Arc<crate::info::DefaultInstanceView>,
+        carry: Option<(usize, env::State)>,
+    },
 }
 
 /// Log a record the native elaborator made for module `module` of a file build (or stock's, for a module that
@@ -1403,6 +1416,7 @@ fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State
     // record will replay that change. Keep the state until the corresponding scope pops.
     let mut registered_hints = 0;
     let mut registered_instances = 0;
+    let mut registered_default_instances = 0;
     if let Some(out) = &out {
         for record in out.borrow().iter() {
             for entry in record.snd().iter() {
@@ -1410,7 +1424,36 @@ fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State
                 replayed.retain(|(name, _)| *name != ext);
                 registered_hints += usize::from(ext == overlay::UNIFICATION_HINT_EXTENSION);
                 registered_instances += usize::from(ext == instances::EXTENSION);
+                registered_default_instances += usize::from(ext == env::DEFAULT_INSTANCE_EXT);
             }
+        }
+    }
+    let mut recs = out.as_ref().map_or_else(Vec::new, lean_records);
+    if let Some(&(_, _, di_idx)) = taken.iter().find(|(n, _, _)| n == env::DEFAULT_INSTANCE_EXT)
+        && let Some((mut expected, after)) = env::default_instance_views_diff(rt, env0_root.ref_handle(), env1_held.ref_handle()).map_err(tr)?
+    {
+        if registered_default_instances > 0 {
+            let names = &mut rt.elab().m.st().names;
+            for r in &recs {
+                let LeanRecord::Entry { record, .. } = r else { continue };
+                if !record.contains("\"defaultInstance\"") { continue; }
+                if let Ok(crate::record::Record::DefaultInstance { name, class, priority }) =
+                    crate::record::Record::from_json(names, &crate::json::J::parse(record))
+                {
+                    expected.push(class, name, priority);
+                }
+            }
+        }
+        if expected != after {
+            let carry = if registered_default_instances == 0 {
+                if !replayed.iter().any(|(_, idx)| *idx == di_idx) && !carried.contains(&di_idx) {
+                    carried.push(di_idx);
+                }
+                None
+            } else {
+                env::snapshot_extension_state(rt, checked, di_idx).map_err(tr)?.map(|s| (di_idx, s))
+            };
+            recs.push(LeanRecord::DefaultInstances { view: std::sync::Arc::new(after), carry });
         }
     }
     if hints {
@@ -1484,7 +1527,7 @@ fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State
     overlay::take_up_local_simp(rt, env0_root.ref_handle(), env1_held.ref_handle()).map_err(tr)?;
     carried.extend(replayed.into_iter().map(|(_, idx)| idx));
     env::carry(rt, checked, &carried).map_err(tr)?;
-    Ok(out.as_ref().map_or_else(Vec::new, lean_records))
+    Ok(recs)
 }
 
 fn extra_mod_uses_name<C: Core>(rt: &mut Rt<MetaHost<C>>) -> lean_rt::interp::R<String> {
@@ -1574,7 +1617,7 @@ type NewRecords = lean_rt::view::Array<lean_rt::view::Prod<lean_rt::view::Str, l
 /// The records of `newRecords`' array `arr`.
 fn lean_records(arr: &Obj<NewRecords>) -> Vec<LeanRecord> {
     arr.borrow().iter().map(|pair| {
-        LeanRecord { record: pair.fst().as_str().to_owned(), entries: pair.snd().to_owned() }
+        LeanRecord::Entry { record: pair.fst().as_str().to_owned(), entries: pair.snd().to_owned() }
     }).collect()
 }
 
@@ -2087,7 +2130,7 @@ impl RegionHeaderCache {
             Self::decode_into(&raw, &mut merged);
         }
         let bytes = Self::encode(&merged);
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let tmp = path.with_extension(format!("{}.tmp", leap_sys::fs::unique_name()));
         if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
             return;
         }
@@ -2367,12 +2410,38 @@ pub(super) fn startup_pack_range() -> Option<(usize, usize)> {
     STARTUP_PACK.with(|cell| cell.borrow().as_ref().map(|p| (p.range.begin(), p.range.size())))
 }
 
-/// Pack all immutable reachable artifact sections (`Entries`, `ColdEntries`, `Ir`) into a single cached read-only
+/// Retention budget for `~/.cache/leap/region-packs/`.
+///
+/// On 4 KiB-page hosts, only multi-module builds and workspace-prefix sets write packs, so keeping at
+/// most 2 packs suffices. On `> 4 KiB` hosts (e.g. Apple Silicon macOS at 16 KiB), standalone and
+/// single-module builds also rely on packs to avoid CoW-relocating 4 KiB-aligned sections; a fixed
+/// count of 2 thrashes whenever a user switches between two Mathlib projects plus a toolchain-only
+/// build or prewarm. An 8 GiB byte budget walks packs newest-first and keeps each pack that fits in
+/// the remaining budget (so an older smaller pack, such as the toolchain pack, can stay when a larger
+/// older pack is evicted), keeping two Mathlib packs (~1.4 GiB each) plus smaller ones resident together
+/// while capping disk usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionPackBudget {
+    Count(usize),
+    Bytes(u64),
+}
+
+const REGION_PACK_MAX_BYTES_LARGE_PAGE: u64 = 8 << 30;
+
+fn region_pack_budget_for_page_size(page_size: usize) -> RegionPackBudget {
+    if page_size > crate::artifact::PAGE {
+        RegionPackBudget::Bytes(REGION_PACK_MAX_BYTES_LARGE_PAGE)
+    } else {
+        RegionPackBudget::Count(2)
+    }
+}
+
+/// Pack the immutable reachable artifact sections ([`PACKED_SECTIONS`]) into a single cached read-only
 /// `MAP_SHARED` file at `STARTUP_PACK_BASE`, collapsing thousands of per-module `rw-p` VMAs into one VMA.
-fn prune_region_packs(dir: &std::path::Path, keep_stem: &str, max_packs: usize) {
+fn prune_region_packs(dir: &std::path::Path, keep_stem: &str, budget: RegionPackBudget) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
-    let mut packs: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut packs: Vec<(std::time::SystemTime, u64, String)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
@@ -2386,20 +2455,43 @@ fn prune_region_packs(dir: &std::path::Path, keep_stem: &str, max_packs: usize) 
             continue;
         }
         if let Some(stem) = name.strip_suffix(".pack") {
-            let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-            packs.push((mtime, stem.to_string()));
+            let meta = entry.metadata().ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+            let size = meta.map_or(0, |m| m.len());
+            packs.push((mtime, size, stem.to_string()));
         }
     }
-    if packs.len() <= max_packs { return; }
     packs.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut kept = 0usize;
-    for (_, stem) in packs {
-        if stem == keep_stem || kept + 1 < max_packs {
-            kept += 1;
-            continue;
+    match budget {
+        RegionPackBudget::Count(max_packs) => {
+            if packs.len() <= max_packs { return; }
+            let mut kept = 0usize;
+            for (_, _, stem) in packs {
+                if stem == keep_stem || kept + 1 < max_packs {
+                    kept += 1;
+                    continue;
+                }
+                let _ = std::fs::remove_file(dir.join(format!("{stem}.pack")));
+                let _ = std::fs::remove_file(dir.join(format!("{stem}.idx")));
+            }
         }
-        let _ = std::fs::remove_file(dir.join(format!("{stem}.pack")));
-        let _ = std::fs::remove_file(dir.join(format!("{stem}.idx")));
+        RegionPackBudget::Bytes(max_bytes) => {
+            let mut used: u64 = packs
+                .iter()
+                .find(|(_, _, stem)| stem == keep_stem)
+                .map_or(0, |(_, size, _)| *size);
+            for (_, size, stem) in packs {
+                if stem == keep_stem {
+                    continue;
+                }
+                if used.saturating_add(size) <= max_bytes {
+                    used = used.saturating_add(size);
+                    continue;
+                }
+                let _ = std::fs::remove_file(dir.join(format!("{stem}.pack")));
+                let _ = std::fs::remove_file(dir.join(format!("{stem}.idx")));
+            }
+        }
     }
 }
 
@@ -2526,8 +2618,8 @@ fn write_startup_pack_if_missing(mut raw: Vec<([u8; 32], std::path::PathBuf, usi
         planned.push((hash, path, off, len, cursor));
         cursor += len.next_multiple_of(4096);
     }
-    let pack_tmp = dir.join(format!("{stem}.pack.tmp.{}", std::process::id()));
-    let idx_tmp = dir.join(format!("{stem}.idx.tmp.{}", std::process::id()));
+    let pack_tmp = dir.join(format!("{stem}.pack.tmp.{}", leap_sys::fs::unique_name()));
+    let idx_tmp = dir.join(format!("{stem}.idx.tmp.{}", leap_sys::fs::unique_name()));
     let out_file = std::fs::File::create(&pack_tmp).ok()?;
     // Cap individual write(2) calls at 64 KiB so filesystems with large folios (e.g. ext4 on Linux 7.0)
     // do not allocate 1-2 MiB folios in the page cache that inflate the PSS of later mappings.
@@ -2584,72 +2676,23 @@ fn write_startup_pack_if_missing(mut raw: Vec<([u8; 32], std::path::PathBuf, usi
     } else {
         let _ = std::fs::remove_file(&idx_tmp);
     }
-    prune_region_packs(&dir, &stem, 2);
+    prune_region_packs(&dir, &stem, region_pack_budget_for_page_size(leap_sys::mmap::page_size()));
     Some((key, pack_path, idx_path))
 }
 
-/// Artifacts that have a partial-artifact record (`<cache>/partial/<hash>.json`).
-/// Leap only admits truncated partial artifacts when a matching record exists (`artifact::recorded_cut`),
-/// so any artifact absent from `Known` is whole and needs no `stat(2)` in `section_in_file_with`.
-enum PartialRecords {
-    Known(rustc_hash::FxHashSet<[u8; 32]>),
-    Unknown,
-}
-
-fn partial_record_hashes_in(cache: &std::path::Path) -> PartialRecords {
-    let dir = cache.join("partial");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PartialRecords::Known(Default::default()),
-        Err(_) => return PartialRecords::Unknown,
-    };
-    let mut out = rustc_hash::FxHashSet::default();
-    for entry in entries {
-        let Ok(entry) = entry else { return PartialRecords::Unknown };
-        let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else { continue };
-        if let Ok(hash) = crate::artifact::of_hex(stem) {
-            out.insert(hash);
-        }
-    }
-    PartialRecords::Known(out)
-}
-
-fn partial_record_hashes() -> PartialRecords {
-    partial_record_hashes_in(&crate::artifact::user_cache())
-}
-
-/// Whether the bytes of `section` of the artifact at `path` with hash `artifact_hash` and directory `directory`
-/// are in its file: a partial artifact lacks its cold entries until it is completed (`build::partial`).
-fn section_in_file_with(
-    artifact_hash: &[u8; 32],
-    path: &std::path::Path,
-    directory: &crate::artifact::Directory,
-    section: crate::artifact::Section,
-    partials: &PartialRecords,
-) -> bool {
-    if section != crate::artifact::Section::ColdEntries {
-        return true;
-    }
-    if let PartialRecords::Known(hashes) = partials
-        && !hashes.contains(artifact_hash)
-    {
-        return true;
-    }
-    std::fs::metadata(path).is_ok_and(|m| directory.within(section, m.len() as usize))
-}
+/// The sections of an artifact that a region pack holds: those whose pages a start over it reads. Its cold entries, which a partial artifact
+/// lacks, are mapped from the artifact on first use ([`lean_rt::images::DeferredCold`]).
+const PACKED_SECTIONS: [crate::artifact::Section; 2] = [crate::artifact::Section::Entries, crate::artifact::Section::Ir];
 
 /// The sections packed together for the entire toolchain.
 fn toolchain_sections(set: &crate::build::deps::DependencySet) -> Vec<([u8; 32], std::path::PathBuf, usize, usize)> {
-    let partials = partial_record_hashes();
     let cap = set.modules.len().saturating_mul(3);
     let mut raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)> = Vec::with_capacity(cap);
     let mut seen_hashes = DigestHashSet::with_capacity_and_hasher(cap, Default::default());
     for m in &set.modules {
-        for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+        for sec in PACKED_SECTIONS {
             if let Ok((off, len, hash)) = m.directory.place(sec)
                 && len >= 96
-                && section_in_file_with(&m.hash, &m.path, &m.directory, sec, &partials)
                 && seen_hashes.insert(hash)
             {
                 raw.push((hash, m.path.clone(), off, len));
@@ -2665,15 +2708,13 @@ pub(crate) fn has_startup_pack(set: &crate::build::deps::DependencySet) -> bool 
     if region_packs_off() || !cache_dir().join("region-packs").is_dir() {
         return false;
     }
-    let partials = partial_record_hashes();
     let cap = set.modules.len().saturating_mul(3);
     let mut keys: Vec<([u8; 32], usize)> = Vec::with_capacity(cap);
     let mut seen_hashes = DigestHashSet::with_capacity_and_hasher(cap, Default::default());
     for m in &set.modules {
-        for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+        for sec in PACKED_SECTIONS {
             if let Ok((_, len, hash)) = m.directory.place(sec)
                 && len >= 96
-                && section_in_file_with(&m.hash, &m.path, &m.directory, sec, &partials)
                 && seen_hashes.insert(hash)
             {
                 keys.push((hash, len));
@@ -2714,7 +2755,6 @@ enum StartupPackMatch {
 /// and returning the module count. Used both for the allocation-free key pass and the cold pack writer.
 fn visit_startup_pack_sections(
     roots: &[String],
-    partials: &PartialRecords,
     mut visit: impl FnMut([u8; 32], &std::path::Path, usize, usize),
 ) -> usize {
     let toolchain = toolchain_set();
@@ -2723,14 +2763,13 @@ fn visit_startup_pack_sections(
     let mut seen_hashes = DigestHashSet::with_capacity_and_hasher(est_mods.saturating_mul(3), Default::default());
     let mut mod_count = 0usize;
     let mut push_sections = |name: &str, d: &DependencyImage| {
-        for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+        for sec in PACKED_SECTIONS {
             if sec == crate::artifact::Section::Ir {
                 let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(name)) || !toolchain_module(name);
                 if !want_ir { continue; }
             }
             if let Ok((off, len, hash)) = d.directory.place(sec)
                 && len >= 96
-                && (sec != crate::artifact::Section::ColdEntries || section_in_file_with(&d.hash, &d.path, &d.directory, sec, partials))
                 && seen_hashes.insert(hash)
             {
                 visit(hash, &d.path, off, len);
@@ -2790,15 +2829,28 @@ fn visit_startup_pack_sections(
     mod_count
 }
 
+/// Whether a build may create a new shared region pack in `~/.cache/leap/region-packs/`.
+///
+/// On 4 KiB-page hosts, individual `.oleap` sections (`artifact::PAGE = 4096`) already fixed-map
+/// read-only without CoW relocation, so pack creation is limited to multi-module builds and shared
+/// workspace-prefix sets. On hosts with larger pages (e.g. Apple Silicon macOS at 16 KiB or 64 KiB
+/// aarch64 Linux), most 4 KiB-aligned sections cannot fixed-map and would otherwise be displaced and
+/// CoW-relocated into ~1.2 GiB of private anonymous memory on every small-project build, so creating
+/// the pack once pays off immediately even for single-module builds.
+fn should_create_startup_pack(multi_module: bool, allow_ws_prefix: bool, page_size: usize) -> bool {
+    multi_module || allow_ws_prefix || page_size > crate::artifact::PAGE
+}
+
 fn prepare_startup_pack(roots: &[String]) -> StartupPackMatch {
     if region_packs_off() { return StartupPackMatch::None; }
-    // Only write a new pack when building enough modules that lane forking amortizes pack creation,
-    // or when building over a cached workspace-prefix set shared across incremental edits.
-    let allow_create = is_multi_module_build() || ALLOW_STARTUP_PACK_CREATE.with(std::cell::Cell::get);
-    let partials = partial_record_hashes();
+    let allow_create = should_create_startup_pack(
+        is_multi_module_build(),
+        ALLOW_STARTUP_PACK_CREATE.with(std::cell::Cell::get),
+        leap_sys::mmap::page_size(),
+    );
     let mut keys: Vec<([u8; 32], usize)> = Vec::new();
     let mut total_bytes = 0usize;
-    let mod_count = visit_startup_pack_sections(roots, &partials, |hash, _path, _off, len| {
+    let mod_count = visit_startup_pack_sections(roots, |hash, _path, _off, len| {
         keys.push((hash, len));
         total_bytes = total_bytes.saturating_add(len);
     });
@@ -2845,7 +2897,7 @@ fn prepare_startup_pack(roots: &[String]) -> StartupPackMatch {
             (map_pack(sub.key, sub.pack_len, &sub.pack_path, entries), false)
         } else if allow_create {
             let mut raw = Vec::with_capacity(keys.len());
-            visit_startup_pack_sections(roots, &partials, |hash, path, off, len| {
+            visit_startup_pack_sections(roots, |hash, path, off, len| {
                 raw.push((hash, path.to_path_buf(), off, len));
             });
             let Some((key, pack_path, idx_path)) = write_startup_pack_if_missing(raw, 16) else { return StartupPackMatch::None; };
@@ -3101,7 +3153,9 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         options_memo: FxHashMap::default(),
         native_lib: None,
         native_stale: Vec::new(),
+        parser_collectors: None,
         pending_inits: FxHashMap::default(),
+        builtin_inits: FxHashMap::default(),
         program_inits: Vec::new(),
         initialized_images: std::sync::Arc::default(),
         initializer_failures: Vec::new(),
@@ -3449,14 +3503,14 @@ impl<C: Core> Meta<C> {
                 .filter_map(|d| d.parent().and_then(|p| p.parent()).map(|p| p.join("bin/lean")))
                 .find(|p| p.exists())
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| std::env::current_exe().expect("the toolchain executable").display().to_string())
+                .unwrap_or_else(|| leap_sys::process::current_exe().expect("the toolchain executable").display().to_string())
         };
         {
             let runs = startup_runs;
             // The images of the startup roots' closure run their initializers now ([`STARTUP_ROOTS`]). The regular
             // ones of the others wait for an import that reaches them, their declarations uninitialized until then;
-            // their builtin ones never run, as an executable's unlinked modules' do not: such a declaration is its
-            // body's value, as in stock's interpreter.
+            // their builtin ones run for a library's plugin alone, as an executable's unlinked modules' do not: such a
+            // declaration is its body's value, as in stock's interpreter.
             let origins = std::mem::take(&mut rt.init_origins);
             if !origins.is_empty() {
                 assert_eq!(origins.len(), rt.init_order.len(), "an origin for each imported initializer");
@@ -3499,6 +3553,8 @@ impl<C: Core> Meta<C> {
                     } else if regular {
                         if let Some(init) = init { rt.uninitialized.insert(f, init); }
                         rt.host.pending_inits.entry(image).or_default().push(f);
+                    } else {
+                        rt.host.builtin_inits.entry(image).or_default().push((f, init));
                     }
                 }
                 if let Some(program_order) = &program_order {
@@ -3526,7 +3582,9 @@ impl<C: Core> Meta<C> {
             }
             let t = std::time::Instant::now();
             let n = rt.init_order.len();
+            rt.host.parser_collectors = parser_ext::Collectors::lookup(&rt);
             let failed = rt.run_inits();
+            rt.host.parser_collectors = None;
             rt.host.initializer_failures.extend(failed.iter().cloned());
             rt.release_prepared_cache();
             if std::env::var_os("LEAP_TRACE_META").is_some() || crate::cli::is_verbose() {
@@ -4686,7 +4744,7 @@ fn merge_learned_file(path: &std::path::Path, rows: &[(Vec<u8>, bool)]) {
     out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let Ok(bytes) = bincode::serialize(&out) else { return };
     if std::fs::create_dir_all(dir).is_err() { return; }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp.{}", leap_sys::fs::unique_name()));
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
@@ -5011,6 +5069,12 @@ pub(crate) fn restore_frontend_linters<C: Core>(e: &mut Elab<C>, saved: &Fronten
     rt.host.exts.restore_declared_realizations(saved.declared_realizations.clone());
 }
 
+/// After the last snapshots that an edit took back are gone: what [`restore_frontend_linters`] could not reclaim because
+/// they still held it.
+pub(crate) fn collect_taken_back<C: Core>(e: &mut Elab<C>) {
+    if let Some(mut meta) = Meta::enter(e) { meta.rt.host.exts.collect_taken_back(); }
+}
+
 /// The source backing the positioned syntax of a corpus diagnostic.
 pub fn diagnostic_file<C: Core>(e: &mut Elab<C>, file: &str, text: &str) -> Result<(), String> {
     let Some(mut meta) = Meta::enter(e) else { return Ok(()) };
@@ -5097,7 +5161,7 @@ pub fn prepare_program_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, 
     prepare_module_header(&mut meta.rt, module, file, text, settings).map_err(|Trap(t)| format!("meta layer: {t}"))
 }
 
-pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: Option<&str>) -> Result<(), String> {
+pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: Option<&str>, plugins: Option<crate::name::Name>) -> Result<(), String> {
     let module = e.module;
     e.deprecated_syntax = None;
     let settings = settings.unwrap_or(NO_LAKE_SETTINGS);
@@ -5110,13 +5174,13 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
     let rt = &mut meta.rt;
     prepare_module_header(rt, module, file, text, settings)
         .and_then(|()| traces::begin_profile(rt))
-        .and_then(|()| match env::run_initializers(rt, module)? {
-            Ok(()) => {
-                rt.release_prepared_cache();
-                crate::elab::return_freed_memory();
-                Ok(())
-            }
-            Err(e) => env::io_error_trap(rt, e, "the imports' initializers"),
+        .and_then(|()| {
+            // `runFrontend` loads the plugins before it processes the header.
+            if let Err(e) = env::start_plugins(rt, plugins)? { return env::io_error_trap(rt, e, "the plugins' initializers"); }
+            if let Err(e) = env::run_initializers(rt, module, false)? { return env::io_error_trap(rt, e, "the imports' initializers"); }
+            rt.release_prepared_cache();
+            crate::elab::return_freed_memory();
+            Ok(())
         })
         .and_then(|()| env::environment(rt, module))
         .and_then(|env| {
@@ -5188,7 +5252,7 @@ pub fn begin_stand_in_module<C: Core>(
         .and_then(|()| {
             let need_inits = has_noindex || env::first_unregistered_stock_ext(rt, private_data)?.is_some();
             if need_inits {
-                match env::run_initializers(rt, module)? {
+                match env::run_initializers(rt, module, false)? {
                     Ok(()) => {}
                     Err(e) => env::io_error_trap(rt, e, "the imports' initializers")?,
                 }
@@ -5200,7 +5264,7 @@ pub fn begin_stand_in_module<C: Core>(
                 match options::apply_module(rt, &env) {
                     Ok(()) => Ok(env),
                     Err(_) => {
-                        match env::run_initializers(rt, module)? {
+                        match env::run_initializers(rt, module, false)? {
                             Ok(()) => {}
                             Err(e) => env::io_error_trap(rt, e, "the imports' initializers")?,
                         }
@@ -5250,7 +5314,7 @@ pub fn take_file_reads<C: Core>(e: &mut Elab<C>) -> Option<FileReads> {
     };
     Some(FileReads {
         untracked: !observed.env.is_empty() || !observed.spawned.is_empty() || observed.clock || observed.wrote_non_temp
-            || !observed.listed.is_empty() || !observed.lstat.is_empty() || observed.stat_untracked,
+            || !observed.listed.is_empty() || !observed.lstat.is_empty() || observed.stat_untracked || imports.as_ref().is_some_and(|i| i.searched),
         // The current directory and resolved paths are the checkout's own path, as `fileName` is.
         path_observed: file_name || observed.cwd || !observed.real.is_empty(),
         dynamic_imports: imports.map(|i| i.outside.into_iter().collect()),
@@ -5268,12 +5332,15 @@ struct DynamicImports {
     /// Whether one of the imports failed, which Lean code can catch. It may succeed once the dependencies have the
     /// module or the build loads more of them, and neither is in a cache key.
     refused: bool,
+    /// Whether one looked in the directories of a search path that Lean code has set: what they have is in no cache key either.
+    searched: bool,
 }
 
 impl DynamicImports {
     fn merge(&mut self, other: Self) {
         self.outside.extend(other.outside);
         self.refused |= other.refused;
+        self.searched |= other.searched;
     }
 }
 
@@ -5285,8 +5352,8 @@ pub struct FileReads {
     pub files: Vec<lean_rt::prims::io::ObservedRead>,
     /// Those that its linters did.
     pub linter_files: Vec<lean_rt::prims::io::ObservedRead>,
-    /// Whether it read the environment or a clock, listed a directory, read a directory's or a link's metadata, started a process
-    /// or wrote a file, which the cache does not check: a build keeps its result all the same, as Lake does, whose traces do not
+    /// Whether it read the environment or a clock, listed a directory, read a directory's or a link's metadata, looked for modules on a
+    /// search path of its own, started a process or wrote a file, which the cache does not check: a build keeps its result all the same, as Lake does, whose traces do not
     /// name them; `lean FILE` elaborates its file each time.
     pub untracked: bool,
     /// Whether it observed its checkout's path: its `fileName`, the current directory or a resolved path.
@@ -5812,6 +5879,18 @@ pub struct StockImages {
 }
 
 impl StockImages {
+    /// Whether the module has both `[builtin_init]` and `[init]` declarations, whose common order stock's files don't have. Their places
+    /// in the source don't tell it either: a macro can give its commands any.
+    pub fn mixes_initializers(&self) -> bool {
+        use lean_native::exe_meta::read_init_attr_from_entries;
+        let private = self.olean.root(self.parts - 1).downcast::<lean_rt::views::ModuleData>().expect("a part `stock::read` checked");
+        ["Lean.builtinInitAttr", "Lean.regularInitAttr"].iter().all(|attribute| {
+            let mut inits = Vec::new();
+            for data in [private, self.ir_view] { read_init_attr_from_entries(data.entries().erase(), attribute, false, &mut inits); }
+            !inits.is_empty()
+        })
+    }
+
     /// Populate `ir_uses`, `own_ir`, and `compiler_uses` on `stock` after `begin_stand_in_module` has prepared the
     /// module's `Environment`, avoiding a redundant `env::environment` build before `options::prepare_import`.
     pub fn populate_mixing<C: Core>(&self, e: &mut Elab<C>, stock: &mut stock::StockModule) -> Result<(), String> {
@@ -6128,7 +6207,7 @@ pub(crate) fn writable(dir: &std::path::Path) -> std::io::Result<bool> {
     }
     let named_probe = || {
         // A filesystem or OS without O_TMPFILE: a named probe no other process picks.
-        let probe = dir.join(format!(".write-probe-{}-{}", std::process::id(), unique_suffix()));
+        let probe = dir.join(format!(".write-probe-{}", leap_sys::fs::unique_name()));
         match std::fs::File::create_new(&probe) {
             Ok(_) => std::fs::remove_file(&probe).map(|()| true),
             Err(e) if refused(&e) => Ok(false),
@@ -6146,11 +6225,6 @@ pub(crate) fn writable(dir: &std::path::Path) -> std::io::Result<bool> {
     named_probe()
 }
 
-fn unique_suffix() -> String {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("{nanos:x}")
-}
-
 /// Parse `(ppid, starttime)` from a Linux `/proc/<pid>/stat` line (`comm` may contain spaces or parentheses).
 fn parse_proc_stat_parent_and_start(stat: &str) -> Option<(u32, u64)> {
     let rest = stat.rsplit_once(')')?.1;
@@ -6166,9 +6240,10 @@ fn proc_parent_and_start(pid: u32) -> Option<(u32, u64)> {
     parse_proc_stat_parent_and_start(&stat)
 }
 
-/// Whether `target_pid` (with exact process start time `target_start`) is a strict ancestor of this process.
+/// Whether `target_pid` (with exact process start time `target_start`) is a strict ancestor of this process. The run
+/// lock's holder and the processes here have the numbers of `/proc` ([`leap_sys::procfs`]).
 fn is_strict_ancestor(target_pid: u32, target_start: u64) -> bool {
-    let self_pid = std::process::id();
+    let Ok(self_pid) = leap_sys::procfs::own_number() else { return false };
     let Some((mut cur, _)) = proc_parent_and_start(self_pid) else { return false };
     for _ in 0..256 {
         if cur == 0 || cur == self_pid {
@@ -6188,7 +6263,7 @@ fn is_strict_ancestor(target_pid: u32, target_start: u64) -> bool {
 
 fn write_run_lock_holder(lock: &mut std::fs::File) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
-    let pid = std::process::id();
+    let pid = leap_sys::procfs::own_number()?;
     let start = proc_parent_and_start(pid).map_or(0, |(_, s)| s);
     lock.set_len(0)?;
     lock.seek(SeekFrom::Start(0))?;
@@ -6265,6 +6340,12 @@ fn parse_mountinfo_dev(mountinfo: &str, mnt_id: u64) -> Option<(u64, u64)> {
     None
 }
 
+/// Number of `/proc/locks` reads before concluding a lock is absent. Linux's `seq_file` iterator emits
+/// `/proc/locks` one page at a time; concurrent lock releases between pages shift later entries up and
+/// can skip a continuously held lock in a single read, so a match is definitive while a miss is retried.
+const PROC_LOCKS_ATTEMPTS: usize = 8;
+const PROC_LOCKS_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// Kernel-verify via `/proc/locks` (no ptrace access to `holder_pid`, so this works inside a Landlock domain)
 /// that `holder_pid` holds an exclusive `flock` on `lock`. Resolves the mount's superblock `major:minor` and
 /// `ino` from `/proc/self/fdinfo/<fd>` + `/proc/self/mountinfo` (matching `locks_inode(f)->i_sb->s_dev` and
@@ -6273,7 +6354,6 @@ fn parse_mountinfo_dev(mountinfo: &str, mnt_id: u64) -> Option<(u64, u64)> {
 fn pid_holds_flock_via_proc_locks(holder_pid: u32, lock: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    let Ok(locks) = std::fs::read_to_string("/proc/locks") else { return false };
     let fdinfo_target = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", lock.as_raw_fd()))
         .ok()
         .and_then(|info| parse_fdinfo_mnt_and_ino(&info))
@@ -6282,19 +6362,36 @@ fn pid_holds_flock_via_proc_locks(holder_pid: u32, lock: &std::fs::File) -> bool
             let (major, minor) = parse_mountinfo_dev(&mi, mnt_id)?;
             Some(format!("{major:02x}:{minor:02x}:{ino}"))
         });
-    if let Some(ref target) = fdinfo_target
-        && proc_locks_has_flock_write(&locks, holder_pid, target)
-    {
-        return true;
+    let fstat_target = lock.metadata().ok().map(|meta| {
+        let (dev, ino) = (meta.dev(), meta.ino());
+        // Linux gnu_dev_major / gnu_dev_minor encoding matching `/proc/locks` `%02x:%02x:%lu`.
+        let major = ((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32);
+        let minor = (dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12);
+        format!("{major:02x}:{minor:02x}:{ino}")
+    });
+    let fstat_extra = fstat_target
+        .as_deref()
+        .filter(|target| fdinfo_target.as_deref() != Some(*target));
+    if fdinfo_target.is_none() && fstat_extra.is_none() {
+        return false;
     }
-    let Ok(meta) = lock.metadata() else { return false };
-    let (dev, ino) = (meta.dev(), meta.ino());
-    // Linux gnu_dev_major / gnu_dev_minor encoding matching `/proc/locks` `%02x:%02x:%lu`.
-    let major = ((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32);
-    let minor = (dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12);
-    let fstat_target = format!("{major:02x}:{minor:02x}:{ino}");
-    fdinfo_target.as_deref() != Some(fstat_target.as_str())
-        && proc_locks_has_flock_write(&locks, holder_pid, &fstat_target)
+    for attempt in 0..PROC_LOCKS_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(PROC_LOCKS_RETRY_PAUSE);
+        }
+        let Ok(locks) = std::fs::read_to_string("/proc/locks") else { return false };
+        if let Some(ref target) = fdinfo_target
+            && proc_locks_has_flock_write(&locks, holder_pid, target)
+        {
+            return true;
+        }
+        if let Some(target) = fstat_extra
+            && proc_locks_has_flock_write(&locks, holder_pid, target)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Secondary verification via `/proc/<holder_pid>/fd` + `fdinfo` when `/proc/locks` did not match and ptrace-read
@@ -6334,8 +6431,8 @@ fn pid_holds_flock_on(holder_pid: u32, lock: &std::fs::File) -> bool {
 
 /// Whether `.lake/leap/run.lock` is held by a strict ancestor of this process (e.g. an enclosing `lake env`
 /// whose `LEAP_RUN_CACHE_DIR` was stripped by a sandbox), with an initialized non-symlink `run-cache` directory.
-/// Requires the ancestor to be visible in `/proc`; inside a separate PID namespace, after a double-forking
-/// wrapper, or on macOS, this returns `false` and the caller waits on `run.lock`.
+/// Requires the ancestor to be visible in `/proc`; inside a PID namespace with a `/proc` of its own, after a
+/// double-forking wrapper, or on macOS, this returns `false` and the caller waits on `run.lock`.
 fn run_lock_held_by_ancestor(lock: &mut std::fs::File, run_cache_dir: &std::path::Path) -> bool {
     if !std::fs::symlink_metadata(run_cache_dir).is_ok_and(|m| m.is_dir()) {
         return false;
@@ -6348,7 +6445,7 @@ fn run_lock_held_by_ancestor(lock: &mut std::fs::File, run_cache_dir: &std::path
 /// `base` ([`link_tree`]). The run holds `.lake/leap/run.lock` until it exits, waiting for another run in the workspace
 /// to end, and first removes everything else in `.lake/leap`. If the lock is already held by a strict ancestor of this
 /// process visible in `/proc` (such as an enclosing `lake env` whose `LEAP_RUN_CACHE_DIR` did not pass through an
-/// env-stripping or Landlock sandbox; does not apply across a separate PID namespace, a double-forking wrapper, or on
+/// env-stripping or Landlock sandbox; does not apply across a PID namespace with a `/proc` of its own, a double-forking wrapper, or on
 /// macOS), this process joins that ancestor's existing `.lake/leap/run-cache` rather than deadlocking on it. The project
 /// can write `.lake`, so nothing found there before a new run is read: not a cache, a dependency set or its memo, a
 /// plan, or a module's checkpoint from an earlier build. A `.lake` that is a link is refused, so the removal stays in
@@ -6385,13 +6482,32 @@ fn make_run_cache(base: &std::path::Path, workspace: &std::path::Path) -> std::i
         .create(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)?;
-    if lock.try_lock().is_err() {
-        let dir = state.join("run-cache");
-        if run_lock_held_by_ancestor(&mut lock, &dir) {
-            return Ok(dir);
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let dir = state.join("run-cache");
+            if run_lock_held_by_ancestor(&mut lock, &dir) {
+                return Ok(dir);
+            }
+            let mut told = false;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        if run_lock_held_by_ancestor(&mut lock, &dir) {
+                            return Ok(dir);
+                        }
+                        if !told {
+                            eprintln!("waiting for another leap run in {} to end", workspace.display());
+                            told = true;
+                        }
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                }
+            }
         }
-        eprintln!("waiting for another leap run in {} to end", workspace.display());
-        lock.lock()?;
     }
     // Clear any prior holder record while preparing the fresh run-cache so no concurrent reader observes stale identity.
     lock.set_len(0)?;
@@ -6443,7 +6559,7 @@ pub(crate) fn writable_snapshot(snapshot: &std::path::Path, always_mirror: bool)
         return Ok(mirror);
     }
     // Made beside its place and renamed into it; a concurrent process of the run may have made it first.
-    let staging = mirror.with_extension(format!("tmp-{}-{}", std::process::id(), unique_suffix()));
+    let staging = mirror.with_extension(format!("tmp-{}", leap_sys::fs::unique_name()));
     let made = std::fs::create_dir_all(mirror.parent().expect("the mirrors' directory"))
         .and_then(|()| link_tree(snapshot, &staging))
         .and_then(|()| match std::fs::rename(&staging, &mirror) {
@@ -6475,7 +6591,7 @@ fn link_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
         std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
     } else if from.extension().is_some_and(|x| x == "lock" || x == "lease" || x == "build") {
         // Written beside its place and renamed into it, so an interrupted copy is never taken for the file.
-        let staging = to.with_extension(format!("tmp-{}", std::process::id()));
+        let staging = to.with_extension(format!("tmp-{}", leap_sys::fs::unique_name()));
         std::fs::copy(from, &staging)?;
         let mut perms = std::fs::metadata(&staging)?.permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
@@ -6591,6 +6707,7 @@ mod run_cache_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn flock_holder_checks_each_succeed_and_reject_spoofed_parent() {
         use super::{
             pid_holds_flock_via_proc_fdinfo, pid_holds_flock_via_proc_locks, proc_parent_and_start,
@@ -6602,7 +6719,7 @@ mod run_cache_tests {
         let run_cache = root.join(".lake/leap/run-cache");
         std::fs::create_dir_all(&run_cache).unwrap();
         let lock_path = root.join(".lake/leap/run.lock");
-        let (ppid, _) = proc_parent_and_start(std::process::id()).expect("self stat");
+        let (ppid, _) = proc_parent_and_start(leap_sys::procfs::own_number().unwrap()).expect("self stat");
         let (_, pstart) = proc_parent_and_start(ppid).expect("parent stat");
         {
             let mut f = std::fs::File::create(&lock_path).unwrap();
@@ -6615,7 +6732,7 @@ mod run_cache_tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let child_pid = child.id();
+        let child_pid = leap_sys::procfs::number(child.id()).unwrap();
         let mut line = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
         assert_eq!(line.trim(), "locked");
@@ -6631,6 +6748,54 @@ mod run_cache_tests {
 
         drop(child.stdin.take());
         let _ = child.wait();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn proc_locks_check_survives_concurrent_flock_churn() {
+        use super::pid_holds_flock_via_proc_locks;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!("leap-proc-locks-churn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let held = std::fs::File::create(root.join("held")).unwrap();
+        held.lock().unwrap();
+        let pid = leap_sys::procfs::own_number().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for t in 0..3 {
+            let stop = Arc::clone(&stop);
+            let dir = root.clone();
+            workers.push(std::thread::spawn(move || {
+                let files: Vec<_> = (0..60)
+                    .map(|i| std::fs::File::create(dir.join(format!("{t}-{i}"))).unwrap())
+                    .collect();
+                while !stop.load(Ordering::Relaxed) {
+                    for f in &files {
+                        let _ = f.lock();
+                    }
+                    for f in &files {
+                        let _ = f.unlock();
+                    }
+                }
+            }));
+        }
+
+        for check in 0..500 {
+            assert!(
+                pid_holds_flock_via_proc_locks(pid, &held),
+                "held lock missed in /proc/locks on check #{check}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        drop(held);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -6959,7 +7124,7 @@ fn build_toolchain_library(lib: &std::path::Path, in_cache: bool, profile: bool)
     }
     #[cfg(not(test))]
     {
-        let exe = std::env::current_exe().expect("this executable");
+        let exe = leap_sys::process::current_exe().expect("this executable");
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("native-env")
             .args(in_cache.then_some("--cache"))
@@ -6974,7 +7139,7 @@ fn build_toolchain_library(lib: &std::path::Path, in_cache: bool, profile: bool)
 }
 
 fn toolchain_library_key(path: &str, hashes: &mut lean_rt::native::HashCache, profile: bool) -> String {
-    let exe = std::env::current_exe().expect("this executable");
+    let exe = leap_sys::process::current_exe().expect("this executable");
     let binary = hashes.file(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     let images = toolchain_images(path).into_iter().map(|(name, p)| {
         let hash = artifact_ir_hash(&name).unwrap_or_else(|| hashes.hash(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())));
@@ -6984,7 +7149,7 @@ fn toolchain_library_key(path: &str, hashes: &mut lean_rt::native::HashCache, pr
 }
 
 fn bundled_toolchain_library_path(key: &str) -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("this executable");
+    let exe = leap_sys::process::current_exe().expect("this executable");
     exe.parent().expect("the binary's directory").join("native").join(format!("{key}.so"))
 }
 
@@ -7137,6 +7302,7 @@ pub struct DependencyImage {
     pub hash: [u8; 32],
     pub header: crate::artifact::Header,
     pub directory: crate::artifact::Directory,
+    pub cold_exts: crate::build::deps::ColdExts,
     pub is_module: bool,
 }
 
@@ -7406,11 +7572,11 @@ fn module_data_part(reg: lean_rt::region::Region, rels: &mut [usize; 4], k: usiz
     wrap_module_data(reg, entries, imports, empty, is_module)
 }
 
-/// A module's cold `.olean` parts from its mapped `Section::ColdEntries` region `reg` (of hash `hash`, `packed` in the
-/// startup pack or not), whose parts' places `rels` caches.
-fn cold_parts(reg: lean_rt::region::Region, mut rels: [usize; 4], packed: bool, hash: [u8; 32], imports: Persistent, empty: Persistent, is_module: bool) -> [lean_rt::region::Region; 3] {
+/// A module's cold `.olean` parts from its mapped `Section::ColdEntries` region `reg` (of hash `hash`), whose parts' places
+/// `rels` caches.
+fn cold_parts(reg: lean_rt::region::Region, mut rels: [usize; 4], hash: [u8; 32], imports: Persistent, empty: Persistent, is_module: bool) -> [lean_rt::region::Region; 3] {
     let out = [0, 1, 2].map(|k| module_data_part(reg, &mut rels, k, imports, empty, is_module));
-    if !packed && reg.begin == reg.base
+    if reg.begin == reg.base
         && let Some(root_rel) = reg.encode_ref(reg.root())
     {
         record_region_header(hash, CachedSectionMeta { base: reg.base, root_rel, parts_rel: rels });
@@ -7519,47 +7685,23 @@ fn artifact_image_with(
         let cold_olean = d.directory.has_section(crate::artifact::Section::ColdEntries).then(|| {
             let (_, _, cold_hash) = d.directory.place(crate::artifact::Section::ColdEntries).unwrap_or_else(|e| panic!("{module}: {e}"));
             let is_module = d.is_module;
-            if let Some((reg, prels)) = lookup_startup_pack(&cold_hash) {
-                return lean_rt::images::ProvidedCold::Mapped(cold_parts(reg, prels, true, cold_hash, imports, empty, is_module));
-            }
-            // A partial artifact lacks its cold entries until it is completed (`build::partial`): they are mapped on first
-            // use, the artifact completed first.
-            // The length of the very file mapped: a completion meanwhile renames the whole over the path, not over it.
-            let file = open_file(&mut file_slot, module, d);
-            let readable = file.metadata().map(|m| m.len() as usize).unwrap_or_else(|e| panic!("{module}: {}: {e}", d.path.display()));
-            if d.directory.within(crate::artifact::Section::ColdEntries, readable) {
-                let (reg, _) = map_region(module, &d.hash, crate::artifact::Section::ColdEntries, &d.path, file, &d.directory);
-                let rels = cached_region_header(&cold_hash).map_or([0; 4], |c| c.parts_rel);
-                return lean_rt::images::ProvidedCold::Mapped(cold_parts(reg, rels, false, cold_hash, imports, empty, is_module));
-            }
             let (name, path, hash, directory) = (module.to_string(), d.path.clone(), d.hash, d.directory.clone());
-            // The partial artifact's record names the extensions its cold entries hold, as its module data does.
-            let exts = crate::build::partial::record(&crate::artifact::user_cache(), &d.hash).unwrap_or_else(|cause| {
-                crate::build::partial::fatal(&crate::build::partial::CacheError { artifact: d.hash, module: Some(module.to_string()), theorem: None, cause })
-            }).and_then(|r| r.cold_exts);
+            let exts = d.cold_exts.clone();
+            // They are mapped on first use, a partial artifact, which lacks them, completed first (`build::partial`).
             static COLD_FP_HASHER: std::sync::LazyLock<blake3::Hasher> =
                 std::sync::LazyLock::new(|| blake3::Hasher::new_derive_key("leap deferred cold entries"));
-            lean_rt::images::ProvidedCold::Deferred(lean_rt::images::DeferredCold {
+            lean_rt::images::DeferredCold {
                 fingerprint: *COLD_FP_HASHER.clone().update(&cold_hash).finalize().as_bytes(),
                 holds: env::is_cold_entry_ext,
                 exts,
                 map: Box::new(move || {
-                    // The artifact completed, on the very file mapped: a record removed meanwhile leaves the prefix, which
-                    // has no cold entries to map.
-                    let path = crate::build::partial::whole_or_exit(&path, &hash);
-                    let fail = |cause: String| -> ! {
-                        crate::build::partial::fatal(&crate::build::partial::CacheError { artifact: hash, module: Some(name.clone()), theorem: None, cause })
-                    };
-                    let file = std::fs::File::open(&path).unwrap_or_else(|e| fail(format!("{}: {}", path.display(), leap_sys::mmap::unless_limit(e))));
-                    let len = file.metadata().unwrap_or_else(|e| fail(format!("{}: {e}", path.display()))).len() as usize;
-                    if !directory.within(crate::artifact::Section::ColdEntries, len) {
-                        fail(format!("{}: {len} bytes, without its cold entries, and no record admits it as a prefix", path.display()));
-                    }
+                    let file = crate::build::partial::open_with(&path, &hash, &directory, crate::artifact::Section::ColdEntries)
+                        .unwrap_or_else(|e| crate::build::partial::fatal(&crate::build::partial::CacheError { module: Some(name.clone()), ..e }));
                     let (reg, _) = map_region(&name, &hash, crate::artifact::Section::ColdEntries, &path, &file, &directory);
                     let rels = cached_region_header(&cold_hash).map_or([0; 4], |c| c.parts_rel);
-                    cold_parts(reg, rels, false, cold_hash, imports, empty, is_module)
+                    cold_parts(reg, rels, cold_hash, imports, empty, is_module)
                 }),
-            })
+            }
         });
         let ir = has_artifact_ir.then(|| {
             if d.directory.has_section(crate::artifact::Section::Ir) {
@@ -7639,7 +7781,7 @@ fn toolchain_set() -> Option<std::rc::Rc<FxHashMap<String, DependencyImage>>> {
                     && std::fs::create_dir_all(parent).is_ok()
                     && let Ok(bytes) = bincode::serialize(&flags)
                 {
-                    let tmp = cache_path.with_extension(format!("bin.tmp.{}", std::process::id()));
+                    let tmp = cache_path.with_extension(format!("bin.tmp.{}", leap_sys::fs::unique_name()));
                     if std::fs::write(&tmp, &bytes).is_ok() {
                         let _ = std::fs::rename(&tmp, &cache_path);
                     }
@@ -7653,7 +7795,7 @@ fn toolchain_set() -> Option<std::rc::Rc<FxHashMap<String, DependencyImage>>> {
             data.into_iter().map(|d| d.is_module()).collect()
         };
         let images = set.modules.iter().zip(is_modules).map(|(m, is_module)| (m.header.module.clone(), DependencyImage {
-            path: m.path.clone(), hash: m.hash, header: m.header.clone(), directory: m.directory.clone(),
+            path: m.path.clone(), hash: m.hash, header: m.header.clone(), directory: m.directory.clone(), cold_exts: m.cold_exts.clone(),
             is_module,
         })).collect();
         Some(std::rc::Rc::new(images))
@@ -9615,15 +9757,29 @@ impl<C: Core> Elab<C> {
     /// The records a dependency's command or attribute made, taken up with the command's other records when it ends.
     fn take_records(&mut self, recs: Vec<LeanRecord>) -> R<()> {
         for r in recs {
-            let rec = crate::record::Record::from_json(&mut self.m.st().names, &crate::json::J::parse(&r.record))
-                .map_err(|e| crate::meta::Ex::error(format!("meta layer: a record {}: {e}", r.record)))?;
-            self.take_lean_structural_info(&rec, &r.entries)?;
-            if let Some(logged) = self.take_lean_record(rec, &r.entries) {
-                // Retaining the entries' terms reads this elaborator's store.
-                let mut meta = Meta::enter(self).expect("records come from the meta layer");
-                let cached = env::retain_record_entries(&mut meta.rt, &logged, r.entries);
-                drop(meta);
-                cached.map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?;
+            match r {
+                LeanRecord::Entry { record, entries } => {
+                    let rec = crate::record::Record::from_json(&mut self.m.st().names, &crate::json::J::parse(&record))
+                        .map_err(|e| crate::meta::Ex::error(format!("meta layer: a record {record}: {e}")))?;
+                    self.take_lean_structural_info(&rec, &entries)?;
+                    if let Some(logged) = self.take_lean_record(rec, &entries) {
+                        // Retaining the entries' terms reads this elaborator's store.
+                        let mut meta = Meta::enter(self).expect("records come from the meta layer");
+                        let cached = env::retain_record_entries(&mut meta.rt, &logged, entries);
+                        drop(meta);
+                        cached.map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?;
+                    }
+                }
+                LeanRecord::DefaultInstances { view, carry } => {
+                    self.m.set_default_instance_view(view);
+                    if let Some((idx, state)) = carry {
+                        let rev = record_revision();
+                        let mut meta = Meta::enter(self).expect("records come from the meta layer");
+                        let res = env::carry_extension_state_at_rev(&mut meta.rt, idx, state, rev);
+                        drop(meta);
+                        res.map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?;
+                    }
+                }
             }
         }
         Ok(())
@@ -12112,49 +12268,6 @@ mod region_header_cache_tests {
     }
 
     #[test]
-    fn partial_record_hashes_skip_absent_dir_and_track_recorded_hashes() {
-        let dir = std::env::temp_dir().join(format!("leap-partial-rec-hashes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Missing `partial/` directory yields Known(empty), avoiding per-artifact stat calls.
-        let PartialRecords::Known(empty) = partial_record_hashes_in(&dir) else {
-            panic!("expected Known(empty) when partial/ is absent");
-        };
-        assert!(empty.is_empty());
-
-        let h1 = *blake3::hash(b"partial-art-1").as_bytes();
-        let h2 = *blake3::hash(b"whole-art-2").as_bytes();
-        let partial_dir = dir.join("partial");
-        std::fs::create_dir_all(&partial_dir).unwrap();
-        std::fs::write(partial_dir.join(format!("{}.json", crate::artifact::hex(&h1))), b"{}").unwrap();
-        std::fs::write(partial_dir.join("not-a-hash.txt"), b"ignored").unwrap();
-
-        let partials = partial_record_hashes_in(&dir);
-        let PartialRecords::Known(ref set) = partials else {
-            panic!("expected Known set when partial/ is readable");
-        };
-        assert!(set.contains(&h1));
-        assert!(!set.contains(&h2));
-
-        // Non-recorded hash skips stat (returns true even for a nonexistent path), while recorded hash
-        // falls back to metadata length check (returns false for a missing/truncated file).
-        let missing = dir.join("missing.oleap");
-        let empty_dir = crate::artifact::Directory::default();
-        assert!(section_in_file_with(&h2, &missing, &empty_dir, crate::artifact::Section::ColdEntries, &partials));
-        assert!(!section_in_file_with(&h1, &missing, &empty_dir, crate::artifact::Section::ColdEntries, &partials));
-
-        // Unreadable/non-directory `partial` (ENOTDIR) must fail closed to `Unknown` and fall back to metadata.
-        let _ = std::fs::remove_dir_all(&partial_dir);
-        std::fs::write(&partial_dir, b"not-a-dir").unwrap();
-        let unknown = partial_record_hashes_in(&dir);
-        assert!(matches!(unknown, PartialRecords::Unknown));
-        assert!(!section_in_file_with(&h2, &missing, &empty_dir, crate::artifact::Section::ColdEntries, &unknown));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
     fn parsed_header_cache_is_task_local_and_command_gated() {
         std::thread::Builder::new()
@@ -12240,5 +12353,64 @@ mod region_header_cache_tests {
         elab.command.mod_uses.settle();
         assert!(elab.command.mod_uses.hidden(key, None));
         assert!(!elab.command.mod_uses.hidden(key, Some(proof)));
+    }
+
+    #[test]
+    fn startup_pack_creation_enabled_when_host_page_exceeds_artifact_page() {
+        assert!(!should_create_startup_pack(false, false, 4096));
+        assert!(should_create_startup_pack(true, false, 4096));
+        assert!(should_create_startup_pack(false, true, 4096));
+        assert!(should_create_startup_pack(false, false, 16384));
+        assert!(should_create_startup_pack(false, false, 65536));
+    }
+
+    #[test]
+    fn region_pack_budget_uses_byte_cap_on_large_pages_and_count_on_4k() {
+        assert_eq!(region_pack_budget_for_page_size(4096), RegionPackBudget::Count(2));
+        assert_eq!(
+            region_pack_budget_for_page_size(16384),
+            RegionPackBudget::Bytes(REGION_PACK_MAX_BYTES_LARGE_PAGE),
+        );
+        assert_eq!(
+            region_pack_budget_for_page_size(65536),
+            RegionPackBudget::Bytes(REGION_PACK_MAX_BYTES_LARGE_PAGE),
+        );
+    }
+
+    #[test]
+    fn prune_region_packs_byte_budget_keeps_two_mathlib_plus_toolchain_and_evicts_lru() {
+        let dir = crate::cli::TempDir::new("leap-region-pack-prune");
+        let write_pack = |stem: &str, bytes: usize, age_secs: u64| {
+            let p = dir.path().join(format!("{stem}.pack"));
+            let i = dir.path().join(format!("{stem}.idx"));
+            std::fs::write(&p, vec![0u8; bytes]).unwrap();
+            std::fs::write(&i, b"idx").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        };
+
+        // Two Mathlib packs (2300 each) + toolchain pack (1500) = 6100 <= 8000: all three stay.
+        write_pack("mathlib-a", 2300, 300);
+        write_pack("mathlib-b", 2300, 200);
+        write_pack("toolchain", 1500, 100);
+        prune_region_packs(dir.path(), "toolchain", RegionPackBudget::Bytes(8000));
+        assert!(dir.path().join("mathlib-a.pack").exists());
+        assert!(dir.path().join("mathlib-b.pack").exists());
+        assert!(dir.path().join("toolchain.pack").exists());
+
+        // Adding a fourth 2300-byte pack (8400 > 8000) evicts only the oldest (mathlib-a).
+        write_pack("mathlib-c", 2300, 10);
+        prune_region_packs(dir.path(), "mathlib-c", RegionPackBudget::Bytes(8000));
+        assert!(!dir.path().join("mathlib-a.pack").exists());
+        assert!(!dir.path().join("mathlib-a.idx").exists());
+        assert!(dir.path().join("mathlib-b.pack").exists());
+        assert!(dir.path().join("toolchain.pack").exists());
+        assert!(dir.path().join("mathlib-c.pack").exists());
+
+        // keep_stem always survives even when it alone exceeds max_bytes.
+        prune_region_packs(dir.path(), "mathlib-c", RegionPackBudget::Bytes(1000));
+        assert!(dir.path().join("mathlib-c.pack").exists());
+        assert!(!dir.path().join("mathlib-b.pack").exists());
+        assert!(!dir.path().join("toolchain.pack").exists());
     }
 }
