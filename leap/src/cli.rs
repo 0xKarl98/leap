@@ -5210,8 +5210,7 @@ impl Workspace {
                                     false,
                                     true,
                                     false,
-                                    &preferred_stand_ins,
-                                );
+                                    &preferred_stand_ins, &Default::default());
                                 let cached_names: rustc_hash::FxHashSet<&str> =
                                     cached_hits.iter().map(|(m, _, _, _)| m.as_str()).collect();
                                 let eligible: Vec<&crate::build::plan::Module> = plan.modules.iter()
@@ -5803,31 +5802,34 @@ impl Workspace {
             let waiting = if is_own { Vec::new() } else { self.keep_waiting(&run_out, &built_raw, &plan.workspace) };
             let earlier = (!is_own).then(|| crate::build::found::Earlier::read(&set_dir));
             let made: rustc_hash::FxHashSet<String> = if is_own { Default::default() } else { built_raw.iter().map(|(m, _)| m.clone()).collect() };
-            if is_own || !crate::build::deps::DependencySet::try_update_incremental(
-                &set_dir,
-                &base,
-                &[run_store.as_path(), user_store.as_path()],
-                &built_raw,
-                &waiting,
-                &head,
-            ) {
-                let base_set = load_set(&base);
-                let in_base: rustc_hash::FxHashSet<&str> = base_set.names().collect();
-                let built: Vec<_> = built_raw.into_iter().filter(|(m, _)| !in_base.contains(m.as_str())).collect();
-                let made = self.with_earlier(&base_set, built, &waiting);
-                if is_own {
-                    crate::build::deps::DependencySet::write_from_stores(&set_dir, &base_set, &[&run_store, &user_store], &made, &head,
-                        Some(crate::build::deps::Layers::over(&base_set))).unwrap_or_else(|e| fail(&e));
-                } else {
-                    crate::build::deps::DependencySet::update(
-                        &set_dir,
-                        &base_set,
-                        &[run_store.as_path(), user_store.as_path()],
-                        &made,
-                        &head,
-                    );
+            let count = built_raw.len();
+            long_phase(cfg, count, |since| format!("Writing the workspace's set of {count} builds ({} s)...", since.as_secs()), || {
+                if is_own || !crate::build::deps::DependencySet::try_update_incremental(
+                    &set_dir,
+                    &base,
+                    &[run_store.as_path(), user_store.as_path()],
+                    &built_raw,
+                    &waiting,
+                    &head,
+                ) {
+                    let base_set = load_set(&base);
+                    let in_base: rustc_hash::FxHashSet<&str> = base_set.names().collect();
+                    let built: Vec<_> = built_raw.into_iter().filter(|(m, _)| !in_base.contains(m.as_str())).collect();
+                    let made = self.with_earlier(&base_set, built, &waiting);
+                    if is_own {
+                        crate::build::deps::DependencySet::write_from_stores(&set_dir, &base_set, &[&run_store, &user_store], &made, &head,
+                            Some(crate::build::deps::Layers::over(&base_set))).unwrap_or_else(|e| fail(&e));
+                    } else {
+                        crate::build::deps::DependencySet::update(
+                            &set_dir,
+                            &base_set,
+                            &[run_store.as_path(), user_store.as_path()],
+                            &made,
+                            &head,
+                        );
+                    }
                 }
-            }
+            });
             if let Some(earlier) = earlier {
                 crate::build::found::record(&set_dir, &earlier, &crate::build::found::Made { dir: &self.dir, workspace: &plan.workspace, sources: &sources,
                     names: &made, left_out: &left_out, begun: *COMMAND_BEGUN }).unwrap_or_else(|e| fail(&e));
@@ -6150,7 +6152,11 @@ impl Workspace {
         } else {
             unbuilt.clone()
         };
-        let mut hits = cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins);
+        let looked_up = std::sync::atomic::AtomicUsize::new(0);
+        let mut hits = long_phase(cfg, cacheable_unbuilt.len(),
+            |_| format!("Looking up modules in the cache ({}/{})...", looked_up.load(std::sync::atomic::Ordering::Relaxed), cacheable_unbuilt.len()),
+            || cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins, &looked_up));
+        crate::build::deps::keep_facts(hits.iter().filter_map(|(_, _, entry, _)| Some((entry.artifact, entry.sealed.clone()?))));
         // `UserCache` stores text messages without `SerialMessage` JSON metadata (`kind`, `caption`, `keepFullRange`).
         // Clean targets with no messages have empty JSON output and reuse the cache; targets with messages elaborate
         // so `--json` emits exact `SerialMessage` JSON lines.
@@ -6631,7 +6637,7 @@ impl Workspace {
         let base = load_manifest(base);
         let settings = plan.settings_for(&own.iter().map(|m| m.name.as_str()).collect());
         let hits = cached_prefix(&crate::build::user_cache::UserCache::open(), crate::build::deps::SetView::Manifest(&base), &own, &settings, native_keys,
-            &self.dir, Some(&self.set()), false, true, true, &self.prior_stand_ins(false));
+            &self.dir, Some(&self.set()), false, true, true, &self.prior_stand_ins(false), &Default::default());
         hits.into_iter().map(|(m, ..)| m).collect()
     }
 
@@ -7970,7 +7976,7 @@ impl Workspace {
         } else {
             self.prior_dep_stand_ins()
         };
-        let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base), &dependencies, &settings, native_keys, &self.dir, None, leap_only, check_stock_oleans, false, &preferred_stand_ins);
+        let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base), &dependencies, &settings, native_keys, &self.dir, None, leap_only, check_stock_oleans, false, &preferred_stand_ins, &Default::default());
         if hits.len() < dependencies.len() {
             if !allow_partial || hits.len() < PARTIAL_DEP_MIN_MODULES {
                 return DependencySetMatch::None;
@@ -8321,7 +8327,7 @@ impl Workspace {
         }
         let toolchain = load_set(&self.base);
         let user = crate::build::user_cache::UserCache::open();
-        let hits = cached_prefix(&user, crate::build::deps::SetView::Full(&toolchain), &closure, &plan.settings(), native_keys, &self.dir, None, true, true, false, &Default::default());
+        let hits = cached_prefix(&user, crate::build::deps::SetView::Full(&toolchain), &closure, &plan.settings(), native_keys, &self.dir, None, true, true, false, &Default::default(), &Default::default());
         if !hits.iter().map(|(name, ..)| name.as_str()).eq(closure.iter().map(|m| m.name.as_str())) {
             return Err(format!("{} of the set's {} modules are not in the user's cache", closure.len() - hits.len(), closure.len()));
         }
@@ -8388,7 +8394,7 @@ impl Workspace {
                 modules.iter().filter(|m| m.package.as_deref() == Some(package)).map(|m| m.name.as_str()).collect();
             let cache = crate::build::user_cache::UserCache::with_staged(staged.index());
             let no_stand_ins = rustc_hash::FxHashMap::default();
-            cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &modules, &plan.settings(), native_keys, &self.dir, None, true, true, false, &no_stand_ins)
+            cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &modules, &plan.settings(), native_keys, &self.dir, None, true, true, false, &no_stand_ins, &Default::default())
                 .into_iter().filter(|(name, ..)| own.contains(name.as_str())).map(|(name, key, _, _)| (key, name)).collect()
         };
         let mut keys = keys_of(plan, native_keys);
@@ -9156,7 +9162,7 @@ impl Workspace {
         } else {
             self.prior_dep_stand_ins()
         };
-        let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins);
+        let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins, &Default::default());
         (hits.into_iter().map(|(_, _, entry, _)| entry.artifact).collect(), dependencies.len())
     }
 
@@ -9223,8 +9229,7 @@ impl Workspace {
                     leap_only,
                     true,
                     false,
-                    &preferred_stand_ins,
-                )
+                    &preferred_stand_ins, &Default::default())
                 .into_iter()
                 .map(|(m, _, entry, _)| (m, entry.artifact))
                 .collect()
@@ -9312,11 +9317,12 @@ impl Workspace {
             let (_, key, entry) = &entries[i];
             let path = root.join("index").join(crate::artifact::hex(key));
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+            let mut value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
             // Another process may have replaced the entry since, by one of an artifact that the pack would not hold.
             if value["artifact"] != crate::artifact::hex(&entry.artifact) {
                 fail(&format!("{}: the entry changed while its package was packed", path.display()));
             }
+            crate::build::user_cache::Facts::remove(&mut value);
             manifest.index.insert(crate::artifact::hex(key), value);
             let artifact = crate::artifact::path(cache.store(), &entry.artifact);
             artifacts.push(artifact.strip_prefix(&root).expect("the store in the user's cache").to_path_buf());
@@ -10031,6 +10037,31 @@ fn log_progress(cfg: BuildCfg, line: &str) {
     if cfg.show_info() && (cfg.output != OutputMode::LakeThenRun || cfg.use_ansi || cfg.is_verbose()) {
         write_log_line(cfg, line, true);
     }
+}
+
+/// `work`, a phase over `modules` modules that says nothing itself: once it takes long, as with cold files on a slow disk, `note` tells from
+/// time to time how far it is, on a terminal in place, and in a log ever more rarely.
+fn long_phase<R>(cfg: BuildCfg, modules: usize, note: impl Fn(std::time::Duration) -> String + Sync, work: impl FnOnce() -> R) -> R {
+    use std::time::Duration;
+    /// Fewer take no such time.
+    const MANY: usize = 100;
+    const FIRST: Duration = Duration::from_secs(5);
+    const RAREST: Duration = Duration::from_secs(60);
+    if modules < MANY { return work(); }
+    let start = std::time::Instant::now();
+    let ((ended, ends), note) = (std::sync::mpsc::channel::<()>(), &note);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut pause = FIRST;
+            while ends.recv_timeout(pause) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                log_progress(cfg, &note(start.elapsed()));
+                if !cfg.use_ansi { pause = (2 * pause).min(RAREST); }
+            }
+        });
+        let made = work();
+        drop(ended);
+        made
+    })
 }
 
 fn log_warn(cfg: BuildCfg, line: &str) {
@@ -11708,7 +11739,7 @@ fn cached_entries(cache: &crate::build::user_cache::UserCache, base: &crate::bui
     workspace: &Path, leap_only: bool, check_stock_oleans: bool,
     preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>) -> Option<Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry)>>
 {
-    let entries = cached_prefix(cache, crate::build::deps::SetView::Full(base), modules, settings, native_keys, workspace, None, leap_only, check_stock_oleans, false, preferred_stand_ins);
+    let entries = cached_prefix(cache, crate::build::deps::SetView::Full(base), modules, settings, native_keys, workspace, None, leap_only, check_stock_oleans, false, preferred_stand_ins, &Default::default());
     (entries.len() == modules.len()).then(|| entries.into_iter().map(|(m, k, e, _)| (m, k, e)).collect())
 }
 
@@ -11763,7 +11794,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     modules: &[&crate::build::plan::Module], settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
     workspace: &Path, prior_set: Option<&Path>, leap_only: bool, check_stock_oleans: bool, allow_interface: bool,
-    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>)
+    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>, looked_up: &std::sync::atomic::AtomicUsize)
     -> Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry, bool)>
 {
     if modules.is_empty() {
@@ -11848,6 +11879,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             } else {
                 None
             };
+            looked_up.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (Some((mk, norm_src.clone(), real_src.clone())), spec)
         });
     let mut pre = Vec::with_capacity(modules.len());
@@ -12564,9 +12596,8 @@ fn select_or_create_ws_prefix_set_in(
     }
 
     let stand_ins: Vec<bool> = crate::build::par::map(exact_hits, |&(_, entry)| {
-        let path = crate::artifact::path(store, &entry.artifact);
-        crate::artifact::Artifact::header(&path, &entry.artifact)
-            .is_ok_and(|(h, _)| h.origin == crate::artifact::Origin::StandIn)
+        entry.facts().map(|facts| facts.is_stand_in()).or(entry.stand_in).unwrap_or_else(|| crate::artifact::Artifact::read_origin(&crate::artifact::path(store, &entry.artifact))
+            .is_ok_and(|origin| origin == crate::artifact::Origin::StandIn))
     });
     if no_olean && stand_ins.iter().any(|&s| s) {
         return None;
@@ -15759,7 +15790,7 @@ fn ws_imports_up_to_date(
         let needed_names: rustc_hash::FxHashSet<&str> = needed_own.iter().map(|m| m.name.as_str()).collect();
         let settings = plan.settings_for(&needed_names);
         let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base_set), &needed_own, &settings, native_keys, &ws.dir,
-            allow_interface.then_some(ws_set_dir.as_path()), false, false, allow_interface, &preferred_stand_ins);
+            allow_interface.then_some(ws_set_dir.as_path()), false, false, allow_interface, &preferred_stand_ins, &Default::default());
         if hits.len() != needed_own.len() {
             log_reason("user_cache_miss");
             return false;
@@ -18501,6 +18532,7 @@ package dep
                 path_dependent,
                 has_external_abs: false,
                 stand_in: None,
+                sealed: None,
                 no_interface: false,
                 self_digests: None,
             },
@@ -19701,6 +19733,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in: None,
+            sealed: None,
             no_interface: false,
             self_digests: sd,
         };
@@ -19887,6 +19920,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in: None,
+            sealed: None,
             no_interface: false,
             self_digests: None,
         };
@@ -20342,6 +20376,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in,
+            sealed: None,
             no_interface: false,
             self_digests: Some(crate::build::interface::SelfDigests::opaque(artifact)),
         };
@@ -20535,6 +20570,7 @@ package dep
             path_dependent: false,
             has_external_abs: false,
             stand_in: Some(false),
+            sealed: None,
             no_interface: false,
             self_digests: Some(crate::build::interface::SelfDigests::opaque(artifact)),
         };
@@ -20882,6 +20918,7 @@ package dep
                 path_dependent: false,
                 has_external_abs: false,
                 stand_in,
+                sealed: None,
                 no_interface: false,
                 self_digests: None,
             }

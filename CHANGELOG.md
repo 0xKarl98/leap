@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
+- `leap build` in a project with many cached modules reads far less when their files are not in memory: 21,800 modules from the cache on a slow disk take 238 s instead of 464 s. It no longer reads every source a second time and no longer opens every artifact to look a module up (`--no-olean`) and to write the project's set. These phases also show how far they are when they take long (#1441, #1442).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
