@@ -2,13 +2,6 @@
 `checkpoints/name_clashes.rs` puts them where the names can meet. A kind marked `once` can't be declared again and used in one module, as
 its syntax or its value exists only in modules that import it. One marked `apart` clashes with other kinds today (#642). -/
 
---- kind`, a module that declares it, and after `--- use`, one that imports that module. A
-kind marked `once` can't be declared again and used in one module, as its syntax or its value exists only in modules that import it.
-`checkpoints/name_clashes.rs` puts them where the names can meet. -/
-
---- kind`, a module that declares it, and
-after `--- use`, one that imports that module. The modules of different kinds never import each other, so none may notice another. -/
-
 --- kind def
 def X : Nat := 1
 --- use

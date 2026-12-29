@@ -182,17 +182,17 @@ impl Meta {
     /// Keep the entries as they are now, before the first change of a Lean layer at the overlay depth, to go back to: whether a change
     /// of layer `layer` is journaled. A change that isn't a `Take` calls this too, before it is made: going back drops it.
     pub(crate) fn open_journal(&mut self, layer: RecordLayer) -> bool {
+        if layer == MODULE_LAYER && self.entry_journals.is_empty() { return false; }
         self.promote_simp_only();
         let depth = self.overlay_entries.len();
-        let needed = layer != MODULE_LAYER || !self.entry_journals.is_empty();
-        if needed && self.entry_journals.last().is_none_or(|j| j.depth != depth) {
+        if self.entry_journals.last().is_none_or(|j| j.depth != depth) {
             let base = Rc::new(self.save_entries());
             self.entry_journals.push(EntryJournal {
                 depth, base, takes: im::Vector::new(), hidden: RecordLayerMask::default(),
                 base_xcache: None, base_xcache_dirty: false,
             });
         }
-        needed
+        true
     }
 
     /// Make change `t` of layer `layer` to the entries, journaled at the overlay depth once a Lean layer has made one
@@ -202,6 +202,7 @@ impl Meta {
     }
 
     fn take_in_view(&mut self, layer: RecordLayer, t: Take, visible: bool) -> bool {
+        self.promote_simp_only();
         let journaled = self.open_journal(layer);
         if layer != MODULE_LAYER && layer == self.record_layer {
             self.layer_used = true;

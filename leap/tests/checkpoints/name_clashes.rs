@@ -39,12 +39,11 @@ impl Declaring {
         }
     }
 
-    /// Two more modules of the library `S` that import the declaration. With those of every kind missing in a workspace that is built,
-    /// leap loads all the declarations for them at once, into the process that they share.
-    fn write_importers(&self, workspace: &std::path::Path) {
-        for i in 0..2 {
-            std::fs::write(workspace.join(format!("S/New{i}_{}.lean", self.name)), format!("import S.Def_{0}\ndef new{i}_{0} : Nat := {i}\n", self.name)).unwrap();
-        }
+    /// Another module of the library `S` that imports the declaration and uses it. With that of every kind missing in a workspace that is
+    /// built, leap loads all the declarations for them at once, into the process that they share.
+    fn write_importer(&self, workspace: &std::path::Path, name: &str) {
+        let text = format!("import S.Def_{0}\nnamespace New\n{1}end New\ndef new_{0} : Nat := 1\n", self.name, renamed(self.usage, name));
+        std::fs::write(workspace.join(format!("S/New_{}.lean", self.name)), text).unwrap();
     }
 }
 
@@ -91,6 +90,7 @@ fn every_way_to_declare_a_name_is_isolated() {
                     clash_workspace(&workspace, "");
                     for edited in [false, true] {
                         kind.write(&workspace, "S", "X", edited);
+                        kind.write_importer(&workspace, "X");
                         let built = build(&workspace, &home, "1", &format!("{} alone", kind.name));
                         let (artifacts, messages) = &mut alone.lock().unwrap()[usize::from(edited)];
                         artifacts.extend(built.artifacts);
@@ -101,10 +101,11 @@ fn every_way_to_declare_a_name_is_isolated() {
         }
     });
     let alone = alone.into_inner().unwrap();
-    assert_eq!(alone[0].0.len(), 3 * all.len());
+    assert_eq!(alone[0].0.len(), 4 * all.len());
     let check = |built: SiblingBuildResult, edited: bool, label: &str| {
         let (artifacts, messages) = &alone[usize::from(edited)];
-        for (module, artifact) in artifacts {
+        let expected = artifacts.iter().filter(|(module, _)| label == "with new importers" || !module.starts_with("S.New_") || edited);
+        for (module, artifact) in expected {
             assert_eq!(built.messages.get(module), messages.get(module), "{label}: messages of {module}");
             assert_eq!(built.artifacts.get(module), Some(artifact), "{label}: artifact of {module}");
         }
@@ -129,8 +130,8 @@ fn every_way_to_declare_a_name_is_isolated() {
     }
     let both_home = SiblingHome::fresh(root, &home, "both");
     check(build(&both, &both_home, "4", "beside a dependency"), false, "beside a dependency");
-    for kind in &all { kind.write_importers(&both); }
-    build(&both, &both_home, "4", "with new importers");
+    for kind in &all { kind.write_importer(&both, "X"); }
+    check(build(&both, &both_home, "4", "with new importers"), false, "with new importers");
     for kind in &all { kind.write(&both, "S", "X", true); }
     check(build(&both, &both_home, "4", "after an edit"), true, "after an edit");
 }
@@ -160,10 +161,11 @@ fn pairs_are_isolated(rounds: impl Iterator<Item = usize>) {
         }
         let round_home = SiblingHome::fresh(root, &home, &format!("round-{round}"));
         let built = run_sibling_leap_build(&leap, &round_home, &elan, &workspace, "4", &format!("round {round}"));
-        for kind in &all { kind.write_importers(&workspace); }
-        run_sibling_leap_build(&leap, &round_home, &elan, &workspace, "4", &format!("round {round} with new importers"));
+        for (kind, name) in &named { kind.write_importer(&workspace, &name.to_string()); }
+        let later = run_sibling_leap_build(&leap, &round_home, &elan, &workspace, "4", &format!("round {round} with new importers"));
         for (kind, name) in named {
-            let messages = ["Def", "Use"].map(|module| built.messages[&format!("S.{module}_{}", kind.name)].replace(name, "X"));
+            let messages = [("Def", &built), ("Use", &built), ("New", &later)]
+                .map(|(module, build)| build.messages[&format!("S.{module}_{}", kind.name)].replace(name, "X"));
             assert_eq!(expected.entry(kind.name).or_insert_with(|| messages.clone()), &messages, "round {round}: messages of {}", kind.name);
         }
         std::fs::remove_dir_all(&workspace).unwrap();
