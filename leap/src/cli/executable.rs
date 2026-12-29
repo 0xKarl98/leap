@@ -1948,6 +1948,8 @@ impl Programs {
                                 }
                                 let shim_cc = kit.join("bin/clang");
                                 let out = Command::new(&shim_cc)
+                                    .arg("-x")
+                                    .arg("c")
                                     .arg("-c")
                                     .arg("-DNDEBUG")
                                     .arg("-fPIC")
