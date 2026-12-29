@@ -1090,9 +1090,11 @@ pub(crate) mod tests {
             std::fs::write(served.join("deferred"), &frame).unwrap();
             assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64);
             assert_eq!(read().unwrap(), bytes);
-            std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+            let (offset, len, _) = directory.place(Section::ColdEntries).unwrap();
+            let cut = offset + len - 1;
+            std::fs::write(&path, &bytes[..cut]).unwrap();
             assert!(read().unwrap_err().cause.contains("without its ColdEntries"));
-            assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64 - 1, "left as it is");
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), cut as u64, "left as it is");
         });
     }
 
