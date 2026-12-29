@@ -3037,7 +3037,7 @@ mod tests {
         let f2 = Obj::ctor(0, [thunk1.clone(), pure_sibling.clone()], 0);
         let thunk2 = Obj::new_thunk_in(f2, 5);
         let next = Obj::ctor(0, [Obj::string("entries1"), thunk2.clone()], 0);
-        assert_eq!(objects.escaped_delta::<false>(next.borrow(), prior.borrow(), &mut images), Some(DeltaClass::EscapedThunk));
+        assert_eq!(objects.escaped_delta::<false>(next.borrow(), prior.borrow(), 1, &mut images), Some(DeltaClass::EscapedThunk));
         objects.verify_escaped_graph(next.borrow(), false, false, None, &mut images);
         assert_eq!(thunk2.borrow().cell_context(), ESCAPED_CONTEXT);
         assert!(objects.escaped_cells.contains(&thunk2.borrow().addr()));
@@ -3050,7 +3050,7 @@ mod tests {
         let rf = Obj::new_cell(Obj::scalar(0));
         let bad_thunk = Obj::new_thunk_in(Obj::ctor(0, [rf.clone()], 0), 9);
         let with_bad_thunk = Obj::ctor(0, [Obj::string("entries2"), bad_thunk.clone()], 0);
-        assert_eq!(objects.escaped_delta::<false>(with_bad_thunk.borrow(), next.borrow(), &mut images), None);
+        assert_eq!(objects.escaped_delta::<false>(with_bad_thunk.borrow(), next.borrow(), 1, &mut images), None);
         assert_eq!(bad_thunk.borrow().cell_context(), 9);
         assert!(!objects.escaped_cells.contains(&bad_thunk.borrow().addr()));
 
@@ -3062,7 +3062,7 @@ mod tests {
         objects.escaped_with_refs.insert(Root::of(prior_ref.borrow()));
         let ref_thunk = Obj::new_thunk_in(Obj::ctor(0, [rf.clone()], 0), 9);
         let next_ref = Obj::ctor(0, [rf.clone(), ref_thunk.clone()], 0);
-        assert_eq!(objects.escaped_delta::<true>(next_ref.borrow(), prior_ref.borrow(), &mut images), Some(DeltaClass::EscapedRef));
+        assert_eq!(objects.escaped_delta::<true>(next_ref.borrow(), prior_ref.borrow(), 1, &mut images), Some(DeltaClass::EscapedRef));
         objects.verify_escaped_graph(next_ref.borrow(), true, false, None, &mut images);
         assert_eq!(ref_thunk.borrow().cell_context(), ESCAPED_CONTEXT);
         assert!(objects.escaped_ref_cells.contains(&ref_thunk.borrow().addr()));
@@ -3077,11 +3077,11 @@ mod tests {
         bad_task.borrow().task_publish(task_ref.clone());
         bad_task.borrow().convert_task_result(owner, task_ref, false);
         let with_bad_task = Obj::ctor(0, [thunk2.clone(), bad_task], 0);
-        assert_eq!(objects.escaped_delta::<false>(with_bad_task.borrow(), next.borrow(), &mut images), None);
+        assert_eq!(objects.escaped_delta::<false>(with_bad_task.borrow(), next.borrow(), owner, &mut images), None);
 
         // A pure replacement over an escaped prior certifies the root directly in `published`.
         let pure_root = Obj::ctor(0, [Obj::string("pure-a"), Obj::string("pure-b")], 0);
-        assert_eq!(objects.escaped_delta::<false>(pure_root.borrow(), next.borrow(), &mut images), Some(DeltaClass::Pure));
+        assert_eq!(objects.escaped_delta::<false>(pure_root.borrow(), next.borrow(), 1, &mut images), Some(DeltaClass::Pure));
         objects.verify_escaped_graph(pure_root.borrow(), false, true, None, &mut images);
         assert!(objects.published.contains(pure_root.borrow()));
         assert!(!objects.escaped.contains(&pure_root.borrow().id()));
@@ -3095,7 +3095,7 @@ mod tests {
         let inner = Obj::ctor(0, [Obj::array([entry0, entry1].into_iter())], 0);
         let ref_entry = Obj::ctor(1, [inner], 0);
         let map1 = Obj::ctor(0, [Obj::array([ref_entry].into_iter())], 0);
-        assert_eq!(objects.escaped_delta::<false>(map1.borrow(), map0.borrow(), &mut images), Some(DeltaClass::EscapedThunk));
+        assert_eq!(objects.escaped_delta::<false>(map1.borrow(), map0.borrow(), 1, &mut images), Some(DeltaClass::EscapedThunk));
         assert!(objects.escaped.contains(&map1.borrow().id()));
     }
 
