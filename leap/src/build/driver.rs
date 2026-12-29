@@ -515,6 +515,7 @@ fn build_with(
     struct Precompile { precompile: bool }
     let mut search_path = Vec::new();
     let mut untraced_oleans: rustc_hash::FxHashSet<String> = Default::default();
+    let mut given_headers: FxHashMap<String, super::layout::Given> = Default::default();
     let (settings, plan_precompiled, leap_only, olean_only, skip_precompile, mut native_keys) = match inputs {
         super::Inputs::Stock { project, .. } => {
             let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
@@ -541,6 +542,8 @@ fn build_with(
             let plan_precompiled = rows.precompiled_modules(&run_meta.precompiled_deps);
             search_path = rows.search_path();
             untraced_oleans = rows.modules.iter().filter(|m| m.untraced_olean).map(|m| m.name.clone()).collect();
+            given_headers = rows.modules.iter().filter(|m| m.given_imports || m.given_module)
+                .map(|m| (m.name.clone(), super::layout::Given { imports: m.given_imports, module: m.given_module })).collect();
             let buildable: rustc_hash::FxHashSet<&str> = layout.names[full_deps..].iter().map(String::as_str).collect();
             (rows.settings_for(&buildable), plan_precompiled, rows.leap_only, rows.olean_only, resolved.unverified_modules, resolved.fingerprints)
         }
@@ -1184,7 +1187,7 @@ fn build_with(
         (Some(parser_cache), restored, ps)
     };
     startup_phase("parser tables", &mut phase);
-    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, source_read: None, header_changed: None, unloaded: None, supervised: recovery.active(), reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_helpers: FxHashMap::default(), stock_oleans: FxHashMap::default(), search_path, stock_auxiliaries: FxHashMap::default(),
+    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, source_read: None, given_headers, unloaded: None, supervised: recovery.active(), reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_helpers: FxHashMap::default(), stock_oleans: FxHashMap::default(), search_path, stock_auxiliaries: FxHashMap::default(),
         out: out.to_path_buf(), replay_notice: run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE)), recovery_image: RecoveryImage::new(&set.dir, cache_source, &artifacts), artifacts, plugin_modules };
     // From here on the parser reads the elaborator, whose meta layer runs the parsers written in Lean.
     let defer_dep_parsers = lanes.is_some() && parser_cache.is_none() && !toolchain;
@@ -1905,7 +1908,8 @@ fn build_with(
                 if is_only_target && !lean_env.is_empty() { lean_rt::prims::io::change_environment(Vec::new()); }
                 if cx.artifacts.waiting[k] {
                     set_waiting_root(&mut cx, None);
-                    interface = iface_key.map(|key| super::checkpoint::waiting_interface(&key, native_keys.get(m).and_then(|n| n.inputs.as_deref())));
+                    // The key is of the text that `source` is of, and the root's record of the one that was elaborated.
+                    interface = iface_key.filter(|_| source == cx.source_read).map(|key| super::checkpoint::waiting_interface(&key, native_keys.get(m).and_then(|n| n.inputs.as_deref())));
                 }
                 let mut reads = if mod_cache.is_some() && !dynlib_target { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { None };
                 let looked_outside = reads.as_ref().is_none_or(|reads| !reads.files.is_empty() || !reads.linter_files.is_empty() || reads.untracked || reads.path_observed || reads.dynamic_imports.is_some());
@@ -4184,8 +4188,8 @@ pub(super) struct Cx {
     pub(super) export: crate::parse::state::Export,
     /// The digest of the last module's source as its build read it.
     pub(super) source_read: Option<crate::artifact::Hash>,
-    /// How its header differed from the one it was planned with.
-    pub(super) header_changed: Option<String>,
+    /// What the plan of a module does not take from its file's header.
+    pub(super) given_headers: FxHashMap<String, super::layout::Given>,
     /// Why the kernel is unavailable, if it failed to load or was retired.
     pub(super) unloaded: Option<String>,
     /// A supervisor can restart this worker at its recorded module and phase.
@@ -4417,26 +4421,18 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
     // `lean` reads its file as bytes and decodes them lossily (`decodeLossyUTF8`); `mkInputContext` normalizes its line
     // endings (`String.crlfToLf`, which keeps every character's line and column).
     let waiting = cx.artifacts.waiting[k];
-    (cx.source_read, cx.header_changed) = (None, None);
-    let text = std::fs::read(file).map(|b| {
+    cx.source_read = None;
+    let whole = std::fs::read(file).map(|b| {
         cx.source_read = Some(*blake3::hash(&b).as_bytes());
-        let s = crlf_to_lf(decode_lossy_utf8(&b));
-        // A file can be edited while the build runs, and what the module sees was settled by the header it had when the build was planned.
-        if cx.reference.is_none() { cx.header_changed = layout.header_changed(k, &s); }
-        match crate::parse::module::strip_hash_lang(&s) {
-            Ok(rest) if rest.len() != s.len() => rest.to_owned(),
-            _ => s,
-        }
+        crlf_to_lf(decode_lossy_utf8(&b))
     });
     let name = enter_module(cx, m);
     stages.load += delta(crate::instr::raw(), i0);
-    let text = match text {
+    let whole = match whole {
         Ok(t) => t,
         Err(e) => return Status::Failed { stage: "load", command: None, line: None, kind: None, reason: e.to_string() },
     };
-    if let Some(reason) = cx.header_changed.take() {
-        return Status::Failed { stage: "import", command: None, line: None, kind: None, reason };
-    }
+    let text = crate::parse::module::strip_hash_lang(&whole).unwrap_or(&whole);
     let source = cx.source_read.filter(|_| waiting);
     if let Some(source) = source {
         if !super::plan::only_imports(&text) { super::commit_root(m, &source); }
@@ -4473,6 +4469,16 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
         }
         let errors = e.command_logged_errors();
         return Status::Failed { stage: "parse", command: None, line: None, kind: None, reason: errors.join("\n") };
+    }
+    // A file can be edited while the build runs, and what the module sees was settled by the header it had when the build was planned.
+    if cx.reference.is_none() {
+        let with_lang = (text.len() != whole.len()).then_some(&*whole);
+        let given = cx.given_headers.get(m).copied().unwrap_or_default();
+        let unfit = match crate::parse::module::header_of(&mut e.m.st.names, &header) {
+            Ok(header) => layout.header_changed(k, &header, with_lang, given),
+            Err(errors) => Some(errors.into_iter().map(|(_, _, message)| message).collect::<Vec<_>>().join("\n")),
+        };
+        if let Some(reason) = unfit { return Status::Failed { stage: "import", command: None, line: None, kind: None, reason }; }
     }
     // Lean's environment construction finds a declaration two imports both define, once the header is processed.
     if let Some(reason) = e.m.import_conflict() {

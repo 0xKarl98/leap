@@ -50,15 +50,30 @@ def case(what, before, after, jobs, says=(), then=0, then_says=(), others=("Besi
 
 CHANGED = "the file's header changed after this build began: "
 T, X = "import Trigger\n", "import Extra\n"
+LAST = 'open Lean in\n#eval show CoreM Unit from do logInfo m!"the last import: {(← getEnv).header.imports.back!.module}"\n'
 for jobs in (1, 2):
     case("an import is added", T, T + X + "#print extra\n", jobs, ["Edited", CHANGED + "it also imports `Extra` now", "Run the build again"], 0, ["Built Edited", "42"])
     case("an import is removed whose name the file still uses", T + X + "#print extra\n", T + "#print extra\n", jobs, [CHANGED + "it no longer imports `Extra`"], 1, ["Unknown constant `extra`"])
     case("one import takes another's place", T + X, T + "import Lean.Data.Json\n", jobs, [CHANGED + "it imports `Lean.Data.Json` now, and no longer `Extra`"])
     case("an edit below the header", T + "def a := 1\n", T + "def a := 2\n#eval a\n", jobs, then_says=["2"])
     case("an edit that breaks the header", T, T + "import\n", jobs, ["Edited.lean:4:0: unexpected end of input"], 1)
-    case("the same imports in another order", T + X + "#print extra\n", X + "/- moved -/\n" + T + "#print extra\n", jobs)
+    case("a comment among the imports", T + X + "#print extra\n", T + "/- a comment -/\n" + X + "#print extra\n", jobs)
+    # Lake takes this for `import all Extra`, which only a `module` can have.
+    case("an import whose name begins with a modifier", T, T + "import allExtra\n", jobs, [CHANGED + "it also imports `allExtra` now"], 1, ["cannot use 'public', 'meta', or 'all' without 'module'"])
+    # The order is seen by a program that asks for the environment's imports.
+    case("the same imports in another order", T + X, X + T + LAST, jobs, [CHANGED + "it imports the same modules in another way now"], then_says=["the last import: Trigger"])
 case("the file becomes a module", "import Extra\nimport Lean\n" + T, "module\nimport Extra\nimport Lean\n" + T, 2, [CHANGED + "it imports the same modules in another way now"], then_says=["Built Edited"])
+case("a `#lang` line above the imports", T, "#lang lean4\n" + X, 2, [CHANGED + "it imports `Extra` now, and no longer `Trigger`"], 1, ["the file's header is below its `#lang` line, where Lake does not read it: it imports `Extra`"])
 # The last module of a build is built in the process that all others are copied from.
 case("the only file left", T, T + X, 1, [CHANGED + "it also imports `Extra` now"], others=())
+
+# Files that nobody edits, whose imports are not planned as their text has them for Lake: with a `#lang` line, or with a setup file.
+at = work / "alone"; at.mkdir(); (at / "lean-toolchain").write_text(toolchain); (at / "lakefile.toml").write_text('name = "alone"\n')
+(at / "Lang.lean").write_text('#lang lean4\nimport Lean\n#check Lean.Name\ndef main : IO Unit := IO.println s!"{(`a : Lean.Name)}"\n')
+(at / "Plain.lean").write_text("import Init\n#check Lean.Name\n"); (at / "Module.lean").write_text("#check Nat\n")
+(at / "imports.json").write_text('{"name": "Plain", "imports": [{"module": "Init"}, {"module": "Lean"}]}'); (at / "module.json").write_text('{"name": "Module", "isModule": true}')
+for args in (["lean", "Lang.lean"], ["lean", "--run", "Lang.lean"], ["lean", "--setup", "imports.json", "Plain.lean"], ["lean", "--setup", "module.json", "Module.lean"]):
+    r = subprocess.run([work / "leap", "env", *args], cwd=at, capture_output=True, text=True)
+    if r.returncode or "header changed" in r.stdout + r.stderr: bad.append(f"{args}: exit {r.returncode}\n{r.stdout}{r.stderr}")
 print("\n".join(bad) if bad else "leap-build edited-files: pass"); sys.exit(bool(bad))
 PY
