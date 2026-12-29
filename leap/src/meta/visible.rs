@@ -1468,34 +1468,18 @@ impl Meta {
     /// With `is_prop`, `isPropCheap` in the environment of the import.
     #[allow(clippy::too_many_arguments)]
     fn subsumes_typed(&self, a: &Const, a_lossy: bool, a_ty: Expr, b: &Const, b_lossy: bool, b_ty: Expr, is_prop: impl Fn(Expr) -> bool) -> bool {
-        let ty_eq = if a_lossy || b_lossy {
+        crate::env::subsumes(a, b, || if a_lossy || b_lossy {
             alpha_eq(&self.st, a_ty, b_ty, &mut Default::default())
         } else {
             self.st.expr_eqv(a_ty, b_ty)
-        };
-        a.name == b.name && a.lparams == b.lparams && ty_eq && match (&a.kind, &b.kind) {
-            (Kind::Thm { .. }, Kind::Thm { .. }) => a.all() == b.all(),
-            (Kind::Thm { .. }, Kind::Axiom) => a.all() == [b.name] && !b.unsafe_,
-            (Kind::Axiom, Kind::Axiom) => a.unsafe_ == b.unsafe_ && is_prop(a_ty),
-            _ => false,
-        }
+        }, || is_prop(a_ty))
     }
 
     /// Lean's `isPropCheap`: whether `ty` is `∀ ..., p xs...` where `p`'s type is `∀ args..., Prop` with as many `args`
     /// as `xs`, for module `m`, which loads `loaded` and sees `visible`.
-    fn is_prop_cheap_in(&self, m: u32, loaded: &ModuleSet, visible: &ModuleSet, mut ty: Expr) -> bool {
-        use crate::expr::E;
-        while let E::Pi(_, _, _, body) = self.st.get(ty) { ty = body; }
-        let mut args = 0;
-        while let E::App(f, _) = self.st.get(ty) { ty = f; args += 1; }
-        let E::Const(n, _) = self.st.get(ty) else { return false };
-        let Some(i) = self.loaded_copy_in(m, loaded, visible, n) else { return false };
-        let mut p = self.env.at(&self.st, i).ty;
-        for _ in 0..args {
-            let E::Pi(_, _, _, body) = self.st.get(p) else { return false };
-            p = body;
-        }
-        matches!(self.st.get(p), E::Sort(l) if self.st.lv.is_zero(l))
+    fn is_prop_cheap_in(&self, m: u32, loaded: &ModuleSet, visible: &ModuleSet, ty: Expr) -> bool {
+        crate::env::prop_head(&self.st, ty).is_some_and(|(n, args)| self.loaded_copy_in(m, loaded, visible, n)
+            .is_some_and(|i| crate::env::is_predicate(&self.st, self.env.at(&self.st, i).ty, args)))
     }
 }
 

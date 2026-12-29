@@ -254,6 +254,35 @@ pub struct Const {
     pub unsafe_: bool,
 }
 
+/// Lean's `subsumesInfo`: whether importing `a` over `b`, two constants of one name, keeps `a` without a conflict. `same_type` compares
+/// their types, and `is_prop` is `isPropCheap` of `a`'s type in the environment of the import.
+pub(crate) fn subsumes(a: &Const, b: &Const, same_type: impl FnOnce() -> bool, is_prop: impl FnOnce() -> bool) -> bool {
+    a.name == b.name && a.lparams == b.lparams && match (&a.kind, &b.kind) {
+        (Kind::Thm { .. }, Kind::Thm { .. }) => a.all() == b.all() && same_type(),
+        (Kind::Thm { .. }, Kind::Axiom) => a.all() == [b.name] && !b.unsafe_ && same_type(),
+        (Kind::Axiom, Kind::Axiom) => a.unsafe_ == b.unsafe_ && same_type() && is_prop(),
+        _ => false,
+    }
+}
+
+/// The first half of Lean's `isPropCheap`: `p` and the number of `xs` when `ty` is `∀ ..., p xs...`, `p` a constant.
+pub(crate) fn prop_head(st: &Store, mut ty: Expr) -> Option<(Name, usize)> {
+    while let expr::E::Pi(_, _, _, body) = st.get(ty) { ty = body; }
+    let mut args = 0;
+    while let expr::E::App(f, _) = st.get(ty) { ty = f; args += 1; }
+    let expr::E::Const(n, _) = st.get(ty) else { return None };
+    Some((n, args))
+}
+
+/// The second half: whether `ty`, the type of `p`, is `∀ args..., Prop` with `args` arguments.
+pub(crate) fn is_predicate(st: &Store, mut ty: Expr, args: usize) -> bool {
+    for _ in 0..args {
+        let expr::E::Pi(_, _, _, body) = st.get(ty) else { return false };
+        ty = body;
+    }
+    matches!(st.get(ty), expr::E::Sort(l) if st.lv.is_zero(l))
+}
+
 impl Const {
     /// Whether this constant carries a value (definition, theorem, or opaque), without forcing lazy proof decoding.
     #[inline]
