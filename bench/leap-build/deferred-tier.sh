@@ -17,6 +17,7 @@
 # - reading a dependency's theorem proof, with the server down, serving corrupt suffixes, under --offline and
 #   --no-cache (no request reaching the server), and up;
 # - compiling a definition against a dependency's, which reads its cold entries, with the server down;
+# - where a declaration is written, which completes its module's artifact alone;
 # - in the language server, the proof with the server down beside a file that needs no deferred part, and a partial
 #   set without its kernel image;
 # - a build that succeeds online, whose background completion (`leap cache complete`) completes the artifacts after it.
@@ -541,6 +542,15 @@ stop
 leap build Compiled > "$work/compiled-down.log" 2>&1 || { cat "$work/compiled-down.log" >&2; fail "compiled: the build failed with the server down"; }
 rebuilt "$work/compiled-down.log" "Dep"
 same_messages "$work/compiled-down.log" "$work/compiled-up.log" Compiled.lean
+
+# 5b. Where a declaration is written, as an editor's hover and "go to definition" ask: of all the modules that a file imports, that
+# completes the declaration's own alone, whose cold entries say it.
+consumer ranges
+printf 'import Lean.Elab.Command\nimport Dep\n\nrun_cmd Lean.logInfo m!"known: {(← Lean.findDeclarationRanges? ``Dep.thm).isSome}"\n' > Ranges.lean
+before=$(partial)
+leap env lean Ranges.lean > "$work/ranges.log" 2>&1 || { cat "$work/ranges.log" >&2; fail "ranges: lean failed"; }
+grep -q "known: true" "$work/ranges.log" || { cat "$work/ranges.log" >&2; fail "ranges: no place of Dep.thm"; }
+[ "$(partial)" = $((before - 1)) ] || fail "ranges: $before artifacts partial before, $(partial) after, not one fewer"
 
 # 6. The language server: the proof with the server up, then down, beside a file that needs no deferred part: the
 # same messages, no cache failure, and none of the other file.
