@@ -617,6 +617,10 @@ LEAN
   test "$(PATH=/nonexistent "$file")" = 123
   test -f .lake/leap/executables/"$LEAP_TEST_PATCH"/*/request.json
   test ! -e .lake/leap/executables/"$LEAP_TEST_PATCH"/*/stamp.json
+  if [ "$(uname -s)" = Linux ]; then
+    test ! -e .lake/leap/executables/sources
+    test -f .lake/leap/executables/"$LEAP_TEST_PATCH"/objects/Helper.llvm.o
+  fi
 )
 
 # Lake helper path (`moreLinkObjs`) skips unchecked workspace `meta` imports under a `module` root
@@ -696,7 +700,8 @@ C
   launcher
 )
 
-# Direct path surfaces C compiler warnings on success (e.g. from user moreLeancArgs).
+# C compiler warnings / machine-code `moreLeancArgs` flags, arbitrary `@[extern c inline]`,
+# and `LEAN_CC`: on Linux, Lean modules stay on direct LLVM without emitting C.
 mkdir "$work/warn_test"
 cp lean-toolchain "$work/warn_test/"
 (
@@ -707,14 +712,33 @@ defaultTargets = ["warn_exe"]
 [[lean_exe]]
 name = "warn_exe"
 root = "Main"
-moreLeancArgs = ["-Wleap-test-unknown-warning"]
+moreLeancArgs = ["-Wleap-test-unknown-warning", "-fbracket-depth=512", "-O1", "-g"]
 TOML
-  echo 'def main : IO Unit := IO.println "warn-ok"' > Main.lean
+  cat >Main.lean <<'LEAN'
+@[extern c inline "((#1 << 2) ^ (#2 + 7))"]
+opaque mixBits (a b : UInt64) : UInt64
+
+@[extern c inline "(lean_is_scalar(#1) ? 1 : 0)"]
+opaque isScalarFlag (x : @& List Nat) : UInt8
+
+def main : IO Unit := do
+  IO.println s!"warn-ok {mixBits 10 3} {isScalarFlag []} {isScalarFlag [1]}"
+LEAN
   build warn_exe >warn.log 2>&1 || { cat warn.log; exit 1; }
   file=.lake/build/bin/warn_exe
   if launcher; then echo 'expected native code for warn_exe' >&2; exit 1; fi
-  test "$("$file")" = warn-ok
-  grep -F 'Wleap-test-unknown-warning' warn.log
+  test "$("$file")" = "warn-ok 34 1 0"
+  if [ "$(uname -s)" = Linux ]; then
+    test ! -e .lake/leap/executables/sources
+    readelf -S "$file" | grep -q '\.debug_info'
+    kit=$(dirname "$(echo "$HOME"/.cache/leap/executable-kits/*/abi.tsv)")
+    LEAN_CC="$kit/bin/clang" build warn_exe
+    if launcher; then echo 'expected native code under LEAN_CC' >&2; exit 1; fi
+    test "$("$file")" = "warn-ok 34 1 0"
+    test ! -e .lake/leap/executables/sources
+  else
+    grep -F 'Wleap-test-unknown-warning' warn.log
+  fi
 )
 
 # Simulate a release in which one reference has the wrong borrow convention.

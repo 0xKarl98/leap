@@ -64,6 +64,162 @@ pub fn exe_compiler_id() -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Machine-code compilation flags mapped from Lake `moreLeancArgs` / `weakLeancArgs` onto
+/// bundled `opt` and `llc`. Non-machine-code C flags (such as `-fbracket-depth=...`,
+/// `-mstackrealign`, `-DNDEBUG`, `-W...`) are ignored without blocking direct LLVM.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExeCompileFlags {
+    pub opt_level: Option<String>,
+    pub mcpu: Option<String>,
+    pub mattrs: Vec<String>,
+    pub debug: bool,
+    pub frame_pointer: bool,
+}
+
+impl ExeCompileFlags {
+    /// Parse machine-code flags from Lake `weakLeancArgs` followed by `leancArgs` (later flags win).
+    pub fn from_leanc_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut out = Self::default();
+        for arg in args {
+            match arg {
+                "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" => {
+                    out.opt_level = Some(arg.to_owned());
+                }
+                "-O" => out.opt_level = Some("-O1".to_owned()),
+                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-gdwarf" => out.debug = true,
+                "-g0" => out.debug = false,
+                "-fno-omit-frame-pointer" => out.frame_pointer = true,
+                "-fomit-frame-pointer" => out.frame_pointer = false,
+                _ if arg.starts_with("-gdwarf-") => out.debug = true,
+                _ => {
+                    if cfg!(target_arch = "x86_64") {
+                        if let Some(arch) = arg.strip_prefix("-march=")
+                            && !arch.is_empty()
+                        {
+                            out.mcpu = Some(arch.to_owned());
+                            continue;
+                        }
+                        if let Some(feat) = arg.strip_prefix("-mno-")
+                            && is_x86_mattr(feat)
+                        {
+                            out.mattrs.push(format!("-{feat}"));
+                            continue;
+                        }
+                        if let Some(feat) = arg.strip_prefix("-m")
+                            && is_x86_mattr(feat)
+                        {
+                            out.mattrs.push(format!("+{feat}"));
+                            continue;
+                        }
+                    } else if cfg!(target_arch = "aarch64") {
+                        if let Some(cpu) = arg.strip_prefix("-mcpu=")
+                            && !cpu.is_empty()
+                        {
+                            out.mcpu = Some(cpu.to_owned());
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn hash_into(&self, h: &mut blake3::Hasher) {
+        let opt = self.opt_level.as_deref().unwrap_or("");
+        h.update(&(opt.len() as u64).to_le_bytes()).update(opt.as_bytes());
+        let cpu = self.mcpu.as_deref().unwrap_or("");
+        h.update(&(cpu.len() as u64).to_le_bytes()).update(cpu.as_bytes());
+        h.update(&(self.mattrs.len() as u64).to_le_bytes());
+        for a in &self.mattrs {
+            h.update(&(a.len() as u64).to_le_bytes()).update(a.as_bytes());
+        }
+        h.update(&[u8::from(self.debug), u8::from(self.frame_pointer)]);
+    }
+
+    fn opt_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = EXE_OPT.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(opt) = &self.opt_level {
+            if let Some(slot) = args.iter_mut().find(|a| a.starts_with("-O")) {
+                *slot = opt.clone();
+            } else {
+                args.push(opt.clone());
+            }
+        }
+        if let Some(cpu) = &self.mcpu {
+            let flag = format!("-mcpu={cpu}");
+            if let Some(slot) = args.iter_mut().find(|a| a.starts_with("-mcpu=")) {
+                *slot = flag;
+            } else {
+                args.push(flag);
+            }
+        }
+        if !self.mattrs.is_empty() {
+            args.push(format!("-mattr={}", self.mattrs.join(",")));
+        }
+        args
+    }
+
+    fn llc_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = EXE_LLC.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(opt) = &self.opt_level {
+            let llc_opt = match opt.as_str() {
+                "-Os" | "-Oz" => "-O2",
+                other => other,
+            };
+            if let Some(slot) = args.iter_mut().find(|a| a.starts_with("-O")) {
+                *slot = llc_opt.to_owned();
+            } else {
+                args.push(llc_opt.to_owned());
+            }
+        }
+        if let Some(cpu) = &self.mcpu {
+            let flag = format!("-mcpu={cpu}");
+            if let Some(slot) = args.iter_mut().find(|a| a.starts_with("-mcpu=")) {
+                *slot = flag;
+            } else {
+                args.push(flag);
+            }
+        }
+        if !self.mattrs.is_empty() {
+            args.push(format!("-mattr={}", self.mattrs.join(",")));
+        }
+        if self.debug || self.frame_pointer {
+            args.push("-frame-pointer=all".to_owned());
+        }
+        args
+    }
+}
+
+fn is_x86_mattr(feat: &str) -> bool {
+    matches!(
+        feat,
+        "sse3"
+            | "ssse3"
+            | "sse4.1"
+            | "sse4.2"
+            | "avx"
+            | "avx2"
+            | "avx512f"
+            | "avx512bw"
+            | "avx512cd"
+            | "avx512dq"
+            | "avx512vl"
+            | "fma"
+            | "bmi"
+            | "bmi2"
+            | "popcnt"
+            | "lzcnt"
+            | "aes"
+            | "sha"
+            | "f16c"
+            | "pclmul"
+            | "adx"
+            | "rdseed"
+            | "rdrnd"
+    )
+}
+
 pub struct CompileStats {
     pub total_modules: usize,
     pub compiled_modules: usize,
@@ -122,13 +278,14 @@ pub fn compile_exe_modules(
         .map_or(4, |n| n.get())
         .min(compiled_modules.max(1));
 
+    let default_flags = ExeCompileFlags::default();
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
                 let Some((name, ll_path, obj_path)) = jobs.lock().unwrap().pop() else {
                     break;
                 };
-                if let Err(e) = compile_ll_to_o(&bin, &ll_path, &obj_path) {
+                if let Err(e) = compile_ll_to_o(&bin, &ll_path, &obj_path, &default_flags) {
                     failed.lock().unwrap().push(format!("{name}: {e}"));
                 }
             });
@@ -154,21 +311,23 @@ pub fn compile_exe_modules(
 
 /// Compile in-memory LLVM IR text directly to a relocatable object file `obj` via bundled `opt`/`llc`,
 /// writing atomically through a temporary file next to `obj`.
-pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path) -> Result<(), String> {
+pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
     let bin = crate::tools();
     if let Some(parent) = obj.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let ll = obj.with_extension(format!("ll.tmp.{}", leap_sys::fs::unique_name()));
     std::fs::write(&ll, ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
-    compile_ll_to_o(&bin, &ll, obj)
+    compile_ll_to_o(&bin, &ll, obj, flags)
 }
 
-fn compile_ll_to_o(bin: &Path, ll: &Path, obj: &Path) -> Result<(), String> {
+fn compile_ll_to_o(bin: &Path, ll: &Path, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
     let bc = ll.with_extension("bc");
     let tmp = obj.with_extension(format!("o.tmp{}", leap_sys::fs::unique_name()));
-    let res = crate::run(Command::new(bin.join("opt")).args(EXE_OPT).arg(ll).arg("-o").arg(&bc))
-        .and_then(|()| crate::run(Command::new(bin.join("llc")).args(EXE_LLC).arg(&bc).arg("-o").arg(&tmp)))
+    let opt_args = flags.opt_args();
+    let llc_args = flags.llc_args();
+    let res = crate::run(Command::new(bin.join("opt")).args(&opt_args).arg(ll).arg("-o").arg(&bc))
+        .and_then(|()| crate::run(Command::new(bin.join("llc")).args(&llc_args).arg(&bc).arg("-o").arg(&tmp)))
         .and_then(|()| std::fs::rename(&tmp, obj).map_err(|e| e.to_string()));
     let _ = std::fs::remove_file(&bc);
     let _ = std::fs::remove_file(ll);
@@ -349,4 +508,42 @@ pub fn link_executable(
     crate::run(&mut cmd)?;
     std::fs::rename(&tmp, output).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_leanc_args_maps_machine_code_flags() {
+        let f = ExeCompileFlags::from_leanc_args([
+            "-O3",
+            "-DNDEBUG",
+            "-fbracket-depth=512",
+            "-mstackrealign",
+            "-O1",
+            "-g",
+            "-Wunused",
+        ]);
+        assert_eq!(f.opt_level.as_deref(), Some("-O1"));
+        assert!(f.debug);
+        assert!(f.opt_args().iter().any(|a| a == "-O1"));
+        assert!(f.llc_args().iter().any(|a| a == "-O1"));
+        assert!(f.llc_args().iter().any(|a| a == "-frame-pointer=all"));
+
+        let f_os = ExeCompileFlags::from_leanc_args(["-Os", "-g", "-g0"]);
+        assert_eq!(f_os.opt_level.as_deref(), Some("-Os"));
+        assert!(!f_os.debug);
+        assert!(f_os.opt_args().iter().any(|a| a == "-Os"));
+        assert!(f_os.llc_args().iter().any(|a| a == "-O2"));
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let f_arch = ExeCompileFlags::from_leanc_args(["-march=x86-64-v3", "-mavx2", "-mno-fma"]);
+            assert_eq!(f_arch.mcpu.as_deref(), Some("x86-64-v3"));
+            assert_eq!(f_arch.mattrs, vec!["+avx2", "-fma"]);
+            assert!(f_arch.opt_args().iter().any(|a| a == "-mcpu=x86-64-v3"));
+            assert!(f_arch.llc_args().iter().any(|a| a == "-mattr=+avx2,-fma"));
+        }
+    }
 }

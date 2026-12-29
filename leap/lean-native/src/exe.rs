@@ -246,6 +246,7 @@ impl Resolve for Callees {
 
 struct ModuleEmitter<'a> {
     world: &'a ExeWorld,
+    module_mangled: String,
     defined_fns: FxHashSet<ExeName>,
     local_sigs: FxHashMap<ExeName, (Vec<Ty>, Ty)>,
     defined_globals: FxHashMap<ExeName, Ty>,
@@ -255,6 +256,8 @@ struct ModuleEmitter<'a> {
     extern_public_c_decls: BTreeSet<String>,
     extern_global_decls: BTreeSet<(String, &'static str)>,
     extern_c_decls: FxHashMap<String, String>,
+    inline_c_shims: Vec<InlineCShim>,
+    inline_c_shim_syms: FxHashSet<String>,
     private_ccc_wrappers: BTreeSet<(ExeName, usize, bool)>,
     str_lits: Vec<String>,
     str_map: FxHashMap<String, usize>,
@@ -265,10 +268,28 @@ struct ModuleEmitter<'a> {
     shims: BTreeSet<usize>,
 }
 
+/// Generated C helper for an `@[extern c inline "..."]` pattern that is not lowered directly to
+/// LLVM IR. Compiled alongside the module's `.llvm.o` only when non-empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineCShim {
+    pub sym: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub pattern: String,
+}
+
+/// Output of emitting a single Lean module to LLVM IR.
+pub struct EmittedExeModule {
+    pub ll_ir: String,
+    pub ir_refs: Vec<String>,
+    pub inline_c_shims: Vec<InlineCShim>,
+}
+
 impl<'a> ModuleEmitter<'a> {
-    fn new(world: &'a ExeWorld) -> Self {
+    fn new(world: &'a ExeWorld, module_mangled: String) -> Self {
         Self {
             world,
+            module_mangled,
             defined_fns: FxHashSet::default(),
             local_sigs: FxHashMap::default(),
             defined_globals: FxHashMap::default(),
@@ -278,6 +299,8 @@ impl<'a> ModuleEmitter<'a> {
             extern_public_c_decls: BTreeSet::new(),
             extern_global_decls: BTreeSet::new(),
             extern_c_decls: FxHashMap::default(),
+            inline_c_shims: Vec::new(),
+            inline_c_shim_syms: FxHashSet::default(),
             private_ccc_wrappers: BTreeSet::new(),
             str_lits: Vec::new(),
             str_map: FxHashMap::default(),
@@ -905,7 +928,48 @@ impl ExeFun<'_, '_> {
                 return (self.coerce(&res, false, want_ptr), want_ptr);
             }
         }
-        panic!("lean-native exe: unsupported @[extern inline] pattern on `{callee}`: {pat:?}")
+        // Arbitrary `@[extern c inline "..."]` pattern: emit a C-ABI call to a per-module
+        // generated C shim compiled alongside this module's `.llvm.o`.
+        let shim_sym = format!(
+            "__leap_c_inline_{}_{}",
+            self.m.module_mangled,
+            callee.mangle("")
+        );
+        if self.m.inline_c_shim_syms.insert(shim_sym.clone()) {
+            self.m.inline_c_shims.push(InlineCShim {
+                sym: shim_sym.clone(),
+                params: sig.params.clone(),
+                ret: sig.ret,
+                pattern: pat.to_owned(),
+            });
+        }
+        let mut c_args = Vec::with_capacity(vs.len());
+        let mut param_tys = Vec::with_capacity(vs.len());
+        for ((v, v_is_ptr), &ty) in vs.iter().zip(&sig.params) {
+            if matches!(ty, Ty::Void | Ty::Erased) {
+                continue;
+            }
+            let want_ptr = is_ptr_ty(&ty);
+            let coerced = self.coerce(v, *v_is_ptr, want_ptr);
+            let pty = c_abi_param_ty(&ty);
+            param_tys.push(pty);
+            let cv = self.narrow_for_c_abi(&coerced, want_ptr, &ty);
+            c_args.push(format!("{pty} {cv}"));
+        }
+        let ret_decl = c_abi_ret_ty(&sig.ret);
+        let decl = format!("declare {ret_decl} @{shim_sym}({}) nounwind", param_tys.join(", "));
+        self.m.declare_c(&shim_sym, &decl);
+        if matches!(sig.ret, Ty::Void) {
+            self.line(&format!("call void @{shim_sym}({})", c_args.join(", ")));
+            (box_const(0), true)
+        } else {
+            let raw = self.t();
+            self.line(&format!(
+                "{raw} = call {ret_decl} @{shim_sym}({})",
+                c_args.join(", ")
+            ));
+            self.widen_from_c_abi(&raw, &sig.ret)
+        }
     }
 
     /// Call a Lean-defined function: uses stock C ABI (`ccc` + `zeroext`) when `callee` lives in
@@ -1758,14 +1822,19 @@ fn emit_unbox_init_value(body_out: &mut String, step: usize, boxed_ptr: &str, ty
 
 /// Emit standalone LLVM IR for one module.
 pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
-    emit_exe_module_with_refs(info, world).0
+    emit_exe_module_with_refs(info, world, false).ll_ir
 }
 
 /// Emit standalone LLVM IR for one module along with the sorted, deduplicated public C symbol
 /// names (`world.c_name`) of all external IR declarations referenced by this module (matching
-/// `EmitC`'s `references` list for `abi.tsv` / `loaders.tsv` validation).
-pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> (String, Vec<String>) {
-    let mut m = ModuleEmitter::new(world);
+/// `EmitC`'s `references` list for `abi.tsv` / `loaders.tsv` validation), plus any generated
+/// C shims needed for arbitrary `@[extern c inline "..."]` patterns.
+pub fn emit_exe_module_with_refs(
+    info: &ExeModuleInfo<'_>,
+    world: &ExeWorld,
+    debug_info: bool,
+) -> EmittedExeModule {
+    let mut m = ModuleEmitter::new(world, info.module_name.mangle(""));
     let mut callees = Callees::default();
     let mut fdecls: Vec<(DeclHead, Code, ExeName)> = Vec::new();
     let mut ordered_decls: Vec<(ExeName, bool, Ty)> = Vec::new();
@@ -2757,6 +2826,9 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
     }
 
     out.push_str(&body_out);
+    if debug_info {
+        out = attach_dwarf_debug_info(&out, &info.module_name.to_string());
+    }
     let mut ir_refs: Vec<String> = callees
         .names
         .iter()
@@ -2765,7 +2837,140 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         .collect();
     ir_refs.sort();
     ir_refs.dedup();
-    (out, ir_refs)
+    EmittedExeModule {
+        ll_ir: out,
+        ir_refs,
+        inline_c_shims: m.inline_c_shims,
+    }
+}
+
+fn c_shim_ty(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::U8 => "uint8_t",
+        Ty::U16 => "uint16_t",
+        Ty::U32 => "uint32_t",
+        Ty::U64 => "uint64_t",
+        Ty::USize => "size_t",
+        Ty::Float => "double",
+        Ty::Float32 => "float",
+        Ty::Void => "void",
+        Ty::Object | Ty::TObject | Ty::Tagged | Ty::Struct | Ty::Union | Ty::Erased => "lean_object*",
+    }
+}
+
+/// Expand `#1`, `#2`, ... placeholders matching stock `Lean.Compiler.ExternAttr.expandExternPattern`.
+fn expand_extern_pattern(pattern: &str, args: &[String]) -> String {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'#' {
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+            let mut n: usize = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+                i += 1;
+            }
+            if let Some(arg) = n.checked_sub(1).and_then(|idx| args.get(idx)) {
+                out.push_str(arg);
+            }
+        }
+    }
+    out
+}
+
+/// Render generated C wrappers for arbitrary `@[extern c inline "..."]` patterns used by a module.
+pub fn render_inline_c_shims(shims: &[InlineCShim]) -> String {
+    let mut out = String::from("#include <lean/lean.h>\n");
+    for shim in shims {
+        let mut c_params = Vec::new();
+        let mut pat_args = Vec::with_capacity(shim.params.len());
+        for (idx, ty) in shim.params.iter().enumerate() {
+            if matches!(ty, Ty::Void | Ty::Erased) {
+                pat_args.push("lean_box(0)".to_owned());
+            } else {
+                let name = format!("x_{idx}");
+                c_params.push(format!("{} {name}", c_shim_ty(ty)));
+                pat_args.push(name);
+            }
+        }
+        let expanded = expand_extern_pattern(&shim.pattern, &pat_args);
+        let params_str = if c_params.is_empty() {
+            "void".to_owned()
+        } else {
+            c_params.join(", ")
+        };
+        let ret_ty = c_shim_ty(&shim.ret);
+        if matches!(shim.ret, Ty::Void) {
+            let _ = writeln!(out, "LEAN_EXPORT void {}({params_str}) {{ {expanded}; }}", shim.sym);
+        } else {
+            let _ = writeln!(
+                out,
+                "LEAN_EXPORT {ret_ty} {}({params_str}) {{ return ({expanded}); }}",
+                shim.sym
+            );
+        }
+    }
+    out
+}
+
+/// Attach minimal DWARF line-table metadata (`!DICompileUnit`, `!DISubprogram` per `define`, and
+/// `!DILocation` on every `call`) so `-g` produces valid `.debug_info` / `.debug_line` sections.
+fn attach_dwarf_debug_info(ir: &str, module_name: &str) -> String {
+    let file_name = format!("{}.lean", module_name.replace('.', "/"));
+    let mut out = String::with_capacity(ir.len() + 4096);
+    let mut meta = String::new();
+    let _ = writeln!(meta, "!llvm.dbg.cu = !{{!0}}");
+    let _ = writeln!(meta, "!llvm.module.flags = !{{!1, !2}}");
+    let _ = writeln!(
+        meta,
+        "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"leap\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)"
+    );
+    let _ = writeln!(meta, "!1 = !{{i32 7, !\"Dwarf Version\", i32 4}}");
+    let _ = writeln!(meta, "!2 = !{{i32 2, !\"Debug Info Version\", i32 3}}");
+    let _ = writeln!(meta, "!3 = !DIFile(filename: \"{file_name}\", directory: \".\")");
+    let _ = writeln!(meta, "!4 = !DISubroutineType(types: !5)");
+    let _ = writeln!(meta, "!5 = !{{}}");
+    let mut next_md: usize = 6;
+    let mut cur_loc: Option<usize> = None;
+    for line in ir.lines() {
+        if line.starts_with("define ") && line.ends_with(" {") {
+            let sym = line
+                .split('@')
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap_or("fn");
+            let sp_id = next_md;
+            let loc_id = next_md + 1;
+            next_md += 2;
+            let _ = writeln!(
+                meta,
+                "!{sp_id} = distinct !DISubprogram(name: \"{sym}\", linkageName: \"{sym}\", scope: !3, file: !3, line: 1, type: !4, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)"
+            );
+            let _ = writeln!(meta, "!{loc_id} = !DILocation(line: 1, column: 1, scope: !{sp_id})");
+            cur_loc = Some(loc_id);
+            out.push_str(&line[..line.len() - 2]);
+            let _ = writeln!(out, " !dbg !{sp_id} {{");
+        } else if line == "}" {
+            cur_loc = None;
+            out.push_str("}\n");
+        } else if let Some(loc_id) = cur_loc
+            && (line.contains("call ") || line.contains("invoke "))
+            && !line.contains("!dbg !")
+        {
+            let _ = writeln!(out, "{line}, !dbg !{loc_id}");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(&meta);
+    out
 }
 
 #[derive(Clone)]
@@ -3667,7 +3872,7 @@ mod tests {
     #[test]
     fn dec_ref_known_and_split_scalar_checks_in_exe_fun() {
         let world = ExeWorld::default();
-        let mut m = ModuleEmitter::new(&world);
+        let mut m = ModuleEmitter::new(&world, "Test".to_owned());
         let me = ExeName::from_strs(&["Test", "f"]);
         let nat_add = ExeName::from_strs(&["Nat", "add"]);
         let callees = vec![nat_add.clone()];
@@ -3911,5 +4116,44 @@ mod tests {
         let _ = emit_lean_h_inline(&mut f, "lean_nat_add", &["%a".to_owned(), "%b".to_owned()], Ty::Object)
             .expect("lean_nat_add inline");
         assert_eq!(f.out.matches("call ptr @lean_nat_big_add(").count(), 2, "{}", f.out);
+    }
+
+    #[test]
+    fn inline_c_shim_and_dwarf_debug_info() {
+        let shims = vec![
+            InlineCShim {
+                sym: "__leap_c_inline_Main_customOp".to_owned(),
+                params: vec![Ty::U64, Ty::Erased, Ty::U32],
+                ret: Ty::U64,
+                pattern: "((#1 << 3) ^ (uint64_t)#3 + (uint64_t)(uintptr_t)#2)".to_owned(),
+            },
+            InlineCShim {
+                sym: "__leap_c_inline_Main_voidOp".to_owned(),
+                params: vec![Ty::Object],
+                ret: Ty::Void,
+                pattern: "lean_dec(#1)".to_owned(),
+            },
+        ];
+        let c_src = render_inline_c_shims(&shims);
+        assert!(c_src.contains("#include <lean/lean.h>"), "{c_src}");
+        assert!(
+            c_src.contains("LEAN_EXPORT uint64_t __leap_c_inline_Main_customOp(uint64_t x_0, uint32_t x_2)"),
+            "{c_src}"
+        );
+        assert!(
+            c_src.contains("((x_0 << 3) ^ (uint64_t)x_2 + (uint64_t)(uintptr_t)lean_box(0))"),
+            "{c_src}"
+        );
+        assert!(
+            c_src.contains("LEAN_EXPORT void __leap_c_inline_Main_voidOp(lean_object* x_0) { lean_dec(x_0); }"),
+            "{c_src}"
+        );
+
+        let sample_ir = "define dso_local i64 @t_foo(i64 %x) nounwind {\nentry:\n  %r = call i64 @t_bar(i64 %x)\n  ret i64 %r\n}\n";
+        let dbg_ir = attach_dwarf_debug_info(sample_ir, "Foo.Bar");
+        assert!(dbg_ir.contains("define dso_local i64 @t_foo(i64 %x) nounwind !dbg !6 {"), "{dbg_ir}");
+        assert!(dbg_ir.contains("%r = call i64 @t_bar(i64 %x), !dbg !7"), "{dbg_ir}");
+        assert!(dbg_ir.contains("!DIFile(filename: \"Foo/Bar.lean\", directory: \".\")"), "{dbg_ir}");
+        assert!(dbg_ir.contains("!DISubprogram(name: \"t_foo\", linkageName: \"t_foo\""), "{dbg_ir}");
     }
 }

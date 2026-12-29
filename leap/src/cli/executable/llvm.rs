@@ -10,8 +10,8 @@ use crate::artifact::{Artifact, DirectImport, Hash, Section, hex};
 use crate::build::const_section::ConstSection;
 use crate::build::deps::SetManifest;
 use crate::expr::E;
-use lean_native::exe::emit_exe_module_with_refs;
-use lean_native::exe_build::compile_ll_str_to_obj;
+use lean_native::exe::{EmittedExeModule, InlineCShim, emit_exe_module_with_refs, render_inline_c_shims};
+use lean_native::exe_build::{ExeCompileFlags, compile_ll_str_to_obj};
 use lean_native::exe_meta::{
     ExeImport, ExeModuleInfo, ExeName, ExeWorld, FlatBaseWorld, InitEntry, ModuleWorldDelta,
     extract_ir_decls_from_entries, extract_world_delta, has_postponed_compile_entries,
@@ -252,13 +252,21 @@ pub(super) fn load_or_extract_module_delta(
 }
 
 pub(super) enum CompileArtifact {
-    Compiled(Vec<String>),
+    Compiled {
+        ir_refs: Vec<String>,
+        inline_c_shims: Vec<InlineCShim>,
+    },
     Refused(String),
+}
+
+pub(super) fn render_inline_c_shims_source(shims: &[InlineCShim]) -> String {
+    render_inline_c_shims(shims)
 }
 
 /// Emit LLVM IR from a checked `.oleap` artifact, compile it to relocatable object `o_tmp`, and
 /// return the external IR symbol names (`world.c_name`) referenced by the module (or a launcher
-/// refusal if a non-`module` file left declarations deferred under `compiler.postponeCompile`).
+/// refusal if a non-`module` file left declarations deferred under `compiler.postponeCompile`),
+/// along with any `@[extern c inline "..."]` shims that require a companion C helper object.
 pub(super) fn compile_module_from_artifact(
     artifact_path: &Path,
     hash: &Hash,
@@ -266,6 +274,7 @@ pub(super) fn compile_module_from_artifact(
     direct: &[DirectImport],
     uses_lean_pkg: bool,
     world: &ExeWorld,
+    flags: &ExeCompileFlags,
     o_tmp: &Path,
 ) -> Result<CompileArtifact, String> {
     let artifact = Artifact::map(artifact_path, hash)?;
@@ -411,7 +420,14 @@ pub(super) fn compile_module_from_artifact(
         fingerprint: *hash,
     };
 
-    let (ll, ir_refs) = emit_exe_module_with_refs(&info, world);
-    compile_ll_str_to_obj(&ll, o_tmp)?;
-    Ok(CompileArtifact::Compiled(ir_refs))
+    let EmittedExeModule {
+        ll_ir,
+        ir_refs,
+        inline_c_shims,
+    } = emit_exe_module_with_refs(&info, world, flags.debug);
+    compile_ll_str_to_obj(&ll_ir, o_tmp, flags)?;
+    Ok(CompileArtifact::Compiled {
+        ir_refs,
+        inline_c_shims,
+    })
 }
