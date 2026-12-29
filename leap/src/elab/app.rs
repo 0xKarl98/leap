@@ -32,6 +32,25 @@ pub(super) enum LVal {
     Field(Name, Vec<Level>, Option<Name>, Syntax, Option<IdentComponent>),
 }
 
+/// `Syntax.splitNameLit`: the places in `raw` of a name's components, which dots outside of `«…»` separate.
+fn split_name_lit(raw: &str) -> Vec<(usize, usize)> {
+    let mut comps = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, c) in raw.char_indices() {
+        match c {
+            '«' => quoted = true,
+            '»' => quoted = false,
+            '.' if !quoted => {
+                comps.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    comps.push((start, raw.len()));
+    comps
+}
+
 /// A component of a dotted identifier. `fields` keeps the remaining prefix as one identifier.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct IdentComponent {
@@ -1243,9 +1262,9 @@ impl<C: Core> Elab<C> {
                 let (named2, args2) = (named.to_vec(), args.to_vec());
                 me.observe(base, overloaded, results, move |me| {
                     // `elabAppFn`'s `addTermInfo` for the function the identifier resolved to.
-                    let component = (!fields.is_empty()).then_some(IdentComponent { index: 0, fields: Some(fields.len()) });
-                    me.check_term_deprecation(id, fe, component, crate::elab::lean_meta::DeprecationHint::Ident)?;
-                    let info_stx = me.ident_component_syntax(id, component);
+                    let component = IdentComponent { index: 0, fields: Some(fields.len()) };
+                    me.check_term_deprecation(id, fe, (!fields.is_empty()).then_some(component), crate::elab::lean_meta::DeprecationHint::Ident)?;
+                    let info_stx = me.ident_component_syntax(id, Some(component));
                     let fe = me.term_with_info(&info_stx, fe, expected);
                     let e = me.elab_app_lvals(fe, lv, named2, args2, expected, explicit, ellipsis)?;
                     if overloaded { me.ensure_has_type(expected, e) } else { Ok(e) }
@@ -1429,69 +1448,42 @@ impl<C: Core> Elab<C> {
         Ok(lv)
     }
 
-    /// Slice a dotted identifier `stx` to the sub-span for `component` (mirrors `Lean.Syntax.identComponents`).
+    /// `Syntax.identComponents`: the part `component` of the identifier `stx`, without macro scopes and preresolved names. A part of an
+    /// identifier of the file has its own place there.
     fn ident_component_syntax(&mut self, stx: &Syntax, component: Option<IdentComponent>) -> Syntax {
+        use crate::syntax::{IdentMeta, Info, Node};
         let Some(comp) = component else { return stx.clone() };
-        let crate::syntax::Node::Ident(name, _) = &*stx.0 else { return stx.clone() };
-        let crate::syntax::Info::Orig { lead, pos, end, trail } = stx.1 else { return stx.clone() };
-        let (p, e) = (pos as usize, end as usize);
-        let Some(raw) = self.file_text.get(p..e) else { return stx.clone() };
-        // Split `raw` on `.` outside guillemets `«...»`, matching `Lean.Syntax.splitNameLit`.
-        let mut raw_comps: Vec<(usize, usize)> = Vec::new();
-        let mut cur_start = 0usize;
-        let mut in_guillemet = false;
-        for (idx, ch) in raw.char_indices() {
-            match ch {
-                '«' => in_guillemet = true,
-                '»' => in_guillemet = false,
-                '.' if !in_guillemet => {
-                    raw_comps.push((cur_start, idx));
-                    cur_start = idx + 1;
-                }
-                _ => {}
-            }
+        let Node::Ident(name, meta) = &*stx.0 else { return stx.clone() };
+        let names = &mut self.m.st().names;
+        let erased = names.erase_macro_scopes(*name);
+        let parts = names.parts(erased);
+        if parts.len() <= 1 {
+            return Syntax::with_info(Node::Ident(erased, IdentMeta::new(Vec::new(), meta.raw_arc())), stx.1);
         }
-        raw_comps.push((cur_start, raw.len()));
-        let grouped: Vec<(usize, usize)> = if let Some(n_fields) = comp.fields {
-            if n_fields >= raw_comps.len() {
-                return stx.clone();
+        // With a number of fields, all parts before them are one.
+        let n_prefix = comp.fields.map_or(1, |n| parts.len().saturating_sub(n));
+        let prefix = parts[..n_prefix].iter().fold(Name::ANON, |acc, &part| names.mk(acc, part));
+        let mut comps = vec![prefix];
+        for &part in &parts[n_prefix..] { comps.push(names.mk(Name::ANON, part)); }
+        let Some(&sub_name) = comps.get(comp.index) else { return stx.clone() };
+        let info = match stx.1 {
+            Info::Orig { lead, pos, end, trail } => {
+                let raw = self.file_text.get(pos as usize..end as usize).unwrap_or_default();
+                let mut raw_comps = split_name_lit(raw);
+                let raw_prefix = comp.fields.map_or(1, |n| raw_comps.len().saturating_sub(n)).max(1);
+                raw_comps.splice(..raw_prefix, [(0, raw_comps[raw_prefix - 1].1)]);
+                match raw_comps.get(comp.index) {
+                    Some(&(start, stop)) if raw_comps.len() == comps.len() => {
+                        let (sub_pos, sub_end) = (pos + start as u32, pos + stop as u32);
+                        Info::Orig { lead: if start == 0 { lead } else { sub_pos }, pos: sub_pos, end: sub_end, trail: if stop == raw.len() { trail } else { sub_end } }
+                    }
+                    // The text isn't the name: every part has the whole's place.
+                    _ => stx.1,
+                }
             }
-            let n_prefix = raw_comps.len() - n_fields;
-            let prefix = (raw_comps[0].0, raw_comps[n_prefix - 1].1);
-            std::iter::once(prefix)
-                .chain(raw_comps[n_prefix..].iter().copied())
-                .collect()
-        } else {
-            raw_comps
+            info => info,
         };
-        let Some(&(off_s, off_e)) = grouped.get(comp.index) else { return stx.clone() };
-        let erased = self.m.st().names.erase_macro_scopes(*name);
-        let parts = self.m.st().names.parts(erased);
-        let sub_name = if let Some(n_fields) = comp.fields {
-            if n_fields >= parts.len() {
-                return stx.clone();
-            }
-            let n_prefix = parts.len() - n_fields;
-            if comp.index == 0 {
-                parts[..n_prefix]
-                    .iter()
-                    .fold(Name::ANON, |acc, &part| self.m.st().names.mk(acc, part))
-            } else if let Some(&part) = parts.get(n_prefix + comp.index - 1) {
-                self.m.st().names.mk(Name::ANON, part)
-            } else {
-                return stx.clone();
-            }
-        } else if let Some(&part) = parts.get(comp.index) {
-            self.m.st().names.mk(Name::ANON, part)
-        } else {
-            return stx.clone();
-        };
-        let sub_pos = (p + off_s) as u32;
-        let sub_end = (p + off_e) as u32;
-        let sub_lead = if off_s == 0 { lead } else { sub_pos };
-        let sub_trail = if off_e == raw.len() { trail } else { sub_end };
-        let info = crate::syntax::Info::Orig { lead: sub_lead, pos: sub_pos, end: sub_end, trail: sub_trail };
-        Syntax::with_info(crate::syntax::Node::Ident(sub_name, crate::syntax::IdentMeta::EMPTY), info)
+        Syntax::with_info(Node::Ident(sub_name, IdentMeta::EMPTY), info)
     }
 
     /// `addProjTermInfo`: the projection's field `stx`, as an `identProj` node, elaborated to `e` ([`Elab::term_with_info`]).
