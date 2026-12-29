@@ -13,7 +13,7 @@ use std::{io::{self, Write}, path::{Path, PathBuf}};
 const MAGIC: &[u8; 8] = b"leapmod\0";
 /// The version of the container and of every section's encoding. Raised also where an artifact written before must not be
 /// read although its layout is the same, since a reader refuses every file of another version.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 /// The Lean version (`leap/lean-meta/lean-toolchain`), NUL-padded.
 const LEAN: &[u8; 32] = &{
     let (v, mut a, mut i) = (env!("LEAN_VERSION").as_bytes(), [0u8; 32], 0);

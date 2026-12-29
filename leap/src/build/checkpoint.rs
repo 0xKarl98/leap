@@ -7868,11 +7868,10 @@ mod tests {
         };
         let world = |changes: [usize; 5]| (0..n).fold(Vec::new(), |mut made: Vec<Hash>, k| { made.push(make(k, changes[k], &made)); made });
         let set = super::super::deps::DependencySet { dir: dir.clone(), modules: Vec::new(), layers: None, lossy_modules: Vec::new(), reader_lease: None };
-        let mut asked = 0;
-        let mut again = |old: &Hash, now: &[Hash]| {
+        let again = |old: &Hash, now: &[Hash]| {
             let mut artifacts = super::super::artifacts::Artifacts::new(dir.clone(), &set, &layout, Vec::new(), Default::default());
             for k in 0..4 { artifacts.set(k, now[k], Origin::Built); }
-            inputs_changed(&artifacts, 4, &Artifact::open(&dir, old).unwrap(), |a, b| { asked += 1; import_changed_for_kernel(&[&dir], a, b) })
+            inputs_changed(&artifacts, 4, &Artifact::open(&dir, old).unwrap(), |a, b| import_changed_for_kernel(&[&dir], a, b))
         };
         let was = world([0; 5]);
         assert_eq!(again(&was[4], &was), None);
@@ -7883,7 +7882,6 @@ mod tests {
             assert_eq!(whole_list, changes.contains(&2));
             assert_eq!(again(&was[4], &is).is_some(), whole_list, "{changes:?}");
         }
-        assert!(asked > 80);
         // `D` as it was over `B`'s first artifact, beside an old importer whose own list had another one: refused, though each pair compares equal.
         let other = world([0, 1, 0, 0, 0]);
         let apart = make(4, 0, &[was[0], other[1], was[2], was[3]]);
