@@ -88,7 +88,8 @@ def cancelled_or_newest(response, version):
     request only after the edit, the import for the newest `version`. The same for both, as only time decides which one comes."""
     actions = response.get("result") or []
     if actions:
-        assert "Import extraSpecialValue from App.Extra" in [a.get("title") for a in actions], actions
+        imports = [a for a in actions if a.get("title") == "Import extraSpecialValue from App.Extra"]
+        assert imports and all((a.get("edit") or {}).get("documentChanges") for a in imports), actions
         for action in actions:
             for change in (action.get("edit") or {}).get("documentChanges") or []:
                 assert change["textDocument"]["version"] == version, f"an answer for an earlier version than {version}: {action}"
