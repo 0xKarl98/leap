@@ -132,12 +132,13 @@ git -C "$checkout" -c user.name=t -c user.email=t@t commit -qm local --allow-emp
 expect miss "a changed revision"
 [ "$(git -C "$checkout" rev-parse HEAD)" = "$rev" ]
 [ -f lake-manifest.json ] || { echo "plan-cache: the resolver wrote no manifest" >&2; exit 1; }
-# A rule that rewrites a dependency's URL changes git's answer, not the checkout: the plan stays.
+# A rule that rewrites a dependency's URL changes git's answer, not the checkout: the plan stays. Only the diff is asked
+# for, besides the refresh of an index that is no newer than HEAD.
 only_diff() {
   python3 - "$work/git.json" "$1" <<'PY'
 import json, sys
 queries = [r["argv"][1:] for r in map(json.loads, open(sys.argv[1])) if r["event"] == "start"]
-assert queries == [["diff", "--exit-code", "HEAD"]], (sys.argv[2], queries)
+assert [q for q in queries if q[0] != "status"] == [["diff", "--exit-code", "HEAD"]], (sys.argv[2], queries)
 PY
 }
 printf '[url "%s/./"]\n\tinsteadOf = %s/\n' "$work" "$work" > "$work/rewrite"
