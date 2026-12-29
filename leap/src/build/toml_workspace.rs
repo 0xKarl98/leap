@@ -1052,7 +1052,7 @@ fn parse_pkg_toml(
     }
 
     // Which Lean code of the workspace a target needs is Lake's to say.
-    let configs = [Some(table)].into_iter().flatten().chain(["lean_lib", "lean_exe"].iter().filter_map(|kw| table.get(kw)).flat_map(|v| match v {
+    let configs = std::iter::once(&table).chain(["lean_lib", "lean_exe"].iter().filter_map(|kw| table.get(kw)).flat_map(|v| match v {
         Value::Array(items) => &items[..],
         _ => &[],
     }).filter_map(|item| match item { Value::Table(t) => Some(t), _ => None }));
