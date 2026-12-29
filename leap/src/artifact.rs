@@ -879,6 +879,19 @@ impl Artifact {
         Ok(manifest)
     }
 
+    /// Whether the manifest names a stand-in, without allocating the imports' names.
+    pub fn imports_a_stand_in(&self) -> Result<bool, String> {
+        let mut r = R { b: &self.map[..self.directory.header_len], at: self.directory.manifest_at };
+        let n = r.u32()?;
+        let mut any = false;
+        for _ in 0..n {
+            r.hash()?;
+            any |= match r.u32()? { 0 => false, 1 => true, flags => return Err(format!("import flags {flags}")) };
+            r.str_slice()?;
+        }
+        Ok(any)
+    }
+
     /// Whether the artifact's manifest equals `expected` (in order), without allocating strings or a `Vec<Import>`.
     /// Validates the manifest's binary framing identically to [`Artifact::manifest`].
     pub fn manifest_matches<'a>(
@@ -1184,6 +1197,7 @@ mod tests {
         a.verify().unwrap();
         assert_eq!(a.header, header());
         assert_eq!(a.manifest().unwrap(), manifest());
+        assert!(a.imports_a_stand_in().unwrap());
         let expected = manifest();
         assert!(a.manifest_matches(expected.iter().map(|i| (i.module.as_str(), i.hash, i.stand_in))).unwrap());
         assert!(!a.manifest_matches(expected[..1].iter().map(|i| (i.module.as_str(), i.hash, i.stand_in))).unwrap());

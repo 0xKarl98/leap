@@ -2145,7 +2145,7 @@ fn leap_built_artifact(cache: &UserCache, artifact: &Hash) -> bool {
 }
 
 fn is_leap_built(artifact: &crate::artifact::Artifact) -> Result<bool, String> {
-    Ok(artifact.header.origin != crate::artifact::Origin::StandIn && artifact.manifest()?.iter().all(|i| !i.stand_in))
+    Ok(artifact.header.origin != crate::artifact::Origin::StandIn && !artifact.imports_a_stand_in()?)
 }
 
 /// Whether the artifact of `entry` is leap's own build over leap's own builds: not a stand-in of stock's build of the
