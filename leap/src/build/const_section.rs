@@ -1137,17 +1137,9 @@ impl<'a> ConstSection<'a> {
         Ok(())
     }
 
+    /// Term `id`'s node, with the numbers of its parts as the section has them, or why there is none ([`ConstSection::node`]).
     pub(crate) fn raw_expr_node(&self, id: u32) -> Result<E, String> {
-        let p = self
-            .off_nodes
-            .checked_add((id as usize).checked_mul(size_of::<Node>()).ok_or("node offset overflow")?)
-            .ok_or("node offset overflow")?;
-        let end = p.checked_add(size_of::<Node>()).ok_or("node offset overflow")?;
-        if end > self.bytes.len() {
-            return Err(format!("constants section: expr node {id} past readable prefix ({end} > {})", self.bytes.len()));
-        }
-        let node: Node = bytemuck::pod_read_unaligned(&self.bytes[p..end]);
-        Ok(node.view())
+        self.node(id).map(|n| n.view()).map_err(|why| format!("constants section: term {id}: {why}"))
     }
 
     fn checked_u32_at(&self, off: usize, i: usize) -> Result<u32, String> {
