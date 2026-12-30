@@ -413,6 +413,33 @@ fn goto_a_snapshot_brings_back_its_metavariables() {
     assert!(m.undone.0.contains(first) && m.undone.0.contains(dropped) && m.undone.0.contains(later));
 }
 
+/// Going on to a snapshot undoes nothing, but can bring a longer assignment back to a pending goal.
+#[test]
+fn a_replayed_longer_assignment_is_normalized_again() {
+    let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Info::default());
+    let prop = m.st.prop();
+    let unary = m.st.pi(Name::ANON, BI::Default, prop, prop);
+    let x = m.push_local_raw(Name::ANON, prop, None, BI::Default);
+    let y = m.push_local_raw(Name::ANON, prop, None, BI::Default);
+    let (a, d, p) = (m.new_mvar(prop, MKind::Natural), m.new_mvar(unary, MKind::SyntheticOpaque), m.new_mvar(prop, MKind::SyntheticOpaque));
+    let (E::MVar(a_id), E::MVar(d_id), E::MVar(p_id)) = (m.st.get(a), m.st.get(d), m.st.get(p)) else { unreachable!() };
+    m.assign(a_id, x);
+    m.assign_delayed(d_id, vec![m.fvar_id(x)], p_id);
+    m.assign(p_id, x);
+    let e = m.st.app(d, y);
+    let base = m.save();
+    m.reassign_given(p_id, a);
+    let longer = m.snapshot(&base);
+    m.restore(base.clone());
+    assert_eq!(m.instantiate_direct_pass1(e), (e, true));
+    m.goto(&base, &longer);
+    assert_eq!(m.assignment(p_id), Some(a));
+    // Within another term: the instantiation of a term doesn't read the memo at its root.
+    let outer = m.st.pi(Name::ANON, BI::Default, e, prop);
+    let expected = m.st.pi(Name::ANON, BI::Default, y, prop);
+    assert_eq!(m.instantiate_mvars(outer), expected);
+}
+
 /// Setting the undone IDs of a span keeps the ranges outside it and joins those that touch it.
 #[test]
 fn undone_span_replaces_only_its_ids() {
