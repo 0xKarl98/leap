@@ -168,6 +168,10 @@ pub struct Version<P> {
     /// persistent hash maps of `obj` are empty; `is_empty` additionally requires both counters to be 0.
     maps_empty: bool,
     is_empty: bool,
+    /// Whether the engine had state at `point` that `obj` doesn't have and an earlier version's point may lack: variables and
+    /// assignments that no context told Lean of, which the engine's own terms can mention. A context built from `obj` needs
+    /// this point to go back to, also when nothing holds `obj` any more.
+    native: bool,
 }
 
 impl<P: Clone> Version<P> {
@@ -192,7 +196,7 @@ impl<P: Clone> Version<P> {
         Version { obj: self.obj.clone(), point: self.point.clone(), seq: self.seq, mvars: self.mvars, open: self.open.clone(),
             lmvars: self.lmvars.clone(), lopen: self.lopen.clone(), depth: self.depth,
             declared: self.declared.clone(), renamed: self.renamed.clone(), clamped: self.clamped, scan_open: self.scan_open,
-            maps_empty: self.maps_empty, is_empty: self.is_empty }
+            maps_empty: self.maps_empty, is_empty: self.is_empty, native: self.native }
     }
 
     /// Give a clamped version a fresh `MetavarContext` identity before it escapes its callback.
@@ -819,7 +823,7 @@ impl<C: Core> Sync<C> {
             let obj = if v.clamped { v.obj.as_ref().map(|o| o.borrow().copy_ctor()) } else { v.obj.clone() };
             Version { obj, point: v.point.clone(), seq: v.seq, mvars: v.mvars, open: v.open.clone(), lmvars: v.lmvars.clone(),
                 lopen: v.lopen.clone(), depth: v.depth, declared: v.declared.clone(), renamed: v.renamed.clone(), clamped: false, scan_open: v.scan_open,
-                maps_empty: v.maps_empty, is_empty: v.is_empty }
+                maps_empty: v.maps_empty, is_empty: v.is_empty, native: v.native }
         };
         s.versions = self.versions.iter().map(fork).collect();
         s.rebuild_version_index();
@@ -1078,12 +1082,12 @@ impl<C: Core> Sync<C> {
         // extension of another version. So these are collected rarely, and only the empty ones often: `base_of` passes over them.
         if self.until_collection == 0 {
             self.collect_versions();
-            self.until_collection = self.versions.len().max(4096);
+            self.until_collection = 1;
         }
         self.until_collection -= 1;
         if self.until_empty_collection == 0 {
             self.collect_empty_versions();
-            self.until_empty_collection = self.live_versions.len().max(64);
+            self.until_empty_collection = 1;
         }
         self.until_empty_collection -= 1;
     }
@@ -1116,7 +1120,7 @@ impl<C: Core> Sync<C> {
             if idx == 0 || idx >= last || idx == base_floor || floors.iter().any(|f| f.index == idx) { continue; }
             let v = &mut self.versions[idx];
             let Some(o) = v.obj.as_ref() else { continue };
-            if !which(v) || held(o.borrow().erase()) { continue; }
+            if !which(v) || !v.is_empty && v.native || held(o.borrow().erase()) { continue; }
             let addr = o.borrow().addr();
             self.level_extensions.remove(&v.seq);
             v.obj = None;
@@ -2365,7 +2369,7 @@ pub fn callback_context<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Expr]) -> R<
     let sync = &mut rt.host.sync;
     sync.depth = depth;
     sync.record(Version { obj: Some(base), point: Some(point), seq: 0, mvars: n, open: IdSet::default(), lmvars: IdSet::default(),
-        lopen: IdSet::default(), depth, declared: IdSet::default(), renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false });
+        lopen: IdSet::default(), depth, declared: IdSet::default(), renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: true });
     rt.host.sync.push_version(last);
     rt.host.sync.scanned_revision = None;
     let r = hand_over(rt, obj, roots)?;
@@ -2614,7 +2618,7 @@ pub(super) fn record_base<C: Core>(rt: &mut Rt<MetaHost<C>>) -> R<Obj<lean::Meta
     begin_level_scope(rt);
     let retained = m.clone();
     let renamed = rt.host.hs.renames();
-    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open: IdSet::default(), lmvars: IdSet::default(), lopen: IdSet::default(), depth, declared: IdSet::default(), renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false });
+    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open: IdSet::default(), lmvars: IdSet::default(), lopen: IdSet::default(), depth, declared: IdSet::default(), renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: true });
     rt.host.sync.scanned_revision = None;
     Ok(m)
 }
@@ -3326,6 +3330,7 @@ fn restore_compressed_alias<C: Core>(
             scan_open,
             maps_empty: false,
             is_empty: false,
+            native: true,
         });
         rt.host.sync.scanned_revision = None;
     }
@@ -3544,6 +3549,8 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
         with_postponed(rt, |rt| restore_version(rt, i));
     }
     let scan_open = !independent && pending_writes(rt, &rt.host.sync.versions[i]);
+    // What the engine did by itself since the base stays in its state, and Lean's context doesn't have it.
+    let native = independent || scan_open || rt.elab().m.num_mvars() > rt.host.sync.versions[i].mvars;
     let (mut open, mut declared, mut lmvars, mut lopen) = if independent {
         begin_level_scope(rt);
         (IdSet::default(), IdSet::default(), IdSet::default(), IdSet::default())
@@ -3826,7 +3833,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
     let point = rt.elab().m.point();
     let mvars = rt.elab().m.num_mvars();
     let renamed = rt.host.hs.renames();
-    rt.host.sync.record(Version { obj: Some(mc.to_owned()), point: Some(point), seq: 0, mvars, open, lmvars, lopen, depth, declared, renamed, clamped, scan_open, maps_empty: false, is_empty: false });
+    rt.host.sync.record(Version { obj: Some(mc.to_owned()), point: Some(point), seq: 0, mvars, open, lmvars, lopen, depth, declared, renamed, clamped, scan_open, maps_empty: false, is_empty: false, native });
     rt.host.sync.scanned_revision = None;
     Ok(())
 }
@@ -3899,7 +3906,7 @@ fn record_now<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ref<lean::MetavarContext>) -
     let point = rt.elab().m.point();
     let retained = c.to_owned();
     let renamed = rt.host.hs.renames();
-    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open, lmvars, lopen, depth, declared, renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false });
+    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open, lmvars, lopen, depth, declared, renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: true });
     rt.host.sync.scanned_revision = None;
     Ok(())
 }
@@ -4118,7 +4125,7 @@ fn write_back_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
     let point = rt.elab().m.point();
     let retained = m.clone();
     let renamed = rt.host.hs.renames();
-    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open, lmvars, lopen, depth, declared, renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false });
+    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open, lmvars, lopen, depth, declared, renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: true });
     rt.host.sync.scanned_revision = None;
     Ok(m)
 }
@@ -4317,6 +4324,7 @@ pub(super) fn record_compression<C: Core>(
                 scan_open,
                 maps_empty: false,
                 is_empty: false,
+                native: true,
             });
             rt.host.sync.scanned_revision = None;
         }
@@ -4614,6 +4622,7 @@ mod pa_tests {
                 scan_open: false,
                 maps_empty: false,
                 is_empty: false,
+                native: true,
             }
         };
 
@@ -4697,6 +4706,7 @@ mod pa_tests {
                 scan_open: false,
                 maps_empty: false,
                 is_empty: false,
+                native: true,
             }
         };
 

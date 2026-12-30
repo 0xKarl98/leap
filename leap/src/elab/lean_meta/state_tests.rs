@@ -2563,6 +2563,7 @@ fn cheap_instantiate_sync_classifies_same_small_and_large_disjoint() {
         scan_open: false,
         maps_empty: true,
         is_empty: false,
+        native: true,
     });
     assert!(sync.cheap_instantiate_sync(base.borrow()), "identical address is cheap");
 
