@@ -687,6 +687,8 @@ pub(crate) struct LspBase {
     work_dir: WorkDir,
     deps_lease: super::cache::Lease,
     kernel_lease: Option<driver::DependencyImage>,
+    /// The modules that the kernel's image has and the base does not.
+    unused_in_image: FxHashSet<String>,
 }
 
 /// What a file's session opens over ([`LspSession::opening`]): its dependency set as one read found it. A build that
@@ -721,7 +723,7 @@ impl LspBase {
     /// Load the base `spec` specifies of the set `set`.
     pub(crate) fn load(spec: BaseSpec, set: SetText, on_progress: &mut dyn FnMut(&str)) -> Result<Self, (usize, String)> {
         let BaseSpec { set_dir, base: of, base_key, mut roots, build_modules, natives, precompiled } = spec;
-        let (base, _) = base_set(DependencySet::load_as(&set_dir, set), &of);
+        let (base, own) = base_set(DependencySet::load_as(&set_dir, set), &of);
         assert_eq!(base.key(), base_key, "{}: another base than the one specified", set_dir.display());
         let work_dir = leap_sys::fs::create_private_dir(&std::env::temp_dir(), &format!("leap-lsp-base-{}", std::process::id()))
             .map_err(|e| (0, format!("create worker dir: {e}")))?;
@@ -900,7 +902,12 @@ impl LspBase {
         lsp_phase("open: elab setup");
         let kernel_image = kernel_worker
             .is_ok()
-            .then(|| prepare_dependencies(&mut cx, &base, &base_layout(&base), &cache_source))
+            .then(|| {
+                // An image with a module named as one of the workspace's own serves no session that takes that one.
+                let mut layout = base_layout(&base);
+                layout.names.extend(own.iter().map(|m| m.header.module.clone()));
+                prepare_dependencies(&mut cx, &base, &layout, &cache_source)
+            })
             .transpose().map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
         cx.unloaded = match kernel_worker {
             Ok(kernel) => {
@@ -910,12 +917,16 @@ impl LspBase {
             Err(reason) => Some(reason),
         };
         let mut kernel_lease = None;
-        if let Some((image, replay)) = kernel_image {
+        let mut unused_in_image = FxHashSet::default();
+        if let Some((image, replay, unused)) = kernel_image {
             kernel_lease = install_dependencies(&mut cx, image);
-            if cx.e.m.root_kernels.sources.image_slots.is_some() { replay_projected_modules(&mut cx, replay); }
+            if cx.e.m.root_kernels.sources.image_slots.is_some() {
+                replay_projected_modules(&mut cx, replay);
+                unused_in_image.extend(unused);
+            }
         }
         lsp_phase("open: kernel dependencies");
-        Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease })
+        Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease, unused_in_image })
     }
 }
 
@@ -1163,7 +1174,7 @@ impl LspSession {
         let extra = super::deps::modules_of(&config.set_dir, modules);
         let learned_dir = base.learned_dir();
         let dep_sections = base.cx.e.m.root_kernels.sources.image.as_ref().map(|(_, sections)| sections.clone());
-        let LspBase { mut cx, set: base_deps, base_key, work_dir, deps_lease, kernel_lease } = base;
+        let LspBase { mut cx, set: base_deps, base_key, work_dir, deps_lease, kernel_lease, mut unused_in_image } = base;
         std::mem::forget((work_dir, deps_lease, kernel_lease));
         lean_meta::add_build_module(&config.module_name);
         lsp_phase("open: session module headers");
@@ -1200,7 +1211,13 @@ impl LspSession {
             .map(|idx| (layout.deps + idx, idx))
             .collect();
         let mut target_k = old_target_k;
-        let mut target_kernel_name: Option<String> = None;
+        if extra.iter().any(|m| unused_in_image.contains(&m.header.module)) {
+            // A module that the workspace has since the template loaded: its kernel section has the name that the image's has.
+            driver::leave_projection(&mut cx);
+            unused_in_image.clear();
+        }
+        let live_kernel_name = || format!("__leap_lsp_live__{}", config.module_name);
+        let mut target_kernel_name = unused_in_image.contains(&config.module_name).then(live_kernel_name);
         let mut ws_kernel_sections: Option<Vec<(u32, crate::artifact::Hash)>> = None;
         let mut ws_kernel_dep_len = 0usize;
 
@@ -1217,7 +1234,7 @@ impl LspSession {
                 &extra,
             ) {
                 let target_in_image = pre.manifest.modules.iter().any(|m| m.name == config.module_name);
-                let live_kernel_name = target_in_image.then(|| format!("__leap_lsp_live__{}", config.module_name));
+                let live_kernel_name = target_in_image.then(live_kernel_name);
                 let mut aligned_layout = layout.clone();
                 if let Some(ref live_name) = live_kernel_name {
                     aligned_layout.names[old_target_k] = live_name.clone();

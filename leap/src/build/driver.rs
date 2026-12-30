@@ -970,7 +970,7 @@ fn build_with(
         } else {
             start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &program_extra, cache_source, can_project, &mut m.root_kernels.sources, &mut bound_program_extra, replay_notice)
         };
-        if let KernelImagePrep::Projected(_, replay) = &mut prep { projected_replay = std::mem::take(replay); }
+        if let KernelImagePrep::Projected(_, replay, _) = &mut prep { projected_replay = std::mem::take(replay); }
         let start_early = expect_kernel_work && ((lanes.is_none() && prep.is_cached())
             || (preselected_ws_kernel.is_none()
                 && (matches!(prep, KernelImagePrep::Projected(..))
@@ -3180,8 +3180,9 @@ fn find_base_kernel_image(
 /// In-flight (or cached) preparation of the dependencies' kernel image, started right after `Modules::load_cached`
 /// so cold `kernel.image` replay overlaps with parser/runtime loading on another core.
 enum KernelImagePrep {
-    /// An image that has most of the set's modules or all, and the few it lacks, which the build's kernel replays over it.
-    Projected(DependencyImage, Vec<(usize, crate::kernel::worker::SectionAt)>),
+    /// An image that has most of the set's modules or all, the few it lacks, which the build's kernel replays over it, and the names of the
+    /// modules that it has beside the set's.
+    Projected(DependencyImage, Vec<(usize, crate::kernel::worker::SectionAt)>, Vec<String>),
     /// Shared lease already acquired at hit-check time so concurrent pruning cannot evict `kernel.image`
     /// before [`KernelImagePrep::finish`] uses it.
     Cached(super::cache::Lease, Vec<crate::kernel::worker::SectionAt>),
@@ -3195,7 +3196,7 @@ impl KernelImagePrep {
 
     fn finish(self) -> DependencyImage {
         match self {
-            Self::Projected(image, _) => image,
+            Self::Projected(image, ..) => image,
             Self::Building(bg) => bg.join().expect("prepare the dependencies' kernel image"),
             Self::Cached(mut lease, placed) => {
                 lease.published();
@@ -3259,6 +3260,8 @@ fn expected_ws_dep_kernel_sections(
 
 struct PackedKernelPlan {
     image: DependencyImage,
+    /// The modules of the image that the set does not have.
+    unused: Vec<String>,
     sections: Vec<(u32, crate::artifact::Hash)>,
     slots: (Vec<u32>, u32),
     replay: Vec<(usize, crate::kernel::worker::SectionAt)>,
@@ -3477,7 +3480,9 @@ fn packed_kernel_image_plan(
     super::cache::touch_lease(&touch_root, &pre.cache_key);
     let lease = super::cache::Lease::reader(pre.dir, pre.lease_file);
     let image = DependencyImage { lease, sections: pre.sections };
-    Some(PackedKernelPlan { image, sections, slots: (slots, end), replay, bound_extra })
+    let own: FxHashSet<&str> = suffix.iter().map(|m| m.header.module.as_str()).collect();
+    let unused = pre.manifest.modules.into_iter().map(|m| m.name).filter(|name| !own.contains(name.as_str())).collect();
+    Some(PackedKernelPlan { image, unused, sections, slots: (slots, end), replay, bound_extra })
 }
 
 fn next_image_slot(sections: &[(u32, crate::artifact::Hash)]) -> u32 {
@@ -3501,7 +3506,7 @@ fn packed_kernel_image(
     for (k, hash) in plan.sections { artifacts.set_kernel(k as usize, hash); }
     sources.image_slots = Some(plan.slots);
     *bound_extra = plan.bound_extra;
-    Some(KernelImagePrep::Projected(plan.image, plan.replay))
+    Some(KernelImagePrep::Projected(plan.image, plan.replay, plan.unused))
 }
 
 /// Keep the recovery log in elaborator indices. Only registration and kernel requests use image slots.
@@ -4084,11 +4089,11 @@ fn start_prepare_dependencies(
     KernelImagePrep::Building(bg)
 }
 
-/// The language server's: the image of SET, whose layout alone is LAYOUT, for its base, and the modules to replay over it
-/// ([`replay_projected_modules`]). As a build it takes the exact one, else one that has all of its modules but a few or can be extended
+/// The language server's: the image of SET for its base, the modules to replay over it ([`replay_projected_modules`]), and the names of those
+/// it has beside the set's. LAYOUT is the set's, with the names of the workspace's own modules after it, none of which the image has. As a build it takes the exact one, else one that has all of its modules but a few or can be extended
 /// to ([`packed_kernel_image`], [`extend_dependency_image`]), else makes the exact one.
 pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet, layout: &Layout, source: &Path)
-    -> std::io::Result<(DependencyImage, Vec<(usize, crate::kernel::worker::SectionAt)>)>
+    -> std::io::Result<(DependencyImage, Vec<(usize, crate::kernel::worker::SectionAt)>, Vec<String>)>
 {
     use crate::artifact::Section;
     let mut placed = Vec::with_capacity(set.modules.len());
@@ -4106,7 +4111,7 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
         if projected.is_none() && extend_dependency_image(set, layout, &[], &placed, &cx.artifacts, modules, source)? {
             projected = packed_kernel_image(set, layout, &[], source, false, sources, &mut cx.artifacts, &mut Vec::new());
         }
-        if let Some(KernelImagePrep::Projected(image, replay)) = projected { return Ok((image, replay)); }
+        if let Some(KernelImagePrep::Projected(image, replay, unused)) = projected { return Ok((image, replay, unused)); }
     }
     prepare_dependency_image(source, &key, &placed, |staging| {
         let modules = cx.e.m.modules.as_ref().expect("the build's modules");
@@ -4119,7 +4124,23 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
             BootstrapImageError::Kernel(e) => std::io::Error::other(format!("kernel worker: {e}")),
             BootstrapImageError::Internal(e) | BootstrapImageError::Write(e) => std::io::Error::other(e),
         })
-    }).map(|image| (image, Vec::new()))
+    }).map(|image| (image, Vec::new(), Vec::new()))
+}
+
+/// The kernel with an image of the dependencies alone, in place of the projected one, whose other modules take names that a session needs.
+pub(super) fn leave_projection(cx: &mut Cx) {
+    let kernel = cx.e.m.kernel.as_mut().expect("the kernel");
+    let sources = &mut cx.e.m.root_kernels.sources;
+    sources.image_slots = None;
+    sources.registered.clear();
+    sources.imported.clear();
+    cx.e.m.kernel_replayed.clear();
+    let modules = cx.e.m.modules.as_ref().expect("the dependencies' modules");
+    let (path, sections) = cx.recovery_image.rebuild(&cx.artifacts, modules, kernel, None);
+    let hidden = sources.image_hidden(cx.artifacts.unexposed_defs(), &sections);
+    kernel.load_bootstrap_image(&path, sections.clone(), hidden)
+        .unwrap_or_else(|e| output::fatal("load the dependencies' kernel image", std::io::Error::other(e)));
+    sources.image = Some((path, sections));
 }
 
 /// The dependencies' kernel image in the build cache and the kernel sections it replays.

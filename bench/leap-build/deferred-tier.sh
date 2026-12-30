@@ -314,6 +314,14 @@ for has in both none; do
   else ends_in Dep && [ "$(ls "$HOME/.cache/leap/sets" | wc -l)" = 1 ] || fail "part: the files made other sets than that of the derived files"; fi
 done
 
+# The language server opens a file of the package that the workspace imports none of, whose module the package's image has.
+settle
+printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n\n#check Root.val\n' > Root.lean
+LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean -- .lake/packages/dep/Dep.lean@Dep.val > "$work/part-editor.log" 2>&1 || { cat "$work/part-editor.log" >&2; fail "part: the language server failed on a file of the package"; }
+[ "$(grep '^[A-Za-z]*\.lean: ' "$work/part-editor.log" | grep -v '^Dep.lean: hover: .*Dep.val : Nat')" = 'Root.lean: Root.val : Dep.val = 41' ] && grep -q '^Dep.lean: hover: .*Dep.val : Nat' "$work/part-editor.log" \
+  || { cat "$work/part-editor.log" >&2; fail "part: the language server showed something else for a file of the package"; }
+no_cache_failure "$work/part-editor.log"
+
 # 1d. A snapshot that is not the one a build writes, the rest of the derived files good: a snapshot without nodes.bin,
 # its seal listing it no more, and one with a module-visibility.bin (the visibility cache a process adds to its snapshot
 # after its seal, which the pack carries) of junk, its seal not listing it and listing it, and one of a visibility cache
@@ -466,8 +474,15 @@ gap gap
 printf '\ntheorem Root.again : Dep.val = 41 := Root.val\n' >> Root.lean
 leap build Root > "$work/gap-again.log" 2>&1 || { cat "$work/gap-again.log" >&2; fail "gap: the next build failed with the server down"; }
 gap gap-again
-LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-editor.log" 2>&1 || { cat "$work/gap-editor.log" >&2; fail "gap: the language server failed with the server down"; }
-gap gap-editor
+# gap_editor NAME FILES EXPECTED: the language server on FILES (lsp.py), whose lines are EXPECTED alone, no error among them.
+gap_editor() {
+  LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" $2 > "$work/$1.log" 2>&1 || { cat "$work/$1.log" >&2; fail "$1: the language server failed with the server down"; }
+  [ "$(grep '^[A-Za-z]*\.lean: ' "$work/$1.log")" = "$3" ] || { cat "$work/$1.log" >&2; fail "$1: the language server showed something else than \`$3\`"; }
+  gap "$1"
+}
+printf '\n#check Root.val\n' >> Root.lean
+root_val='Root.lean: Root.val : Dep.val = 41'
+gap_editor gap-editor Root.lean "$root_val"
 [ "$(images)" = "$n" ] || fail "gap: $(images) images after builds with a package of one module more, not $n"
 # After an edit of a package in the workspace's reach its module is replayed again.
 mkdir "$work/few"
@@ -493,11 +508,24 @@ for p in few many; do
     [ $i = 1 ] || settle
     gap "gap-$p$i"
   done
-  LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-$p-editor.log" 2>&1 || { cat "$work/gap-$p-editor.log" >&2; fail "gap: the language server failed with the package $p"; }
-  gap "gap-$p-editor"
+  gap_editor "gap-$p-editor" Root.lean "$root_val"
   [ $p = few ] || n=$((n + 1))
   [ "$(images)" = "$n" ] || { cat "$work/gap-$p"?.log >&2; fail "gap: $(images) images after the builds with the package $p, not $n"; }
 done
+# The image of them all has modules that the workspace now has none of (Many) or has as its own (Few): the language server serves a file over it,
+# and then one that imports the module of its own; a build does, too.
+settle
+sed -i '/^require \(few\|many\) /d' lakefile.lean
+printf '\nlean_lib Few\nlean_lib User\n' >> lakefile.lean
+(exec -a lake "$leap" update) > "$work/gap-own-update.log" 2>&1 || { cat "$work/gap-own-update.log" >&2; fail "gap: lake update without the packages failed"; }
+printf 'import Dep2\n\ntheorem Root.val : Dep.val = 41 := rfl\n\n#check Root.val\n' > Root.lean
+printf 'import Dep\n\ntheorem Few.own : Dep.val = 41 := rfl\n' > Few.lean
+printf 'import Dep2\nimport Few\n\n#check Few.own\n' > User.lean
+gap_editor gap-own-editor "Root.lean -- User.lean" "$root_val
+User.lean: Few.own : Dep.val = 41"
+gap_editor gap-own-editor-again User.lean "User.lean: Few.own : Dep.val = 41"
+leap build User > "$work/gap-own.log" 2>&1 || { cat "$work/gap-own.log" >&2; fail "gap: the build with a module of the workspace's own failed"; }
+gap gap-own
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
