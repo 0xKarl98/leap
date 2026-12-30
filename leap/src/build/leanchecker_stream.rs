@@ -5091,9 +5091,8 @@ fn feed_module_flat(
             let dep_kn = tr.name(u);
             if let Some(&dep_ci) = by_kname.get(&dep_kn) {
                 // The environment may have the constant of another module, over which the kernel would accept what rests on itself here.
-                if state[dep_ci as usize] == 1
-                    && matches!(consts[dep_ci as usize].kind, ModKind::Axiom | ModKind::Def { .. } | ModKind::Thm { .. } | ModKind::ThmOmitted { .. } | ModKind::Opaque { .. })
-                {
+                // Only the rules of recursors mention these recursors.
+                if state[dep_ci as usize] == 1 && !matches!((&c.kind, &consts[dep_ci as usize].kind), (ModKind::Rec { .. }, ModKind::Rec { .. })) {
                     let (dname, dep_name) = (input.name_text(kn).to_string(), input.name_text(dep_kn).to_string());
                     return Err(format!("while replaying declaration '{dname}':\nunknown constant '{dep_name}'"));
                 }
@@ -5313,7 +5312,6 @@ fn feed_module_flat(
                     let &ti = by_kname
                         .get(&akn)
                         .ok_or_else(|| format!("missing mutual inductive type '{}'", input.name_text(akn)))?;
-                    state[ti as usize] = 2;
                     block_indices.push(ti as usize);
                 }
                 let mut ctor_lists: Vec<Vec<usize>> = Vec::with_capacity(block_indices.len());
@@ -5332,10 +5330,19 @@ fn feed_module_flat(
                     }
                     ctor_lists.push(cs);
                 }
-                for (&ti, cs) in block_indices.iter().zip(&ctor_lists) {
-                    for &u in &consts[ti].used_consts {
+                // What the block's types and constructors use comes before all of them: nothing of it can use one.
+                let members: Vec<usize> = block_indices.iter().copied().chain(ctor_lists.iter().flatten().copied()).collect();
+                let before: Vec<u8> = members.iter().map(|&m| std::mem::replace(&mut state[m], 1)).collect();
+                for &m in &members {
+                    for &u in &consts[m].used_consts {
                         let dep_kn = tr.name(u);
                         if let Some(&dep_ci) = by_kname.get(&dep_kn) {
+                            if members.contains(&(dep_ci as usize)) {
+                                continue;
+                            }
+                            if state[dep_ci as usize] == 1 {
+                                return Err(format!("unknown constant '{}'", input.name_text(dep_kn)));
+                            }
                             if state[dep_ci as usize] == 0 {
                                 replay_one(
                                     dep_kn,
@@ -5362,37 +5369,10 @@ fn feed_module_flat(
                             return Err(format!("unknown constant '{}'", input.name_text(dep_kn)));
                         }
                     }
-                    for &cci in cs {
-                        for &u in &consts[cci].used_consts {
-                            let dep_kn = tr.name(u);
-                            if let Some(&dep_ci) = by_kname.get(&dep_kn) {
-                                if state[dep_ci as usize] == 0 {
-                                    replay_one(
-                                        dep_kn,
-                                        dep_ci as usize,
-                                        mod_idx,
-                                        mod_headers,
-                                        consts,
-                                        tr,
-                                        input,
-                                        by_kname,
-                                        state,
-                                        post,
-                                        owners,
-                                        trans_imports,
-                                        quot_declared,
-                                        eq_name,
-                                        is_fresh,
-                                        in_view,
-                                        emit_timing,
-                                        timings,
-                                    )?;
-                                }
-                            } else if !owners.visible_in(dep_kn, trans_imports) {
-                                return Err(format!("unknown constant '{}'", input.name_text(dep_kn)));
-                            }
-                        }
-                    }
+                }
+                // The constructors are still to be compared with the kernel's, each in its turn.
+                for (k, (&m, was)) in members.iter().zip(before).enumerate() {
+                    state[m] = if k < block_indices.len() { 2 } else { was };
                 }
                 let t0 = emit_timing.then(Instant::now);
                 let mut types = Vec::with_capacity(block_indices.len());

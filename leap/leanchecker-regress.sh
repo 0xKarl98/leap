@@ -737,11 +737,18 @@ unchecked Other Base U=OnlyInA
 unchecked B Base L=T
 unchecked C B T=L
 unchecked B2 A L=T
+# The proof uses a type whose constructor uses the theorem. The names are in either order, by which the checker takes them.
+for names in "T U" "U T"; do
+  set -- $names
+  { printf 'import M.Base\nimport Lean.Elab.Command\nopen Lean Meta\nset_option debug.skipKernelTC true\ndef %s.first : Nat := 0\ndef %s.second : Nat := 0\n' "$1" "$2"
+    printf 'run_meta addDecl <| .thmDecl { name := `T, levelParams := [], type := mkConst `P, value := mkLet `i (mkSort .zero) (mkConst `U) (mkConst `h) }\n'
+    printf 'inductive U : Prop where\n  | mk (e : T = T)\n'; } > "$OWN/M/Type$1.lean"
+done
 own Second 'import M.Base\ntheorem one : P := h2\ntheorem T : P := one\ntheorem two : P := T\n'
 own Hidden 'module\npublic import M.HiddenBase\ntheorem T : Q := q\npublic theorem viaHidden : Q := T\n'
 own HiddenBase 'module\npublic axiom Q : Prop\npublic axiom q : Q\n'
 own HiddenUser 'module\npublic import M.HiddenBase\nimport M.Hidden\ntheorem T : Q := viaHidden\npublic theorem user : Q := T\n'
-for bad in Self Loop Sibling Other C; do
+for bad in Self Loop Sibling Other C TypeT TypeU; do
   own "${bad}After" "import M.A\nimport M.$bad\n"
   own "${bad}Before" "import M.$bad\nimport M.A\n"
 done
@@ -758,6 +765,7 @@ for at in After Before; do
   check "own-second-proof-not-imported-$at" own_refused "Sibling$at" T OnlyInA
   check "own-not-imported-$at" own_refused "Other$at" U OnlyInA
   check "own-not-imported-below-$at" own_refused "C$at" L T
+  for first in T U; do check "own-type-$first-$at" own_refused "Type$first$at" "[TU]" "[TU]"; done
   check "own-second-proof-$at" own_accepted "Second$at"
 done
 check "own-imported" own_accepted B2
