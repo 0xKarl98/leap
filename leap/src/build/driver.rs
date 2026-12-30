@@ -1308,8 +1308,10 @@ fn build_with(
     let out: &Path = if let Some(lanes) = lanes.as_deref() {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
         let dep_toolchain_len = set.layers.map_or(layout.deps, |l| l.toolchain);
-        // The next build replays a few new dependencies over the image of the others ([`packed_kernel_image_plan`]).
-        let next_projects = layout.deps - dep_toolchain_len >= super::checkpoint::workspace_projection_min_matches(layout.dep_end - dep_toolchain_len);
+        // The next build replays a few new dependencies over the image of the others ([`packed_kernel_image_plan`]). Not that of a project of
+        // many modules: this build also makes an image of these, which is only of builds over the dependencies' own.
+        let next_projects = layout.names.len() - layout.dep_end < super::checkpoint::MIN_WS_KERNEL_IMAGE_MODULES
+            && layout.deps - dep_toolchain_len >= super::checkpoint::workspace_projection_min_matches(layout.dep_end - dep_toolchain_len);
         let can_save_dep_kernel = matches!(inputs, super::Inputs::Plan { .. })
             && !next_projects
             && !toolchain
