@@ -1528,6 +1528,32 @@ fn value_fingerprints_are_forgotten_on_rollback() {
 }
 
 #[test]
+fn append_node_checks_every_handle_before_extending_the_store() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut i = input();
+    let sort = i.node(Node::Sort(0));
+    let before = i.term_counts();
+    let next = before.0 as u32;
+    let missing = i.name_count() as u32;
+    for node in [
+        Node::Const(missing, universe_args(&[])),
+        Node::Proj(missing, 0, sort),
+        Node::Sort(before.1 as u32),
+        Node::Const(0, universe_args(&[0, before.1 as u32])),
+        Node::App(next, sort),
+        Node::Lam(sort, next),
+        Node::Pi(next, sort),
+        Node::Let(sort, next, sort),
+        Node::Proj(0, 0, next),
+    ] {
+        assert!(catch_unwind(AssertUnwindSafe(|| i.append_node(node))).is_err());
+        assert_eq!(i.term_counts(), before);
+    }
+    let free = i.node(Node::Free(7));
+    assert_eq!(i.append_node(Node::Free(7)), free);
+}
+
+#[test]
 fn typed_theorems_redeclare_by_body_outside_modules() {
     check_theorem_redeclaration(&mut input());
 }
@@ -1565,7 +1591,7 @@ fn check_theorem_redeclaration(i: &mut Input) {
     }
     let count = i.count;
     i.declare(theorem(value)).unwrap();
-    let copy = i.t.import_node_with_hints(Node::Lam(prop, id), false);
+    let copy = i.append_node(Node::Lam(prop, id));
     assert_ne!(copy, value);
     i.declare(theorem(copy)).unwrap();
     assert_eq!(i.count, count, "an identical proof is a no-op");
