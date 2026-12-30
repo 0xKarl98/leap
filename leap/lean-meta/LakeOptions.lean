@@ -651,8 +651,12 @@ def traceLeanCode (ws : Workspace) (mods : Array Lake.Module) (exe? : Option Lea
       addTrace (← computeTrace (TextFilePath.mk mod.leanFile))
       let options := (mod.leanOptions ++ (overrides.find? mod.pkg.baseName |>.getD {})).values.foldl (init := #[]) fun options name value =>
         options.push s!"-D{name}={value.asCliFlagValue}"
-      let compiled := if exe?.isSome || mod.shouldPrecompile then mod.leancArgs else #[]
-      addPureTrace s!"{mod.name} {repr mod.pkg.id?} {repr mod.platformIndependent} {options} {mod.leanArgs} {compiled}" "Lean code"
+      addPureTrace mod.name "Module.name"
+      addPureTrace mod.pkg.id? "Package.id?"
+      addPureTrace mod.platformIndependent "Module.platformIndependent"
+      addPureTrace options "options"
+      addPureTrace mod.leanArgs "Module.leanArgs"
+      if exe?.isSome || mod.shouldPrecompile then addPureTrace mod.leancArgs "Module.leancArgs"
 
 /-- `ws` in which a library or executable stands for its Lean code (`traceLeanCode`): fetching one builds none. leap builds the Lean code
 that a library needs itself, before (`needsJ?`). -/

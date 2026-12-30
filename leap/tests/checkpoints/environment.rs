@@ -1565,19 +1565,21 @@ fn settings_of_a_needed_target_are_inputs() {
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);
     let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
-    let config = |extra: bool, tool: bool, compiler: &str, linker: &str| format!("import Lake\nopen Lake DSL\npackage p\nlean_lib Plug\n\
+    let config = |extra: bool, tool: &str, compiler: &str, linker: &str| format!("import Lake\nopen Lake DSL\npackage p\nlean_lib Plug\n\
         lean_lib Extra where\n  moreLeanArgs := #[\"-Dpp.universes={extra}\"]\n  plugins := #[`@/Plug:shared]\n\
-        lean_exe tool where\n  root := `Tool\n  moreLeanArgs := #[\"-Dpp.universes={tool}\"]\n  moreLeancArgs := #[{compiler}]\n  moreLinkArgs := #[{linker}]\n\
+        lean_exe tool where\n  root := `Tool\n  moreLeanArgs := #[{tool}]\n  moreLeancArgs := #[{compiler}]\n  moreLinkArgs := #[{linker}]\n\
         target generated pkg : System.FilePath := do\n  let job ← tool.fetch\n  buildFileAfterDep (pkg.dir / \"answer.txt\") job fun exe => do\n    \
         let out ← IO.Process.run {{cmd := exe.toString}}\n    IO.FS.writeFile (pkg.dir / \"answer.txt\") out\n\
         lean_lib App where\n  needs := #[Extra, tool, generated]\n");
+    // One argument, whose option's value goes on past the comma, and two that read the same when they are printed.
+    let (one, two) = ("\"-Dtrace.profiler.output=a, -Dpp.universes=true\"", "\"-Dtrace.profiler.output=a\", \"-Dpp.universes=true\"");
     let steps = [
-        ("cold", "lakefile.lean", config(false, false, "", "")),
-        ("nothing", "lakefile.lean", config(false, false, "", "")),
-        ("the library's arguments", "lakefile.lean", config(true, false, "", "")),
-        ("the program's arguments", "lakefile.lean", config(true, true, "", "")),
-        ("the program's compiler arguments", "lakefile.lean", config(true, true, "\"-O0\"", "")),
-        ("the program's linker arguments", "lakefile.lean", config(true, true, "\"-O0\"", "\"-s\"")),
+        ("cold", "lakefile.lean", config(false, one, "", "")),
+        ("nothing", "lakefile.lean", config(false, one, "", "")),
+        ("the library's arguments", "lakefile.lean", config(true, one, "", "")),
+        ("the program's arguments", "lakefile.lean", config(true, two, "", "")),
+        ("the program's compiler arguments", "lakefile.lean", config(true, two, "\"-O0\"", "")),
+        ("the program's linker arguments", "lakefile.lean", config(true, two, "\"-O0\"", "\"-s\"")),
         ("the library's plugin", "Plug.lean", "def plug := 2\n".into()),
         ("nothing again", "Plug.lean", "def plug := 2\n".into()),
     ];
