@@ -6703,10 +6703,10 @@ lean_rt::prim! {
 lean_rt::prim! {
     /// `resolvePrivateName (env) (opts) (declName)`, whose own code tries `declName` as a private name of each `import all`
     /// module: only when one of them has a private name that begins so.
-    fn resolve_private_name[C: Core](rt: H<C>, env: Ref, opts: Ref, name: Ref) -> Obj {
-        let checked_env = Env::of(env)?;
+    fn resolve_private_name[C: Core](rt: H<C>, env: Obj, opts: Ref, name: Obj) -> Obj {
+        let checked_env = Env::of(env.borrow())?;
         if checked_env.engine() && !checked_env.exporting() {
-            let n = super::syntax::native_name_ref(&mut rt.host, name);
+            let n = super::syntax::native_name_ref(&mut rt.host, name.borrow());
             let e = rt.elab();
             let names = &e.m.st_ref().names;
             let modules = if checked_env.is_module() { e.m.import_all_modules() } else { &[] };
