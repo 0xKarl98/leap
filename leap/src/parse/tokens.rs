@@ -528,7 +528,7 @@ mod tests {
         }
         for probe in ["", "z", "a", "a5x", "amx", "azx", "where!", "when?", "wher", "-->", "→+!", "→-"] {
             assert_eq!(
-                flat.longest_match(probe.as_bytes(), 0),
+                flat.walk(probe.as_bytes(), 0).0,
                 table.longest_match(probe.as_bytes(), 0),
                 "longest_match mismatch for {probe:?}"
             );
