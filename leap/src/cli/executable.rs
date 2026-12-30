@@ -440,7 +440,6 @@ struct ObjectMeta {
     inputs_hash: Hash,
     o_stamp: FileStamp,
     refused: Option<String>,
-    #[serde(default)]
     ll_hash: Option<Hash>,
 }
 
@@ -484,7 +483,6 @@ struct ExeStamp {
     inputs_hash: Hash,
     program_stamp: FileStamp,
     published_stamp: Option<FileStamp>,
-    #[serde(default)]
     link_hash: Option<Hash>,
 }
 

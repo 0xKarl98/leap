@@ -849,10 +849,19 @@ LEAN
   after_o=$(stat -c '%i:%Y:%s' "$o_file")
   after_w=$(stat -c '%i:%Y:%s' "$w_file")
   after_bin=$(stat -c '%i:%Y:%s' "$file")
-  test "$before_w" = "$after_w" || { echo "expected .o.world reuse on theorem edit: $before_w != $after_w" >&2; exit 1; }
+  test "$before_w" != "$after_w" || { echo "expected .o.world header artifact_hash refresh on theorem edit: $before_w == $after_w" >&2; exit 1; }
   test "$before_o" = "$after_o" || { echo "expected .llvm.o reuse on theorem edit: $before_o != $after_o" >&2; exit 1; }
   test "$before_bin" = "$after_bin" || { echo "expected exe reuse on theorem edit: $before_bin != $after_bin" >&2; exit 1; }
   test "$("$file" ok)" = 'hi ok'
+  # Second edit elsewhere (touching Main's theorem only) must leave Greetings' refreshed .o.world untouched.
+  cp Main.lean Main.lean.orig
+  printf '\ntheorem noIrChangeMain : True := trivial\n' >> Main.lean
+  build hello
+  after_w2=$(stat -c '%i:%Y:%s' "$w_file")
+  after_bin2=$(stat -c '%i:%Y:%s' "$file")
+  test "$after_w" = "$after_w2" || { echo "expected refreshed .o.world to stay untouched on later edit: $after_w != $after_w2" >&2; exit 1; }
+  test "$before_bin" = "$after_bin2" || { echo "expected exe reuse on second theorem edit: $before_bin != $after_bin2" >&2; exit 1; }
+  mv Main.lean.orig Main.lean
   echo 'def greeting := "hi2"' > Greetings.lean
   build hello
   test "$("$file" ok)" = 'hi2 ok'

@@ -16,7 +16,7 @@ use lean_native::exe::{
 use lean_native::exe_build::{ExeCompileFlags, compile_ll_str_with_bc_to_obj};
 use lean_native::exe_meta::{
     ExeImport, ExeModuleInfo, ExeName, ExeWorld, ExternEntryKind, FlatBaseWorld, InitEntry, ModSet,
-    ModuleWorldDelta, extract_ir_decls_from_entries, extract_world_delta_with_borrow,
+    ModuleWorldDelta, extract_ir_decls_from_entries, extract_world_delta_from_meta,
     has_postponed_compile_entries, merge_init_entries, read_decl_positions_from_entries,
     read_export_attr_from_entries, read_extern_attr_from_entries, read_init_attr_from_entries,
     read_init_order_from_entries, read_meta_ext_from_entries, read_mod_pkg_from_entries,
@@ -562,6 +562,53 @@ pub(super) fn load_cached_module_delta(
     bincode::deserialize(&delta_bytes).ok()
 }
 
+fn write_cached_module_world(
+    cache_path: &Path,
+    hdr: &CachedModuleHeader,
+    delta_bytes: &[u8],
+) -> Option<u64> {
+    let hdr_bytes = bincode::serialize(hdr).ok()?;
+    let hdr_len = u32::try_from(hdr_bytes.len()).ok()?;
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = Vec::with_capacity(4 + hdr_bytes.len() + delta_bytes.len());
+    out.extend_from_slice(&hdr_len.to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(delta_bytes);
+    crate::cli::write_atomic(cache_path, &out).ok()?;
+    Some(4u64 + hdr_bytes.len() as u64)
+}
+
+/// Update `artifact_hash` in `<o_path>.o.world` after a `content_hash` hit so subsequent builds
+/// match `artifact_hash` directly without re-mapping the `.oleap` or re-reading `Section::Entries`.
+fn refresh_cached_header_artifact_hash(
+    cache_path: &Path,
+    hdr: &mut CachedModuleHeader,
+    delta_offset: &mut u64,
+    new_artifact_hash: Hash,
+) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(cache_path) else {
+        return;
+    };
+    if file.seek(SeekFrom::Start(*delta_offset)).is_err() {
+        return;
+    }
+    let mut delta_bytes = Vec::new();
+    if file.read_to_end(&mut delta_bytes).is_err() {
+        return;
+    }
+    let actual_hash: Hash = blake3::hash(&delta_bytes).into();
+    if actual_hash != hdr.delta_hash {
+        return;
+    }
+    hdr.artifact_hash = new_artifact_hash;
+    if let Some(new_offset) = write_cached_module_world(cache_path, hdr, &delta_bytes) {
+        *delta_offset = new_offset;
+    }
+}
+
 fn extract_delta_from_artifact(
     path: &Path,
     hash: &Hash,
@@ -572,14 +619,15 @@ fn extract_delta_from_artifact(
 ) -> Result<(ModuleWorldDelta, Vec<DirectImport>), String> {
     let (header, _) = Artifact::header(path, hash)?;
     let artifact = Artifact::map(path, hash)?;
-    let is_module = read_is_module(&artifact);
     let mapped = MappedSections::open(&artifact)?;
-    let tables = mapped.tables();
+    let meta = ExeArtifactMeta::read(&artifact, &mapped);
     let ir_decls = mapped.ir_decls();
-    let delta = extract_world_delta_with_borrow(
+    let delta = extract_world_delta_from_meta(
         parse_module_name(module_name),
-        is_module,
-        &tables,
+        meta.is_module,
+        meta.pkg,
+        &meta.exports,
+        &meta.externs,
         &ir_decls,
         world,
         allowed_mods,
@@ -604,7 +652,8 @@ pub(super) fn extract_delta_for_world(
 ///   deserializing `ModuleWorldDelta`.
 /// - When a cached header exists with a different `artifact_hash` (an edited module), computes
 ///   `content_hash` from `Header`, `Section::Ir`, and `ExeArtifactMeta` to reuse the cached delta
-///   and object on proof/theorem-only edits.
+///   and object on proof/theorem-only edits, refreshing `artifact_hash` in the cached header so
+///   later builds hit the fast path without re-reading `.oleap` tables.
 /// - When no valid cached header exists (cold build), reads only the `.oleap` header for direct
 ///   imports and defers `content_hash` to Phase 2 so the `.oleap` is mapped only once.
 pub(super) fn probe_module_delta_and_imports(
@@ -628,12 +677,13 @@ pub(super) fn probe_module_delta_and_imports(
         });
     }
     let (header, dir) = Artifact::header(artifact_path, hash)?;
-    if let Some((hdr, delta_offset)) = valid_cached {
+    if let Some((mut hdr, mut delta_offset)) = valid_cached {
         let artifact = Artifact::map(artifact_path, hash)?;
         let mapped = MappedSections::open(&artifact)?;
         let meta = ExeArtifactMeta::read(&artifact, &mapped);
         let content_hash = compute_artifact_content_hash(&header, &dir, &meta);
         if hdr.content_hash == content_hash {
+            refresh_cached_header_artifact_hash(cache_path, &mut hdr, &mut delta_offset, *hash);
             return Ok(ProbedModule {
                 cached: Some(hdr),
                 delta_offset,
@@ -675,20 +725,16 @@ pub(super) fn finalize_and_cache_module_delta(
     let (header, dir) = Artifact::header(artifact_path, hash)?;
     let artifact = Artifact::map(artifact_path, hash)?;
     let mapped = MappedSections::open(&artifact)?;
-    let content_hash = match precomputed_content_hash {
-        Some(h) => h,
-        None => {
-            let meta = ExeArtifactMeta::read(&artifact, &mapped);
-            compute_artifact_content_hash(&header, &dir, &meta)
-        }
-    };
-    let is_module = read_is_module(&artifact);
-    let tables = mapped.tables();
+    let meta = ExeArtifactMeta::read(&artifact, &mapped);
+    let content_hash = precomputed_content_hash
+        .unwrap_or_else(|| compute_artifact_content_hash(&header, &dir, &meta));
     let ir_decls = mapped.ir_decls();
-    let delta = extract_world_delta_with_borrow(
+    let delta = extract_world_delta_from_meta(
         parse_module_name(module_name),
-        is_module,
-        &tables,
+        meta.is_module,
+        meta.pkg,
+        &meta.exports,
+        &meta.externs,
         &ir_decls,
         world,
         Some(allowed_mods),
@@ -697,10 +743,7 @@ pub(super) fn finalize_and_cache_module_delta(
     let delta_bytes =
         bincode::serialize(&delta).map_err(|e| format!("serializing world delta: {e}"))?;
     let delta_hash: Hash = blake3::hash(&delta_bytes).into();
-    if let Some(parent) = cache_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(hdr_bytes) = bincode::serialize(&CachedModuleHeader {
+    let hdr = CachedModuleHeader {
         version: CACHED_DELTA_VERSION,
         build_id: env!("LEAP_BUILD_ID").to_owned(),
         compiler_id: *compiler_id,
@@ -709,14 +752,8 @@ pub(super) fn finalize_and_cache_module_delta(
         import_world_hash,
         delta_hash,
         direct: header.direct,
-    }) && let Ok(hdr_len) = u32::try_from(hdr_bytes.len())
-    {
-        let mut out = Vec::with_capacity(4 + hdr_bytes.len() + delta_bytes.len());
-        out.extend_from_slice(&hdr_len.to_le_bytes());
-        out.extend_from_slice(&hdr_bytes);
-        out.extend_from_slice(&delta_bytes);
-        let _ = crate::cli::write_atomic(cache_path, &out);
-    }
+    };
+    let _ = write_cached_module_world(cache_path, &hdr, &delta_bytes);
     Ok((delta, delta_hash, content_hash))
 }
 
