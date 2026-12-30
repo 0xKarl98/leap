@@ -65,7 +65,7 @@ b.close(); time.sleep(50)
         self.assertIn(f'process {pids[0]}, child of ', text)
         self.assertRegex(text, r'LOCK .*FLOCK')
         self.assertRegex(text, rf'-> FLOCK .* {pids[0]} ')
-        self.assertIn(f'stacks of process {pids[0]}', text)
+        self.assertRegex(text, rf'stacks of process {pids[0]}\n.*\n +\w*flock\w*  \[libc')
         self.assert_ended(pids)
 
     def test_processes_that_hide(self):
@@ -106,40 +106,11 @@ time.sleep(50)
         self.assertIn('nothing more here: FileNotFoundError: gone', self.report.read_text())
         self.assertIn(f'stacks of process {pids[0]}', self.report.read_text())
 
-    def test_the_report_has_limits(self):
-        sleep = 'print(os.getpid(), flush=True); time.sleep(50)'
-        # An `nm` that doesn't end, nor what it started, which has its output.
-        path = self.fake_nm('sleep 77 & echo $! >> "$0.started"; wait')
-        code, pids = self.python(0.5, sleep, change=path + 'm.NAMING = 1')
-        self.assertEqual(code, 124)
-        self.assertLess(self.took, 30)
-        self.assertRegex(self.report.read_text(), rf'stacks of process {pids[0]}\n.*\n +0x[0-9a-f]+')
-        self.assert_ended(pids + self.started())
-        # A report that is stuck.
-        code, pids = self.python(0.5, sleep, change='m.REPORTING = 1\nm.machine = lambda: m.time.sleep(60) or []')
-        self.assertEqual(code, 124)
-        self.assertLess(self.took, 30)
-        self.assert_ended(pids)
-        # One that would be too long.
-        code, _ = self.python(0.5, sleep, change='m.SIZE = 500')
-        self.assertEqual(code, 124)
-        self.assertLess(len(self.report.read_text()), 600)
-        self.assertTrue(self.report.read_text().endswith('(the report is cut off here)\n'))
-
-    def test_the_time_for_the_report_ends_while_it_has_helpers(self):
-        sleep = 'print(os.getpid(), flush=True); time.sleep(50)'
-        # One that waits.
-        path = self.fake_nm('sleep 77 & echo $! >> "$0.started"; wait')
-        code, pids = self.python(0.5, sleep, change=path + 'm.REPORTING = 3')
-        self.assertEqual(code, 124)
-        self.assert_ended(pids + self.started())
-        # One after the other, each done at once and leaving a process: some start and end as the clean-up begins, which also finds one gone.
-        path = self.fake_nm('sleep 78 & echo $! >> "$0.started"')
-        code, pids = self.python(0.5, sleep, change=path + '''
-m.REPORTING = 3
-def table(self, file):
-    while True: m.helper(['nm'], None, m.time.monotonic() + 9)
-m.Symbols.table = table
+    def test_a_child_that_is_gone_when_it_is_to_be_ended(self):
+        code, pids = self.python(0.5, '''
+for _ in range(3): print(subprocess.Popen(['sleep', '50']).pid, flush=True)
+print(os.getpid(), flush=True); time.sleep(50)
+''', change='''
 kill, gone = m.os.kill, []
 def kill_later(pid, signal):
     if len(gone) < 3:
@@ -148,21 +119,23 @@ def kill_later(pid, signal):
     kill(pid, signal)
 m.os.kill = kill_later
 ''')
+        self.assertEqual((code, len(pids)), (124, 4))
+        self.assert_ended(pids)
+
+    def test_the_report_has_limits(self):
+        sleep = 'print(os.getpid(), flush=True); time.sleep(50)'
+        # A report that is stuck, at its beginning and as it looks for the functions' names.
+        for stuck in ('m.machine = lambda: m.time.sleep(60) or []', 'm.functions = lambda file: m.time.sleep(60)'):
+            code, pids = self.python(0.5, sleep, change='m.REPORTING = 4\n' + stuck)
+            self.assertEqual(code, 124)
+            self.assertLess(self.took, 30)
+            self.assert_ended(pids)
+        self.assertIn(f'process {pids[0]}, child of ', self.report.read_text())
+        # One that would be too long.
+        code, _ = self.python(0.5, sleep, change='m.SIZE = 500')
         self.assertEqual(code, 124)
-        self.assertGreater(len(self.started()), 5)
-        self.assert_ended(pids + self.started())
-
-    def fake_nm(self, script):
-        """Code that has `script` found as `nm`."""
-        nm = self.path / 'nm'
-        nm.write_text(f'#!/bin/sh\n{script}\n')
-        nm.chmod(0o755)
-        Path(f'{nm}.started').unlink(missing_ok=True)
-        return f'import os; os.environ["PATH"] = {str(self.path)!r} + ":" + os.environ["PATH"]\n'
-
-    def started(self):
-        """The processes that the script of `fake_nm` started."""
-        return [int(pid) for pid in (self.path / 'nm.started').read_text().split()]
+        self.assertLess(len(self.report.read_text()), 600)
+        self.assertTrue(self.report.read_text().endswith('(the report is cut off here)\n'))
 
 
 if __name__ == '__main__':

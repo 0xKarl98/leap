@@ -4,8 +4,9 @@ SECONDS, all processes it started are ended, the exit status is 124, and the fil
 was doing: the threads with their states and stacks, what they wait for, and how much the processes compute and read from the disk
 meanwhile. Linux only.
 
-It needs no debugger. A thread's stack is read from the process's memory, which a process may do with those below it: the words of the
-stack that follow a call instruction, by their functions' names. A few can be left over from calls that have returned. The report has
+It needs no debugger, and starts no program but CMD. A thread's stack is read from the process's memory, which a process may do with those
+below it: the words of the stack that follow a call instruction, by the names that the program files have for their functions, as they are
+there (`c++filt` makes them readable). A few can be left over from calls that have returned. The report has
 what can be read: a process that isn't dumpable, for one, shows no files and no stacks. It is limited in time and size, and whatever
 goes wrong with it, the processes are ended and the exit status is 124."""
 import bisect
@@ -17,17 +18,13 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 PROC = Path('/proc')
-REPORTING, NAMING, ENDING = 60, 25, 20  # seconds: for the report, in it for the functions' names, and to end the processes
+REPORTING, ENDING = 60, 20  # seconds: for the report, and to end the processes
 SIZE = 400_000  # characters of the report
-# Held to start, wait for or signal a child after the time is up. The report's thread holds it for a moment each; `end_all` takes it for good,
-# so that from then on no child is made or waited for but there, and a process number stays that of the child it was read for.
-CHILDREN = threading.Lock()
 FRAMES = 30  # of a thread
 STACK = 1 << 18  # bytes of a stack that are looked at
 X86 = platform.machine() == 'x86_64'
@@ -75,19 +72,28 @@ def usage(p):
     return (int(stat[11]) + int(stat[12])) / os.sysconf('SC_CLK_TCK'), int(stat[9]), int(read[1]) if read else 0
 
 
-def helper(command, out, until):
-    """Run `command` for the report, with its output to the file `out`: whether it was done by `until`."""
-    with CHILDREN:
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
-    in_time = True
-    while True:
-        with CHILDREN:
-            if child.poll() is not None:
-                return in_time
-            if time.monotonic() > until:
-                in_time = False
-                child.kill()
-        time.sleep(0.01)
+def functions(file):
+    """The functions that the 64-bit ELF file `file` names, each its address and its name's place, in order, and the names."""
+    with open(file, 'rb') as f:
+        head = f.read(64)
+        if head[:6] != b'\x7fELF\x02\x01':
+            return [], b''
+        f.seek(struct.unpack_from('<Q', head, 40)[0])
+        size, count = struct.unpack_from('<HH', head, 58)
+        sections = [struct.unpack_from('<IIQQQQII', f.read(size)) for _ in range(count)]
+        for kind in (2, 11):  # SHT_SYMTAB, else SHT_DYNSYM
+            for section in sections:
+                if section[1] == kind:
+                    f.seek(section[4])
+                    symbols = f.read(section[5])
+                    names = sections[section[6]]
+                    f.seek(names[4])
+                    # Of a defined symbol that is a function (STT_FUNC, STT_GNU_IFUNC).
+                    rows = sorted((at, name) for name, info, _, where, at, _ in struct.iter_unpack('<IBBHQQ', symbols[:len(symbols) // 24 * 24])
+                                  if where and info & 15 in (2, 10))
+                    if rows:
+                        return rows, f.read(names[5])
+    return [], b''
 
 
 class Symbols:
@@ -95,30 +101,19 @@ class Symbols:
 
     def __init__(self):
         self.files = {}
-        self.until = time.monotonic() + NAMING
-
-    def table(self, file):
-        for more in ([], ['-D']):
-            # A file, not a pipe: what a stopped `nm` leaves behind could hold a pipe open.
-            with tempfile.TemporaryFile() as out:
-                if not helper(['nm', '-C', *more, '--defined-only', file], out, self.until):
-                    return []
-                out.seek(0)
-                rows = sorted((int(a, 16), n) for a, n in re.findall(r'^([0-9a-f]+) [tTwWiu] (.*)$', out.read().decode(errors='replace'), re.M))
-            if rows:
-                return rows
-        return []
 
     def name(self, file, at):
         if file not in self.files:
             try:
-                rows = self.table(file)
-            except OSError:
-                rows = []
-            self.files[file] = ([a for a, _ in rows], [n for _, n in rows])
-        starts, names = self.files[file]
-        i = bisect.bisect_right(starts, at) - 1
-        return names[i][:150] if i >= 0 else hex(at)
+                self.files[file] = functions(file)
+            except (OSError, struct.error, IndexError):
+                self.files[file] = [], b''
+        rows, names = self.files[file]
+        i = bisect.bisect_right(rows, (at, 1 << 32)) - 1
+        if i < 0:
+            return hex(at)
+        begin = rows[i][1]
+        return names[begin:names.index(b'\0', begin)].decode(errors='replace')[:400]
 
 
 def follows_call(code):
@@ -275,10 +270,9 @@ def report(out):
 
 
 def end_all():
-    """End what is below this process. Only its own children are ended, which keep their numbers until they are waited for here; then theirs
-    are its children."""
+    """End what is below this process. Only its own children are ended, which keep their numbers until they are waited for, and that happens
+    nowhere else; then theirs are its children."""
     until = time.monotonic() + ENDING
-    CHILDREN.acquire(timeout=ENDING / 2)
     while time.monotonic() < until:
         for thread in PROC.glob('self/task/*/children'):
             for pid in text(thread).split():
