@@ -953,7 +953,7 @@ mod tests {
                 base: [0; 32],
                 direct: vec![],
             };
-            let hash = crate::artifact::store(
+            let hash = crate::kernel::recorded::store_for_test(
                 &store,
                 &hdr,
                 &[],

@@ -7194,7 +7194,7 @@ mod tests {
                 base: [0; 32],
                 direct: vec![],
             };
-            let dep_hash = crate::artifact::store(
+            let dep_hash = crate::kernel::recorded::store_for_test(
                 &store,
                 &dep_hdr,
                 &[],
@@ -7219,7 +7219,7 @@ mod tests {
                     meta: false,
                 }],
             };
-            let top_hash = crate::artifact::store(
+            let top_hash = crate::kernel::recorded::store_for_test(
                 &store,
                 &top_hdr,
                 &[],
