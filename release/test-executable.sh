@@ -237,15 +237,10 @@ TOML
     cat cached-dep.log >&2
     exit 1
   fi
-  if [ "$(uname -s)" = Linux ]; then
-    # Direct-LLVM builds native executables directly over cached dependency artifacts without
-    # rebuilding them or requiring C output.
-    if launcher; then echo 'expected native executable over cached dependency on Linux' >&2; exit 1; fi
-    test ! -e .lake/leap/executables/sources
-  else
-    grep -Fq 'warning: Main: using the launcher because dependency dep is cached without C output' cached-dep.log
-    launcher
-  fi
+  # Direct-LLVM builds native executables directly over cached dependency artifacts without
+  # rebuilding them or requiring C output.
+  if launcher; then echo 'expected native executable over cached dependency' >&2; exit 1; fi
+  test ! -e .lake/leap/executables/sources
   test "$("$file")" = '1'
 )
 (

@@ -1074,7 +1074,7 @@ define linkonce_odr dso_local hidden i64 @leap.exe.tshim.12(ptr %f, i64 %a0, i64
             r#"
 target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
 target triple = "arm64-apple-macosx15.0.0"
-define internal i64 @inline_shim(i64 %x) nounwind {
+define dso_local i64 @inline_shim(i64 %x) nounwind {
   %r = add i64 %x, 7
   ret i64 %r
 }
