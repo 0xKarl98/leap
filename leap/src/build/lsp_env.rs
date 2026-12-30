@@ -3912,6 +3912,8 @@ mod tests {
 
     /// What a finished command has takes the place of what was shown of it before. A message whose text is made anew each time
     /// it is formatted comes once, and one of a task that ends late comes at its place, also after an edit further down.
+    /// The kernel checks the first proof so long that its linters run when the tasks of the last one are queued, and end
+    /// before these do.
     #[test]
     fn a_finished_command_has_its_messages_once_and_in_order() {
         const CHILD: &str = "LEAP_TEST_FINISHED_MESSAGES_CHILD";
@@ -3928,6 +3930,12 @@ elab "log_task " ms:num text:str : tactic => do
   let tree := SnapshotTree.mk { diagnostics := (← Snapshot.Diagnostics.ofMessageLog log) } #[]
   let task ← BaseIO.asTask (do IO.sleep ms.getNat.toUInt32; return tree)
   Core.logSnapshotTask { stx? := none, cancelTk? := none, task }
+elab "kernel_decide" : tactic => do
+  let g ← getMainGoal
+  let p ← g.getType
+  let inst ← Meta.synthInstance (mkApp (mkConst ``Decidable) p)
+  g.assign (mkApp3 (mkConst ``of_decide_eq_true) p inst (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``true)))
+theorem slow : (List.range 40000).foldl (fun a b => (a + b) % 1000003) 0 = 977603 := by kernel_decide
 theorem lazy : True := by
   run_tac logInfo (MessageData.lazy fun _ => do return m!"made at {← IO.monoNanosNow}")
   trivial
@@ -3954,8 +3962,8 @@ theorem late : True := by
             let shown: Vec<String> = shown.into_iter().map(|d| d.3).collect();
             assert!(matches!(&shown[..], [made, first, second] if made.starts_with("made at") && first == "first" && second == "second"), "version {version}: {shown:?}");
             assert_eq!(made.len(), 1, "formatted more than once: {made:?}");
-            // With the two theorems' silent `Goals accomplished!`.
-            assert_eq!(sess.snapshots.iter().map(|s| s.interactive_diags.len()).sum::<usize>(), 3 + 2);
+            // With the three theorems' silent `Goals accomplished!`.
+            assert_eq!(sess.snapshots.iter().map(|s| s.interactive_diags.len()).sum::<usize>(), 3 + 3);
             if let Some(before) = &before { assert_eq!(*before, shown, "a kept command's messages changed"); }
             before = Some(shown);
         }

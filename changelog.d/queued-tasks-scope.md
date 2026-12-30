@@ -1,0 +1,1 @@
+- The editor's server no longer crashes when a tactic or linter starts a Lean task (`IO.asTask`) that sleeps or waits, and an earlier command's linters run at that time ("a Lean task runs after the realization it works for ended").
