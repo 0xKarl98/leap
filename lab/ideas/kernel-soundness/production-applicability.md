@@ -80,9 +80,9 @@ Export replay uses 17 session operations and streaming replay uses 19. They shar
 
 - Both paths use `Input::new`, `str_name`, `num_name`, `level`, `node`, `declare` and `flush`. They also call `get_decl`, `name_key`, `get_level`, `get_node`, `visible_constant`, `declared`, `declaration_name` and `display_name`.
 - Export translation via `ToKernel::name` and `ToKernel::expr` also reaches `repeated` and `view_generation`.
-- The streaming path also uses `name_text`, `checkpoint` and `rollback`. Flat fresh replay can also use `append_node` after a successful batch and its postchecks.
+- The streaming path also uses `name_text`, `checkpoint` and `rollback`. Fresh replay in a flat input (without module views) can also use `append_node` once a batch and its post-flush checks succeed.
 
-Replay with module views adds the five module identity, visibility and transaction operations in the table. These calls require `MultiProcess.Call` even within one process. Flat fresh replay and export replay use only session calls. A fresh stream can restart with module views on a declaration conflict or an out-of-scope axiom.
+Replay with module views adds the five module identity, visibility and transaction operations in the table. These calls require `MultiProcess.Call` even within one process. Flat fresh replay and export replay use only session calls. A fresh streaming replay can restart with module views on a declaration conflict or an out-of-scope axiom.
 
 ### Release checklist
 
