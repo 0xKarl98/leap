@@ -2101,33 +2101,43 @@ impl BuildKernel {
                 // The kernel process replays the sections past the base image's from their files: those of partial
                 // artifacts are completed first. When it refuses the base and a section the base covers is not in its
                 // file, every section is completed and the image is written again without the base.
-                let complete_from = |sections: BootstrapSections, from: usize| {
-                    let BootstrapSections { partial_axioms, unexposed_defs, sections } = sections;
-                    let (kept, replayed) = sections.split_at(from.min(sections.len()));
-                    let ats: Vec<SectionAt> = replayed.iter().map(|(_, at)| at.clone()).collect();
-                    crate::build::partial::complete_sections(&ats);
-                    // Every section that cannot be completed is a cache failure, all of them recorded together, so that
-                    // one run again builds all their modules.
-                    let replayed = crate::build::par::map(replayed, |(m, at)| crate::build::partial::try_kernel_section(at).map(|at| (m.clone(), at)));
-                    let failed: Vec<crate::build::partial::CacheError> = replayed.iter().filter_map(|r| r.as_ref().err()).cloned().collect();
-                    if !failed.is_empty() { crate::build::partial::fatal_all(&failed); }
-                    let replayed: Vec<_> = replayed.into_iter().map(|r| r.expect("a completed section")).collect();
-                    BootstrapSections { partial_axioms, unexposed_defs, sections: kept.iter().cloned().chain(replayed).collect() }
-                };
                 // The base the kernel process considers, as it filters it.
                 let covered = base.as_ref().filter(|(_, order)| !order.is_empty() && order.len() < sections.sections.len()).map_or(0, |(_, order)| order.len());
-                let sections = complete_from(sections, covered);
+                let sections = completed_sections(sections, covered);
                 let order = |w: &mut Worker| -> BootstrapImageReply {
                     bincode::deserialize(&w.answer()??).map_err(|e| format!("kernel image section order: {e}"))?
                 };
                 w.request(&Request::WriteBootstrapImage(path.to_path_buf(), sections.clone(), base));
                 let mut written = order(w);
                 if let Ok(None) = written {
-                    w.request(&Request::WriteBootstrapImage(path.to_path_buf(), complete_from(sections.clone(), 0), None));
+                    w.request(&Request::WriteBootstrapImage(path.to_path_buf(), completed_sections(sections.clone(), 0), None));
                     written = order(w);
                 }
                 if let Err(BootstrapImageError::Kernel(_)) = written { give_up_damaged(&named_sections(&sections.sections)); }
                 written?.ok_or_else(|| BootstrapImageError::Kernel("a kernel image without a base refused its base".into()))
+            }
+            #[cfg(test)]
+            Self::Local(_) => unreachable!("file builds use the kernel process"),
+        }
+    }
+
+    /// Write at `path` the image `base` extended by the sections past those it covers, and return its replay order; none when the
+    /// kernel process refuses the base. `sections` has the base's own by their hashes alone, without a file, so nothing is replayed from zero.
+    pub fn extend_bootstrap_image(
+        &mut self,
+        path: &std::path::Path,
+        sections: BootstrapSections,
+        base: (std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>),
+    ) -> Result<Option<Vec<(u32, crate::artifact::Hash)>>, BootstrapImageError> {
+        match self {
+            Self::Background(w) => {
+                w.finish_pending()?;
+                let covered = base.1.len();
+                let sections = completed_sections(sections, covered);
+                w.request(&Request::WriteBootstrapImage(path.to_path_buf(), sections.clone(), Some(base)));
+                let written: BootstrapImageReply = bincode::deserialize(&w.answer()??).map_err(|e| format!("kernel image section order: {e}"))?;
+                if let Err(BootstrapImageError::Kernel(_)) = written { give_up_damaged(&named_sections(&sections.sections[covered..])); }
+                written
             }
             #[cfg(test)]
             Self::Local(_) => unreachable!("file builds use the kernel process"),
@@ -6751,6 +6761,21 @@ fn write_bootstrap_image(
     base: Option<(&std::path::Path, &[(u32, crate::artifact::Hash)])>,
 ) -> BootstrapImageReply {
     write_bootstrap_image_bounded(path, set, base, BOOTSTRAP_REPLAY_BYTES)
+}
+
+/// `sections` with those past the first `from` in their files, a partial artifact's completed.
+fn completed_sections(sections: BootstrapSections, from: usize) -> BootstrapSections {
+    let BootstrapSections { partial_axioms, unexposed_defs, sections } = sections;
+    let (kept, replayed) = sections.split_at(from.min(sections.len()));
+    let ats: Vec<SectionAt> = replayed.iter().map(|(_, at)| at.clone()).collect();
+    crate::build::partial::complete_sections(&ats);
+    // Every section that cannot be completed is a cache failure, all of them recorded together, so that
+    // one run again builds all their modules.
+    let replayed = crate::build::par::map(replayed, |(m, at)| crate::build::partial::try_kernel_section(at).map(|at| (m.clone(), at)));
+    let failed: Vec<crate::build::partial::CacheError> = replayed.iter().filter_map(|r| r.as_ref().err()).cloned().collect();
+    if !failed.is_empty() { crate::build::partial::fatal_all(&failed); }
+    let replayed: Vec<_> = replayed.into_iter().map(|r| r.expect("a completed section")).collect();
+    BootstrapSections { partial_axioms, unexposed_defs, sections: kept.iter().cloned().chain(replayed).collect() }
 }
 
 /// Whether the bytes of the section `at` are in its file.

@@ -3282,6 +3282,91 @@ fn projection_is_closed(imports: &[Vec<(usize, &'static str)>], base: usize, mis
     })
 }
 
+/// The cached dependency image that has the most of the modules `wanted`, at least `min_matches`, of those the workspace may take
+/// ([`super::checkpoint::find_dep_kernel`]).
+fn dependency_kernel(
+    toolchain: &[(u32, crate::artifact::Hash)],
+    toolchain_artifacts: &crate::artifact::Hash,
+    wanted: &FxHashMap<&str, Option<crate::artifact::Hash>>,
+    extra: &FxHashMap<&str, crate::artifact::Hash>,
+    min_matches: usize,
+    source: &Path,
+) -> Option<super::checkpoint::PreselectedWsKernel> {
+    // The sets whose derived files a get took, in this run's cache and the home cache it reads.
+    let downloaded = || {
+        let mut sets = super::dependency_cache::downloaded_sets(&crate::elab::lean_meta::cache_dir())?;
+        if let Some(home) = crate::elab::lean_meta::cache_base_dir() {
+            sets.extend(super::dependency_cache::downloaded_sets(&home)?);
+        }
+        Ok(sets)
+    };
+    super::checkpoint::find_dep_kernel(source, toolchain, toolchain_artifacts, wanted, extra, min_matches, &downloaded)
+}
+
+/// Extend the cached image that has the most of SET's modules by the others, into a cache entry of its own that a projection finds by
+/// its manifest: a package beside Mathlib leaves Mathlib's downloaded image as it is, whose replay would need all its kernel sections.
+/// Whether there is one now; none is made when an image of the set's first modules, which `prepare_dependency_image` extends, has as many.
+fn extend_dependency_image(
+    set: &super::deps::DependencySet,
+    layout: &Layout,
+    program_extra: &[(super::deps::Module, bool)],
+    placed: &[crate::kernel::worker::SectionAt],
+    artifacts: &super::artifacts::Artifacts,
+    modules: &crate::modules::Modules,
+    source: &Path,
+) -> std::io::Result<bool> {
+    let Some(base) = set.layers.map(|l| l.toolchain).filter(|&n| n > 0 && n < set.modules.len()) else { return Ok(false) };
+    let suffix = &set.modules[base..];
+    let toolchain: Vec<_> = placed[..base].iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect();
+    let toolchain_artifacts = super::deps::DependencySet::key_of(set.modules[..base].iter().map(|m| &m.hash));
+    let wanted = suffix.iter().map(|m| (m.header.module.as_str(), Some(m.hash)))
+        .chain(layout.names[set.modules.len() + program_extra.len()..].iter().map(|name| (name.as_str(), None))).collect();
+    let extra = program_extra.iter().map(|(m, _)| (m.header.module.as_str(), m.hash)).collect();
+    let Some(image) = dependency_kernel(&toolchain, &toolchain_artifacts, &wanted, &extra, 1, source) else { return Ok(false) };
+    let Some((slots, _, missing)) = project_kernel_slots(
+        base, next_image_slot(&image.sections), &image.manifest.modules,
+        suffix.iter().zip(&placed[base..]).map(|(m, at)| (m.header.module.as_str(), m.hash, at.hash)),
+    ) else { return Ok(false) };
+    if missing.is_empty() { return Ok(true); }
+    let prefix = find_base_kernel_image(set, source, placed).map_or(base, |(_, sections, _)| sections.len());
+    if set.modules.len() - missing.len() <= prefix || !projection_is_closed(&layout.imports[..set.modules.len()], base, &missing) {
+        return Ok(false);
+    }
+    let mut hash = blake3::Hasher::new_derive_key("leap extended dependency kernel image");
+    hash.update(image.cache_key.as_bytes());
+    for &k in &missing { hash.update(&set.modules[k].hash); }
+    let key = KernelImageKeys::dependencies().key(hash.finalize().as_bytes());
+    let failed = |e| snapshot_error(&super::cache::cache_root(source).join(&key), e);
+    let mut lease = super::cache::Lease::try_acquire(source, &key).map_err(failed)?;
+    let mut refused = false;
+    let made = lease.try_prepare_snapshot(|staging| {
+        use crate::kernel::worker::BuildKernel;
+        let sections = artifacts.extension_sections(placed, modules, &image.sections, &missing, &slots);
+        // Return freed startup allocations before the replay worker starts using memory.
+        crate::elab::return_freed_memory();
+        let written = BuildKernel::start().map_err(std::io::Error::other)?
+            .extend_bootstrap_image(&staging.join("kernel.image"), sections, (image.dir.join("kernel.image"), image.sections.clone()))
+            .map_err(build_image_error)?;
+        let Some(order) = written else {
+            refused = true;
+            return Err(std::io::Error::other("the kernel refused the image to extend"));
+        };
+        let mut manifest = image.manifest.clone();
+        manifest.modules.extend(missing.iter().map(|&k| super::checkpoint::WsKernelManifestEntry {
+            index: slots[k],
+            name: set.modules[k].header.module.clone(),
+            artifact: set.modules[k].hash,
+            kernel_hash: placed[k].hash,
+        }));
+        write_snapshot_file(staging.join(KERNEL_SECTIONS_FILE), encode_kernel_sections_pairs(&order))?;
+        write_snapshot_file(staging.join(super::checkpoint::WS_MANIFEST_FILE), bincode::serialize(&manifest).map_err(std::io::Error::other)?)
+    });
+    if refused { return Ok(false); }
+    made.map_err(failed)?;
+    lease.try_published().map_err(failed)?;
+    Ok(true)
+}
+
 /// Project a cached kernel image (`ws-kernels/` for a workspace-prefix set, or `snapshots/*-image-<version>`
 /// for a dependency set such as a project importing a subset of Mathlib) onto `set`'s compact elaborator layout,
 /// translating module indices only at kernel entry via `sources.image_slots`. For `--run-main`, any `program_extra`
@@ -3314,17 +3399,7 @@ fn packed_kernel_image_plan(
         let pre = super::checkpoint::find_ws_kernel(&source, &sections[..base], &base_artifacts, &wanted, min_matches)?;
         (super::cache::ws_kernel_root(&source), pre)
     } else {
-        // The sets whose derived files a get took, in this run's cache and the home cache it reads.
-        let downloaded = || {
-            let mut sets = super::dependency_cache::downloaded_sets(&crate::elab::lean_meta::cache_dir())?;
-            if let Some(home) = crate::elab::lean_meta::cache_base_dir() {
-                sets.extend(super::dependency_cache::downloaded_sets(&home)?);
-            }
-            Ok(sets)
-        };
-        let pre = super::checkpoint::find_dep_kernel(
-            cache_source, &sections[..base], &base_artifacts, &wanted, &extra_by_name, suffix.len(), &downloaded,
-        )?;
+        let pre = dependency_kernel(&sections[..base], &base_artifacts, &wanted, &extra_by_name, suffix.len(), cache_source)?;
         (super::cache::cache_root(cache_source), pre)
     };
     let (mut slots, mut end, missing) = project_kernel_slots(
@@ -3969,6 +4044,12 @@ fn start_prepare_dependencies(
         return KernelImagePrep::Cached(lease, placed);
     }
     if allow_project
+        && let Some(projected) = packed_kernel_image(set, layout, program_extra, source, false, sources, artifacts, bound_extra)
+    {
+        return projected;
+    }
+    if allow_project
+        && extend_dependency_image(set, layout, program_extra, &placed, artifacts, modules, source).unwrap_or_else(|e| output::fatal("prepare dependency kernel image", e))
         && let Some(projected) = packed_kernel_image(set, layout, program_extra, source, false, sources, artifacts, bound_extra)
     {
         return projected;
