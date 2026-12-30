@@ -150,8 +150,8 @@ impl Host for Checker<'_> {
         self.e.term_reader.expansions.pop_back();
         r
     }
-    fn expand_cdot(&mut self, e: &Stx, info: Option<Name>) -> R<Option<Stx>> {
-        Ok(self.e.expand_cdot(&e.to_syntax(), info)?.map(|s| s.to_stx()))
+    fn expand_cdot(&mut self, reference: &Stx, e: &Stx, info: Option<Name>) -> R<Option<Stx>> {
+        Ok(self.e.expand_cdot(&reference.to_syntax(), &e.to_syntax(), info)?.map(|s| s.to_stx()))
     }
     fn with_section_variables_in_quotations<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let opts = self.e.m.opts;
@@ -448,6 +448,7 @@ pub fn main(args: &[String]) {
 fn check_file(e: &mut Elab<crate::meta::Meta>, ps: &mut Parsers, export: &Export, namespaces: &crate::name::NameSet, module: &str, lo: usize, hi: usize, text: &str, lines: &[Value], rel: &str, st: &mut Stats) {
     st.files += 1;
     e.module = crate::meta::discr::parse_name(&mut e.m.st.names, module);
+    e.reset_command_aux_names();
     // The environment and the meta layer's entries as the module sees them.
     e.m.enter_module(e.module);
     let (view, order) = (e.m.module_view(), e.m.module_import_order());
