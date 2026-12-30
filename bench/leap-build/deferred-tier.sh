@@ -525,24 +525,24 @@ leap build Root > "$work/gap-ready.log" 2>&1 || { cat "$work/gap-ready.log" >&2;
 [ -e .lake/leap/ready.pid ] || { cat "$work/gap-ready.log" >&2; fail "gap: the build of a new dependency set left nothing to make ready"; }
 settle
 [ ! -e "$work/side-ran" ] || { cat .lake/leap/ready.log >&2; fail "gap: a job of a library that was not asked for ran after the build"; }
-# The image of them all has modules that the workspace now has none of (Many) or has as its own (Few): the language server serves files over it,
+# The image of them all has modules that the workspace now has none of (Many's own) or has as its own (Many): the language server serves files over it,
 # and then, over what these share, one that imports the module of its own; a build does, too.
 settle
 sed -i '/^require \(few\|many\) /d' lakefile.lean
-printf '\nlean_lib Few\nlean_lib User\nlean_lib Mine\nlean_lib Other\n' >> lakefile.lean
+printf '\nlean_lib Many\nlean_lib User\nlean_lib Mine\nlean_lib Other\n' >> lakefile.lean
 (exec -a lake "$leap" update) > "$work/gap-own-update.log" 2>&1 || { cat "$work/gap-own-update.log" >&2; fail "gap: lake update without the packages failed"; }
 printf 'import Dep2\n\ntheorem Root.val : Dep.val = 41 := rfl\n\n#check Root.val\n' > Root.lean
-printf 'import Dep\n\ntheorem Few.own : Dep.val = 41 := rfl\n' > Few.lean
-printf 'import Dep2\nimport Few\n\n#check Few.own\n' > User.lean
+printf 'import Dep\n\ntheorem Many.own : Dep.val = 41 := rfl\n' > Many.lean
+printf 'import Dep2\nimport Many\n\n#check Many.own\n' > User.lean
 printf 'import Dep2\n\ntheorem Mine.own : Dep.val = 41 := rfl\n' > Mine.lean
 printf 'import Dep2\nimport Mine\n\n#check Mine.own\n' > Other.lean
 # A workspace that has no builds of them yet, as a fresh clone.
 rm -rf .lake/leap
 LEAP_LOG_STARTUP=1 gap_editor gap-own-editor "Root.lean Other.lean -- User.lean" "Other.lean: Mine.own : Dep.val = 41
 $root_val
-User.lean: Few.own : Dep.val = 41"
+User.lean: Many.own : Dep.val = 41"
 grep -q "kernel of its own" "$work/gap-own-editor.log" || { cat "$work/gap-own-editor.log" >&2; fail "gap: the language server served the file with the shared kernel"; }
-gap_editor gap-own-editor-again User.lean "User.lean: Few.own : Dep.val = 41"
+gap_editor gap-own-editor-again User.lean "User.lean: Many.own : Dep.val = 41"
 leap build User > "$work/gap-own.log" 2>&1 || { cat "$work/gap-own.log" >&2; fail "gap: the build with a module of the workspace's own failed"; }
 gap gap-own
 # A project of as many modules as an image of these needs builds over another set's image, too: it downloads nothing, and writes no image of
