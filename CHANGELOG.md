@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
+- A package's `post_update` hook can build a program with Lake (`runBuild tool.fetch`), run it and start `lake` in the project, as with stock, in `lake update` and in the first command of a project without a manifest (#1464).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - Messages that show a whole command keep its doc comments. With Lean 4.37, `/-- text -/` was shown as `/---/`.
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
@@ -26,6 +27,7 @@
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).
 - **`IO.getRandomBytes` returns random bytes.** In all releases until now, it returned the same bytes in every call and every run where leap itself runs the code. **If you made keys, tokens or other secrets with `lean --run`, a script of the lakefile, `#eval` or a program that got a launcher (before 0.16, any program) under leap, replace them:** see [#1552](https://github.com/zksecurity/leap/issues/1552). Programs that leap compiles to native code were fine. `IO.rand` starts from a new seed in each run of a program, and still repeats where leap elaborates a file.
 - `IO.monoNanosNow` and `IO.monoMsNow` read the system's clock where leap runs the code, instead of counting from their first call, and `IO.getTID` returns the thread's id instead of 0 (#1552).
+- The first hover in a file is faster: in a file with a `module` header that imports Mathlib, 0.02 s instead of 0.24 s, and right after `leap cache get` 0.1 s instead of 26 s. Before, the first hover or "go to definition" there, and in some files without the header, read the documentation or positions of every module that the file imports, and downloaded what was missing for it.
 
 ## 4.37-0.18, 4.36-0.18
 
