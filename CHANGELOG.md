@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
+- A package's `post_update` hook can build a program with Lake (`runBuild tool.fetch`), run it and start `lake` in the project, as with stock, in `lake update` and in the first command of a project without a manifest (#1464).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - Messages that show a whole command keep its doc comments. With Lean 4.37, `/-- text -/` was shown as `/---/`.
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
