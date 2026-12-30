@@ -6987,6 +6987,67 @@ mod tests {
     }
 
     #[test]
+    fn fresh_replay_reuses_terms_after_duplicate_proof_rollback() {
+        fn replay(padding: usize, bad_duplicate: bool) -> Result<(), String> {
+            let mods = [("A", false, true), ("B", false, true), ("C", false, true)];
+            let mut bytes = encode_header(&mods);
+            let mut writer = WireWriter::new(&mut bytes);
+            for (idx, (module, _, _)) in mods.iter().enumerate() {
+                let mut arena = ModArena::new();
+                let prop = arena.push_expr(ModExpr::Sort(0));
+                let p = arena.push_expr(ModExpr::BVar(0));
+                let outer = arena.push_expr(ModExpr::BVar(1));
+                let imp = arena.push_expr(ModExpr::Pi(p, outer));
+                let ty = arena.push_expr(ModExpr::Pi(prop, imp));
+                let id = arena.push_expr(ModExpr::Lam(p, p));
+                let value = arena.push_expr(ModExpr::Lam(prop, id));
+                let mut consts = Vec::new();
+                // Flush A to enable sharing, then B to check the second proof and
+                // roll back its temporary declaration before C uses the same terms.
+                if idx < 2 {
+                    for i in 0..padding {
+                        let name = arena.intern_name(ModName::Str(0, format!("{module}{i}").into()));
+                        consts.push(ModConst {
+                            name, lparams: vec![], ty: prop, kind: ModKind::Axiom, unsafe_: false, used_consts: vec![],
+                        });
+                    }
+                }
+                let name = arena.intern_name(ModName::Str(0, if idx == 2 { "U" } else { "T" }.into()));
+                let proof = if idx == 1 && bad_duplicate { prop } else { value };
+                consts.push(ModConst {
+                    name, lparams: vec![], ty, kind: ModKind::Thm { value: proof, all: vec![name] },
+                    unsafe_: false, used_consts: vec![],
+                });
+                writer.write_module(idx as u32, &DecodedMod { consts, arena, unexposed_defs: vec![] }).unwrap();
+            }
+            writer.write_eof(3, 0, 0, 0).unwrap();
+            let req = DecodeRequest {
+                fresh: true,
+                skip_import_thm_proofs: false,
+                targets: mods.iter().map(|m| m.0.to_string()).collect(),
+                oleap_set_dir: None,
+                lean_path: vec![],
+                release_core_dir: None,
+                report_target_err: false,
+                decode_threads: Some(1),
+                sandbox_ro_paths: None,
+            };
+            let mut reader = WireReader::new(&bytes[..]);
+            let header = reader.read_header(&req.targets)?;
+            let threads = std::num::NonZeroUsize::MIN;
+            match replay_flat_stream(&mut reader, header, &req, false, true, Instant::now(), false, threads, None, |_| Ok(()))? {
+                FlatStreamOutcome::Done(result) => result.kernel_error.map_or(Ok(()), Err),
+                FlatStreamOutcome::NeedViewsFallback => panic!("unexpected views fallback"),
+            }
+        }
+
+        replay(7_999, false).unwrap();
+        let err = replay(0, true).unwrap_err();
+        assert!(err.contains("duplicate theorem"), "{err}");
+        assert_eq!(replay(7_999, true).unwrap_err(), err);
+    }
+
+    #[test]
     fn read_header_enforces_exact_requested_targets() {
         let targets = vec!["Pkg.Target".to_string()];
 
