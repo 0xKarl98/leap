@@ -943,3 +943,21 @@ fn big_numbers_are_offsets() {
 fn big_numbers_are_literals() {
     check_project(&[("CompPoly", include_str!("../fixtures/big_nat_literals.lean"))]);
 }
+
+/// `rename` leaves nothing of its pattern behind, whose instances may still wait for a type, and `decide +kernel`'s error can be
+/// caught where the elaborator reaches `maxRecDepth`.
+#[test]
+fn rename_forgets_its_pattern() {
+    check_project(&[("CompPoly", include_str!("../fixtures/rename_patterns.lean"))]);
+}
+
+/// A tactic that fails where `whnf` reached `maxRecDepth` reports the limit, which `first` lets through, and `decide +kernel` the
+/// kernel's error.
+#[test]
+fn tactics_report_the_recursion_limit() {
+    let project = fixture_failing(&[("CompPoly", include_str!("../fixtures/errors_at_rec_depth.lean"))]);
+    let out = project.0.join("out");
+    let stderr = run_build(&project, &out, "CompPoly", &[]);
+    let messages = std::fs::read_to_string(out.join("CompPoly.messages")).unwrap_or_else(|e| panic!("{e}: {stderr}"));
+    assert_eq!(messages, include_str!("../fixtures/errors_at_rec_depth.messages"));
+}
