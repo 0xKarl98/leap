@@ -477,7 +477,7 @@ gap gap-again
 # gap_editor NAME FILES EXPECTED: the language server on FILES (lsp.py), whose lines are EXPECTED alone, no error among them.
 gap_editor() {
   LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" $2 > "$work/$1.log" 2>&1 || { cat "$work/$1.log" >&2; fail "$1: the language server failed with the server down"; }
-  [ "$(grep '^[A-Za-z]*\.lean: ' "$work/$1.log")" = "$3" ] || { cat "$work/$1.log" >&2; fail "$1: the language server showed something else than \`$3\`"; }
+  [ "$(grep '^[A-Za-z]*\.lean: ' "$work/$1.log" | sort)" = "$(sort <<< "$3")" ] || { cat "$work/$1.log" >&2; fail "$1: the language server showed something else than \`$3\`"; }
   gap "$1"
 }
 printf '\n#check Root.val\n' >> Root.lean
@@ -512,17 +512,21 @@ for p in few many; do
   [ $p = few ] || n=$((n + 1))
   [ "$(images)" = "$n" ] || { cat "$work/gap-$p"?.log >&2; fail "gap: $(images) images after the builds with the package $p, not $n"; }
 done
-# The image of them all has modules that the workspace now has none of (Many) or has as its own (Few): the language server serves a file over it,
-# and then one that imports the module of its own; a build does, too.
+# The image of them all has modules that the workspace now has none of (Many) or has as its own (Few): the language server serves files over it,
+# and then, over what these share, one that imports the module of its own; a build does, too.
 settle
 sed -i '/^require \(few\|many\) /d' lakefile.lean
-printf '\nlean_lib Few\nlean_lib User\n' >> lakefile.lean
+printf '\nlean_lib Few\nlean_lib User\nlean_lib Mine\nlean_lib Other\n' >> lakefile.lean
 (exec -a lake "$leap" update) > "$work/gap-own-update.log" 2>&1 || { cat "$work/gap-own-update.log" >&2; fail "gap: lake update without the packages failed"; }
 printf 'import Dep2\n\ntheorem Root.val : Dep.val = 41 := rfl\n\n#check Root.val\n' > Root.lean
 printf 'import Dep\n\ntheorem Few.own : Dep.val = 41 := rfl\n' > Few.lean
 printf 'import Dep2\nimport Few\n\n#check Few.own\n' > User.lean
-gap_editor gap-own-editor "Root.lean -- User.lean" "$root_val
+printf 'import Dep2\n\ntheorem Mine.own : Dep.val = 41 := rfl\n' > Mine.lean
+printf 'import Dep2\nimport Mine\n\n#check Mine.own\n' > Other.lean
+LEAP_LOG_STARTUP=1 gap_editor gap-own-editor "Root.lean Other.lean -- User.lean" "Other.lean: Mine.own : Dep.val = 41
+$root_val
 User.lean: Few.own : Dep.val = 41"
+grep -q "kernel of its own" "$work/gap-own-editor.log" || { cat "$work/gap-own-editor.log" >&2; fail "gap: the language server served the file with the shared kernel"; }
 gap_editor gap-own-editor-again User.lean "User.lean: Few.own : Dep.val = 41"
 leap build User > "$work/gap-own.log" 2>&1 || { cat "$work/gap-own.log" >&2; fail "gap: the build with a module of the workspace's own failed"; }
 gap gap-own
