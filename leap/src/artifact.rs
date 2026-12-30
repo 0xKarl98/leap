@@ -1075,8 +1075,16 @@ impl Artifact {
     /// The mapping and the range of `section` in it, the file closed: for a reader that keeps more sections mapped than
     /// it may hold files open.
     pub fn into_section(self, section: Section) -> Result<(memmap2::Mmap, std::ops::Range<usize>), String> {
-        let e = self.entry(section)?;
+        let e = self.readable_entry(section)?;
         let range = e.offset..e.offset + e.len;
+        Ok((self.map, range))
+    }
+
+    /// [`Artifact::into_section`] of the bytes of `section` the file has, as [`Artifact::section_prefix`] gives them.
+    pub fn into_section_prefix(self, section: Section) -> Result<(memmap2::Mmap, std::ops::Range<usize>), String> {
+        let e = self.entry(section)?;
+        let end = (e.offset + e.len).min(self.map.len());
+        let range = e.offset.min(end)..end;
         Ok((self.map, range))
     }
 
@@ -1280,6 +1288,15 @@ mod tests {
         assert_eq!(a.header, header());
         assert_eq!(a.imports().unwrap(), over(&header(), &manifest()));
         assert_ne!(a.imports().unwrap(), over(&header(), &manifest()[..1]));
+        // Imports that count one less than there are, with it before the directory: refused by their reader itself.
+        let at = a.directory().imports_at + 32 + 4;
+        let mut bytes = std::fs::read(path(&dir, &hash)).unwrap();
+        assert_eq!(bytes[at..at + 4], 1u32.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        let short = dir.join("short.oleap");
+        std::fs::write(&short, bytes).unwrap();
+        let error = Artifact::map(&short, &hash).unwrap().imports().unwrap_err();
+        assert!(error.contains("not at the directory"), "{error}");
         assert_eq!(a.section(Section::Constants).unwrap(), b"consts");
         assert_eq!(a.section(Section::Entries).unwrap(), &region[..]);
         assert_eq!(a.section(Section::Records).unwrap(), b"");
