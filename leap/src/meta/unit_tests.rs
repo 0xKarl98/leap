@@ -470,6 +470,44 @@ fn instantiate_mvars_direct_units_grow_with_term_depth() {
     }
 }
 
+/// A term about a variable of the goal is walked once, not once in each of the nested goals below or beside it.
+#[test]
+fn nested_delayed_assignments_walk_a_term_about_an_older_variable_once() {
+    let size = 1000u32;
+    for depth in [10u32, 40] {
+        let mut m = meta();
+        let nat = m.st.cnst(m.k.nat, &[]);
+        let root = m.push_local_raw(Name::ANON, nat, None, BI::Default);
+        let mut goals = Vec::new();
+        for _ in 0..depth {
+            goals.push(m.push_local_raw(Name::ANON, nat, None, BI::Default));
+        }
+        // Newer than every goal's variable, so its ID alone doesn't tell that it has none of them.
+        let big = spine(&mut m, size, root);
+        let pair = m.n("f");
+        let pair = m.st.cnst(pair, &[]);
+        let zero = m.st.nat_lit(0);
+        let mut e = big;
+        for x in goals {
+            let mut under = |body: Expr| {
+                let (d, p) = (m.new_mvar(nat, MKind::SyntheticOpaque), m.new_mvar(nat, MKind::SyntheticOpaque));
+                let (E::MVar(id), E::MVar(pending)) = (m.st.get(d), m.st.get(p)) else { unreachable!() };
+                m.assign_delayed(id, vec![m.fvar_id(x)], pending);
+                let body = m.st.apps(pair, &[x, body]);
+                m.assign(pending, body);
+                m.st.app(d, zero)
+            };
+            let (below, beside) = (under(e), under(big));
+            e = m.st.apps(pair, &[below, beside]);
+        }
+        let before = by_path();
+        let out = m.instantiate_mvars(e);
+        assert!(!m.st.ex.has_any_mvar(out));
+        let n = since(before, Path::Traverse);
+        assert!(n < 4 * size as u64 + 100 * depth as u64, "{depth}: {n}");
+    }
+}
+
 /// Canonical shape-key hashing (`ShapeKeys::key`) counts traversal units growing with term depth (G4).
 #[test]
 fn shape_key_units_grow_with_term_depth() {

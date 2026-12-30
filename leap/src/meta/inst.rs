@@ -2123,38 +2123,34 @@ impl ScopeCache {
             *result_scope = (*result_scope).max(top.result_scope);
             return Some(top.result);
         }
-        if top.scope_level < self.scope {
-            if can_inherit
-                && top.gen_idx == self.active_gens[top.scope_level as usize]
-                && Self::no_fvar_added_after(&self.scope_min_fvar, self.scope, top.scope_level, e_bound)
-            {
-                *result_scope = (*result_scope).max(top.result_scope);
-                return Some(top.result);
-            }
+        if top.scope_level < self.scope && !can_inherit {
             return None;
         }
-        if Self::rewind_entry(&self.gen_arena, &self.active_gens, self.scope, top) {
-            return (top.scope_level == self.scope).then(|| {
-                *result_scope = (*result_scope).max(top.result_scope);
-                top.result
-            });
+        let top = if Self::rewind_entry(&self.gen_arena, &self.active_gens, self.scope, top) {
+            *top
+        } else {
+            self.pop_overflow(key)?
+        };
+        // An entry of an outer scope holds here too when no scope since substitutes a free variable of the term.
+        if top.scope_level < self.scope
+            && !(can_inherit && Self::no_fvar_added_after(&self.scope_min_fvar, self.scope, top.scope_level, e_bound))
+        {
+            return None;
         }
-        self.lookup_pop_overflow(key, result_scope)
+        *result_scope = (*result_scope).max(top.result_scope);
+        Some(top.result)
     }
+    /// Replace the stale top entry of `key` by the newest one that is not, if any, and return that.
     #[cold]
-    fn lookup_pop_overflow(&mut self, key: (Expr, u32), result_scope: &mut u32) -> Option<Expr> {
+    fn pop_overflow(&mut self, key: (Expr, u32)) -> Option<ScopeEntry> {
         if let Some(rest) = self.overflow.get_mut(&key) {
             while let Some(mut cand) = rest.pop() {
                 if Self::rewind_entry(&self.gen_arena, &self.active_gens, self.scope, &mut cand) {
                     if rest.is_empty() {
                         self.overflow.remove(&key);
                     }
-                    let hit = (cand.scope_level == self.scope).then(|| {
-                        *result_scope = (*result_scope).max(cand.result_scope);
-                        cand.result
-                    });
                     self.map.insert(key, cand);
-                    return hit;
+                    return Some(cand);
                 }
             }
             self.overflow.remove(&key);
@@ -2720,11 +2716,7 @@ impl<'a> DelayedPass2<'a> {
                 return self.visit_in::<false>(Expr(v));
             }
             let can_inherit = !self.m.st.ex.has_mvar(e);
-            let e_bound = if can_inherit {
-                self.m.fvbound.get(e).map_or(e.0, |b| b.min(e.0))
-            } else {
-                u32::MAX
-            };
+            let e_bound = if can_inherit { self.m.fvbound_or_id(e) } else { u32::MAX };
             if let Some(r) = self.buf.cache.lookup((e, cache_depth), &mut self.result_scope, can_inherit, e_bound) {
                 return r;
             }
@@ -2814,6 +2806,10 @@ impl<'a> DelayedPass2<'a> {
                 if self.m.delayed_wb_epoch == self.wb_start {
                     self.m.imv_memo.put(e.0, r.0, self.m.imv_epoch(), self.m.undo_epoch, true);
                 }
+            }
+            // The bound of `e`'s free variables, which the scopes within this one skip or reuse it by.
+            if !self.m.st.ex.has_mvar(e) {
+                self.m.record_fvbound(e);
             }
             let r = self.buf.cache.insert((e, cache_depth), r, self.result_scope);
             self.result_scope = saved_result_scope.max(self.result_scope);

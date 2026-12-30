@@ -1,0 +1,1 @@
+- Tactic proofs with many nested goals and large terms no longer time out at a `maxHeartbeats` that stock Lean stays within: for each nested goal, `instantiateMVars` walked all terms of the proof again, also those the goal changes nothing in (#1593).

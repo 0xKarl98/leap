@@ -41,6 +41,26 @@ impl Meta {
         self.fvbound.get(e)
     }
 
+    /// Upper bound on `Expr.0` of every `E::FVar` subterm in `e`: the recorded one, or `e`'s own ID.
+    #[inline]
+    pub(crate) fn fvbound_or_id(&self, e: Expr) -> u32 {
+        if !self.st.ex.has_fvar(e) { return 0; }
+        self.fvbound.get(e).map_or(e.0, |b| b.min(e.0))
+    }
+
+    /// Record `e`'s bound from those of its children.
+    pub(crate) fn record_fvbound(&mut self, e: Expr) {
+        let b = match self.st.get(e) {
+            E::App(x, y) | E::Lam(_, _, x, y) | E::Pi(_, _, x, y) => self.fvbound_or_id(x).max(self.fvbound_or_id(y)),
+            E::Let(_, t, v, b, _) => self.fvbound_or_id(t).max(self.fvbound_or_id(v)).max(self.fvbound_or_id(b)),
+            E::Proj(_, _, x) | E::MData(_, x) => self.fvbound_or_id(x),
+            _ => return,
+        };
+        if self.fvbound.get(e).is_none_or(|old| b < old) {
+            self.fvbound.put(e, b);
+        }
+    }
+
     /// `abstract_fvars`, leaving alone the subterms whose free variables are all older than `xs`.
     #[inline]
     pub(crate) fn abstract_fvars_newer(&mut self, e: Expr, xs: &[u32]) -> Expr {
