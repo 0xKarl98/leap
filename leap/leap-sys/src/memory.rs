@@ -283,7 +283,7 @@ pub fn try_available_memory() -> Option<u64> {
 /// without swapping once a build allocates; crediting up to 3 GiB of not-yet-compressed anonymous pages
 /// (minus `total_uncompressed_pages_in_compressor`, bounded by wired + compressed RAM) avoids capping
 /// idle 7–8 GiB Macs to one lane without treating large active user working sets as free. Live fork
-/// admission still gates every concurrent fork on [`available_memory`] and [`swapouts`].
+/// admission still gates every concurrent fork on [`available_memory`].
 pub fn plan_available_memory() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -292,19 +292,6 @@ pub fn plan_available_memory() -> u64 {
     #[cfg(not(target_os = "macos"))]
     {
         available_memory()
-    }
-}
-
-/// Cumulative pages paged out to swap on macOS (`vm_statistics64.swapouts`), or `None` on platforms
-/// where swapout-based concurrency backoff is not used.
-pub fn swapouts() -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_vm_statistics().map(|vm| vm.swapouts)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
     }
 }
 
@@ -471,7 +458,6 @@ mod tests {
         let plan = plan_available_memory();
         assert!(plan >= avail, "plan memory ({plan}) must be at least live available ({avail})");
         assert!(plan <= total, "plan memory ({plan}) must not exceed total ({total})");
-        assert!(swapouts().is_some(), "live macos swapouts counter");
     }
 
     #[cfg(target_os = "macos")]

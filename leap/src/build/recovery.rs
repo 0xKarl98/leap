@@ -558,6 +558,9 @@ pub(super) struct Lanes {
     pub count: usize,
     /// Maximum concurrent source-elaborating lanes (capped below `count` when extra slots exist only for lightweight stock `.olean` conversions).
     pub source_cap: usize,
+    /// Source-lane count that live [`leap_sys::memory::available_memory`] allowed at plan time: lanes up to this count
+    /// follow `main`'s admission rule, and only extra lanes added by macOS's idle-compressible credit require extra live headroom.
+    pub live_source_cap: usize,
     pub root: PathBuf,
     pub checkpoints: PathBuf,
     pub names: Vec<String>,
@@ -692,12 +695,10 @@ const RAMP_WINDOW: Duration = Duration::from_secs(10);
 const LANE_RESERVE: u64 = 1280 << 20;
 const OLEAN_LANE_RESERVE: u64 = 256 << 20;
 const ADMISSION_MARGIN: u64 = super::checkpoint::LANE_MEMORY;
-/// Extra live headroom required per already-running source lane on macOS, where there is no cgroup OOM
-/// killer and `lanes::plan` credits idle compressible RAM up front: keeps concurrent lanes from ramping
-/// past live available memory on busy Macs (e.g. browser + editor open) and pushing macOS into swap.
+/// Extra live headroom required per already-running source lane on macOS when admitting lanes beyond
+/// the live-memory plan count, so extra lanes added by the idle-compressible credit do not push busy
+/// Macs into swap while every Mac still gets at least the lanes live available memory allows.
 const MACOS_RUNNING_SOURCE_HEADROOM: u64 = super::checkpoint::LANE_MEMORY / 2;
-/// Minimum macOS `swapouts` page increase before stepping down concurrent lanes.
-const SWAPOUT_BACKOFF_PAGES: u64 = 64;
 const HIGH_HEADROOM_POLL: Duration = Duration::from_millis(250);
 const MAX_KERNEL_SESSION_THREADS: usize = 8;
 
@@ -724,6 +725,7 @@ enum AdmitDecision {
 struct AdmissionController {
     max_lanes: usize,
     max_source_lanes: usize,
+    live_source_cap: usize,
     ramp_window: Duration,
     lane_reserve: u64,
     olean_reserve: u64,
@@ -739,9 +741,11 @@ impl AdmissionController {
 
     fn with_source_cap(max_lanes: usize, max_source_lanes: usize) -> Self {
         let max_lanes = max_lanes.max(1);
+        let max_source_lanes = max_source_lanes.clamp(1, max_lanes);
         Self {
             max_lanes,
-            max_source_lanes: max_source_lanes.clamp(1, max_lanes),
+            max_source_lanes,
+            live_source_cap: max_source_lanes,
             ramp_window: RAMP_WINDOW,
             lane_reserve: LANE_RESERVE,
             olean_reserve: OLEAN_LANE_RESERVE,
@@ -749,6 +753,12 @@ impl AdmissionController {
             running_source_headroom: if cfg!(target_os = "macos") { MACOS_RUNNING_SOURCE_HEADROOM } else { 0 },
             cached_high_avail: None,
         }
+    }
+
+    fn with_live_source_cap(mut self, live_source_cap: usize) -> Self {
+        self.live_source_cap = live_source_cap.clamp(1, self.max_source_lanes);
+        self.cached_high_avail = None;
+        self
     }
 
     #[cfg(test)]
@@ -783,11 +793,16 @@ impl AdmissionController {
         if running_forks.len() + leaving >= self.max_lanes {
             return AdmitDecision::HoldCap;
         }
-        let running_source = running_forks.iter().filter(|&&(_, is_olean)| !is_olean).count() as u64;
+        let running_source = running_forks.iter().filter(|&&(_, is_olean)| !is_olean).count();
+        let extra_headroom = if running_source >= self.live_source_cap {
+            (running_source as u64).saturating_mul(self.running_source_headroom)
+        } else {
+            0
+        };
         let needed = self
             .pending_reserve(now, running_forks.iter().copied())
             .saturating_add(self.margin)
-            .saturating_add(running_source.saturating_mul(self.running_source_headroom));
+            .saturating_add(extra_headroom);
         if avail >= needed { AdmitDecision::Allow } else { AdmitDecision::HoldMemory }
     }
 
@@ -813,47 +828,6 @@ impl AdmissionController {
         let avail = read_avail();
         self.cached_high_avail = (avail >= fast_threshold).then_some((now, avail));
         avail
-    }
-}
-
-/// Tracks macOS cumulative swapouts across supervisor passes so concurrent lanes step down if the system
-/// starts paging compressed segments to disk instead of OOM-killing. Inactive on Linux (`None`).
-struct SwapoutBackoff {
-    last_swapouts: Option<u64>,
-    peak_concurrent: usize,
-}
-
-impl SwapoutBackoff {
-    fn new(initial_swapouts: Option<u64>) -> Self {
-        Self { last_swapouts: initial_swapouts, peak_concurrent: 0 }
-    }
-
-    fn note_running(&mut self, running: usize) {
-        self.peak_concurrent = self.peak_concurrent.max(running);
-    }
-
-    fn check(
-        &mut self,
-        current_swapouts: Option<u64>,
-        running: usize,
-        leaving: usize,
-        admission: &mut AdmissionController,
-    ) -> Option<usize> {
-        let (Some(prev), Some(now)) = (self.last_swapouts, current_swapouts) else { return None };
-        self.peak_concurrent = self.peak_concurrent.max(running);
-        if now.saturating_sub(prev) >= SWAPOUT_BACKOFF_PAGES {
-            self.last_swapouts = Some(now);
-            let peak = self.peak_concurrent;
-            self.peak_concurrent = running;
-            if peak > 1 {
-                return Some(admission.on_oom(peak));
-            }
-            return None;
-        }
-        if running <= 1 && leaving == 0 {
-            self.peak_concurrent = running;
-        }
-        None
     }
 }
 
@@ -1111,8 +1085,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
     let total_mem = leap_sys::memory::total_memory();
     let pool_cap = lanes::plan_count(cores, total_mem, usize::MAX).max(lanes.source_cap);
     let mut lane_pool = MachineLanePool::open(crate::elab::lean_meta::cache_dir().join("lane-slots"), pool_cap, cores, total_mem);
-    let mut admission = AdmissionController::with_source_cap(lanes.count, lanes.source_cap);
-    let mut swapout_backoff = SwapoutBackoff::new(leap_sys::memory::swapouts());
+    let mut admission = AdmissionController::with_source_cap(lanes.count, lanes.source_cap)
+        .with_live_source_cap(lanes.live_source_cap);
     let works: Vec<PathBuf> = (0..lanes.count).map(|i| {
         let work = lanes.root.join(format!(".recovery-{i}"));
         output::create_dir_all(&work);
@@ -1339,9 +1313,6 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             if round == 1 && !idle.is_empty() {
                 zygote.maybe_run_deferred_multi_lane_warm();
             }
-            if let Some(new_cap) = swapout_backoff.check(leap_sys::memory::swapouts(), running.len(), leaving.len(), &mut admission) {
-                eprintln!("the build reduces concurrency to {new_cap} lanes: system memory is swapping");
-            }
             let mut avail_batch: Option<u64> = None;
             let mut held_by_memory = false;
             let mut held_by_slot = false;
@@ -1476,7 +1447,6 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     lane_pool.disarm_after_fork();
                     return Fork::Lane(i);
                 }
-                swapout_backoff.note_running(running.len());
                 zygote.clear_kernel_lane_extra();
             }
             held_back = held_by_memory || held_by_slot;
@@ -1866,20 +1836,26 @@ mod lanes {
     /// Lane counts and module count. Use `LEAP_BUILD_LANES` when set, otherwise as many lanes as the cores, the
     /// cgroup-aware initial memory budget ([`leap_sys::memory::plan_available_memory`]) and the modules to build
     /// allow, up to [`MAX_LANES`] for source builds and [`MAX_OLEAN_LANES`] when converting stock `.olean` files.
-    /// Live fork admission still checks [`leap_sys::memory::available_memory`] before every fork.
-    pub(super) fn plan(layout: &super::super::layout::Layout, targets: &super::super::Targets<'_>) -> ((usize, usize), usize) {
+    /// Also returns the source-lane count allowed by live [`leap_sys::memory::available_memory`] alone so live
+    /// admission gates only the extra lanes added by macOS's idle-compressible credit with extra headroom.
+    pub(super) fn plan(layout: &super::super::layout::Layout, targets: &super::super::Targets<'_>) -> ((usize, usize, usize), usize) {
         let closure = layout.closure(&targets.only);
         let modules = closure.iter().filter(|&&taken| taken).count();
         if let Ok(lanes) = std::env::var("LEAP_BUILD_LANES") {
             let lanes = lanes.parse().expect("LEAP_BUILD_LANES: a number of lanes");
-            return ((lanes, lanes), modules);
+            return ((lanes, lanes, lanes), modules);
         }
         let olean_modules = closure.iter().enumerate()
             .filter(|&(k, &taken)| taken && layout.oleans.get(k).is_some_and(Option::is_some))
             .count();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let available = leap_sys::memory::plan_available_memory();
-        (plan_counts(cores, available, modules, olean_modules), modules)
+        let (lanes, source_cap) = plan_counts(cores, leap_sys::memory::plan_available_memory(), modules, olean_modules);
+        let live_source_cap = if cfg!(target_os = "macos") {
+            plan_counts(cores, leap_sys::memory::available_memory(), modules, olean_modules).1.min(source_cap)
+        } else {
+            source_cap
+        };
+        ((lanes, source_cap, live_source_cap), modules)
     }
 
     /// Returns the build's exit code.
@@ -1891,7 +1867,7 @@ mod lanes {
         layout: super::super::layout::Layout,
         loaded_plan: Option<(super::super::plan::Plan, super::super::plan::RunPlanMeta)>,
         out: &Path,
-        (lanes, source_cap): (usize, usize),
+        (lanes, source_cap, live_source_cap): (usize, usize, usize),
     ) -> i32 {
         let root = out.join("lanes");
         if root.exists() { fs::remove_dir_all(&root).expect("discard earlier lanes"); }
@@ -1931,7 +1907,7 @@ mod lanes {
         // The lanes elaborate in this process's file-build allocator, set up before any Lean object.
         lean_rt::obj::prepare_file_build_allocator();
         let mut selected = layout.closure(&targets.only);
-        let mut lane_set = super::Lanes { count: lanes, source_cap, root: root.clone(), checkpoints, names: layout.names.clone() };
+        let mut lane_set = super::Lanes { count: lanes, source_cap, live_source_cap, root: root.clone(), checkpoints, names: layout.names.clone() };
         let code = super::super::driver::build_lanes(&inputs, out, &targets, &mut lane_set, &mut selected, (set, layout, loaded_plan));
         // A startup-only build forks no lane: there are no rows, outputs or traces to collect.
         if targets.startup_only { return code; }
@@ -2066,7 +2042,7 @@ mod tests {
     fn a_lost_kernel_session_ends_the_build_with_its_lanes() {
         let root = std::env::temp_dir().join(format!("leap-kernel-loss-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let lanes = Lanes { count: 2, source_cap: 2, root: root.clone(), checkpoints: root.join("checkpoints"), names: vec!["A".into(), "B".into()] };
+        let lanes = Lanes { count: 2, source_cap: 2, live_source_cap: 2, root: root.clone(), checkpoints: root.join("checkpoints"), names: vec!["A".into(), "B".into()] };
         fs::create_dir_all(&lanes.checkpoints).unwrap();
         let works: Vec<PathBuf> = (0..2).map(|i| {
             let work = root.join(format!(".recovery-{i}"));
@@ -2186,38 +2162,34 @@ mod tests {
         assert_eq!(mix.on_oom(6), 4);
         assert_eq!(mix.max_source_lanes, 4);
 
-        // macOS per-running-source-lane headroom: even if max_lanes is high (e.g. 8 on a 16 GiB Mac),
-        // a busy Mac with 4.5 GiB live available (0.5 GiB per running lane) holds at 3 lanes once ramp
-        // reservations decay, while an idle 7 GiB Mac with 3.8 GiB live available admits all 3 lanes and
-        // an idle 16 GiB Mac with 11 GiB live available admits all 8 lanes.
-        let mac_busy_16g = AdmissionController::new(8).with_running_source_headroom(MACOS_RUNNING_SOURCE_HEADROOM);
+        // macOS per-running-source-lane headroom applies only beyond `live_source_cap` (the count live
+        // available memory allowed at plan time), so every Mac gets at least main's lane count while extra
+        // lanes added by the idle-compressible credit are gated harder.
         let old = |n: usize| vec![(t0, false); n];
-        // 16 GiB Mac with 4.5 GiB live available after other apps, ~0.5 GiB per running lane:
-        assert_eq!(mac_busy_16g.admit(t_late, &old(1), 0, 4 * gib), AdmitDecision::Allow);
+        // 16 GiB Mac with 12 GiB live available (main's plan = 7, credited plan = 8): 6 lanes at 1.2 GiB
+        // each leave 4.8 GiB live -> 7th lane is allowed by main's rule, while the 8th (credited) lane
+        // requires extra headroom and is held back unless live available is high.
+        let mac_16g_12g = AdmissionController::new(8)
+            .with_live_source_cap(7)
+            .with_running_source_headroom(MACOS_RUNNING_SOURCE_HEADROOM);
+        assert_eq!(mac_16g_12g.admit(t_late, &old(6), 0, 4 * gib + (800 << 20)), AdmitDecision::Allow);
+        assert_eq!(mac_16g_12g.admit(t_late, &old(7), 0, 3 * gib + (600 << 20)), AdmitDecision::HoldMemory);
+        assert_eq!(mac_16g_12g.admit(t_late, &old(7), 0, 7 * gib), AdmitDecision::Allow);
+        // Busy 16 GiB Mac with 4.5 GiB live available (main's plan = 2, credited plan = 4): first 2 lanes
+        // follow main's rule; extra lanes 3..4 require headroom so a busy Mac holds at 3 lanes.
+        let mac_busy_16g = AdmissionController::new(4)
+            .with_live_source_cap(2)
+            .with_running_source_headroom(MACOS_RUNNING_SOURCE_HEADROOM);
+        assert_eq!(mac_busy_16g.admit(t_late, &old(1), 0, 2 * gib), AdmitDecision::Allow);
         assert_eq!(mac_busy_16g.admit(t_late, &old(2), 0, 3 * gib + (512 << 20)), AdmitDecision::Allow);
         assert_eq!(mac_busy_16g.admit(t_late, &old(3), 0, 3 * gib), AdmitDecision::HoldMemory);
-        // Idle 7 GiB Mac after compressor runs (~3.8 GiB live available): admits 3rd lane.
-        let mac_idle_7g = AdmissionController::new(3).with_running_source_headroom(MACOS_RUNNING_SOURCE_HEADROOM);
-        assert_eq!(mac_idle_7g.admit(t_late, &old(2), 0, 3 * gib + (800 << 20)), AdmitDecision::Allow);
-        // Busy 7 GiB Mac with 2.5 GiB active load (~2.0 GiB live available with 1 lane): stays at 1 lane.
-        assert_eq!(mac_idle_7g.admit(t_late, &old(1), 0, 2 * gib), AdmitDecision::HoldMemory);
-        // Idle 16 GiB Mac (~7.5 GiB still available with 7 lanes running): admits 8th lane.
-        assert_eq!(mac_busy_16g.admit(t_late, &old(7), 0, 7 * gib + (512 << 20)), AdmitDecision::Allow);
-
-        // macOS swapout backoff steps concurrency down monotonically when swapouts grow under concurrency,
-        // ignores tiny noise (< SWAPOUT_BACKOFF_PAGES), and never locks cap to 1 when only 1 lane was running.
-        let mut mac_ctrl = AdmissionController::new(4).with_running_source_headroom(MACOS_RUNNING_SOURCE_HEADROOM);
-        let mut swap = SwapoutBackoff::new(Some(100));
-        swap.note_running(1);
-        assert_eq!(swap.check(Some(100 + SWAPOUT_BACKOFF_PAGES), 1, 0, &mut mac_ctrl), None);
-        assert_eq!(mac_ctrl.max_lanes, 4);
-        swap.note_running(3);
-        assert_eq!(swap.check(Some(100 + SWAPOUT_BACKOFF_PAGES + 10), 2, 0, &mut mac_ctrl), None);
-        assert_eq!(swap.check(Some(100 + 2 * SWAPOUT_BACKOFF_PAGES), 2, 0, &mut mac_ctrl), Some(2));
-        assert_eq!(mac_ctrl.max_lanes, 2);
-        swap.note_running(2);
-        assert_eq!(swap.check(Some(100 + 3 * SWAPOUT_BACKOFF_PAGES), 1, 0, &mut mac_ctrl), Some(1));
-        assert_eq!(mac_ctrl.max_lanes, 1);
+        // 7 GiB Mac (main's plan = 1, credited plan = 3): extra lanes 2..3 always require headroom; idle
+        // (~3.8 GiB live) admits 3rd lane, busy with 2.5 GiB active (~2.0 GiB live with 1 lane) holds at 1.
+        let mac_7g = AdmissionController::new(3)
+            .with_live_source_cap(1)
+            .with_running_source_headroom(MACOS_RUNNING_SOURCE_HEADROOM);
+        assert_eq!(mac_7g.admit(t_late, &old(2), 0, 3 * gib + (800 << 20)), AdmitDecision::Allow);
+        assert_eq!(mac_7g.admit(t_late, &old(1), 0, 2 * gib), AdmitDecision::HoldMemory);
 
         // Dynamic kernel thread sizing: wide phases stay 1 thread, narrow/tail/solo phases use idle cores up to 8.
         assert_eq!(kernel_threads_for_lane(16, 15, 50, false), 1);
@@ -2719,7 +2691,7 @@ mod tests {
         fs::write(w1_out.join("B.messages"), "warning: unpublished\n").unwrap();
         fs::write(w1_cp.join("claim-1"), b"0").unwrap();
         fs::write(w1_cp.join("claim-2"), b"0").unwrap();
-        let lanes1 = Lanes { count: 2, source_cap: 2, root: w1_root, checkpoints: w1_cp.clone(), names: vec!["A".into(), "B".into(), "C".into()] };
+        let lanes1 = Lanes { count: 2, source_cap: 2, live_source_cap: 2, root: w1_root, checkpoints: w1_cp.clone(), names: vec!["A".into(), "B".into(), "C".into()] };
         finalize_terminal_lane_exit(&lanes1, &w1_out, 0, 1, &dir.join("w1/missing-active.json"), s1, t1, 101, Some("panicked at foo.rs:1: boom")).unwrap();
 
         assert_eq!(fs::read_to_string(w1_lane.join("status.jsonl")).unwrap(), row_a);
@@ -2758,7 +2730,7 @@ mod tests {
         fs::write(w2_cp.join("claim-2"), b"0").unwrap();
         let active_still_present = dir.join("w2/active.json");
         fs::write(&active_still_present, serde_json::to_vec(&Position { module: "B".into(), phase: Phase::Build }).unwrap()).unwrap();
-        let lanes2 = Lanes { count: 2, source_cap: 2, root: w2_root, checkpoints: w2_cp.clone(), names: vec!["A".into(), "B".into(), "C".into()] };
+        let lanes2 = Lanes { count: 2, source_cap: 2, live_source_cap: 2, root: w2_root, checkpoints: w2_cp.clone(), names: vec!["A".into(), "B".into(), "C".into()] };
         finalize_terminal_lane_exit(&lanes2, &w2_out, 0, 1, &active_still_present, s1, t1, 101, Some("panicked at foo.rs:1: boom")).unwrap();
 
         assert_eq!(fs::read_to_string(w2_cp.join("1/status.json")).unwrap(), published_row);
