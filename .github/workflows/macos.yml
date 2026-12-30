@@ -6,6 +6,7 @@ name: macos
 on:
   pull_request:
     branches: [main, next]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - leap/**
       - kernel/**
@@ -18,6 +19,7 @@ on:
       - .github/workflows/macos.yml
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: macos-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -25,8 +27,36 @@ defaults:
   run:
     shell: bash
 jobs:
+  gate:
+    name: macOS check gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "Draft PR: skipping macOS check until ready for review."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          active=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release-macos.yml/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested")] | length' \
+            || echo 0)
+          if [ "${active:-0}" -gt 0 ]; then
+            echo "macOS release workflow has $active active run(s); yielding macos-15 runners to the release."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
   macos:
     name: Actions / macos
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     steps:
