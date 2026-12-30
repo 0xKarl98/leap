@@ -724,12 +724,20 @@ impl<C: Core> Elab<C> {
         };
         // What keeps a task from going on is an error where it is reported.
         let _ = lean_rt::tasks::run_until(rt, || logged.iter().all(|tasks| tasks.borrow().iter().all(is_finished)));
+        let mut failure = None;
         for tasks in logged {
-            let Ok(lasting) = env::publish_value(rt, tasks.borrow()) else { continue };
+            let lasting = match env::publish_value(rt, tasks.borrow()) {
+                Ok(lasting) => lasting,
+                Err(Trap(t)) => { failure.get_or_insert(t); continue }
+            };
             let elab = rt.elab();
             for log in std::iter::once(&mut elab.messages).chain(elab.task_logs.iter_mut().map(|t| &mut t.log)) {
                 if let Some(own) = &mut log.snapshot_tasks && own.0.borrow().same(tasks.borrow()) { own.0 = lasting.clone(); }
             }
+        }
+        drop(meta);
+        if let Some(t) = failure {
+            self.log_exception(crate::meta::Ex::error(format!("keeping a logged task's result: {t}"))).expect("a plain error can be logged");
         }
     }
 

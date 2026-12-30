@@ -5192,7 +5192,7 @@ impl<H: Host> Rt<H> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TestHost;
@@ -5544,7 +5544,7 @@ mod tests {
         ORDER.with(|order| assert_eq!(*order.borrow(), [4, 1, 3, 2, 0]));
     }
 
-    static TASK_UV_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TASK_UV_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn background_result_starts_before_the_runtime_waits() {
