@@ -1588,6 +1588,24 @@ fn mixed_node_builders_report_the_same_refusal_and_retry_after_rollback() {
 }
 
 #[test]
+fn public_reduction_keeps_uninterpreted_constants_with_distinct_handles_inert() {
+    for variant in [2, 3] {
+        let mut i = input();
+        i.read(PREFIX.as_bytes(), None).unwrap();
+        let (declaration, _) = uninterpreted(&i, variant, 0, 8);
+        i.declare(declaration).unwrap();
+        let constant = expr(&i, 8);
+        let node = i.get_node(constant);
+        let copy = i.append_node(node.clone());
+        assert_ne!(copy, constant);
+        for term in [constant, copy] {
+            let answer = i.whnf_under(vec![], term, 0).unwrap();
+            assert_eq!(i.get_node(answer), node);
+        }
+    }
+}
+
+#[test]
 fn typed_theorems_redeclare_by_body_outside_modules() {
     check_theorem_redeclaration(&mut input());
 }
