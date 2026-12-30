@@ -512,6 +512,19 @@ for p in few many; do
   [ $p = few ] || n=$((n + 1))
   [ "$(images)" = "$n" ] || { cat "$work/gap-$p"?.log >&2; fail "gap: $(images) images after the builds with the package $p, not $n"; }
 done
+# What a build leaves ready for the next one is made without the project's jobs: here one of a default library that the build is not asked for.
+settle
+printf '\ntarget side : Unit := do\n  IO.FS.writeFile "%s" "side"\n  return pure ()\n\n@[default_target]\nlean_lib Side where\n  needs := #[side]\n' "$work/side-ran" >> lakefile.lean
+printf 'theorem Side.one : 1 + 1 = 2 := rfl\n' > Side.lean
+leap build Side > "$work/gap-side.log" 2>&1 || { cat "$work/gap-side.log" >&2; fail "gap: the build of a library with a job failed"; }
+[ -e "$work/side-ran" ] || fail "gap: the build did not run the library's job"
+settle
+rm -f "$work/side-ran" .lake/leap/ready.pid
+printf '\ntheorem Few.third : Dep.val = 41 := Few.val\n' >> "$work/few/Few.lean"
+leap build Root > "$work/gap-ready.log" 2>&1 || { cat "$work/gap-ready.log" >&2; fail "gap: the build after another edit of a package failed"; }
+[ -e .lake/leap/ready.pid ] || { cat "$work/gap-ready.log" >&2; fail "gap: the build of a new dependency set left nothing to make ready"; }
+settle
+[ ! -e "$work/side-ran" ] || { cat .lake/leap/ready.log >&2; fail "gap: a job of a library that was not asked for ran after the build"; }
 # The image of them all has modules that the workspace now has none of (Many) or has as its own (Few): the language server serves files over it,
 # and then, over what these share, one that imports the module of its own; a build does, too.
 settle

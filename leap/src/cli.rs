@@ -9170,8 +9170,10 @@ impl Workspace {
     /// build gives needs it, and a command that starts meanwhile waits for the parts it reads.
     fn ready_in_background(&self, set: &Path) { self.start_apart("ready", &["ready".as_ref(), set.as_os_str()]); }
 
-    /// `leap cache ready SET`, which a build starts ([`Workspace::ready_in_background`]): by one such process at a time; the exit status.
+    /// `leap cache ready SET`, which a build starts ([`Workspace::ready_in_background`]): by one such process at a time; the exit status. It runs
+    /// no job of the project, whose default targets the build may not have been asked for.
     fn cache_ready(&self, set: &Path, cfg: BuildCfg) -> i32 {
+        self.allow(ProjectWork::None);
         let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) else { return 1 };
         if crate::build::deps::DependencySet::is_complete(set) && !has_snapshot(set) { self.make_ready(&self.plan(&[], cfg), set, cfg); }
         0
