@@ -244,8 +244,7 @@ pub enum Msg {
     /// `CollectPatternVars`'s `throwInvalidNamedArgs`: the named arguments `refs`, named `names`, of the pattern
     /// function `fun_id` with parameters `params`, `used` of them given.
     PatternNamedArgs { fun_id: crate::syntax::Syntax, refs: Vec<crate::syntax::Syntax>, names: Vec<Name>, params: Vec<Name>, used: Vec<Name> },
-    /// The exception Lean's function `lean` throws on the terms `args` (its explicit arguments, in order;
-    /// metavariables instantiated).
+    /// The exception Lean's function `lean` throws on the terms `args` (its explicit arguments, in order).
     Throw { lean: LeanThrow, args: Vec<crate::expr::Expr> },
     /// `throwError data`, with the terms `data` mentions and the metavariables `context` (whose declarations Lean's
     /// metavariable context must have, as `withContext` of a metavariable gives a message about it).
