@@ -1914,5 +1914,7 @@ fn tasks_go_on_in_the_scope_they_work_for() {
         let out = project.0.join(width);
         let stderr = run_build(&project, &out, "AeneasMeta", &[("LEAP_TEST_PROOF_WORKERS", width.into())]);
         assert_eq!(statuses(&out, &stderr), ["Aeneas", "AeneasMeta"], "{width}: {stderr}");
+        let messages = std::fs::read_to_string(out.join("AeneasMeta.messages")).unwrap();
+        assert_eq!(messages, include_str!("../fixtures/tasks_in_scopes.messages"), "{width}");
     }
 }
