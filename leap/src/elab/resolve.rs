@@ -614,10 +614,8 @@ impl GlobalNames for EnvNames<'_> {
 fn private_name(g: &mut impl GlobalNames, n: Name) -> Option<Name> {
     for module in g.private_modules() {
         let names = g.names();
-        let p = names.of("_private");
-        let p = names.append(p, module);
-        let p = names.num(p, 0);
-        let r = names.append(p, n);
+        let Some(prefix) = names.private_prefix(module, n) else { continue };
+        let r = names.append(prefix, n);
         if g.contains(r) {
             return Some(r);
         }

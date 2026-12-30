@@ -6701,6 +6701,24 @@ lean_rt::prim! {
 }
 
 lean_rt::prim! {
+    /// `resolvePrivateName (env) (opts) (declName)`, whose own code tries `declName` as a private name of each `import all`
+    /// module: only when one of them has a private name that begins so.
+    fn resolve_private_name[C: Core](rt: H<C>, env: Ref, opts: Ref, name: Ref) -> Obj {
+        let checked_env = Env::of(env)?;
+        if checked_env.engine() && !checked_env.exporting() {
+            let n = super::syntax::native_name_ref(&mut rt.host, name);
+            let e = rt.elab();
+            let names = &e.m.st_ref().names;
+            let modules = if checked_env.is_module() { e.m.import_all_modules() } else { &[] };
+            if std::iter::once(e.module).chain(modules.iter().copied()).all(|m| names.private_prefix(m, n).is_none()) {
+                return Ok(Obj::scalar(0));
+            }
+        }
+        rt.fallback_fn((env, opts, name))
+    }
+}
+
+lean_rt::prim! {
     fn is_imported_const[C: Core](rt: H<C>, env: Ref, name: Ref) -> u8 {
         let checked_env = Env::of(env)?;
         if !checked_env.engine() {
@@ -20218,6 +20236,7 @@ pub fn register<C: Core>(rt: &mut Rt<H<C>>) {
         ("Lean.Environment.findTask", find_task::<C>()),
         ("Lean.Environment.findAsync?", find_async::<C>()),
         ("Lean.Environment.isImportedConst", is_imported_const::<C>()),
+        ("_private.Lean.ResolveName.0.Lean.ResolveName.resolvePrivateName", resolve_private_name::<C>()),
         ("Lean.Environment.containsOnBranch", is_imported::<C>()),
         ("Lean.Environment.getModuleIdxFor?", module_idx::<C>()),
         ("Lean.Environment.getModuleIdx?", module_idx_of_name::<C>()),

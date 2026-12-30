@@ -777,6 +777,19 @@ impl Names {
         }
         false
     }
+    /// `append`, when the table has the name. A name that it doesn't have is no constant's.
+    pub fn find_append(&self, a: Name, b: Name) -> Option<Name> {
+        if b.is_anon() { return Some(a); }
+        let pre = self.find_append(a, self.prefix(b))?;
+        self.find(pre, self.part(b))
+    }
+    /// The prefix of `module`'s private names, when one of them begins as `n` does. Without one, no constant is `n` made
+    /// private in `module`, and neither is a reserved name, which extends a constant's.
+    pub fn private_prefix(&self, module: Name, n: Name) -> Option<Name> {
+        let private = self.find_str(Name::ANON, "_private")?;
+        let prefix = self.find(self.find_append(private, module)?, Part::Num(0))?;
+        self.find(prefix, self.part(self.root(n))).map(|_| prefix)
+    }
     pub fn is_private(&self, n: Name) -> bool {
         let r = self.root(n);
         self.last_str(r) == Some("_private")
