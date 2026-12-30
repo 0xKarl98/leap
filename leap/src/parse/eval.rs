@@ -599,9 +599,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     pub(super) fn lean_application(&mut self, parser: LeanParser, owner: Name, ps: Vec<Pid>) -> R<Pid> {
-        if matches!(parser, LeanParser::Alias(_)) {
-            for &p in &ps { super::parsers::complete_info(self.g, self.src, p)?; }
-        }
+        for &p in &ps { super::parsers::complete_info(self.g, self.src, p)?; }
         let key = (parser, ps);
         if let Some(p) = self.g.lean_app_get(&key, owner) {
             if matches!(self.g.node_view(p), super::flat_parsers::PView::Lean(h, _, _) if h == super::engine::UNBOUND_LEAN_HANDLE) {

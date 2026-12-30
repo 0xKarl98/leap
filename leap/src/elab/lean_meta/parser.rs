@@ -335,20 +335,18 @@ pub fn eval_parser<C: Core>(e: &mut Elab<C>, parser: LeanParser, args: &[Obj]) -
 }
 
 /// The `Parser` whose function runs native parser `id`.
-pub fn native_parser<C: Core>(e: &mut Elab<C>, id: u32, info: Option<&PInfo>) -> Result<Obj, String> {
+pub fn native_parser<C: Core>(e: &mut Elab<C>, id: u32, info: &PInfo) -> Result<Obj, String> {
     let mut m = meta(e)?;
     let rt = &mut m.rt;
-    let parts = info.map_or_else(Obj::none, |info| {
-        let strings = |tokens: &[crate::parse::tokens::TokenStr]| Obj::<List<Str>>::list_of(tokens.iter().map(|t| Obj::string_of(t)));
-        let first = match &info.first {
-            First::Epsilon => Obj::<lean::FirstTokens>::epsilon(),
-            First::Unknown => Obj::<lean::FirstTokens>::unknown(),
-            First::Tokens(tokens) => Obj::<lean::FirstTokens>::tokens(strings(tokens)),
-            First::Opt(tokens) => Obj::<lean::FirstTokens>::opt_tokens(strings(tokens)),
-        };
-        let kinds = Obj::<Array<lean::Name>>::array_of(info.kinds.iter().map(|&kind| super::syntax::lean_name_owned(&mut rt.host, kind)).collect::<Vec<_>>().into_iter());
-        Obj::some(Obj::pair(first, Obj::pair(strings(&info.tokens), kinds)))
-    });
+    let strings = |tokens: &[crate::parse::tokens::TokenStr]| Obj::<List<Str>>::list_of(tokens.iter().map(|t| Obj::string_of(t)));
+    let first = match &info.first {
+        First::Epsilon => Obj::<lean::FirstTokens>::epsilon(),
+        First::Unknown => Obj::<lean::FirstTokens>::unknown(),
+        First::Tokens(tokens) => Obj::<lean::FirstTokens>::tokens(strings(tokens)),
+        First::Opt(tokens) => Obj::<lean::FirstTokens>::opt_tokens(strings(tokens)),
+    };
+    let kinds = Obj::<Array<lean::Name>>::array_of(info.kinds.iter().map(|&kind| super::syntax::lean_name_owned(&mut rt.host, kind)).collect::<Vec<_>>().into_iter());
+    let parts = Obj::some(Obj::pair(first, Obj::pair(strings(&info.tokens), kinds)));
     lean_rt::calls::native_parser(rt, Obj::small(id as usize), parts).map_err(msg)
 }
 
