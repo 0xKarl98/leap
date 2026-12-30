@@ -744,12 +744,15 @@ impl Facts {
 
     fn checksum(artifact: &Hash, bytes: &[u8]) -> Hash {
         let mut h = blake3::Hasher::new_derive_key("leap index entry v1: the facts of an artifact");
+        // Of an artifact of another format this version says itself that it can't read it.
+        h.update(crate::artifact::FORMAT_DIGEST.as_bytes());
         h.update(artifact);
         h.update(bytes);
         *h.finalize().as_bytes()
     }
 
-    /// The facts of the artifact `artifact` as its entry has them: in hexadecimal digits, after a checksum over them and the artifact's hash.
+    /// The facts of the artifact `artifact` as its entry has them: in hexadecimal digits, after a checksum over them, the artifact's hash
+    /// and the format that this version reads.
     fn seal(&self, artifact: &Hash) -> String {
         let bytes = bincode::serialize(self).expect("the facts of an artifact");
         Self::checksum(artifact, &bytes).iter().chain(&bytes).flat_map(|b| [b >> 4, b & 15]).map(|d| char::from_digit(d.into(), 16).expect("a digit")).collect()
