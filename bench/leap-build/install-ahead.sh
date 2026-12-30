@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # While an edited module runs in its lane, the base process already installs the cached modules that only the waiting root
-# imports: it reads them before the edited module is done.
+# imports: it opens their artifacts before the edited module is done.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -18,7 +18,7 @@ mkdir -p "$(dirname "$base")" "$work/proj/Proj"
 ln -s "$scratch/deps/leap/$name" "$base"
 cp "$here/root/lean-toolchain" "$work/proj/lean-toolchain"
 python3 -B - "$leap" "$work" <<'PY'
-import subprocess, sys, time
+import ctypes, os, select, struct, subprocess, sys, time
 from pathlib import Path
 
 leap, work = sys.argv[1], Path(sys.argv[2])
@@ -53,55 +53,52 @@ def finish(build):
     assert build.returncode == 0, out
     return out
 
-def descendants(pid):
-    """The process and all below it. Threads and processes that end meanwhile are left out."""
-    found = [pid]
-    try: tasks = list(Path(f"/proc/{pid}/task").iterdir())
-    except (FileNotFoundError, ProcessLookupError): return found
-    for task in tasks:
-        try: children = (task / "children").read_text().split()
-        except (FileNotFoundError, ProcessLookupError): continue
-        for child in children: found += descendants(int(child))
+def artifacts():
+    """The files of the cached siblings' artifacts, by module, in the user's cache and in the project."""
+    lines = (proj / ".lake/leap/set/modules.txt").read_text().splitlines()
+    hashes = {m: h for m, h in (line.split() for line in lines) if m in {f"Proj.M{i}" for i in siblings}}
+    assert len(hashes) == len(siblings), hashes
+    roots = (proj / ".lake/leap", work / "home/.cache/leap")
+    found = {m: [f for root in roots for f in root.rglob(f"{h}.oleap")] for m, h in hashes.items()}
+    assert all(found.values()), found
     return found
 
-def bytes_read(build):
-    """What the base process, the build's process that has read the most, has read."""
-    most = 0
-    for pid in descendants(build.pid):
-        try: most = max(most, int(Path(f"/proc/{pid}/io").read_text().split()[1]))
-        except (PermissionError, FileNotFoundError, ProcessLookupError): pass
-    return most
+class Opened:
+    """The modules with a file, of `files` by module, that a process opens from now on, by any of its links."""
+    def __init__(self, files):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd, self.watches, self.modules = libc.inotify_init1(os.O_NONBLOCK), {}, set()
+        assert self.fd >= 0, os.strerror(ctypes.get_errno())
+        for module, paths in files.items():
+            for path in paths:
+                watch = libc.inotify_add_watch(self.fd, os.fsencode(path), 0x20)  # IN_OPEN
+                assert watch >= 0, os.strerror(ctypes.get_errno())
+                self.watches[watch] = module
 
-def read_while_waiting(value, *targets):
-    for f in (started, go): f.unlink(missing_ok=True)
-    edit(value, True)
-    build = start(*targets)
-    deadline = time.monotonic() + 60
-    def goes_on(what):
-        assert build.poll() is None, f"the build ended {what}"
-        assert time.monotonic() < deadline, f"no end after 60 s {what}"
-    try:
-        while not started.exists():
-            goes_on("before the edited module ran")
-            time.sleep(0.02)
-        last, since = bytes_read(build), time.monotonic()
-        while time.monotonic() - since < 1:
-            time.sleep(0.05)
-            goes_on("while the edited module waited")
-            now = bytes_read(build)
-            if now != last: last, since = now, time.monotonic()
-        goes_on("while the edited module waited")
-    finally:
-        go.write_text("")
-        out = finish(build)
-    return last, out
+    def wait(self, seconds):
+        if not select.select([self.fd], [], [], seconds)[0]: return
+        events, at = os.read(self.fd, 1 << 16), 0
+        while at < len(events):
+            watch, _, _, length = struct.unpack_from("iIII", events, at)
+            at += 16 + length
+            if watch in self.watches: self.modules.add(self.watches[watch])
 
 edit(0, False)
 finish(start())
-alone, _ = read_while_waiting(1, "Proj.M0")
-ahead, out = read_while_waiting(2)
+opened = Opened(artifacts())
+edit(1, True)
+build = start()
+begun = time.monotonic()
+try:
+    # Without the installation, nothing opens them until the edited module is let go, however long this waits.
+    while not started.exists() or len(opened.modules) < len(siblings):
+        assert build.poll() is None, "the build ended while the edited module waited"
+        assert time.monotonic() - begun < 90, f"opened while the edited module {'waited' if started.exists() else 'had not begun'}: {sorted(opened.modules) or 'nothing'}"
+        opened.wait(0.2)
+finally:
+    go.write_text("")
+    out = finish(build)
 assert f"{len(siblings)} modules cached, 2 built" in out, out
-print(f"install-ahead: the base process read {alone} bytes for the edited module alone and {ahead} with the root")
-assert ahead - alone > 1_000_000, "the cached siblings are not installed while the edited module runs"
+print(f"install-ahead: {' '.join(sorted(opened.modules))} opened while the edited module waited")
 PY
 echo "install-ahead: ok"
