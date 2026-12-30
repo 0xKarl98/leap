@@ -3897,6 +3897,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The editor's text of a message and its form for the info view are made together: writing a goal with its context can
+    /// take longer than the proof.
+    #[test]
+    fn a_message_is_written_once() {
+        const CHILD: &str = "LEAP_TEST_MESSAGE_ONCE_CHILD";
+        const MARKER: &str = "MESSAGE_ONCE=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_message_is_written_once", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "[\"x\",[[3,0,1,\"written\"]]]");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-message-once-{}", std::process::id()));
+        let written = dir.join("written");
+        // The message adds an `x` to the file each time it is written.
+        let text = format!("import Lean\nopen Lean Elab Command\n\nrun_cmd logError (.lazy fun _ => do\n  \
+            discard <| (IO.FS.withFile {written:?} .append (·.putStr \"x\")).toBaseIO\n  return m!\"written\")\n");
+        let mut session = open_session(&dir, &text);
+        let mut diags = Diags::new();
+        let outcome = session.elaborate(
+            &super::FileMap::new(&text), 1, true, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+        );
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        let written = std::fs::read_to_string(&written).unwrap_or_default();
+        println!("{MARKER}{}", serde_json::to_string(&(written, diags)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Text typed one character after the other, and deleted again, has the messages of the same text elaborated from the
     /// start after each of them. What is typed goes on with the command above it, ends it, or begins one of its own, and
     /// which of these can change with every character (`dsimp o`, `dsimp only`).
