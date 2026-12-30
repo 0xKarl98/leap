@@ -1951,8 +1951,8 @@ impl Meta {
             self.caches.diagnostic_whnf.key(&self.st, e, config)
         });
         // A term with metavariables is reduced once in each state of them: a match can be reduced in two ways, one after
-        // the other, and stuck discriminants nest. A custom unfolding predicate has a memo of its own (`enter_can_unfold`).
-        let memo_key = (!diagnostics).then(|| whnf_memo_key(e, self.transparency, bits));
+        // the other, and stuck discriminants nest. A custom unfolding predicate can answer differently each time it is asked.
+        let memo_key = (!diagnostics && self.can_unfold_custom.is_none()).then(|| whnf_memo_key(e, self.transparency, bits));
         if use_cache {
             crate::units::unit(crate::units::Path::Whnf);
             let cached = match diagnostic {
