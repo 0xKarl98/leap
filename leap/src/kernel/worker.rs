@@ -9714,6 +9714,26 @@ mod tests {
         assert!(!dir.join("refused.image").exists());
         assert!(write_bootstrap_image(&dir.join("based.image"), &partial, Some((&img_prefix, &order[..1]))).unwrap().is_some());
 
+        // An image extended by a module at a slot of its own, past a gap, the base's sections by their hashes alone: the base's order and then
+        // it, and no image without the base.
+        let slot = NativeModule { index: 7, name: "M7".into(), imports: vec![(0, order[0].1)], partial_axioms: Vec::new(), expose_all: true, expose_private_of: Vec::new(), unexposed_defs: Default::default() };
+        let base = NativeModule { index: 0, name: String::new(), imports: Vec::new(), ..slot.clone() };
+        let by_hash = SectionAt { path: std::path::PathBuf::new(), offset: 0, len: 0, hash: order[0].1 };
+        let extension = BootstrapSections { partial_axioms: Vec::new(), unexposed_defs: Default::default(), sections: vec![(base, by_hash), (slot, all_sections[1].1.clone())] };
+        let extended = dir.join("extended.image");
+        assert_eq!(write_bootstrap_image(&extended, &extension, Some((&dir.join("missing.image"), &order[..1]))).unwrap(), None);
+        assert!(!extended.exists());
+        let slots = write_bootstrap_image(&extended, &extension, Some((&img_prefix, &order[..1]))).unwrap().unwrap();
+        assert_eq!(slots, [order[0], (7, order[1].1)]);
+        let mut verify = Vec::new();
+        for request in [Request::LoadBootstrapImage(extended, slots, vec![]), Request::Declared(name(&st, a.name)), Request::Declared(name(&st, b.name)), Request::Quit] {
+            send(&mut verify, &request).unwrap();
+        }
+        let verified = run(verify);
+        let mut verified = verified.as_slice();
+        assert!(receive::<Response>(&mut verified).unwrap().result.unwrap().is_empty());
+        for _ in 0..2 { assert_eq!(receive::<Response>(&mut verified).unwrap().result.unwrap(), vec![1]); }
+
         // WriteImage + Retire release clean mapped image pages and still answer declarations cleanly.
         let img_restaged = dir.join("restaged.image");
         let mut reqs = Vec::new();

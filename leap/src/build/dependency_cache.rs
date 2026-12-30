@@ -2093,6 +2093,13 @@ pub(super) mod tests {
         let offline = "http://127.0.0.1:1";
         let cache = root.join("cache");
         let fixture = || Ok(fixture_set());
+        // Beside those of a package above it: asked once, after its manifest says that it has some, and not taken.
+        let told = std::cell::Cell::new(None);
+        let below = DerivedAsk { graph: set_graph(), toolchain: toolchain_made_by(|| Err("a toolchain image made".into())), taken: &|has| { assert!(told.replace(Some(has)).is_none()); false } };
+        let Ok(Fetched::Staged(mut staged)) = download_from(&server, &key, &root.join("below"), Some(below), false, || {}) else { panic!("a staged download") };
+        assert_eq!(told.get(), Some(true));
+        assert!(staged.admit_derived(&root.join("below"), |_| fixture()).is_none());
+        drop(staged);
         // As a package another depends on: nothing derived.
         assert!(matches!(get_with(&server, &key, &cache, None, |_| fixture(), || {}), Ok(Got::Unpacked { .. })));
         assert!(derived_missing(&key, &cache, &other_graph()));

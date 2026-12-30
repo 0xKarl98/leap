@@ -9926,6 +9926,30 @@ struct Archive {
     closure: std::collections::BTreeSet<String>,
 }
 
+/// Which of the packages of `Archive`s downloaded side by side brings what its build derived: those that have it and stand below none that does.
+struct DerivedTurns {
+    /// Per archive those above it, whose packages depend on its: of as large a closure or a larger one, so later ones.
+    above: Vec<Vec<usize>>,
+    /// Per archive, once it is known, whether its package has some, or one above it.
+    known: Vec<std::sync::OnceLock<bool>>,
+}
+
+impl DerivedTurns {
+    fn of(archives: &[Archive]) -> DerivedTurns {
+        DerivedTurns {
+            above: (0..archives.len()).map(|i| (i + 1..archives.len()).filter(|&j| archives[j].closure.contains(&archives[i].package)).collect()).collect(),
+            known: archives.iter().map(|_| Default::default()).collect(),
+        }
+    }
+
+    /// Whether the package of archive `i`, which `has` some, brings them, once it is known of those above it.
+    fn taken(&self, i: usize, has: bool) -> bool {
+        let is_above = self.above[i].iter().any(|&j| *self.known[j].wait());
+        self.known[i].get_or_init(|| has || is_above);
+        has && !is_above
+    }
+}
+
 /// The archives of the workspace's dependency packages (`archives`, [`Workspace::archives`]) downloaded and checked, not
 /// yet in the user's cache ([`Workspace::admit_archives`]): a package whose download fails, with a warning, as missing.
 /// The other packages' archives, small beside the largest package's, download first, at once, with the largest package's
@@ -9948,11 +9972,8 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
     let mut others_ended = Some(others_ended);
     let toolchain = load_manifest(base).key();
     let is_new = archives.iter().all(|a| a.modules == 0);
-    // Per archive, once it is known, whether what its package's build derived is taken, or that of a package above it is there to be.
-    let derived: std::sync::Arc<Vec<std::sync::OnceLock<bool>>> = std::sync::Arc::new(archives.iter().map(|_| Default::default()).collect());
-    let above: Vec<Vec<usize>> = archives.iter()
-        .map(|a| (0..archives.len()).filter(|&j| archives[j].package != a.package && archives[j].closure.contains(&a.package)).collect()).collect();
-    let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = archives.into_iter().zip(above).enumerate().map(|(i, (archive, above))| {
+    let derived = std::sync::Arc::new(DerivedTurns::of(&archives));
+    let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = archives.into_iter().enumerate().map(|(i, archive)| {
         let Archive { package, key, modules, closure } = archive;
         let is_largest = Some(i) == largest;
         let home = home.clone();
@@ -9961,12 +9982,7 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
         let asked = (is_new || modules > 0).then(|| (dependency_graph(plan, &closure), base.to_path_buf()));
         let derived = derived.clone();
         std::thread::spawn(move || {
-            let taken = |has: bool| {
-                // Two packages that depend on each other are above each other: the later one, of as large a closure, goes first.
-                let is_above = above.iter().filter(|&&j| j > i).any(|&j| *derived[j].wait());
-                derived[i].get_or_init(|| has || is_above);
-                has && !is_above
-            };
+            let taken = |has: bool| derived.taken(i, has);
             let fetched = match home {
                 Some(home) => if crate::build::dependency_cache::had(&key, &home) { Fetched::Had } else { Fetched::Missing },
                 None => {
@@ -17233,6 +17249,31 @@ fn format_setup_file_failures(
 
 #[cfg(test)]
 mod tests {
+    /// Mathlib brings its derived files beside a package that has none, and beside one over it that the leap cache lacks; what stands below a
+    /// package that brings its own does not, however the downloads end.
+    #[test]
+    fn a_package_brings_its_derived_files_below_none_that_does() {
+        let archives: Vec<Archive> = [("batteries", &["batteries"][..]), ("more", &["more"]), ("mathlib", &["batteries", "mathlib"]), ("over", &["batteries", "mathlib", "over"])]
+            .into_iter().map(|(package, closure)| Archive { package: package.into(), key: [0; 32], modules: 1, closure: closure.iter().map(|p| p.to_string()).collect() }).collect();
+        for (have, bring) in [
+            ([false, false, true, false], [false, false, true, false]),
+            ([true, false, true, false], [false, false, true, false]),
+            ([true, true, true, true], [false, true, false, true]),
+            ([true, false, false, false], [true, false, false, false]),
+        ] {
+            let turns = DerivedTurns::of(&archives);
+            let brought: Vec<bool> = std::thread::scope(|s| {
+                let turns = &turns;
+                let all: Vec<_> = (0..4).map(|i| s.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * i as u64));
+                    turns.taken(i, have[i])
+                })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(brought, bring, "{have:?}");
+        }
+    }
+
     #[test]
     fn short_write_never_publishes_a_partial_file() {
         let dir = super::TempDir::new("leap-short-write");
