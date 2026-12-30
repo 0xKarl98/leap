@@ -4146,7 +4146,7 @@ fn compute_pipe_used_consts(
     pm: &mut PipeMod,
     k_names: &[kt::Name],
     owners: &FlatOwners,
-    trans_imports: Option<&ModBitSet>,
+    trans_imports: &ModBitSet,
 ) {
     let mut local_safe: FxHashSet<u32> =
         FxHashSet::with_capacity_and_hasher(pm.consts.len(), Default::default());
@@ -4161,13 +4161,10 @@ fn compute_pipe_used_consts(
         if local_safe.contains(&gid) {
             return true;
         }
-        let Some(trans) = trans_imports else {
-            return false;
-        };
         if ext_ok.contains(&gid) {
             return false;
         }
-        if owners.visible_in(k_names[gid as usize], trans) {
+        if owners.visible_in(k_names[gid as usize], trans_imports) {
             ext_ok.insert(gid);
             false
         } else {
@@ -5003,14 +5000,14 @@ const FALLBACK_SENTINEL: &str = "__LEANCHECKER_FALLBACK_VIEWS__";
 fn conflict_err(
     input: &Input,
     owners: &FlatOwners,
-    trans_imports: Option<&ModBitSet>,
+    trans_imports: &ModBitSet,
     mod_headers: &[PipeHeaderMod],
     mod_idx: u32,
     kn: kt::Name,
 ) -> String {
     let decl = input.name_text(kn);
     let cur_mod = mod_headers.get(mod_idx as usize).map_or("<unknown>", |m| m.name.as_str());
-    if let Some(prev_idx) = trans_imports.and_then(|t| owners.first_visible_owner(kn, t))
+    if let Some(prev_idx) = owners.first_visible_owner(kn, trans_imports)
         && let Some(prev_mod) = mod_headers.get(prev_idx as usize)
     {
         format!(
@@ -5034,7 +5031,7 @@ fn feed_module_flat(
     input: &mut Input,
     post: &mut PostChecks,
     owners: &mut FlatOwners,
-    trans_imports: Option<&ModBitSet>,
+    trans_imports: &ModBitSet,
     quot_declared: &mut bool,
     str_of_list: kt::Name,
     char_of_nat: kt::Name,
@@ -5076,7 +5073,7 @@ fn feed_module_flat(
         state: &mut [u8],
         post: &mut PostChecks,
         owners: &FlatOwners,
-        trans_imports: Option<&ModBitSet>,
+        trans_imports: &ModBitSet,
         quot_declared: &mut bool,
         eq_name: kt::Name,
         is_fresh: bool,
@@ -5093,6 +5090,13 @@ fn feed_module_flat(
         for &u in &c.used_consts {
             let dep_kn = tr.name(u);
             if let Some(&dep_ci) = by_kname.get(&dep_kn) {
+                // The environment may have the constant of another module, over which the kernel would accept what rests on itself here.
+                if state[dep_ci as usize] == 1
+                    && matches!(consts[dep_ci as usize].kind, ModKind::Axiom | ModKind::Def { .. } | ModKind::Thm { .. } | ModKind::ThmOmitted { .. } | ModKind::Opaque { .. })
+                {
+                    let (dname, dep_name) = (input.name_text(kn).to_string(), input.name_text(dep_kn).to_string());
+                    return Err(format!("while replaying declaration '{dname}':\nunknown constant '{dep_name}'"));
+                }
                 if state[dep_ci as usize] == 0 {
                     replay_one(
                         dep_kn,
@@ -5115,9 +5119,7 @@ fn feed_module_flat(
                         timings,
                     )?;
                 }
-            } else if let Some(trans) = trans_imports
-                && !owners.visible_in(dep_kn, trans)
-            {
+            } else if !owners.visible_in(dep_kn, trans_imports) {
                 let dname = input.name_text(kn).to_string();
                 let dep_name = input.name_text(dep_kn).to_string();
                 return Err(format!("while replaying declaration '{dname}':\nunknown constant '{dep_name}'"));
@@ -5133,7 +5135,7 @@ fn feed_module_flat(
         let res: Result<(), String> = (|| match &c.kind {
             ModKind::Axiom => {
                 if already_declared {
-                    if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t))) {
+                    if !in_view && (is_fresh || !owners.visible_in(kn, trans_imports)) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -5152,7 +5154,7 @@ fn feed_module_flat(
             }
             ModKind::Def { value, hints, .. } => {
                 if already_declared {
-                    if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t))) {
+                    if !in_view && (is_fresh || !owners.visible_in(kn, trans_imports)) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -5186,15 +5188,11 @@ fn feed_module_flat(
                     if let Some(t) = t0 {
                         timings.translate += t.elapsed();
                     }
-                    let visible_clash = trans_imports.is_some_and(|t| owners.visible_in(kn, t));
-                    let matching_thm = if let Some(trans) = trans_imports {
-                        if visible_clash {
-                            owners.all_visible_match_thm(kn, trans, &k_all)
-                        } else {
-                            owners.all_entries_match_thm(kn, &k_all)
-                        }
+                    let visible_clash = (in_view || !is_fresh) && owners.visible_in(kn, trans_imports);
+                    let matching_thm = if visible_clash {
+                        owners.all_visible_match_thm(kn, trans_imports, &k_all)
                     } else {
-                        false
+                        owners.all_entries_match_thm(kn, &k_all)
                     };
                     let vis = input.visible_constant(kn);
                     if matching_thm
@@ -5236,13 +5234,9 @@ fn feed_module_flat(
                     if let Some(t) = t0 {
                         timings.translate += t.elapsed();
                     }
-                    let visible_clash = trans_imports.is_some_and(|t| owners.visible_in(kn, t));
-                    let matching_thm = if let Some(trans) = trans_imports {
-                        if visible_clash {
-                            owners.all_visible_match_thm(kn, trans, &k_all)
-                        } else {
-                            owners.all_entries_match_thm(kn, &k_all)
-                        }
+                    let visible_clash = (in_view || !is_fresh) && owners.visible_in(kn, trans_imports);
+                    let matching_thm = if visible_clash {
+                        owners.all_visible_match_thm(kn, trans_imports, &k_all)
                     } else {
                         owners.all_entries_match_thm(kn, &k_all)
                     };
@@ -5283,7 +5277,7 @@ fn feed_module_flat(
             }
             ModKind::Opaque { value, .. } => {
                 if already_declared {
-                    if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(kn, t))) {
+                    if !in_view && (is_fresh || !owners.visible_in(kn, trans_imports)) {
                         return Err(FALLBACK_SENTINEL.into());
                     }
                     return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, kn));
@@ -5311,7 +5305,7 @@ fn feed_module_flat(
                 for &an in all {
                     let akn = tr.name(an);
                     if input.declared(akn) {
-                        if !in_view && (is_fresh || !trans_imports.is_some_and(|t| owners.visible_in(akn, t))) {
+                        if !in_view && (is_fresh || !owners.visible_in(akn, trans_imports)) {
                             return Err(FALLBACK_SENTINEL.into());
                         }
                         return Err(conflict_err(input, owners, trans_imports, mod_headers, mod_idx, akn));
@@ -5364,9 +5358,7 @@ fn feed_module_flat(
                                     timings,
                                 )?;
                             }
-                        } else if let Some(trans) = trans_imports
-                            && !owners.visible_in(dep_kn, trans)
-                        {
+                        } else if !owners.visible_in(dep_kn, trans_imports) {
                             return Err(format!("unknown constant '{}'", input.name_text(dep_kn)));
                         }
                     }
@@ -5396,9 +5388,7 @@ fn feed_module_flat(
                                         timings,
                                     )?;
                                 }
-                            } else if let Some(trans) = trans_imports
-                                && !owners.visible_in(dep_kn, trans)
-                            {
+                            } else if !owners.visible_in(dep_kn, trans_imports) {
                                 return Err(format!("unknown constant '{}'", input.name_text(dep_kn)));
                             }
                         }
@@ -5876,7 +5866,7 @@ fn replay_views_stream<R: Read>(
         }
         active_mods += 1;
 
-        compute_pipe_used_consts(&mut pm, &k_names, &owners, Some(&trans_imports[idx]));
+        compute_pipe_used_consts(&mut pm, &k_names, &owners, &trans_imports[idx]);
         if let Some(t) = t_r {
             timings.read_and_deps += t.elapsed();
         }
@@ -5943,7 +5933,7 @@ fn replay_views_stream<R: Read>(
             &mut input,
             &mut post,
             &mut owners,
-            Some(&trans_imports[idx]),
+            &trans_imports[idx],
             &mut quot_declared,
             str_of_list,
             char_of_nat,
@@ -6620,17 +6610,14 @@ fn replay_flat_stream<R: Read>(
     let n_mods = header.mods.len();
     let total_imports = header.mods.iter().filter(|m| !m.is_target).count();
 
-    let mut mod_trans_imports: Vec<ModBitSet> = Vec::new();
-    if !req.fresh || allowed_axioms_opt.is_some() {
-        mod_trans_imports = vec![ModBitSet::new(n_mods); n_mods];
-        for (idx, m) in header.mods.iter().enumerate() {
-            let mut trans = ModBitSet::new(n_mods);
-            for &(j, _) in &m.imports {
-                trans.insert(j);
-                trans.union_with(&mod_trans_imports[j as usize]);
-            }
-            mod_trans_imports[idx] = trans;
+    let mut mod_trans_imports = vec![ModBitSet::new(n_mods); n_mods];
+    for (idx, m) in header.mods.iter().enumerate() {
+        let mut trans = ModBitSet::new(n_mods);
+        for &(j, _) in &m.imports {
+            trans.insert(j);
+            trans.union_with(&mod_trans_imports[j as usize]);
         }
+        mod_trans_imports[idx] = trans;
     }
 
     let mut input = Input::new(k_threads);
@@ -6666,7 +6653,6 @@ fn replay_flat_stream<R: Read>(
     for idx in 0..n_mods {
         let m = &header.mods[idx];
         let allow_omit = !req.fresh && req.skip_import_thm_proofs && !m.is_target;
-        let trans_ref = if req.fresh { None } else { Some(&mod_trans_imports[idx]) };
         let t_r = emit_timing.then(Instant::now);
         let mut pm = match reader.next_module(&mut input, &mut k_names, &mut k_levels, idx as u32, allow_omit)? {
             StreamEvent::Module(pm) => pm,
@@ -6694,7 +6680,7 @@ fn replay_flat_stream<R: Read>(
                 continue;
             }
         }
-        compute_pipe_used_consts(&mut pm, &k_names, &owners, trans_ref);
+        compute_pipe_used_consts(&mut pm, &k_names, &owners, &mod_trans_imports[idx]);
         if let Some(t) = t_r {
             timings.read_and_deps += t.elapsed();
         }
@@ -6720,7 +6706,7 @@ fn replay_flat_stream<R: Read>(
             &mut input,
             &mut post,
             &mut owners,
-            trans_ref,
+            &mod_trans_imports[idx],
             &mut quot_declared,
             str_of_list,
             char_of_nat,
