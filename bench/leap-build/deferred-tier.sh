@@ -574,6 +574,31 @@ for i in 1 2 3 4 5 6; do
   gap "gap-edits$i"
 done
 
+# 3'. A project of many modules over the downloaded package alone, whose home cache has become read-only: builds after edits of its root file take
+# the dependencies' image from there, fetch nothing and build no downloaded module.
+consumer home
+rm -f .lake/leap/completion-pending
+stop
+mkdir Own
+printf '\nlean_lib Own\n' >> lakefile.lean
+for i in $(seq 16); do
+  printf 'import Dep\n\ntheorem Own.val%s : Dep.val = 41 := rfl\n' "$i" > "Own/M$i.lean"
+  printf 'import Own.M%s\n' "$i"
+done > Own.lean
+before=$(partial)
+leap build Own > "$work/home.log" 2>&1 || { cat "$work/home.log" >&2; fail "home: the first build failed with the server down"; }
+settle
+gap home
+for i in 1 2 3; do
+  printf '\ntheorem Own.again%s : Dep.val = 41 := rfl\n' "$i" >> Own.lean
+  chmod -R a-w "$HOME/.cache/leap"
+  leap build Own > "$work/home$i.log" 2>&1 && ok=1 || ok=
+  settle
+  chmod -R u+w "$HOME/.cache/leap"
+  [ -n "$ok" ] || { cat "$work/home$i.log" >&2; fail "home: build $i with a read-only home cache failed with the server down"; }
+  gap "home$i"
+done
+
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
 # is built either.

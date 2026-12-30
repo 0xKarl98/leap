@@ -3111,14 +3111,13 @@ fn find_base_kernel_image(
                     consider(&mut best, dir.join("kernel.image"), secs, Some(lease));
                 }
             }
-            if layer_len == layers.toolchain {
-                for bundled_root in super::cache::bundled_snapshot_roots() {
-                    let tc_dir = bundled_root.join(&layer_key);
-                    if super::cache::snapshot_complete(&tc_dir, &layer_key)
-                        && let Some(secs) = read_kernel_sections(&tc_dir, placed, layer_len)
-                    {
-                        consider(&mut best, tc_dir.join("kernel.image"), secs, None);
-                    }
+            // Also in the read-only home cache of a run that caches apart from it.
+            for bundled_root in super::cache::bundled_snapshot_roots() {
+                let dir = bundled_root.join(&layer_key);
+                if super::cache::snapshot_complete(&dir, &layer_key)
+                    && let Some(secs) = read_kernel_sections(&dir, placed, layer_len)
+                {
+                    consider(&mut best, dir.join("kernel.image"), secs, None);
                 }
             }
         }
