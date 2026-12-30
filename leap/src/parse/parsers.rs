@@ -3256,6 +3256,7 @@ mod tests {
             let p = ps.g.add(P::Lean(u32::from(name == names[1]), name, Rc::new(info)));
             ps.g.lean_app_insert((LeanParser::Declaration(name, id), Vec::new()), Name::ANON, p);
             ps.decl_insert(name, id, Name::ANON, (true, p));
+            ps.g.info(p);
             ps.g.decl_insert(name, id, Name::ANON, p);
             (name, p)
         });
