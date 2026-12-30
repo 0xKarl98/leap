@@ -2181,25 +2181,6 @@ impl Programs {
             }
 
             let dirty_count = dirty_indices.len();
-            let reg_chunk_bytes = if dirty_count <= 2 && jobs > 1 {
-                256 * 1024
-            } else {
-                1_000_000
-            };
-            let max_reg_cgus = if dirty_count == 1 {
-                jobs.min(8)
-            } else if dirty_count < jobs {
-                (jobs / dirty_count).clamp(2, jobs.min(8))
-            } else {
-                jobs.min(8)
-            };
-            let base_split_cfg = lean_native::exe::CguSplitConfig {
-                max_reg_cgus,
-                reg_chunk_bytes,
-                split_cold: true,
-                min_cold_bytes: 16 * 1024,
-                cold_chunk_bytes: 4 * 1024 * 1024,
-            };
 
             struct CguWorkItem {
                 pos: usize,
@@ -2501,13 +2482,9 @@ impl Programs {
                                         Some(LlvmOutcome::Failed(format!("{}: {e}", parent.display())));
                                 } else {
                                     let prev_ll_hash = t.prev_meta.as_ref().and_then(|m| m.ll_hash);
-                                    let mut split_cfg = base_split_cfg;
-                                    if matches!(
+                                    let split_cfg = lean_native::exe::CguSplitConfig::for_opt_level(
                                         t.flags.opt_level.as_deref(),
-                                        Some("-Os") | Some("-Oz")
-                                    ) {
-                                        split_cfg.split_cold = false;
-                                    }
+                                    );
                                     match llvm::emit_module_from_artifact(
                                         &t.art_path,
                                         &t.art_hash,

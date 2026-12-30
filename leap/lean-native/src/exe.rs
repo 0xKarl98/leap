@@ -321,6 +321,19 @@ impl CguSplitConfig {
             cold_chunk_bytes: usize::MAX,
         }
     }
+
+    /// Deterministic CGU partition determined solely by the module's optimization level
+    /// (independent of job count or how many modules are dirty).
+    pub fn for_opt_level(opt_level: Option<&str>) -> Self {
+        let want_size_opt = matches!(opt_level, Some("-Os") | Some("-Oz"));
+        Self {
+            max_reg_cgus: 8,
+            reg_chunk_bytes: 256 * 1024,
+            split_cold: !want_size_opt,
+            min_cold_bytes: 16 * 1024,
+            cold_chunk_bytes: 4 * 1024 * 1024,
+        }
+    }
 }
 
 /// One LLVM codegen unit emitted for a Lean module.
@@ -2540,7 +2553,10 @@ pub fn emit_exe_module_cgus(
             }
         }
 
-        if nparams == 0 {
+        // Straight-line 0-param closed-term initializers (no branches or switches) only construct
+        // static values and go to the cold `-O0` CGU; 0-param initializers with control flow
+        // (e.g. a loop or match inlined into a top-level constant) stay in regular `-O3` CGUs.
+        if is_straight_line_closed_init(nparams, &fn_ir) {
             cold_fns.push(ModFn {
                 syms_bare,
                 decls,
@@ -2552,7 +2568,7 @@ pub fn emit_exe_module_cgus(
             reg_fns.push(ModFn {
                 syms_bare,
                 decls,
-                is_local_linkage: false,
+                is_local_linkage: nparams == 0,
                 def_ir: fn_ir,
             });
             if let Some(w) = non_exact_wrapper {
@@ -3503,37 +3519,27 @@ pub fn emit_exe_module_cgus(
             }
         }
 
-        let partition_lpt = |items: &[ModFn], k: usize| -> Vec<Vec<usize>> {
-            let mut order: Vec<usize> = (0..items.len()).collect();
-            order.sort_by(|&a, &b| items[b].def_ir.len().cmp(&items[a].def_ir.len()));
-            let mut bins: Vec<Vec<usize>> = vec![Vec::new(); k];
-            let mut sizes: Vec<usize> = vec![0; k];
-            for idx in order {
-                let bi = (0..k).min_by_key(|&i| sizes[i]).unwrap_or(0);
-                sizes[bi] += items[idx].def_ir.len();
-                bins[bi].push(idx);
-            }
-            // Restore deterministic declaration order inside each bin.
-            for b in &mut bins {
-                b.sort_unstable();
-            }
-            bins.into_iter().filter(|b| !b.is_empty()).collect()
+        // Cut declaration order into contiguous byte-balanced chunks so each function stays
+        // alongside its adjacent `_lam`, `_spec`, `match`, wrapper, and borrow-worker helpers.
+        let partition_contiguous = |items: &[ModFn], k: usize| -> Vec<Vec<usize>> {
+            let lens: Vec<usize> = items.iter().map(|f| f.def_ir.len()).collect();
+            partition_contiguous_lengths(&lens, k)
         };
 
         // Build `(is_cold, fn_refs)` list for each CGU, placing cold CGUs first so CGU 0 holds
         // module globals at `-O0` whenever `use_cold` is enabled.
         let mut cgu_specs: Vec<(bool, Vec<&ModFn>)> = Vec::with_capacity(n_cold + n_reg);
         if use_cold {
-            for bin in partition_lpt(&cold_fns, n_cold) {
+            for bin in partition_contiguous(&cold_fns, n_cold) {
                 cgu_specs.push((true, bin.into_iter().map(|i| &cold_fns[i]).collect()));
             }
             if !reg_fns.is_empty() {
-                for bin in partition_lpt(&reg_fns, n_reg) {
+                for bin in partition_contiguous(&reg_fns, n_reg) {
                     cgu_specs.push((false, bin.into_iter().map(|i| &reg_fns[i]).collect()));
                 }
             }
         } else {
-            let mut all_reg: Vec<Vec<&ModFn>> = partition_lpt(&reg_fns, n_reg)
+            let mut all_reg: Vec<Vec<&ModFn>> = partition_contiguous(&reg_fns, n_reg)
                 .into_iter()
                 .map(|bin| bin.into_iter().map(|i| &reg_fns[i]).collect())
                 .collect();
@@ -4577,6 +4583,44 @@ done:
     s
 }
 
+fn is_straight_line_closed_init(nparams: usize, fn_ir: &str) -> bool {
+    nparams == 0 && !fn_ir.contains("\n  br ") && !fn_ir.contains("\n  switch ")
+}
+
+fn partition_contiguous_lengths(lengths: &[usize], k: usize) -> Vec<Vec<usize>> {
+    if k <= 1 || lengths.len() <= 1 {
+        return if lengths.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0..lengths.len()).collect()]
+        };
+    }
+    let total: usize = lengths.iter().copied().sum();
+    let min_chunk = total.div_ceil(k) / 2;
+    let mut bins: Vec<Vec<usize>> = Vec::with_capacity(k);
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_bytes: usize = 0;
+    let mut used_bytes: usize = 0;
+    for (idx, &len) in lengths.iter().enumerate() {
+        if !cur.is_empty() && bins.len() + 1 < k {
+            let rem_bins = k - bins.len();
+            let rem_bytes = total.saturating_sub(used_bytes);
+            let target = rem_bytes.div_ceil(rem_bins).max(min_chunk);
+            if cur_bytes + len / 2 >= target {
+                bins.push(std::mem::take(&mut cur));
+                cur_bytes = 0;
+            }
+        }
+        cur.push(idx);
+        cur_bytes += len;
+        used_bytes += len;
+    }
+    if !cur.is_empty() {
+        bins.push(cur);
+    }
+    bins
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5074,6 +5118,37 @@ mod tests {
         assert!(out.contains("str.abc.0"), "{out:?}");
         assert!(!out.contains("t_foo"), "defined locally: {out:?}");
         assert!(!out.contains("t_bar"), "inside c\"...\" literal: {out:?}");
+    }
+
+    #[test]
+    fn contiguous_partition_preserves_declaration_order_and_cold_init_filter() {
+        // Adjacent items (e.g. a function and its `_lam`/`_spec`/`match` helpers) stay contiguous.
+        let lens = [400, 120, 80, 900, 100, 50, 500, 200];
+        let bins = partition_contiguous_lengths(&lens, 3);
+        assert_eq!(bins.len(), 3, "{bins:?}");
+        let flat: Vec<usize> = bins.iter().flatten().copied().collect();
+        assert_eq!(flat, (0..lens.len()).collect::<Vec<_>>());
+        for b in &bins {
+            assert!(!b.is_empty());
+            for w in b.windows(2) {
+                assert_eq!(w[1], w[0] + 1, "bin must be contiguous: {b:?}");
+            }
+        }
+
+        // Only straight-line 0-param initializers go to cold `-O0`; control flow stays in `-O3`.
+        let straight = "define internal ptr @closed.0.init() {\n  %x = call ptr @lean_alloc_ctor(i32 0, i32 0, i32 0)\n  ret ptr %x\n}\n";
+        let looping = "define internal i64 @closed.1.init() {\n  br label %loop\nloop:\n  ret i64 0\n}\n";
+        let switching = "define internal i64 @closed.2.init() {\n  switch i32 %t, label %d [ i32 0, label %a ]\n}\n";
+        assert!(is_straight_line_closed_init(0, straight));
+        assert!(!is_straight_line_closed_init(1, straight));
+        assert!(!is_straight_line_closed_init(0, looping));
+        assert!(!is_straight_line_closed_init(0, switching));
+
+        // Split config depends solely on optimization level.
+        assert!(CguSplitConfig::for_opt_level(None).split_cold);
+        assert!(CguSplitConfig::for_opt_level(Some("-O3")).split_cold);
+        assert!(!CguSplitConfig::for_opt_level(Some("-Os")).split_cold);
+        assert!(!CguSplitConfig::for_opt_level(Some("-Oz")).split_cold);
     }
 }
 
