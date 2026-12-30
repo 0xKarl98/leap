@@ -13,7 +13,6 @@
 - `lean --setup` takes the imports and `isModule` of the setup file for parsing and elaborating too, as stock's `lean` does. Before, a file that names an import which the setup file leaves out ended with a panic.
 - `leap env lean FILE` and `leap lean FILE` no longer build modules of dependencies that the file doesn't import, when the leap cache doesn't have them. In Clean, which uses two packages that the cache lacks, a first file over parts of Mathlib takes 10.6 s instead of 21.4 s. `leap lean FILE` also runs no more jobs of libraries that the file doesn't import, such as those that a library `needs` (#1403).
 - `leap env lean --run` runs a script again when a module below its imports has got another build that its imports don't see the difference of, as after an edit of a proof in a file with the module system. Before, it said that the object file of an import does not exist, and another `leap build` didn't help. When the imports have to be built again, the error now says that and names `leap build` (#1312).
-- Modules that use `deriving` or commands inside `@[expose] public section` no longer emit unscoped auxiliary names such as `_proof_4` that collide when both modules are imported, as in cslib (#1551).
 - A command written in Lean can take a theorem or a `partial_fixpoint` definition back and declare its name again. Before, leap could still treat the new declaration as holding by `rfl` or as irreducible, and refuse valid code (#1482).
 - **leap loads a library's `plugins`,** as `lake build` does: linters, attributes and options of a plugin work in the library's modules, in `leap build`, in `leap lean FILE` and in the editor, and a changed plugin rebuilds the library. Until now leap ignored plugins. **A build that passed with leap can fail now, with the lint errors that `lake build` reports too**, for example in ArkLib. A plugin has to be a Lean library or module of the workspace (`Lib:shared`, `+Module:dynlib`); for any other, leap prints a warning and builds the library without it (#1260).
 - After an edit in the middle of a long file, the editor shows the edited theorem's result at once: after 0.04 s instead of 0.45 s in the median of edits in two Strata files of 7,000 and 9,800 lines. Before, leap first cleared away the results of everything below it (#1123).
@@ -25,8 +24,13 @@
 - With a git rule that rewrites the URLs of dependencies (`url.<base>.insteadOf`), leap no longer sets the same URLs again and resolves the workspace anew in every command. In a project with one dependency, a `leap build` with nothing to do started 11 git processes and now starts 1 (#1519).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).
+
+## 4.37-0.19, 4.36-0.19
+
 - **`IO.getRandomBytes` returns random bytes.** In all releases until now, it returned the same bytes in every call and every run where leap itself runs the code. **If you made keys, tokens or other secrets with `lean --run`, a script of the lakefile, `#eval` or a program that got a launcher (before 0.16, any program) under leap, replace them:** see [#1552](https://github.com/zksecurity/leap/issues/1552). Programs that leap compiles to native code were fine. `IO.rand` starts from a new seed in each run of a program, and still repeats where leap elaborates a file.
 - `IO.monoNanosNow` and `IO.monoMsNow` read the system's clock where leap runs the code, instead of counting from their first call, and `IO.getTID` returns the thread's id instead of 0 (#1552).
+- Modules that use `deriving` or commands inside `@[expose] public section` no longer emit unscoped auxiliary names such as `_proof_4` that collide when both modules are imported, as in cslib (#1551).
+- A goal about a variable that is declared again as a `let` finds the instances of the value it has there, as in stock Lean (#1534).
 
 ## 4.37-0.18, 4.36-0.18
 
