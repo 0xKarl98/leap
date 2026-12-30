@@ -703,7 +703,7 @@ impl<C: Core> Elab<C> {
     /// `Nat.succ (x + (k-1))`, a numeral `n` as `Nat.succ (n-1)` (`litToCtor`), otherwise after `whnf`, where an error
     /// means none.
     pub(in crate::elab) fn ctor_args(&mut self, e: Expr) -> R<Option<(Name, Vec<Expr>)>> {
-        if let Some((base, k)) = self.is_offset(e)? && k != BigUint::ZERO {
+        if let Some((base, k)) = self.m.is_nat_offset(e)? && k != BigUint::ZERO {
             let k = k - 1u32;
             let arg = if k == BigUint::ZERO { base } else { let kk = self.mk_nat_lit_of(k); self.m.mk_nat_add(base, kk) };
             return Ok(Some((self.m.k().nat_succ, vec![arg])));
@@ -760,34 +760,6 @@ impl<C: Core> Elab<C> {
             return Ok(self.mk_const_app("Fin.mk", &[], &[n, i, h]));
         }
         Ok(e)
-    }
-
-    /// Lean's `isOffset?`: `(s, k)` for `e` an offset `s + k` with `k > 0` syntactically (`Nat.succ`, `Nat.add`,
-    /// `+` at `Nat`).
-    fn is_offset(&mut self, e: Expr) -> R<Option<(Expr, BigUint)>> {
-        let (f, args) = self.m.st_ref().app_args(e);
-        let n = crate::or_none!(self.m.st_ref().const_name(f).map(|c| self.m.st_ref().names.display(c)));
-        let get_offset = |me: &mut Self, a: Expr| -> R<(Expr, BigUint)> { Ok(me.is_offset(a)?.unwrap_or((a, BigUint::ZERO))) };
-        Ok(match (n.as_str(), args.len()) {
-            ("Nat.succ", 1) => {
-                let (s, k) = get_offset(self, args[0])?;
-                Some((s, k + 1u32))
-            }
-            ("Nat.add", 2) | ("Add.add", 4) | ("HAdd.hAdd", 6) => {
-                let (a, b) = (args[args.len() - 2], args[args.len() - 1]);
-                if n != "Nat.add" {
-                    let nat = self.m.k().nat;
-                    let t = args[0];
-                    if self.m.st_ref().const_name(t) != Some(nat) {
-                        return Ok(None);
-                    }
-                }
-                let v = crate::or_none!(self.nat_value(b)?);
-                let (s, k) = get_offset(self, a)?;
-                Some((s, k + v))
-            }
-            _ => None,
-        })
     }
 }
 
