@@ -11220,7 +11220,7 @@ fn leanchecker_reads_stock_modules_and_refuses_damaged_ones() {
         fs::write(copy.join(name), &data).unwrap();
         for args in [&["Init.Data.Nat.Basic"][..], &["--fresh", "Init.Data.Nat.Basic"]] {
             let (accepted, text) = run(args);
-            assert!(accepted != refused && (accepted || text.contains("error: ")), "{:?} {args:?}: {text}", &data[..104]);
+            assert!(accepted != refused && (accepted || text.contains("error: ") && !text.contains("panic")), "{:?} {args:?}: {text}", &data[..104]);
         }
     }
 }
