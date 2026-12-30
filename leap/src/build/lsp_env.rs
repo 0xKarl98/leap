@@ -3914,9 +3914,9 @@ mod tests {
             def quiet : Parser := { fn := fun c s => if (c.extract s.pos c.endPos).contains '!' then s.mkError \"quiet\" else s }\n\
             @[combinator_formatter quiet] def quiet.formatter : PrettyPrinter.Formatter := pure ()\n\
             @[combinator_parenthesizer quiet] def quiet.parenthesizer : PrettyPrinter.Parenthesizer := pure ()\n\
-            @[command_parser] def ahead := leading_parser \"ahead\" >> quiet\n\
+            @[command_parser] def ahead := leading_parser \"#ahead\" >> quiet\n\
             @[command_elab ahead] def elabAhead : CommandElab := fun _ => logInfo \"quiet\"\n\
-            ahead\n";
+            #ahead\n";
         // The text above, the typed text and the text below.
         let documents = [
             (proof, "  dsimp only at h", "\n  exact ⟨h, trivial⟩\n"),
