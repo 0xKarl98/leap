@@ -966,9 +966,9 @@ fn build_with(
         let replay_notice = run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE));
         let mut prep = if is_ws_set && can_project && run_main.is_none() {
             packed_kernel_image(&set, &layout, &[], cache_source, true, &mut m.root_kernels.sources, &mut artifacts, &mut bound_program_extra)
-                .unwrap_or_else(|| start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &[], cache_source, false, &mut m.root_kernels.sources, &mut bound_program_extra, None))
+                .unwrap_or_else(|| start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &[], cache_source, false, false, &mut m.root_kernels.sources, &mut bound_program_extra, None))
         } else {
-            start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &program_extra, cache_source, can_project, &mut m.root_kernels.sources, &mut bound_program_extra, replay_notice)
+            start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &program_extra, cache_source, can_project, *exact_image, &mut m.root_kernels.sources, &mut bound_program_extra, replay_notice)
         };
         if let KernelImagePrep::Projected(_, replay, _) = &mut prep { projected_replay = std::mem::take(replay); }
         let start_early = expect_kernel_work && ((lanes.is_none() && prep.is_cached())
@@ -4049,6 +4049,7 @@ fn start_prepare_dependencies(
     program_extra: &[(super::deps::Module, bool)],
     source: &Path,
     allow_project: bool,
+    only_whole: bool,
     sources: &mut crate::kernel::worker::KernelSources,
     bound_extra: &mut Vec<(usize, crate::artifact::Hash)>,
     replay_notice: Option<std::path::PathBuf>,
@@ -4076,6 +4077,10 @@ fn start_prepare_dependencies(
         && let Some(projected) = packed_kernel_image(set, layout, program_extra, source, false, sources, artifacts, bound_extra)
     {
         return projected;
+    }
+    if only_whole {
+        let from = find_base_kernel_image(set, source, &placed).map_or(0, |(_, sections, _)| sections.len());
+        if !super::par::all_indexed(placed.len() - from, |k| crate::kernel::worker::in_file(&placed[from + k])) { std::process::exit(0); }
     }
     let replay_count = set.modules.len().saturating_sub(set.layers.map_or(0, |l| l.toolchain));
     let sections = artifacts.bootstrap_sections(&placed, modules);

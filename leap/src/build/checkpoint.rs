@@ -6196,7 +6196,7 @@ fn base_identity(n: usize, deps: usize, set_hashes: Option<&[crate::artifact::Ha
 }
 
 /// Minimum number of cached workspace modules before caching a workspace-prefix kernel image.
-const MIN_WS_KERNEL_IMAGE_MODULES: usize = 16;
+pub(crate) const MIN_WS_KERNEL_IMAGE_MODULES: usize = 16;
 
 /// The key of the workspace kernel image over the base whose kernel sections are `dep_sections` and whose artifacts'
 /// identity is `base_artifacts`, of the workspace modules `prefix` (slot, name, artifact).

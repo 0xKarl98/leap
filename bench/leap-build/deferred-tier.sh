@@ -526,6 +526,23 @@ User.lean: Few.own : Dep.val = 41"
 gap_editor gap-own-editor-again User.lean "User.lean: Few.own : Dep.val = 41"
 leap build User > "$work/gap-own.log" 2>&1 || { cat "$work/gap-own.log" >&2; fail "gap: the build with a module of the workspace's own failed"; }
 gap gap-own
+# A project of as many modules as an image of these needs gets the image of its dependencies' own set, once, apart from the builds, which are over
+# another set's until then; it downloads nothing for it.
+settle
+mkdir Own
+printf '\nlean_lib Own\n' >> lakefile.lean
+for i in $(seq 16); do
+  printf 'import Dep2\n\ntheorem Own.val%s : Dep.val = 41 := rfl\n' "$i" > "Own/M$i.lean"
+  printf 'import Own.M%s\n' "$i"
+done > Own.lean
+n=$(images)
+for i in 1 2 3; do
+  printf '\ntheorem Own.again%s : Dep.val = 41 := rfl\n' "$i" >> Own.lean
+  leap build Own > "$work/gap-large$i.log" 2>&1 || { cat "$work/gap-large$i.log" >&2; fail "gap: build $i of a project of many modules failed with the server down"; }
+  settle
+  gap "gap-large$i"
+done
+[ "$(images)" = $((n + 1)) ] || { cat "$work/gap-large"?.log .lake/leap/ready.log >&2; fail "gap: $(images) images after the builds of a project of many modules, not $((n + 1))"; }
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
