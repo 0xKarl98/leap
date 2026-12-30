@@ -1072,11 +1072,12 @@ fn read_runs(runs: &mut Read<'_>, n: usize, mut row: impl FnMut(u32)) -> Result<
     Ok(())
 }
 
-/// The most bytes a table of a registry has here: runs tell many rows in few bytes, and a reader makes room for a table's rows at once.
+/// The most bytes that a registry's owner table has here, and that a module of it has: runs tell many rows in few bytes, and a reader makes room
+/// for all of them at once.
 const TABLE: usize = 256 << 20;
 
 /// The kernel image's registry `registry` (`kernel/src/artifact/io/bootstrap.rs`) by its columns, little-endian: each
-/// column's length (`u64`), then the columns. None when it has another form, or a table past [`TABLE`].
+/// column's length (`u64`), then the columns. None when it has another form, or a part past [`TABLE`].
 pub(crate) fn encode_registry(registry: &[u8]) -> Option<Vec<u8>> {
     let mut columns: [Vec<u8>; ROWS] = std::array::from_fn(|_| Vec::new());
     let count = |at: usize| u32_at(registry, at).map(|n| n as usize);
@@ -1097,8 +1098,9 @@ pub(crate) fn encode_registry(registry: &[u8]) -> Option<Vec<u8>> {
         let mut table = |width: usize| -> Option<&[u8]> {
             let n = count(at)?;
             put(&mut columns[Rows::Count as usize], n as u64);
-            let rows = registry.get(at + 4..)?.get(..n.checked_mul(width).filter(|&n| n <= TABLE)?)?;
+            let rows = registry.get(at + 4..)?.get(..n.checked_mul(width)?)?;
             at += 4 + rows.len();
+            if at - from > TABLE { return None; }
             Some(rows)
         };
         let (names, levels, terms, declarations) = (table(4)?, table(5)?, table(4)?, table(DECLARATION)?);
@@ -1164,7 +1166,7 @@ pub(crate) fn decode_registry(columns: &[u8], size: usize, mut out: impl FnMut(&
             let n = columns[Rows::Count as usize].small()?;
             buf.extend_from_slice(&n.to_le_bytes());
             let at = buf.len();
-            buf.resize((n as usize).checked_mul(width).filter(|&n| n <= TABLE).and_then(|n| n.checked_add(at)).filter(|&n| n <= left).ok_or_else(past)?, 0);
+            buf.resize((n as usize).checked_mul(width).and_then(|n| n.checked_add(at)).filter(|&n| n <= left.min(TABLE)).ok_or_else(past)?, 0);
             Ok((n as usize, at))
         };
         let (n, at) = table(&mut columns, &mut buf, 4)?;
