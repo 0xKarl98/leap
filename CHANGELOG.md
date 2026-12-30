@@ -15,7 +15,7 @@
 - Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
-- A hover or "go to definition" on a constant reads the documentation and position from its own module only. Before, the first one in a file with a `module` header, and in some without, read those of every module that the file imports.
+- The first hover in a file is faster: in a file with a `module` header that imports Mathlib, 0.02 s instead of 0.24 s, and right after `leap cache get` 0.1 s instead of 26 s. Before, the first hover or "go to definition" there, and in some files without the header, read the documentation or positions of every module that the file imports, and downloaded what was missing for it.
 
 ## 4.37-0.18, 4.36-0.18
 
