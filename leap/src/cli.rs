@@ -5159,7 +5159,7 @@ impl Workspace {
                             let _ = write_atomic(&diag_plan_path, json);
                         }
                         if let Some(mut pipe) = stdin.take() {
-                            // What Lake builds for a library can use what the library needs, which leap builds after the plan.
+                            // What Lake builds or checks for a library can use what the library needs, which leap builds after the plan.
                             let builds_natives = !cfg.olean_only && !plan.natives.is_empty() && plan.needs.is_empty();
                             let (avail_natives, verified_natives) = if builds_natives {
                                 if cfg.reconfigure {
@@ -5221,6 +5221,7 @@ impl Workspace {
                             }
                             if !again
                                 && let (Some(stock_list), Some(stock_out)) = (&stock_list_opt, &stock_out_opt)
+                                && plan.needs.is_empty()
                                 && self.has_lake_build(plan)
                             {
                                 let all_mods: Vec<&crate::build::plan::Module> = plan.modules.iter().collect();
