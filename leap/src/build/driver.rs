@@ -4127,22 +4127,6 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
     }).map(|image| (image, Vec::new(), Vec::new()))
 }
 
-/// The kernel with an image of the dependencies alone, in place of the projected one, whose other modules take names that a session needs.
-pub(super) fn leave_projection(cx: &mut Cx) {
-    let kernel = cx.e.m.kernel.as_mut().expect("the kernel");
-    let sources = &mut cx.e.m.root_kernels.sources;
-    sources.image_slots = None;
-    sources.registered.clear();
-    sources.imported.clear();
-    cx.e.m.kernel_replayed.clear();
-    let modules = cx.e.m.modules.as_ref().expect("the dependencies' modules");
-    let (path, sections) = cx.recovery_image.rebuild(&cx.artifacts, modules, kernel, None);
-    let hidden = sources.image_hidden(cx.artifacts.unexposed_defs(), &sections);
-    kernel.load_bootstrap_image(&path, sections.clone(), hidden)
-        .unwrap_or_else(|e| output::fatal("load the dependencies' kernel image", std::io::Error::other(e)));
-    sources.image = Some((path, sections));
-}
-
 /// The dependencies' kernel image in the build cache and the kernel sections it replays.
 pub(super) struct DependencyImage {
     pub(super) lease: super::cache::Lease,
