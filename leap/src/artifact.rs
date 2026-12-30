@@ -1080,6 +1080,14 @@ impl Artifact {
         Ok((self.map, range))
     }
 
+    /// [`Artifact::into_section`] of the bytes of `section` the file has, as [`Artifact::section_prefix`] gives them.
+    pub fn into_section_prefix(self, section: Section) -> Result<(memmap2::Mmap, std::ops::Range<usize>), String> {
+        let e = self.entry(section)?;
+        let end = (e.offset + e.len).min(self.map.len());
+        let range = e.offset.min(end)..end;
+        Ok((self.map, range))
+    }
+
     /// The bytes of `section` without requesting the whole section into page cache (for sparse header/index reads).
     pub fn section_lazy(&self, section: Section) -> Result<&[u8], String> {
         let e = self.readable_entry(section)?;

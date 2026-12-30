@@ -103,8 +103,7 @@ impl ImportRows {
         let layout = ConstSection::of_artifact(&artifact)?.layout();
         let rows = Rows::decode(artifact.section_lazy(Section::Rows)?, layout.const_count()).map_err(|e| format!("{}: {e}", artifact.path.display()))?;
         let kernel = artifact.place(Section::Kernel)?.2;
-        let (map, constants) = artifact.into_section(Section::Constants)?;
-        let constants = constants.start..constants.end.min(map.len());
+        let (map, constants) = artifact.into_section_prefix(Section::Constants)?;
         Ok(Self { map, constants, layout, rows, module: module.to_owned(), kernel })
     }
 
