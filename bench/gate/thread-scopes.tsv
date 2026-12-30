@@ -15,6 +15,7 @@ leap/src/build/leanchecker_stream.rs	child_discover_topo	1	runs inside a spawned
 leap/src/build/leanchecker_stream.rs	run_decode_child	1	runs inside a spawned leanchecker/check child process; never forks
 leap/src/build/leanchecker_stream.rs	run_decode_child_cone	3	runs inside a spawned leanchecker/check child process; never forks
 leap/src/build/leanchecker_stream.rs	run_isolated_check_sharded	1	leap check/leanchecker subcommand spawning child processes via exec; never forks
+leap/src/cli.rs	long_phase	1	outer CLI progress timer in leap build (spawns build-worker via Command); never forks
 leap/src/cli/executable.rs	try_direct_llvm_program	3	post-build executable linking after Lean module builds finish; never precedes fork()
 leap/src/cli/executable.rs	try_direct_program	1	post-build executable linking after Lean module builds finish; never precedes fork()
 leap/src/cli/executable/llvm.rs	load_base_world	2	post-build direct LLVM executable compilation after Lean module builds finish; never precedes fork()
