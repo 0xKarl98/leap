@@ -77,7 +77,6 @@ struct PipeShared {
     abi_sha256: String,
     jobs: usize,
     active_elab_lanes: AtomicUsize,
-    dirty_enqueued: AtomicUsize,
     cancelled: AtomicBool,
     world: RwLock<Option<ExeWorld>>,
     compile_inputs: Vec<Mutex<Option<ReadyCompileInput>>>,
@@ -207,7 +206,6 @@ impl DirectLlvmPipeline {
             abi_sha256: programs.abi_sha256.clone(),
             jobs,
             active_elab_lanes: AtomicUsize::new(jobs),
-            dirty_enqueued: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             world: RwLock::new(None),
             compile_inputs: (0..n).map(|_| Mutex::new(None)).collect(),
@@ -629,7 +627,6 @@ fn run_coordinator(
                 let uses_lean = mod_uses_lean[cand].unwrap_or(false);
 
                 let art_sz = std::fs::metadata(&arr.path).map_or(0, |m| m.len());
-                shared.dirty_enqueued.fetch_add(1, Ordering::Relaxed);
                 *shared.compile_inputs[cand].lock().unwrap() = Some(ReadyCompileInput {
                     art_hash: arr.hash,
                     art_path: arr.path,
@@ -822,21 +819,8 @@ fn run_worker(shared: Arc<PipeShared>) {
                 if let Some((art_hash, art_path, direct, closure, uses_lean, o_inputs_hash, prev_ll_hash)) =
                     input_opt
                 {
-                    let want_size_opt =
-                        matches!(t.flags.opt_level.as_deref(), Some("-Os") | Some("-Oz"));
-                    let split_cfg = CguSplitConfig {
-                        max_reg_cgus: shared.jobs.min(8),
-                        reg_chunk_bytes: if shared.dirty_enqueued.load(Ordering::Relaxed) <= 2
-                            && shared.jobs > 1
-                        {
-                            256 * 1024
-                        } else {
-                            1_000_000
-                        },
-                        split_cold: !want_size_opt,
-                        min_cold_bytes: 16 * 1024,
-                        cold_chunk_bytes: 4 * 1024 * 1024,
-                    };
+                    let split_cfg =
+                        CguSplitConfig::for_opt_level(t.flags.opt_level.as_deref());
                     let emit_res = {
                         let guard = shared.world.read().unwrap();
                         guard.as_ref().map(|w| {
