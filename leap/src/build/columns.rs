@@ -1,5 +1,5 @@
 //! Artifacts as a pack carries them: the files of a group ([`encode`]), split into columns of like values, which zstd
-//! compresses better and reads faster than the files: the import manifests as references to the imports of the group's files
+//! compresses better and reads faster than the files: the imports with their artifacts as references to those of the group's files
 //! before, the expression nodes of the Constants sections and the objects of the compacted regions field by field, with what
 //! they refer to as [`References`], and everything else as it is. [`decode`] gives the same files
 //! again, byte for byte, which a packer checks ([`encode`]).
@@ -16,9 +16,9 @@ enum Column {
     Layout,
     /// Bytes as they are.
     Plain,
-    /// Import manifests: each import first seen in the group, as it lies in its file.
+    /// Imports with their artifacts: each first seen in the group, as it lies in its file.
     Import,
-    /// Import manifests: runs of imports, each run where it begins among the group's and how long it is.
+    /// Runs of these imports, each run where it begins among the group's and how long it is.
     ImportRun,
     /// Names in a Constants section: how each one's prefix is told, with whether its last part is a number, the next
     /// symbol or an earlier one ([`NAME_NUMBER`], [`NAME_NEXT`]).
@@ -329,8 +329,8 @@ struct Range {
 /// Where the coded ranges of the artifact (or its prefix) `file` lie: none in a file of another form.
 fn ranges(file: &[u8]) -> Vec<Range> {
     let mut out = Vec::new();
-    let _ = (|| -> Option<()> {
-        if file.get(..8)? != crate_magic() { return None; }
+    if !file.starts_with(crate_magic()) { return out; }
+    let read = (|| -> Option<()> {
         let header = u32_at(file, 12)? as usize;
         let (imports, end) = import_list(file, header)?;
         out.push(Range { coder: IMPORTS, at: imports, len: end - imports, pairs: 0 });
@@ -352,6 +352,7 @@ fn ranges(file: &[u8]) -> Vec<Range> {
         }
         Some(())
     })();
+    assert!(read.is_some(), "an artifact with a header of another layout");
     out.sort_by_key(|r| r.at);
     out.retain(|r| r.len > 0);
     let apart = out.first().is_none_or(|r| r.at >= 8) && out.windows(2).all(|w| w[0].at + w[0].len <= w[1].at);
@@ -361,15 +362,17 @@ fn ranges(file: &[u8]) -> Vec<Range> {
 
 fn crate_magic() -> &'static [u8] { b"leapmod\0" }
 
-/// Where the imports of an artifact's manifest begin and end in its header of `header` bytes.
+/// Where the direct imports with their artifacts (`crate::artifact::Imports`) begin and end in an artifact's header of `header` bytes.
 fn import_list(file: &[u8], header: usize) -> Option<(usize, usize)> {
     // The header: magic, version, length, Lean's version, the origin, the base's hash; the module's name; its direct
-    // imports, each a name and its visibility; then the manifest's count.
+    // imports, each a name and its visibility; then the hash of the import closure, whether a stand-in is in it, and how many
+    // direct imports have an artifact outside the toolchain.
     let string = |at: usize| Some((at + 4 + u32_at(file, at)? as usize).next_multiple_of(8));
     let mut at = string(MODULE_AT)?;
     let direct = u32_at(file, at)?;
     at += 4;
     for _ in 0..direct { at = string(at + 4)?; }
+    at += 32 + 4;
     let count = u32_at(file, at)?;
     let imports = at + 4;
     at = imports;
@@ -380,7 +383,7 @@ fn import_list(file: &[u8], header: usize) -> Option<(usize, usize)> {
 /// Where the module's name lies in an artifact's header.
 const MODULE_AT: usize = 0x58;
 
-/// Where the manifest's import at `at` ends: its hash, whether it is a stand-in, its name. Zeros follow it up to a
+/// Where the import at `at` ends: its hash, whether it is a stand-in, its name. Zeros follow it up to a
 /// multiple of 8 in its file.
 fn import_end(file: &[u8], at: usize) -> Option<usize> {
     let name = at + 36;
@@ -466,7 +469,7 @@ fn encode_imports<'a>(columns: &mut [Vec<u8>; COLUMNS], file: &'a [u8], range: s
     };
     let (mut at, mut from, mut n) = (range.start, 0, 0);
     while at < range.end {
-        let end = import_end(file, at).expect("a manifest's import");
+        let end = import_end(file, at).expect("an import");
         let import = &file[at..end];
         let next = seen.len() as u64;
         let id = *seen.entry(import).or_insert_with(|| {
@@ -847,7 +850,7 @@ fn decode_imports<'a>(columns: &mut [Read<'a>], end: usize, seen: &mut Vec<&'a [
             }
             out.extend_from_slice(seen.get(id).ok_or("an import before its first")?);
             out.resize(out.len().next_multiple_of(8), 0);
-            if out.len() > end { return Err("a run of imports past its manifest".into()); }
+            if out.len() > end { return Err("a run of imports past their list".into()); }
         }
     }
     Ok(())
@@ -1475,22 +1478,23 @@ pub(super) mod tests {
         out
     }
 
-    /// Artifacts of a chain of modules, each importing those before it, one of them cut in its nodes.
+    /// Artifacts of a chain of modules, each importing those before it and one of the toolchain, one of them cut in its nodes.
     fn files() -> Vec<Vec<u8>> {
-        use crate::artifact::{Header, Import, Origin, Section};
+        use crate::artifact::{DirectImport, Header, Import, Origin, Section};
         let dir = std::env::temp_dir().join(format!("leap-columns-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut dice = Dice(1);
-        let mut manifest = Vec::new();
+        let mut closure: Vec<Import> = Vec::new();
         let mut files = Vec::new();
         for i in 0..5 {
             let module = format!("M{}", "a".repeat(i));
             let (constants, entries) = (constants_section(&mut dice, 400), objects(&mut dice));
             let sections = [(Section::Constants, &constants[..]), (Section::Records, b"records"), (Section::Entries, &entries[..]), (Section::Ir, b"no region")];
-            let header = Header { module: module.clone(), origin: Origin::Built, base: [3; 32], direct: Vec::new() };
-            let hash = crate::artifact::store(&dir, &header, &manifest, &sections).unwrap();
+            let header = Header { module: module.clone(), origin: Origin::Built, base: [3; 32],
+                direct: closure.iter().map(|i| &i.module[..]).chain(["Init"]).map(|module| DirectImport { module: module.into(), public: true, all: false, meta: false }).collect() };
+            let hash = crate::kernel::recorded::store_for_test(&dir, &header, &closure, &sections).unwrap();
             files.push(std::fs::read(crate::artifact::path(&dir, &hash)).unwrap());
-            manifest.push(Import { module, hash, stand_in: i % 2 == 1 });
+            closure.push(Import { module, hash, stand_in: i % 2 == 1 });
         }
         let cut = files[4].len() - 333;
         files[4].truncate(cut);
@@ -1498,6 +1502,64 @@ pub(super) mod tests {
         files.push(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);
         files
+    }
+
+    /// What the artifacts of a set (`LEAP_COLUMNS_SET`, its directory) are in groups: how much each coder takes, sizes, times.
+    #[test]
+    #[ignore]
+    fn measure_a_set() {
+        use std::time::Instant;
+        let set = std::path::PathBuf::from(std::env::var("LEAP_COLUMNS_SET").unwrap());
+        let text = std::fs::read_to_string(set.join("modules.txt")).unwrap();
+        let files: Vec<Vec<u8>> = super::super::par::map(&text.lines().filter(|l| l.split_whitespace().count() == 2).collect::<Vec<_>>(), |line| {
+            let hash = crate::artifact::of_hex(line.split_whitespace().nth(1).unwrap()).unwrap();
+            let path = crate::artifact::path(&set.join("artifacts"), &hash);
+            let cut = super::super::partial::cut(&crate::artifact::Artifact::map(&path, &hash).unwrap()).unwrap();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes.truncate(cut);
+            bytes
+        });
+        let raw: usize = files.iter().map(Vec::len).sum();
+        let mut by = std::collections::BTreeMap::<u8, usize>::new();
+        for f in &files { let r = ranges(f); for r in &r { *by.entry(r.coder).or_default() += r.len; } *by.entry(PLAIN).or_default() += f.len() - r.iter().map(|r| r.len).sum::<usize>(); }
+        println!("{} files, {:.1} MB; MB by coder (plain, imports, names, nodes, objects, ascending): {:.1?}", files.len(), raw as f64 / 1e6, by.values().map(|n| *n as f64 / 1e6).collect::<Vec<_>>());
+        let mut groups: Vec<Vec<&[u8]>> = vec![vec![]];
+        let mut size = 0;
+        for f in files.iter().filter(|f| f.len() <= 32 << 20) {
+            if size + f.len() > 32 << 20 { groups.push(vec![]); size = 0; }
+            size += f.len();
+            groups.last_mut().unwrap().push(f);
+        }
+        let threads = super::super::par::threads();
+        let at = Instant::now();
+        let done: Vec<(Vec<u8>, f64, f64)> = super::super::par::map(&groups, |g| {
+            let t = Instant::now();
+            let encoded = encode(g);
+            let both = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            decode(&encoded, usize::MAX, |_| Ok(())).unwrap();
+            let decoding = t.elapsed().as_secs_f64();
+            (encoded, both - decoding, decoding)
+        });
+        println!("{} groups on {threads} threads in {:.1} s; thread seconds: encoding {:.1}, decoding {:.1}", groups.len(), at.elapsed().as_secs_f64(), done.iter().map(|d| d.1).sum::<f64>(), done.iter().map(|d| d.2).sum::<f64>());
+        let mut columns = [0usize; COLUMNS];
+        for (g, _, _) in &done { let n = u32_at(g, 0).unwrap() as usize; for (c, total) in columns.iter_mut().enumerate() { *total += u64_at(g, 4 + 8 * (n + c)).unwrap() as usize; } }
+        println!("MB by column: {:.1?}", columns.map(|n| n as f64 / 1e6));
+        let packed = |name: &str, parts: &mut dyn Iterator<Item = &[u8]>| {
+            use std::io::Write;
+            let t = Instant::now();
+            let mut e = zstd::stream::write::Encoder::new(Vec::new(), 19).unwrap();
+            e.long_distance_matching(true).unwrap(); e.window_log(23).unwrap(); e.multithread(threads as u32).unwrap();
+            let mut n = 0;
+            for p in parts { n += p.len(); e.write_all(p).unwrap(); }
+            let out = e.finish().unwrap();
+            let took = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            std::io::copy(&mut zstd::stream::read::Decoder::new(&out[..]).unwrap(), &mut std::io::sink()).unwrap();
+            println!("{name}: {:.1} MB, zstd {:.1} MB in {took:.1} s, back in {:.1} s", n as f64 / 1e6, out.len() as f64 / 1e6, t.elapsed().as_secs_f64());
+        };
+        packed("as they are", &mut files.iter().map(|f| &f[..]));
+        packed("by columns", &mut done.iter().map(|d| &d.0[..]));
     }
 
     /// A group decodes to its files ([`encode`] checks it), each coder taking its part, and is no larger than they need.
