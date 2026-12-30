@@ -182,6 +182,8 @@ const KEPT_RECORDED_EXTENSIONS: &[&str] = &["Lean.Elab.Term.termElabAttribute", 
 /// The interpreter's host: the elaborator it runs on behalf of.
 pub struct MetaHost<C: Core> {
     elab: lend::ElabSlot<C>,
+    /// Whether the running task works for no elaborator ([`FiberContext::free`]).
+    free_task: Option<u64>,
     /// Frontend output written directly to the process, such as the profiler's listening address.
     console_to_process: bool,
     /// Native names as Lean objects (persistent), and the native names of persistent Lean names by address.
@@ -500,6 +502,9 @@ type TaskMark = (super::TaskEntryMark, usize, Vec<usize>, Option<crate::meta::He
 struct FiberContext<C: Core> {
     hold: lend::Hold<C>,
     task: Option<Box<TaskContext<C>>>,
+    /// For a task created outside elaboration, the scope it went on in last: it goes on in whichever is open, unless it
+    /// opened one itself since, which `hold` names then.
+    free: Option<u64>,
 }
 
 /// What a Lean task's elaboration has of its own while another task runs, as a thread of its own has in stock: the
@@ -514,7 +519,8 @@ struct FiberContext<C: Core> {
 /// Lean names of the engine's variables are shared, while the bindings from Lean names to engine metavariables
 /// follow the task's synchronized contexts.
 struct TaskContext<C: Core> {
-    generation: u64,
+    /// The scope of the elaborator it is of, and that elaborator's declaration.
+    generation: (u64, u64),
     world: Option<C::Snap>,
     elaboration: TaskElaboration<C>,
     calls: TaskCalls<C>,
@@ -607,7 +613,7 @@ impl<C: Core> TaskContext<C> {
         let el = h.elab_ref();
         let held: Vec<Obj> = h.eval_envs.iter().map(|env| env.clone().into_obj()).collect();
         TaskContext {
-            generation: el.reset_generation,
+            generation: (h.elab.scope(), el.reset_generation),
             world: None,
             elaboration,
             calls: TaskCalls {
@@ -647,7 +653,7 @@ impl<C: Core> TaskContext<C> {
     /// Outside elaboration (the runtime's initializers) a task has no elaboration state.
     fn switch(rt: &mut Rt<MetaHost<C>>, theirs: Option<Box<Self>>, finished: bool, task: bool) -> Option<Box<Self>> {
         if !rt.host.has_elab() { return None; }
-        let generation = rt.elab().reset_generation;
+        let generation = (rt.host.elab.scope(), rt.elab().reset_generation);
         let mut next = match theirs {
             Some(c) if c.generation == generation => c,
             // A task of an earlier declaration resumes with its native calls in none of its world: its terms are gone.
@@ -781,23 +787,39 @@ impl<C: Core> Host for MetaHost<C> {
         if !rt.host.has_elab() { return Default::default(); }
         lean_rt::tasks::HostState(Some(Box::new(TaskContext::created(rt))))
     }
+    /// While a scope with an elaborator of its own is open, the elaborators around it have lent it their state: the tasks that
+    /// work for one of them wait for its end. A task created outside elaboration works for none and goes on in any scope,
+    /// unless it opened one itself. A queued task whose own scope has ended goes on in the open one.
+    fn task_place(_: &Rt<Self>, state: &lean_rt::tasks::HostState) -> lean_rt::tasks::Place {
+        use lean_rt::tasks::Place;
+        let Some(state) = &state.0 else { return Place::Anywhere };
+        let place = |scope: u64| if scope == lend::open_scope() { Place::Here } else { Place::Elsewhere };
+        if let Some(fiber) = state.downcast_ref::<FiberContext<C>>() {
+            return if fiber.free == Some(fiber.hold.scope()) { Place::Anywhere } else { place(fiber.hold.scope()) };
+        }
+        let (scope, _) = state.downcast_ref::<TaskContext<C>>().expect("the meta layer's task context").generation;
+        if lend::is_open(scope) { place(scope) } else { Place::Anywhere }
+    }
     /// Each task keeps what it holds of the layer and the elaborator (`lend::Hold`) and its own context
-    /// (`TaskContext`), and the stack limit counts from its own stack. A task that has not run holds what the running
-    /// one does, in the context it was created with.
+    /// (`TaskContext`), and the stack limit counts from its own stack. A task that has not run, or that works for no
+    /// elaborator, holds what the running one does; the first starts in the context it was created with.
     fn switch_task(rt: &mut Rt<Self>, out: &mut lean_rt::tasks::HostState, into: &mut lean_rt::tasks::HostState, finished: bool, stack_top: Option<usize>) {
         crate::stack::switch(stack_top);
-        let (mut hold, task) = match into.0.take() {
+        let running = lend::Hold::running(&rt.host);
+        let scope = running.scope();
+        let (mut hold, task, free) = match into.0.take() {
             Some(b) if b.is::<FiberContext<C>>() => {
-                let FiberContext { hold, task } = *b.downcast::<FiberContext<C>>().expect("a fiber context");
-                (hold, task)
+                let FiberContext { hold, task, free } = *b.downcast::<FiberContext<C>>().expect("a fiber context");
+                if free == Some(hold.scope()) { (running, task, Some(scope)) } else { (hold, task, free) }
             }
-            Some(b) => (lend::Hold::running(&rt.host), Some(b.downcast::<TaskContext<C>>().expect("the meta layer's task context"))),
-            None => (lend::Hold::running(&rt.host), None),
+            Some(b) => (running, Some(b.downcast::<TaskContext<C>>().expect("the meta layer's task context")), None),
+            None => (running, None, Some(scope)),
         };
+        let free = std::mem::replace(&mut rt.host.free_task, free);
         let task = TaskContext::switch(rt, task, finished, stack_top.is_some());
         hold.exchange(&mut rt.host);
         if !finished {
-            out.0 = Some(Box::new(FiberContext { hold, task }));
+            out.0 = Some(Box::new(FiberContext { hold, task, free }));
         }
     }
     fn with_shared_init<T>(rt: &mut Rt<Self>, init: impl FnOnce(&mut Rt<Self>) -> T) -> T {
@@ -3082,6 +3104,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         core_modules: Default::default(),
         core_tactics: Vec::new(),
         core_depth: 0,
+        free_task: None,
         hs: handles::Handles::default(),
         sync: state::Sync::new(state::Fns::default()),
         fns: HostFns::default(),
@@ -9177,6 +9200,7 @@ impl<C: Core> Elab<C> {
             rendered,
         } = pending;
         let sync_msg_count = messages.iter().filter(|m| !m.reported).count();
+        self.finish_logged_tasks(&messages, &task_logs);
         let hb = self.m.enter_realization_heartbeats();
         let res = (|| -> R<(super::log::MessageLog, Vec<String>, Vec<crate::elab::info_tree::LeanTree>, usize)> {
             let Some(mut meta) = Meta::enter(self) else {

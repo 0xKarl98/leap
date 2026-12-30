@@ -562,6 +562,25 @@ pub(super) fn current_snapshot_tasks<C: Core>(rt: &mut Rt<MetaHost<C>>) -> Runti
     Ok(Obj::array_of(std::iter::empty()))
 }
 
+/// Whether `task`, a `SnapshotTask SnapshotTree`, and those below it are done.
+fn is_finished(task: Ref<'_>) -> bool {
+    match lean_rt::tasks::try_result(task.field(3)) {
+        Ok(Some(tree)) => tree.field(1).as_array().expect("a snapshot's children").iter().all(is_finished),
+        Ok(None) => false,
+        // One that failed says so when it is reported.
+        Err(_) => true,
+    }
+}
+
+/// The snapshot tasks logged in `messages` and `task_logs` that aren't done.
+fn unfinished(messages: &MessageLog, task_logs: &[crate::elab::TaskLog]) -> Vec<SnapshotTaskObj> {
+    let mut found = Vec::new();
+    for tasks in std::iter::once(messages).chain(task_logs.iter().map(|t| &t.log)).filter_map(|log| log.snapshot_tasks.as_ref()) {
+        found.extend(tasks.0.borrow().iter().filter(|&task| !is_finished(task)).map(|task| task.to_owned()));
+    }
+    found
+}
+
 /// The unreported messages of `task`, a `SnapshotTask SnapshotTree`, and of the tasks below it, as far as these are done.
 fn finished_messages(task: Ref<'_>, found: &mut Vec<Obj<LeanMsg>>) {
     // One that failed says so when it is reported.
@@ -698,6 +717,25 @@ impl<C: Core> Elab<C> {
         })();
         drop(meta);
         reported.map_err(|Trap(t)| t)
+    }
+
+    /// Let the snapshot tasks logged in `messages` and `task_logs` finish, before the state they work with goes: the terms of
+    /// their declaration, or the elaborator's while another works for the command's linters. One that nothing can make go on
+    /// yet stays as it is.
+    pub(in crate::elab) fn finish_logged_tasks(&mut self, messages: &MessageLog, task_logs: &[crate::elab::TaskLog]) {
+        self.finish_tasks(unfinished(messages, task_logs));
+    }
+
+    /// [`Self::finish_logged_tasks`] of the running command.
+    pub(in crate::elab) fn finish_own_logged_tasks(&mut self) {
+        self.finish_tasks(unfinished(&self.messages, &self.task_logs));
+    }
+
+    fn finish_tasks(&mut self, tasks: Vec<SnapshotTaskObj>) {
+        if tasks.is_empty() { return; }
+        let mut meta = Meta::enter(self).expect("a snapshot task belongs to a live runtime");
+        // What keeps them from going on is an error where they are reported.
+        let _ = lean_rt::tasks::run_until(&mut meta.rt, || tasks.iter().all(|task| is_finished(task.borrow())));
     }
 
     /// Whether one of the snapshot tasks in `tasks` is done and has an error.

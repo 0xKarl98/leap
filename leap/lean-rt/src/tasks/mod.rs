@@ -75,6 +75,15 @@ pub(crate) fn notify_shared_completion() {
 #[derive(Default)]
 pub struct HostState(pub Option<Box<dyn std::any::Any>>);
 
+/// Where a task that isn't running can go on: in the scope the host has open now, such as a realization's, which the task
+/// belongs to (`Here`) or doesn't need (`Anywhere`), or only once the scopes opened since the task's own have ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    Here,
+    Anywhere,
+    Elsewhere,
+}
+
 /// The runtime state a fiber runs with, kept here while it is suspended: the interpreter's frames and stack, the
 /// heartbeat count, the standard streams (thread-local in stock), the native context's active runtime, cell context
 /// and trap state, and the host's state.
@@ -261,18 +270,28 @@ impl Scheduler {
         fb.queued = true;
         if front { self.runnable.push_front(f) } else { self.runnable.push_back(f) }
     }
-    /// The next fiber to run other than the running one.
-    fn next(&mut self) -> Option<usize> {
-        while let Some(f) = self.runnable.pop_front() {
-            if let Some(fb) = self.fibers[f].as_mut() {
-                fb.queued = false;
-                if f != self.current {
-                    return Some(f);
-                }
+}
+
+/// The next fiber to run other than the running one. One that works for a scope outside of the open one stays queued: the
+/// scope has the host's state it would go on with.
+fn next_fiber<H: Host>(rt: &mut Rt<H>) -> Option<usize> {
+    let mut i = 0;
+    while let Some(&f) = rt.tasks.sched.runnable.get(i) {
+        let s = &rt.tasks.sched;
+        if f != s.current && s.fibers[f].as_ref().is_some_and(|fb| H::task_place(rt, &fb.ctx.host) == Place::Elsewhere) {
+            i += 1;
+            continue;
+        }
+        let s = &mut rt.tasks.sched;
+        s.runnable.remove(i);
+        if let Some(fb) = s.fibers[f].as_mut() {
+            fb.queued = false;
+            if f != s.current {
+                return Some(f);
             }
         }
-        None
     }
+    None
 }
 
 /// The running fiber's index, making the thread's own fiber the first when none has run yet.
@@ -358,11 +377,14 @@ extern "C" fn fiber_entry<H: Host>(arg: usize) -> ! {
         rt.tasks.sched.panic = Some(p);
     }
     // Finished: the fiber that runs next frees this one's stacks.
-    let s = &mut rt.tasks.sched;
-    s.finished = Some(cur);
-    let next = s.next().unwrap_or_else(|| {
-        // None can run: a blocked fiber runs, to find that out itself (the thread's own, which a wait always reaches).
-        (0..s.fibers.len()).find(|&i| i != cur && s.fibers[i].is_some()).expect("a fiber besides a finished one")
+    rt.tasks.sched.finished = Some(cur);
+    let next = next_fiber(rt).unwrap_or_else(|| {
+        // None can run: a blocked fiber of the open scope runs, to find that out itself (the one that opened it, or
+        // outside of any the thread's own, which a wait always reaches).
+        let place = |i: usize| rt.tasks.sched.fibers[i].as_ref().filter(|_| i != cur).map(|fb| H::task_place(rt, &fb.ctx.host));
+        let fibers = 0..rt.tasks.sched.fibers.len();
+        fibers.clone().find(|&i| place(i) == Some(Place::Here)).or_else(|| fibers.clone().find(|&i| place(i).is_some()))
+            .expect("a fiber besides a finished one")
     });
     switch_to(rt, next);
     unreachable!("a finished fiber resumed")
@@ -441,7 +463,7 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
     rt.tasks.sched.fibers[cur].as_mut().unwrap().blocked = true;
     let result = (|| {
         while rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked {
-            if let Some(next) = rt.tasks.sched.next() {
+            if let Some(next) = next_fiber(rt) {
                 switch_to(rt, next);
             } else if !run_ready(rt)? {
                 if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
@@ -456,8 +478,12 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
                     if COMPLETION_GENERATION.load(Ordering::Acquire) == before {
                         drop(changed.wait_timeout(guard, std::time::Duration::from_millis(10)).unwrap());
                     }
-                } else if !crate::prims::uv::run_once(rt)? {
-                    return trap("waiting on something no running task or event can bring about");
+                } else if !crate::prims::uv::run_once(rt)? && start_next(rt, true).is_none() {
+                    return trap(if rt.tasks.sched.runnable.is_empty() {
+                        "waiting on something no running task or event can bring about"
+                    } else {
+                        "waiting inside a realization or a command's linters on a task of the elaboration around them, which goes on only after them"
+                    });
                 }
             }
         }
@@ -473,18 +499,59 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
 pub fn finish<H: Host>(rt: &mut Rt<H>) -> R<()> {
     let cur = current(rt);
     loop {
-        let s = &mut rt.tasks.sched;
-        let others = s.fibers.iter().enumerate().any(|(i, f)| i != cur && f.is_some());
+        let others = rt.tasks.sched.fibers.iter().enumerate().any(|(i, f)| i != cur && f.is_some());
         if !others && rt.tasks.ready.iter().all(VecDeque::is_empty) {
             return Ok(());
         }
-        // The running fiber runs again once the others wait or finish.
-        s.queue(cur, false);
-        if let Some(next) = s.next() {
-            switch_to(rt, next);
-        } else if !run_ready(rt)? && !crate::prims::uv::run_once(rt)? {
+        if !give_way(rt, cur)? {
             return Ok(());
         }
+    }
+}
+
+/// Let another task or the event loop make a step; whether any could. The running fiber runs again once the others wait or
+/// finish.
+fn give_way<H: Host>(rt: &mut Rt<H>, cur: usize) -> R<bool> {
+    rt.tasks.sched.queue(cur, false);
+    if let Some(next) = next_fiber(rt) {
+        switch_to(rt, next);
+        return Ok(true);
+    }
+    Ok(run_ready(rt)? || crate::prims::uv::run_once(rt)?)
+}
+
+/// Let the other tasks run until `done`, or until none of them and no event can go on.
+pub fn run_until<H: Host>(rt: &mut Rt<H>, done: impl Fn() -> bool) -> R<()> {
+    let cur = current(rt);
+    while !done() && give_way(rt, cur)? {}
+    Ok(())
+}
+
+/// Run the tasks that belong to the open scope to their end, before the running fiber closes it. One that nothing can make
+/// go on fails, and with it what waits on it.
+pub fn finish_scope<H: Host>(rt: &mut Rt<H>) {
+    let cur = current(rt);
+    let started = |rt: &Rt<H>| (0..rt.tasks.sched.fibers.len()).find(|&i| i != cur
+        && rt.tasks.sched.fibers[i].as_ref().is_some_and(|f| H::task_place(rt, &f.ctx.host) == Place::Here));
+    let queued = |rt: &Rt<H>| rt.tasks.ready.iter().flatten()
+        .any(|t| rt.tasks.contexts.get(&t.borrow().addr()).is_some_and(|c| H::task_place(rt, c) == Place::Here));
+    while started(rt).is_some() || queued(rt) {
+        if !matches!(give_way(rt, cur), Ok(true)) {
+            break;
+        }
+    }
+    while let Some(i) = started(rt) {
+        let s = &mut rt.tasks.sched;
+        s.runnable.retain(|&f| f != i);
+        let f = s.fibers[i].take().expect("a task of the scope");
+        // Its frames hold references that are never released: the fiber never runs again.
+        s.recycle(f.stack.expect("a task's own stack"), f.ctx.stack);
+        for (_, waiting) in rt.tasks.waiters.values_mut() {
+            waiting.retain(|&w| w != i);
+        }
+        rt.tasks.waiters.retain(|_, (_, waiting)| !waiting.is_empty());
+        let task = f.task.expect("a task's fiber");
+        fail_task(rt, task.borrow(), Trap("a task ends with the realization it was started in".into()));
     }
 }
 
@@ -736,10 +803,10 @@ fn schedule<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<()> {
     }
     if kind & (SYNC | FORWARD) == 0 {
         let priority = action.borrow().field(2).unbox();
-        if priority == DEDICATED {
+        if priority == DEDICATED && can_start(rt, &task) {
             start_task(rt, task);
         } else {
-            rt.tasks.ready[priority].push_back(task);
+            rt.tasks.ready[priority.min(DEDICATED - 1)].push_back(task);
         }
         return Ok(());
     }
@@ -832,8 +899,8 @@ pub(crate) fn run_event_completions<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     Ok(dispatched)
 }
 
-/// Start every queued task, each until it ends or first waits. A task keeps what the fiber it started in works for, so
-/// that none may start in a scope that can end before it does.
+/// Start every queued task, each until it ends or first waits, before the running fiber opens a scope of the host: none of
+/// them goes on in that scope.
 pub fn start_queued<H: Host>(rt: &mut Rt<H>) -> R<()> {
     while run_ready(rt)? {}
     Ok(())
@@ -843,13 +910,27 @@ fn run_ready<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     loop {
         run_dropped_promises(rt)?;
         process_shared_completions(rt, false)?;
-        let Some(task) = rt.tasks.ready.iter_mut().rev().find_map(VecDeque::pop_front) else {
-            return Ok(false);
-        };
-        if start_task(rt, task) {
-            return Ok(true);
+        match start_next(rt, false) {
+            Some(false) => {}
+            started => return Ok(started.is_some()),
         }
     }
+}
+
+/// Whether queued task `task` can start in the open scope.
+fn can_start<H: Host>(rt: &Rt<H>, task: &Obj) -> bool {
+    rt.tasks.contexts.get(&task.borrow().addr()).is_none_or(|c| H::task_place(rt, c) != Place::Elsewhere)
+}
+
+/// Start the next queued task, if there is one that can start in the open scope, or that belongs to a scope around it and is
+/// waited for here (`outer`): whether it started, or had no one left to run for.
+fn start_next<H: Host>(rt: &mut Rt<H>, outer: bool) -> Option<bool> {
+    let (q, i) = (0..DEDICATED).rev().find_map(|q| {
+        let i = rt.tasks.ready[q].iter().position(|task| outer || can_start(rt, task))?;
+        Some((q, i))
+    })?;
+    let task = rt.tasks.ready[q].remove(i).expect("a queued task");
+    Some(start_task(rt, task))
 }
 
 fn task_value<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<Obj> {
