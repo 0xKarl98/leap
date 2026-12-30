@@ -2,7 +2,6 @@
 //! and compile/link pure-Lean native executables directly without spawning Lake.
 #![forbid(unsafe_code)]
 mod kit;
-#[cfg(target_os = "linux")]
 pub(super) mod llvm;
 
 use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, linked_modules, log_warn};
@@ -445,7 +444,6 @@ struct ObjectMeta {
     ll_hash: Option<Hash>,
 }
 
-#[cfg(target_os = "linux")]
 fn module_cgu_o_path(o_path: &Path, idx: usize) -> PathBuf {
     let fname = o_path
         .file_name()
@@ -455,7 +453,6 @@ fn module_cgu_o_path(o_path: &Path, idx: usize) -> PathBuf {
     o_path.with_file_name(format!("{stem}.cgu{idx}.llvm.o"))
 }
 
-#[cfg(target_os = "linux")]
 fn meta_objects_match(o_path: &Path, meta: &ObjectMeta) -> bool {
     if meta.cgu_stamps.is_empty() {
         file_stamp(o_path) == Some(meta.o_stamp)
@@ -467,7 +464,6 @@ fn meta_objects_match(o_path: &Path, meta: &ObjectMeta) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn remove_stale_module_objects(o_path: &Path, prev_cgu_count: usize, new_cgu_count: usize) {
     if new_cgu_count == 0 {
         for k in 0..prev_cgu_count {
@@ -614,7 +610,6 @@ fn module_rel_o_path(name: &str) -> PathBuf {
     module_rel_path_with_ext(name, "c.o.export")
 }
 
-#[cfg(target_os = "linux")]
 fn module_rel_llvm_o_path(name: &str) -> PathBuf {
     module_rel_path_with_ext(name, "llvm.o")
 }
@@ -632,12 +627,10 @@ fn module_rel_path_with_ext(name: &str, ext: &str) -> PathBuf {
     path
 }
 
-/// On Linux, all Lean modules for native executables compile via the direct
 /// Hash the transitive world state visible to `module_name` from `direct`. Every direct import
 /// must either already appear in `mod_world_hash` (in topological order) or belong to the base
 /// toolchain set (`base_modules`, covered by `base_key`); an unknown or out-of-order import fails
 /// explicitly instead of being silently omitted from the object cache key.
-#[cfg(target_os = "linux")]
 fn compute_import_world_hash(
     base_key: &Hash,
     module_name: &str,
@@ -749,7 +742,6 @@ pub(super) struct Programs {
     _lock: std::fs::File,
     kit: Option<PathBuf>,
     abi_sha256: String,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     base_key: Hash,
     pub slots: Slots,
     symbols: BTreeMap<String, String>,
@@ -789,7 +781,6 @@ fn module_o_path(ir_dir: &Path, objects_dir: &Path, exe_root: &str, name: &str) 
     base.join(module_rel_o_path(name))
 }
 
-#[cfg(target_os = "linux")]
 fn module_llvm_o_path(ir_dir: &Path, objects_dir: &Path, exe_root: &str, name: &str) -> PathBuf {
     let base = if name == exe_root { ir_dir } else { objects_dir };
     base.join(module_rel_llvm_o_path(name))
@@ -887,9 +878,9 @@ impl Programs {
                 this.refused.insert(root, "no current native build plan".into());
                 continue;
             }
-            // On Linux, all executables compile Lean modules via the direct LLVM route without
+            // All platforms compile Lean modules via the direct LLVM route without
             // emitting C during elaboration.
-            let is_llvm = cfg!(target_os = "linux");
+            let is_llvm = true;
             if !is_llvm && !cached_deps.is_empty() {
                 let mut missing: Vec<&str> = Vec::new();
                 let mut postponed: Option<&str> = None;
@@ -1556,12 +1547,11 @@ impl Programs {
         }
     }
 
-    /// Direct `Lean.IR -> LLVM IR -> .o` compile + link + stamp path on Linux, reading checked
+    /// Direct `Lean.IR -> LLVM IR -> .o` compile + link + stamp path, reading checked
     /// `.oleap` artifacts directly without emitting C during elaboration or invoking `clang -c`
     /// on Lean modules. When the executable depends on external native targets (`extern_lib`,
     /// `moreLinkObjs`, `moreLinkLibs`, `pkg_bootstrap`), Lake handles those targets and links the
     /// prebuilt direct-LLVM `.o` files via `LakeOptions.executable`.
-    #[cfg(target_os = "linux")]
     fn try_direct_llvm_program(
         &self,
         ws: &Workspace,
@@ -1716,6 +1706,15 @@ impl Programs {
         if check && (!needs_lake || !program.is_file() || !file.is_file()) {
             return Err("native inputs changed".into());
         }
+
+        // On macOS, Lake helper builds (`needs_lake`) need Xcode Command Line Tools both for
+        // `libSystem.tbd` during linking and for `/usr/bin/ld -r` if a module splits into
+        // multiple CGUs. Resolve once up front when `!check` so missing CLT refuses cleanly.
+        let lake_sdk_lib = if needs_lake && !check {
+            resolve_sdk_lib_dir(custom_cc)?
+        } else {
+            None
+        };
 
         let ir_dir = dir.join("ir");
         let obj_dir = objects_dir(ws);
@@ -2611,7 +2610,7 @@ impl Programs {
             let output = dir.join("result.json");
             let _ = std::fs::remove_file(&stamp_path);
             let me = leap_sys::process::current_exe().expect("this executable");
-            let request = serde_json::json!({
+            let mut request = serde_json::json!({
                 "root": exe.root,
                 "file": file,
                 "dir": dir,
@@ -2622,6 +2621,9 @@ impl Programs {
                 "checkOnly": check,
                 "checker": me,
             });
+            if let Some(sdk_lib) = lake_sdk_lib {
+                request["sdkLibDir"] = serde_json::json!(sdk_lib);
+            }
             super::write_output(&input, request.to_string());
             let _ = std::fs::remove_file(&output);
             let resolver = super::resolver(&ws.base);
@@ -2732,13 +2734,14 @@ impl Programs {
             });
         }
 
+        let sdk_lib = resolve_sdk_lib_dir(custom_cc)?;
         let object_paths: Vec<&Path> = owned_object_paths.iter().map(PathBuf::as_path).collect();
         self.link_direct_program(
             ws,
             kit,
             &cc,
             custom_cc,
-            None,
+            sdk_lib.as_deref(),
             &file,
             &dir,
             &program,
@@ -2762,7 +2765,6 @@ impl Programs {
         let kit = self.kit.as_ref().ok_or("no native kit")?;
         let needed = &self.closures[&exe.root];
         let checked = &self.checked[&exe.root];
-        #[cfg(target_os = "linux")]
         if self.direct_llvm_roots.contains(&exe.root) {
             return self.try_direct_llvm_program(ws, exe, kit, needed, checked, cfg, check);
         }
@@ -3223,7 +3225,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn compute_import_world_hash_rejects_missing_and_separates_base() {
         let base_key: Hash = [0x11; 32];
