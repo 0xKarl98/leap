@@ -1554,6 +1554,40 @@ fn append_node_checks_every_handle_before_extending_the_store() {
 }
 
 #[test]
+fn mixed_node_builders_report_the_same_refusal_and_retry_after_rollback() {
+    fn replay(threads: NonZeroUsize, build: fn(&mut Input, Node) -> Expr) -> (i32, String) {
+        let mut i = Input::new(threads);
+        let name = i.str_name(0, "identity");
+        let prop = i.node(Node::Sort(0));
+        let b0 = i.node(Node::Bound(0));
+        let b1 = build(&mut i, Node::Bound(1));
+        let imp = build(&mut i, Node::Pi(b0, b1));
+        let ty = i.node(Node::Pi(prop, imp));
+        let theorem = |value| Declaration::Theorem { signature: Signature { name, params: vec![], ty }, value };
+
+        let cp = i.checkpoint().unwrap();
+        let bad = build(&mut i, Node::Lam(b0, b1));
+        let ty_copy = build(&mut i, Node::Sort(0));
+        let proof = i.node(Node::Lam(ty_copy, bad));
+        let declaration = i.declare(theorem(proof));
+        let refusal = verdict(&mut i, declaration);
+        assert_ne!(refusal.0, 0);
+        i.rollback(cp).unwrap();
+
+        let id = i.node(Node::Lam(b0, b0));
+        assert_eq!(id, bad);
+        let proof = build(&mut i, Node::Lam(prop, id));
+        i.declare(theorem(proof)).unwrap();
+        i.flush().unwrap();
+        refusal
+    }
+
+    for threads in [NonZeroUsize::MIN, NonZeroUsize::new(8).unwrap()] {
+        assert_eq!(replay(threads, Input::node), replay(threads, Input::append_node));
+    }
+}
+
+#[test]
 fn typed_theorems_redeclare_by_body_outside_modules() {
     check_theorem_redeclaration(&mut input());
 }
