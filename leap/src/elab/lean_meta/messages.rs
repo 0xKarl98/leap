@@ -572,15 +572,6 @@ fn is_finished(task: Ref<'_>) -> bool {
     }
 }
 
-/// The snapshot tasks logged in `messages` and `task_logs` that aren't done.
-fn unfinished(messages: &MessageLog, task_logs: &[crate::elab::TaskLog]) -> Vec<SnapshotTaskObj> {
-    let mut found = Vec::new();
-    for tasks in std::iter::once(messages).chain(task_logs.iter().map(|t| &t.log)).filter_map(|log| log.snapshot_tasks.as_ref()) {
-        found.extend(tasks.0.borrow().iter().filter(|&task| !is_finished(task)).map(|task| task.to_owned()));
-    }
-    found
-}
-
 /// The unreported messages of `task`, a `SnapshotTask SnapshotTree`, and of the tasks below it, as far as these are done.
 fn finished_messages(task: Ref<'_>, found: &mut Vec<Obj<LeanMsg>>) {
     // One that failed says so when it is reported.
@@ -719,23 +710,27 @@ impl<C: Core> Elab<C> {
         reported.map_err(|Trap(t)| t)
     }
 
-    /// Let the snapshot tasks logged in `messages` and `task_logs` finish, before the state they work with goes: the terms of
-    /// their declaration, or the elaborator's while another works for the command's linters. One that nothing can make go on
-    /// yet stays as it is.
-    pub(in crate::elab) fn finish_logged_tasks(&mut self, messages: &MessageLog, task_logs: &[crate::elab::TaskLog]) {
-        self.finish_tasks(unfinished(messages, task_logs));
-    }
-
-    /// [`Self::finish_logged_tasks`] of the running command.
-    pub(in crate::elab) fn finish_own_logged_tasks(&mut self) {
-        self.finish_tasks(unfinished(&self.messages, &self.task_logs));
-    }
-
-    fn finish_tasks(&mut self, tasks: Vec<SnapshotTaskObj>) {
-        if tasks.is_empty() { return; }
-        let mut meta = Meta::enter(self).expect("a snapshot task belongs to a live runtime");
-        // What keeps them from going on is an error where they are reported.
-        let _ = lean_rt::tasks::run_until(&mut meta.rt, || tasks.iter().all(|task| is_finished(task.borrow())));
+    /// Let the snapshot tasks that the command logged so far finish, and make what they gave last, before the state they work with
+    /// goes: the terms of their declaration, or the elaborator's while another works for the command's linters. One that nothing
+    /// can make go on yet stays as it is.
+    pub(in crate::elab) fn finish_logged_tasks(&mut self) {
+        if !self.has_task_logs() { return; }
+        let Some(mut meta) = Meta::enter(self) else { return };
+        let rt = &mut meta.rt;
+        let logged: Vec<Obj<Tasks>> = {
+            let elab = rt.elab();
+            std::iter::once(&elab.messages).chain(elab.task_logs.iter().map(|t| &t.log))
+                .filter_map(|log| log.snapshot_tasks.as_ref().map(|tasks| tasks.0.clone())).collect()
+        };
+        // What keeps a task from going on is an error where it is reported.
+        let _ = lean_rt::tasks::run_until(rt, || logged.iter().all(|tasks| tasks.borrow().iter().all(is_finished)));
+        for tasks in logged {
+            let Ok(lasting) = env::publish_value(rt, tasks.borrow()) else { continue };
+            let elab = rt.elab();
+            for log in std::iter::once(&mut elab.messages).chain(elab.task_logs.iter_mut().map(|t| &mut t.log)) {
+                if let Some(own) = &mut log.snapshot_tasks && own.0.borrow().same(tasks.borrow()) { own.0 = lasting.clone(); }
+            }
+        }
     }
 
     /// Whether one of the snapshot tasks in `tasks` is done and has an error.

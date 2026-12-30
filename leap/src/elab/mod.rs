@@ -1636,7 +1636,7 @@ impl<C: Core> Elab<C> {
     pub fn reset(&mut self) {
         let large_scratch = self.in_file && (self.m.st_ref().ex.local_len() >= 1 << 18 || self.m.has_large_scratch());
         let forwarded = lean_meta::in_forwarded_command::<C>();
-        if !forwarded { self.finish_own_logged_tasks(); }
+        if !forwarded { self.finish_logged_tasks(); }
         // The info trees recorded so far outlive the declaration's terms as Lean's.
         self.freeze_info_trees();
         if !forwarded { self.freeze_diagnostics(); }
