@@ -6,6 +6,7 @@
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
+- The first `exact?` right after `leap cache get` in a project that uses Mathlib takes 54 s instead of 85 s: the parts of modules that it needs are downloaded without copying the memory tables of the whole process for each (#1560).
 - A build takes about 8 MB less memory, as much as 0.17 had added: leap no longer keeps a second copy of the parser of declarations (#1454).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - `leap env lean FILE` and `leap lean FILE` no longer build modules of dependencies that the file doesn't import, when the leap cache doesn't have them. In Clean, which uses two packages that the cache lacks, a first file over parts of Mathlib takes 10.6 s instead of 21.4 s. `leap lean FILE` also runs no more jobs of libraries that the file doesn't import, such as those that a library `needs` (#1403).
@@ -21,7 +22,6 @@
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).
 - **`IO.getRandomBytes` returns random bytes.** In all releases until now, it returned the same bytes in every call and every run where leap itself runs the code. **If you made keys, tokens or other secrets with `lean --run`, a script of the lakefile, `#eval` or a program that got a launcher (before 0.16, any program) under leap, replace them:** see [#1552](https://github.com/zksecurity/leap/issues/1552). Programs that leap compiles to native code were fine. `IO.rand` starts from a new seed in each run of a program, and still repeats where leap elaborates a file.
 - `IO.monoNanosNow` and `IO.monoMsNow` read the system's clock where leap runs the code, instead of counting from their first call, and `IO.getTID` returns the thread's id instead of 0 (#1552).
-- The first `exact?` right after `leap cache get` in a project that uses Mathlib takes 54 s instead of 85 s: the parts of modules that it needs are downloaded without copying the memory tables of the whole process for each (#1560).
 
 ## 4.37-0.18, 4.36-0.18
 
