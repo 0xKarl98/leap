@@ -1671,6 +1671,8 @@ fn what_a_target_needs_is_built_before_it() {
         steps
     };
     assert_eq!(run(&leap), run(&stock));
+}
+
 /// A module that imports `Caller` with `import all` makes a closure of a function of `Defs`, which it sees without its body. The
 /// modules after it, in a build of 16 or more, import `Caller` with `meta import`, see the body and run it, as in stock.
 #[test]
