@@ -58,7 +58,7 @@ pub fn run(set_dir: &std::path::Path, waiting: &std::path::Path, modules: &[Stri
         } else if let Some(root) = name.and_then(|name| waiting.get(&name)) {
             for (import, _) in &root.imports { visit(&set, &index, index[import.as_str()], &mut seen, &mut order)?; }
         } else {
-            return Err(Failure::Unknown(format!("unknown module '{m}': not built in {}", set_dir.display())));
+            return Err(Failure::Unknown(unknown(m, set_dir)));
         }
     }
     // Complete any partial dependency artifacts in batch and link them whole into the set before mapping Constants.
@@ -71,6 +71,9 @@ pub fn run(set_dir: &std::path::Path, waiting: &std::path::Path, modules: &[Stri
     let sources = sections.iter().map(|bytes| ConstSection::parse(bytes).map(Source::new)).collect::<Result<Vec<_>, _>>()?;
     Ok(export(Env::new(sources, &names)?, targets, opts, out)?)
 }
+
+/// The error for the module `module`, which has no build.
+pub fn unknown(module: &str, set_dir: &std::path::Path) -> String { format!("unknown module '{module}': not built in {}", set_dir.display()) }
 
 /// Why there is no export.
 pub enum Failure {

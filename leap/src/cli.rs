@@ -1359,8 +1359,8 @@ pub fn lake_main(args: &[String]) -> i32 {
 }
 
 /// A set of the last builds of `modules` in the workspace at `dir` and of all they import ([`Workspace::over_builds`]), and the workspace whose
-/// command it goes with. `unknown` is the error for a module without one.
-fn over_last_builds(dir: &Path, modules: &[String], unknown: &str) -> Result<(Workspace, PathBuf), crate::build::export::Failure> {
+/// command it goes with.
+fn over_last_builds(dir: &Path, modules: &[String]) -> Result<(Workspace, PathBuf), crate::build::export::Failure> {
     let cfg = BuildCfg { output: OutputMode::RawLean, use_ansi: false, ..BuildCfg::new(LogStream::Other, &CliOptions::default()) };
     let ws = Workspace::new(dir.to_path_buf());
     ws.allow(ProjectWork::None);
@@ -1369,7 +1369,7 @@ fn over_last_builds(dir: &Path, modules: &[String], unknown: &str) -> Result<(Wo
         module: crate::build::export::module_name(m)?, import_all: false, is_exported: true, is_meta: false,
     })).collect::<Result<Vec<_>, String>>()?;
     let set = ws.over_builds(&imports, crate::modules::OLeanLevel::Private, false, cfg).map_err(|e| match e {
-        NoBuilds::Missing(_) => unknown.to_owned(),
+        NoBuilds::Missing(missing) => crate::build::export::unknown(&missing.import, &ws.set()),
         NoBuilds::Own(message) => message,
         NoBuilds::Failed => "the build of a module failed".to_owned(),
         e => format!("{}; run `leap build` first", e.what().expect("a build that cannot be used")),
@@ -1591,7 +1591,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let run = |set: &Path| crate::build::export::run(set, &waiting, &modules, targets.as_deref(), export, &mut std::io::stdout().lock());
             let done = match run(&set) {
                 // A build leaves out of the set what it keeps over another build of an import.
-                Err(Failure::Unknown(e)) if has_lakefile(&workspace) => over_last_builds(&workspace, &modules, &e).and_then(|(_ws, set)| run(&set)),
+                Err(Failure::Unknown(_)) if has_lakefile(&workspace) => over_last_builds(&workspace, &modules).and_then(|(_ws, set)| run(&set)),
                 done => done,
             };
             match done {
