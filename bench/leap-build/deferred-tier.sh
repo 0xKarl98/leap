@@ -37,7 +37,8 @@ toolchain=$scratch/deps/leap/$name
 # artifacts, which another filesystem would copy (2 GB a set).
 work=$(mktemp -d "$scratch/.deferred-tier.XXXXXX")
 server=
-cleanup() { [ -z "$server" ] || kill "$server" 2> /dev/null || true; rm -rf "$work"; }
+# Ended in a section that makes directories read-only, it makes them writable first.
+cleanup() { [ -z "$server" ] || kill "$server" 2> /dev/null || true; find "$work" -type d ! -perm -u+w -exec chmod u+w {} + 2> /dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 export ELAN_HOME=${ELAN_HOME:-$HOME/.elan} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
 unset LEAP_BUILD_CACHE LEAN_PATH LEAP_LEAN_PATH LEAP_TOOLCHAIN
@@ -197,6 +198,9 @@ PY
 }
 # derived_recorded: a get recorded what a package's build derived as had (base's build derived nothing, which is recorded too).
 derived_recorded() { grep -qs '"set"' "$HOME"/.cache/leap/downloads/*/*.derived; }
+# cache_writable MODE: the directories of the home cache made read-only (a-w) or writable again (u+w): not its files, some of which are links of
+# the toolchain's.
+cache_writable() { find "$HOME/.cache/leap" -type d -exec chmod "$1" {} +; }
 # images: how many kernel images of dependency sets the cache has.
 images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
 # no_cache_failure LOG: LOG reports no cache failure.
@@ -592,10 +596,10 @@ settle
 gap home
 for i in 1 2 3; do
   printf '\ntheorem Own.again%s : Dep.val = 41 := rfl\n' "$i" >> Own.lean
-  chmod -R a-w "$HOME/.cache/leap"
+  cache_writable a-w
   leap build Own > "$work/home$i.log" 2>&1 && ok=1 || ok=
   settle
-  chmod -R u+w "$HOME/.cache/leap"
+  cache_writable u+w
   [ -n "$ok" ] || { cat "$work/home$i.log" >&2; fail "home: build $i with a read-only home cache failed with the server down"; }
   gap "home$i"
 done
@@ -786,7 +790,14 @@ settle
 stop
 for i in 1 2 3; do
   printf '\ntheorem Own.again%s : Dep.val = 41 := rfl\n' "$i" >> Own.lean
+  rm -f .lake/leap/ready.pid
   leap build Own > "$work/own-image$i.log" 2>&1 || { cat "$work/own-image$i.log" >&2; fail "own-image: build $i failed with the server down"; }
+  if [ $i = 1 ]; then
+    # What makes the image, ended before it has: the next build starts it again.
+    kill -9 -- "-$(cat .lake/leap/ready.pid)" || fail "own-image: the first build over the set started nothing to make the image"
+    settle
+    [ "$(images)" = "$n" ] || fail "own-image: the image was made before its maker was ended"
+  fi
   settle
   no_cache_failure "$work/own-image$i.log"
   ! grep -q "building it from source\|Built \(Dep\|Base\)\b" "$work/own-image$i.log" || { cat "$work/own-image$i.log" >&2; fail "own-image: build $i built a downloaded module"; }
@@ -802,9 +813,9 @@ for how in down written; do
   stop
   printf 'import Dep\nimport Base.More\n\ntheorem Later.more : Base.one + 1 = 2 := Base.more\n' > Later.lean
   printf '\nlean_lib Later\n' >> lakefile.lean
-  [ $how = down ] || chmod -R a-w "$HOME/.cache/leap"
+  [ $how = down ] || cache_writable a-w
   leap build Later > "$work/later.log" 2>&1 && ok=1 || ok=
-  chmod -R u+w "$HOME/.cache/leap"
+  cache_writable u+w
   [ -n "$ok" ] && grep -q "Built Later" "$work/later.log" && ! grep -q "Built \(Dep\|Base\)" "$work/later.log" \
     || { cat "$work/later.log" >&2; fail "later: the module did not come from the cache ($how)"; }
 done

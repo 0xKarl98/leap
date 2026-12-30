@@ -9179,19 +9179,16 @@ impl Workspace {
 
     /// The dependency set's own kernel image, made apart from this build when it is over the set as an earlier build left it and the project has as
     /// many modules as an image of these needs, which is only of builds over the set's own: another set's serves the builds until then. Not
-    /// while its modules' deferred parts are downloaded ([`Workspace::complete_in_background`]), and once for a set.
+    /// while its modules' deferred parts are downloaded ([`Workspace::complete_in_background`]).
     fn image_in_background(&self) {
         let Some((set, own)) = self.built_over.borrow_mut().take() else { return };
         if own < crate::build::MIN_WS_KERNEL_IMAGE_MODULES || self.completion_pending().exists() || crate::elab::lean_meta::cache_base_dir().is_some()
-            || has_image(&set) || std::fs::read(self.imaged()).is_ok_and(|s| s == set.as_os_str().as_encoded_bytes())
+            || has_image(&set)
         {
             return;
         }
         self.start_apart("ready", &["ready".as_ref(), set.as_os_str(), "--image".as_ref()]);
     }
-
-    /// The marker of the set that an image was last made of ([`Workspace::image_in_background`]).
-    fn imaged(&self) -> PathBuf { self.state.join("ready-image") }
 
     /// `leap cache ready SET`, which a build starts ([`Workspace::ready_in_background`], or, with `image`, [`Workspace::image_in_background`], at
     /// the lowest priority): by one such process at a time; the exit status. It runs no job of the project, whose default targets the build may
@@ -9207,7 +9204,6 @@ impl Workspace {
         if image {
             // Each dependency has to be whole here: one that is not would be a cache failure, which evicts it.
             if has_image(set) || !load_set(set).dependencies_are_whole() { return 0; }
-            if write_atomic(&self.imaged(), set.as_os_str().as_encoded_bytes()).is_err() { return 0; }
             let plan = self.plan(&[], cfg);
             let (native_files, verified) = self.available_natives(&plan);
             self.warm_dependency_set(&plan, &native_files, &verified, set, true);
