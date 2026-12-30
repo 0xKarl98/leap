@@ -482,24 +482,48 @@ fn fetch_frame(d: &Deferred) -> Result<Vec<u8>, String> {
 }
 
 /// For how many seconds a request of [`fetch_range`] may bring nothing before it is given up.
-const STALLED: &str = if cfg!(test) { "1" } else { "30" };
+const STALLED: &str = if cfg!(test) { "3" } else { "30" };
+/// How often [`fetch_range`] asks, and how long it waits after the first time, twice as long after the second.
+const RANGE_ATTEMPTS: u32 = 3;
+const RANGE_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
 
-/// The bytes `at..at + len` of `url`, by an HTTP range request, however slow, but given up when it stalls ([`STALLED`]).
+/// The bytes `at..at + len` of `url`, by an HTTP range request, however slow, but given up when it stalls ([`STALLED`]), and made again when
+/// that or a failure of the server or the connection ends it.
 fn fetch_range(url: &str, at: u64, len: u64) -> Result<Vec<u8>, String> {
+    let mut attempt = 0;
+    loop {
+        let (error, again) = match request_range(url, at, len) {
+            Ok(bytes) => return Ok(bytes),
+            Err(failed) => failed,
+        };
+        attempt += 1;
+        if !again || attempt == RANGE_ATTEMPTS { return Err(error); }
+        std::thread::sleep(RANGE_WAIT * attempt);
+    }
+}
+
+/// [`fetch_range`] by one request: an error with whether another request may do better.
+fn request_range(url: &str, at: u64, len: u64) -> Result<Vec<u8>, (String, bool)> {
     let mut curl = std::process::Command::new("curl");
-    curl.args(["--silent", "--show-error", "--location", "--fail", "--no-buffer", "--retry", "2"])
+    // Without retries of curl's own, also where the user's configuration of curl asks for them: it would write the range again after what it has
+    // written of it.
+    curl.args(["--silent", "--show-error", "--location", "--fail", "--no-buffer", "--retry", "0"])
         .args(["--connect-timeout", STALLED, "--speed-limit", "1", "--speed-time", STALLED, "--range"])
         .arg(format!("{at}-{}", at + len - 1))
         .arg(url);
     // Nothing is set up in the child, whose start would otherwise fork this process and copy its page tables: 40 ms for one with
     // Mathlib loaded, and a search makes hundreds of requests. A `curl` that outlives this process ends at its closed pipe with the
     // next bytes that come, which it doesn't hold back (`--no-buffer`), or when it stalls.
-    let out = curl.output().map_err(|e| format!("curl: {e}"))?;
+    let out = curl.output().map_err(|e| (format!("curl: {e}"), false))?;
     if !out.status.success() {
-        return Err(format!("{url}: {} ({})", String::from_utf8_lossy(&out.stderr).trim(), out.status));
+        // `--fail` says the status of a server's answer that is an error: `The requested URL returned error: 404`.
+        let said = String::from_utf8_lossy(&out.stderr);
+        let answer = said.split_once("returned error: ").map_or("", |(_, answer)| answer.get(..3).unwrap_or(""));
+        let refused = answer.starts_with('4') && !matches!(answer, "408" | "429");
+        return Err((format!("{url}: {} ({})", said.trim(), out.status), !refused));
     }
     if out.stdout.len() as u64 != len {
-        return Err(format!("{url}: {} bytes for the range of {len}", out.stdout.len()));
+        return Err((format!("{url}: {} bytes for the range of {len}", out.stdout.len()), false));
     }
     Ok(out.stdout)
 }
@@ -841,6 +865,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// A range that breaks off, stalls or meets a failing server is asked for again, and is then the range alone; one that the server hasn't is
+    /// not.
+    #[test]
+    fn a_range_that_fails_once_is_had_again() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, stop, asked) = (listener.local_addr().unwrap(), std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let (stopped, count) = (stop.clone(), asked.clone());
+        let thread = std::thread::spawn(move || for stream in listener.incoming() {
+            if stopped.load(SeqCst) { return; }
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            let is_first = count.fetch_add(1, SeqCst) == 0;
+            let path = String::from_utf8_lossy(&request[..n]).split(' ').nth(1).unwrap().to_owned();
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/8\r\nConnection: close\r\n\r\n";
+            let _ = match (&path[..], is_first) {
+                ("/none", _) => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/busy", true) => stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/stalls", true) => {
+                    let _ = stream.write_all(format!("{head}123").as_bytes());
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    stream.read(&mut request).map(|_| ())
+                }
+                ("/breaks", true) => stream.write_all(format!("{head}123").as_bytes()),
+                _ => stream.write_all(format!("{head}12345678").as_bytes()),
+            };
+        });
+        let server = Served { address, stop, thread: Some(thread) };
+        for path in ["busy", "stalls", "breaks"] {
+            asked.store(0, SeqCst);
+            assert_eq!(fetch_range(&format!("http://{}/{path}", server.address), 0, 8).as_deref(), Ok(&b"12345678"[..]), "{path}");
+            assert_eq!(asked.load(SeqCst), 2, "{path}");
+        }
+        asked.store(0, SeqCst);
+        let error = fetch_range(&format!("http://{}/none", server.address), 0, 8).unwrap_err();
+        assert!(error.contains("returned error: 404") && asked.load(SeqCst) == 1, "{error}, asked {} times", asked.load(SeqCst));
+    }
+
     /// A range whose server falls silent after its headers is given up, and one that trickles in is not.
     #[test]
     fn a_stalled_range_is_given_up_and_a_slow_one_is_not() {
@@ -856,8 +920,9 @@ pub(crate) mod tests {
                 let n = stream.read(&mut request).unwrap();
                 let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/8\r\n\r\n");
                 if request[..n].starts_with(b"GET /slow") {
+                    // Longer than a stall may take in all, each pause with room for a busy machine.
                     for byte in b"12345678" {
-                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        std::thread::sleep(std::time::Duration::from_millis(500));
                         let _ = stream.write_all(&[*byte]);
                     }
                 }
