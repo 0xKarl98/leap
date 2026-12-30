@@ -41,6 +41,7 @@ mod lrat;
 pub(crate) use guard_msgs::guard_char_case;
 mod discr_tree;
 mod handles;
+pub(crate) use handles::{expr_handle_with_tag, tags as expr_tags};
 mod info;
 mod ir_compare;
 pub use ir_compare::executable::compare as compare_executable_abi;
@@ -8818,6 +8819,7 @@ impl<C: Core> Elab<C> {
     /// what they declare and the records of what they add are the module's.
     pub(crate) fn lean_meta_derive(&mut self, class: crate::name::Name, types: &[crate::name::Name]) -> R<()> {
         let deriving_ref = self.deriving_ref.clone();
+        let before = self.aux_decls.len();
         let Some(mut meta) = Meta::enter(self) else { return err("deriving handlers without the meta layer") };
         let cls = syntax::lean_name_owned(&mut meta.rt.host, class);
         let ts: Vec<_> = types.iter().map(|&t| syntax::lean_name_owned(&mut meta.rt.host, t)).collect();
@@ -8839,6 +8841,7 @@ impl<C: Core> Elab<C> {
         match r {
             Ok(Some(recs)) => {
                 self.take_records(recs)?;
+                self.commit_aux_since(before)?;
                 if threw {
                     self.publish_command_entries();
                     self.retain_meta_traces()?;
@@ -8854,6 +8857,7 @@ impl<C: Core> Elab<C> {
     /// Lean's delta deriving of the classes `classes` (`derivingClass` syntax) for the definition `decl`, run on
     /// the meta layer: it is Lean's elaborator's.
     pub(crate) fn lean_meta_def_deriving(&mut self, decl: crate::name::Name, classes: &[crate::syntax::Syntax]) -> R<()> {
+        let before = self.aux_decls.len();
         let Some(mut meta) = Meta::enter(self) else { return err("delta deriving without the meta layer") };
         let n = syntax::lean_name_owned(&mut meta.rt.host, decl);
         let source = meta.rt.host.source.clone();
@@ -8873,6 +8877,7 @@ impl<C: Core> Elab<C> {
         match r {
             Ok(Some(recs)) => {
                 self.take_records(recs)?;
+                self.commit_aux_since(before)?;
                 if threw {
                     self.publish_command_entries();
                     self.retain_meta_traces()?;
@@ -9177,6 +9182,7 @@ impl<C: Core> Elab<C> {
                     elab.linter_realized = linter_realized;
                     elab.branch_realized = branch_realized;
                     elab.command_aux_name_idx = command_aux_name_idx;
+                    elab.aux_name_idx = command_aux_name_idx;
                     elab.parser_view = parser_view;
                     elab.replace_ref(setup_ref);
                 },
