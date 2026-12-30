@@ -4743,6 +4743,8 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
                 }
             }
             flush_pending_lint!(barrier);
+            // What an earlier command's linters or proof added, before a command that can take long.
+            if early_errors.wants() { early_errors.found(e.first_errors(super::early_errors::KEPT)); }
         }
         let heap_start = lean_rt::obj::small_object_reserved();
         let terminal = Frontend::is_terminal(&cx.ps, &stx);
@@ -5125,7 +5127,7 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
         // Its messages come with the module's end, and a later command can take long.
         if early_errors.wants() {
             let mut errors = e.first_errors(super::early_errors::KEPT);
-            if let Some(captured) = &captured_lint && let Ok(pending) = e.pending_errors(&captured.lint) { errors.extend(pending); }
+            if let Some(captured) = &mut captured_lint && let Ok(pending) = e.pending_errors(&mut captured.lint) { errors.extend(pending); }
             early_errors.found(errors);
         }
         if let Some(proof) = scheduled {

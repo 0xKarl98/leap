@@ -8365,6 +8365,8 @@ pub(crate) struct PendingCommandLint {
     task_logs: Vec<super::TaskLog>,
     decl_kernel: rustc_hash::FxHashMap<Name, super::DeclKernelPos>,
     pub(crate) frame: LintFrame,
+    /// The task messages that [`Elab::pending_messages`] rendered.
+    rendered: Vec<std::rc::Rc<super::log::Message>>,
 }
 
 /// The native command inputs move into whichever runtime runs the linters.
@@ -8434,6 +8436,14 @@ impl EditorInput {
             self.info.replace_trees(trees);
             self.ready = None;
         }
+    }
+
+    /// The first messages, as many as `before` has of the command's own and of its report, become `now`.
+    pub(crate) fn replace_messages(&mut self, before: [usize; 2], now: [Vec<Obj>; 2]) {
+        let [own, report] = now;
+        self.messages.splice(..before[0], own);
+        self.report_messages.splice(..before[1], report);
+        self.ready = None;
     }
 
     pub(crate) fn push_messages(&mut self, msgs: impl IntoIterator<Item = Obj>) {
@@ -9047,12 +9057,17 @@ impl<C: Core> Elab<C> {
     }
 
     /// The messages of the command that `pending` has, its own and its tasks', before its kernel checks and linters add theirs.
-    pub(crate) fn pending_messages(&mut self, pending: &PendingCommandLint) -> R<[Vec<std::rc::Rc<super::log::Message>>; 2]> {
-        self.messages_so_far(&pending.messages, &pending.task_logs)
+    pub(crate) fn pending_messages(&mut self, pending: &mut PendingCommandLint) -> R<[Vec<std::rc::Rc<super::log::Message>>; 2]> {
+        let hb = self.m.enter_realization_heartbeats();
+        let messages = self.messages_so_far(&pending.messages, &pending.task_logs);
+        self.m.leave_realization_heartbeats(hb);
+        let messages = messages?;
+        pending.rendered = messages[1].clone();
+        Ok(messages)
     }
 
     /// The lines of the errors among [`Self::pending_messages`].
-    pub(crate) fn pending_errors(&mut self, pending: &PendingCommandLint) -> R<Vec<String>> {
+    pub(crate) fn pending_errors(&mut self, pending: &mut PendingCommandLint) -> R<Vec<String>> {
         let failed = |log: &super::log::MessageLog| log.has_errors() || log.snapshot_tasks.as_ref().is_some_and(Self::finished_task_failed);
         if !failed(&pending.messages) && !pending.task_logs.iter().any(|t| failed(&t.log)) { return Ok(Vec::new()); }
         let messages = self.pending_messages(pending)?;
@@ -9110,6 +9125,7 @@ impl<C: Core> Elab<C> {
                 all,
                 parser_view: self.parser_view.clone(),
             },
+            rendered: Vec::new(),
         };
         Ok(pending)
     }
@@ -9128,6 +9144,7 @@ impl<C: Core> Elab<C> {
                 top_ref, goals_accomplished, command_pos, command_scope, quot, suppress_elab_errors, output, refused_exponents,
                 linter_realized, branch_realized, command_aux_name_idx, all: _, parser_view,
             },
+            rendered,
         } = pending;
         let sync_msg_count = messages.iter().filter(|m| !m.reported).count();
         let hb = self.m.enter_realization_heartbeats();
@@ -9153,6 +9170,7 @@ impl<C: Core> Elab<C> {
                     elab.suppress_elab_errors = suppress_elab_errors;
                     elab.messages = messages;
                     elab.task_logs = task_logs;
+                    elab.rendered_early = rendered;
                     elab.decl_kernel = decl_kernel;
                     elab.set_command_output(output);
                     elab.linter_realized = linter_realized;

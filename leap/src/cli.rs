@@ -10033,6 +10033,10 @@ fn log_progress(cfg: BuildCfg, line: &str) {
     }
 }
 
+fn log_error(cfg: BuildCfg, line: &str) {
+    if !cfg.is_raw_lean() { write_log_line(cfg, line, false); }
+}
+
 fn log_warn(cfg: BuildCfg, line: &str) {
     if !cfg.is_raw_lean() && cfg.out_level <= LogLevel::Warning {
         write_log_line(cfg, line, false);
@@ -11188,6 +11192,7 @@ fn run_build_streaming(
     let mut last_activity = started;
     let mut startup_noted = false;
     let mut checks = crate::kernel::running::Told::of(out);
+    let mut interrupted = None;
 
     let drain_file = |path: &Path, offset: &mut u64, seen: &mut usize, seen_modules: &mut rustc_hash::FxHashMap<String, SeenRow>, failed: &mut Vec<String>, startup_noted: &mut bool| {
         let Ok(mut f) = std::fs::File::open(path) else { return };
@@ -11272,16 +11277,17 @@ fn run_build_streaming(
             last_activity = std::time::Instant::now();
         }
         if leap_sys::process::received_signal() != 0 {
+            interrupted = Some(checks.unfinished());
             #[cfg(unix)]
             if guard.pgid > 0 {
                 let _ = leap_sys::process::kill(guard.pgid, true);
             }
             break child.wait().expect("wait for the build");
         }
-        for told in checks.news() {
-            startup_noted = true;
-            log_line(cfg, &told);
-        }
+        let (errors_now, news) = checks.news();
+        startup_noted |= !errors_now.is_empty() || !news.is_empty();
+        for told in errors_now { log_error(cfg, &told); }
+        for told in news { log_line(cfg, &told); }
         if seen == 0 && !startup_noted && started.elapsed() >= std::time::Duration::from_secs(2) {
             startup_noted = true;
             log_progress(cfg, "Loading toolchain and dependency snapshot...");
@@ -11294,7 +11300,7 @@ fn run_build_streaming(
     guard.disarm();
     for told in checks.rest() { log_line(cfg, &told); }
     if leap_sys::process::received_signal() != 0 {
-        keep_interrupted_log(cfg, log_path, &checks.unfinished());
+        keep_interrupted_log(cfg, log_path, &interrupted.unwrap_or_else(|| checks.unfinished()));
         check_received_signal();
     }
     report_build_output(&errors).unwrap_or_else(|e| fail(&e));
@@ -11311,15 +11317,16 @@ fn run_build_streaming(
 }
 
 /// Keep the log of a build that is interrupted where a finished build has its own, with what was `unfinished`.
-fn keep_interrupted_log(cfg: BuildCfg, log_path: &Path, unfinished: &[String]) {
+fn keep_interrupted_log(cfg: BuildCfg, log_path: &Path, unfinished: &crate::kernel::running::Unfinished) {
     use std::io::Write;
     let kept = log_path.with_file_name("build.log");
     let written = std::fs::File::options().append(true).open(log_path).and_then(|mut log| {
         writeln!(log, "the build was interrupted")?;
-        unfinished.iter().try_for_each(|told| writeln!(log, "{told}"))
+        unfinished.errors.iter().map(|(error, _)| error).chain(&unfinished.checks).try_for_each(|line| writeln!(log, "{line}"))
     });
+    for (error, _) in unfinished.errors.iter().filter(|(_, told)| !told) { log_error(cfg, error); }
     if written.and_then(|()| std::fs::rename(log_path, &kept)).is_err() { return; }
-    for told in unfinished { log_line(cfg, told); }
+    for check in &unfinished.checks { log_line(cfg, check); }
     log_line(cfg, &format!("The build was interrupted. Its log: {}", kept.display()));
 }
 

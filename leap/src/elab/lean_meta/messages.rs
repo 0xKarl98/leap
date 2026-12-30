@@ -1284,6 +1284,12 @@ pub(super) fn render_texts<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     for m in unrendered {
         let lean = m.lean.as_ref().expect("a message without text is Lean's");
         let environment = lean.environment.take().expect("an unformatted message keeps its environment");
+        // Formatting can run code, so that each occurrence is formatted once.
+        let early = &mut rt.elab().rendered_early;
+        if let Some(at) = early.iter().position(|e| e.lean.as_ref().is_some_and(|e| e.message().same(lean.message()))) {
+            m.text.set(early.remove(at).text().to_owned()).expect("the message's text is unset");
+            continue;
+        }
         let text = environment.with(rt, |rt| lean_rt::calls::message_text(rt, lean.message.clone(), Erased));
         let text = match text {
             Ok(text) => text.borrow().as_str().to_owned(),

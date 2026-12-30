@@ -2,7 +2,9 @@
 //! the module's messages come only with its end.
 //!
 //! The process that builds the module keeps them in a file beside the records of the kernel's checks
-//! ([`crate::kernel::running`]) until the module ends. The terminal is told of those that are [`LATE`] old by then.
+//! ([`crate::kernel::running`]) until the module ends. A process that dies leaves the file, which goes with the module's
+//! other incomplete outputs ([`retire`]) and before the module is built again. The terminal is told of the errors that are
+//! [`LATE`] old by then, of each once.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,9 +20,21 @@ struct Record { module: String, errors: Vec<String> }
 /// The first errors of the module that this process builds, kept until this is dropped.
 pub(super) struct Errors { file: Option<PathBuf>, record: Record }
 
+/// The file of the errors of `module` in `dir`.
+fn file(dir: &Path, module: &str) -> PathBuf { dir.join(format!("{module}.errors")) }
+
+/// Remove the errors of an attempt to build `module` that ended before the module did.
+pub(super) fn retire(module: &str) {
+    if let Some(dir) = crate::kernel::running::directory() { let _ = std::fs::remove_file(file(&dir, module)); }
+}
+
 impl Errors {
-    pub(super) fn of(module: &str) -> Self {
-        let file = crate::kernel::running::directory().map(|dir| dir.join(format!("{}.errors", std::process::id())));
+    /// Those of an attempt to build `module` that begins now.
+    pub(super) fn of(module: &str) -> Self { Self::kept_in(crate::kernel::running::directory().as_deref(), module) }
+
+    fn kept_in(dir: Option<&Path>, module: &str) -> Self {
+        let file = dir.map(|dir| file(dir, module));
+        if let Some(file) = &file { let _ = std::fs::remove_file(file); }
         Self { file, record: Record { module: module.to_owned(), errors: Vec::new() } }
     }
 
@@ -34,7 +48,7 @@ impl Errors {
             if self.wants() && !self.record.errors.contains(&error) { self.record.errors.push(error); }
         }
         let Some(file) = self.file.as_ref().filter(|_| self.record.errors.len() > before) else { return };
-        let new = file.with_extension("new");
+        let new = file.with_extension("errors.new");
         let bytes = serde_json::to_vec(&self.record).expect("a module's errors");
         let _ = std::fs::create_dir_all(file.parent().expect("a file in a directory")).and_then(|()| std::fs::write(&new, bytes)).and_then(|()| std::fs::rename(&new, file));
     }
@@ -54,7 +68,7 @@ impl Seen {
     /// What to tell at `now` of the errors kept in `dir`.
     pub(crate) fn late(&mut self, dir: &Path, now: Instant) -> Vec<String> {
         let records = records(dir);
-        self.0.retain(|(module, _), _| records.iter().any(|r| r.module == *module));
+        self.0.retain(|(module, error), (_, told)| *told || records.iter().any(|r| r.module == *module && r.errors.contains(error)));
         let mut late = Vec::new();
         for Record { module, errors } in records {
             for error in errors {
@@ -68,10 +82,11 @@ impl Seen {
         late
     }
 
-    /// The errors kept in `dir` that the terminal wasn't told of, for a build that is interrupted.
-    pub(crate) fn untold(&self, dir: &Path) -> Vec<String> {
+    /// The errors kept in `dir`, each with whether the terminal was told of it. A build that is interrupted removes them on
+    /// its way out, so this is asked before it is stopped.
+    pub(crate) fn unfinished(&self, dir: &Path) -> Vec<(String, bool)> {
         records(dir).into_iter().flat_map(|Record { module, errors }| errors.into_iter().map(move |error| (module.clone(), error)))
-            .filter(|key| !self.0.get(key).is_some_and(|&(_, told)| told)).map(|(module, error)| shown(&module, &error)).collect()
+            .map(|key| (shown(&key.0, &key.1), self.0.get(&key).is_some_and(|&(_, told)| told))).collect()
     }
 }
 
@@ -89,28 +104,72 @@ fn records(dir: &Path) -> Vec<Record> {
 mod tests {
     use super::*;
 
+    fn directory(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leap-early-errors-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn error(i: usize) -> String { format!("{i}:0: error: wrong") }
+
+    const NONE: [&str; 0] = [];
+
     #[test]
     fn an_error_is_told_once_when_its_module_goes_on() {
-        let dir = std::env::temp_dir().join(format!("leap-early-errors-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut errors = Errors { file: Some(dir.join("1.errors")), record: Record { module: "A".into(), errors: Vec::new() } };
-        let (mut seen, start) = (Seen::default(), Instant::now());
-        let error = |i: usize| format!("{i}:0: error: wrong");
-        assert_eq!(seen.late(&dir, start), Vec::<String>::new());
+        let (dir, start) = (directory("told"), Instant::now());
+        let (mut errors, mut seen) = (Errors::kept_in(Some(&dir), "A"), Seen::default());
+        assert_eq!(seen.late(&dir, start), NONE);
         errors.found(vec![error(1)]);
-        assert_eq!(seen.late(&dir, start), Vec::<String>::new());
-        assert_eq!(seen.untold(&dir), ["A (not finished): 1:0: error: wrong"]);
+        assert_eq!(seen.late(&dir, start), NONE);
+        assert_eq!(seen.unfinished(&dir), [(shown("A", &error(1)), false)]);
         errors.found(vec![error(1), error(2)]);
         assert_eq!(seen.late(&dir, start + LATE), ["A (not finished): 1:0: error: wrong"]);
-        assert_eq!(seen.untold(&dir), ["A (not finished): 2:0: error: wrong"]);
+        assert_eq!(seen.unfinished(&dir), [(shown("A", &error(1)), true), (shown("A", &error(2)), false)]);
         assert_eq!(seen.late(&dir, start + 2 * LATE), ["A (not finished): 2:0: error: wrong"]);
-        assert_eq!(seen.late(&dir, start + 3 * LATE), Vec::<String>::new());
+        assert_eq!(seen.late(&dir, start + 3 * LATE), NONE);
         errors.found((1..9).map(error).collect());
         assert!(!errors.wants());
         assert_eq!(records(&dir)[0].errors.len(), KEPT);
+        assert_eq!(seen.late(&dir, start + 4 * LATE), NONE);
         drop(errors);
-        assert_eq!(seen.late(&dir, start + 9 * LATE), Vec::<String>::new());
-        assert!(seen.0.is_empty());
+        assert_eq!(seen.late(&dir, start + 9 * LATE), NONE);
+        assert_eq!(seen.unfinished(&dir), []);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process of the first attempt dies, which leaves its file.
+    fn dead_attempt(dir: &Path, errors: Vec<String>) {
+        let mut attempt = Errors::kept_in(Some(dir), "A");
+        attempt.found(errors);
+        std::mem::forget(attempt);
+    }
+
+    #[test]
+    fn a_dead_attempt_is_forgotten() {
+        let (dir, start) = (directory("dead"), Instant::now());
+        // The module is built again without an error, while another one goes on.
+        let mut seen = Seen::default();
+        dead_attempt(&dir, vec![error(1)]);
+        assert_eq!(seen.late(&dir, start), NONE);
+        let mut other = Errors::kept_in(Some(&dir), "B");
+        other.found(vec![error(3)]);
+        let retry = Errors::kept_in(Some(&dir), "A");
+        assert_eq!(seen.unfinished(&dir), [(shown("B", &error(3)), false)]);
+        assert_eq!(seen.late(&dir, start + LATE), NONE);
+        drop(retry);
+        assert_eq!(seen.late(&dir, start + 2 * LATE), ["B (not finished): 3:0: error: wrong"]);
+        assert_eq!(seen.unfinished(&dir), [(shown("B", &error(3)), true)]);
+        // Built again with the same error, it is told once, whether before or after the first attempt died.
+        let mut seen = Seen::default();
+        dead_attempt(&dir, vec![error(1)]);
+        assert_eq!(seen.late(&dir, start), NONE);
+        assert_eq!(seen.late(&dir, start + LATE), ["A (not finished): 1:0: error: wrong"]);
+        let mut retry = Errors::kept_in(Some(&dir), "A");
+        assert_eq!(seen.late(&dir, start + 2 * LATE), ["B (not finished): 3:0: error: wrong"]);
+        retry.found(vec![error(1), error(2)]);
+        assert_eq!(seen.late(&dir, start + 3 * LATE), NONE);
+        assert_eq!(seen.unfinished(&dir), [(shown("A", &error(1)), true), (shown("A", &error(2)), false), (shown("B", &error(3)), true)]);
+        drop((retry, other));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
