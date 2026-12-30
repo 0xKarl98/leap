@@ -101,9 +101,9 @@ enum Told {
     Latest = 0,
     /// By how many others were referred to since it was last: a reference mostly repeats a recent one.
     Recent = 1,
-    /// By how many nodes that are no other's child yet come after it.
+    /// By how many nodes that are no other's child yet come after it, less than [`PENDING`].
     Pending = 2,
-    /// By the distance to it: a node before the first of these [`References`].
+    /// By the distance to it: a node before the first of these [`References`], or one that [`PENDING`] come after.
     Before = 3,
 }
 
@@ -112,6 +112,12 @@ impl Told {
         match bits & 3 { 0 => Told::Latest, 1 => Told::Recent, 2 => Told::Pending, _ => Told::Before }
     }
 }
+
+/// The most nodes that are no other's child yet that may come after one told as [`Told::Pending`], and the longest string of a name whose
+/// hash is told as [`COMPUTED`]: following a reference moves those nodes, and computing a hash reads that string, so that without a bound
+/// a small group could take a reader hours.
+const PENDING: usize = 4096;
+const HASHED: usize = 4096;
 
 /// The references among nodes that are written children first, as [`encode`] tells them and [`decode`] follows them: both
 /// keep the nodes that are no other's child yet, in order, and the order in which the others were last referred to.
@@ -220,10 +226,10 @@ impl References {
                 self.past(last as usize);
                 (Told::Recent, after)
             }
-            None => match self.pending.iter().rposition(|&p| p == node) {
-                Some(at) => {
-                    self.pending.remove(at);
-                    (Told::Pending, (self.pending.len() - at) as u32)
+            None => match self.pending.iter().rev().take(PENDING).position(|&p| p == node) {
+                Some(after) => {
+                    self.pending.remove(self.pending.len() - 1 - after);
+                    (Told::Pending, after as u32)
                 }
                 None => (Told::Before, next - node),
             },
@@ -244,7 +250,9 @@ impl References {
                 node
             }
             Told::Pending => {
-                let at = self.pending.len().checked_sub(number()? as usize + 1).ok_or("a child before the first node")?;
+                let after = number()? as usize;
+                if after >= PENDING { return Err("a child before too many".into()); }
+                let at = self.pending.len().checked_sub(after + 1).ok_or("a child before the first node")?;
                 self.pending.remove(at)
             }
             Told::Before => next.checked_sub(number()?).ok_or("a child before the first node")?,
@@ -672,7 +680,9 @@ fn name_hash(bytes: &[u8], base: u64, at: usize) -> Option<u64> {
         1 => {
             let string = place(word(2)?)?;
             let n = usize::try_from(u64_at(bytes, string.checked_add(8)?)?).ok()?;
-            lean_rt::name::string_hash(bytes.get(string + 32..(string + 32).checked_add(n.checked_sub(1)?)?)?)
+            let text = bytes.get(string + 32..(string + 32).checked_add(n.checked_sub(1)?)?)?;
+            if text.len() > HASHED { return None; }
+            lean_rt::name::string_hash(text)
         }
         _ => word(2).filter(|w| w % 2 == 1)? >> 1,
     };
@@ -1560,6 +1570,45 @@ pub(super) mod tests {
         };
         packed("as they are", &mut files.iter().map(|f| &f[..]));
         packed("by columns", &mut done.iter().map(|d| &d.0[..]));
+    }
+
+    /// References to nodes with more than [`PENDING`] after them that are no other's child yet, and again to the same: what was told is what
+    /// is followed, and one told by more is refused.
+    #[test]
+    fn references_past_many_pending_nodes_are_followed() {
+        let (mut dice, n) = (Dice(7), 3 * PENDING as u32);
+        let (mut teller, mut follower) = (References::default(), References::default());
+        for references in [&mut teller, &mut follower] {
+            references.start(2 * n as usize);
+            for node in 0..n { references.written(node); }
+        }
+        let mut ways = [0; 4];
+        for next in n..2 * n {
+            for node in [dice.below(n as usize) as u32, if next % 2 == 0 { next - 1 } else { dice.below(next as usize) as u32 }] {
+                let (told, number) = teller.tell(node, next);
+                ways[told as usize] += 1;
+                assert_eq!(follower.follow(told, || Ok(number), next), Ok(node), "{told:?} {number}");
+            }
+            teller.written(next);
+            follower.written(next);
+        }
+        assert!(ways.iter().all(|&n| n > 0), "{ways:?}");
+        assert!(follower.follow(Told::Pending, || Ok(PENDING as u32), 2 * n).unwrap_err().contains("too many"));
+    }
+
+    /// A name whose string is longer than [`HASHED`] has its hash as it is.
+    #[test]
+    fn a_name_s_hash_is_computed_up_to_a_length() {
+        for (len, is_computed) in [(HASHED, true), (HASHED + 1, false)] {
+            let text = vec![b'a'; len];
+            let string = [longs(&[u64::from(STRING) << 56, len as u64 + 1, len as u64 + 1, len as u64]), text.clone(), vec![0]].concat();
+            let mut bytes = string;
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+            let at = bytes.len();
+            let base = 1 << 20;
+            bytes.extend(longs(&[1 << 56 | 2 << 48 | 32 << 32, 1, base, 0]));
+            assert_eq!(name_hash(&bytes, base, at), is_computed.then(|| lean_rt::name::mix_hash(1723, lean_rt::name::string_hash(&text))));
+        }
     }
 
     /// A group decodes to its files ([`encode`] checks it), each coder taking its part, and is no larger than they need.
