@@ -1003,9 +1003,13 @@ impl<C: Core> Sync<C> {
     }
 
     /// Remove `versions[idx]` and rebuild the index; only called from `callback_context`
-    /// (at most once per callback frame, where `versions` is small).
+    /// (at most once per callback frame, where `versions` is small). The removed version may be the one that stood for
+    /// the next.
     fn remove_version(&mut self, idx: usize) {
         self.versions.remove(idx);
+        if let Some(next) = self.versions.get_mut(idx) {
+            next.barrier = true;
+        }
         self.rebuild_version_index();
     }
 
