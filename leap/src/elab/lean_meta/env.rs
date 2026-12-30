@@ -4992,19 +4992,19 @@ pub(super) fn retire_rolled_back(exts: &mut Exts, removed: Vec<std::sync::Arc<su
 impl Exts {
     /// Release the retired records and discarded constants no live constants object sees.
     fn purge_retired(&mut self) {
-        if self.retired.is_empty() && self.discarded.is_empty() { return; }
+        let kept = self.retired.iter().map(|r| r.epoch).chain(self.discarded.values().flatten().map(|&(e, _)| e));
+        let Some(oldest) = kept.min() else { return };
         let mut live: Vec<usize> = self.live_epochs.borrow().keys().copied().collect();
         if let Some(local) = &self.reader_live_epochs {
             live.extend(local.borrow().keys().copied());
         }
-        let epochs = &self.epochs;
-        let seen = |e: usize| live.iter().any(|&l| epochs.sees(l, e));
+        let seen = self.epochs.seen_by(live, oldest);
         self.discarded.retain(|_, forms| {
-            forms.retain(|&(e, _)| seen(e));
+            forms.retain(|&(e, _)| seen.contains(e));
             !forms.is_empty()
         });
         let before = self.retired.len();
-        self.retired.retain(|r| seen(r.epoch));
+        self.retired.retain(|r| seen.contains(r.epoch));
         if self.retired.len() != before {
             self.retired_revision += 1;
             self.retired_views.clear();
