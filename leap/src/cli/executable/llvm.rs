@@ -473,7 +473,7 @@ pub(crate) fn bundle_base_world(ws_base: &Path, base_key: &Hash, out: &Path) -> 
 
 /// Load or build the cached zero-deserialization `FlatBaseWorld` for the toolchain's base set
 /// (`Init`, `Std`, `Lean`, `Lake`). Checks a release-bundled `programs/exe-world-base.bin` first,
-/// then `~/.cache/leap/exe-world-base-v4-<build>-<key>.bin`, falling back to building from `ws_base`.
+/// then the per-user cache file under `~/.cache/leap`, falling back to building from `ws_base`.
 pub(super) fn load_base_world(
     ws_base: &Path,
     base_key: &Hash,
