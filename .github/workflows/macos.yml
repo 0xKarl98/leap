@@ -2,6 +2,10 @@
 # `Actions / macos` of each pull request that changes Rust/Lean runtime, system layer, CLI, build, or installer code,
 # with no secrets and a read-only token. It tests kernel, leap-sys, lean-native, lean-rt, and leap, builds leap-elab
 # and the toolchain's native library, and exercises install.sh + leap-launch + leap-unpack + `leap update`.
+#
+# Draft PRs and PRs pushed while a `release-macos.yml` run is active (status != "completed") skip `Actions / macos`
+# via the `gate` job so the five hosted macos-15 runners stay free for the release (~5 hours). Nothing automatically
+# restarts a skipped check afterwards: it runs on the next push, on `ready_for_review`, or when re-run by hand.
 name: macos
 on:
   pull_request:
@@ -19,7 +23,6 @@ on:
       - .github/workflows/macos.yml
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: macos-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -31,6 +34,8 @@ jobs:
     name: macOS check gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
@@ -45,7 +50,7 @@ jobs:
             exit 0
           fi
           active=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release-macos.yml/runs?per_page=20" \
-            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested")] | length' \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length' \
             || echo 0)
           if [ "${active:-0}" -gt 0 ]; then
             echo "macOS release workflow has $active active run(s); yielding macos-15 runners to the release."
