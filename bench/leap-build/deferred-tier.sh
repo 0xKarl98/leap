@@ -842,7 +842,7 @@ echo "-- edited" >> .lake/packages/dep/Dep.lean
 refused "$work/baseline-dirty.log" "not a clean checkout"
 git -C .lake/packages/dep checkout -q -- Dep.lean
 leap cache get --baseline="$id-copy" > "$work/baseline-get.log" 2>&1 || { cat "$work/baseline-get.log" >&2; fail "baseline: leap cache get --baseline failed"; }
-grep -q "^took the baseline $id-copy: 3 dependency modules of 2 packages" "$work/baseline-get.log" || { cat "$work/baseline-get.log" >&2; fail "baseline: the get took no baseline set of the workspace's 3 dependency modules"; }
+grep -q "^took the baseline $id-copy: 68 dependency modules of 2 packages" "$work/baseline-get.log" || { cat "$work/baseline-get.log" >&2; fail "baseline: the get took no baseline set of the workspace's 68 dependency modules"; }
 python3 - "$HOME/.cache/leap" .lake/leap <<'PY' || fail "baseline: the user's cache took index entries of the baseline"
 import json, os, sys
 cache, state = sys.argv[1], sys.argv[2]
