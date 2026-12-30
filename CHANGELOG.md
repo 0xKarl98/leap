@@ -3,11 +3,11 @@
 ## Unreleased
 
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
-- Under a memory limit, as in a container, on CI or in a systemd slice, `leap build` estimates better how many lanes fit. Before, it counted file cache that the system can take back as used memory, and could build one module at a time to the end (#1500).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
 - A build takes about 8 MB less memory, as much as 0.17 had added: leap no longer keeps a second copy of the parser of declarations (#1454).
+- Under a memory limit, as in a container, on CI or in a systemd slice, `leap build` estimates better how many lanes fit. Before, it counted file cache that the system can take back as used memory, and could build one module at a time to the end (#1500).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - `leap env lean FILE` and `leap lean FILE` no longer build modules of dependencies that the file doesn't import, when the leap cache doesn't have them. In Clean, which uses two packages that the cache lacks, a first file over parts of Mathlib takes 10.6 s instead of 21.4 s. `leap lean FILE` also runs no more jobs of libraries that the file doesn't import, such as those that a library `needs` (#1403).
 - `leap env lean --run` runs a script again when a module below its imports has got another build that its imports don't see the difference of, as after an edit of a proof in a file with the module system. Before, it said that the object file of an import does not exist, and another `leap build` didn't help. When the imports have to be built again, the error now says that and names `leap build` (#1312).
