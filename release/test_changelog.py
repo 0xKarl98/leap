@@ -150,6 +150,29 @@ class Changelog(unittest.TestCase):
         changelog.section(self.root, {"4.37-0.19": cut})
         self.assertEqual((self.left(), x.read_text()), (["x.md"], "- Something else.\n"))
 
+    def test_a_release_of_fixes_alone(self) -> None:
+        first = self.commit({"changelog.d/a.md": "- A.\n", "changelog.d/one.md": "- **4.37 only**: One.\n", "CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- First.\n")})
+        self.git("checkout", "-q", "-b", "source-19")
+        self.release(v4_37=first)
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "x", "source-19")
+        self.commit({"changelog.d/later.md": "- Later.\n"})
+        before = (self.root / "CHANGELOG.md").read_text()
+        # From the commit before the section, which still has the entries of 0.19.
+        fixes = self.branch("wrong", first, {"changelog.d/b.md": "- B.\n"})
+        self.git("checkout", "-q", "main")
+        with self.assertRaisesRegex(changelog.Refused, r"has these already.*\n- First\.\n- A\.\n- \*\*4\.37 only\*\*: One\.$"):
+            changelog.section(self.root, {"4.37-0.20": fixes})
+        self.assertEqual(((self.root / "CHANGELOG.md").read_text(), self.left()), (before, ["later.md"]))
+        # From the release's own.
+        fixes = self.branch("source-20", source, {"changelog.d/b.md": "- B.\n"})
+        text = self.release_as("4.37-0.20", fixes)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "-m", "x", "source-20")
+        self.assertEqual(((self.root / "CHANGELOG.md").read_text(), self.left()), (text, ["later.md"]))
+        self.assertEqual(text, before.replace("## 4.37-0.19", "## 4.37-0.20\n\n- B.\n\n## 4.37-0.19"))
+
     def test_what_is_refused(self) -> None:
         def refused(why: str, **commits: str) -> None:
             before = (self.root / "CHANGELOG.md").read_text(), self.left()

@@ -10,6 +10,8 @@ Entries can also stand under "Unreleased" in CHANGELOG.md itself. Those of the f
 Those that only another COMMIT has are named on stderr, to be added by hand if the release is to tell of them: they can be of that branch
 alone, or the older words of one that an earlier section has.
 
+An entry that an earlier section of CHANGELOG.md has already is refused: the COMMIT then still has it from before that release.
+
 The section depends on the arguments alone. So every branch gets the same one, and merging one into the other has nothing to decide."""
 from __future__ import annotations
 
@@ -75,9 +77,12 @@ def without(those: list[str], taken: list[str]) -> list[str]:
     return left
 
 
+ONLY = re.compile(r"^- \*\*[^*]+ only\*\*: ")
+
+
 def only(entry: str, tags: list[str]) -> str:
     """`entry` as one of the releases `tags` alone."""
-    if re.match(r"- \*\*[0-9.]+ only\*\*", entry):
+    if ONLY.match(entry):
         return entry
     versions = " and ".join(tag.rsplit("-", 1)[0] for tag in tags)
     return f"- **{versions} only**: {entry[2:]}"
@@ -108,6 +113,9 @@ def section(root: Path, releases: dict[str, str]) -> list[str]:
             left[file] = without(entries(name, file.read_text()), made)
     if not released:
         raise Refused("no entry")
+    old = {ONLY.sub("- ", part.strip("\n")) for part in re.split(r"\n(?=\S)", after)}
+    if again := [entry for entry in released if ONLY.sub("- ", entry) in old]:
+        raise Refused("an earlier section has these already, so take them out of the release's commit, which should follow the last release's:\n" + "\n".join(again))
     text = "".join(f"{part}\n\n" for part in ["\n".join(later), f"## {', '.join(releases)}", "\n".join(released)] if part)
     path.write_text(f"{before}\n{text}{after}".rstrip("\n") + "\n")
     for file, kept in left.items():
