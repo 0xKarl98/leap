@@ -3296,7 +3296,7 @@ fn restore_compressed_alias<C: Core>(
             let ctx = rt.elab().m.mdecl(j).lctx;
             let x = to_expr_in(rt, ctx, new_val.borrow().erase())?;
             if rt.elab().m.assignment(j) != Some(x) {
-                rt.elab().m.reassign_pub(j, x);
+                rt.elab().m.reassign_given(j, x);
             }
         }
     }
@@ -4258,7 +4258,7 @@ pub(super) fn record_compression<C: Core>(
                     let ctx = rt.elab().m.mdecl(j).lctx;
                     let x = to_expr_in(rt, ctx, new_val.borrow().erase())?;
                     if rt.elab().m.assignment(j) != Some(x) {
-                        rt.elab().m.reassign_pub(j, x);
+                        rt.elab().m.reassign_given(j, x);
                     }
                 }
             }
