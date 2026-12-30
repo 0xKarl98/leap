@@ -1366,6 +1366,7 @@ impl Programs {
                                 inputs_hash: *o_inputs_hash,
                                 o_stamp,
                                 refused: refused.clone(),
+                                ll_hash: None,
                             })
                         {
                             let _ = super::write_atomic(meta_path, &meta_bytes);
