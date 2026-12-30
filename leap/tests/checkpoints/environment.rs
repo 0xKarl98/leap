@@ -1112,6 +1112,44 @@ fn a_failed_update_hook_fails_the_command() {
     assert!(success && text.contains("update.lock"), "{text}");
 }
 
+/// The first build of a workspace with a `lakefile.lean` and no manifest starts Lake's part of leap once, also with a dependency in a local folder:
+/// it makes the manifest, plans the build and runs the custom targets. A target can start `lake` in the workspace.
+#[test]
+fn the_first_build_starts_lake_once() {
+    let fixture = Project::temporary("first_build_once");
+    let root = &fixture.0;
+    let (_, leap_home, elan) = leap_install(root);
+    let lake = root.join("bin/lake");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), &lake).unwrap();
+    let run = |name: &str, args: &[&str]| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("dep")).unwrap();
+        for (path, source) in [
+            ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+            ("lakefile.lean", include_str!("../fixtures/first_build_once.lean")),
+            ("Root.lean", "import Dep\nexample : dep = 1 := rfl\n"),
+            ("dep/lakefile.lean", "import Lake\nopen Lake DSL\n\npackage dep\n\nlean_lib Dep\n"),
+            ("dep/Dep.lean", "def dep : Nat := 1\n"),
+        ] {
+            std::fs::write(dir.join(path), source).unwrap();
+        }
+        let mut command = Command::new(&lake);
+        command.current_dir(&dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        let out = run_fixture_command(&mut command);
+        (dir, out.status.success(), [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap()).concat())
+    };
+    let (dir, success, text) = run("build", &["build"]);
+    assert!(success, "{text}");
+    assert_eq!(text.matches("no previous manifest, creating one from scratch").count(), 1, "{text}");
+    let ran = std::fs::read_to_string(dir.join("ran.txt")).unwrap();
+    assert!(ran.contains("\0--run-main\0meta-update\0") && ran.ends_with("nested\n"), "{ran:?}");
+    // An error after the update is the plan's, and is said once.
+    let (dir, success, text) = run("unknown", &["build", "Nowhere"]);
+    assert!(!success && text.matches("unknown target `Nowhere`").count() == 1, "{text}");
+    assert!(dir.join("lake-manifest.json").is_file());
+}
+
 /// Commands that run at once in a workspace without a manifest update it once, and wait for its hook to end, also one that
 /// starts when the manifest is there already. A command that the hook runs doesn't wait (#1464).
 #[test]
