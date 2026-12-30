@@ -1508,6 +1508,7 @@ impl LspSession {
         lsp_phase("open: begin module and header");
         let init_params_obj = cx.e.lean_meta_lsp_parse_init_params(&config.init_params_json).ok();
         let lean_file_map = cx.e.lean_meta_lsp_mk_file_map(text).ok();
+        cx.e.message_form = lean_file_map.clone().map(|fm| (fm, config.has_widgets));
         let header = header_info(&mut cx.e, &mut fe, &header.to_syntax(), file_map, lean_file_map.as_ref(),
             config.silent_diagnostic_support, config.has_widgets);
         lsp_phase("open: header snapshot");
@@ -1703,6 +1704,7 @@ impl LspSession {
         self.snapshots_valid_for_version = false;
         if !is_initial || self.lean_file_map.is_none() {
             self.lean_file_map = self.cx.e.lean_meta_lsp_mk_file_map(new_text).ok();
+            self.cx.e.message_form = self.lean_file_map.clone().map(|fm| (fm, self.has_widgets));
         }
         self.doc_complete = false;
         self.cached_doc = None;
@@ -3329,6 +3331,10 @@ fn messages_to_interactive_diags(
     let mut out = Vec::new();
     for m in msgs {
         if m.reported {
+            continue;
+        }
+        if let Some(written) = m.interactive.get() {
+            out.push(written.clone());
             continue;
         }
         let start_byte = file_map.lsp_to_utf8(file_map.lean_pos_to_lsp(m.line, m.column));
