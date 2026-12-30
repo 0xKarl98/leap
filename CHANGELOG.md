@@ -3,7 +3,6 @@
 ## Unreleased
 
 - A project that uses Mathlib needs about 1 GB less disk space, and each edit opens about 19,000 fewer files: documentation and compiler data that is rarely read is opened when it is first needed. Builds after an edit and files that import Mathlib are about 0.1 s faster (#1389).
-- `leap build` in a project with many cached modules reads far less when their files are not in memory: 21,800 modules from the cache on a slow disk take 238 s instead of 464 s. It no longer reads every source a second time and no longer opens every artifact to look a module up (`--no-olean`) and to write the project's set. These phases also show how far they are when they take long (#1441, #1442).
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - Messages that show a whole command keep its doc comments. With Lean 4.37, `/-- text -/` was shown as `/---/`.
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
@@ -21,6 +20,7 @@
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
+- `leap build` in a project with many cached modules reads far less when their files are not in memory: 21,800 modules from the cache on a slow disk take 238 s instead of 464 s. It no longer reads every source a second time and no longer opens every artifact to look a module up (`--no-olean`) and to write the project's set. These phases also show how far they are when they take long (#1441, #1442).
 - With a git rule that rewrites the URLs of dependencies (`url.<base>.insteadOf`), leap no longer sets the same URLs again and resolves the workspace anew in every command. In a project with one dependency, a `leap build` with nothing to do started 11 git processes and now starts 1 (#1519).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).
