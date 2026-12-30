@@ -561,11 +561,23 @@ grep "^Proof.lean: " "$work/editor-down.log" > "$work/editor-down-proof.log" || 
 diff "$work/editor-down-proof.log" "$work/editor-up-proof.log" >&2 || fail "editor: other messages of Proof.lean with the server down than online"
 
 # 6b. A hover shows its constant's documentation, a cold entry of its module: of the modules that the file imports, that completes this one
-# alone. Nothing completes the others in the background, as the get's request for it is taken away.
+# alone. Opening the file the first time writes the kernel image of its imports, which completes them: they are cut back to their first
+# parts for the hover. Nothing completes them in the background, as the get's request for it is taken away.
 consumer editor-hover
 rm .lake/leap/completion-pending
 printf 'module\n\nimport Base.Above\n\n#check Base.above\n' > Hover.lean
 before=$(partial)
+LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean > "$work/editor-open.log" 2>&1 || { cat "$work/editor-open.log" >&2; fail "editor-hover: the language server failed on opening the file"; }
+python3 - "$HOME/.cache/leap" <<'PY'
+import json, os, sys
+cache = sys.argv[1]
+for f in os.listdir(os.path.join(cache, 'partial')):
+    if f.endswith('.json'):
+        os.truncate(os.path.join(cache, 'artifacts', f[:-5] + '.oleap'), json.load(open(os.path.join(cache, 'partial', f)))['cut'])
+PY
+[ "$(partial)" = "$before" ] || fail "editor-hover: $(partial) artifacts partial once cut, not $before"
+LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean > "$work/editor-open.log" 2>&1 || { cat "$work/editor-open.log" >&2; fail "editor-hover: the language server failed on opening the file again"; }
+[ "$(partial)" = "$before" ] || fail "editor-hover: opening the file again completed artifacts ($before partial before, $(partial) after)"
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean@Base.above > "$work/editor-hover.log" 2>&1 || { cat "$work/editor-hover.log" >&2; fail "editor-hover: the language server failed"; }
 grep -q "^Hover.lean: hover: .*The one above\." "$work/editor-hover.log" || { cat "$work/editor-hover.log" >&2; fail "editor-hover: no documentation of Base.above"; }
 [ "$(partial)" = $((before - 1)) ] || fail "editor-hover: $before artifacts partial before, $(partial) after, not one fewer"
