@@ -5314,15 +5314,22 @@ impl Workspace {
             if let Some(e) = fetch_error { return Err(e.into_plan_error()); }
             let _ = std::fs::remove_file(&meta_out);
             if code == 0 { self.store_lake_configs(&githash); }
+            // What the update printed is no part of what the plan's errors are told by. It is shown already, or not shown at all.
+            let mut of_update = Vec::new();
             if updates {
-                let end = memchr::memmem::find(&output, UPDATED);
-                if code != 0 && end.is_none() { return Err(PlanError::Update(output)); }
-                // What the update printed is shown already, or not shown at all.
-                if let Some(end) = end { output.drain(end..end + UPDATED.len()); }
+                match memchr::memmem::find(&output, UPDATED) {
+                    Some(end) => of_update.extend(output.drain(..end + UPDATED.len())),
+                    None if code != 0 => return Err(PlanError::Update(output)),
+                    None => {}
+                }
                 if code == 0 && resolved.is_none() {
                     let io = if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured };
                     let (code, output) = self.lake_update().run("finish-update", &[], io).unwrap_or_else(|e| fail(&e));
                     if code != 0 { return Err(PlanError::Update(if shown { Vec::new() } else { output })); }
+                    // Else the plan would begin with an update again.
+                    if !has_manifest(&self.dir) {
+                        return Err(PlanError::Update(b"error: the update left no lake-manifest.json: a post-update hook removed it\n".to_vec()));
+                    }
                     drop(updating);
                     return self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline);
                 }
@@ -5346,7 +5353,8 @@ impl Workspace {
             // Lake logs configuration diagnostics before the build monitor.
             // Quiet mode still displays materialization warnings.
             if !again && !cfg.show_info() && !cfg.is_raw_lean() && cfg.out_level <= LogLevel::Warning {
-                let text = String::from_utf8_lossy(&output);
+                of_update.extend_from_slice(&output);
+                let text = String::from_utf8_lossy(&of_update);
                 for (name, dir) in &plan.git_checkouts {
                     let warning = format!("warning: {name}: repository has local changes:\n  {}", dir.display());
                     if text.contains(&warning) { log_warn(cfg, &warning); }

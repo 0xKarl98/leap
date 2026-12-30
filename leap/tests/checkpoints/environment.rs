@@ -1168,6 +1168,18 @@ fn the_first_build_starts_lake_once() {
     // The hook changes the configuration, which the plan is made of.
     assert_eq!(std::fs::read_to_string(dir.join("hook.txt")).unwrap(), "dep\n");
     is_once(&text, "said by the changed configuration");
+    // The update runs once, whatever its hook does to the manifest.
+    let removes = format!("{DEP}\npost_update pkg do\n  let root ← getRootPackage\n  IO.FS.withFile (root.dir / \"hook.txt\") .append (·.putStrLn \"ran\")\n  \
+        IO.FS.removeFile (root.dir / \"lake-manifest.json\")\n");
+    let (dir, success, text) = run("removes", &["build"], &[("dep/lakefile.lean", &removes)]);
+    assert!(!success, "{text}");
+    is_once(&text, "a post-update hook removed it");
+    assert_eq!(std::fs::read_to_string(dir.join("hook.txt")).unwrap(), "ran\n");
+    // A message of the configuration is not taken for the plan's error, also where neither is shown as it comes.
+    let says = format!("{}\n#eval IO.eprintln \"unknown target `dummy`\"\n", include_str!("../fixtures/first_build_once.lean"));
+    let (_, success, text) = run("quiet", &["-q", "build", "Root:foo:bar"], &[("lakefile.lean", &says)]);
+    assert!(!success && !text.contains(SAYS) && !text.contains("unknown target"), "{text}");
+    is_once(&text, "invalid target specifier");
 }
 
 /// Commands that run at once in a workspace without a manifest update it once, and wait for its hook to end, also one that
