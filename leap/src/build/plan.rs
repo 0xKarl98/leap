@@ -326,6 +326,12 @@ pub struct Module {
     pub module: bool,
     /// Its header's imports (Lean's `HeaderSyntax.imports`), the toolchain's included.
     pub imports: Vec<Import>,
+    /// Whether `imports` are another's than its file's header's: a setup file's (`lean --setup`).
+    #[serde(default, rename = "givenImports", skip_serializing_if = "is_false")]
+    pub given_imports: bool,
+    /// Whether a setup file makes it a module of the module system, whatever its file's header says.
+    #[serde(default, rename = "givenModule", skip_serializing_if = "is_false")]
+    pub given_module: bool,
     /// The modules of its library's plugins ([`PluginMeta::module`]), whose initializers run before its imports' do. The module does not
     /// import them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -485,6 +491,8 @@ struct ModuleBin {
     cli_defines: Vec<(String, String)>,
     raw_lean: bool,
     by_src_owner: bool,
+    given_imports: bool,
+    given_module: bool,
     native: Option<NativeCompileSpec>,
 }
 
@@ -516,6 +524,8 @@ impl PlanBin {
                     cli_defines: m.cli_defines.clone(),
                     raw_lean: m.raw_lean,
                     by_src_owner: m.by_src_owner,
+                    given_imports: m.given_imports,
+                    given_module: m.given_module,
                     native: m.native.clone(),
                 })
                 .collect(),
@@ -588,6 +598,8 @@ impl PlanBin {
                 cli_defines: m.cli_defines,
                 raw_lean: m.raw_lean,
                 by_src_owner: m.by_src_owner,
+                given_imports: m.given_imports,
+                given_module: m.given_module,
                 native: m.native,
             });
         }
@@ -2960,6 +2972,8 @@ fn resolve_from_meta_with_kept(
             cli_defines: Vec::new(),
             raw_lean: false,
             by_src_owner,
+            given_imports: false,
+            given_module: false,
             native,
         });
         Ok(())
@@ -3996,7 +4010,7 @@ mod tests {
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -4153,7 +4167,7 @@ mod tests {
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -4352,7 +4366,7 @@ mod tests {
                     untraced_olean: false,
                     cli_defines: Vec::new(),
                     raw_lean: false,
-                    by_src_owner: false,
+                    by_src_owner: false, given_imports: false, given_module: false,
                     plugins: Vec::new(),
                     native: None,
                 },
@@ -4374,7 +4388,7 @@ mod tests {
                     untraced_olean: false,
                     cli_defines: Vec::new(),
                     raw_lean: false,
-                    by_src_owner: false,
+                    by_src_owner: false, given_imports: false, given_module: false,
                     plugins: Vec::new(),
                     native: None,
                 },
@@ -4396,7 +4410,7 @@ mod tests {
                     untraced_olean: false,
                     cli_defines: Vec::new(),
                     raw_lean: false,
-                    by_src_owner: false,
+                    by_src_owner: false, given_imports: false, given_module: false,
                     plugins: Vec::new(),
                     native: None,
                 },
@@ -5522,7 +5536,7 @@ mod tests {
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -5544,7 +5558,7 @@ mod tests {
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
