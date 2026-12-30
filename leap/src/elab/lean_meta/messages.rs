@@ -1297,7 +1297,7 @@ pub(super) fn render_texts<C: Core>(rt: &mut Rt<MetaHost<C>>) {
             None => Ok(lean_rt::calls::message_text(rt, lean.message.clone(), Erased)?.borrow().as_str().to_owned()),
             Some((file_map, widgets)) => {
                 let (interactive, text) = super::lsp_server::write_message(rt, file_map.borrow(), lean.message(), *widgets).map_err(Trap)?;
-                m.interactive.set(interactive).expect("the message is written once");
+                assert!(m.interactive.set(interactive).is_ok(), "the message is written once");
                 Ok(text)
             }
         });
