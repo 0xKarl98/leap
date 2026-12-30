@@ -17253,15 +17253,15 @@ mod tests {
     /// package that brings its own does not, however the downloads end.
     #[test]
     fn a_package_brings_its_derived_files_below_none_that_does() {
-        let archives: Vec<Archive> = [("batteries", &["batteries"][..]), ("more", &["more"]), ("mathlib", &["batteries", "mathlib"]), ("over", &["batteries", "mathlib", "over"])]
-            .into_iter().map(|(package, closure)| Archive { package: package.into(), key: [0; 32], modules: 1, closure: closure.iter().map(|p| p.to_string()).collect() }).collect();
+        let archives: Vec<super::Archive> = [("batteries", &["batteries"][..]), ("more", &["more"]), ("mathlib", &["batteries", "mathlib"]), ("over", &["batteries", "mathlib", "over"])]
+            .into_iter().map(|(package, closure)| super::Archive { package: package.into(), key: [0; 32], modules: 1, closure: closure.iter().map(|p| p.to_string()).collect() }).collect();
         for (have, bring) in [
             ([false, false, true, false], [false, false, true, false]),
             ([true, false, true, false], [false, false, true, false]),
             ([true, true, true, true], [false, true, false, true]),
             ([true, false, false, false], [true, false, false, false]),
         ] {
-            let turns = DerivedTurns::of(&archives);
+            let turns = super::DerivedTurns::of(&archives);
             let brought: Vec<bool> = std::thread::scope(|s| {
                 let turns = &turns;
                 let all: Vec<_> = (0..4).map(|i| s.spawn(move || {
