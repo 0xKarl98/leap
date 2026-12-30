@@ -458,6 +458,36 @@ leap build Root > "$work/gap-again.log" 2>&1 || { cat "$work/gap-again.log" >&2;
 gap gap-again
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-editor.log" 2>&1 || { cat "$work/gap-editor.log" >&2; fail "gap: the language server failed with the server down"; }
 gap gap-editor
+# A package of many modules more: they are added to the image, once. A package of one more is not worth an image: its module is replayed over
+# that one, by a build, after an edit of the package and in the editor.
+images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
+mkdir -p "$work/many/Many" "$work/few"
+printf 'import Lake\nopen Lake DSL\n\npackage many\n\nlean_lib Many\n' > "$work/many/lakefile.lean"
+for i in $(seq 20); do
+  printf 'import Dep\n\ntheorem Many.val%s : Dep.val = 41 := rfl\n' "$i" > "$work/many/Many/M$i.lean"
+  printf 'import Many.M%s\n' "$i"
+done > "$work/many/Many.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage few\n\nlean_lib Few\n' > "$work/few/lakefile.lean"
+printf 'import Dep\n\ntheorem Few.val : Dep.val = 41 := rfl\n' > "$work/few/Few.lean"
+for p in many few; do
+  cp "$repo/bench/leap-build/root/lean-toolchain" "$work/$p/"
+  printf '\nrequire %s from "%s"\n' "$p" "$work/$p" >> lakefile.lean
+  (exec -a lake "$leap" update) > "$work/gap-$p-update.log" 2>&1 || { cat "$work/gap-$p-update.log" >&2; fail "gap: lake update with $p failed"; }
+  sed -i "1i import ${p^}" Root.lean
+  n=$(images)
+  leap build Root > "$work/gap-$p.log" 2>&1 || { cat "$work/gap-$p.log" >&2; fail "gap: the build with the package $p failed with the server down"; }
+  gap "gap-$p"
+  [ $p = few ] || n=$((n + 1))
+  [ "$(images)" = "$n" ] || { cat "$work/gap-$p.log" >&2; fail "gap: $(images) images after the build with the package $p, not $n"; }
+done
+printf '\ntheorem Few.again : Dep.val = 41 := Few.val\n' >> "$work/few/Few.lean"
+printf '\n#print axioms Few.again\n' >> Root.lean
+leap build Root > "$work/gap-few-again.log" 2>&1 || { cat "$work/gap-few-again.log" >&2; fail "gap: the build after an edit of a package failed with the server down"; }
+gap gap-few-again
+grep -q "'Few.again' does not depend on any axioms" "$work/gap-few-again.log" || { cat "$work/gap-few-again.log" >&2; fail "gap: the build does not have the package's edit"; }
+LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-few-editor.log" 2>&1 || { cat "$work/gap-few-editor.log" >&2; fail "gap: the language server failed with a package's module to replay"; }
+gap gap-few-editor
+[ "$(images)" = "$n" ] || fail "gap: $(images) images after an edit of a package of one module, not $n"
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
