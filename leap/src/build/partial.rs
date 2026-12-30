@@ -481,14 +481,19 @@ fn fetch_frame(d: &Deferred) -> Result<Vec<u8>, String> {
     decode_frame(&d.url, &compressed)
 }
 
-/// The bytes `at..at + len` of `url`, by an HTTP range request.
+/// For how many seconds a request of [`fetch_range`] may bring nothing before it is given up.
+const STALLED: &str = if cfg!(test) { "1" } else { "30" };
+
+/// The bytes `at..at + len` of `url`, by an HTTP range request, however slow, but given up when it stalls ([`STALLED`]).
 fn fetch_range(url: &str, at: u64, len: u64) -> Result<Vec<u8>, String> {
     let mut curl = std::process::Command::new("curl");
-    curl.args(["--silent", "--show-error", "--location", "--fail", "--retry", "2", "--range"])
+    curl.args(["--silent", "--show-error", "--location", "--fail", "--retry", "2"])
+        .args(["--connect-timeout", STALLED, "--speed-limit", "1", "--speed-time", STALLED, "--range"])
         .arg(format!("{at}-{}", at + len - 1))
         .arg(url);
-    // Nothing is set up in the child, whose start would otherwise fork this process and copy its page tables: 70 ms for one with
-    // Mathlib loaded, and a search makes hundreds of requests. A `curl` that outlives this process ends at its closed pipe.
+    // Nothing is set up in the child, whose start would otherwise fork this process and copy its page tables: 40 ms for one with
+    // Mathlib loaded, and a search makes hundreds of requests. A `curl` that outlives this process ends at its closed pipe with the
+    // next bytes that come, or when it stalls.
     let out = curl.output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("{url}: {} ({})", String::from_utf8_lossy(&out.stderr).trim(), out.status));
@@ -782,6 +787,38 @@ pub(crate) mod tests {
     /// Kernel and ColdEntries sections.
     pub(in crate::build) fn artifact(store: &Path, records: &[u8]) -> Hash {
         artifact_with(store, records, &[4u8; 5000])
+    }
+
+    /// A range whose server falls silent after its headers is given up, and one that trickles in is not.
+    #[test]
+    fn a_stalled_range_is_given_up_and_a_slow_one_is_not() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 4096];
+                    let n = stream.read(&mut request).unwrap();
+                    let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/8\r\n\r\n");
+                    if request[..n].starts_with(b"GET /slow") {
+                        for byte in b"12345678" {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            let _ = stream.write_all(&[*byte]);
+                        }
+                    }
+                    // Silent until the client goes.
+                    let _ = stream.read(&mut request);
+                });
+            }
+        });
+        std::thread::scope(|s| {
+            let stalled = s.spawn(|| fetch_range(&format!("{url}/stalled"), 0, 8));
+            assert_eq!(fetch_range(&format!("{url}/slow"), 0, 8).unwrap(), b"12345678");
+            let error = stalled.join().unwrap().unwrap_err();
+            assert!(error.contains("too slow"), "{error}");
+        });
     }
 
     /// [`artifact`] with the ColdEntries section `cold`, which its deferred part holds.
