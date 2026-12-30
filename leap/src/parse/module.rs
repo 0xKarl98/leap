@@ -342,7 +342,8 @@ impl Frontend {
             if !self.file.needed.is_empty() {
                 let cats = self.scope().cats.keys().copied().collect();
                 for d in std::mem::take(&mut self.file.needed) {
-                    if let Err(e) = ps.parser_of_decl(src, &cats, d) {
+                    let read = ps.parser_of_decl(src, &cats, d).and_then(|(_, p)| super::parsers::complete_info(&mut ps.g, src, p));
+                    if let Err(e) = read {
                         ps.failures.push((d, e));
                         ps.mark_unsupported(src, d);
                     }

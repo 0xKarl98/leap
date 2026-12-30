@@ -382,6 +382,8 @@ pub struct Graph {
     pub(super) decl_nodes: FxHashMap<Pid, (Name, u32, Name)>,
     /// The declarations read where Lean does not run (the builtin tables) that failed to run in Lean too.
     pub(super) lean_unreadable: rustc_hash::FxHashSet<(Name, u32, Name)>,
+    /// The parsers run in Lean whose infos were made whole in this process ([`Graph::is_info_whole`]).
+    whole_lean: FxHashSet<Pid>,
     /// In a forked lane, avoid writing to inherited zygote graph pages.
     lane_mode: bool,
     lane_nodes: Vec<P>,
@@ -438,6 +440,7 @@ impl Graph {
         self.aliases = FxHashMap::default();
         self.symbols = FxHashMap::default();
         self.decl_nodes = FxHashMap::default();
+        self.whole_lean = FxHashSet::default();
     }
 
     pub(super) fn set_lean_handle(&mut self, id: Pid, h: u32) {
@@ -1004,6 +1007,11 @@ impl Graph {
         }
         out
     }
+
+    /// Whether the infos of all parsers run in Lean that `p` is made of were made whole here (`parsers::complete_info`).
+    pub(super) fn is_info_whole(&self, p: Pid) -> bool { self.lean_nodes(p).iter().all(|q| self.whole_lean.contains(q)) }
+
+    pub(super) fn mark_info_whole(&mut self, p: Pid) { self.whole_lean.insert(p); }
 
     /// Give the parsers run in Lean `infos` names their info, and compute again each info made of theirs.
     pub(super) fn set_lean_infos(&mut self, infos: Vec<(Pid, PInfo)>) {
@@ -2784,8 +2792,8 @@ impl<'a> Engine<'a> {
                                 let msg = format!("unknown parser {}", self.rt.names().display(id));
                                 return s.mk_unexpected(&msg, true);
                             };
-                            let Some(p) = self.g.decl_get(*d, const_id, owner) else {
-                                // Read between parses: the driver reads it and parses the command again.
+                            let Some(p) = self.g.decl_get(*d, const_id, owner).filter(|&p| self.g.is_info_whole(p)) else {
+                                // Read between parses, with all its tokens: the driver reads it and parses the command again.
                                 self.needed.push(*d);
                                 return s.mk_unexpected("parser not read yet", true);
                             };

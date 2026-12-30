@@ -2290,6 +2290,7 @@ pub(super) fn complete_info(g: &mut Graph, src: &mut Src, p: Pid) -> R<()> {
         if let Some(e) = g.lean_bind_error(q) { return Err(format!("Lean parser {}: {e}", src.names().display(decl))); }
         let info = src.lean_info(h).map_err(|e| format!("Lean parser {}: {e}", src.names().display(decl)))?;
         if let Some(info) = info && info != *known { infos.push((q, info)); }
+        g.mark_info_whole(q);
     }
     g.set_lean_infos(infos);
     Ok(())
