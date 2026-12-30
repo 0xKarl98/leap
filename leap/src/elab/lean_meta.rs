@@ -999,6 +999,7 @@ impl<C: Core> Host for MetaHost<C> {
                 if found || found_addr != 0 {
                     env::note_code_runs(rt, id, found_addr);
                 }
+                if ir.erase().tag() == 1 { env::note_extern_resolved(rt, id); }
                 if (id as usize) < rt.fns.imported_len() {
                     env::note_build_decl_resolved(rt, id);
                 }
@@ -3240,6 +3241,10 @@ enum RuntimeInitialization<C: Core> {
     Replay(lean_rt::interp::SharedImports<MetaHost<C>>, ReplayImports, Option<std::sync::Arc<[bool]>>),
 }
 
+/// The seed of `IO.rand`'s generator where Lean code is elaborated, so that a file's commands that draw random examples do so again in
+/// its next build. A program starts with a new one ([`env::seed_program`]).
+const BUILD_RAND_SEED: u64 = 0x329B_046D_D63F_A811;
+
 impl<C: Core> Meta<C> {
     fn load() -> Option<Box<Meta<C>>> {
         let path = runtime_search_path()?;
@@ -3600,6 +3605,7 @@ impl<C: Core> Meta<C> {
                 let out = lean_rt::calls::init_runtime(&mut rt, initialized_modules.borrow(), lean_rt::typed::Erased)
                     .unwrap_or_else(|t| panic!("meta layer: Leap.initRuntime: {}", t.0));
                 io_value(&mut rt, out, "the import runtime").unwrap_or_else(|t| panic!("meta layer: {}", t.0));
+                env::set_rand_seed(&mut rt, BUILD_RAND_SEED).unwrap_or_else(|t| panic!("meta layer: IO.setRandSeed: {}", t.0));
             }
         }
         log_meta("resolve_and_inits");
@@ -6752,6 +6758,7 @@ mod run_cache_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn proc_locks_check_survives_concurrent_flock_churn() {
         use super::pid_holds_flock_via_proc_locks;
         use std::sync::Arc;
@@ -9454,28 +9461,18 @@ impl<C: Core> Elab<C> {
         lsp_server::handle_inlay_hints(&mut meta.rt, doc, init_params, state, params_json, is_complete)
     }
 
-    pub(crate) fn lean_meta_lsp_collect_snap_refs(
-        &mut self,
-        file_map: Ref<'_>,
-        snap: Ref<'_>,
-    ) -> Result<lean_rt::obj::Obj, String> {
+    pub(crate) fn lean_meta_lsp_encode_snap_refs(&mut self, file_map: Ref<'_>, snap: Ref<'_>) -> Result<String, String> {
         let Some(mut meta) = Meta::enter(self) else {
             return Err("meta layer unavailable".into());
         };
-        lsp_server::collect_snap_refs(&mut meta.rt, file_map, snap)
+        lsp_server::encode_snap_refs(&mut meta.rt, file_map, snap)
     }
 
-    pub(crate) fn lean_meta_lsp_encode_module_refs(
-        &mut self,
-        version: i64,
-        mod_name: &str,
-        header: Ref<'_>,
-        parts: &[Ref<'_>],
-    ) -> Result<String, String> {
+    pub(crate) fn lean_meta_lsp_encode_direct_imports(&mut self, header: Ref<'_>) -> Result<String, String> {
         let Some(mut meta) = Meta::enter(self) else {
             return Err("meta layer unavailable".into());
         };
-        lsp_server::encode_module_refs(&mut meta.rt, version, mod_name, header, parts)
+        lsp_server::encode_direct_imports(&mut meta.rt, header)
     }
 
     /// Freeze native trees and keep async proof bodies behind their holes in `info.lazy`.
