@@ -99,7 +99,8 @@ time.sleep(50)
                 code, pids = self.python(0.5, sleep, change=raising + change)
                 self.assertEqual(code, 124)
                 self.assert_ended(pids)
-                self.report.unlink(missing_ok=True)
+                self.assertTrue(self.report.exists(), 'which says that the time was up')
+                self.report.unlink()
         # A part of it that goes wrong leaves the others.
         code, pids = self.python(0.5, sleep, change=raising + 'm.waits_for = fail')
         self.assertIn('nothing more here: FileNotFoundError: gone', self.report.read_text())
@@ -108,16 +109,12 @@ time.sleep(50)
     def test_the_report_has_limits(self):
         sleep = 'print(os.getpid(), flush=True); time.sleep(50)'
         # An `nm` that doesn't end, nor what it started, which has its output.
-        nm = self.path / 'nm'
-        nm.write_text('#!/bin/sh\nsleep 77\n')
-        nm.chmod(0o755)
-        path = f'import os; os.environ["PATH"] = {str(self.path)!r} + ":" + os.environ["PATH"]\n'
+        path = self.fake_nm('sleep 77 & echo $! >> "$0.started"; wait')
         code, pids = self.python(0.5, sleep, change=path + 'm.NAMING = 1')
         self.assertEqual(code, 124)
         self.assertLess(self.took, 30)
         self.assertRegex(self.report.read_text(), rf'stacks of process {pids[0]}\n.*\n +0x[0-9a-f]+')
-        self.assert_ended(pids)
-        self.assertNotIn('sleep\x0077\x00', ''.join(p.read_text() for p in Path('/proc').glob('[0-9]*/cmdline') if self.readable(p)))
+        self.assert_ended(pids + self.started())
         # A report that is stuck.
         code, pids = self.python(0.5, sleep, change='m.REPORTING = 1\nm.machine = lambda: m.time.sleep(60) or []')
         self.assertEqual(code, 124)
@@ -129,12 +126,43 @@ time.sleep(50)
         self.assertLess(len(self.report.read_text()), 600)
         self.assertTrue(self.report.read_text().endswith('(the report is cut off here)\n'))
 
-    @staticmethod
-    def readable(path):
-        try:
-            return path.read_text() is not None
-        except OSError:
-            return False
+    def test_the_time_for_the_report_ends_while_it_has_helpers(self):
+        sleep = 'print(os.getpid(), flush=True); time.sleep(50)'
+        # One that waits.
+        path = self.fake_nm('sleep 77 & echo $! >> "$0.started"; wait')
+        code, pids = self.python(0.5, sleep, change=path + 'm.REPORTING = 3')
+        self.assertEqual(code, 124)
+        self.assert_ended(pids + self.started())
+        # One after the other, each done at once and leaving a process: some start and end as the clean-up begins, which also finds one gone.
+        path = self.fake_nm('sleep 78 & echo $! >> "$0.started"')
+        code, pids = self.python(0.5, sleep, change=path + '''
+m.REPORTING = 3
+def table(self, file):
+    while True: m.helper(['nm'], None, m.time.monotonic() + 9)
+m.Symbols.table = table
+kill, gone = m.os.kill, []
+def kill_later(pid, signal):
+    if len(gone) < 3:
+        gone.append(pid)
+        raise ProcessLookupError
+    kill(pid, signal)
+m.os.kill = kill_later
+''')
+        self.assertEqual(code, 124)
+        self.assertGreater(len(self.started()), 5)
+        self.assert_ended(pids + self.started())
+
+    def fake_nm(self, script):
+        """Code that has `script` found as `nm`."""
+        nm = self.path / 'nm'
+        nm.write_text(f'#!/bin/sh\n{script}\n')
+        nm.chmod(0o755)
+        Path(f'{nm}.started').unlink(missing_ok=True)
+        return f'import os; os.environ["PATH"] = {str(self.path)!r} + ":" + os.environ["PATH"]\n'
+
+    def started(self):
+        """The processes that the script of `fake_nm` started."""
+        return [int(pid) for pid in (self.path / 'nm.started').read_text().split()]
 
 
 if __name__ == '__main__':

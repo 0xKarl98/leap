@@ -25,6 +25,9 @@ from pathlib import Path
 PROC = Path('/proc')
 REPORTING, NAMING, ENDING = 60, 25, 20  # seconds: for the report, in it for the functions' names, and to end the processes
 SIZE = 400_000  # characters of the report
+# Held to start, wait for or signal a child after the time is up. The report's thread holds it for a moment each; `end_all` takes it for good,
+# so that from then on no child is made or waited for but there, and a process number stays that of the child it was read for.
+CHILDREN = threading.Lock()
 FRAMES = 30  # of a thread
 STACK = 1 << 18  # bytes of a stack that are looked at
 X86 = platform.machine() == 'x86_64'
@@ -72,6 +75,21 @@ def usage(p):
     return (int(stat[11]) + int(stat[12])) / os.sysconf('SC_CLK_TCK'), int(stat[9]), int(read[1]) if read else 0
 
 
+def helper(command, out, until):
+    """Run `command` for the report, with its output to the file `out`: whether it was done by `until`."""
+    with CHILDREN:
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
+    in_time = True
+    while True:
+        with CHILDREN:
+            if child.poll() is not None:
+                return in_time
+            if time.monotonic() > until:
+                in_time = False
+                child.kill()
+        time.sleep(0.01)
+
+
 class Symbols:
     """The functions of the files that the processes have mapped, by address."""
 
@@ -83,12 +101,7 @@ class Symbols:
         for more in ([], ['-D']):
             # A file, not a pipe: what a stopped `nm` leaves behind could hold a pipe open.
             with tempfile.TemporaryFile() as out:
-                nm = subprocess.Popen(['nm', '-C', *more, '--defined-only', file], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
-                try:
-                    nm.wait(max(self.until - time.monotonic(), 0))
-                except subprocess.TimeoutExpired:
-                    nm.kill()
-                    nm.wait()
+                if not helper(['nm', '-C', *more, '--defined-only', file], out, self.until):
                     return []
                 out.seek(0)
                 rows = sorted((int(a, 16), n) for a, n in re.findall(r'^([0-9a-f]+) [tTwWiu] (.*)$', out.read().decode(errors='replace'), re.M))
@@ -243,9 +256,7 @@ def lock_waiters():
     yield from [f'  {line}' for line in text(PROC / 'locks').splitlines() if '->' in line] or ['  nobody']
 
 
-def report(path, seconds):
-    out = Report(path)
-    out.say(f'not done after {seconds:g} s')
+def report(out):
     out.part(machine)
     before = {}
     for p in below(os.getpid()):
@@ -267,10 +278,14 @@ def end_all():
     """End what is below this process. Only its own children are ended, which keep their numbers until they are waited for here; then theirs
     are its children."""
     until = time.monotonic() + ENDING
+    CHILDREN.acquire(timeout=ENDING / 2)
     while time.monotonic() < until:
-        for p in below(os.getpid()):
-            if text(p / 'stat').rpartition(')')[2].split()[1:2] == [str(os.getpid())]:
-                os.kill(int(p.name), signal.SIGKILL)
+        for thread in PROC.glob('self/task/*/children'):
+            for pid in text(thread).split():
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:
                 pass
@@ -290,10 +305,14 @@ def main():
     except subprocess.TimeoutExpired:
         pass
     try:
+        out = Report(path)
+        out.say(f'not done after {seconds:g} s')
         # In a thread, as the kernel can hold a reader of a process that is stuck.
-        reporter = threading.Thread(target=report, args=(path, seconds), daemon=True)
+        reporter = threading.Thread(target=report, args=(out,), daemon=True)
         reporter.start()
         reporter.join(REPORTING)
+    except Exception as e:
+        print(f'limited.py: no whole report: {type(e).__name__}: {e}', file=sys.stderr, flush=True)
     finally:
         try:
             end_all()
