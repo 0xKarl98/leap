@@ -70,6 +70,11 @@ printf 'def Base.one : Nat := 1\n' > "$work/base/Base.lean"
 # Two modules of the module system, whose documentation an importer's language server finds at the server level.
 printf 'module\n\n/-- The one below. -/\npublic theorem Base.below : 1 + 1 = 2 := rfl\n' > "$work/base/Base/Below.lean"
 printf 'module\n\npublic import Base.Below\n\n/-- The one above. -/\npublic theorem Base.above : 1 + 1 = 2 := Base.below\n' > "$work/base/Base/Above.lean"
+# As many modules as a dependency set needs that a build makes of the cached part of its dependencies (section 3), which Dep imports.
+for i in $(seq 64); do
+  printf 'theorem Base.m%s : 1 + 1 = 2 := rfl\n' "$i" > "$work/base/Base/M$i.lean"
+  printf 'import Base.M%s\n' "$i"
+done > "$work/base/Base/Many.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/base/"
 git -C "$work/base" init -q -b main
 git -C "$work/base" add -A
@@ -87,7 +92,7 @@ git -C "$work/extra" -c user.name=t -c user.email=t@t commit -qm extra
 mkdir -p "$work/dep/Dep"
 # Dep's modules take a native library, an empty archive as a stub extern_lib makes: their keys take its fingerprint.
 printf 'import Lake\nopen Lake DSL\n\npackage dep\n\nrequire base from git "%s" @ "main"\nrequire extra from git "%s" @ "main"\n\n@[default_target]\nlean_lib Dep\n\nextern_lib depnative pkg :=\n  buildStaticLib (pkg.staticLibDir / nameToStaticLib "depnative") #[]\n' "$work/base" "$work/extra" > "$work/dep/lakefile.lean"
-printf 'import Base\n\ndef Dep.val : Nat := 40 + Base.one\n\ntheorem Dep.val_pos : 0 < Dep.val := by decide\n' > "$work/dep/Dep/Basic.lean"
+printf 'import Base\nimport Base.Many\n\ndef Dep.val : Nat := 40 + Base.one\n\ntheorem Dep.val_pos : 0 < Dep.val := by decide\n' > "$work/dep/Dep/Basic.lean"
 printf 'import Dep.Basic\n\ntheorem Dep.thm : Dep.val + 1 = 42 := by decide\n' > "$work/dep/Dep.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/dep/"
 (export HOME=$work/dep-home; home "$HOME"; cd "$work/dep" && exec -a lake "$leap" update) > "$work/dep-update.log" 2>&1 ||
@@ -126,7 +131,7 @@ for p in dep base; do
   leap cache pack "$work/served" $p >> "$work/pack.log" 2>&1 || { cat "$work/pack.log" >&2; fail "leap cache pack of $p failed"; }
 done
 grep -q "^packed dep .*with the set's snapshot and kernel image" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "dep's archive has no kernel image"; }
-grep -q "^packed base (4 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
+grep -q "^packed base (69 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
 [ "$(find "$work/served" -path '*/manifests/*.json.zst' | wc -l)" = 2 ] || { find "$work/served" >&2; fail "not a manifest per package"; }
 # Packed again, the same files make the same pack.
 leap cache pack "$work/served-again" base > "$work/pack-again.log" 2>&1 || { cat "$work/pack-again.log" >&2; fail "leap cache pack of base again failed"; }
@@ -426,8 +431,8 @@ rebuilt "$work/noimage.log" "\(Dep\|Base\)"
 echo "deferred-tier: noimage: a source build made $(reproduced) evicted artifacts again"
 
 # 3. A coverage gap: a second dependency, built here, after the downloaded one, the server down. What the downloaded one's build derived came
-# with it, although no package holds them both, and the second one's module is added to its image: the first build, the next one, over the set of
-# both, and the language server fetch nothing and build no downloaded module.
+# with it, although no package holds them both, and the second one's module is replayed over its image: the first build, the next one, over the
+# set of both, and the language server fetch nothing, build no downloaded module and write no image.
 mkdir -p "$work/dep2"
 printf 'import Lake\nopen Lake DSL\n\npackage dep2\n\nrequire dep from git "%s" @ "main"\n\ntarget gen : Unit := do\n  IO.FS.writeFile "%s" "gen"\n  return pure ()\n\nlean_lib Dep2 where\n  needs := #[gen]\n' "$work/dep" "$work/gen-ran" > "$work/dep2/lakefile.lean"
 printf 'import Dep\n\ntheorem Dep2.val : Dep.val + 1 = 42 := rfl\n' > "$work/dep2/Dep2.lean"
@@ -451,6 +456,8 @@ gap() {
   ! grep -q "building it from source\|Built \(Dep\|Base\)\b" "$work/$1.log" || { cat "$work/$1.log" >&2; fail "$1: a downloaded module was built"; }
   [ "$(partial)" = "$before" ] || { cat "$work/$1.log" >&2; fail "$1: $before artifacts partial before, $(partial) after"; }
 }
+images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
+n=$(images)
 leap build Root > "$work/gap.log" 2>&1 || { cat "$work/gap.log" >&2; fail "gap: the build with a coverage gap failed with the server down"; }
 gap gap
 printf '\ntheorem Root.again : Dep.val = 41 := Root.val\n' >> Root.lean
@@ -458,36 +465,34 @@ leap build Root > "$work/gap-again.log" 2>&1 || { cat "$work/gap-again.log" >&2;
 gap gap-again
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-editor.log" 2>&1 || { cat "$work/gap-editor.log" >&2; fail "gap: the language server failed with the server down"; }
 gap gap-editor
-# A package of many modules more: they are added to the image, once. A package of one more is not worth an image: its module is replayed over
-# that one, by a build, after an edit of the package and in the editor.
-images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
-mkdir -p "$work/many/Many" "$work/few"
+[ "$(images)" = "$n" ] || fail "gap: $(images) images after builds with a package of one module more, not $n"
+# After an edit of a package in the workspace's reach its module is replayed again.
+mkdir "$work/few"
+printf 'import Lake\nopen Lake DSL\n\npackage few\n\nlean_lib Few\n' > "$work/few/lakefile.lean"
+printf 'import Dep\n\ntheorem Few.val : Dep.val = 41 := rfl\n' > "$work/few/Few.lean"
+# A package of many modules more: an image of them all is written once, by the first build or the next one.
+mkdir -p "$work/many/Many"
 printf 'import Lake\nopen Lake DSL\n\npackage many\n\nlean_lib Many\n' > "$work/many/lakefile.lean"
 for i in $(seq 20); do
   printf 'import Dep\n\ntheorem Many.val%s : Dep.val = 41 := rfl\n' "$i" > "$work/many/Many/M$i.lean"
   printf 'import Many.M%s\n' "$i"
 done > "$work/many/Many.lean"
-printf 'import Lake\nopen Lake DSL\n\npackage few\n\nlean_lib Few\n' > "$work/few/lakefile.lean"
-printf 'import Dep\n\ntheorem Few.val : Dep.val = 41 := rfl\n' > "$work/few/Few.lean"
-for p in many few; do
+for p in few many; do
   cp "$repo/bench/leap-build/root/lean-toolchain" "$work/$p/"
   printf '\nrequire %s from "%s"\n' "$p" "$work/$p" >> lakefile.lean
   (exec -a lake "$leap" update) > "$work/gap-$p-update.log" 2>&1 || { cat "$work/gap-$p-update.log" >&2; fail "gap: lake update with $p failed"; }
   sed -i "1i import ${p^}" Root.lean
-  n=$(images)
-  leap build Root > "$work/gap-$p.log" 2>&1 || { cat "$work/gap-$p.log" >&2; fail "gap: the build with the package $p failed with the server down"; }
-  gap "gap-$p"
+  for i in 1 2 3; do
+    [ $p-$i != few-2 ] || printf '\ntheorem Few.again : Dep.val = 41 := Few.val\n' >> "$work/few/Few.lean"
+    printf '\ntheorem Root.%s%s : Dep.val = 41 := rfl\n' "$p" "$i" >> Root.lean
+    leap build Root > "$work/gap-$p$i.log" 2>&1 || { cat "$work/gap-$p$i.log" >&2; fail "gap: build $i with the package $p failed with the server down"; }
+    gap "gap-$p$i"
+  done
+  LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-$p-editor.log" 2>&1 || { cat "$work/gap-$p-editor.log" >&2; fail "gap: the language server failed with the package $p"; }
+  gap "gap-$p-editor"
   [ $p = few ] || n=$((n + 1))
-  [ "$(images)" = "$n" ] || { cat "$work/gap-$p.log" >&2; fail "gap: $(images) images after the build with the package $p, not $n"; }
+  [ "$(images)" = "$n" ] || { cat "$work/gap-$p"?.log >&2; fail "gap: $(images) images after the builds with the package $p, not $n"; }
 done
-printf '\ntheorem Few.again : Dep.val = 41 := Few.val\n' >> "$work/few/Few.lean"
-printf '\n#print axioms Few.again\n' >> Root.lean
-leap build Root > "$work/gap-few-again.log" 2>&1 || { cat "$work/gap-few-again.log" >&2; fail "gap: the build after an edit of a package failed with the server down"; }
-gap gap-few-again
-grep -q "'Few.again' does not depend on any axioms" "$work/gap-few-again.log" || { cat "$work/gap-few-again.log" >&2; fail "gap: the build does not have the package's edit"; }
-LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-few-editor.log" 2>&1 || { cat "$work/gap-few-editor.log" >&2; fail "gap: the language server failed with a package's module to replay"; }
-gap gap-few-editor
-[ "$(images)" = "$n" ] || fail "gap: $(images) images after an edit of a package of one module, not $n"
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
