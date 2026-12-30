@@ -114,7 +114,10 @@ class Changelog(unittest.TestCase):
     def test_entries_of_the_changelog_itself(self) -> None:
         cut = self.commit({"CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- First.\n- Second.\n  - More.\n"), "changelog.d/x.md": "- X.\n"})
         self.commit({"CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- First.\n- After the cut.\n- Second.\n  - More.\n")})
-        self.assertIn("## Unreleased\n\n- After the cut.\n\n## 4.37-0.19\n\n- First.\n- Second.\n  - More.\n- X.\n\n## 4.37-0.18", self.release(v4_37=cut))
+        self.assertIn("## Unreleased\n\n## 4.37-0.19\n\n- First.\n- Second.\n  - More.\n- X.\n\n## 4.37-0.18", self.release(v4_37=cut))
+        [name] = self.left()
+        self.assertRegex(name, r"^after-the-cut-[0-9a-f]{8}\.md$")
+        self.assertEqual((self.root / "changelog.d" / name).read_text(), "- After the cut.\n")
 
     def test_the_section_is_the_arguments_alone(self) -> None:
         def under(entries: str) -> str:
@@ -122,33 +125,64 @@ class Changelog(unittest.TestCase):
         cut = self.commit({"CHANGELOG.md": under("- First.\n- Second.\n"), "changelog.d/x.md": "- X.\n"})
         old = self.branch("lean-4.36", "main", {"CHANGELOG.md": under("- Second.\n- First.\n- Old.\n- Of the old line.\n  - More.\n"), "changelog.d/x.md": "- X, there.\n"})
         made = "## 4.37-0.19, 4.36-0.19\n\n- First.\n- Second.\n- **4.37 only**: X.\n- **4.36 only**: X, there.\n\n## 4.37-0.18"
-        # Here too: more, in another order, and one that reads like a released one, which stays.
-        self.branch("next", "main", {"CHANGELOG.md": under("- X.\n- Second.\n- For the next.\n- First.\n- First.\n")})
-        for line, left in (("lean-4.36", "- Old.\n- Of the old line.\n  - More.\n"), ("next", "- X.\n- For the next.\n- First.\n"), ("main", "")):
+        # Here too: more, in another order, and one a second time, which stays.
+        self.branch("next", "main", {"CHANGELOG.md": under("- Second.\n- For the next.\n- First.\n- First.\n")})
+        texts = {}
+        for line, later in (("lean-4.36", ["- Of the old line.\n  - More.\n", "- Old.\n"]), ("next", ["- First.\n", "- For the next.\n"]), ("main", [])):
             self.git("checkout", "-q", line)
             notes = changelog.section(self.root, {"4.37-0.19": cut, "4.36-0.19": old})
             self.commit({})
-            text = (self.root / "CHANGELOG.md").read_text()
-            self.assertIn(made, text, line)
-            self.assertEqual(text.split("## Unreleased\n\n")[1].split("## ")[0].strip(), left.strip(), line)
-            # `- Old.` is in an earlier section.
-            self.assertEqual(notes, [] if line == "lean-4.36" else ["4.36-0.19's CHANGELOG.md has this under Unreleased, and this one nowhere: - Of the old line.\n  - More."])
+            texts[line] = (self.root / "CHANGELOG.md").read_text()
+            self.assertIn("## Unreleased\n\n" + made, texts[line], line)
+            self.assertEqual(sorted(p.read_text() for p in (self.root / "changelog.d").glob("*")), later, line)
+            self.assertEqual(notes, [] if line == "lean-4.36" else [f"4.36-0.19's CHANGELOG.md has this under Unreleased, and this checkout nowhere: {entry}"
+                                                                    for entry in ["- Of the old line.\n  - More."]], line)
+        self.assertEqual(len(set(texts.values())), 1)
+        # And so the lines merge, also after main has gone on, and with the same leftover on two of them.
+        self.commit({"changelog.d/main.md": "- On main.\n"})
+        for line, n in (("lean-4.36", 3), ("next", 3)):
+            self.git("checkout", "-q", line)
+            self.git("merge", "-q", "-m", "x", "main")
+            self.assertEqual(((self.root / "CHANGELOG.md").read_text(), len(self.left())), (texts["main"], n))
 
-    def test_the_files_here_are_looked_at_before_anything_is_written(self) -> None:
-        cut = self.commit({"changelog.d/a.md": "- A.\n", "changelog.d/x.md": "- X.\n"})
-        x, before = self.root / "changelog.d/x.md", (self.root / "CHANGELOG.md").read_text()
-        x.unlink()
-        for make in (x.mkdir, lambda: x.symlink_to("a.md"), lambda: x.write_text("X.\n")):
-            make()
-            with self.assertRaisesRegex(changelog.Refused, "x.md: not a"):
+    def test_what_landed_on_the_changelog_after_the_cut_merges(self) -> None:
+        first = START.replace("Unreleased\n", "Unreleased\n\n- One.\n- Two.\n")
+        cut = self.commit({"CHANGELOG.md": first})
+        main = self.commit({"CHANGELOG.md": first.replace("- One.\n", "- One.\n- Added since, on main.\n").replace("- Two.\n", "- Two.\n- And last.\n")})
+        old = self.branch("lean-4.36", cut, {"changelog.d/y.md": "- Y.\n"})
+        self.commit({"CHANGELOG.md": first.replace("- Two.\n", "- Added since cut.\n- Two.\n")})
+        # The other line took main's in before the release, too.
+        self.branch("next", main, {"changelog.d/next.md": "- For the next.\n"})
+        for line in ("main", "lean-4.36", "next"):
+            self.git("checkout", "-q", line)
+            self.release(v4_37=cut, v4_36=old)
+        for line, count in (("lean-4.36", 3), ("next", 3)):
+            self.git("checkout", "-q", line)
+            self.git("merge", "-q", "-m", "x", "main")
+            text = (self.root / "CHANGELOG.md").read_text()
+            self.assertIn("## Unreleased\n\n## 4.37-0.19, 4.36-0.19\n\n- One.\n- Two.\n- **4.36 only**: Y.\n\n## 4.37-0.18", text)
+            self.assertEqual(len(self.left()), count, self.left())
+
+    def test_an_entry_that_is_there_twice(self) -> None:
+        for files in ({"changelog.d/a.md": "- Same.\n- B.\n- Same.\n"}, {"changelog.d/a.md": "- Same.\n", "changelog.d/b.md": "- **4.37 only**: Same.\n"},
+                      {"changelog.d/a.md": "- Same.\n", "CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- Same.\n")}):
+            cut = self.commit(files)
+            before = (self.root / "CHANGELOG.md").read_text()
+            with self.assertRaisesRegex(changelog.Refused, r"more than once:\n- Same\.$"):
                 changelog.section(self.root, {"4.37-0.19": cut})
-            self.assertEqual(((self.root / "CHANGELOG.md").read_text(), (self.root / "changelog.d/a.md").read_text()), (before, "- A.\n"))
-            x.rmdir() if x.is_dir() and not x.is_symlink() else x.unlink()
-        # Another file in its place that nobody has committed keeps what is its own.
-        self.git("rm", "-q", "--cached", "changelog.d/x.md")
-        x.write_text("- Something else.\n")
+            self.assertEqual(((self.root / "CHANGELOG.md").read_text(), self.git("status", "--short")), (before, ""))
+            self.git("rm", "-q", "-r", "changelog.d")
+            self.commit({"CHANGELOG.md": START})
+        # In a file of another name on each line.
+        cut, old = self.branch("one", "main", {"changelog.d/a.md": "- Same.\n"}), self.branch("two", "main", {"changelog.d/b.md": "- Same.\n"})
+        with self.assertRaisesRegex(changelog.Refused, r"in different places.*:\n- Same\.$"):
+            changelog.section(self.root, {"4.37-0.19": cut, "4.36-0.19": old})
+
+    def test_a_file_that_nobody_has_committed_keeps_its_own(self) -> None:
+        cut = self.commit({"changelog.d/a.md": "- A.\n", "changelog.d/x.md": "- X.\n"})
+        (self.root / "changelog.d/x.md").write_text("- Something else.\n")
         changelog.section(self.root, {"4.37-0.19": cut})
-        self.assertEqual((self.left(), x.read_text()), (["x.md"], "- Something else.\n"))
+        self.assertEqual((self.left(), (self.root / "changelog.d/x.md").read_text()), (["x.md"], "- Something else.\n"))
 
     def test_a_release_of_fixes_alone(self) -> None:
         first = self.commit({"changelog.d/a.md": "- A.\n", "changelog.d/one.md": "- **4.37 only**: One.\n", "CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- First.\n")})
@@ -189,6 +223,7 @@ class Changelog(unittest.TestCase):
         good = self.commit({"changelog.d/y.md": "- Again.\n"})
         (self.root / "changelog.d/y.md").write_text("Again.\n")
         refused("y.md: not an entry", v4_38=good)
+        (self.root / "changelog.d/y.md").write_text("- Again.\n")
         refused("not a file of entries", v4_38=self.commit({"changelog.d/z.txt": "- Fast.\n"}))
 
     def test_the_repository_s_files(self) -> None:

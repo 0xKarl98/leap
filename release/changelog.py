@@ -6,15 +6,19 @@ COMMITs have there, in the order of the files' names, into one section of this c
 out of the files here, of which the empty ones go. An entry that only some COMMITs have starts with `**4.37 only**`, for the Lean version of
 its TAG, unless it says so itself. An entry that no COMMIT has is of a later change and stays for the next release.
 
-Entries can also stand under "Unreleased" in CHANGELOG.md itself. Those of the first COMMIT come first in the section, and go from there here.
+Entries can also stand under "Unreleased" in CHANGELOG.md itself. Those of the first COMMIT come first in the section. The others that stand
+there here are of later changes: each moves into a file of its own, named by its words, so that nothing is left there.
 Those that only another COMMIT has are named on stderr, to be added by hand if the release is to tell of them: they can be of that branch
 alone, or the older words of one that an earlier section has.
 
-An entry that an earlier section of CHANGELOG.md has already is refused: the COMMIT then still has it from before that release.
+An entry that an earlier section of CHANGELOG.md has already is refused: the COMMIT then still has it from before that release. So is one that
+is there twice. Nothing is written before all is read.
 
 The section depends on the arguments alone. So every branch gets the same one, and merging one into the other has nothing to decide."""
 from __future__ import annotations
 
+from collections import Counter
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -88,44 +92,69 @@ def only(entry: str, tags: list[str]) -> str:
     return f"- **{versions} only**: {entry[2:]}"
 
 
+def words(entry: str) -> str:
+    """`entry` apart from the versions it is of."""
+    return ONLY.sub("- ", entry)
+
+
+def parts(text: str) -> set[str]:
+    """What stands in a changelog, each entry whole."""
+    return {words(part.strip("\n")) for part in re.split(r"\n(?=\S)", text)}
+
+
+def twice(where: str, those: list[str]) -> None:
+    if again := [entry for entry, n in Counter(map(words, those)).items() if n > 1]:
+        raise Refused(f"{where} more than once:\n" + "\n".join(again))
+
+
+def file_of(entry: str) -> str:
+    """The name of a file for `entry` alone, the same wherever it is made."""
+    topic = "-".join(re.findall(r"[a-z0-9]+", words(entry).lower())[:6])
+    return f"{FILES}/{topic}-{hashlib.sha256(entry.encode()).hexdigest()[:8]}.md"
+
+
 def section(root: Path, releases: dict[str, str]) -> list[str]:
     """Make the section of `releases`, each tag's commit. Returns what is to be looked at by hand."""
-    path = root / "CHANGELOG.md"
+    path, folder = root / "CHANGELOG.md", root / FILES
+    here_files = {file: entries(f"{FILES}/{file.name}", file.read_text()) for file in folder.glob("*")}
     before, here, after = unreleased(path.read_text())
     for tag in releases:
         if re.search(rf"^## (?:[^\n]*, )?{re.escape(tag)}(?:,|$)", after, re.M):
             raise Refused(f"CHANGELOG.md has a section {tag} already")
+
     listed = [unreleased(git(root, "show", f"{commit}:CHANGELOG.md"))[1] for commit in releases.values()]
-    later = without(here, listed[0])
-    released = list(listed[0])
     had = {tag: {name: entries(name, text) for name, text in files(root, commit).items()} for tag, commit in releases.items()}
-    left: dict[Path, list[str]] = {}
+    for tag in releases:
+        twice(f"the commit of {tag} has these", (listed[0] if tag == next(iter(releases)) else []) + sum(had[tag].values(), []))
+    released, left = list(listed[0]), dict(here_files)
     for name in sorted(set().union(*had.values())):
         # Each entry once, as the first release that has it orders them.
         made = list(dict.fromkeys(entry for tag in releases for entry in had[tag].get(name, [])))
         for entry in made:
             tags = [tag for tag in releases if entry in had[tag].get(name, [])]
             released.append(entry if len(tags) == len(releases) else only(entry, tags))
-        file = root / name
-        if file.is_symlink() or file.exists() and not file.is_file():
-            raise Refused(f"{name}: not a file here")
-        if file.exists():
-            left[file] = without(entries(name, file.read_text()), made)
+        if (file := root / name) in left:
+            left[file] = without(left[file], made)
     if not released:
         raise Refused("no entry")
-    old = {ONLY.sub("- ", part.strip("\n")) for part in re.split(r"\n(?=\S)", after)}
-    if again := [entry for entry in released if ONLY.sub("- ", entry) in old]:
+    twice("the commits have these in different places, or a release would tell of them", released)
+    if again := [entry for entry in released if words(entry) in parts(after)]:
         raise Refused("an earlier section has these already, so take them out of the release's commit, which should follow the last release's:\n" + "\n".join(again))
-    text = "".join(f"{part}\n\n" for part in ["\n".join(later), f"## {', '.join(releases)}", "\n".join(released)] if part)
-    path.write_text(f"{before}\n{text}{after}".rstrip("\n") + "\n")
+    for entry in without(here, listed[0]):
+        file = root / file_of(entry)
+        if entry not in left.setdefault(file, []):
+            left[file].append(entry)
+
+    path.write_text(f"{before}\n## {', '.join(releases)}\n\n" + "\n".join(released) + f"\n\n{after}".rstrip("\n") + "\n")
     for file, kept in left.items():
-        if kept:
+        if kept and kept != here_files.get(file):
+            folder.mkdir(exist_ok=True)
             file.write_text("\n".join(kept) + "\n")
-        else:
+        elif not kept:
             file.unlink()
-    known = path.read_text()
-    return [f"{tag}'s CHANGELOG.md has this under Unreleased, and this one nowhere: {entry}"
-            for tag, there in list(zip(releases, listed))[1:] for entry in without(there, listed[0]) if f"\n{entry}\n" not in known]
+    known = parts(path.read_text()) | {words(entry) for kept in left.values() for entry in kept}
+    return [f"{tag}'s CHANGELOG.md has this under Unreleased, and this checkout nowhere: {entry}"
+            for tag, there in list(zip(releases, listed))[1:] for entry in there if words(entry) not in known]
 
 
 def main(args: list[str]) -> int:
