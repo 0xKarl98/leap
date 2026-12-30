@@ -266,7 +266,7 @@ impl Earlier {
 
 /// Modules of plans with their sources, in one piece of memory: a build lets go of its plan before it starts its lanes, and small
 /// pieces left of it would keep most of its pages.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(crate) struct Sources(Vec<u8>);
 
 impl Sources {

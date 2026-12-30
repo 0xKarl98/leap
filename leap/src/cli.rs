@@ -3286,10 +3286,10 @@ fn apply_lean_invocation_to_plan(plan: &mut Plan, targets: &[String], mode: Lean
     retain_modules_below(plan, targets, |m| !before.contains(&m.name));
 }
 
-/// Keep of `plan`'s modules `targets`, what they import, have as plugins or need built before them, and those that `keeps` says, and
-/// of its native parts those of a module kept. Whether any module went.
+/// Keep of `plan`'s modules `targets`, what they import or have as plugins, and those that `keeps` says, and of its native parts those of a module kept. Whether
+/// any module went.
 fn retain_modules_below(plan: &mut Plan, targets: &[String], keeps: impl Fn(&crate::build::plan::Module) -> bool) -> bool {
-    let below = needed_closure(plan, targets);
+    let below = transitive_module_closure(plan, targets);
     let below: Vec<bool> = plan.modules.iter().map(|m| below.contains(m.name.as_str())).collect();
     let before = plan.modules.len();
     let mut below = below.into_iter();
@@ -4176,9 +4176,20 @@ struct Workspace {
     /// The modules that the command takes from the cache and never elaborates, each with the artifact that it was, and the first of them that the
     /// cache turned out not to have ([`Workspace::over_builds`]).
     only_cached: std::cell::RefCell<(std::collections::BTreeMap<String, crate::artifact::Hash>, Option<String>)>,
+    /// What this build is needed for, and what is built already ([`Workspace::build_needs`]).
+    needed: Needed,
     /// Scoped read-only Git query memoization across this command's plan, catalog, and `natives-check` lookups.
     /// Declared after `plan_store` so any background plan store joins before the query scope drops.
     _query_scope: plan_cache::QueryScope,
+}
+
+/// The builds of what libraries need that a command makes.
+#[derive(Default)]
+struct Needed {
+    /// The targets of the builds that wait for this one, the first to wait first, and its own.
+    under: Vec<Vec<String>>,
+    /// The targets of those that ended.
+    built: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashSet<Vec<String>>>>,
 }
 
 /// What a command may do of the project's own work.
@@ -4240,7 +4251,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -5586,23 +5597,28 @@ impl Workspace {
         self.build_inner(plan, modules, cfg, true, Leaves::WholeSet, None, None, &[])
     }
 
-    /// Build what the libraries of `modules` and of the modules below them need first, one after the other, as Lake does before it
-    /// looks at a module of such a library: the modules' code and jobs find the needed programs. Whether one failed.
+    /// Build what the libraries of `modules` and of the modules below them need first, as Lake does before it looks at a module of
+    /// such a library: the modules' code and jobs find the needed programs. Each build has a plan of its own, with the needs of its
+    /// own modules. Whether one failed.
     fn build_needs(&self, plan: &Plan, modules: &[String], cfg: BuildCfg) -> bool {
         if plan.needs.is_empty() { return false; }
-        let mut own = plan.clone();
-        retain_modules_below(&mut own, modules, |m| m.package != plan.root);
-        // Of a dependency's module that the plan has for another target, nothing is built.
-        let below: rustc_hash::FxHashSet<String> = needed_closure(plan, modules).into_iter().map(str::to_owned).collect();
-        for needs in std::mem::take(&mut own.needs) {
-            if !needs.waiting.iter().any(|m| below.contains(m)) { continue; }
-            let targets: Vec<String> = needs.targets.iter().flat_map(|t| t.modules.iter().cloned()).collect();
-            let mut stage = own.clone();
-            stage.targets = needs.targets;
-            stage.custom_targets.clear();
-            stage.elab_only_targets.clear();
-            retain_modules_below(&mut stage, &targets, |m| m.package != plan.root);
-            if self.build_inner(&mut stage, &targets, cfg, true, Leaves::Needed, None, None, &[]) { return true; }
+        let below = transitive_module_closure(plan, modules);
+        for targets in plan.needs.iter().filter(|n| n.waiting.iter().any(|m| below.contains(m.as_str()))).flat_map(|n| &n.builds) {
+            if self.needed.built.borrow().contains(targets) { continue; }
+            let mut under = self.needed.under.clone();
+            under.push(targets.clone());
+            if let Some(from) = self.needed.under.iter().position(|t| t == targets) {
+                let cycle: Vec<String> = under[from..].iter().map(|t| format!("  {}", t.join(" "))).collect();
+                fail(&format!("build cycle detected:\n{}", cycle.join("\n")));
+            }
+            let mut ws = Workspace::new(self.dir.clone());
+            ws.allow(self.work.get());
+            ws.headers.set(self.headers.get());
+            ws.needed = Needed { under, built: self.needed.built.clone() };
+            let mut plan = ws.plan(targets, cfg);
+            let modules = plan_modules(&plan);
+            if ws.build_inner(&mut plan, &modules, cfg, true, Leaves::Needed, None, None, &[]) { return true; }
+            self.needed.built.borrow_mut().insert(targets.clone());
         }
         false
     }
@@ -5618,7 +5634,7 @@ impl Workspace {
         over: Option<Over<'_>>,
         dynlibs: &[PathBuf],
     ) -> bool {
-        if over.is_none() && self.build_needs(plan, modules, cfg) { return true; }
+        if over.is_none() && self.runs_jobs() && self.build_needs(plan, modules, cfg) { return true; }
         let link_exes = matches!(leaves, Leaves::Programs | Leaves::Needed);
         let toolchain = over.map_or(self.base.as_path(), |over| over.base);
         assert!(self.work.get() != ProjectWork::None, "a build before the command may build the project's modules");
@@ -5820,8 +5836,7 @@ impl Workspace {
             let user_store = crate::build::user_cache::UserCache::open().store().to_path_buf();
             let head = base.join("head.jsonl");
             let is_own = set_dir != self.set();
-            // The build that comes after a needed one reads them too.
-            let mut sources = if leaves == Leaves::Needed { self.sources.borrow().clone() } else { self.sources.take() };
+            let mut sources = self.sources.take();
             sources.add(plan.modules.iter().map(|m| (m.name.as_str(), m.file.as_path())));
             // A set of the command's own says nothing of the workspace's builds.
             let waiting = if is_own { Vec::new() } else { self.keep_waiting(&run_out, &built_raw, &plan.workspace) };
@@ -9074,7 +9089,7 @@ impl Workspace {
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(ProjectWork::None),
-            headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
+            headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         };
         apart.try_plan_inner(&[], quiet, &mut false, false)
@@ -9891,7 +9906,7 @@ impl Workspace {
             modules,
             base,
             lean_version: lean_rt::patches::active().version.to_owned(),
-        }, exe.link.as_ref().is_some_and(|link| !link.support_interpreter));
+        });
     }
 }
 
@@ -10438,17 +10453,6 @@ impl<'a, 'm> ReportScope<'a, 'm> {
 /// failure gating to modules actually imported by (or equal to) the user-requested targets.
 fn transitive_module_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash::FxHashSet<&'a str> {
     closure_over(plan, roots, |m, add| m.dependencies().for_each(add))
-}
-
-/// [`transitive_module_closure`] with what the modules need built before them.
-fn needed_closure<'a>(plan: &'a Plan, roots: &[String]) -> rustc_hash::FxHashSet<&'a str> {
-    let mut below = transitive_module_closure(plan, roots);
-    // What one needs comes after what that needs.
-    for needs in plan.needs.iter().rev() {
-        if !needs.waiting.iter().any(|m| below.contains(m.as_str())) { continue; }
-        for target in &needs.targets { below.extend(transitive_module_closure(plan, &target.modules)); }
-    }
-    below
 }
 
 /// The modules whose code an executable with the root module `root` links: it and those it imports, of a library with plugins
@@ -15343,7 +15347,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -18141,7 +18145,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -21035,7 +21039,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {
@@ -21755,7 +21759,7 @@ package dep
             headers: Default::default(),
             own_set: Default::default(),
             sources: Default::default(),
-            may_wait: Default::default(), only_cached: Default::default(),
+            may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let native_keys = std::collections::HashMap::new();

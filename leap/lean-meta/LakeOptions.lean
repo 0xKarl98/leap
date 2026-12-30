@@ -560,21 +560,18 @@ def neededTargets (lib : LeanLib) : Array PartialBuildKey :=
   let named (name : Name) : PartialBuildKey := .mk (.packageTarget .anonymous name)
   lib.pkg.extraDepTargets.map named ++ lib.extraDepTargets.map named ++ lib.config.needs
 
-/-- The Lean code among what library `lib` needs first: its modules, with an executable's root, and the executables. leap builds
-them with the modules of `lib`. None when it needs none. -/
-def needsJ? (ws : Workspace) (lib : LeanLib) : IO (Option Json) := do
-  let targets := (neededTargets lib).filterMap (leanTarget? ws lib.pkg)
-  if targets.isEmpty then return none
-  let mut modules := #[]
-  let mut exes := #[]
-  for target in targets do
-    match target with
-    | .inl exe =>
-      modules := modules.push exe.root.name
-      exes := exes.push (exe.pkg.baseName, exe.name)
-    | .inr lib => modules := modules ++ (← lib.getModuleArray).map (·.name)
-  return some <| Json.mkObj [("package", toJson lib.pkg.baseName), ("library", toJson lib.name),
-    ("modules", toJson modules), ("exes", toJson exes)]
+/-- The libraries and executables of the workspace among what library `lib` needs first, each as a target that `leap build` takes, an
+executable with its root module. leap builds them before the modules of `lib`. None when it needs none. -/
+def needsJ? (ws : Workspace) (lib : LeanLib) : Option Json := do
+  let targets := (neededTargets lib).filterMap fun key => do
+    let facet := match (key : BuildKey) with
+      | .facet _ facet => if facet == `default then "" else s!":{facet.toString false}"
+      | _ => ""
+    match ← leanTarget? ws lib.pkg key with
+    | .inl exe => return toJson (s!"@{exe.pkg.baseName.toString false}/{exe.name.toString false}{facet}", some exe.root.name.toString)
+    | .inr lib => return toJson (s!"@{lib.pkg.baseName.toString false}/{lib.name.toString false}{facet}", (none : Option String))
+  if targets.isEmpty then none
+  return Json.mkObj [("package", toJson lib.pkg.baseName), ("library", toJson lib.name), ("targets", Json.arr targets)]
 
 /-- Whether the shared library of `lib` has its module `name`: one of its globs' modules, or one that those import
 (`LeanLib.recCollectLocalModules`). -/
@@ -1385,9 +1382,9 @@ unsafe def workspaceMeta (ws : Workspace) (out keep nativesSysroot nativesOut : 
         ("elabOnlyDefault", toJson (lib.defaultFacets.all (· == LeanLib.elabArtsFacet))),
         ("native", libNativeSpecJ lib)
       ]
-      if let some row ← needsJ? ws lib then needs := needs.push row
+      if let some row := needsJ? ws lib then needs := needs.push row
     for exe in pkg.leanExes.reverse do
-      if let some row ← needsJ? ws exe.toLeanLib then needs := needs.push row
+      if let some row := needsJ? ws exe.toLeanLib then needs := needs.push row
       exes := exes.push <| Json.mkObj [
         ("pkgBaseName", toJson pkg.baseName),
         ("pkgKeyName", toJson pkg.keyName),

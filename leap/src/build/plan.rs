@@ -34,7 +34,7 @@ pub struct Plan {
     /// no `irArts` job for them unless a module it builds imports them.
     #[serde(default)]
     pub elab_only_targets: Vec<String>,
-    /// What the planned modules' libraries need built before them, each after what its own targets need.
+    /// What the planned modules' libraries need built before them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<Needs>,
     /// Resolved native library mappings for this build invocation, embedded directly into a per-invocation plan file
@@ -277,8 +277,9 @@ pub struct Target {
 pub struct Needs {
     /// The modules of the plan that wait for it: the library's, or the executable's root.
     pub waiting: Vec<String>,
-    /// The needed libraries' modules as one target, and the needed executables.
-    pub targets: Vec<Target>,
+    /// The needed libraries and executables as `leap build` takes them, those of a group in one build. A plan has one module of a
+    /// name, so executables with roots of the same name are in different groups.
+    pub builds: Vec<Vec<String>>,
 }
 
 /// Native C-compilation specification of a workspace module (matching Lake's `Module.recBuildLeanCToOExport`
@@ -2000,10 +2001,8 @@ pub struct SeedModuleMeta {
 pub struct NeedsMeta {
     pub package: String,
     pub library: String,
-    /// The needed libraries' modules and the roots of the needed executables.
-    pub modules: Vec<String>,
-    /// The needed executables, each with its package.
-    pub exes: Vec<(String, String)>,
+    /// The needed libraries and executables as `leap build` takes them, an executable with its root module.
+    pub targets: Vec<(String, Option<String>)>,
 }
 
 /// A plugin of a library.
@@ -2575,50 +2574,8 @@ pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> R
     resolve_from_meta_with_kept(meta, kept_path, cwd, None, super::plan_cache::CapturedObs::default())
 }
 
-/// The order of `needed`, what libraries need with the modules of theirs in the plan, in which each is after what its own modules
-/// need. An error when some need each other, as in Lake.
-fn in_order_of_needs(needed: &[(&NeedsMeta, Vec<String>)], rows: &[Module]) -> Result<Vec<usize>, String> {
-    use rustc_hash::{FxHashMap, FxHashSet};
-    if needed.is_empty() { return Ok(Vec::new()); }
-    let by_name: FxHashMap<&str, &Module> = rows.iter().map(|m| (m.name.as_str(), m)).collect();
-    let waits: FxHashMap<&str, usize> = needed.iter().enumerate().flat_map(|(i, (_, waiting))| waiting.iter().map(move |m| (m.as_str(), i))).collect();
-    // For each, those that a module it takes waits for.
-    let below: Vec<Vec<usize>> = needed.iter().map(|(n, _)| {
-        let mut seen: FxHashSet<&str> = FxHashSet::default();
-        let mut todo: Vec<&str> = n.modules.iter().map(String::as_str).collect();
-        while let Some(m) = todo.pop() {
-            if seen.insert(m) && let Some(module) = by_name.get(m) { todo.extend(module.dependencies()); }
-        }
-        let mut below: Vec<usize> = seen.iter().filter_map(|m| waits.get(m).copied()).collect();
-        below.sort_unstable();
-        below.dedup();
-        below
-    }).collect();
-    let mut order = Vec::new();
-    // The path from a first one to the one at hand, with the next of each to look at.
-    for first in 0..needed.len() {
-        if order.contains(&first) { continue; }
-        let mut path = vec![(first, 0)];
-        while let Some(&(at, next)) = path.last() {
-            let Some(&to) = below[at].get(next) else {
-                order.push(at);
-                path.pop();
-                continue;
-            };
-            path.last_mut().expect("the one at hand").1 += 1;
-            if let Some(from) = path.iter().position(|&(i, _)| i == to) {
-                let names: Vec<String> = path[from..].iter().map(|&(i, _)| i).chain([to])
-                    .map(|i| format!("  {}/{}:extraDep", needed[i].0.package, needed[i].0.library)).collect();
-                return Err(format!("build cycle detected:\n{}", names.join("\n")));
-            }
-            if !order.contains(&to) { path.push((to, 0)); }
-        }
-    }
-    Ok(order)
-}
-
 fn resolve_from_meta_with_kept(
-    mut meta: WorkspaceMeta,
+    meta: WorkspaceMeta,
     kept_path: &Path,
     cwd: &Path,
     pre_kept: Option<(i64, Vec<String>, PathBuf, super::plan_cache::CapturedRead, super::plan_cache::Kind)>,
@@ -2626,15 +2583,6 @@ fn resolve_from_meta_with_kept(
 ) -> Result<(Plan, ScannedHeaders), String> {
     use rustc_hash::{FxHashMap, FxHashSet};
 
-    // The root of a needed executable is a module of no library, as that of a target is.
-    for (package, name) in meta.needs.iter().flat_map(|n| &n.exes) {
-        if let Some(exe) = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name)
-            && !meta.seed_modules.iter().any(|s| s.name == exe.root.name)
-        {
-            meta.seed_modules.push(exe.root.clone());
-        }
-    }
-    let needs: FxHashMap<(&str, &str), &NeedsMeta> = meta.needs.iter().map(|n| ((n.package.as_str(), n.library.as_str()), n)).collect();
     let seed_idx: FxHashMap<&str, usize> = meta.seed_modules.iter().enumerate()
         .map(|(i, s)| (s.name.as_str(), i))
         .collect();
@@ -2780,15 +2728,6 @@ fn resolve_from_meta_with_kept(
                     None => find_ws_lib(&name).map_or(&[][..], |i| &meta.libs[i].plugins),
                 };
                 let plugins: Vec<&String> = plugins.iter().filter_map(|p| plugin_module(p, &meta, cwd, &seed_idx, &mut find_ws_lib).ok()).collect();
-                let owner = match seed_idx.get(name.as_str()) {
-                    Some(&i) => Some((meta.seed_modules[i].pkg_base_name.as_str(), meta.seed_modules[i].lib_name.as_str())),
-                    None => find_ws_lib(&name).map(|i| (meta.libs[i].pkg_base_name.as_str(), meta.libs[i].name.as_str())),
-                };
-                for module in owner.and_then(|o| needs.get(&o)).map_or(&[][..], |n| &n.modules) {
-                    if let Some(mref) = seed_idx.get(module.as_str()).map(|&i| ModRef::Seed(i)).or_else(|| find_ws_lib(module).map(ModRef::Lib)) {
-                        enqueue(module.clone(), file_of(module, mref), &mut discovered, &mut frontier);
-                    }
-                }
                 for module in imports.iter().map(|i| &i.module).chain(plugins) {
                     if !discovered.contains(module)
                         && let Some(lib_i) = find_ws_lib(module)
@@ -3047,41 +2986,35 @@ fn resolve_from_meta_with_kept(
         }
     }
 
-    // What the planned modules' libraries need first, and what the modules of that need.
-    let mut needed: Vec<(&NeedsMeta, Vec<String>)> = Vec::new();
-    let mut looked_at = 0;
-    while looked_at < rows.len() {
-        let name = rows[looked_at].name.clone();
-        looked_at += 1;
-        let owner = match seed_idx.get(name.as_str()) {
+    // What the planned modules' libraries need first.
+    let needs: FxHashMap<(&str, &str), &NeedsMeta> = meta.needs.iter().map(|n| ((n.package.as_str(), n.library.as_str()), n)).collect();
+    let mut waiting: Vec<(&NeedsMeta, Vec<String>)> = Vec::new();
+    for row in rows.iter().filter(|_| !needs.is_empty()) {
+        let owner = match seed_idx.get(row.name.as_str()) {
             Some(&i) => (meta.seed_modules[i].pkg_base_name.as_str(), meta.seed_modules[i].lib_name.as_str()),
             None => {
-                let i = find_ws_lib(&name).expect("a planned module's library");
+                let i = find_ws_lib(&row.name).expect("a planned module's library");
                 (meta.libs[i].pkg_base_name.as_str(), meta.libs[i].name.as_str())
             }
         };
         let Some(&n) = needs.get(&owner) else { continue };
-        if let Some((_, waiting)) = needed.iter_mut().find(|(m, _)| std::ptr::eq(*m, n)) {
-            waiting.push(name);
-            continue;
-        }
-        needed.push((n, vec![name]));
-        for module in &n.modules {
-            visiting.clear();
-            visit(module, true, &meta, &parsed_libs, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives)?;
+        match waiting.iter_mut().find(|(m, _)| std::ptr::eq(*m, n)) {
+            Some((_, waiting)) => waiting.push(row.name.clone()),
+            None => waiting.push((n, vec![row.name.clone()])),
         }
     }
-    let planned_needs = in_order_of_needs(&needed, &rows)?.into_iter().map(|i| {
-        let (n, waiting) = &needed[i];
-        let exes = n.exes.iter().map(|(package, name)| {
-            let exe = meta.exes.iter().find(|e| e.pkg_base_name == *package && e.name == *name).expect("a needed executable of the workspace");
-            Target {
-                target: name.clone(), modules: vec![exe.root.name.clone()],
-                exe: Some(Exe { root: exe.root.name.clone(), file: exe.file.clone(), link: exe.link.clone() }),
-            }
-        });
-        let modules = Target { target: n.library.clone(), modules: n.modules.clone(), exe: None };
-        Needs { waiting: waiting.clone(), targets: std::iter::once(modules).chain(exes).collect() }
+    let planned_needs = waiting.into_iter().map(|(n, waiting)| {
+        let mut builds: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
+        for (target, root) in &n.targets {
+            let root = root.as_deref();
+            let i = builds.iter().position(|(_, roots)| root.is_none_or(|root| !roots.contains(&root))).unwrap_or_else(|| {
+                builds.push(Default::default());
+                builds.len() - 1
+            });
+            builds[i].0.push(target.clone());
+            builds[i].1.extend(root);
+        }
+        Needs { waiting, builds: builds.into_iter().map(|(targets, _)| targets).collect() }
     }).collect();
 
     // Group planned modules whose library has native inputs (`hasNatives`).

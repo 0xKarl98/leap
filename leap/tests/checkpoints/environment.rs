@@ -1557,8 +1557,8 @@ fn targets_build_the_lean_code_that_they_need() {
 
 /// What a library or program needs is built before its first module, whichever command builds that: a chain of needs without an
 /// import between them, a needed program that a module looks for as it is elaborated and that the program runs, in `build`, `exe`
-/// and `test`, from a clean checkout and with the needed program gone, and what a change of each rebuilds. Libraries that need each
-/// other are an error.
+/// and `test`, from a clean checkout and with the needed program gone, and what a change of each rebuilds. Programs of two packages
+/// have their own roots. A file that is only checked builds nothing for its library. Libraries that need each other are an error.
 #[test]
 fn what_a_target_needs_is_built_before_it() {
     use std::fs;
@@ -1599,6 +1599,8 @@ fn what_a_target_needs_is_built_before_it() {
             let out = command(&dir, &["build"]);
             let text = text(&out);
             assert!(out.status.success(), "{step}, {name}:\n{text}");
+            // leap's launcher lists the modules built so far, so the tool's file, which `App` looks at, is another after the next build.
+            if step == "clean" { assert!(command(&dir, &["build"]).status.success()); }
             let built: Vec<&str> = ["Extra", "Mid", "Tool", "App"].into_iter()
                 .filter(|m| text.lines().any(|l| l.split_once("Built ").is_some_and(|(_, l)| l.split(' ').next() == Some(*m)))).collect();
             steps.push(format!("{step}: {built:?}"));
@@ -1616,6 +1618,42 @@ fn what_a_target_needs_is_built_before_it() {
                 steps.push(format!("{verb}, {step}: {said:?}"));
             }
         }
+        // Libraries of two dependencies, each with a program of its own package that it needs. The programs' roots have the same name.
+        for targets in [&["RootA", "RootB"][..], &["Both"]] {
+            let dir = project(targets[0]);
+            let mut config = "name = \"p\"\n[[lean_lib]]\nname = \"RootA\"\n[[lean_lib]]\nname = \"RootB\"\n[[lean_lib]]\nname = \"Both\"\n".to_owned();
+            for (package, lib) in [("a", "A"), ("b", "B")] {
+                fs::create_dir(dir.join(package)).unwrap();
+                config += &format!("[[require]]\nname = \"{package}\"\npath = \"{package}\"\n");
+                for (path, source) in [
+                    ("lakefile.toml", format!("name = \"{package}\"\n[[lean_lib]]\nname = \"{lib}\"\nneeds = [\"tool{lib}\"]\n[[lean_exe]]\nname = \"tool{lib}\"\nroot = \"Main\"\n")),
+                    ("Main.lean", format!("def main : IO Unit := IO.println \"program {package}\"\n")),
+                    (&format!("{lib}.lean"), format!("import Lean\nrun_cmd do\n  unless (← System.FilePath.pathExists \"{package}/.lake/build/bin/tool{lib}\") do throwError \"no tool yet\"\n")),
+                ] { fs::write(dir.join(package).join(path), source).unwrap(); }
+            }
+            for (path, source) in [("lakefile.toml", &config[..]), ("RootA.lean", "import A\n"), ("RootB.lean", "import B\n"), ("Both.lean", "import A\nimport B\n")] {
+                fs::write(dir.join(path), source).unwrap();
+            }
+            for target in targets {
+                let out = command(&dir, &["build", target]);
+                assert!(out.status.success(), "{name}, {target}:\n{}", text(&out));
+            }
+            for (package, lib) in [("a", "A"), ("b", "B")] {
+                let out = Command::new(dir.join(package).join(".lake/build/bin").join(format!("tool{lib}"))).current_dir(&dir).env("HOME", &leap_home).env("ELAN_HOME", &elan).output().unwrap();
+                steps.push(format!("{targets:?}: {}", String::from_utf8_lossy(&out.stdout)));
+            }
+        }
+        // `lake env lean` runs none of the project's jobs, so it builds nothing that a library needs, on a clean checkout and after a build
+        // that could not build it.
+        let dir = project("file");
+        fs::write(dir.join("Tool.lean"), "def main : IO Unit := 1\n").unwrap();
+        fs::write(dir.join("App.lean"), "def main : IO Unit := pure ()\n#eval 40 + 2\n").unwrap();
+        for step in ["clean", "after a build"] {
+            if step != "clean" { assert!(!command(&dir, &["build"]).status.success(), "{name}: a program that doesn't check"); }
+            let out = command(&dir, &["env", "lean", "App.lean"]);
+            steps.push(format!("a file, {step}: {:?} {} {}", out.status.code(), String::from_utf8_lossy(&out.stdout), dir.join(".lake/build/bin/tool").exists()));
+        }
+        let dir = project("cycle");
         fs::write(dir.join("lakefile.toml"), config("Mid")).unwrap();
         let out = command(&dir, &["build", "Mid"]);
         steps.push(format!("a cycle: {} {}", out.status.success(), text(&out).contains("build cycle detected")));
