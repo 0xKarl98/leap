@@ -5722,12 +5722,12 @@ impl Workspace {
                 // What it takes is there.
             } else if dep_count == 0 {
                 // A workspace that imports none of its dependency packages yet has them ready for when it does.
-                self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), &self.base, cfg), cfg);
+                self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, cfg), cfg);
             } else if !matches!(dep_match, DependencySetMatch::Complete(_)) {
                 let dep_mods = plan.dependencies();
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
-                match self.admit_archives(plan, &native_keys, download_archives(self.archive_keys(plan), dependency_graph(plan), &self.base, cfg), cfg) {
+                match self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, cfg), cfg) {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -8143,7 +8143,9 @@ impl Workspace {
         cfg: BuildCfg) -> impl Iterator<Item = PathBuf> + 'a
     {
         let cache = crate::elab::lean_meta::cache_dir();
-        let mut packages = self.archive_keys(plan);
+        let archives = self.archives(plan);
+        let top = Self::top_archive(plan, &archives);
+        let mut packages: Vec<_> = archives.into_iter().enumerate().map(|(i, a)| (a.package, a.key, Some(i) == top)).collect();
         packages.reverse();
         packages.sort_by_key(|(_, _, top)| !*top);
         packages.into_iter().filter_map(move |(package, key, _)| {
@@ -8201,25 +8203,34 @@ impl Workspace {
         }).collect()
     }
 
-    /// The archives `leap cache get` fetches: the workspace's dependency packages' keys ([`Workspace::package_keys`]), a
-    /// package after those it depends on, each with whether it is the package whose closure is the least to hold the
-    /// workspace's whole dependency set, whose archive alone brings what a build derives from that set.
-    fn archive_keys(&self, plan: &Plan) -> Vec<(String, crate::artifact::Hash, bool)> {
-        let mut keys: Vec<(String, crate::artifact::Hash, std::collections::BTreeSet<String>)> = self.package_keys(plan).into_iter()
-            .map(|(p, k)| { let closure = self.package_closure(plan, &p); (p, k, closure) }).collect();
+    /// The archives `leap cache get` fetches, of the workspace's dependency packages ([`Workspace::package_keys`]), a package after those it
+    /// depends on.
+    fn archives(&self, plan: &Plan) -> Vec<Archive> {
+        let mut modules: std::collections::HashMap<&str, usize> = Default::default();
+        let dependencies = plan.dependencies();
+        for m in &dependencies { if let Some(p) = m.package.as_deref() { *modules.entry(p).or_default() += 1; } }
+        let mut archives: Vec<Archive> = self.package_keys(plan).into_iter().map(|(package, key)| {
+            let closure = self.package_closure(plan, &package);
+            Archive { modules: modules.get(package.as_str()).copied().unwrap_or(0), package, key, closure }
+        }).collect();
         // A package's closure holds the closure of each package it depends on, and itself besides: it comes after them.
-        keys.sort_by_key(|(_, _, closure)| closure.len());
+        archives.sort_by_key(|a| a.closure.len());
+        archives
+    }
+
+    /// The package whose closure is the least to hold the workspace's whole dependency set, whose archive alone is packed with what a build
+    /// derives from that set.
+    fn top_archive(plan: &Plan, archives: &[Archive]) -> Option<usize> {
         // The packages of the workspace's dependency set: the plan's, or, while it imports none, every package the
         // manifest pins, which a workspace importing its dependencies builds.
         let mut set: std::collections::BTreeSet<String> = plan.dependencies().iter().filter_map(|m| m.package.clone()).collect();
-        if set.is_empty() { set = keys.iter().map(|(p, _, _)| p.clone()).collect(); }
-        // The top package: the one whose closure holds the set and the fewest other packages (those its manifest pins and
+        if set.is_empty() { set = archives.iter().map(|a| a.package.clone()).collect(); }
+        // The one whose closure holds the set and the fewest other packages (those its manifest pins and
         // the workspace imports none of, such as Mathlib's Cli), when no other's is as small.
-        let covering: Vec<usize> = (0..keys.len()).filter(|&i| keys[i].2.is_superset(&set)).collect();
-        let least = covering.iter().map(|&i| keys[i].2.len()).min();
-        let tops: Vec<usize> = covering.into_iter().filter(|&i| Some(keys[i].2.len()) == least).collect();
-        let top = (tops.len() == 1).then(|| tops[0]);
-        keys.into_iter().enumerate().map(|(i, (p, k, _))| (p, k, Some(i) == top)).collect()
+        let covering: Vec<usize> = (0..archives.len()).filter(|&i| archives[i].closure.is_superset(&set)).collect();
+        let least = covering.iter().map(|&i| archives[i].closure.len()).min();
+        let tops: Vec<usize> = covering.into_iter().filter(|&i| Some(archives[i].closure.len()) == least).collect();
+        (tops.len() == 1).then(|| tops[0])
     }
 
     /// The dependency package `package` and the packages it depends on, transitively: those its own manifest pins and
@@ -9278,20 +9289,20 @@ impl Workspace {
             // A top package a get took for another workspace, as one it depends on, brings what its build derived from
             // the dependency set now; a top package built here downloads nothing.
             let cache = crate::elab::lean_meta::cache_dir();
-            let graph = dependency_graph(&plan);
-            let top: Vec<_> = self.archive_keys(&plan).into_iter()
-                .filter(|(_, key, top)| *top && crate::build::dependency_cache::derived_missing(key, &cache, &graph)).collect();
-            if !top.is_empty() { self.admit_archives(&plan, &native_keys, download_archives(top, graph, &self.base, cfg), cfg); }
+            let archives: Vec<_> = self.archives(&plan).into_iter().filter(|a| crate::build::dependency_cache::had(&a.key, &cache)).collect();
+            if archives.iter().any(|a| a.modules > 0 && crate::build::dependency_cache::derived_missing(&a.key, &cache, &dependency_graph(&plan, &a.closure))) {
+                self.admit_archives(&plan, &native_keys, download_archives(archives, &plan, &self.base, cfg), cfg);
+            }
             return Ok((plan, native_keys));
         }
-        let keys = self.archive_keys(&plan);
-        let pinned = !keys.is_empty();
+        let archives = self.archives(&plan);
+        let pinned = !archives.is_empty();
         // The dependency packages' native libraries, which a build of the workspace links, build while the archives
         // download: those of libraries with dependency modules. The root package's, which the user may be editing, are
         // left to `leap build`.
         let dependency_modules: rustc_hash::FxHashSet<String> = plan.dependencies().into_iter().map(|m| m.name.clone()).collect();
         plan.natives.retain(|n| n.modules.iter().any(|m| dependency_modules.contains(m)));
-        let downloads = download_archives(keys, dependency_graph(&plan), &self.base, cfg);
+        let downloads = download_archives(archives, &plan, &self.base, cfg);
         if pinned { self.natives(&plan, cfg); }
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
@@ -9317,7 +9328,8 @@ impl Workspace {
     /// the package's modules the workspace's own import, which a consumer makes the set of itself.
     fn pack_dependencies(&self, out: &Path, package: &str, cfg: BuildCfg) -> i32 {
         let plan = self.plan(&[], cfg);
-        let Some((_, key, top)) = self.archive_keys(&plan).into_iter().find(|(p, _, _)| p == package) else {
+        let archives = self.archives(&plan);
+        let Some((key, top)) = archives.iter().position(|a| a.package == package).map(|i| (archives[i].key, Self::top_archive(&plan, &archives) == Some(i))) else {
             fail(&format!("the workspace's manifest pins no dependency package `{package}` by git revision"))
         };
         let covered = self.plan(&[format!("@{package}")], cfg);
@@ -9904,56 +9916,86 @@ impl Workspace {
     }
 }
 
-/// The archives of the workspace's dependency packages (`keys`, [`Workspace::archive_keys`]) downloaded and checked, not
+/// A dependency package of the workspace, whose archive `leap cache get` asks for ([`Workspace::archives`]).
+struct Archive {
+    package: String,
+    key: crate::artifact::Hash,
+    /// How many of the plan's modules are the package's.
+    modules: usize,
+    /// The package and those it depends on, transitively.
+    closure: std::collections::BTreeSet<String>,
+}
+
+/// The archives of the workspace's dependency packages (`archives`, [`Workspace::archives`]) downloaded and checked, not
 /// yet in the user's cache ([`Workspace::admit_archives`]): a package whose download fails, with a warning, as missing.
-/// The other packages' archives, small beside the top package's, download first, at once, with the top package's
-/// manifest, and the top package's packs after them: a connection that starts while another carries a large archive
+/// The other packages' archives, small beside the largest package's, download first, at once, with the largest package's
+/// manifest, and its packs after them: a connection that starts while another carries a large archive
 /// slows that one by far more than its own download takes (on leap-bench, Mathlib's archive of 284 MB took 19 s when
 /// eight small ones began beside it and 8 s alone). Each download runs on its own thread, and they come in the order of
-/// `keys`, each as it ends, so that the archives that came first are admitted while the others still download.
-/// The top package's download also brings what its build derived from the dependency set, for a workspace of the
-/// dependency modules `graph` over the toolchain set `base`, whose image the derived one is slim over: a release bundles it, and a home of
+/// `archives`, each as it ends, so that the archives that came first are admitted while the others still download.
+/// A package's download also brings what its build derived from its dependency set, for a workspace that takes modules of it (or, new, none of
+/// any), unless a package above it, which depends on it, brings its own: Mathlib's beside packages that are not in the leap cache.
+/// It is over the toolchain set `base`, whose image the derived one is slim over: a release bundles it, and a home of
 /// another binary makes it when it has none.
-fn download_archives(keys: Vec<(String, crate::artifact::Hash, bool)>, graph: crate::build::dependency_cache::DependencyGraph, base: &Path, cfg: BuildCfg)
-    -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)>
-{
+fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: BuildCfg) -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)> {
     use crate::build::dependency_cache::Fetched;
     // A run that caches apart from the read-only home cache takes cached modules from the home cache alone: an archive
     // unpacked into its own cache would never be read.
     let home = crate::elab::lean_meta::cache_base_dir();
-    let others = keys.iter().filter(|(_, _, top)| !top).count();
+    let largest = (0..archives.len()).max_by_key(|&i| (archives[i].modules, archives[i].closure.len()));
+    let others = archives.len().saturating_sub(1);
     let (ended, others_ended) = std::sync::mpsc::channel::<()>();
     let mut others_ended = Some(others_ended);
     let toolchain = load_manifest(base).key();
-    let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = keys.into_iter().map(|(package, key, top)| {
+    let is_new = archives.iter().all(|a| a.modules == 0);
+    // Per archive, once it is known, whether what its package's build derived is taken, or that of a package above it is there to be.
+    let derived: std::sync::Arc<Vec<std::sync::OnceLock<bool>>> = std::sync::Arc::new(archives.iter().map(|_| Default::default()).collect());
+    let above: Vec<Vec<usize>> = archives.iter()
+        .map(|a| (0..archives.len()).filter(|&j| archives[j].package != a.package && archives[j].closure.contains(&a.package)).collect()).collect();
+    let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = archives.into_iter().zip(above).enumerate().map(|(i, (archive, above))| {
+        let Archive { package, key, modules, closure } = archive;
+        let is_largest = Some(i) == largest;
         let home = home.clone();
-        let ended = (!top).then(|| ended.clone());
-        let others_ended = top.then(|| others_ended.take().expect("one top package"));
-        let derived = top.then(|| (graph.clone(), base.to_path_buf()));
+        let ended = (!is_largest).then(|| ended.clone());
+        let others_ended = is_largest.then(|| others_ended.take().expect("one largest package"));
+        let asked = (is_new || modules > 0).then(|| (dependency_graph(plan, &closure), base.to_path_buf()));
+        let derived = derived.clone();
         std::thread::spawn(move || {
+            let taken = |has: bool| {
+                // Two packages that depend on each other are above each other: the later one, of as large a closure, goes first.
+                let is_above = above.iter().filter(|&&j| j > i).any(|&j| *derived[j].wait());
+                derived[i].get_or_init(|| has || is_above);
+                has && !is_above
+            };
             let fetched = match home {
                 Some(home) => if crate::build::dependency_cache::had(&key, &home) { Fetched::Had } else { Fetched::Missing },
                 None => {
-                    // The top package's manifest, small, downloads beside the others' archives, and its packs after them.
+                    // The largest package's manifest, small, downloads beside the others' archives, and its packs after them.
                     let downloading = || {
                         if let Some(others_ended) = others_ended {
                             for _ in 0..others { if others_ended.recv().is_err() { break; } }
                         }
                         // Lean says nothing before a file's messages, but curl's progress bar on a terminal has to say what it is of.
-                        if top && cfg.is_raw_lean() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                        if is_largest && cfg.is_raw_lean() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
                             eprintln!("Downloading {package} from the leap cache (once)...");
                         }
                         log_line(cfg, &format!("Downloading {package} from the leap cache..."));
                     };
-                    // The top package's archive, the largest, shows its progress.
-                    let derived = derived.as_ref().map(|(graph, base)| (graph, crate::build::dependency_cache::ToolchainImage {
-                        artifacts: toolchain,
-                        make: Box::new({ let base = base.clone(); move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default())) }),
-                    }));
-                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), derived, top, downloading)
+                    let ask = asked.map(|(graph, base)| crate::build::dependency_cache::DerivedAsk {
+                        graph,
+                        toolchain: crate::build::dependency_cache::ToolchainImage {
+                            artifacts: toolchain,
+                            make: Box::new(move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))),
+                        },
+                        taken: &taken,
+                    });
+                    // The largest archive shows its progress.
+                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), ask, is_largest, downloading)
                         .unwrap_or_else(|e| { log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")); Fetched::Missing })
                 }
             };
+            // A package that has none, or that does not come, stands before no other's.
+            taken(false);
             if let Some(ended) = ended { let _ = ended.send(()); }
             (package, fetched)
         })
@@ -9969,9 +10011,9 @@ fn has_roots(plan: &Plan, top: &str, roots: &[String]) -> bool {
     roots.iter().all(|r| of_top.contains(r.as_str()))
 }
 
-/// The workspace's dependency modules, of its plan `plan`, in order, each with its imports among them.
-fn dependency_graph(plan: &Plan) -> crate::build::dependency_cache::DependencyGraph {
-    let deps = plan.dependencies();
+/// The workspace's dependency modules of `packages`, of its plan `plan`, in order, each with its imports among them.
+fn dependency_graph(plan: &Plan, packages: &std::collections::BTreeSet<String>) -> crate::build::dependency_cache::DependencyGraph {
+    let deps: Vec<_> = plan.dependencies().into_iter().filter(|m| m.package.as_ref().is_some_and(|p| packages.contains(p))).collect();
     let names: std::collections::HashSet<&str> = deps.iter().map(|m| m.name.as_str()).collect();
     crate::build::dependency_cache::DependencyGraph(deps.iter().map(|m| {
         (m.name.clone(), m.dependencies().map(str::to_owned).filter(|i| names.contains(i.as_str())).collect())
