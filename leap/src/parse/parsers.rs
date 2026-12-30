@@ -228,7 +228,14 @@ pub trait Host: NsScope {
     fn runs_lean(&self) -> bool;
     /// The parser written in Lean `decl` applied to the parsers `args`: a handle to run it by and its registration
     /// information.
+    ///
+    /// An imported parser is run only when something needs it (`Lean.Parser.ParserExtension.mkLazyImportedParser`): its
+    /// information then has the first tokens its module recorded, without tokens and node kinds.
     fn lean_eval(&mut self, parser: LeanParser, args: &[Pid], graph: &mut Graph) -> R<(u32, PInfo)>;
+    /// The whole information of the parser `h` where `lean_eval` gave the first tokens alone.
+    fn lean_info(&mut self, _h: u32) -> R<Option<PInfo>> {
+        Ok(None)
+    }
     /// Run the parser written in Lean `h` on `input` in context `c` from state `s`; `native` runs a parser of ours
     /// the Lean code calls (one of the arguments `lean_eval` was given), possibly on another input, in the host the
     /// Lean code lends it.
@@ -458,6 +465,9 @@ impl<'a> Src<'a> {
     pub fn lean_eval(&mut self, parser: LeanParser, args: &[Pid], graph: &mut Graph) -> R<(u32, PInfo)> {
         self.host.lean_eval(parser, args, graph)
     }
+    pub fn lean_info(&mut self, h: u32) -> R<Option<PInfo>> {
+        self.host.lean_info(h)
+    }
     /// [`Host::lean_run`], with `native` given the lent host as a source with the same boot definitions.
     pub fn lean_run(&mut self, h: u32, input: &str, c: &Ctx, s: &mut St, native: &mut dyn FnMut(&mut Src<'_>, Pid, &str, &Ctx, &mut St)) -> R<()> {
         let boot = self.boot;
@@ -684,16 +694,14 @@ impl Parsers {
     }
 
     /// Return an already-compiled parser declaration without re-checking importer visibility or categories
-    /// (used by the pretty printer, which initializes only builtin categories).
-    pub fn cached_decl(&self, src: &Src, decl: Name) -> Option<(bool, Pid)> {
-        let (const_id, owner) = match src.env_decl_id(decl) {
-            Some(x) => x,
-            None => {
-                let i = src.boot().and_then(|(_, benv)| benv.unseen_index_of(decl))?;
-                ((i as u32) | BOOT_ID_BIT, Name::ANON)
-            }
-        };
-        self.decl_get(decl, const_id, owner)
+    /// (used by the pretty printer, which initializes only builtin categories). A builtin one is its category's:
+    /// `Lean.Parser.Command.declaration`, with the parsers of every declaration in it, is large to compile again.
+    pub fn cached_decl(&self, src: &Src, decl: Name) -> Option<Pid> {
+        src.env_decl_id(decl)
+            .or_else(|| src.boot().and_then(|(_, benv)| benv.unseen_index_of(decl)).map(|i| ((i as u32) | BOOT_ID_BIT, Name::ANON)))
+            .and_then(|(const_id, owner)| self.decl_get(decl, const_id, owner))
+            .map(|(_, p)| p)
+            .or_else(|| self.builtin.cats.values().find_map(|c| c.decls.get(&decl).copied()))
     }
 
     fn decl_insert(&mut self, decl: Name, const_id: u32, owner: Name, r: (bool, Pid)) {
@@ -2151,33 +2159,7 @@ impl Parsers {
     /// written in Lean: its unsupported node becomes the Lean parser's alias. A failure is recorded, so that a parse
     /// reaching it reports it unsupported.
     pub fn bind_lean_pid(&mut self, src: &mut Src, pid: Pid) -> Result<(), (Name, String)> {
-        if let PView::Lean(h, _, _) = self.g.node_view(pid)
-            && h != super::engine::UNBOUND_LEAN_HANDLE
-        {
-            return Ok(());
-        }
-        if self.g.is_lean_bind_failed(pid) {
-            return Ok(());
-        }
-        let Some((parser, args)) = self.g.pending_lean_bind(pid).cloned() else {
-            let decl = match self.g.node_view(pid) {
-                PView::Lean(_, d, _) => d,
-                _ => Name::ANON,
-            };
-            let err = format!("missing binding entry for cached Lean parser {}", src.names().display(decl));
-            self.g.mark_lean_bind_failed(pid, err.clone());
-            return Err((decl, err));
-        };
-        match src.lean_eval(parser, &args, &mut self.g) {
-            Ok((h, _)) => {
-                self.g.set_lean_handle(pid, h);
-                Ok(())
-            }
-            Err(e) => {
-                self.g.mark_lean_bind_failed(pid, e.clone());
-                Err((parser.name(), e))
-            }
-        }
+        bind_lean(&mut self.g, src, pid)
     }
 
     pub fn read_in_lean(&mut self, src: &mut Src, d: Name) -> R<Vec<(Pid, super::engine::First, Vec<super::tokens::TokenStr>)>> {
@@ -2266,6 +2248,53 @@ fn push_dep(deps: &mut Vec<DeclDep>, dep: DeclDep) {
     }
 }
 
+/// Bind the parser run in Lean `pid` to a handle of this process.
+fn bind_lean(g: &mut Graph, src: &mut Src, pid: Pid) -> Result<(), (Name, String)> {
+    if let PView::Lean(h, _, _) = g.node_view(pid)
+        && h != super::engine::UNBOUND_LEAN_HANDLE
+    {
+        return Ok(());
+    }
+    if g.is_lean_bind_failed(pid) {
+        return Ok(());
+    }
+    let Some((parser, args)) = g.pending_lean_bind(pid).cloned() else {
+        let decl = match g.node_view(pid) {
+            PView::Lean(_, d, _) => d,
+            _ => Name::ANON,
+        };
+        let err = format!("missing binding entry for cached Lean parser {}", src.names().display(decl));
+        g.mark_lean_bind_failed(pid, err.clone());
+        return Err((decl, err));
+    };
+    match src.lean_eval(parser, &args, g) {
+        Ok((h, _)) => {
+            g.set_lean_handle(pid, h);
+            Ok(())
+        }
+        Err(e) => {
+            g.mark_lean_bind_failed(pid, e.clone());
+            Err((parser.name(), e))
+        }
+    }
+}
+
+/// Read the tokens and node kinds of the imported parsers `p` is made of. One whose first tokens its module recorded has
+/// only those until a parser made of it is registered or takes its info ([`Host::lean_info`]).
+pub(super) fn complete_info(g: &mut Graph, src: &mut Src, p: Pid) -> R<()> {
+    let mut infos = Vec::new();
+    for q in g.lean_nodes(p) {
+        bind_lean(g, src, q).map_err(|(d, e)| format!("Lean parser {}: {e}", src.names().display(d)))?;
+        let PView::Lean(h, decl, known) = g.node_view(q) else { unreachable!("a parser run in Lean") };
+        let known = known.to_rc();
+        if let Some(e) = g.lean_bind_error(q) { return Err(format!("Lean parser {}: {e}", src.names().display(decl))); }
+        let info = src.lean_info(h).map_err(|e| format!("Lean parser {}: {e}", src.names().display(decl)))?;
+        if let Some(info) = info && info != *known { infos.push((q, info)); }
+    }
+    g.set_lean_infos(infos);
+    Ok(())
+}
+
 /// `addParser`.
 pub fn add_parser(g: &mut Graph, scope: &mut Scope, cat: Name, decl: Name, leading: bool, p: Pid, prio: u32) -> R<()> {
     let first = g.info(p).first.clone();
@@ -2322,6 +2351,27 @@ mod tests {
         assert_eq!(&*ps.builtin.cats[&cat].tables.leading_table["x"], &[(7, 25)]);
         assert_eq!(&*restored.cats[&cat].tables.leading_table["x"], &[(7, 25), (3, 100)]);
         assert_eq!(&*saved.cats[&cat].tables.leading_table["x"], &[(3, 100)]);
+    }
+
+    /// The pretty printer finds a builtin parser in its category, and one that was read, of the name, before it.
+    #[test]
+    fn a_builtin_parser_is_not_compiled_again() {
+        let mut st = crate::env::Store::empty();
+        let mut ps = Parsers::empty(&mut st.names);
+        let [cat, declaration, other] = ["command", "Lean.Parser.Command.declaration", "Other"].map(|n| st.names.of(n));
+        ps.builtin.apply(&Scoped::Category(cat, Category {
+            decl: cat, behavior: Behavior::Default, antiquot: 0, decls: Default::default(), tables: Tables::default(),
+        }.into()));
+        let p = ps.g.add(P::SymbolNoAntiquot("def".into()));
+        add_parser(&mut ps.g, &mut ps.builtin, cat, declaration, true, p, 1000).unwrap_or_else(|e| panic!("{e}"));
+        let constant = crate::env::Const { name: declaration, lparams: vec![], ty: st.prop(), unsafe_: false, kind: crate::env::Kind::Axiom };
+        let env = Env::new(vec![constant]);
+        let mut host = PlainStore { st: &mut st, env: &env, ns: &TopScope };
+        let src = Src::new(&mut host, None);
+        assert_eq!(ps.cached_decl(&src, declaration), Some(p));
+        assert_eq!(ps.cached_decl(&src, other), None);
+        ps.decl_insert(declaration, 0, Name::ANON, (true, p + 1));
+        assert_eq!(ps.cached_decl(&src, declaration), Some(p + 1));
     }
 
     #[test]

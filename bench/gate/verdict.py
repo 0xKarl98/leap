@@ -70,7 +70,7 @@ def cold(out, name, failures):
         failures.append((name, '', f"{summary['cached']} modules came from a cache"))
     for root in summary.get('roots', []):
         failures.append((name, root['module'], f"failed ({root.get('stage')}), blocking {root.get('blocks')}: {first_line(root.get('reason'))}"))
-    for r in rows(d / 'build/status.jsonl') or []:
+    for r in (rows(d / 'build/status.jsonl') or []) + (rows(d / 'build/plugins.jsonl') or []):
         if r.get('runtimeSwallowed', 0) > 0:
             failures.append((name, r['module'], f"{r['runtimeSwallowed']} runtime exception(s) swallowed (runtimeSwallowed)"))
     for r in rows(d / 'build/exe-checks.jsonl') or []:
@@ -629,18 +629,22 @@ def rerun(out, part, items):
 # A shard's phases that fail through the runner (stateless-run.sh's meta-NAME.json phase), not through the candidate:
 # its VM, the checkout's sync, the data pull, the native link, a connection dropped under the command, the copy-back.
 RUNNER_PHASES = {'vm', 'sync', 'data', 'native', 'command-connection', 'copy-back'}
+# The exit statuses of a shard's own command that say the same, each with its step: strata-tests.sh ends so before leap builds anything.
+RUNNER_STATUSES = {'strata-tests': {'2': 'solvers', '3': 'download'}}
 # The verdict's parts each shard's results make: a shard that failed through the runner takes its parts' failures along.
 SHARD_PARTS = {'core-tests': {'core', 'tests'}, 'unit': {'unit'}, 'checks': {'stock-olean', 'checkpoints', 'lsp'}}
 
 
 def runner_shards(out, shards):
-    """{shard name: phase} of the shards that failed in a runner phase."""
+    """{shard name: phase} of the shards that failed in a runner phase, or with a status of their command that means the runner."""
     failed = {}
     for name, status, *_ in shards:
         meta = out / f'meta-{name}.json'
         phase = json.loads(meta.read_text()).get('phase') if meta.is_file() else None
         if status != '0' and phase in RUNNER_PHASES:
             failed[name] = phase
+        elif status in RUNNER_STATUSES.get(name, {}):
+            failed[name] = RUNNER_STATUSES[name][status]
     return failed
 
 

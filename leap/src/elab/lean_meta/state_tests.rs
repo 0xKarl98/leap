@@ -628,6 +628,15 @@ fn lazy_native_terms_declare_reachable_universes_before_returning_to_lean() {
     }).unwrap().join().unwrap();
 }
 
+/// `m` as Lean code extends it: with a declaration `name` like `decl`, of an index of its own.
+fn extended<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>, decl: &Obj<lean::MetavarDecl>, name: &str, index: usize) -> Obj<lean::MetavarContext> {
+    let mut decl = decl.clone().into_mut();
+    decl.set_index(Obj::<Nat>::small(1000 + index));
+    let name = rt.elab().m.st().names.str(crate::name::Name::ANON, name);
+    let name = super::super::syntax::lean_name_owned(&mut rt.host, name);
+    with_decl(rt, m, name.borrow(), decl.into_obj())
+}
+
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn released_sync_contexts_are_collected_and_pinned_contexts_restore() {
@@ -647,13 +656,26 @@ fn released_sync_contexts_are_collected_and_pinned_contexts_restore() {
             // Retain the base checkpoint just as a callback holding a version index does.
             let pin = base.clone();
             rt.elab().m.assign(id, prop);
+            let decl = declaration(base.borrow()).to_owned();
             let assigned = write_back(rt, base, &[root]).unwrap();
+            let native = rt.host.sync.versions.len() - 1;
+            // A context that only Lean code extended.
+            let lean = extended(rt, assigned.borrow(), &decl, "released", 0);
+            drop(assigned);
+            sync(rt, lean.borrow()).unwrap();
             let released = rt.host.sync.versions.len() - 1;
             let other = rt.elab().m.new_mvar(ty, MKind::Natural);
-            let mut current = hand_over(rt, assigned, &[other]).unwrap();
-            // Cross the periodic collection boundary while Lean retains a rollback checkpoint.
-            for _ in 0..4096 { current = hand_over(rt, current, &[]).unwrap(); }
+            let current = hand_over(rt, lean, &[other]).unwrap();
+            rt.host.sync.collect_versions();
             assert!(rt.host.sync.versions[pinned].point.is_some());
+            // The engine assigned `root` between the two: a context built from this one needs its save point.
+            assert!(rt.host.sync.versions[native].point.is_some());
+            // Contexts handed over for one state of the engine: the first stands for the others.
+            let mut current = current;
+            let first = rt.host.sync.versions.len() - 1;
+            for _ in 0..200 { current = hand_over(rt, current, &[]).unwrap(); }
+            assert!(rt.host.sync.versions[first].point.is_some());
+            assert!(rt.host.sync.live_versions.len() < 80, "{} live versions", rt.host.sync.live_versions.len());
             assert!(rt.host.sync.versions[released].point.is_none());
             assert!(rt.host.sync.versions[released].obj.is_none());
             assert!(rt.host.sync.versions.last().unwrap().point.is_some());
@@ -803,6 +825,162 @@ fn check_native_updates() {
         rt.host.sync.end_declaration();
         rt.host.hs.end_declaration();
     });
+}
+
+/// Two contexts that Lean code built from one it let go of: coming to the second, the engine keeps what it did by itself
+/// before the common one, an assignment to a variable that no context told Lean of (#1600).
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn contexts_built_from_a_released_one_keep_native_state() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let root = elab.m.new_mvar(ty, MKind::Natural);
+        let hidden = elab.m.new_mvar(ty, MKind::Natural);
+        let (E::MVar(id), E::MVar(hidden)) = (elab.m.st.get(root), elab.m.st.get(hidden)) else { unreachable!() };
+        elab.m.assign(id, prop);
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let entry = initial(rt, &[root]).unwrap();
+            let decl = declaration(entry.borrow()).to_owned();
+
+            // The engine assigns the hidden variable, and then Lean code extends the entry.
+            rt.elab().m.assign(hidden, prop);
+            let common = extended(rt, entry.borrow(), &decl, "common", 0);
+            sync(rt, common.borrow()).unwrap();
+            let [first, second] = [("first", 1), ("second", 2)].map(|(name, index)| extended(rt, common.borrow(), &decl, name, index));
+            drop(common);
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), Some(prop));
+            drop((first, second));
+
+            // The common context had the engine's version below it, which is gone when Lean code comes back to it.
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+            rt.elab().m.assign(hidden, prop);
+            let native = hand_over(rt, entry.clone(), &[]).unwrap();
+            let common = extended(rt, native.borrow(), &decl, "common again", 3);
+            sync(rt, common.borrow()).unwrap();
+            drop(native);
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+            sync(rt, common.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), Some(prop));
+            let [first, second] = [("first again", 4), ("second again", 5)].map(|(name, index)| extended(rt, common.borrow(), &decl, name, index));
+            drop(common);
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), Some(prop));
+            drop((first, second, entry, decl));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
+}
+
+/// A context that takes an assignment back, let go of by Lean code: what was built from it doesn't extend the earlier contexts,
+/// and isn't taken for an extension of an unrelated one that Lean code still holds (#1600).
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn contexts_built_from_a_released_one_without_an_assignment_keep_to_their_branch() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let other = elab.m.st.pi(crate::name::Name::ANON, crate::expr::BI::Default, prop, prop);
+        let root = elab.m.new_mvar(ty, MKind::Natural);
+        let hidden = elab.m.new_mvar(ty, MKind::Natural);
+        let (E::MVar(id), E::MVar(hidden)) = (elab.m.st.get(root), elab.m.st.get(hidden)) else { unreachable!() };
+        elab.m.assign(id, prop);
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let entry = initial(rt, &[root]).unwrap();
+            let decl = declaration(entry.borrow()).to_owned();
+            let name = mvar_name(&mut rt.host, id);
+            let value = super::super::boundary::lean_expr(&mut rt.host, other);
+
+            // A branch of its own, in which the engine assigns the hidden variable, and which Lean code keeps.
+            let reassigned = assign_expr(entry.clone(), name.borrow(), value.clone());
+            sync(rt, reassigned.borrow()).unwrap();
+            rt.elab().m.assign(hidden, prop);
+            let unrelated = hand_over(rt, reassigned, &[]).unwrap();
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+
+            let empty = rt.host.sync.f.empty_mctx();
+            let mut erased = entry.clone().into_mut();
+            erased.set_e_assignment(empty.borrow().e_assignment().to_owned());
+            let erased = erased.into_obj();
+            sync(rt, erased.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(id), None);
+            let first = extended(rt, erased.borrow(), &decl, "first", 0);
+            let assigned = assign_expr(erased.clone(), name.borrow(), value);
+            let second = extended(rt, assigned.borrow(), &decl, "second", 1);
+            drop((erased, assigned));
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!((rt.elab().m.assignment(id), rt.elab().m.assignment(hidden)), (Some(other), None));
+            drop((entry, unrelated, first, second, decl, name));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
+}
+
+/// Two contexts built from a released one that extends an empty context: the second isn't taken for an extension of another
+/// empty context that Lean code still holds, whose state the engine has more in (#1600).
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn contexts_built_from_a_released_one_above_an_empty_one_keep_to_their_branch() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let other = elab.m.st.pi(crate::name::Name::ANON, crate::expr::BI::Default, prop, prop);
+        let hidden = elab.m.new_mvar(ty, MKind::Natural);
+        let E::MVar(hidden) = elab.m.st.get(hidden) else { unreachable!() };
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let entry = initial(rt, &[]).unwrap();
+            rt.elab().m.assign(hidden, prop);
+            let unrelated = hand_over(rt, entry.clone(), &[]).unwrap();
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+
+            let (lctx, insts) = (lean_lctx(rt, Ctx(0)).unwrap(), lean_insts(rt, Ctx(0)).unwrap());
+            let [lean_ty, a, b] = [ty, prop, other].map(|e| super::super::boundary::lean_expr(&mut rt.host, e));
+            let anonymous = super::super::syntax::lean_name_owned(&mut rt.host, crate::name::Name::ANON);
+            let name = Obj::<lean::Name>::of_str("_uniq.9001");
+            let common = add_expr_decl(entry.clone(), name.borrow(), expr_decl(anonymous, lctx, insts, lean_ty, 0, 0, 1, 100));
+            let common = with_counters(common, 101, 0);
+            sync(rt, common.borrow()).unwrap();
+            let [first, second] = [a, b].map(|value| assign_expr(common.clone(), name.borrow(), value));
+            drop(common);
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+            let id = rt.host.hs.mvar_bindings()[&NameRef(name.borrow())];
+            assert_eq!(rt.elab().m.assignment(id), Some(other));
+            drop((entry, unrelated, first, second, name));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
 }
 
 /// A newer context Lean holds comes back with the engine's state after Lean restored an earlier one, also the
@@ -1032,7 +1210,7 @@ fn callback_frames_continue_while_the_engine_grew() {
 /// While a `simp` callback runs, its entry version stays pinned across `collect_versions()` even if Lean
 /// immediately derives a newer `MetavarContext` (dropping the entry object), saves that derived context,
 /// advances further, and later restores it; both non-empty and empty callback entry contexts preserve
-/// unprojected native metavariable assignments, and the entry version becomes collectible once the callback ends.
+/// unprojected native metavariable assignments, also once the callback has ended.
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn callback_checkpoint_pins_unprojected_state_across_version_collection() {
@@ -1082,11 +1260,11 @@ fn callback_checkpoint_pins_unprojected_state_across_version_collection() {
             assert_eq!(rt.elab().m.assignment(projected_id), Some(prop));
             run_callback_left(rt, 10, checkpoint, true);
             drop((saved, later));
-            // Once the callback ends, its entry version is no longer pinned by the checkpoint.
+            // Once the callback ends, the checkpoint doesn't pin its entry version any more.
             let after = rt.elab().m.new_mvar(ty, MKind::Natural);
             let _next = hand_over(rt, rt.host.sync.versions.last().unwrap().context().to_owned(), &[after]).unwrap();
             rt.host.sync.collect_versions();
-            assert!(rt.host.sync.versions[cb_idx].obj.is_none(), "callback entry becomes collectible after run_callback_left");
+            assert!(rt.host.sync.versions[cb_idx].obj.is_some(), "the entry's save point has `unprojected`, which no context has");
             drop(run_left(rt, 10));
             rt.elab().m.exit_depth_scope(scope);
             rt.host.sync.end_declaration();
@@ -2446,13 +2624,12 @@ fn level_inspection_of_a_snapshot_leaves_live_inputs_alone() {
 
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
-fn trace_projections_share_only_the_same_universe_assignment() {
+fn diagnostics_share_only_the_same_universe_assignment() {
     level_input_fixture(|rt| {
         use super::super::{handles, phm};
         let u = rt.elab().m.new_lmvar();
         let crate::level::LNode::MVar(i) = rt.elab().m.st.lv.get(u) else { unreachable!() };
         let id = handles::level_name(&mut rt.host, i);
-        let mut projection = TraceProjection::default();
         let variables = |assignment| crate::meta::projection::Metavariables {
             depth: 0,
             level_assign_depth: 0,
@@ -2460,14 +2637,70 @@ fn trace_projections_share_only_the_same_universe_assignment() {
             levels: vec![(i, 0, assignment)],
             fvar_assignments: Default::default(),
         };
-        let first = projection.capture(rt, variables(None)).unwrap();
-        let second = projection.capture(rt, variables(None)).unwrap();
+        let first = diagnostic_context(rt, variables(None)).unwrap();
+        let second = diagnostic_context(rt, variables(None)).unwrap();
         assert!(first.borrow().same(second.borrow()));
-        let assigned = projection.capture(rt, variables(Some(crate::level::Level(0)))).unwrap();
+        let assigned = diagnostic_context(rt, variables(Some(crate::level::Level(0)))).unwrap();
         assert!(phm::id_value(assigned.borrow().l_assignment(), id.borrow()).is_some());
         assert!(phm::id_value(first.borrow().l_assignment(), id.borrow()).is_none());
-        let restored = projection.capture(rt, variables(None)).unwrap();
+        let restored = diagnostic_context(rt, variables(None)).unwrap();
         assert!(phm::id_value(restored.borrow().l_assignment(), id.borrow()).is_none());
+    });
+}
+
+/// Diagnostics of the same variables, at other depths and under other counters, as those of a forwarded command: each
+/// context has its own diagnostic's, also after later ones.
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn a_diagnostic_context_keeps_its_counters_and_depths() {
+    level_input_fixture(|rt| {
+        let levels: Vec<_> = (0..3).map(|_| {
+            let u = rt.elab().m.new_lmvar();
+            let crate::level::LNode::MVar(i) = rt.elab().m.st.lv.get(u) else { unreachable!() };
+            (i, 0, None)
+        }).collect();
+        let first = projection_counters(rt);
+        let past = levels.iter().map(|l| rt.host.sync.level_indices.get(l.0).unwrap() + 1).max().unwrap();
+        let mut made = Vec::new();
+        for (counters, depth, level_assign_depth) in [(first, 0, 0), (first, 2, 1), ((first.0 + 40, first.1 + 50), 2, 1), ((0, 0), 1, 1), (first, 0, 0)] {
+            replace_projection_counters(rt, counters);
+            let variables = crate::meta::projection::Metavariables { depth, level_assign_depth, levels: levels.clone(), ..Default::default() };
+            let context = diagnostic_context(rt, variables).unwrap();
+            made.push((context, [counters.0, counters.1.max(past), depth as usize, level_assign_depth as usize]));
+            for (context, expected) in &made {
+                let c = context.borrow();
+                let own = [c.mvar_counter(), c.lmvar_counter(), c.depth(), c.level_assign_depth()].map(|n| n.to_machine::<usize>().unwrap());
+                assert_eq!(own, *expected);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn a_diagnostic_context_has_only_its_own_variables() {
+    level_input_fixture(|rt| {
+        use super::super::{handles, phm};
+        let made: Vec<u32> = (0..4).map(|_| {
+            let u = rt.elab().m.new_lmvar();
+            let crate::level::LNode::MVar(i) = rt.elab().m.st.lv.get(u) else { unreachable!() };
+            i
+        }).collect();
+        // Each context continues the last one's or starts over: more variables, others after the first, fewer, none in
+        // common, and another assignment of the first.
+        for (own, assigned) in [(vec![0, 1], None), (vec![0, 1, 2], None), (vec![0, 1, 3], None), (vec![0, 3], None),
+            (vec![0], None), (vec![2, 3], None), (vec![0, 1], None), (vec![0, 1], Some(0)), (vec![0, 1, 2], Some(0)), (vec![0, 1, 2], None)] {
+            let variables = crate::meta::projection::Metavariables {
+                levels: own.iter().map(|&k| (made[k], 0, (Some(k) == assigned).then_some(crate::level::Level(0)))).collect(),
+                ..Default::default()
+            };
+            let context = diagnostic_context(rt, variables).unwrap();
+            for (k, &i) in made.iter().enumerate() {
+                let id = handles::level_name(&mut rt.host, i);
+                assert_eq!(phm::id_value(context.borrow().l_decls(), id.borrow()).is_some(), own.contains(&k), "{own:?}: declaration of {k}");
+                assert_eq!(phm::id_value(context.borrow().l_assignment(), id.borrow()).is_some(), Some(k) == assigned, "{own:?}: assignment of {k}");
+            }
+        }
     });
 }
 
@@ -2506,6 +2739,9 @@ fn cheap_instantiate_sync_classifies_same_small_and_large_disjoint() {
         renamed: super::super::handles::Renames::default(),
         clamped: false,
         scan_open: false,
+        maps_empty: true,
+        is_empty: false,
+        barrier: true,
     });
     assert!(sync.cheap_instantiate_sync(base.borrow()), "identical address is cheap");
 

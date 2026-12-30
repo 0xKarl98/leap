@@ -163,7 +163,7 @@ pub(in crate::elab::lean_meta) struct ExtensionView {
     pub(in crate::elab::lean_meta) scoped_entries_layer: usize,
     /// The current module's scope changes in order (`section`, `namespace`, `end`, `open`, `in`), and how many of
     /// them each scoped extension's state has had applied: a state takes them when it is read.
-    pub(in crate::elab::lean_meta) scope_log: Shared<Vec<LoggedScopeOp>>,
+    pub(in crate::elab::lean_meta) scope_log: super::ScopeLog,
     pub(in crate::elab::lean_meta) scope_seen: Shared<FxHashMap<usize, usize>>,
     /// The extensions in `base` that are not persistent (their state is their initial state).
     pub(in crate::elab::lean_meta) initial: Shared<rustc_hash::FxHashSet<usize>>,
@@ -247,7 +247,7 @@ impl ExtensionView {
             && Shared::ptr_eq(order, &other.order)
             && *scoped_dependency_layer == other.scoped_dependency_layer
             && *scoped_entries_layer == other.scoped_entries_layer
-            && Shared::ptr_eq(scope_log, &other.scope_log)
+            && super::ScopeLog::same(scope_log, &other.scope_log)
             && Shared::ptr_eq(scope_seen, &other.scope_seen)
             && Shared::ptr_eq(initial, &other.initial)
             && Shared::ptr_eq(replay_local, &other.replay_local)
@@ -284,7 +284,7 @@ pub(super) struct Selection {
     added_at: BoundConstants,
     main_module: Option<ModuleId>,
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
-    scope_log: Shared<Vec<LoggedScopeOp>>,
+    scope_log: super::ScopeLog,
     scope_seen: Shared<FxHashMap<usize, usize>>,
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
@@ -345,9 +345,23 @@ impl View {
     /// A realization starts its own record layer. Its caller supplies the
     /// declaration map of the environment being frozen, absent at import.
     fn for_context(exts: &Exts, declared: Option<State>) -> Self {
+        thread_local! {
+            static EMPTY_RECORD_LAYERS: Shared<super::RecordLayers> = Default::default();
+            static EMPTY_LAYERED_BASES: Shared<FxHashMap<usize, super::LayeredBase>> = Default::default();
+        }
+        let record_layers = if exts.states.record_layers.bound.is_empty() && exts.states.record_layers.selected.is_empty() && exts.states.record_layers.frame_selection.is_none() {
+            exts.states.record_layers.clone()
+        } else {
+            EMPTY_RECORD_LAYERS.with(Clone::clone)
+        };
+        let layered_bases = if exts.states.layered_bases.is_empty() {
+            exts.states.layered_bases.clone()
+        } else {
+            EMPTY_LAYERED_BASES.with(Clone::clone)
+        };
         Self {
             states: ExtensionView {
-                forwarded_exts: None, record_layers: Default::default(), layered_bases: Default::default(), ..exts.states.clone()
+                forwarded_exts: None, record_layers, layered_bases, ..exts.states.clone()
             },
             constants: ConstantView { declared, forwarded_prefix: None, ..exts.constants.clone() },
             ..Default::default()
@@ -434,6 +448,11 @@ pub(in crate::elab::lean_meta) fn transient<C: Core, T: lean_rt::verified::Shape
 /// Make a borrowed value lasting, preserving immutable or persistent objects and copying shared mutable objects.
 pub(in crate::elab::lean_meta) fn owned<C: Core, T: lean_rt::verified::Shape + lean_rt::obj::Erasable>(rt: &mut Rt<H<C>>, value: Ref<'_, T>) -> R<Obj<T>> {
     owned_state(rt, value.erase())?.0.downcast::<T>().map_err(Trap)
+}
+
+/// Like [`owned`], diffing against an already-certified predecessor `previous` (or scalar `0` if none).
+pub(in crate::elab::lean_meta) fn owned_delta<C: Core, T: lean_rt::verified::Shape + lean_rt::obj::Erasable>(rt: &mut Rt<H<C>>, value: Ref<'_, T>, previous: Ref<'_>) -> R<Obj<T>> {
+    updated_state(rt, value.erase(), previous)?.0.downcast::<T>().map_err(Trap)
 }
 
 fn owned_state<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>) -> R<(Obj, bool)> {
@@ -1083,6 +1102,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = ctx.module;
     elab.module_file = ctx.module_file;
+    elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
     // The realization's work is a command of its own: the records logged from now on are its.
@@ -1188,6 +1208,8 @@ pub(in crate::elab::lean_meta) fn with_command_context<C: Core, T>(
     f: impl FnOnce(&mut Rt<H<C>>) -> R<T>,
     teardown: impl FnOnce(&mut crate::elab::Elab<C>, &mut crate::elab::Elab<C>),
 ) -> R<T> {
+    // Tasks that the caller's elaboration queued belong to its elaborator, and can outlive the one made here.
+    lean_rt::tasks::start_queued(rt)?;
     let id = super::Env::of(frozen_env)?.scope();
     let enclosing = capture_enclosing_scope(rt);
     let suspended = suspend_live_scope(rt);
@@ -1200,6 +1222,7 @@ pub(in crate::elab::lean_meta) fn with_command_context<C: Core, T>(
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = ctx.module;
     elab.module_file = ctx.module_file;
+    elab.reset_command_aux_names();
     elab.realization_barriers = barriers;
     elab.begin_command_records();
     // The setup installs the command state captured with this environment, including
@@ -1421,6 +1444,7 @@ pub(super) fn run_in_command_scope<C: Core>(
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = src_ctx.module;
     elab.module_file = src_ctx.module_file;
+    elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
     elab.begin_command_records();

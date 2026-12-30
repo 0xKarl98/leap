@@ -372,6 +372,7 @@ impl Frontend {
         match e {
             Entry::Parser { decl, .. } => {
                 let (_, p) = ps.parser_of_decl(src, &cats, *decl)?;
+                super::parsers::complete_info(&mut ps.g, src, p)?;
                 let info = ps.g.info(p);
                 entries.extend(info.tokens.iter().map(|t| (Entry::Token(t.clone()), kind)));
                 entries.extend(super::kind_set::order(src.names(), &info.kinds).into_iter().map(|k| (Entry::Kind(k), Kind::Global)));
@@ -916,6 +917,11 @@ impl RawHeaderGrammar {
 thread_local! {
     static RAW_HEADER_GRAMMAR: std::cell::RefCell<RawHeaderGrammar> =
         std::cell::RefCell::new(RawHeaderGrammar::new());
+}
+
+/// Whether a parsed header without errors is a module's of the module system, and its imports, as a plan has them.
+pub(crate) fn header_of(names: &mut Names, stx: &Stx) -> Result<(bool, Vec<crate::build::plan::Import>), Vec<(usize, Option<usize>, String)>> {
+    finish_raw_header(names, stx, Vec::new())
 }
 
 /// Extract `(is_module, imports)` or diagnostics from a parsed `Lean.Parser.Module.header` tree

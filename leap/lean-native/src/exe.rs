@@ -13,6 +13,10 @@
 //!   `lean.h`, `SimpleGroundExpr.lean`, and `EmitC.lean`.
 #![forbid(unsafe_code)]
 
+use crate::exe_borrow::{
+    BorrowDeclInput, BorrowWorkerSummary, CalleeTarget, analyze_module_borrow, borrow_worker_sym,
+    rewrite_caller_calls, rewrite_precomputed_workers,
+};
 use crate::exe_lean_h::emit_lean_h_inline;
 use lean_rt::ir::*;
 use lean_rt::layout;
@@ -33,7 +37,7 @@ const LEAN_RC_STICKY_I32: i32 = i32::MIN + 0x1000_0000;
 
 pub use crate::exe_meta::{
     CExternSig, ExeImport, ExeModuleInfo, ExeName, ExeWorld, ExternEntryKind, InitEntry, InitPhase,
-    NameSeg, mk_module_init_fn, to_c_name,
+    ModSet, NameSeg, mk_module_init_fn, to_c_name,
 };
 
 /// Internal function symbol for direct calls between compiled modules.
@@ -246,15 +250,20 @@ impl Resolve for Callees {
 
 struct ModuleEmitter<'a> {
     world: &'a ExeWorld,
+    module_mangled: String,
     defined_fns: FxHashSet<ExeName>,
+    defined_borrow_workers: FxHashSet<(ExeName, BorrowWorkerSummary)>,
     local_sigs: FxHashMap<ExeName, (Vec<Ty>, Ty)>,
     defined_globals: FxHashMap<ExeName, Ty>,
     local_closed_terms: FxHashMap<ExeName, Ty>,
     static_ground: FxHashMap<ExeName, String>,
     extern_fn_decls: BTreeSet<(ExeName, usize)>,
+    extern_borrow_decls: BTreeSet<(ExeName, BorrowWorkerSummary, usize)>,
     extern_public_c_decls: BTreeSet<String>,
     extern_global_decls: BTreeSet<(String, &'static str)>,
     extern_c_decls: FxHashMap<String, String>,
+    inline_c_shims: Vec<InlineCShim>,
+    inline_c_shim_syms: FxHashSet<String>,
     private_ccc_wrappers: BTreeSet<(ExeName, usize, bool)>,
     str_lits: Vec<String>,
     str_map: FxHashMap<String, usize>,
@@ -265,19 +274,41 @@ struct ModuleEmitter<'a> {
     shims: BTreeSet<usize>,
 }
 
+/// Generated C helper for an `@[extern c inline "..."]` pattern that is not lowered directly to
+/// LLVM IR. Compiled alongside the module's `.llvm.o` only when non-empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineCShim {
+    pub sym: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub pattern: String,
+}
+
+/// Output of emitting a single Lean module to LLVM IR.
+pub struct EmittedExeModule {
+    pub ll_ir: String,
+    pub ir_refs: Vec<String>,
+    pub inline_c_shims: Vec<InlineCShim>,
+}
+
 impl<'a> ModuleEmitter<'a> {
-    fn new(world: &'a ExeWorld) -> Self {
+    fn new(world: &'a ExeWorld, module_mangled: String) -> Self {
         Self {
             world,
+            module_mangled,
             defined_fns: FxHashSet::default(),
+            defined_borrow_workers: FxHashSet::default(),
             local_sigs: FxHashMap::default(),
             defined_globals: FxHashMap::default(),
             local_closed_terms: FxHashMap::default(),
             static_ground: FxHashMap::default(),
             extern_fn_decls: BTreeSet::new(),
+            extern_borrow_decls: BTreeSet::new(),
             extern_public_c_decls: BTreeSet::new(),
             extern_global_decls: BTreeSet::new(),
             extern_c_decls: FxHashMap::default(),
+            inline_c_shims: Vec::new(),
+            inline_c_shim_syms: FxHashSet::default(),
             private_ccc_wrappers: BTreeSet::new(),
             str_lits: Vec::new(),
             str_map: FxHashMap::default(),
@@ -402,8 +433,8 @@ fn compute_var_is_ptr(head: &DeclHead, code: &Code) -> Vec<bool> {
 
 pub(crate) struct ExeFun<'a, 'b> {
     m: &'a mut ModuleEmitter<'b>,
-    me_name: &'a ExeName,
-    callees: &'a [ExeName],
+    me_target: CalleeTarget,
+    callees: &'a [CalleeTarget],
     code: &'a Code,
     var_is_ptr: Vec<bool>,
     known_ctor_objs: Vec<Option<u32>>,
@@ -905,7 +936,48 @@ impl ExeFun<'_, '_> {
                 return (self.coerce(&res, false, want_ptr), want_ptr);
             }
         }
-        panic!("lean-native exe: unsupported @[extern inline] pattern on `{callee}`: {pat:?}")
+        // Arbitrary `@[extern c inline "..."]` pattern: emit a C-ABI call to a per-module
+        // generated C shim compiled alongside this module's `.llvm.o`.
+        let shim_sym = format!(
+            "__leap_c_inline_{}_{}",
+            self.m.module_mangled,
+            callee.mangle("")
+        );
+        if self.m.inline_c_shim_syms.insert(shim_sym.clone()) {
+            self.m.inline_c_shims.push(InlineCShim {
+                sym: shim_sym.clone(),
+                params: sig.params.clone(),
+                ret: sig.ret,
+                pattern: pat.to_owned(),
+            });
+        }
+        let mut c_args = Vec::with_capacity(vs.len());
+        let mut param_tys = Vec::with_capacity(vs.len());
+        for ((v, v_is_ptr), &ty) in vs.iter().zip(&sig.params) {
+            if matches!(ty, Ty::Void | Ty::Erased) {
+                continue;
+            }
+            let want_ptr = is_ptr_ty(&ty);
+            let coerced = self.coerce(v, *v_is_ptr, want_ptr);
+            let pty = c_abi_param_ty(&ty);
+            param_tys.push(pty);
+            let cv = self.narrow_for_c_abi(&coerced, want_ptr, &ty);
+            c_args.push(format!("{pty} {cv}"));
+        }
+        let ret_decl = c_abi_ret_ty(&sig.ret);
+        let decl = format!("declare {ret_decl} @{shim_sym}({}) nounwind", param_tys.join(", "));
+        self.m.declare_c(&shim_sym, &decl);
+        if matches!(sig.ret, Ty::Void) {
+            self.line(&format!("call void @{shim_sym}({})", c_args.join(", ")));
+            (box_const(0), true)
+        } else {
+            let raw = self.t();
+            self.line(&format!(
+                "{raw} = call {ret_decl} @{shim_sym}({})",
+                c_args.join(", ")
+            ));
+            self.widen_from_c_abi(&raw, &sig.ret)
+        }
     }
 
     /// Call a Lean-defined function: uses stock C ABI (`ccc` + `zeroext`) when `callee` lives in
@@ -914,7 +986,7 @@ impl ExeFun<'_, '_> {
         if self.m.world.is_stock_core_decl(name) {
             return self.call_stock_core_fn(name, vs);
         }
-        self.call_tail_fn(name, vs, tail)
+        self.call_tail_fn(name, None, vs, tail)
     }
 
     /// Call a function defined in stock's prebuilt `libInit.a`/`libStd.a`/`libLean.a`/`libLake.a`
@@ -966,12 +1038,28 @@ impl ExeFun<'_, '_> {
         }
     }
 
-    fn call_tail_fn(&mut self, name: &ExeName, vs: &[(String, bool)], tail: bool) -> (String, bool) {
-        let sym = fn_sym(name);
+    fn call_tail_fn(
+        &mut self,
+        name: &ExeName,
+        worker: Option<BorrowWorkerSummary>,
+        vs: &[(String, bool)],
+        tail: bool,
+    ) -> (String, bool) {
         let arity = vs.len();
-        if !self.m.defined_fns.contains(name) {
-            self.m.extern_fn_decls.insert((name.clone(), arity));
-        }
+        let sym = match worker {
+            None => {
+                if !self.m.defined_fns.contains(name) {
+                    self.m.extern_fn_decls.insert((name.clone(), arity));
+                }
+                fn_sym(name)
+            }
+            Some(ws) => {
+                if !self.m.defined_borrow_workers.contains(&(name.clone(), ws)) {
+                    self.m.extern_borrow_decls.insert((name.clone(), ws, arity));
+                }
+                borrow_worker_sym(name, ws)
+            }
+        };
         let (ptys, ret) = self.m.fn_sig(name, arity);
         let shimmed = exe_tail_shimmed(arity);
         let mut args = Vec::with_capacity(arity + 1);
@@ -1088,7 +1176,21 @@ impl ExeFun<'_, '_> {
                 )
             }
             Expr::Fap(k, ys) => {
-                let callee = self.callees[*k as usize].clone();
+                if let CalleeTarget::BorrowWorker(callee, ws) = &self.callees[*k as usize] {
+                    let callee = callee.clone();
+                    let ws = *ws;
+                    let (ptys, _) = self.m.fn_sig(&callee, ys.len());
+                    let vs: Vec<(String, bool)> = ys
+                        .iter()
+                        .zip(ptys.iter().chain(std::iter::repeat(&Ty::Object)))
+                        .map(|(a, pty)| {
+                            let wp = is_ptr_ty(pty);
+                            (self.arg_as(a, wp), wp)
+                        })
+                        .collect();
+                    return self.call_tail_fn(&callee, Some(ws), &vs, tail);
+                }
+                let callee = self.callees[*k as usize].name().clone();
                 if let Some(sig) = self.m.world.c_extern(&callee) {
                     let vs: Vec<(String, bool)> = ys
                         .iter()
@@ -1167,7 +1269,7 @@ impl ExeFun<'_, '_> {
                 self.call_lean_fn(&callee, &vs, tail)
             }
             Expr::Pap(k, ys) => {
-                let callee = self.callees[*k as usize].clone();
+                let callee = self.callees[*k as usize].name().clone();
                 let arity = self.m.world.arity(&callee).unwrap_or_else(|| {
                     panic!("lean-native exe: missing arity for Pap callee '{callee}'")
                 });
@@ -1337,7 +1439,7 @@ impl ExeFun<'_, '_> {
                     // Self-tail-call loop lowering.
                     if is_tail_vdecl
                         && let Expr::Fap(k, ys) = e
-                        && &self.callees[*k as usize] == self.me_name
+                        && self.callees[*k as usize] == self.me_target
                         && ys.len() == self.nparams
                         && self.nparams > 0
                     {
@@ -1758,14 +1860,30 @@ fn emit_unbox_init_value(body_out: &mut String, step: usize, boxed_ptr: &str, ty
 
 /// Emit standalone LLVM IR for one module.
 pub fn emit_exe_module(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> String {
-    emit_exe_module_with_refs(info, world).0
+    emit_exe_module_with_refs_in_closure(info, world, None, false).ll_ir
 }
 
 /// Emit standalone LLVM IR for one module along with the sorted, deduplicated public C symbol
 /// names (`world.c_name`) of all external IR declarations referenced by this module (matching
-/// `EmitC`'s `references` list for `abi.tsv` / `loaders.tsv` validation).
-pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> (String, Vec<String>) {
-    let mut m = ModuleEmitter::new(world);
+/// `EmitC`'s `references` list for `abi.tsv` / `loaders.tsv` validation), plus any generated
+/// C shims needed for arbitrary `@[extern c inline "..."]` patterns.
+pub fn emit_exe_module_with_refs(
+    info: &ExeModuleInfo<'_>,
+    world: &ExeWorld,
+    debug_info: bool,
+) -> EmittedExeModule {
+    emit_exe_module_with_refs_in_closure(info, world, None, debug_info)
+}
+
+/// Emit standalone LLVM IR for one module, restricting cross-module borrow-worker resolution
+/// strictly to `allowed_mods` (this module's transitive import closure plus stock base world).
+pub fn emit_exe_module_with_refs_in_closure(
+    info: &ExeModuleInfo<'_>,
+    world: &ExeWorld,
+    allowed_mods: Option<&ModSet>,
+    debug_info: bool,
+) -> EmittedExeModule {
+    let mut m = ModuleEmitter::new(world, info.module_name.mangle(""));
     let mut callees = Callees::default();
     let mut fdecls: Vec<(DeclHead, Code, ExeName)> = Vec::new();
     let mut ordered_decls: Vec<(ExeName, bool, Ty)> = Vec::new();
@@ -1788,6 +1906,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
     let mut ground_aux_idx: usize = 0;
 
     let mut raw_decls: Vec<(DeclHead, Code, ExeName)> = Vec::new();
+    let mut extern_heads: Vec<(DeclHead, ExeName)> = Vec::new();
     for (i, &d) in info.decls.iter().enumerate() {
         let head = decode_head(d);
         let fname = ExeName::from_lean(head.name());
@@ -1796,11 +1915,75 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         }
         ordered_decls.push((fname.clone(), head.params.is_empty(), head.ret));
         if head.ext.is_some() {
+            extern_heads.push((head, fname));
             continue;
         }
         let code = decode_code(&head, &mut callees);
         raw_decls.push((head, code, fname));
     }
+
+    // Reconstruct or finalize this module's borrowed-argument workers using strictly `allowed_mods`
+    // (its own import closure) and require `lean_rt::ownership::check == Ok(true)` on every emitted
+    // worker. When `world` already recorded this module's finalized workers via `apply_delta`,
+    // skip module-wide `FnExcl` + candidate discovery completely (empty for ~95% of modules).
+    let mut local_workers_map: FxHashMap<ExeName, BorrowWorkerSummary> = FxHashMap::default();
+    let worker_bodies: FxHashMap<ExeName, (BorrowWorkerSummary, Code, Vec<CalleeTarget>)> =
+        if let Some(precomputed) = world.module_borrow_workers.get(&info.module_name) {
+            if precomputed.is_empty() {
+                FxHashMap::default()
+            } else {
+                let inputs: Vec<BorrowDeclInput<'_>> = raw_decls
+                    .iter()
+                    .map(|(head, code, fname)| BorrowDeclInput {
+                        name: fname,
+                        head,
+                        code: Some(code),
+                        ext_kind: None,
+                    })
+                    .collect();
+                let bodies = rewrite_precomputed_workers(
+                    &inputs,
+                    &callees.names,
+                    world,
+                    allowed_mods,
+                    precomputed,
+                );
+                for (wname, (ws, _, _)) in &bodies {
+                    local_workers_map.insert(wname.clone(), *ws);
+                    m.defined_borrow_workers.insert((wname.clone(), *ws));
+                }
+                bodies
+            }
+        } else {
+            let extern_kinds: Vec<Option<ExternEntryKind>> = extern_heads
+                .iter()
+                .map(|(_, fname)| world.c_extern(fname).map(|s| s.kind))
+                .collect();
+            let mut inputs: Vec<BorrowDeclInput<'_>> =
+                Vec::with_capacity(raw_decls.len() + extern_heads.len());
+            for (head, code, fname) in &raw_decls {
+                inputs.push(BorrowDeclInput {
+                    name: fname,
+                    head,
+                    code: Some(code),
+                    ext_kind: None,
+                });
+            }
+            for ((head, fname), ext_kind) in extern_heads.iter().zip(extern_kinds.iter()) {
+                inputs.push(BorrowDeclInput {
+                    name: fname,
+                    head,
+                    code: None,
+                    ext_kind: ext_kind.as_ref(),
+                });
+            }
+            let analysis = analyze_module_borrow(&inputs, &callees.names, world, allowed_mods, false);
+            for (wname, ws) in &analysis.workers {
+                local_workers_map.insert(wname.clone(), *ws);
+                m.defined_borrow_workers.insert((wname.clone(), *ws));
+            }
+            analysis.worker_bodies
+        };
 
     // `Lean.IR.declMapExt` exports declarations sorted by `Name.quickLt`, not declaration order
     // (`IR/CompilerM.lean:91`), so e.g. `table` precedes `table._closed_0`. Run a fixed-point pass
@@ -1844,6 +2027,44 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         if !progress {
             break;
         }
+    }
+
+    // Record static local callee edges for every declaration in this module (including declarations
+    // promoted to `static_ground`, such as static constructors and 0-capture closures) so module
+    // initialization can initialize pure non-closed nullary globals before any init hook or other
+    // global that reaches them through a static ground closure or constructor.
+    fn collect_block_callees(blk: &Block, callees: &[ExeName], out: &mut Vec<ExeName>) {
+        for ins in &blk.instrs {
+            if let Instr::VDecl(_, _, expr) = ins {
+                match expr {
+                    Expr::Fap(k, _) | Expr::Pap(k, _) => {
+                        if let Some(name) = callees.get(*k as usize) {
+                            out.push(name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Term::Case(_, _, _, alts) = &*blk.term {
+            for (_, _, sub) in alts {
+                collect_block_callees(sub, callees, out);
+            }
+        }
+    }
+    let mut local_deps: FxHashMap<ExeName, Vec<ExeName>> = FxHashMap::default();
+    let mut local_decl_set: FxHashSet<ExeName> = FxHashSet::default();
+    for (_, _, fname) in &raw_decls {
+        local_decl_set.insert(fname.clone());
+    }
+    for (_, code, fname) in &raw_decls {
+        let mut deps = Vec::new();
+        collect_block_callees(&code.body, &callees.names, &mut deps);
+        for jp in &code.jps {
+            collect_block_callees(&jp.body, &callees.names, &mut deps);
+        }
+        deps.retain(|d| local_decl_set.contains(d));
+        local_deps.insert(fname.clone(), deps);
     }
 
     for (idx, (head, code, fname)) in raw_decls.into_iter().enumerate() {
@@ -1928,13 +2149,51 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         let _ = writeln!(body_out, "@closed.{mang}.val = internal global {ct} {init_lit}, align {align}");
     }
 
-    for (head, code, fname) in &fdecls {
+    let normal_targets: Vec<CalleeTarget> =
+        callees.names.iter().cloned().map(CalleeTarget::Normal).collect();
+    let mut local_orig_borrows: FxHashMap<ExeName, u64> = FxHashMap::default();
+    let mut local_all_sigs: FxHashMap<ExeName, (Vec<Ty>, Ty)> = m.local_sigs.clone();
+    for (head, _, fname) in &fdecls {
+        if head.params.len() <= 64 {
+            let mut ob = 0u64;
+            for (pi, p) in head.params.iter().enumerate() {
+                if p.borrow {
+                    ob |= 1u64 << pi;
+                }
+            }
+            local_orig_borrows.insert(fname.clone(), ob);
+        }
+    }
+    for (head, fname) in &extern_heads {
+        local_all_sigs.insert(
+            fname.clone(),
+            (head.params.iter().map(|p| p.ty).collect(), head.ret),
+        );
+        if head.params.len() <= 64 {
+            let mut ob = 0u64;
+            for (pi, p) in head.params.iter().enumerate() {
+                if p.borrow {
+                    ob |= 1u64 << pi;
+                }
+            }
+            local_orig_borrows.insert(fname.clone(), ob);
+        }
+    }
+
+    let emit_ir_fn = |m: &mut ModuleEmitter<'_>,
+                      body_out: &mut String,
+                      head: &DeclHead,
+                      code: &Code,
+                      me_target: CalleeTarget,
+                      fn_targets: &[CalleeTarget],
+                      sym: &str,
+                      linkage: &str| {
         let nparams = head.params.len();
         let var_is_ptr = compute_var_is_ptr(head, code);
         let mut f = ExeFun {
-            m: &mut m,
-            me_name: fname,
-            callees: &callees.names,
+            m,
+            me_target,
+            callees: fn_targets,
             code,
             var_is_ptr: var_is_ptr.clone(),
             known_ctor_objs: vec![None; code.nvars as usize],
@@ -1957,12 +2216,6 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         let buf = f.buf;
         let wide_tail = f.wide_tail;
 
-        let sym = if nparams == 0 {
-            format!("@initval_{}", fname.mangle(""))
-        } else {
-            fn_sym(fname)
-        };
-        let linkage = if nparams == 0 { "internal " } else { "dso_local hidden " };
         let noinline = if wide_tail { "noinline " } else { "" };
         let mut params: Vec<String> = head
             .params
@@ -2010,6 +2263,136 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         let _ = writeln!(body_out, "  br label %start");
         body_out.push_str(&fn_body);
         body_out.push_str("}\n");
+    };
+
+    let lookup_sig = |n: &ExeName| -> Option<(Vec<Ty>, Ty)> {
+        if let Some(s) = local_all_sigs.get(n) {
+            Some(s.clone())
+        } else {
+            world.decl_sig_in_closure(n, allowed_mods)
+        }
+    };
+    let lookup_ob = |n: &ExeName| -> Option<u64> {
+        if let Some(&ob) = local_orig_borrows.get(n) {
+            Some(ob)
+        } else {
+            world.orig_borrow_in_closure(n, allowed_mods)
+        }
+    };
+    let lookup_worker = |n: &ExeName| -> Option<BorrowWorkerSummary> {
+        if let Some(&ws) = local_workers_map.get(n) {
+            Some(ws)
+        } else {
+            world.borrow_worker_in_closure(n, allowed_mods)
+        }
+    };
+    let normal_target_workers: Vec<Option<BorrowWorkerSummary>> = normal_targets
+        .iter()
+        .map(|t| match t {
+            CalleeTarget::Normal(n) => lookup_worker(n),
+            CalleeTarget::BorrowWorker(_, _) => None,
+        })
+        .collect();
+    let module_has_worker_callee = normal_target_workers.iter().any(Option::is_some);
+
+    for (head, code, fname) in &fdecls {
+        let nparams = head.params.len();
+        let sym = if nparams == 0 {
+            format!("@initval_{}", fname.mangle(""))
+        } else {
+            fn_sym(fname)
+        };
+        let linkage = if nparams == 0 { "internal " } else { "dso_local hidden " };
+
+        // Emit the full owned-convention `@t_<mangled>` body (redirecting eligible non-tail /
+        // zero-dec calls to verified `@b_*` workers when `ownership::check == Ok(true)`).
+        let caller_rewritten = if nparams > 0 && module_has_worker_callee {
+            rewrite_caller_calls(
+                &head.params,
+                code,
+                &normal_targets,
+                Some(&normal_target_workers),
+                &lookup_sig,
+                &lookup_ob,
+                &lookup_worker,
+            )
+        } else {
+            None
+        };
+        if let Some((rc, rt)) = &caller_rewritten {
+            emit_ir_fn(
+                &mut m,
+                &mut body_out,
+                head,
+                rc,
+                CalleeTarget::Normal(fname.clone()),
+                rt,
+                &sym,
+                linkage,
+            );
+        } else {
+            emit_ir_fn(
+                &mut m,
+                &mut body_out,
+                head,
+                code,
+                CalleeTarget::Normal(fname.clone()),
+                &normal_targets,
+                &sym,
+                linkage,
+            );
+        }
+
+        // Emit the second `dso_local hidden` `@b_<orig>_<eff>_<mangled>` worker body if finalized.
+        if let Some((ws, wcode, wtargets)) = worker_bodies.get(fname) {
+            let wsym = borrow_worker_sym(fname, *ws);
+            let worker_params: Vec<Param> = head
+                .params
+                .iter()
+                .enumerate()
+                .map(|(pi, p)| Param {
+                    x: p.x,
+                    ty: p.ty,
+                    borrow: p.borrow || ((ws.add_borrow & (1u64 << pi)) != 0),
+                })
+                .collect();
+            let w_caller = if module_has_worker_callee {
+                rewrite_caller_calls(
+                    &worker_params,
+                    wcode,
+                    wtargets,
+                    None,
+                    &lookup_sig,
+                    &lookup_ob,
+                    &lookup_worker,
+                )
+            } else {
+                None
+            };
+            if let Some((rc, rt)) = &w_caller {
+                emit_ir_fn(
+                    &mut m,
+                    &mut body_out,
+                    head,
+                    rc,
+                    CalleeTarget::BorrowWorker(fname.clone(), *ws),
+                    rt,
+                    &wsym,
+                    "dso_local hidden ",
+                );
+            } else {
+                emit_ir_fn(
+                    &mut m,
+                    &mut body_out,
+                    head,
+                    wcode,
+                    CalleeTarget::BorrowWorker(fname.clone(), *ws),
+                    wtargets,
+                    &wsym,
+                    "dso_local hidden ",
+                );
+            }
+        }
 
         // For local closed terms, emit the `ccc` init thunk `@closed.<m>.init`.
         if nparams == 0 && m.local_closed_terms.contains_key(fname) {
@@ -2130,7 +2513,7 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         } else if let Some(sig) = world.c_extern(&callee) {
             let mut f = ExeFun {
                 m: &mut m,
-                me_name: &callee,
+                me_target: CalleeTarget::Normal(callee.clone()),
                 callees: &[],
                 code: &empty_code,
                 var_is_ptr: Vec::new(),
@@ -2173,42 +2556,6 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         }
     }
 
-    // Record static local callee edges for every declaration in this module so module
-    // initialization can initialize pure non-closed nullary globals (such as compiler-generated
-    // `___boxed__const__N` constants) before any init hook or other global that references them.
-    fn collect_block_callees(blk: &Block, callees: &[ExeName], out: &mut Vec<ExeName>) {
-        for ins in &blk.instrs {
-            if let Instr::VDecl(_, _, expr) = ins {
-                match expr {
-                    Expr::Fap(k, _) | Expr::Pap(k, _) => {
-                        if let Some(name) = callees.get(*k as usize) {
-                            out.push(name.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Term::Case(_, _, _, alts) = &*blk.term {
-            for (_, _, sub) in alts {
-                collect_block_callees(sub, callees, out);
-            }
-        }
-    }
-    let mut local_deps: FxHashMap<ExeName, Vec<ExeName>> = FxHashMap::default();
-    let mut local_decl_set: FxHashSet<ExeName> = FxHashSet::default();
-    for (_, _, fname) in &fdecls {
-        local_decl_set.insert(fname.clone());
-    }
-    for (_, code, fname) in &fdecls {
-        let mut deps = Vec::new();
-        collect_block_callees(&code.body, &callees.names, &mut deps);
-        for jp in &code.jps {
-            collect_block_callees(&jp.body, &callees.names, &mut deps);
-        }
-        deps.retain(|d| local_decl_set.contains(d));
-        local_deps.insert(fname.clone(), deps);
-    }
     let init_target_set: FxHashSet<ExeName> = info
         .inits
         .iter()
@@ -2644,6 +2991,22 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
             ps.join(", ")
         );
     }
+    // External compiled borrowed-argument worker declarations.
+    for (name, ws, arity) in &m.extern_borrow_decls {
+        let (ptys, ret) = m.fn_sig(name, *arity);
+        let mut ps: Vec<&str> = ptys.iter().map(|t| exe_fn_param_ty(*arity, t)).collect();
+        if exe_tail_padded(*arity) {
+            ps.push("i64");
+        }
+        let cc = exe_fn_cc(*arity);
+        let rty = exe_fn_ret_ty(*arity, &ret);
+        let _ = writeln!(
+            out,
+            "declare dso_local hidden {cc}{rty} {}({}) nounwind",
+            borrow_worker_sym(name, *ws),
+            ps.join(", ")
+        );
+    }
     // External public C-ABI declarations (not already declared with exact signature in `extern_c_decls`).
     for sym in &m.extern_public_c_decls {
         let bare = sym.strip_prefix('@').unwrap_or(sym);
@@ -2757,6 +3120,9 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
     }
 
     out.push_str(&body_out);
+    if debug_info {
+        out = attach_dwarf_debug_info(&out, &info.module_name.to_string());
+    }
     let mut ir_refs: Vec<String> = callees
         .names
         .iter()
@@ -2765,7 +3131,159 @@ pub fn emit_exe_module_with_refs(info: &ExeModuleInfo<'_>, world: &ExeWorld) -> 
         .collect();
     ir_refs.sort();
     ir_refs.dedup();
-    (out, ir_refs)
+    EmittedExeModule {
+        ll_ir: out,
+        ir_refs,
+        inline_c_shims: m.inline_c_shims,
+    }
+}
+
+fn c_shim_ty(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::U8 => "uint8_t",
+        Ty::U16 => "uint16_t",
+        Ty::U32 => "uint32_t",
+        Ty::U64 => "uint64_t",
+        Ty::USize => "size_t",
+        Ty::Float => "double",
+        Ty::Float32 => "float",
+        Ty::Void => "void",
+        Ty::Object | Ty::TObject | Ty::Tagged | Ty::Struct | Ty::Union | Ty::Erased => "lean_object*",
+    }
+}
+
+/// Expand `#1`, `#2`, ... placeholders matching stock `Lean.Compiler.ExternAttr.expandExternPattern`.
+fn expand_extern_pattern(pattern: &str, args: &[String]) -> String {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'#' {
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+            let mut n: usize = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+                i += 1;
+            }
+            if let Some(arg) = n.checked_sub(1).and_then(|idx| args.get(idx)) {
+                out.push_str(arg);
+            }
+        }
+    }
+    out
+}
+
+/// Render generated C wrappers for arbitrary `@[extern c inline "..."]` patterns used by a module.
+pub fn render_inline_c_shims(shims: &[InlineCShim]) -> String {
+    let mut out = String::from("#include <lean/lean.h>\n");
+    for shim in shims {
+        let mut c_params = Vec::new();
+        let mut pat_args = Vec::with_capacity(shim.params.len());
+        for (idx, ty) in shim.params.iter().enumerate() {
+            if matches!(ty, Ty::Void | Ty::Erased) {
+                pat_args.push("lean_box(0)".to_owned());
+            } else {
+                let name = format!("x_{idx}");
+                c_params.push(format!("{} {name}", c_shim_ty(ty)));
+                pat_args.push(name);
+            }
+        }
+        let expanded = expand_extern_pattern(&shim.pattern, &pat_args);
+        let params_str = if c_params.is_empty() {
+            "void".to_owned()
+        } else {
+            c_params.join(", ")
+        };
+        let ret_ty = c_shim_ty(&shim.ret);
+        if matches!(shim.ret, Ty::Void) {
+            let _ = writeln!(out, "LEAN_EXPORT void {}({params_str}) {{ {expanded}; }}", shim.sym);
+        } else {
+            let _ = writeln!(
+                out,
+                "LEAN_EXPORT {ret_ty} {}({params_str}) {{ return ({expanded}); }}",
+                shim.sym
+            );
+        }
+    }
+    out
+}
+
+/// Attach minimal DWARF line-table metadata (`!DICompileUnit`, `!DISubprogram` per `define`, and
+/// `!DILocation` on every `call`) so `-g` produces valid `.debug_info` / `.debug_line` sections.
+fn attach_dwarf_debug_info(ir: &str, module_name: &str) -> String {
+    let file_name = format!("{}.lean", module_name.replace('.', "/"));
+    // Allocate metadata IDs above any existing `!<id> =` metadata nodes (such as `!0`/`!1`
+    // branch-weight annotations emitted by `exe.rs`).
+    let mut next_md: usize = 0;
+    for line in ir.lines() {
+        if let Some(rest) = line.strip_prefix('!')
+            && let Some(num) = rest.split_once(" =")
+            && let Ok(id) = num.0.parse::<usize>()
+        {
+            next_md = next_md.max(id + 1);
+        }
+    }
+    let cu_md = next_md;
+    let dwarf_md = next_md + 1;
+    let dbg_md = next_md + 2;
+    let file_md = next_md + 3;
+    let subty_md = next_md + 4;
+    let empty_md = next_md + 5;
+    next_md += 6;
+
+    let mut out = String::with_capacity(ir.len() + 4096);
+    let mut meta = String::new();
+    let _ = writeln!(meta, "!llvm.dbg.cu = !{{!{cu_md}}}");
+    let _ = writeln!(meta, "!llvm.module.flags = !{{!{dwarf_md}, !{dbg_md}}}");
+    let _ = writeln!(
+        meta,
+        "!{cu_md} = distinct !DICompileUnit(language: DW_LANG_C99, file: !{file_md}, producer: \"leap\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)"
+    );
+    let _ = writeln!(meta, "!{dwarf_md} = !{{i32 7, !\"Dwarf Version\", i32 4}}");
+    let _ = writeln!(meta, "!{dbg_md} = !{{i32 2, !\"Debug Info Version\", i32 3}}");
+    let _ = writeln!(meta, "!{file_md} = !DIFile(filename: \"{file_name}\", directory: \".\")");
+    let _ = writeln!(meta, "!{subty_md} = !DISubroutineType(types: !{empty_md})");
+    let _ = writeln!(meta, "!{empty_md} = !{{}}");
+    let mut cur_loc: Option<usize> = None;
+    for line in ir.lines() {
+        if line.starts_with("define ") && line.ends_with(" {") {
+            let sym = line
+                .split('@')
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap_or("fn");
+            let sp_id = next_md;
+            let loc_id = next_md + 1;
+            next_md += 2;
+            let _ = writeln!(
+                meta,
+                "!{sp_id} = distinct !DISubprogram(name: \"{sym}\", linkageName: \"{sym}\", scope: !{file_md}, file: !{file_md}, line: 1, type: !{subty_md}, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !{cu_md})"
+            );
+            let _ = writeln!(meta, "!{loc_id} = !DILocation(line: 1, column: 1, scope: !{sp_id})");
+            cur_loc = Some(loc_id);
+            out.push_str(&line[..line.len() - 2]);
+            let _ = writeln!(out, " !dbg !{sp_id} {{");
+        } else if line == "}" {
+            cur_loc = None;
+            out.push_str("}\n");
+        } else if let Some(loc_id) = cur_loc
+            && !line.trim_start().starts_with(';')
+            && (line.contains("call ") || line.contains("invoke "))
+            && !line.contains("!dbg !")
+        {
+            let _ = writeln!(out, "{line}, !dbg !{loc_id}");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(&meta);
+    out
 }
 
 #[derive(Clone)]
@@ -3667,14 +4185,14 @@ mod tests {
     #[test]
     fn dec_ref_known_and_split_scalar_checks_in_exe_fun() {
         let world = ExeWorld::default();
-        let mut m = ModuleEmitter::new(&world);
+        let mut m = ModuleEmitter::new(&world, "Test".to_owned());
         let me = ExeName::from_strs(&["Test", "f"]);
         let nat_add = ExeName::from_strs(&["Nat", "add"]);
-        let callees = vec![nat_add.clone()];
+        let callees = vec![CalleeTarget::Normal(nat_add.clone())];
         let make_fun = |m: &mut ModuleEmitter<'_>, code: &Code| {
             let mut f = ExeFun {
                 m,
-                me_name: &me,
+                me_target: CalleeTarget::Normal(me.clone()),
                 callees: &callees,
                 code,
                 var_is_ptr: vec![true; code.nvars as usize],
@@ -3781,7 +4299,7 @@ mod tests {
         };
         let mut f_jp = ExeFun {
             m: &mut m,
-            me_name: &me,
+            me_target: CalleeTarget::Normal(me.clone()),
             callees: &callees,
             code: &code_jp,
             var_is_ptr: vec![true; code_jp.nvars as usize],
@@ -3894,7 +4412,7 @@ mod tests {
         //    collapse the scalar checks into a `select`.
         let mut f = ExeFun {
             m: &mut m,
-            me_name: &me,
+            me_target: CalleeTarget::Normal(me.clone()),
             callees: &callees,
             code: &code_ctor,
             var_is_ptr: vec![true; 4],
@@ -3912,4 +4430,84 @@ mod tests {
             .expect("lean_nat_add inline");
         assert_eq!(f.out.matches("call ptr @lean_nat_big_add(").count(), 2, "{}", f.out);
     }
+
+    #[test]
+    fn inline_c_shim_and_dwarf_debug_info() {
+        let shims = vec![
+            InlineCShim {
+                sym: "__leap_c_inline_Main_customOp".to_owned(),
+                params: vec![Ty::U64, Ty::Erased, Ty::U32],
+                ret: Ty::U64,
+                pattern: "((#1 << 3) ^ (uint64_t)#3 + (uint64_t)(uintptr_t)#2)".to_owned(),
+            },
+            InlineCShim {
+                sym: "__leap_c_inline_Main_voidOp".to_owned(),
+                params: vec![Ty::Object],
+                ret: Ty::Void,
+                pattern: "lean_dec(#1)".to_owned(),
+            },
+        ];
+        let c_src = render_inline_c_shims(&shims);
+        assert!(c_src.contains("#include <lean/lean.h>"), "{c_src}");
+        assert!(
+            c_src.contains("LEAN_EXPORT uint64_t __leap_c_inline_Main_customOp(uint64_t x_0, uint32_t x_2)"),
+            "{c_src}"
+        );
+        assert!(
+            c_src.contains("((x_0 << 3) ^ (uint64_t)x_2 + (uint64_t)(uintptr_t)lean_box(0))"),
+            "{c_src}"
+        );
+        assert!(
+            c_src.contains("LEAN_EXPORT void __leap_c_inline_Main_voidOp(lean_object* x_0) { lean_dec(x_0); }"),
+            "{c_src}"
+        );
+
+        let sample_ir = "define dso_local i64 @t_foo(i64 %x) nounwind {\nentry:\n  %r = call i64 @t_bar(i64 %x)\n  ret i64 %r\n}\n!0 = !{!\"branch_weights\", i32 1000, i32 1}\n!1 = !{!\"branch_weights\", i32 1, i32 1000}\n";
+        let dbg_ir = attach_dwarf_debug_info(sample_ir, "Foo.Bar");
+        assert!(dbg_ir.contains("define dso_local i64 @t_foo(i64 %x) nounwind !dbg !8 {"), "{dbg_ir}");
+        assert!(dbg_ir.contains("!2 = distinct !DICompileUnit("), "{dbg_ir}");
+        assert!(dbg_ir.contains("%r = call i64 @t_bar(i64 %x), !dbg !9"), "{dbg_ir}");
+        assert!(dbg_ir.contains("!DIFile(filename: \"Foo/Bar.lean\", directory: \".\")"), "{dbg_ir}");
+        assert!(dbg_ir.contains("!DISubprogram(name: \"t_foo\", linkageName: \"t_foo\""), "{dbg_ir}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_emit_lean_h_inline_ir(c_sym: &str) -> Option<String> {
+    let world = ExeWorld::default();
+    let mut m = ModuleEmitter::new(&world, "Test".to_owned());
+    let me = ExeName::from_strs(&["Test", "inlineProbe"]);
+    let callees: Vec<CalleeTarget> = Vec::new();
+    let code = Code {
+        params: vec![0, 1, 2, 3],
+        nvars: 4,
+        jps: Vec::new(),
+        body: Block {
+            instrs: Vec::new(),
+            term: Box::new(Term::Ret(Arg::Var(0))),
+        },
+    };
+    let mut f = ExeFun {
+        m: &mut m,
+        me_target: CalleeTarget::Normal(me),
+        callees: &callees,
+        code: &code,
+        var_is_ptr: vec![false; 4],
+        known_ctor_objs: vec![None; 4],
+        nparams: 4,
+        ret_ty: Ty::Object,
+        out: String::from("start:\n"),
+        cur_block: String::from("start"),
+        tmp: 0,
+        label: 0,
+        buf: 0,
+        wide_tail: false,
+    };
+    let dummy_args = [
+        "%a0".to_owned(),
+        "%a1".to_owned(),
+        "%a2".to_owned(),
+        "%a3".to_owned(),
+    ];
+    emit_lean_h_inline(&mut f, c_sym, &dummy_args, Ty::Object).map(|_| f.out)
 }
