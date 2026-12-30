@@ -408,9 +408,8 @@ pub struct Sync<C: Core> {
     runs: Vec<RunContext<C::Point>>,
     /// The next version's `seq`.
     seq: u64,
-    /// Versions to record until the next `collect_versions`, and until the next `collect_empty_versions`.
+    /// Versions to record until the next `collect_versions`.
     until_collection: usize,
-    until_empty_collection: usize,
     /// No declared, unassigned metavariable gained an assignment at this native revision.
     pub(super) scanned_revision: Option<u64>,
     /// The synchronized metavariable context depth (the engine's `restore` keeps the depth).
@@ -772,7 +771,6 @@ impl<C: Core> Sync<C> {
             runs: Vec::new(),
             seq: 0,
             until_collection: 0,
-            until_empty_collection: 0,
             scanned_revision: None,
             depth: 0,
             expr_indices: Default::default(),
@@ -840,7 +838,6 @@ impl<C: Core> Sync<C> {
         s.compressed_prune_at = (s.compressed.len() * 2).max(64);
         s.seq = self.seq;
         s.until_collection = self.until_collection;
-        s.until_empty_collection = self.until_empty_collection;
         s.depth = self.depth;
         s.expr_indices = self.expr_indices.clone();
         s.level_indices = self.level_indices.clone();
@@ -1084,40 +1081,17 @@ impl<C: Core> Sync<C> {
         version.seq = self.seq;
         self.seq += 1;
         self.push_version(version);
-        // Lean can return a context built from a version that nothing holds any more, which `base_of` then takes for an
-        // extension of another version. So these are collected rarely, and only the empty ones often: `base_of` passes over them.
         if self.until_collection == 0 {
             self.collect_versions();
             self.until_collection = self.live_versions.len().max(64);
         }
         self.until_collection -= 1;
-        if self.until_empty_collection == 0 {
-            self.collect_empty_versions();
-            self.until_empty_collection = self.live_versions.len().max(64);
-        }
-        self.until_empty_collection -= 1;
     }
 
     /// Keep the base, current context, active call floors, and contexts Lean can still restore.
     fn collect_versions(&mut self) {
         self.compressed.retain(|_, a| held(a.out.borrow().erase()));
         self.compressed_prune_at = (self.compressed.len() * 2).max(64);
-        self.drop_versions(|_| true);
-        let extensions = &mut self.level_extensions;
-        self.held.retain(|_, v| {
-            let kept = held(v.context().erase());
-            if !kept { extensions.remove(&v.seq); }
-            kept
-        });
-    }
-
-    /// `collect_versions` for the versions whose context is empty.
-    fn collect_empty_versions(&mut self) {
-        self.drop_versions(|v| v.is_empty);
-    }
-
-    /// Drop the versions `which` picks that Lean doesn't hold, except the base, the current one and active call floors.
-    fn drop_versions(&mut self, which: impl Fn(&Version<C::Point>) -> bool) {
         let last = self.versions.len().saturating_sub(1);
         let base_floor = self.base_floor;
         let floors = &self.floors;
@@ -1126,7 +1100,10 @@ impl<C: Core> Sync<C> {
             if idx == 0 || idx >= last || idx == base_floor || floors.iter().any(|f| f.index == idx) { continue; }
             let v = &mut self.versions[idx];
             let Some(o) = v.obj.as_ref() else { continue };
-            if !which(v) || !v.is_empty && v.native || held(o.borrow().erase()) { continue; }
+            // Lean can still return a context built from one that nothing holds. `base_of` then goes back to an earlier version
+            // and enters what Lean added since again, which brings the same state only where the engine added nothing itself.
+            // It passes over empty contexts.
+            if v.native && !v.is_empty || held(o.borrow().erase()) { continue; }
             let addr = o.borrow().addr();
             self.level_extensions.remove(&v.seq);
             v.obj = None;
@@ -1143,6 +1120,12 @@ impl<C: Core> Sync<C> {
             }
             self.live_versions.retain(|&idx| self.versions[idx].obj.is_some());
         }
+        let extensions = &mut self.level_extensions;
+        self.held.retain(|_, v| {
+            let kept = held(v.context().erase());
+            if !kept { extensions.remove(&v.seq); }
+            kept
+        });
     }
 
     /// Sweep unreferenced Lean-side local-context caches once they have doubled since the last sweep.
@@ -1193,7 +1176,6 @@ impl<C: Core> Sync<C> {
         self.level_indices = Default::default();
         self.scanned_revision = None;
         self.until_collection = 0;
-        self.until_empty_collection = 0;
         self.clear();
         crate::shared::clear_vec(&mut self.versions);
         crate::shared::clear_map(&mut self.held);
@@ -3047,6 +3029,12 @@ fn maps_empty(m: Ref<'_, lean::MetavarContext>) -> bool {
     none(m.decls()) && none(m.e_assignment()) && none(m.d_assignment()) && none(m.l_decls()) && none(m.l_assignment())
 }
 
+/// Whether the contexts `a` and `b` have the same maps, as objects.
+fn same_maps(a: Ref<'_, lean::MetavarContext>, b: Ref<'_, lean::MetavarContext>) -> bool {
+    a.decls().same(b.decls()) && a.e_assignment().same(b.e_assignment()) && a.d_assignment().same(b.d_assignment())
+        && a.l_decls().same(b.l_decls()) && a.l_assignment().same(b.l_assignment())
+}
+
 /// Whether context `m` has empty maps, and whether it is a context made from nothing (both counters at zero and
 /// all five maps empty).
 fn ctx_emptiness(m: Ref<'_, lean::MetavarContext>) -> (bool, bool) {
@@ -3911,11 +3899,14 @@ fn record_now<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ref<lean::MetavarContext>) -
     let (open, lmvars, lopen, declared) = (top.open.clone(), top.lmvars.clone(), top.lopen.clone(), top.declared.clone());
     let depth: u32 = nat_of(c.depth(), "metavariable depth out of range")?;
     let depth = depth as usize;
+    let renamed = rt.host.hs.renames();
+    // Another object for the state of the version below it, which stands for this one.
+    let same = same_maps(top.context(), c) && top.depth == depth && !top.scan_open && !top.clamped && top.renamed.same(&renamed)
+        && top.point.as_ref().is_some_and(|p| rt.host.elab_ref().m.at_point(p));
     let n = rt.elab().m.num_mvars();
     let point = rt.elab().m.point();
     let retained = c.to_owned();
-    let renamed = rt.host.hs.renames();
-    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open, lmvars, lopen, depth, declared, renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: true });
+    rt.host.sync.record(Version { obj: Some(retained), point: Some(point), seq: 0, mvars: n, open, lmvars, lopen, depth, declared, renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: !same });
     rt.host.sync.scanned_revision = None;
     Ok(())
 }
@@ -4723,7 +4714,7 @@ mod pa_tests {
         for _ in 0..2000 {
             sync.record(mk_ver(mk_mctx()));
         }
-        // `until_empty_collection` scales with live versions (not total append-only `versions.len()`),
+        // `until_collection` scales with live versions (not total append-only `versions.len()`),
         // so transient empty contexts are collected promptly and never accumulate into thousands.
         assert!(sync.live_versions.len() < 128, "live_versions grew unbounded: {}", sync.live_versions.len());
         let last = sync.versions.last().unwrap();

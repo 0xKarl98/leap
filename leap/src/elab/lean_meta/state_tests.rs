@@ -670,6 +670,12 @@ fn released_sync_contexts_are_collected_and_pinned_contexts_restore() {
             assert!(rt.host.sync.versions[pinned].point.is_some());
             // The engine assigned `root` between the two: a context built from this one needs its save point.
             assert!(rt.host.sync.versions[native].point.is_some());
+            // Contexts handed over for one state of the engine: the first stands for the others.
+            let mut current = current;
+            let first = rt.host.sync.versions.len() - 1;
+            for _ in 0..200 { current = hand_over(rt, current, &[]).unwrap(); }
+            assert!(rt.host.sync.versions[first].point.is_some());
+            assert!(rt.host.sync.live_versions.len() < 80, "{} live versions", rt.host.sync.live_versions.len());
             assert!(rt.host.sync.versions[released].point.is_none());
             assert!(rt.host.sync.versions[released].obj.is_none());
             assert!(rt.host.sync.versions.last().unwrap().point.is_some());
@@ -1106,7 +1112,7 @@ fn callback_frames_continue_while_the_engine_grew() {
 /// While a `simp` callback runs, its entry version stays pinned across `collect_versions()` even if Lean
 /// immediately derives a newer `MetavarContext` (dropping the entry object), saves that derived context,
 /// advances further, and later restores it; both non-empty and empty callback entry contexts preserve
-/// unprojected native metavariable assignments, and the entry version becomes collectible once the callback ends.
+/// unprojected native metavariable assignments, also once the callback has ended.
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn callback_checkpoint_pins_unprojected_state_across_version_collection() {
@@ -1156,11 +1162,11 @@ fn callback_checkpoint_pins_unprojected_state_across_version_collection() {
             assert_eq!(rt.elab().m.assignment(projected_id), Some(prop));
             run_callback_left(rt, 10, checkpoint, true);
             drop((saved, later));
-            // Once the callback ends, its entry version is no longer pinned by the checkpoint.
+            // Once the callback ends, the checkpoint doesn't pin its entry version any more.
             let after = rt.elab().m.new_mvar(ty, MKind::Natural);
             let _next = hand_over(rt, rt.host.sync.versions.last().unwrap().context().to_owned(), &[after]).unwrap();
             rt.host.sync.collect_versions();
-            assert!(rt.host.sync.versions[cb_idx].obj.is_none(), "callback entry becomes collectible after run_callback_left");
+            assert!(rt.host.sync.versions[cb_idx].obj.is_some(), "the entry's save point has `unprojected`, which no context has");
             drop(run_left(rt, 10));
             rt.elab().m.exit_depth_scope(scope);
             rt.host.sync.end_declaration();
