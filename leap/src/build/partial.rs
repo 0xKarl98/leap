@@ -726,6 +726,46 @@ pub(crate) fn whole_artifact(a: Artifact) -> Result<Artifact, CacheError> {
         .map_err(|cause| CacheError { artifact: a.hash, module: Some(a.header.module.clone()), theorem: None, cause })
 }
 
+/// Complete any partial artifacts among `items` (`(path_in_set, hash, module_name)`): first batch-complete
+/// those still partial in the user's cache (`complete_all`, fetching each deferred frame once), then link
+/// or complete each partial file in place via [`whole`].
+pub(crate) fn complete_set_artifacts(items: &[(PathBuf, Hash, Option<String>)]) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let cache = crate::artifact::user_cache();
+    if fetch_allowed().is_ok() && crate::elab::lean_meta::cache_base_dir().is_none() {
+        let store = cache.join("artifacts");
+        let batch_hashes: Vec<Hash> = items
+            .iter()
+            .map(|(_, hash, _)| *hash)
+            .filter(|hash| crate::artifact::path(&store, hash).is_file())
+            .collect();
+        if !batch_hashes.is_empty() {
+            let _ = complete_all(&cache, &batch_hashes);
+        }
+    }
+    for (path, hash, module) in items {
+        whole(path, hash).map_err(|mut e| {
+            if e.module.is_none() {
+                e.module = module.clone();
+            }
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
+/// Complete any partial artifacts among `modules` whose file is shorter than their directory's end.
+pub(crate) fn complete_modules(modules: &[&super::deps::Module]) -> Result<(), String> {
+    let items: Vec<(PathBuf, Hash, Option<String>)> = modules
+        .iter()
+        .filter(|m| !std::fs::metadata(&m.path).is_ok_and(|meta| meta.len() >= m.directory.end() as u64))
+        .map(|m| (m.path.clone(), m.hash, Some(m.header.module.clone())))
+        .collect();
+    complete_set_artifacts(&items)
+}
+
 /// Check the artifact `a` against its hash ([`Artifact::verify`]); a partial artifact's prefix against its record
 /// ([`Artifact::verify_prefix`]), its suffix checked as it is completed.
 pub(crate) fn verify(a: &Artifact) -> Result<(), String> {
