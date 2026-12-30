@@ -141,12 +141,15 @@ done
 
 # consumer NAME [--full]: a fresh home and copy of the workspace, its dependency downloaded partial, or whole with --full; HOME and the
 # working directory its. The previous consumer's home and workspace go, each about 2 GB of what its builds derived.
-# settle: the background completion that a build of the current consumer started (`leap cache complete`, its pid in
-# .lake/leap/completion.pid) has ended, so that it sends no request while another consumer counts them.
+# settle: what a build of the current consumer started apart from itself has ended (`leap cache complete` and `leap cache ready`, their pids in
+# .lake/leap/completion.pid and ready.pid), so that it sends no request while another consumer counts them, and what it makes is there.
 settle() {
-  [ -e .lake/leap/completion.pid ] || return 0
-  local pid; pid=$(cat .lake/leap/completion.pid)
-  while kill -0 "$pid" 2> /dev/null; do sleep 0.2; done
+  local f pid
+  for f in .lake/leap/completion.pid .lake/leap/ready.pid; do
+    [ -e "$f" ] || continue
+    pid=$(cat "$f")
+    while kill -0 "$pid" 2> /dev/null; do sleep 0.2; done
+  done
 }
 consumer=
 consumer() {
@@ -486,6 +489,8 @@ for p in few many; do
     [ $p-$i != few-2 ] || printf '\ntheorem Few.again : Dep.val = 41 := Few.val\n' >> "$work/few/Few.lean"
     printf '\ntheorem Root.%s%s : Dep.val = 41 := rfl\n' "$p" "$i" >> Root.lean
     leap build Root > "$work/gap-$p$i.log" 2>&1 || { cat "$work/gap-$p$i.log" >&2; fail "gap: build $i with the package $p failed with the server down"; }
+    # One build starts while what the one before started apart from it still runs, the others after it.
+    [ $i = 1 ] || settle
     gap "gap-$p$i"
   done
   LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-$p-editor.log" 2>&1 || { cat "$work/gap-$p-editor.log" >&2; fail "gap: the language server failed with the package $p"; }

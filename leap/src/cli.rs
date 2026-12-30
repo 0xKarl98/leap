@@ -1693,6 +1693,11 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
                     workspace_at(&workspace).cache_complete(cfg)
                 }
+                // What a build starts when it made a dependency set (`Workspace::ready_in_background`).
+                [sub, set] if sub == "ready" => {
+                    let cfg = BuildCfg::new(LogStream::Build, &opts);
+                    workspace_at(&workspace).cache_ready(Path::new(set), cfg)
+                }
                 [sub] if sub == "build-baseline" => {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
                     workspace_at(&workspace).build_baseline(cfg)
@@ -5821,7 +5826,6 @@ impl Workspace {
             let extra: Vec<_> = modules.iter().filter(|m| !dep_names.contains(m.as_str())).cloned().collect();
             drop(dep_names);
             all_targets.extend(extra);
-            let warm_natives = native_files.clone();
             failed = self.run(plan, native_files, &verified_natives, &mut native_keys, &base_path, packed_msgs, &run_out, Some(all_targets), modules, cfg, &exact_set, slots, lean_file, dynlibs);
             let full = self.dependency_set(plan, &native_keys, cfg.no_olean, true);
             if full.is_some() && !has_ad_hoc {
@@ -5832,7 +5836,7 @@ impl Workspace {
                 && plan.dependencies_unordered().len() >= 32 && crate::build::deps::DependencySet::is_complete(&packed.dir)
                 && !has_snapshot(&packed.dir)
             {
-                self.warm_dependency_set(plan, &warm_natives, &verified_natives, &packed.dir, false);
+                self.ready_in_background(&packed.dir);
             }
             full.map(|p| p.dir).unwrap_or(base_path)
         } else {
@@ -9124,20 +9128,36 @@ impl Workspace {
         let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.state.join("completion.lock")) else { return };
         if lock.try_lock().is_err() { return; }
         drop(lock);
-        let log = self.state.join("completion.log");
+        self.start_apart("completion", &["complete".as_ref()]);
+    }
+
+    /// What a start over the dependency set `set`, which this build made, reads, made apart from the build (`leap cache ready`): nothing the
+    /// build gives needs it, and a command that starts meanwhile waits for the parts it reads.
+    fn ready_in_background(&self, set: &Path) { self.start_apart("ready", &["ready".as_ref(), set.as_os_str()]); }
+
+    /// `leap cache ready SET`, which a build starts ([`Workspace::ready_in_background`]): by one such process at a time; the exit status.
+    fn cache_ready(&self, set: &Path, cfg: BuildCfg) -> i32 {
+        let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) else { return 1 };
+        if crate::build::deps::DependencySet::is_complete(set) && !has_snapshot(set) { self.make_ready(&self.plan(&[], cfg), set, cfg); }
+        0
+    }
+
+    /// `leap cache ARGS` in this workspace, started apart from this command, its output in `.lake/leap/NAME.log`.
+    fn start_apart(&self, name: &str, args: &[&std::ffi::OsStr]) {
+        let log = self.state.join(format!("{name}.log"));
         let Ok(out) = std::fs::File::create(&log) else { return };
         let Ok(err) = out.try_clone() else { return };
         let mut child = std::process::Command::new(leap_sys::process::current_exe().expect("this executable"));
         std::os::unix::process::CommandExt::arg0(&mut child, "leap");
         std::os::unix::process::CommandExt::process_group(&mut child, 0);
         // A command of its own, not of this build's: neither its evictions' file nor its language server's set.
-        child.args(["cache", "complete"]).current_dir(&self.dir)
+        child.arg("cache").args(args).current_dir(&self.dir)
             .env_remove(crate::build::partial::EVICT_VAR).env_remove("LEAP_EXACT_SET").env_remove("LEAP_LEAN_PATH")
             .stdin(std::process::Stdio::null()).stdout(out).stderr(err);
-        // Its pid, `.lake/leap/completion.pid`, which a caller can wait on.
+        // Its pid, `.lake/leap/NAME.pid`, which a caller can wait on.
         match child.spawn() {
-            Ok(child) => { let _ = write_atomic(&self.state.join("completion.pid"), child.id().to_string().as_bytes()); }
-            Err(e) => { let _ = std::fs::write(&log, format!("leap cache complete: {e}\n")); }
+            Ok(child) => { let _ = write_atomic(&self.state.join(format!("{name}.pid")), child.id().to_string().as_bytes()); }
+            Err(e) => { let _ = std::fs::write(&log, format!("leap cache {name}: {e}\n")); }
         }
     }
 
@@ -9400,8 +9420,8 @@ impl Workspace {
             }
             let derived_files = || crate::build::dependency_cache::derived_files(&root, &set.key()).unwrap_or_else(|e| fail(&e));
             let mut derived = derived_files();
-            if derived.image.is_none() {
-                // The workspace's builds replay a few modules over another set's image.
+            if derived.image.is_none() || derived.snapshot.is_none() {
+                // The workspace's builds replay a few modules over another set's image, and the snapshot is made after a build, apart from it.
                 self.warm_dependency_set(&plan, &rows, &verified, &packed.dir, true);
                 derived = derived_files();
             }
