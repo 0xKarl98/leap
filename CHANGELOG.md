@@ -10,6 +10,7 @@
 - A tactic that fails in a proof inside an exposed definition no longer ends the whole run when the definition is recursive: leap crashed there and printed none of the file's messages. In other definitions, leap prints the same messages as stock Lean, where some got an error about free variables in place of the kernel's (#1518, #1525).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
 - A build takes about 8 MB less memory, as much as 0.17 had added: leap no longer keeps a second copy of the parser of declarations (#1454).
+- A client that waits for a file's references gets its answer also when the last version it sent changed nothing (#1503).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).
 - A file whose imports change while `leap build` runs no longer ends the build, and can no longer pass with imports that it doesn't have any more: it fails with a message that asks to run the build again, and the other modules are built (#1486).
 - `lean --setup` takes the imports and `isModule` of the setup file for parsing and elaborating too, as stock's `lean` does. Before, a file that names an import which the setup file leaves out ended with a panic.
