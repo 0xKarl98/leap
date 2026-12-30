@@ -3935,7 +3935,10 @@ elab "kernel_decide" : tactic => do
   let p ← g.getType
   let inst ← Meta.synthInstance (mkApp (mkConst ``Decidable) p)
   g.assign (mkApp3 (mkConst ``of_decide_eq_true) p inst (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``true)))
-theorem slow : (List.range 40000).foldl (fun a b => (a + b) % 1000003) 0 = 977603 := by kernel_decide
+def leaves : Nat → Nat → Nat
+  | 0, a => a % 1000003
+  | n + 1, a => (leaves n (2 * a) + leaves n (2 * a + 1)) % 1000003
+theorem slow : leaves 13 1 = 658900 := by kernel_decide
 theorem lazy : True := by
   run_tac logInfo (MessageData.lazy fun _ => do return m!"made at {← IO.monoNanosNow}")
   trivial
