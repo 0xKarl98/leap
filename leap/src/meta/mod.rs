@@ -3992,6 +3992,12 @@ impl Meta {
     pub fn reassign_pub(&mut self, m: u32, v: Expr) {
         self.reassign_with_wb(m, v, false, false);
     }
+    /// Replace an assignment by an equivalent one from Lean code, which pass 1 may not have normalized: the results it
+    /// remembers with delayed assignments rely on normalized pending goals.
+    pub fn reassign_given(&mut self, m: u32, v: Expr) {
+        self.imv_memo.forget_nested();
+        self.reassign_pub(m, v);
+    }
     /// Whether any expression metavariable has an active `Undo::Reassign` entry on the trail.
     pub fn has_reassigned_mvars(&self) -> bool {
         !self.reassigned_m.is_empty()

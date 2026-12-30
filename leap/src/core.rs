@@ -599,7 +599,7 @@ pub trait Core: 'static {
     fn assign_delayed(&mut self, m: u32, fvars: Vec<u32>, pending: u32);
     fn clear_delayed(&mut self, m: u32);
     /// Replace a metavariable's direct assignment by an equivalent one (path compression).
-    fn reassign_pub(&mut self, m: u32, v: Expr);
+    fn reassign_given(&mut self, m: u32, v: Expr);
     /// Replace a universe metavariable's assignment by an equivalent one (path compression).
     fn lreassign_pub(&mut self, m: u32, l: Level);
     /// Current length of the metavariable undo trail.
@@ -2117,8 +2117,8 @@ impl Core for Meta {
     fn clear_delayed(&mut self, m: u32) {
         Meta::clear_delayed(self, m)
     }
-    fn reassign_pub(&mut self, m: u32, v: Expr) {
-        Meta::reassign_pub(self, m, v)
+    fn reassign_given(&mut self, m: u32, v: Expr) {
+        Meta::reassign_given(self, m, v)
     }
     fn lreassign_pub(&mut self, m: u32, l: Level) {
         Meta::lreassign_pub(self, m, l)

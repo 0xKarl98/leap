@@ -944,7 +944,8 @@ fn pass2_tracks_aliases_through_shadowing_and_sibling_scopes() {
     assert_eq!(m.instantiate_mvars(input), expected);
 }
 
-/// Random nested delayed assignments, against a substitution that keeps nothing between its visits.
+/// Random nested delayed assignments among direct ones, against a substitution that keeps nothing between its visits:
+/// many instantiations in one state, some of pass 1 alone and some undone.
 #[test]
 fn pass2_equals_plain_substitution() {
     type Subst = Vec<(u32, Expr, u32)>;
@@ -954,6 +955,10 @@ fn pass2_equals_plain_substitution() {
                 Some(&(_, value, at)) => m.st.lift_loose(value, 0, depth - at),
                 None => e,
             },
+            E::MVar(x) => {
+                let value = m.assignment(x).unwrap();
+                plain(m, value, subst, depth)
+            }
             E::Pi(x, bi, t, b) => {
                 let (t, b) = (plain(m, t, subst, depth), plain(m, b, subst, depth + 1));
                 m.st.pi(x, bi, t, b)
@@ -978,9 +983,9 @@ fn pass2_equals_plain_substitution() {
         if let Some(&n) = memo.get(&e) { return n; }
         let n = match m.st.get(e) {
             E::Pi(_, _, a, b) | E::App(a, b) => size(m, a, memo).saturating_add(size(m, b, memo)),
-            E::MVar(d) => {
-                let pending = m.dassign.get(&d).unwrap().pending;
-                let value = m.assignment(pending).unwrap();
+            E::MVar(x) => {
+                let x = m.dassign.get(&x).map_or(x, |d| d.pending);
+                let value = m.assignment(x).unwrap();
                 size(m, value, memo)
             }
             _ => 1,
@@ -1007,7 +1012,7 @@ fn pass2_equals_plain_substitution() {
         let mut terms = vars.clone();
         for _ in 0..60 {
             let (a, b) = (terms[pick(terms.len())], terms[pick(terms.len())]);
-            let e = match pick(5) {
+            let e = match pick(6) {
                 0 | 1 => m.st.apps(pair, &[a, b]),
                 2 => {
                     // A binder, whose variable goes into a delayed assignment or stands beside a term.
@@ -1017,6 +1022,12 @@ fn pass2_equals_plain_substitution() {
                         _ => m.st.apps(pair, &[v, a]),
                     };
                     m.st.pi(Name::ANON, BI::Default, prop, body)
+                }
+                3 => {
+                    let x = m.new_mvar(prop, MKind::Natural);
+                    let E::MVar(id) = m.st.get(x) else { unreachable!() };
+                    m.assign(id, a);
+                    m.st.apps(pair, &[x, b])
                 }
                 _ => {
                     let (d, p) = (m.new_mvar(unary, MKind::SyntheticOpaque), m.new_mvar(prop, MKind::SyntheticOpaque));
@@ -1033,6 +1044,14 @@ fn pass2_equals_plain_substitution() {
         if size(&mut m, all, &mut Default::default()) > 100_000 { continue; }
         compared += 1;
         let expected = plain(&mut m, all, &Vec::new(), 0);
+        for _ in 0..20 {
+            let e = terms[pick(terms.len())];
+            let one = plain(&mut m, e, &Vec::new(), 0);
+            let saved = m.save();
+            if pick(2) == 0 { m.instantiate_direct_pass1(e); }
+            if pick(2) == 0 { assert_eq!(m.instantiate_mvars(e), one, "seed {seed}"); }
+            if pick(3) == 0 { m.restore(saved); }
+        }
         assert_eq!(m.instantiate_mvars(all), expected, "seed {seed}");
     }
     assert!(compared > 100, "{compared}");

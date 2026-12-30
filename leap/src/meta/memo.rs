@@ -372,6 +372,9 @@ impl ImvMemo {
         }
         self.nested.map.insert(k, v);
     }
+    pub(crate) fn forget_nested(&mut self) {
+        crate::shared::clear_map(&mut self.nested.map);
+    }
     pub(crate) fn new() -> Self {
         ImvMemo {
             slots: Box::new([]),
@@ -403,7 +406,7 @@ impl ImvMemo {
     /// Forget every entry, invalidating in O(1) when `assign_epoch` advanced past every stored entry.
     #[inline]
     pub(crate) fn clear(&mut self, assign_epoch: u64, undo_epoch: u64) {
-        crate::shared::clear_map(&mut self.nested.map);
+        self.forget_nested();
         if self.slots.len() > 1 << IMV_KEEP_BITS {
             self.slots = Box::new([]);
             self.shift = 32;
