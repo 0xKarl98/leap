@@ -440,6 +440,8 @@ struct ObjectMeta {
     inputs_hash: Hash,
     o_stamp: FileStamp,
     refused: Option<String>,
+    #[serde(default)]
+    ll_hash: Option<Hash>,
 }
 
 enum ProgramReady {
@@ -482,6 +484,8 @@ struct ExeStamp {
     inputs_hash: Hash,
     program_stamp: FileStamp,
     published_stamp: Option<FileStamp>,
+    #[serde(default)]
+    link_hash: Option<Hash>,
 }
 
 fn split_flags(s: &str) -> impl Iterator<Item = &str> {
@@ -1420,6 +1424,7 @@ impl Programs {
             &program,
             &stamp_path,
             inputs_hash,
+            None,
             core_mask,
             needed,
             &object_paths,
@@ -1443,6 +1448,7 @@ impl Programs {
         program: &Path,
         stamp_path: &Path,
         inputs_hash: Hash,
+        link_hash: Option<Hash>,
         core_mask: u8,
         needed: &[String],
         object_paths: &[&Path],
@@ -1505,6 +1511,7 @@ impl Programs {
                 inputs_hash,
                 program_stamp,
                 published_stamp: None,
+                link_hash,
             })
         {
             let _ = super::write_atomic(stamp_path, &bytes);
@@ -1640,6 +1647,7 @@ impl Programs {
             h.update(raw.as_os_str().as_encoded_bytes()).update(b"\0");
             h.update(blake3::hash(&bytes).as_bytes());
         }
+        let link_base_hash: Hash = h.clone().finalize().into();
         h.update(&(mod_artifacts.len() as u64).to_le_bytes());
         for ((name, art_hash, _), flags) in mod_artifacts.iter().zip(&mod_flags) {
             h.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes());
@@ -1695,6 +1703,7 @@ impl Programs {
             flags: lean_native::exe_build::ExeCompileFlags,
             o_inputs_hash: Hash,
             cached_refused: Option<Option<String>>,
+            prev_meta: Option<ObjectMeta>,
         }
 
         let mut tasks: Vec<LlvmTask<'_>> = Vec::with_capacity(mod_artifacts.len());
@@ -1714,6 +1723,7 @@ impl Programs {
                 flags,
                 o_inputs_hash: [0; 32],
                 cached_refused: None,
+                prev_meta: None,
             });
         }
 
@@ -1946,10 +1956,14 @@ impl Programs {
 
                 if let Ok(bytes) = std::fs::read(&t.meta_path)
                     && let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&bytes)
-                    && meta.inputs_hash == t.o_inputs_hash
                     && file_stamp(&t.o_path) == Some(meta.o_stamp)
                 {
-                    t.cached_refused = Some(meta.refused);
+                    if meta.inputs_hash == t.o_inputs_hash {
+                        t.cached_refused = Some(meta.refused);
+                    } else {
+                        t.prev_meta = Some(meta);
+                        dirty_indices.push(idx);
+                    }
                 } else {
                     dirty_indices.push(idx);
                 }
@@ -2022,7 +2036,8 @@ impl Programs {
                                 continue;
                             }
                             let o_tmp = t.o_path.with_extension(format!("o.tmp.{}", leap_sys::fs::unique_name()));
-                            let ir_refs = match llvm::compile_module_from_artifact(
+                            let prev_ll_hash = t.prev_meta.as_ref().and_then(|m| m.ll_hash);
+                            let (ir_refs, ll_hash) = match llvm::compile_module_from_artifact(
                                 &t.art_path,
                                 &t.art_hash,
                                 t.name,
@@ -2030,7 +2045,10 @@ impl Programs {
                                 mod_uses_lean[idx],
                                 &import_closures[idx],
                                 world_ref,
+                                &compiler_id,
+                                &self.abi_sha256,
                                 &t.flags,
+                                prev_ll_hash,
                                 &o_tmp,
                                 |c_src, shim_bc| {
                                     let mut shim_c = shim_bc.as_os_str().to_os_string();
@@ -2077,7 +2095,26 @@ impl Programs {
                                     }
                                 },
                             ) {
-                                Ok(llvm::CompileArtifact::Compiled(ir_refs)) => ir_refs,
+                                Ok(llvm::CompileArtifact::Compiled { ir_refs, ll_hash }) => (ir_refs, ll_hash),
+                                Ok(llvm::CompileArtifact::Reused(ll_hash)) => {
+                                    let prev = t.prev_meta.as_ref().expect("Reused requires prev_meta");
+                                    if let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
+                                        inputs_hash: t.o_inputs_hash,
+                                        o_stamp: prev.o_stamp,
+                                        refused: prev.refused.clone(),
+                                        ll_hash: Some(ll_hash),
+                                    }) {
+                                        let _ = super::write_atomic(&t.meta_path, &meta_bytes);
+                                    }
+                                    local.push((
+                                        pos,
+                                        match prev.refused.clone().filter(|_| t.is_checked) {
+                                            Some(reason) => LlvmOutcome::Refused(reason),
+                                            None => LlvmOutcome::Ok,
+                                        },
+                                    ));
+                                    continue;
+                                }
                                 Ok(llvm::CompileArtifact::Refused(reason)) => {
                                     let _ = std::fs::remove_file(&o_tmp);
                                     local.push((pos, LlvmOutcome::Refused(reason)));
@@ -2112,6 +2149,7 @@ impl Programs {
                                     inputs_hash: t.o_inputs_hash,
                                     o_stamp,
                                     refused: refused.clone(),
+                                    ll_hash: Some(ll_hash),
                                 })
                             {
                                 let _ = super::write_atomic(&t.meta_path, &meta_bytes);
@@ -2211,6 +2249,51 @@ impl Programs {
             }
         }
 
+        let link_hash: Option<Hash> = {
+            let mut lh = blake3::Hasher::new();
+            lh.update(b"direct-llvm-link-v1\0");
+            lh.update(&link_base_hash);
+            let mut all_stamped = true;
+            for t in &tasks {
+                let Some(st) = file_stamp(&t.o_path) else {
+                    all_stamped = false;
+                    break;
+                };
+                lh.update(&(t.name.len() as u64).to_le_bytes()).update(t.name.as_bytes());
+                lh.update(&st.len.to_le_bytes());
+                lh.update(&st.mtime_sec.to_le_bytes());
+                lh.update(&st.mtime_nsec.to_le_bytes());
+                lh.update(&st.ino.to_le_bytes());
+            }
+            all_stamped.then(|| lh.finalize().into())
+        };
+
+        if link_hash.is_some()
+            && let Ok(bytes) = std::fs::read(&stamp_path)
+            && let Ok(stamp) = serde_json::from_slice::<ExeStamp>(&bytes)
+            && stamp.link_hash == link_hash
+            && file_stamp(&program) == Some(stamp.program_stamp)
+            && is_executable_file(&program)
+        {
+            self.verify_sources_unchanged(needed);
+            let already_published = stamp.published_stamp.is_some()
+                && file_stamp(&file) == stamp.published_stamp
+                && is_executable_file(&file);
+            if let Ok(updated) = serde_json::to_vec(&ExeStamp {
+                inputs_hash,
+                program_stamp: stamp.program_stamp,
+                published_stamp: stamp.published_stamp,
+                link_hash,
+            }) {
+                let _ = super::write_atomic(&stamp_path, &updated);
+            }
+            return Ok(if already_published {
+                ProgramReady::UpToDate
+            } else {
+                ProgramReady::Direct(program)
+            });
+        }
+
         let object_paths: Vec<&Path> = tasks.iter().map(|t| t.o_path.as_path()).collect();
         self.link_direct_program(
             ws,
@@ -2223,6 +2306,7 @@ impl Programs {
             &program,
             &stamp_path,
             inputs_hash,
+            link_hash,
             core_mask,
             needed,
             &object_paths,

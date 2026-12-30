@@ -456,7 +456,8 @@ pub(super) fn finalize_and_cache_module_delta(
 }
 
 pub(super) enum CompileArtifact {
-    Compiled(Vec<String>),
+    Compiled { ir_refs: Vec<String>, ll_hash: Hash },
+    Reused(Hash),
     Refused(String),
 }
 
@@ -464,7 +465,9 @@ pub(super) enum CompileArtifact {
 /// `compile_shim_bc` + `llvm-link` so `opt` inlines them into their callers, compile to relocatable
 /// object `o_tmp`, and return the external IR symbol names (`world.c_name`) referenced by the module
 /// (or a launcher refusal if a non-`module` file left declarations deferred under
-/// `compiler.postponeCompile`).
+/// `compiler.postponeCompile`). When `prev_ll_hash` matches the blake3 hash of the emitted LLVM IR,
+/// rendered inline C shims, compiler ID, ABI digest, and compile flags, returns `Reused` without
+/// invoking `opt`, `llc`, or `clang`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compile_module_from_artifact(
     artifact_path: &Path,
@@ -474,7 +477,10 @@ pub(super) fn compile_module_from_artifact(
     uses_lean_pkg: bool,
     allowed_mods: &ModSet,
     world: &ExeWorld,
+    compiler_id: &[u8; 32],
+    abi_sha256: &str,
     flags: &ExeCompileFlags,
+    prev_ll_hash: Option<Hash>,
     o_tmp: &Path,
     compile_shim_bc: impl Fn(&str, &Path) -> Result<(), String>,
 ) -> Result<CompileArtifact, String> {
@@ -626,18 +632,33 @@ pub(super) fn compile_module_from_artifact(
         ir_refs,
         inline_c_shims,
     } = emit_exe_module_with_refs_in_closure(&info, world, Some(allowed_mods), flags.debug);
-    if inline_c_shims.is_empty() {
-        compile_ll_str_with_bc_to_obj(&ll_ir, None, o_tmp, flags)?;
-    } else {
+    let c_src = (!inline_c_shims.is_empty()).then(|| render_inline_c_shims(&inline_c_shims));
+    let mut lh = blake3::Hasher::new();
+    lh.update(b"direct-llvm-ll-v1\0");
+    lh.update(compiler_id);
+    lh.update(abi_sha256.as_bytes()).update(b"\0");
+    flags.hash_into(&mut lh);
+    lh.update(&(ll_ir.len() as u64).to_le_bytes());
+    lh.update(ll_ir.as_bytes());
+    if let Some(src) = &c_src {
+        lh.update(&(src.len() as u64).to_le_bytes());
+        lh.update(src.as_bytes());
+    }
+    let ll_hash: Hash = lh.finalize().into();
+    if prev_ll_hash == Some(ll_hash) {
+        return Ok(CompileArtifact::Reused(ll_hash));
+    }
+    if let Some(c_src) = c_src {
         let shim_bc = o_tmp.with_file_name(format!(
             "{module_name}.llvm.shim.bc.tmp.{}",
             leap_sys::fs::unique_name()
         ));
-        let c_src = render_inline_c_shims(&inline_c_shims);
         let res = compile_shim_bc(&c_src, &shim_bc)
             .and_then(|()| compile_ll_str_with_bc_to_obj(&ll_ir, Some(&shim_bc), o_tmp, flags));
         let _ = std::fs::remove_file(&shim_bc);
         res?;
+    } else {
+        compile_ll_str_with_bc_to_obj(&ll_ir, None, o_tmp, flags)?;
     }
-    Ok(CompileArtifact::Compiled(ir_refs))
+    Ok(CompileArtifact::Compiled { ir_refs, ll_hash })
 }

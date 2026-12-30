@@ -809,6 +809,30 @@ LEAN
   fi
 )
 
+# Proof/theorem-only edits that produce identical LLVM IR must reuse the existing .llvm.o and
+# skip relinking the executable, while edits that change runtime IR still recompile and relink.
+if [ "$(uname -s)" = Linux ]; then
+  echo 'def greeting := "hi"' > Greetings.lean
+  build hello
+  o_file=.lake/leap/executables/"$LEAP_TEST_PATCH"/objects/Greetings.llvm.o
+  test -f "$o_file"
+  before_o=$(stat -c '%i:%Y:%s' "$o_file")
+  before_bin=$(stat -c '%i:%Y:%s' "$file")
+  cat > Greetings.lean <<'LEAN'
+def greeting := "hi"
+theorem noIrChange : True := trivial
+LEAN
+  build hello
+  after_o=$(stat -c '%i:%Y:%s' "$o_file")
+  after_bin=$(stat -c '%i:%Y:%s' "$file")
+  test "$before_o" = "$after_o" || { echo "expected .llvm.o reuse on theorem edit: $before_o != $after_o" >&2; exit 1; }
+  test "$before_bin" = "$after_bin" || { echo "expected exe reuse on theorem edit: $before_bin != $after_bin" >&2; exit 1; }
+  test "$("$file" ok)" = 'hi ok'
+  echo 'def greeting := "hi2"' > Greetings.lean
+  build hello
+  test "$("$file" ok)" = 'hi2 ok'
+fi
+
 # Simulate a release in which one reference has the wrong borrow convention.
 # Change the private fixture's metadata and kit together, leaving the release alone.
 echo 'def greeting := "hi"' > Greetings.lean
