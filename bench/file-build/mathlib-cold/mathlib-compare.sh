@@ -51,7 +51,11 @@ if [ "$pin" = "$shared_mathlib" ]; then
   # Stock's parser export of Mathlib, the same for every comparison at one stock Mathlib (its pin, the exporter, the
   # toolchain and the stock build it reads): made once per VM and kept in ~/.cache/leap-stock.
   ref_path=$(cat "$shared/verif-elab/comppoly-env/lean-path.txt")
-  key=$( { echo "$pin $toolchain $ref_path"; cat "$repo/bench/file-build/ParseExport.lean"; } | sha256sum | cut -c1-16)
+  if command -v sha256sum > /dev/null 2>&1; then
+    key=$( { echo "$pin $toolchain $ref_path"; cat "$repo/bench/file-build/ParseExport.lean"; } | sha256sum | cut -c1-16)
+  else
+    key=$( { echo "$pin $toolchain $ref_path"; cat "$repo/bench/file-build/ParseExport.lean"; } | shasum -a 256 | cut -c1-16)
+  fi
   mathlib_parser=$HOME/.cache/leap-stock/parser-$key.jsonl
   if [ ! -s "$mathlib_parser" ]; then
     mkdir -p "$HOME/.cache/leap-stock"
@@ -65,10 +69,26 @@ python3 -B "$here/stock-reference.py" "$build" "$shared" "$mathlib_parser" "$for
 # Modules that only plugins need (mathlib-cold.sh) are not compared, but the set has them too: with another status than `built`, their rows
 # still say which of them are conversions of stock's .olean files.
 { cat "$build/status.jsonl"; jq -c '.status = "plugin"' "$build/plugins.jsonl"; } > "$work/status.jsonl"
-LEAP_BUILD_CACHE="$work/cache" LEAP_EQUIV_STOCK_VARIANTS="$repo/bench/file-build/stock_variants" /usr/bin/time -f 'wall=%e user=%U sys=%S maxrss_kib=%M' -o "$out/time.txt" \
-  "$repo/leap/target/release/leap-elab" compare-artifacts "$set" "$work/status.jsonl" \
-    "$reference/modules" "$reference/meta" "$reference/parser.jsonl" "$work/comparison" \
-    > "$out/compare.log" 2>&1
+if [ "$(uname -s)" = Darwin ]; then
+  LEAP_BUILD_CACHE="$work/cache" LEAP_EQUIV_STOCK_VARIANTS="$repo/bench/file-build/stock_variants" \
+    python3 - "$out/time.txt" "$repo/leap/target/release/leap-elab" compare-artifacts "$set" "$work/status.jsonl" \
+      "$reference/modules" "$reference/meta" "$reference/parser.jsonl" "$work/comparison" \
+      > "$out/compare.log" 2>&1 <<'PY'
+import resource, subprocess, sys, time
+out, cmd = sys.argv[1], sys.argv[2:]
+t0 = time.monotonic()
+rc = subprocess.call(cmd)
+wall = time.monotonic() - t0
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+open(out, "w").write(f"wall={wall:.2f} user={ru.ru_utime:.2f} sys={ru.ru_stime:.2f} maxrss_kib={ru.ru_maxrss // 1024}\n")
+sys.exit(rc)
+PY
+else
+  LEAP_BUILD_CACHE="$work/cache" LEAP_EQUIV_STOCK_VARIANTS="$repo/bench/file-build/stock_variants" /usr/bin/time -f 'wall=%e user=%U sys=%S maxrss_kib=%M' -o "$out/time.txt" \
+    "$repo/leap/target/release/leap-elab" compare-artifacts "$set" "$work/status.jsonl" \
+      "$reference/modules" "$reference/meta" "$reference/parser.jsonl" "$work/comparison" \
+      > "$out/compare.log" 2>&1
+fi
 cp "$work/comparison/status.jsonl" "$out/status.jsonl"
 python3 -B "$repo/bench/leap-build/compare-messages.py" compare "$reference/messages.jsonl" "$build" "$out/messages.jsonl"
 python3 - "$build" "$out" <<'VERIFY'
