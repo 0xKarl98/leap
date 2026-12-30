@@ -617,5 +617,44 @@ assert "unsafe flag" in s, d
 PY
 '
 
+# Second `leap check` after an edit below a target that the target does not see (ifaceHit) must still keep the target in `.lake/leap/set`.
+IFACE="$TMP/iface_hit_recheck"
+mkdir -p "$IFACE"
+printf '%s\n' "$TOOLCHAIN" > "$IFACE/lean-toolchain"
+cat > "$IFACE/lakefile.toml" << 'EOF'
+name = "iface_hit_recheck"
+defaultTargets = ["B"]
+[[lean_lib]]
+name = "A"
+[[lean_lib]]
+name = "B"
+EOF
+cat > "$IFACE/lake-manifest.json" << 'EOF'
+{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "iface_hit_recheck", "lakeDir": ".lake"}
+EOF
+cat > "$IFACE/A.lean" << 'EOF'
+def x : Nat := 1
+theorem helper : 1 + 1 = 2 := rfl
+EOF
+cat > "$IFACE/B.lean" << 'EOF'
+import A
+theorem usesX : x = 1 := rfl
+EOF
+
+check "recheck-after-unseen-import-edit" bash -lc '
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$IFACE"'" --json >"'"$TMP/if1.json"'" 2>"'"$TMP/if1.err"'" &&
+  cat > "'"$IFACE/A.lean"'" << "EOF"
+def x : Nat := 1
+theorem helper : 1 + 1 = 2 := by decide
+EOF
+  HOME="'"$TMP/home"'" LEAP_TOOLCHAIN="'"$LEAP_TOOLCHAIN"'" "'"$LEAP"'" check -d "'"$IFACE"'" --json >"'"$TMP/if2.json"'" 2>"'"$TMP/if2.err"'" &&
+  python3 - "'"$TMP/if1.json"'" "'"$TMP/if2.json"'" << "PY"
+import json, sys
+for p in sys.argv[1:]:
+    d = json.load(open(p))
+    assert d["judgement"] == "accepted", (p, d)
+PY
+'
+
 echo "=== check-regress: $pass passed, $fail failed ==="
 [ "$fail" -eq 0 ]

@@ -1562,6 +1562,10 @@ pub struct Exts {
     dep_dup_owners: FxHashMap<u32, smallvec::SmallVec<[usize; 2]>>,
     /// Imported dependency function IDs shadowed by a build module's IR declaration (e.g. `MetaRuntime` shadowing).
     shadowed_imported_fids: FxHashSet<u32>,
+    /// The functions that resolved to an `extern` in the current module's environment. Of a function that a module exports
+    /// without its body, an importer that doesn't load the module's IR (by `meta import`) has only this view, so another
+    /// module resolves it again.
+    resolved_externs: FxHashSet<u32>,
     /// `lean_module_idx`'s answers by native name, with the module, view and owners revision they hold for.
     module_idx_memo: Option<ModuleIdxMemo>,
     /// Realization queries alternate between the caller and a saved view. Keep the last view's
@@ -13991,6 +13995,11 @@ pub(super) fn note_build_decl_resolved<C: Core>(rt: &mut Rt<H<C>>, id: u32) {
     }
 }
 
+/// Function `f` resolved to an `extern` in the current module's environment.
+pub(super) fn note_extern_resolved<C: Core>(rt: &mut Rt<H<C>>, f: u32) {
+    rt.host.exts.resolved_externs.insert(f);
+}
+
 /// Collect function IDs shared across colliding dependency image pairs (`rt.ir_dup_collisions`) and
 /// their owning dependency image indices so `enter_module` rebinds them per importer without touching
 /// single-owner dependency functions.
@@ -14057,10 +14066,21 @@ fn forget_left_code<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.eval_scoped.clear();
 }
 
-/// Reset any resolved multi-owner or shadowed runtime functions when entering a new module so the next call
-/// resolves the new module's visible owner. Zero cost when no IR name has multiple owners.
+/// A module begins: the functions that resolved to an `extern` in the last module's environment resolve again.
+fn forget_resolved_externs<C: Core>(rt: &mut Rt<H<C>>) {
+    for f in std::mem::take(&mut rt.host.exts.resolved_externs) {
+        // One with an initializer keeps its value.
+        if rt.has_init(f) { continue; }
+        rt.reset_fun_for_rebind(f);
+        rt.host.exts.resolved_ir.remove(&f);
+    }
+}
+
+/// Reset any resolved multi-owner or shadowed runtime functions, and those that resolved to an `extern`, when entering a new
+/// module so the next call resolves the new module's visible owner. Zero cost when there are none.
 fn rebind_multi_owner_fns<C: Core>(rt: &mut Rt<H<C>>) {
     forget_left_code(rt);
+    forget_resolved_externs(rt);
     if !rt.host.exts.has_multi_owner_ir() {
         return;
     }
@@ -17263,9 +17283,23 @@ pub(super) fn eval_const_at<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_,
     r
 }
 
+/// `IO.setRandSeed seed`.
+pub(super) fn set_rand_seed<C: Core>(rt: &mut Rt<H<C>>, seed: u64) -> R<()> {
+    let set = super::fun(rt, "IO.setRandSeed");
+    let values = vec![lean_rt::typed::Value::Obj(Obj::<lean_rt::view::Nat>::of_u64(seed).erase()), lean_rt::typed::Value::Obj(Obj::scalar(0))];
+    rt.call_values(set, values).map(drop)
+}
+
+/// A program begins: `IO.rand` gives other numbers than in its last run, as `IO.stdGenRef`'s initializer sees to in stock.
+fn seed_program<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
+    let seed = lean_rt::prims::sys::random_seed().map_err(|e| Trap(format!("/dev/urandom: {e}")))?;
+    set_rand_seed(rt, seed)
+}
+
 lean_rt::prim! {
     /// Run the environment's `main` with the shell arguments and return its process exit code.
     pub(super) fn run_main[C: Core](rt: H<C>, env: Ref, _opts: Ref, args: Ref, _w: Erased) -> u32 {
+        seed_program(rt)?;
         let main = Obj::<lean_rt::views::Name>::of_str("main");
         rt.host.eval_envs.push(State::of(env));
         let result = run_main_in(rt, env, main.borrow(), args);
@@ -17289,6 +17323,7 @@ pub(super) fn run_module_main<C: Core>(rt: &mut Rt<H<C>>, args: &[String], app_p
     // The program's own executable, which a program that runs itself again (`IO.appPath`) runs.
     let toolchain_app = std::mem::replace(&mut rt.io.app_path, app_path.to_owned());
     let result = (|| {
+        seed_program(rt)?;
         if let Some(code) = run_program_inits(rt, module)? {
             return Ok(code);
         }
