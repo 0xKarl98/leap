@@ -99,11 +99,12 @@ enum Told {
     /// The latest node that is no other's child yet, which costs nothing more: most often a child is written right before
     /// its parent.
     Latest = 0,
-    /// By how many others were referred to since it was last: a reference mostly repeats a recent one.
+    /// By how many others were referred to since it was last, which is no more than [`REACH`] references ago: a reference mostly repeats a
+    /// recent one.
     Recent = 1,
     /// By how many nodes that are no other's child yet come after it, less than [`PENDING`].
     Pending = 2,
-    /// By the distance to it: a node before the first of these [`References`], or one that [`PENDING`] come after.
+    /// By the distance to it: a node before the first of these [`References`], or one past [`PENDING`] or [`REACH`].
     Before = 3,
 }
 
@@ -118,6 +119,8 @@ impl Told {
 /// a small group could take a reader hours.
 const PENDING: usize = 4096;
 const HASHED: usize = 4096;
+/// How many references ago the one may be that [`Told::Recent`] tells: a reader goes back over them.
+const REACH: usize = 1 << 18;
 
 /// The references among nodes that are written children first, as [`encode`] tells them and [`decode`] follows them: both
 /// keep the nodes that are no other's child yet, in order, and the order in which the others were last referred to.
@@ -191,21 +194,28 @@ impl References {
         n + self.spans[word / SPAN + 1..].iter().sum::<u32>()
     }
 
-    /// The latest time that `n` nodes' latest times come after.
+    /// The latest time that `n` nodes' latest times come after: none past [`REACH`].
     #[inline]
-    fn recent(&self, mut n: u32) -> Option<usize> {
+    fn recent(&self, n: u32) -> Option<usize> {
+        let first = self.times.len().saturating_sub(REACH);
+        self.recent_from(first / 64, n).filter(|&time| time >= first)
+    }
+
+    /// [`References::recent`] in the words from `first` on.
+    #[inline]
+    fn recent_from(&self, first: usize, mut n: u32) -> Option<usize> {
         let mut word = self.times.len() / 64;
         // Back to the end of a span, then span after span, then within it.
         loop {
             let ones = self.latest[word].count_ones();
             if n < ones { return Some(64 * word + nth_from_top(self.latest[word], n)); }
             n -= ones;
-            if word == 0 { return None; }
+            if word <= first { return None; }
             word -= 1;
             if word % SPAN == SPAN - 1 {
                 while n >= self.spans[word / SPAN] {
                     n -= self.spans[word / SPAN];
-                    word = word.checked_sub(SPAN)?;
+                    word = word.checked_sub(SPAN).filter(|&word| word >= first)?;
                 }
             }
         }
@@ -221,6 +231,8 @@ impl References {
         }
         let time = self.times.len() as u32;
         let told = match self.time_of.insert(node, time) {
+            // Its old time stays its latest for both sides, before all that they reach.
+            Some(last) if (time - last) as usize > REACH => (Told::Before, next - node),
             Some(last) => {
                 let after = self.after(last as usize);
                 self.past(last as usize);
@@ -1589,8 +1601,8 @@ pub(super) mod tests {
             sizes.iter().map(|s| s.1).sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64(), sizes.iter().map(|s| s.2).sum::<f64>(), sizes.iter().map(|s| s.2).fold(0.0, f64::max));
     }
 
-    /// References to nodes with more than [`PENDING`] after them that are no other's child yet, and again to the same: what was told is what
-    /// is followed, and one told by more is refused.
+    /// References to nodes with more than [`PENDING`] after them that are no other's child yet, and again to the same, some more than [`REACH`]
+    /// ago: what was told is what is followed, and one told by more is refused.
     #[test]
     fn references_past_many_pending_nodes_are_followed() {
         let (mut dice, n) = (Dice(7), 3 * PENDING as u32);
@@ -1611,6 +1623,27 @@ pub(super) mod tests {
         }
         assert!(ways.iter().all(|&n| n > 0), "{ways:?}");
         assert!(follower.follow(Told::Pending, || Ok(PENDING as u32), 2 * n).unwrap_err().contains("too many"));
+        // One old node, then the same ones for longer than anything reaches, but for one reference to it on the way.
+        let next = 9;
+        for (between, is_reached) in [(REACH - 1, true), (REACH, false), (REACH + 200, false)] {
+            let (mut teller, mut follower) = (References::default(), References::default());
+            for references in [&mut teller, &mut follower] {
+                references.start(3 * REACH);
+                for node in 0..next { references.written(node); }
+            }
+            let nodes = [3].into_iter().chain((0..between).map(|k| 5 + k as u32 % 2)).chain([3, 5, 3, 6, 4]);
+            for (k, node) in nodes.enumerate() {
+                let (told, number) = teller.tell(node, next);
+                if k == between + 1 { assert_eq!((told, number), if is_reached { (Told::Recent, 2) } else { (Told::Before, 6) }, "{between}"); }
+                assert_eq!(follower.follow(told, || Ok(number), next), Ok(node), "{between}, {k}: {told:?} {number}");
+            }
+        }
+        let mut old = References::default();
+        old.start(REACH + 10);
+        for node in [1, 2] { old.written(node); }
+        old.follow(Told::Latest, || Ok(0), next).unwrap();
+        for _ in 0..REACH { old.follow(Told::Before, || Ok(3), next).unwrap(); }
+        assert!(old.follow(Told::Recent, || Ok(REACH as u32 + 5), next).is_err());
     }
 
     /// The costliest references that a group has room for: each to the node that was last referred to the longest ago.
@@ -1621,17 +1654,20 @@ pub(super) mod tests {
         let mut references = References::default();
         references.start(2 * n);
         for node in 0..n as u32 { references.written(node); }
-        for old in [1usize, 1 << 12, 1 << 20, n / 2] {
+        for old in [1usize, 1 << 12, 1 << 16, REACH / 2 - 1] {
             let mut references = References::default();
             references.start(2 * n);
             for node in 0..n as u32 { references.written(node); }
             for _ in 0..old { references.follow(Told::Latest, || Ok(0), n as u32).unwrap(); }
-            // One node again and again, which takes the old ones ever further back.
-            for _ in 0..n / 2 { references.follow(Told::Recent, || Ok(0), n as u32).unwrap(); }
+            // One node again and again, which takes the old ones as far back as is reached.
             let t = std::time::Instant::now();
-            let count = (2 * n - old - n / 2).min(200_000);
-            for _ in 0..count { references.follow(Told::Recent, || Ok(old as u32 - 1), n as u32).unwrap(); }
-            println!("{old} old ones: {:.0} ns for each of {count}", t.elapsed().as_nanos() as f64 / count as f64);
+            let (mut count, mut near) = (0, 0);
+            while count + near < 2 * n - old - 1 {
+                if near < REACH - 2 * old { references.follow(Told::Recent, || Ok(0), n as u32).unwrap(); near += 1; continue; }
+                references.follow(Told::Recent, || Ok(old as u32 - 1), n as u32).unwrap();
+                count += 1;
+            }
+            println!("{old} old ones: {:.0} ns for each of {} references", t.elapsed().as_nanos() as f64 / (count + near) as f64, count + near);
         }
     }
     const GROUP_FOR_TEST: usize = 32 << 20;
