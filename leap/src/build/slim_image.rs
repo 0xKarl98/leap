@@ -29,6 +29,9 @@ const TERMS: usize = 3;
 const REGISTRY_SECTION: usize = 19;
 const TERMS_SECTION: usize = 0;
 const TERM: usize = 16;
+/// The most sections and the most bytes of an image that is rebuilt: a small slim form can name a large one.
+const MOST_SECTIONS: usize = 64;
+const MOST_BYTES: usize = 16 << 30;
 /// The bytes a section's rest is written out in.
 const CHUNK: usize = 1 << 20;
 
@@ -161,7 +164,8 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
     let word = |b: &[u8]| usize::try_from(u64::from_le_bytes(b.try_into().expect("8 bytes"))).map_err(|_| "a size out of range".to_string());
     let len = word(take(8)?)?;
     let count = word(take(8)?)?;
-    let mut entries = Vec::with_capacity(count.min(1 << 16));
+    if len > MOST_BYTES || count > MOST_SECTIONS { return Err(format!("an image of {len} bytes in {count} sections")); }
+    let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let mut e = [0usize; 7];
         for v in &mut e { *v = word(take(8)?)?; }
@@ -169,12 +173,21 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
     }
     let covered = entries.iter().try_fold(0usize, |sum, e| sum.checked_add(e[1])).ok_or("a size out of range")?;
     let outside = take(len.checked_sub(covered).ok_or("sections longer than the image")?)?;
+    // Each part of the base is a prefix of one section's: together they are no more than it.
+    if entries.iter().try_fold(0usize, |sum, e| sum.checked_add(e[4])).is_none_or(|shared| shared > base.len()) { return Err("more from the toolchain image than it has".into()); }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&k| entries[k][0]);
     let mut rests = Vec::with_capacity(entries.len());
-    for e in &entries {
+    for (k, e) in entries.iter().enumerate() {
         let [_, size, _, _, shared, form, len] = *e;
-        if matches!(form, PLAIN | TRANSPOSED) && size.checked_sub(shared) != Some(len) { return Err("a rest of another length than its section's".into()); }
+        let rest = size.checked_sub(shared).ok_or("a prefix longer than its section")?;
+        let fits = match form {
+            PLAIN | TRANSPOSED => rest == len,
+            REGISTRY => k == REGISTRY_SECTION && shared == 0,
+            TERMS => k == TERMS_SECTION && shared % TERM == 0,
+            _ => return Err("an unknown section form".into()),
+        };
+        if !fits { return Err("a rest of another length or form than its section's".into()); }
         rests.push(take(len)?);
     }
     if at != slim.len() { return Err("trailing bytes".into()); }
@@ -187,14 +200,14 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
     for k in order {
         let [offset, size, width, base_offset, shared, form, _] = entries[k];
         let gap = offset.checked_sub(written).ok_or("overlapping sections")?;
-        put(outside.get(from_outside..from_outside + gap).ok_or("a truncated slim image")?)?;
+        put(outside.get(from_outside..).and_then(|rest| rest.get(..gap)).ok_or("a truncated slim image")?)?;
         from_outside += gap;
         put(base.get(base_offset..base_offset.checked_add(shared).ok_or("out of range")?).ok_or("a prefix outside the toolchain image")?)?;
         let rest = rests[k];
         let mut made = shared;
         let mut put = |b: &[u8]| -> Result<(), String> {
+            if b.len() > size - made { return Err("a section past its size".into()); }
             made += b.len();
-            if made > size { return Err("a section past its size".into()); }
             put(b)
         };
         match form {
@@ -211,13 +224,13 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
             }
             REGISTRY => super::columns::decode_registry(rest, size, &mut put)?,
             TERMS => super::columns::decode_terms(rest, u32::try_from(shared / TERM).map_err(|_| "a term out of range")?, &mut put)?,
-            _ => return Err("an unknown section form".into()),
+            _ => unreachable!("a form of those above"),
         }
         if made != size { return Err("a section short of its size".into()); }
         written = offset.checked_add(size).ok_or("a size out of range")?;
     }
     put(&outside[from_outside..])?;
-    if written + outside.len() - from_outside != len { return Err("not the image's length".into()); }
+    if written.checked_add(outside.len() - from_outside) != Some(len) { return Err("not the image's length".into()); }
     if hasher.finalize().as_bytes() != &digest { return Err("not the image it was made of".into()); }
     Ok(())
 }
@@ -313,6 +326,38 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         assert!(super::rebuild(&damaged, &base, &mut Vec::new()).unwrap_err().contains("not the image"));
         assert!(super::rebuild(&slim[..slim.len() - 1], &base, &mut Vec::new()).is_err());
+    }
+
+    /// A small slim form of a large image is refused before anything is written: more sections or bytes than any image has, more of the base
+    /// than there is, a registry or terms in another section's place.
+    #[test]
+    fn a_slim_image_larger_than_any_is_refused() {
+        let base = image(&[(1, vec![7; 5000])]);
+        let slim = |len: usize, entries: &[[usize; 7]]| {
+            let mut slim = super::MAGIC.to_vec();
+            slim.extend(blake3::hash(&base).as_bytes());
+            slim.extend([0; 32]);
+            for word in [len, entries.len()].into_iter().chain(entries.iter().flatten().copied()) { slim.extend((word as u64).to_le_bytes()); }
+            slim
+        };
+        let refused = |slim: &[u8], why: &str| {
+            let mut out = Vec::new();
+            let e = super::rebuild(slim, &base, &mut out).unwrap_err();
+            assert!(e.contains(why) && out.is_empty(), "{e}, {} bytes", out.len());
+        };
+        let n = base.len();
+        let copies = |k: usize| (0..k).map(|i| [i * n, n, 1, 0, n, super::PLAIN, 0]).collect::<Vec<_>>();
+        refused(&slim(65 * n, &copies(65)), "in 65 sections");
+        refused(&slim(2 * n, &copies(2)), "more from the toolchain image");
+        refused(&slim(super::MOST_BYTES + 1, &[]), "bytes in 0 sections");
+        refused(&slim(n - 1, &[[0, n - 1, 1, 0, n, super::PLAIN, 0]]), "a prefix longer than its section");
+        for form in [super::REGISTRY, super::TERMS] {
+            let entries = [[0, 0, 1, 0, 0, super::PLAIN, 0], [0, n, 16, 0, 0, form, 0]];
+            refused(&slim(n, &entries), "form than its section's");
+        }
+        refused(&slim(n, &[[0, n, 1, 0, 0, 9, 0]]), "an unknown section form");
+        // One copy is written, and is not the image that it says.
+        assert!(super::rebuild(&slim(n, &copies(1)), &base, &mut Vec::new()).unwrap_err().contains("not the image"));
     }
 
     /// An image whose registry and terms are told by their columns rebuilds; with bytes changed or missing it is refused, whatever they are, or

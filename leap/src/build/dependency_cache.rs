@@ -1137,29 +1137,28 @@ enum Role {
 /// `staging`: its files' paths. A pack holds regular files of its role's paths, each once, and artifacts in groups
 /// ([`group`]), which decode here while the pack streams in.
 fn extract(archive: impl Read, what: &str, staging: &Path, role: Role) -> Result<Vec<PathBuf>, String> {
-    if role != Role::Artifacts { return extract_with(archive, what, staging, role, |_| unreachable!("a group in a pack of artifacts alone")); }
+    if role != Role::Artifacts { return extract_with(archive, what, staging, role, || true, |_| unreachable!("a group in a pack of artifacts alone")); }
     let store = staging.join("artifacts");
     std::fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
     let (sent, received) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let received = std::sync::Mutex::new(received);
+    // The decoders' alone: when the last of them has ended, however it did, nothing more can be sent.
+    let received = std::sync::Arc::new(std::sync::Mutex::new(received));
     let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let (received, failed) = (&received, &failed);
-        let decoders: Vec<_> = (0..DECODERS).map(|_| scope.spawn(move || -> Result<Vec<PathBuf>, String> {
+        let failed = &failed;
+        let decoders: Vec<_> = std::iter::repeat_n(received, DECODERS).map(|received| scope.spawn(move || -> Result<Vec<PathBuf>, String> {
             let mut files = Vec::new();
             let mut result = Ok(());
             loop {
                 let next = received.lock().expect("the groups").recv();
                 let Ok(group) = next else { return result.map(|()| files) };
                 // After a failure, the groups still on their way are let go, so that the stream never waits for a decoder.
-                if failed.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+                if failed.load(std::sync::atomic::Ordering::Acquire) { continue; }
                 result = ungroup(&group, staging, &mut files).map_err(|e| format!("{what}: {e}"));
-                if result.is_err() { failed.store(true, std::sync::atomic::Ordering::Relaxed); }
+                if result.is_err() { failed.store(true, std::sync::atomic::Ordering::Release); }
             }
         })).collect();
-        let files = extract_with(archive, what, staging, role, |group| {
-            sent.send(group).is_ok() && !failed.load(std::sync::atomic::Ordering::Relaxed)
-        });
+        let files = extract_with(archive, what, staging, role, || !failed.load(std::sync::atomic::Ordering::Acquire), |group| sent.send(group).is_ok());
         drop(sent);
         // A decoder's failure ended the stream: it is the cause.
         let mut decoded = Vec::new();
@@ -1199,14 +1198,15 @@ fn ungroup(group: &[u8], staging: &Path, files: &mut Vec<PathBuf>) -> Result<(),
     Ok(())
 }
 
-/// [`extract`]'s files but those in groups, each group's bytes given to `decode`, which says whether to go on.
-fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, mut decode: impl FnMut(Vec<u8>) -> bool) -> Result<Vec<PathBuf>, String> {
+/// [`extract`]'s files but those in groups, each group's bytes given to `decode`, which says whether it took them; as long as `goes_on`.
+fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, goes_on: impl Fn() -> bool, mut decode: impl FnMut(Vec<u8>) -> bool) -> Result<Vec<PathBuf>, String> {
     let mut decoder = zstd::stream::read::Decoder::new(archive).map_err(|e| format!("{what}: {e}"))?;
     decoder.window_log_max(WINDOW_LOG).map_err(|e| format!("{what}: {e}"))?;
     let mut tar = tar::Archive::new(decoder);
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in tar.entries().map_err(|e| format!("{what}: {e}"))? {
+        if !goes_on() { return Err(format!("{what}: a group that does not decode")); }
         let mut entry = entry.map_err(|e| format!("{what}: {e}"))?;
         let rel = entry.path().map_err(|e| format!("{what}: {e}"))?.into_owned();
         let depth = rel.components().count();
@@ -1223,10 +1223,12 @@ fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, mut 
         }
         if !seen.insert(rel.clone()) { return Err(format!("{what}: {} twice", rel.display())); }
         if role == Role::Artifacts && rel.starts_with("groups") {
-            let size = entry.header().size().map_err(|e| format!("{what}: {e}"))?;
+            // The entry's size, which an extension before it can say instead of its header.
+            let size = entry.size();
             if size > GROUP_COLUMNS { return Err(format!("{what}: a group of {size} bytes")); }
             let mut group = Vec::with_capacity(size as usize);
-            entry.read_to_end(&mut group).map_err(|e| format!("{what}: {e}"))?;
+            entry.by_ref().take(GROUP_COLUMNS).read_to_end(&mut group).map_err(|e| format!("{what}: {e}"))?;
+            if group.len() as u64 != size { return Err(format!("{what}: a group of {size} bytes has others")); }
             if !decode(group) { return Err(format!("{what}: a group that does not decode")); }
             continue;
         }
@@ -2247,6 +2249,29 @@ pub(super) mod tests {
         }
         let twice = [("groups/0", of(&good)), ("groups/1", of(&good))].into_iter().map(|(name, (size, bytes))| (name, size, bytes)).collect();
         assert!(taken(twice).is_err());
+        // One whose header says that it is empty, and an extension before it that it is larger than any.
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap());
+        let size = GROUP_COLUMNS + 1;
+        tar.append_pax_extensions([("size", size.to_string().as_bytes())]).unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_path("groups/0").unwrap();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append(&header, std::io::repeat(0).take(size)).unwrap();
+        let pack = tar.into_inner().unwrap().finish().unwrap();
+        let e = extract(&pack[..], "pack", &root.join("extended"), Role::Artifacts).unwrap_err();
+        assert!(e.contains(&format!("a group of {size} bytes")), "{e}");
+        // Nothing more is unpacked once a group has failed.
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, &name, &b"a"[..]).unwrap();
+        let pack = tar.into_inner().unwrap().finish().unwrap();
+        let staging = root.join("stopped");
+        assert!(extract_with(&pack[..], "pack", &staging, Role::Artifacts, || false, |_| true).is_err() && !staging.exists());
+        assert_eq!(extract_with(&pack[..], "pack", &staging, Role::Artifacts, || true, |_| true).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

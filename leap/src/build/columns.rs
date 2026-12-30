@@ -1159,8 +1159,10 @@ pub(crate) fn decode_registry(columns: &[u8], size: usize, mut out: impl FnMut(&
         let plain = &mut columns[Rows::Plain as usize];
         for width in [1, 4] {
             let n = plain.take(4)?;
+            let bytes = plain.take(count(n).checked_mul(width).ok_or_else(short)?)?;
+            if buf.len() + n.len() + bytes.len() > left.min(TABLE) { return Err(past()); }
             buf.extend_from_slice(n);
-            buf.extend_from_slice(plain.take(count(n).checked_mul(width).ok_or_else(short)?)?);
+            buf.extend_from_slice(bytes);
         }
         let table = |columns: &mut [Read<'_>], buf: &mut Vec<u8>, width: usize| -> Result<(usize, usize), String> {
             let n = columns[Rows::Count as usize].small()?;
