@@ -17,6 +17,7 @@
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).
+- The first `exact?` or `rw?` right after `leap cache get` in a project that uses Mathlib takes 54 s instead of 85 s: the parts of modules that it needs are downloaded without copying the memory tables of the whole process for each (#1560).
 
 ## 4.37-0.18, 4.36-0.18
 
