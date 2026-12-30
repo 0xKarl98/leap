@@ -742,10 +742,10 @@ impl Facts {
         self.header.origin == crate::artifact::Origin::StandIn
     }
 
-    fn checksum(artifact: &Hash, bytes: &[u8]) -> Hash {
+    fn checksum(format: &str, artifact: &Hash, bytes: &[u8]) -> Hash {
         let mut h = blake3::Hasher::new_derive_key("leap index entry v1: the facts of an artifact");
         // Of an artifact of another format this version says itself that it can't read it.
-        h.update(crate::artifact::FORMAT_DIGEST.as_bytes());
+        h.update(format.as_bytes());
         h.update(artifact);
         h.update(bytes);
         *h.finalize().as_bytes()
@@ -755,7 +755,7 @@ impl Facts {
     /// and the format that this version reads.
     fn seal(&self, artifact: &Hash) -> String {
         let bytes = bincode::serialize(self).expect("the facts of an artifact");
-        Self::checksum(artifact, &bytes).iter().chain(&bytes).flat_map(|b| [b >> 4, b & 15]).map(|d| char::from_digit(d.into(), 16).expect("a digit")).collect()
+        Self::checksum(crate::artifact::FORMAT_DIGEST, artifact, &bytes).iter().chain(&bytes).flat_map(|b| [b >> 4, b & 15]).map(|d| char::from_digit(d.into(), 16).expect("a digit")).collect()
     }
 
     /// The facts `text` of the artifact `artifact`, whose file has `len` bytes: none when they are not sealed for it, or it has another length.
@@ -765,7 +765,7 @@ impl Facts {
         if digits.len() % 2 != 0 { return None; }
         let bytes = digits.chunks_exact(2).map(|d| Some(digit(d[0])? << 4 | digit(d[1])?)).collect::<Option<Vec<u8>>>()?;
         let (checksum, bytes) = bytes.split_first_chunk::<32>()?;
-        if *checksum != Self::checksum(artifact, bytes) { return None; }
+        if *checksum != Self::checksum(crate::artifact::FORMAT_DIGEST, artifact, bytes) { return None; }
         let facts: Facts = bincode::deserialize(bytes).ok()?;
         facts.directory.readable(artifact, usize::try_from(len).ok()?).is_ok().then_some(facts)
     }
@@ -3492,6 +3492,11 @@ mod tests {
         assert!(facts(11).is_none(), "the facts of another build of the module");
         assert!(cache.lookup_in(&[11; 32], &src, &ws, true).is_none(), "a build over stock's that claims to be leap's own");
         let text = of_other["facts"].as_str().unwrap().to_owned();
+        for (format, is_ours) in [(crate::artifact::FORMAT_DIGEST, true), ("another", false)] {
+            let bytes: Vec<u8> = (64..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect();
+            with(&format!("{}{}", crate::artifact::hex(&super::Facts::checksum(format, &over_stock, &bytes)), &text[64..]).into());
+            assert_eq!(facts(11).is_some(), is_ours, "the same facts, sealed for the format {format}");
+        }
         for at in [0, 63, 64, text.len() / 2, text.len() - 1] {
             let mut digits = text.clone().into_bytes();
             digits[at] = if digits[at] == b'0' { b'1' } else { b'0' };
