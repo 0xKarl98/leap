@@ -135,8 +135,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Where the text ends that decides which token a parser finds at `i`, the whitespace behind it and the first character
-    /// after that included. Text that is the same up to there is read the same at `i`.
+    /// Where the text ends that decides which token a parser finds at `i`, and where the whitespace behind it ends: up to three
+    /// characters on, since `/-` begins a comment, `/--` none, and a name can go on after a dot. Text that is the same up to
+    /// there is read the same at `i`.
     pub fn looks_to(&self, i: usize) -> usize {
         let Some(rest) = self.src.get(i..).filter(|s| !s.is_empty()) else { return self.src.len() + 1 };
         let word = i + rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -147,7 +148,7 @@ impl<'a> Lexer<'a> {
             Err(_) => self.src.len(),
         };
         let end = word.max(token).max(self.tokens.looks_to(self.src.as_bytes(), i));
-        end + self.get(end).map_or(1, char::len_utf8)
+        (0..3).fold(end, |i, _| self.next(i))
     }
 
     /// The token at `i` (Lean's `tokenFn`).

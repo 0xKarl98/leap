@@ -2049,6 +2049,8 @@ pub struct St {
     pub reached: u32,
     /// Whether a parser function ran in Lean, which can read all of the text, the environment and the options.
     pub opaque: bool,
+    /// Whether a name was resolved in the elaborator's environment, which a later command can change.
+    pub resolves: bool,
     pub err: Option<Error>,
     tk_cache: TokenCache,
     cache: FxHashMap<(u32, Name), Vec<CacheEntry>>,
@@ -2059,7 +2061,7 @@ pub struct St {
 
 impl St {
     pub fn new(src_len: usize, pos: u32) -> St {
-        St { stack: Vec::new(), drop: 0, lhs_prec: 0, pos, reached: pos, opaque: false, err: None, tk_cache: TokenCache { start: src_len as u32 + 1, stop: 0, token: Stx::Missing }, cache: FxHashMap::default(), recovered: Vec::new() }
+        St { stack: Vec::new(), drop: 0, lhs_prec: 0, pos, reached: pos, opaque: false, resolves: false, err: None, tk_cache: TokenCache { start: src_len as u32 + 1, stop: 0, token: Stx::Missing }, cache: FxHashMap::default(), recovered: Vec::new() }
     }
     pub fn size(&self) -> usize {
         self.stack.len() - self.drop
@@ -2759,6 +2761,7 @@ impl<'a> Engine<'a> {
             }
             PView::InterpolatedStr(p) => self.interpolated_str(p, c, s),
             PView::ParserOfStack(offset, prec) => {
+                s.resolves = true;
                 let c = &Ctx { prec, ..c.clone() };
                 let n = s.size();
                 if n < offset as usize + 1 {
@@ -2827,6 +2830,7 @@ impl<'a> Engine<'a> {
                 }
             }
             PView::WithOpen(p, whole) => {
+                s.resolves = true;
                 let top = s.back();
                 let decl = if !whole {
                     top
