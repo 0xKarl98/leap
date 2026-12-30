@@ -523,6 +523,8 @@ printf 'import Dep\n\ntheorem Few.own : Dep.val = 41 := rfl\n' > Few.lean
 printf 'import Dep2\nimport Few\n\n#check Few.own\n' > User.lean
 printf 'import Dep2\n\ntheorem Mine.own : Dep.val = 41 := rfl\n' > Mine.lean
 printf 'import Dep2\nimport Mine\n\n#check Mine.own\n' > Other.lean
+# A workspace that has no builds of them yet, as a fresh clone.
+rm -rf .lake/leap
 LEAP_LOG_STARTUP=1 gap_editor gap-own-editor "Root.lean Other.lean -- User.lean" "Other.lean: Mine.own : Dep.val = 41
 $root_val
 User.lean: Few.own : Dep.val = 41"
