@@ -9716,7 +9716,7 @@ mod tests {
 
         // An image extended by a module at a slot of its own, past a gap, the base's sections by their hashes alone: the base's order and then
         // it, and no image without the base.
-        let slot = NativeModule { index: 7, name: "M7".into(), imports: vec![(0, order[0].1)], partial_axioms: Vec::new(), expose_all: true, expose_private_of: Vec::new(), unexposed_defs: Default::default() };
+        let slot = NativeModule { index: 7, name: native(1).name, imports: vec![(0, order[0].1)], partial_axioms: Vec::new(), expose_all: true, expose_private_of: Vec::new(), unexposed_defs: Default::default() };
         let base = NativeModule { index: 0, name: String::new(), imports: Vec::new(), ..slot.clone() };
         let by_hash = SectionAt { path: std::path::PathBuf::new(), offset: 0, len: 0, hash: order[0].1 };
         let extension = BootstrapSections { partial_axioms: Vec::new(), unexposed_defs: Default::default(), sections: vec![(base, by_hash), (slot, all_sections[1].1.clone())] };
