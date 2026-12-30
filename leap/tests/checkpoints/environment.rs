@@ -1726,7 +1726,8 @@ fn settings_of_a_needed_target_are_inputs() {
     let linked = fs::read(&tool).unwrap();
     let out = run_fixture_command(run(&leap, &["build", "--olean-only", "+App"]).env("LEAP_EXACT_SET", "1"));
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && !text.contains("Tool") && !text.contains("tool"), "{text}");
+    // A slow build says too that it loads the toolchain.
+    assert!(out.status.success() && !text.replace("toolchain", "").to_lowercase().contains("tool"), "{text}");
     assert!(fs::read(&tool).unwrap() == linked, "stock's program stays");
 }
 
