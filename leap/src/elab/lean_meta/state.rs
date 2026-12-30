@@ -1090,7 +1090,7 @@ impl<C: Core> Sync<C> {
         self.push_version(version);
         if self.until_collection == 0 {
             self.collect_versions();
-            self.until_collection = self.live_versions.len().max(64);
+            self.until_collection = if collect_at_every_version() { 1 } else { self.live_versions.len().max(64) };
         }
         self.until_collection -= 1;
     }
@@ -3032,6 +3032,13 @@ struct Added<'m> {
 fn maps_empty(m: Ref<'_, lean::MetavarContext>) -> bool {
     use super::phm::phm_empty as none;
     none(m.decls()) && none(m.e_assignment()) && none(m.d_assignment()) && none(m.l_decls()) && none(m.l_assignment())
+}
+
+/// Whether every record of a version collects them, which the fixture tests ask for (LEAP_TEST_COLLECT_VERSIONS): dropping
+/// a version that is still needed then shows in any proof, not only where a collection happens to fall.
+fn collect_at_every_version() -> bool {
+    static EVERY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LEAP_TEST_COLLECT_VERSIONS").is_some());
+    *EVERY
 }
 
 /// Whether the contexts `a` and `b` have the same maps, as objects.
