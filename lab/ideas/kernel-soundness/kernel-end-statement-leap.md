@@ -77,7 +77,7 @@ structure ValidHandleInterp (tr : Transcript) (ms : Nat → InputId → HandleIn
     ((ms i iid).readDecl raw).isSome
 ```
 
-`BuilderAgrees m ev m'` is, for `mkStrName prefix s` returning `n`: `∃ p, m.name prefix = some p ∧ m'.name n = some (.str p s)` (never satisfied vacuously by `none = none`); likewise a numeric component; for `level u` returning `l`: each child handle reads in `m` and `m'.level l = some …` is the resulting level tree; for either `node x` or `appendNode x` returning `e`: each child handle reads in `m` and `m'.term e = some …` is the resulting term tree. A history may contain both builders. Neither promises a fresh handle or reuse of a previous one.
+`BuilderAgrees m ev m'` is, for `mkStrName prefix s` returning `n`: `∃ p, m.name prefix = some p ∧ m'.name n = some (.str p s)` (never satisfied vacuously by `none = none`); likewise a numeric component; for `level u` returning `l`: each child handle reads in `m` and `m'.level l = some …` is the resulting level tree; for either `node x` or `appendNode x` returning `e`: each child handle reads in `m` and `m'.term e = some …` is the resulting term tree. A transcript may contain both builders. Neither promises a fresh handle or reuse of a previous one.
 
 `InspectionAgrees` is the same existential equations read from the return of `nameKey`, `getLevel` and `getNode`. `≤` is extension of the three maps.
 

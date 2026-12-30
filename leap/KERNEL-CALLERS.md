@@ -14,7 +14,7 @@ When modifying queries or recovery, check [src/kernel.rs](src/kernel.rs) for dep
 
 ## Replaying a fresh project
 
-[The stream translator](src/build/leanchecker_stream.rs) builds a kernel handle for each reachable expression in a module and reuses it at later references. Flat fresh replay can use `Input::append_node` because that table shares the module’s DAG. Compare terms by their readings wherever sharing can differ across modules. Keep the ordinary builder for views and incremental replay. Preserve the flush points, temporary proof checkpoints, and postchecks when changing the translation.
+[The stream translator](src/build/leanchecker_stream.rs) records one kernel handle in a table for each reachable expression in a module and reuses it at later references. Flat fresh replay (without module views) can use `Input::append_node` because that table already shares the module's expression DAG. Compare terms by the expressions their handles represent, not by handle equality, wherever sharing can differ across modules. Keep `Input::node` for module views and incremental replay. Preserve the flush points, temporary proof checkpoints, and post-flush checks when changing the translation.
 
 ## Changing worker requests, concurrency, or cancellation
 
