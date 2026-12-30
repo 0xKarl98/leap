@@ -3550,7 +3550,10 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
     }
     let scan_open = !independent && pending_writes(rt, &rt.host.sync.versions[i]);
     // What the engine did by itself since the base stays in its state, and Lean's context doesn't have it.
-    let native = independent || scan_open || rt.elab().m.num_mvars() > rt.host.sync.versions[i].mvars;
+    let native = independent || {
+        let (el, sync) = rt.host.elab_and_sync();
+        !sync.versions[i].point.as_ref().is_some_and(|p| el.m.at_point(p))
+    };
     let (mut open, mut declared, mut lmvars, mut lopen) = if independent {
         begin_level_scope(rt);
         (IdSet::default(), IdSet::default(), IdSet::default(), IdSet::default())
