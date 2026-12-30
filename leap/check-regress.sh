@@ -507,6 +507,33 @@ assert s == l, f"stock={s}\nleap={l}"
 '\'' "$sj" "$lj"
 '
 
+cat > "$EXP/spoofed-quot-sound.ndjson" << 'EOF'
+{"meta":{"format":{"version":"3.1.1"}}}
+{"in":1,"str":{"pre":0,"str":"Quot.sound"}}
+{"in":2,"str":{"pre":0,"str":"p"}}
+{"in":3,"str":{"pre":0,"str":"bad"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"forallE":{"name":2,"type":0,"body":1,"binderInfo":"default"}}
+{"ie":3,"const":{"name":1,"us":[]}}
+{"axiom":{"name":1,"levelParams":[],"type":2,"isUnsafe":false}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":3,"all":[3]}}
+EOF
+
+check "from-export-spoofed-axiom-name-rejected" bash -lc '
+  set +e
+  lj=$("'"$LEAP"'" check --inadvisably-no-sandbox --from-export "'"$EXP/spoofed-quot-sound.ndjson"'" --json 2>/dev/null)
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] || { echo "expected exit 1, got $rc: $lj"; exit 1; }
+  python3 -c '\''
+import json, sys
+l = json.loads(sys.argv[1])
+assert l["judgement"] == "failure", l
+assert l["report"]["check_axioms"]["judgement"] == "failure", l
+'\'' "$lj"
+'
+
 # 12. Freshly built `unsafe instance : Prop` (#1375) must be accepted by `leap check`, while a
 #     `.oleap` theorem record carrying bit 8 (`unsafe`) planted inside `.lake` during Phase 2
 #     must be rejected in Phase 3 rather than silently skipped.
