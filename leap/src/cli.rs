@@ -6014,6 +6014,13 @@ impl Workspace {
         let from_oleans: usize = std::fs::read_to_string(run_out.join("status.jsonl"))
             .map_or(0, |text| text.lines().filter(|l| l.contains("\"olean\":true")).count());
         let refused = olean_refusals(&[run_out.with_extension("log")]);
+        if let Some(p) = exe_pipeline.take() {
+            if failed.is_empty() && link_exes {
+                p.finish();
+            } else {
+                p.cancel();
+            }
+        }
         // Publish this invocation's build directory and log to `.lake/leap/build` and `.lake/leap/build.log` under a
         // short lock so external inspection scripts see the latest completed build without interfering with concurrent runs.
         if let Err(err) = self.publish_build_output(&run_out, &mut run_out_guard, &mut run_log_guard) {
@@ -6038,9 +6045,6 @@ impl Workspace {
             }
         }
         if failed.is_empty() && link_exes {
-            if let Some(p) = exe_pipeline.take() {
-                p.finish();
-            }
             for target in &plan.targets {
                 if let Some(exe) = &target.exe {
                     if let Some(programs) = &programs {
@@ -6483,6 +6487,11 @@ impl Workspace {
                     let p = crate::artifact::path(&base_artifacts, h);
                     if p.is_file() {
                         pipe.seed_artifact(m, *h, p);
+                    } else {
+                        let u = crate::artifact::path(&user_store_dir, h);
+                        if u.is_file() {
+                            pipe.seed_artifact(m, *h, u);
+                        }
                     }
                 }
                 for &(m, entry) in &exact_hits {
