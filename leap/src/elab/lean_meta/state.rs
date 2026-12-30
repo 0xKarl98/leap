@@ -168,9 +168,10 @@ pub struct Version<P> {
     /// persistent hash maps of `obj` are empty; `is_empty` additionally requires both counters to be 0.
     maps_empty: bool,
     is_empty: bool,
-    /// Whether the engine had state at `point` that `obj` doesn't have and an earlier version's point may lack: variables and
-    /// assignments that no context told Lean of, which the engine's own terms can mention. A context built from `obj` needs
-    /// this point to go back to, also when nothing holds `obj` any more.
+    /// Whether an earlier version can't stand for this one. The engine may have state at `point` that `obj` doesn't have and
+    /// the earlier point lacks: variables and assignments that no context told Lean of, which the engine's own terms can
+    /// mention. Or `obj` doesn't extend the earlier context. A context built from `obj` then needs this version to go back
+    /// to, also when nothing holds `obj` any more.
     native: bool,
 }
 
@@ -3525,7 +3526,9 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
     let clamped =
         rt.host.sync.versions[..floor].iter().any(|v| v.obj.as_ref().is_some_and(|o| o.borrow().addr() == addr))
         || rt.host.sync.held.contains_key(&addr);
-    let (i, independent, added, removed) = match base_of(rt, mc, top, floor, watermark)? {
+    let base = base_of(rt, mc, top, floor, watermark)?;
+    let extends = matches!(base, Base::Extend(..));
+    let (i, independent, added, removed) = match base {
         Base::Extend(i, added) => (i, false, added, Removed::default()),
         Base::Independent(added) => (0, true, added, Removed::default()),
         Base::Reconcile(i, added, removed) => (i, false, added, removed),
@@ -3543,8 +3546,9 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
         with_postponed(rt, |rt| restore_version(rt, i));
     }
     let scan_open = !independent && pending_writes(rt, &rt.host.sync.versions[i]);
-    // What the engine did by itself since the base stays in its state, and Lean's context doesn't have it.
-    let native = independent || {
+    // What the engine did by itself since the base stays in its state, and Lean's context doesn't have it. And what is built from
+    // a context that took entries of the base back doesn't extend the base.
+    let native = !extends || {
         let (el, sync) = rt.host.elab_and_sync();
         !sync.versions[i].point.as_ref().is_some_and(|p| el.m.at_point(p))
     } || !rt.host.hs.renames().same(&rt.host.sync.versions[i].renamed);

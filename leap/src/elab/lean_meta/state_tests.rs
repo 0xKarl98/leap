@@ -885,6 +885,59 @@ fn contexts_built_from_a_released_one_keep_native_state() {
     }).unwrap().join().unwrap();
 }
 
+/// A context that takes an assignment back, let go of by Lean code: what was built from it doesn't extend the earlier contexts,
+/// and isn't taken for an extension of an unrelated one that Lean code still holds (#1600).
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn contexts_built_from_a_released_one_without_an_assignment_keep_to_their_branch() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let other = elab.m.st.pi(crate::name::Name::ANON, crate::expr::BI::Default, prop, prop);
+        let root = elab.m.new_mvar(ty, MKind::Natural);
+        let hidden = elab.m.new_mvar(ty, MKind::Natural);
+        let (E::MVar(id), E::MVar(hidden)) = (elab.m.st.get(root), elab.m.st.get(hidden)) else { unreachable!() };
+        elab.m.assign(id, prop);
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let entry = initial(rt, &[root]).unwrap();
+            let decl = declaration(entry.borrow()).to_owned();
+            let name = mvar_name(&mut rt.host, id);
+            let value = super::super::boundary::lean_expr(&mut rt.host, other);
+
+            // A branch of its own, in which the engine assigns the hidden variable, and which Lean code keeps.
+            let reassigned = assign_expr(entry.clone(), name.borrow(), value.clone());
+            sync(rt, reassigned.borrow()).unwrap();
+            rt.elab().m.assign(hidden, prop);
+            let unrelated = hand_over(rt, reassigned, &[]).unwrap();
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+
+            let empty = rt.host.sync.f.empty_mctx();
+            let mut erased = entry.clone().into_mut();
+            erased.set_e_assignment(empty.borrow().e_assignment().to_owned());
+            let erased = erased.into_obj();
+            sync(rt, erased.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(id), None);
+            let first = extended(rt, erased.borrow(), &decl, "first", 0);
+            let assigned = assign_expr(erased.clone(), name.borrow(), value);
+            let second = extended(rt, assigned.borrow(), &decl, "second", 1);
+            drop((erased, assigned));
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!((rt.elab().m.assignment(id), rt.elab().m.assignment(hidden)), (Some(other), None));
+            drop((entry, unrelated, first, second, decl, name));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
+}
+
 /// A newer context Lean holds comes back with the engine's state after Lean restored an earlier one, also the
 /// assignments of metavariables only the engine has, and back and forth.
 #[test]
