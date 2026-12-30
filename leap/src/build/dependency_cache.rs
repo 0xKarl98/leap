@@ -1244,12 +1244,6 @@ pub(crate) struct DerivedFiles {
     pub snapshot: Option<Vec<PathBuf>>,
 }
 
-/// Whether `cache` has the kernel image of the dependency set `set`'s own.
-pub(crate) fn has_image(cache: &Path, set: &Hash) -> bool {
-    let name = super::cache::KernelImageKeys::dependencies().key(set);
-    super::cache::snapshot_complete(&super::cache::cache_root(cache).join(&name), &name)
-}
-
 /// [`DerivedFiles`] of the set `set` in the user's cache `cache`.
 pub(crate) fn derived_files(cache: &Path, set: &Hash) -> Result<DerivedFiles, String> {
     let snapshots = cache.join("snapshots");

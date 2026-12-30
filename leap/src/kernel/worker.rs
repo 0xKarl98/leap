@@ -6779,7 +6779,7 @@ fn completed_sections(sections: BootstrapSections, from: usize) -> BootstrapSect
 }
 
 /// Whether the bytes of the section `at` are in its file.
-pub(crate) fn in_file(at: &SectionAt) -> bool {
+fn in_file(at: &SectionAt) -> bool {
     std::fs::metadata(&at.path).is_ok_and(|m| at.offset.checked_add(at.len).is_some_and(|end| end <= m.len()))
 }
 

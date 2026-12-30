@@ -532,8 +532,8 @@ grep -q "kernel of its own" "$work/gap-own-editor.log" || { cat "$work/gap-own-e
 gap_editor gap-own-editor-again User.lean "User.lean: Few.own : Dep.val = 41"
 leap build User > "$work/gap-own.log" 2>&1 || { cat "$work/gap-own.log" >&2; fail "gap: the build with a module of the workspace's own failed"; }
 gap gap-own
-# A project of as many modules as an image of these needs gets the image of its dependencies' own set, once, apart from the builds, which are over
-# another set's until then; it downloads nothing for it.
+# A project of as many modules as an image of these needs builds over another set's image, too: it downloads nothing, and writes no image of
+# its dependencies.
 settle
 mkdir Own
 printf '\nlean_lib Own\n' >> lakefile.lean
@@ -548,7 +548,7 @@ for i in 1 2 3; do
   settle
   gap "gap-large$i"
 done
-[ "$(images)" = $((n + 1)) ] || { cat "$work/gap-large"?.log .lake/leap/ready.log >&2; fail "gap: $(images) images after the builds of a project of many modules, not $((n + 1))"; }
+[ "$(images)" = "$n" ] || { cat "$work/gap-large"?.log >&2; fail "gap: $(images) images after the builds of a project of many modules, not $n"; }
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
