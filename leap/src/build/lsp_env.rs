@@ -3950,7 +3950,7 @@ theorem lazy : True := by
         let mut sess = open_session(&dir, &text(1, 0));
         let mut before: Option<Vec<String>> = None;
         for version in 1..6 {
-            // The last two passes elaborate all theorems again, now that the Lean code they run is loaded.
+            // The last two passes elaborate `slow` and `late` again, now that the Lean code they run is loaded.
             let text = if version < 4 { text(1, version as u32) } else { text(version as u32, 3) };
             let (mut shown, mut made) = (Diags::new(), std::collections::BTreeSet::new());
             let outcome = sess.elaborate(
