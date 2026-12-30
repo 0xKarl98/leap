@@ -3922,7 +3922,14 @@ impl<'a> Zygote<'a> {
             .count();
         self.find_unneeded(&needed_repack);
         let warm_zygote = !ahead && remaining_source > 1 && !self.is_remaining_chain();
-        if ahead { for k in 0..n { needed_elab[k] |= may_be_needed[k]; } }
+        // What only a module that waits may need. One that the kernel would have to check again is left until something does.
+        let mut only_ahead = vec![false; n];
+        if ahead {
+            for k in 0..n {
+                only_ahead[k] = may_be_needed[k] && !needed_elab[k] && !needed_repack[k];
+                needed_elab[k] |= may_be_needed[k];
+            }
+        }
         let installed_before = self.installed_count;
         let mut installed_elab = false;
         let mut installed_kernel = false;
@@ -3989,6 +3996,7 @@ impl<'a> Zygote<'a> {
                 && self.baseline_overrides[k].is_none()
                 && !self.baseline_consistent[k]
                 && self.cx.e.m.kernel.is_some();
+            if likely_repack && only_ahead[k] { continue; }
             if likely_repack {
                 if repack_slots == 0 {
                     deferred_repack = true;
