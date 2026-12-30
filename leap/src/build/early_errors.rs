@@ -75,7 +75,7 @@ impl Seen {
     }
 }
 
-fn shown(module: &str, error: &str) -> String { format!("{module}, whose build goes on: {error}") }
+fn shown(module: &str, error: &str) -> String { format!("{module} (not finished): {error}") }
 
 fn records(dir: &Path) -> Vec<Record> {
     let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -99,11 +99,11 @@ mod tests {
         assert_eq!(seen.late(&dir, start), Vec::<String>::new());
         errors.found(vec![error(1)]);
         assert_eq!(seen.late(&dir, start), Vec::<String>::new());
-        assert_eq!(seen.untold(&dir), ["A, whose build goes on: 1:0: error: wrong"]);
+        assert_eq!(seen.untold(&dir), ["A (not finished): 1:0: error: wrong"]);
         errors.found(vec![error(1), error(2)]);
-        assert_eq!(seen.late(&dir, start + LATE), ["A, whose build goes on: 1:0: error: wrong"]);
-        assert_eq!(seen.untold(&dir), ["A, whose build goes on: 2:0: error: wrong"]);
-        assert_eq!(seen.late(&dir, start + 2 * LATE), ["A, whose build goes on: 2:0: error: wrong"]);
+        assert_eq!(seen.late(&dir, start + LATE), ["A (not finished): 1:0: error: wrong"]);
+        assert_eq!(seen.untold(&dir), ["A (not finished): 2:0: error: wrong"]);
+        assert_eq!(seen.late(&dir, start + 2 * LATE), ["A (not finished): 2:0: error: wrong"]);
         assert_eq!(seen.late(&dir, start + 3 * LATE), Vec::<String>::new());
         errors.found((1..9).map(error).collect());
         assert!(!errors.wants());

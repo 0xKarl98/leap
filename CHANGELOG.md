@@ -16,6 +16,7 @@
 - Several quick edits no longer leave false errors in the editor, such as a definition further up that is suddenly unknown, or hide the error of the line just edited (#1494).
 - `leap export` needs less than half the memory and is twice as fast: an export of all of ArkLib takes 6.2 GB and 1:25 minutes instead of 14.4 GB and 2:54 (#1429).
 - Typing near the end of a long file no longer waits for work on the whole file. In a Strata file of 9,800 lines, an edit soon after another one took about 0.3 s and now takes 0.04 s (#1123).
+- An error is shown while a slow command further down still runs. The editor shows it as soon as its own command is done, where it could wait for the next one's end. When a module's build goes on for more than 5 s after an error, `leap build` prints it before the module is done. An interrupted build prints the errors it had found (#1561).
 - `leap setup-file` works right after a change that a file's imports don't see, such as one of a private definition. Before, it ended with "missing built artifact for import" in projects that use Lean's module system (#1422).
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).

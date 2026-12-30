@@ -3835,7 +3835,7 @@ mod tests {
         let text = |top: u32| {
             let mut t = format!("import Init\ndef top : Nat := {top}\n");
             for i in 0..8 {
-                t += &format!("def wrong{i} (unused{i} : Nat) : Nat := \"a\"\ntheorem open{i} (n : Nat) : n + top = top + n := by\n  skip\n");
+                t += &format!("def wrong{i} : Nat := \"a\"\ntheorem open{i} (n : Nat) : n + top = top + n := by\n  skip\ndef linted{i} (unused{i} : Nat) : Nat := top\n");
             }
             t
         };
@@ -3859,7 +3859,7 @@ mod tests {
             once.dedup();
             assert_eq!(once.len(), shown.len(), "a message came twice: {shown:?}");
             assert_eq!(shown.iter().filter(|d| d.2 == Some(1)).count(), 16, "{shown:?}");
-            assert_eq!(shown.iter().filter(|d| d.3.contains("unused")).count(), 8, "{shown:?}");
+            assert_eq!(shown.iter().filter(|d| d.3.contains("unused")).count(), 8, "a linter's warning is missing: {shown:?}");
         }
         println!("{MARKER}ok");
         let _ = std::fs::remove_dir_all(&dir);

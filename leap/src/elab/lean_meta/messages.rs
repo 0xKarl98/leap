@@ -564,10 +564,9 @@ pub(super) fn current_snapshot_tasks<C: Core>(rt: &mut Rt<MetaHost<C>>) -> Runti
 
 /// The unreported messages of `task`, a `SnapshotTask SnapshotTree`, and of the tasks below it, as far as these are done.
 fn finished_messages(task: Ref<'_>, found: &mut Vec<Obj<LeanMsg>>) {
-    let task = task.field(3);
-    if !task.task_state().converted { return; }
-    let tree = task.task_result_owned().expect("a finished task's result");
-    let (snapshot, children) = (tree.borrow().field(0), tree.borrow().field(1));
+    // One that failed says so when it is reported.
+    let Ok(Some(tree)) = lean_rt::tasks::try_result(task.field(3)) else { return };
+    let (snapshot, children) = (tree.field(0), tree.field(1));
     let log: Ref<'_, lean::MessageLog> = snapshot.field(1).field(0).downcast().expect("a snapshot's messages");
     let Ok(_) = super::state::pa_map_ref(log.unreported(), &mut |m| -> Result<_, std::convert::Infallible> { found.push(m.to_owned()); Ok(m.to_owned()) });
     for child in children.as_array().expect("a snapshot's children").iter() { finished_messages(child, found); }
