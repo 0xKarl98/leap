@@ -5832,7 +5832,7 @@ impl Workspace {
                 && plan.dependencies_unordered().len() >= 32 && crate::build::deps::DependencySet::is_complete(&packed.dir)
                 && !has_snapshot(&packed.dir)
             {
-                self.warm_dependency_set(plan, &warm_natives, &verified_natives, &packed.dir);
+                self.warm_dependency_set(plan, &warm_natives, &verified_natives, &packed.dir, false);
             }
             full.map(|p| p.dir).unwrap_or(base_path)
         } else {
@@ -5967,13 +5967,15 @@ impl Workspace {
     }
 
     /// Populate the shared startup snapshot, parser caches, IR directory, and region pack for a newly
-    /// packed external dependency set so the very first incremental edit after `setup` hits warm caches.
+    /// packed external dependency set so the very first incremental edit after `setup` hits warm caches; with `exact_image`
+    /// the set's own kernel image too, when another one serves it.
     fn warm_dependency_set(
         &self,
         plan: &Plan,
         native_files: &[crate::build::plan::NativeFile],
         verified_natives: &rustc_hash::FxHashSet<(String, String)>,
         dep_dir: &Path,
+        exact_image: bool,
     ) {
         let _dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
         let (dep_roots, dep_natives) = {
@@ -6072,6 +6074,7 @@ impl Workspace {
             .arg(dep_dir)
             .arg(&build_out)
             .arg("--startup-only")
+            .args(exact_image.then_some("--exact-image"))
             .arg("Leap.StartupSeed")
             .stdin(Stdio::null())
             .stdout(log_file)
@@ -8182,7 +8185,7 @@ impl Workspace {
     fn make_ready(&self, plan: &Plan, dir: &Path, cfg: BuildCfg) {
         log_progress(cfg, "Preparing the dependencies for the first file...");
         let (native_files, verified) = self.available_natives(plan);
-        self.warm_dependency_set(plan, &native_files, &verified, dir);
+        self.warm_dependency_set(plan, &native_files, &verified, dir, false);
     }
 
     /// The release server's keys of the workspace's dependency packages that the root's manifest pins by git
@@ -9378,9 +9381,9 @@ impl Workspace {
         let mut with = "";
         if top && !plan.dependencies().is_empty() {
             let (rows, verified) = self.available_natives(&plan);
-            let set = self.dependency_set(&plan, &plan.native_fingerprints(&rows, &verified), cfg.no_olean, true)
+            let packed = self.dependency_set(&plan, &plan.native_fingerprints(&rows, &verified), cfg.no_olean, true)
                 .unwrap_or_else(|| fail("the user's cache lacks the workspace's dependency set: build the workspace (`leap build`) first"));
-            let set = load_set(&set.dir);
+            let set = load_set(&packed.dir);
             // The set's roots: the dependency modules the workspace's own import, each the package's, whose closure the set
             // is, which a consumer plans itself.
             let dependencies: std::collections::HashSet<&str> = plan.dependencies().into_iter().map(|m| m.name.as_str()).collect();
@@ -9395,7 +9398,13 @@ impl Workspace {
             if !closure.iter().map(|m| m.name.as_str()).eq(set.modules[set.toolchain_len()..].iter().map(|m| m.header.module.as_str())) {
                 fail("the workspace's dependency set is not the closure of the dependency modules its modules import");
             }
-            let derived = crate::build::dependency_cache::derived_files(&root, &set.key()).unwrap_or_else(|e| fail(&e));
+            let derived_files = || crate::build::dependency_cache::derived_files(&root, &set.key()).unwrap_or_else(|e| fail(&e));
+            let mut derived = derived_files();
+            if derived.image.is_none() {
+                // The workspace's builds replay a few modules over another set's image.
+                self.warm_dependency_set(&plan, &rows, &verified, &packed.dir, true);
+                derived = derived_files();
+            }
             let mut pack_of = |root: &Path, files: &[PathBuf]| {
                 let (id, pack) = crate::build::dependency_cache::write_pack(root, files, out, threads).unwrap_or_else(|e| fail(&e));
                 bytes += std::fs::metadata(&pack).map_or(0, |m| m.len());
