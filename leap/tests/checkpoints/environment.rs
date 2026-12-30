@@ -11,7 +11,7 @@ fn coercion_unfolding_tags_reach_lean_importers() {
 #[test]
 fn a_recursions_argument_position_reaches_lean_code() {
     check_project(&[
-        ("AeneasMeta", include_str!("../fixtures/rec_arg_pos.lean")),
+        ("Aeneas.Command", include_str!("../fixtures/rec_arg_pos.lean")),
         ("Aeneas", include_str!("../fixtures/rec_arg_pos_importer.lean")),
     ]);
 }

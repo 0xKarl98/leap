@@ -1,0 +1,1 @@
+- Errors in the bodies of `elab`, `macro`, `macro_rules` and `elab_rules` commands are stock Lean's: the full message at its place. Before, leap could say only `elaboration: Application type mismatch` at the start of the command, or add an error such as `the value has metavariables left` (#1460).
