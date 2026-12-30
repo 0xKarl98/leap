@@ -46,6 +46,11 @@ class Changelog(unittest.TestCase):
         self.commit({})
         return (self.root / "CHANGELOG.md").read_text()
 
+    def release_as(self, tag: str, commit: str) -> str:
+        changelog.section(self.root, {tag: commit})
+        self.commit({})
+        return (self.root / "CHANGELOG.md").read_text()
+
     def left(self) -> list[str]:
         return sorted(p.name for p in (self.root / "changelog.d").glob("*"))
 
@@ -88,10 +93,62 @@ class Changelog(unittest.TestCase):
             self.git("merge", "-q", "-m", "x", "release" if line == "main" else "main")
             self.assertEqual((self.left(), (self.root / "CHANGELOG.md").read_text()), (left, text))
 
+    def test_a_file_of_other_words_after_the_cut_stays(self) -> None:
+        cut = self.commit({"changelog.d/x.md": "- Fix.\n"})
+        self.commit({"changelog.d/x.md": "- Later fix.\n"})
+        self.assertIn("0.19\n\n- Fix.\n\n##", self.release(v4_37=cut))
+        self.assertEqual((self.root / "changelog.d/x.md").read_text(), "- Later fix.\n")
+
+    def test_a_file_that_changes_after_the_cut_or_differs_between_the_lines(self) -> None:
+        first = self.commit({"changelog.d/x.md": "- One.\n- Two.\n  - More.\n", "changelog.d/y.md": "- Y.\n"})
+        old = self.branch("lean-4.36", "main", {"changelog.d/x.md": "- One.\n- Of the old line.\n"})
+        self.git("checkout", "-q", "main")
+        self.commit({"changelog.d/x.md": "- Before it.\n- One.\n- Two.\n  - More.\n- Added after the cut.\n  - Its detail.\n"})
+        text = self.release(v4_37=first, v4_36=old)
+        self.assertIn("4.36-0.19\n\n- One.\n- **4.37 only**: Two.\n  - More.\n- **4.36 only**: Of the old line.\n- Y.\n\n## 4.37-0.18", text)
+        self.assertEqual((self.left(), (self.root / "changelog.d/x.md").read_text()), (["x.md"], "- Before it.\n- Added after the cut.\n  - Its detail.\n"))
+        # Every entry is in the changelog or still in its file.
+        self.assertIn("## 4.37-0.20\n\n- Before it.\n- Added after the cut.\n  - Its detail.\n\n## 4.37-0.19", self.release_as("4.37-0.20", self.git("rev-parse", "HEAD")))
+        self.assertEqual(self.left(), [])
+
     def test_entries_of_the_changelog_itself(self) -> None:
         cut = self.commit({"CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- First.\n- Second.\n  - More.\n"), "changelog.d/x.md": "- X.\n"})
         self.commit({"CHANGELOG.md": START.replace("Unreleased\n", "Unreleased\n\n- First.\n- After the cut.\n- Second.\n  - More.\n")})
         self.assertIn("## Unreleased\n\n- After the cut.\n\n## 4.37-0.19\n\n- First.\n- Second.\n  - More.\n- X.\n\n## 4.37-0.18", self.release(v4_37=cut))
+
+    def test_the_section_is_the_arguments_alone(self) -> None:
+        def under(entries: str) -> str:
+            return START.replace("Unreleased\n", f"Unreleased\n\n{entries}")
+        cut = self.commit({"CHANGELOG.md": under("- First.\n- Second.\n"), "changelog.d/x.md": "- X.\n"})
+        old = self.branch("lean-4.36", "main", {"CHANGELOG.md": under("- Second.\n- First.\n- Old.\n- Of the old line.\n  - More.\n"), "changelog.d/x.md": "- X, there.\n"})
+        made = "## 4.37-0.19, 4.36-0.19\n\n- First.\n- Second.\n- **4.37 only**: X.\n- **4.36 only**: X, there.\n\n## 4.37-0.18"
+        # Here too: more, in another order, and one that reads like a released one, which stays.
+        self.branch("next", "main", {"CHANGELOG.md": under("- X.\n- Second.\n- For the next.\n- First.\n- First.\n")})
+        for line, left in (("lean-4.36", "- Old.\n- Of the old line.\n  - More.\n"), ("next", "- X.\n- For the next.\n- First.\n"), ("main", "")):
+            self.git("checkout", "-q", line)
+            notes = changelog.section(self.root, {"4.37-0.19": cut, "4.36-0.19": old})
+            self.commit({})
+            text = (self.root / "CHANGELOG.md").read_text()
+            self.assertIn(made, text, line)
+            self.assertEqual(text.split("## Unreleased\n\n")[1].split("## ")[0].strip(), left.strip(), line)
+            # `- Old.` is in an earlier section.
+            self.assertEqual(notes, [] if line == "lean-4.36" else ["4.36-0.19's CHANGELOG.md has this under Unreleased, and this one nowhere: - Of the old line.\n  - More."])
+
+    def test_the_files_here_are_looked_at_before_anything_is_written(self) -> None:
+        cut = self.commit({"changelog.d/a.md": "- A.\n", "changelog.d/x.md": "- X.\n"})
+        x, before = self.root / "changelog.d/x.md", (self.root / "CHANGELOG.md").read_text()
+        x.unlink()
+        for make in (x.mkdir, lambda: x.symlink_to("a.md"), lambda: x.write_text("X.\n")):
+            make()
+            with self.assertRaisesRegex(changelog.Refused, "x.md: not a"):
+                changelog.section(self.root, {"4.37-0.19": cut})
+            self.assertEqual(((self.root / "CHANGELOG.md").read_text(), (self.root / "changelog.d/a.md").read_text()), (before, "- A.\n"))
+            x.rmdir() if x.is_dir() and not x.is_symlink() else x.unlink()
+        # Another file in its place that nobody has committed keeps what is its own.
+        self.git("rm", "-q", "--cached", "changelog.d/x.md")
+        x.write_text("- Something else.\n")
+        changelog.section(self.root, {"4.37-0.19": cut})
+        self.assertEqual((self.left(), x.read_text()), (["x.md"], "- Something else.\n"))
 
     def test_what_is_refused(self) -> None:
         def refused(why: str, **commits: str) -> None:
@@ -106,6 +163,9 @@ class Changelog(unittest.TestCase):
             refused(why, v4_37=self.commit({"changelog.d/x.md": text}))
         self.release(v4_37=self.commit({"changelog.d/x.md": "- Fast.\n"}))
         refused("has a section 4.37-0.19 already", v4_37=self.commit({"changelog.d/y.md": "- Again.\n"}))
+        good = self.commit({"changelog.d/y.md": "- Again.\n"})
+        (self.root / "changelog.d/y.md").write_text("Again.\n")
+        refused("y.md: not an entry", v4_38=good)
         refused("not a file of entries", v4_38=self.commit({"changelog.d/z.txt": "- Fast.\n"}))
 
     def test_the_repository_s_files(self) -> None:

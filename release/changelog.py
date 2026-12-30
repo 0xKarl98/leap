@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """changelog.py TAG=COMMIT...: makes the CHANGELOG section of a leap version, whose release for each Lean version is TAG, built from COMMIT.
 
-Between releases, each change has its entries in a file of its own, `changelog.d/TOPIC.md` (CONTRIBUTING.md). This joins the files that the
-COMMITs have, in the order of their names, into one section of this checkout's CHANGELOG.md, below "Unreleased", and deletes them here. An
-entry of which only some COMMITs have the file starts with `**4.37 only**`, for the Lean version of its TAG, unless it says so itself. A file
-that no COMMIT has is of a later change and stays for the next release.
+Between releases, each change has its entries in a file of its own, `changelog.d/TOPIC.md` (CONTRIBUTING.md). This joins the entries that the
+COMMITs have there, in the order of the files' names, into one section of this checkout's CHANGELOG.md, below "Unreleased", and takes them
+out of the files here, of which the empty ones go. An entry that only some COMMITs have starts with `**4.37 only**`, for the Lean version of
+its TAG, unless it says so itself. An entry that no COMMIT has is of a later change and stays for the next release.
 
-Entries that stand under "Unreleased" in CHANGELOG.md itself come first in the section when a COMMIT has them there too. The others stay.
+Entries can also stand under "Unreleased" in CHANGELOG.md itself. Those of the first COMMIT come first in the section, and go from there here.
+Those that only another COMMIT has are named on stderr, to be added by hand if the release is to tell of them: they can be of that branch
+alone, or the older words of one that an earlier section has.
 
-With the same arguments every branch gets the same section, so that merging one into the other has nothing to decide."""
+The section depends on the arguments alone. So every branch gets the same one, and merging one into the other has nothing to decide."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -64,6 +66,15 @@ def unreleased(text: str) -> tuple[str, list[str], str]:
     return before, entries("CHANGELOG.md", inside) if inside.strip() else [], after
 
 
+def without(those: list[str], taken: list[str]) -> list[str]:
+    """`those` without the entries `taken`, each of which takes one away."""
+    left = list(those)
+    for entry in taken:
+        if entry in left:
+            left.remove(entry)
+    return left
+
+
 def only(entry: str, tags: list[str]) -> str:
     """`entry` as one of the releases `tags` alone."""
     if re.match(r"- \*\*[0-9.]+ only\*\*", entry):
@@ -72,27 +83,41 @@ def only(entry: str, tags: list[str]) -> str:
     return f"- **{versions} only**: {entry[2:]}"
 
 
-def section(root: Path, releases: dict[str, str]) -> None:
-    """Make the section of `releases`, each tag's commit."""
+def section(root: Path, releases: dict[str, str]) -> list[str]:
+    """Make the section of `releases`, each tag's commit. Returns what is to be looked at by hand."""
     path = root / "CHANGELOG.md"
     before, here, after = unreleased(path.read_text())
     for tag in releases:
         if re.search(rf"^## (?:[^\n]*, )?{re.escape(tag)}(?:,|$)", after, re.M):
             raise Refused(f"CHANGELOG.md has a section {tag} already")
-    listed = {tag: unreleased(git(root, "show", f"{commit}:CHANGELOG.md"))[1] for tag, commit in releases.items()}
-    released = [entry for entry in here if any(entry in there for there in listed.values())]
-    had = {tag: files(root, commit) for tag, commit in releases.items()}
+    listed = [unreleased(git(root, "show", f"{commit}:CHANGELOG.md"))[1] for commit in releases.values()]
+    later = without(here, listed[0])
+    released = list(listed[0])
+    had = {tag: {name: entries(name, text) for name, text in files(root, commit).items()} for tag, commit in releases.items()}
+    left: dict[Path, list[str]] = {}
     for name in sorted(set().union(*had.values())):
-        tags = [tag for tag in releases if name in had[tag]]
-        made = entries(name, had[tags[0]][name])
-        released += made if len(tags) == len(releases) else [only(entry, tags) for entry in made]
+        # Each entry once, as the first release that has it orders them.
+        made = list(dict.fromkeys(entry for tag in releases for entry in had[tag].get(name, [])))
+        for entry in made:
+            tags = [tag for tag in releases if entry in had[tag].get(name, [])]
+            released.append(entry if len(tags) == len(releases) else only(entry, tags))
+        file = root / name
+        if file.is_symlink() or file.exists() and not file.is_file():
+            raise Refused(f"{name}: not a file here")
+        if file.exists():
+            left[file] = without(entries(name, file.read_text()), made)
     if not released:
         raise Refused("no entry")
-    later = [entry for entry in here if entry not in released]
     text = "".join(f"{part}\n\n" for part in ["\n".join(later), f"## {', '.join(releases)}", "\n".join(released)] if part)
     path.write_text(f"{before}\n{text}{after}".rstrip("\n") + "\n")
-    for name in set().union(*had.values()):
-        (root / name).unlink(missing_ok=True)
+    for file, kept in left.items():
+        if kept:
+            file.write_text("\n".join(kept) + "\n")
+        else:
+            file.unlink()
+    known = path.read_text()
+    return [f"{tag}'s CHANGELOG.md has this under Unreleased, and this one nowhere: {entry}"
+            for tag, there in list(zip(releases, listed))[1:] for entry in without(there, listed[0]) if f"\n{entry}\n" not in known]
 
 
 def main(args: list[str]) -> int:
@@ -101,7 +126,8 @@ def main(args: list[str]) -> int:
         print("usage: changelog.py TAG=COMMIT..., such as 4.37-0.19=main 4.36-0.19=lean-4.36", file=sys.stderr)
         return 2
     try:
-        section(ROOT, releases)
+        for note in section(ROOT, releases):
+            print(f"changelog.py: {note}", file=sys.stderr)
     except Refused as why:
         print(f"changelog.py: {why}", file=sys.stderr)
         return 1
