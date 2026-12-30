@@ -2837,3 +2837,10 @@ unsafe instance instUsesUnsafe : P := u
     }
     assert!(thm_count >= 1, "expected at least one theorem record (instSafe) in Pkg .oleap");
 }
+
+/// The proof of nested goals is instantiated once, also when many of its assignments are shorter in the engine than in
+/// the caller's context.
+#[test]
+fn instantiating_nested_goals_takes_time_linear_in_their_number() {
+    check_project(&[("Aeneas", include_str!("../fixtures/instantiate_nested_goals.lean"))]);
+}

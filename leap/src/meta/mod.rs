@@ -3992,6 +3992,12 @@ impl Meta {
     pub fn reassign_pub(&mut self, m: u32, v: Expr) {
         self.reassign_with_wb(m, v, false, false);
     }
+    /// Replace an assignment by an equivalent one from Lean code or a snapshot, which pass 1 may not have normalized:
+    /// the results it remembers with delayed assignments rely on normalized pending goals.
+    pub fn reassign_given(&mut self, m: u32, v: Expr) {
+        self.imv_memo.forget_nested();
+        self.reassign_pub(m, v);
+    }
     /// Whether any expression metavariable has an active `Undo::Reassign` entry on the trail.
     pub fn has_reassigned_mvars(&self) -> bool {
         !self.reassigned_m.is_empty()
@@ -5142,8 +5148,10 @@ impl Meta {
             SnapEntry::Reassign(m, v, wb, cf) => {
                 if *wb {
                     self.reassign_delayed_wb(*m, *v);
+                } else if *cf {
+                    self.reassign_compressed(*m, *v);
                 } else {
-                    self.reassign_with_wb(*m, *v, false, *cf);
+                    self.reassign_given(*m, *v);
                 }
             }
             SnapEntry::Redeclare(m, d) => self.redeclare_mvar_decl(*m, (**d).clone()),
