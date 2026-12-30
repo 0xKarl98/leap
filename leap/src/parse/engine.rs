@@ -2045,6 +2045,8 @@ pub struct St {
     pub drop: usize,
     pub lhs_prec: u32,
     pub pos: u32,
+    /// The furthest position a parser ended at, also one of an alternative that was given up.
+    pub reached: u32,
     pub err: Option<Error>,
     tk_cache: TokenCache,
     cache: FxHashMap<(u32, Name), Vec<CacheEntry>>,
@@ -2055,7 +2057,7 @@ pub struct St {
 
 impl St {
     pub fn new(src_len: usize, pos: u32) -> St {
-        St { stack: Vec::new(), drop: 0, lhs_prec: 0, pos, err: None, tk_cache: TokenCache { start: src_len as u32 + 1, stop: 0, token: Stx::Missing }, cache: FxHashMap::default(), recovered: Vec::new() }
+        St { stack: Vec::new(), drop: 0, lhs_prec: 0, pos, reached: pos, err: None, tk_cache: TokenCache { start: src_len as u32 + 1, stop: 0, token: Stx::Missing }, cache: FxHashMap::default(), recovered: Vec::new() }
     }
     pub fn size(&self) -> usize {
         self.stack.len() - self.drop
@@ -2228,6 +2230,12 @@ impl<'a> Engine<'a> {
     }
 
     pub fn run(&mut self, id: Pid, c: &Ctx, s: &mut St) {
+        self.run_parser(id, c, s);
+        s.reached = s.reached.max(s.pos);
+    }
+
+    #[inline(always)]
+    fn run_parser(&mut self, id: Pid, c: &Ctx, s: &mut St) {
         let g = self.g;
         match g.lookup(id, self.mapped) {
             PView::Hole(n) => panic!("parser {n:?} run while it is being defined"),

@@ -153,6 +153,8 @@ struct CommandSnapshot {
     raw_end: usize,
     /// Byte offset where the command's last token ended (`stx.tail_pos()`), or `raw_end` for post-header.
     token_end: usize,
+    /// How the command was parsed; none for the header, which every edit parses again.
+    parsed: Option<crate::parse::module::Parsed>,
     elab: CommandElabSnapshot,
     linters: FrontendLinterCheckpoint,
     kernel: Option<crate::kernel::worker::KernelCommandCheckpoint>,
@@ -1515,6 +1517,7 @@ impl LspSession {
         let snap0 = CommandSnapshot {
             terminal: false,
             raw_end: header_end,
+            parsed: None,
             token_end: header_end,
             elab: cx.e.save_command_snapshot(),
             linters: lean_meta::save_frontend_linters(&mut cx.e),
@@ -1655,6 +1658,39 @@ impl LspSession {
         Ok((keep, resubmitted))
     }
 
+    /// The commands that an edit whose first change is at `diff_pos` leaves as they are: up to the first number, those whose
+    /// own text, trailing whitespace included, ends before it. Up to the second, also what the parser read behind them does.
+    fn commands_before(&self, diff_pos: usize) -> (usize, usize) {
+        // Nothing goes on after a command that ends the file.
+        let own = self.snapshots[1..].iter().take_while(|s| !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos);
+        let own: Vec<_> = own.map(|s| s.parsed.as_ref().is_some_and(|p| p.looked_to <= diff_pos)).collect();
+        (own.len(), own.iter().take_while(|&&sure| sure).count())
+    }
+
+    /// The first command after `sure`, up to `keep`, that the edited text has otherwise: a word after a command can go on
+    /// with it (`dsimp o`, completed to `dsimp only`). The session is at `keep`, where a command that changed the parser
+    /// since can't be parsed again, so that it counts as changed.
+    fn first_parsed_anew(&mut self, sure: usize, keep: usize) -> Option<usize> {
+        let mut anew = None;
+        for i in sure + 1..=keep {
+            let (before, end, snap) = (&self.snapshots[i - 1], &self.snapshots[keep], &self.snapshots[i]);
+            let parsed = snap.parsed.expect("a command's parse");
+            let same_parser = before.parser_entries_len == end.parser_entries_len
+                && before.registered_parser_decls_len == end.registered_parser_decls_len && before.fe_saved.same(&end.fe_saved);
+            let mut src = Src::new(&mut self.cx.e, None);
+            let again = if same_parser { self.fe.parses_again(&mut self.cx.ps, &mut src, before.file_mark, &parsed) } else { None };
+            let Some(again) = again else {
+                anew = Some(i);
+                break;
+            };
+            self.snapshots[i].parsed = Some(again);
+        }
+        self.fe.file.rewind(self.snapshots[keep].file_mark);
+        self.fe.file.errors.clear();
+        self.fe.file.unsupported.clear();
+        anew
+    }
+
     /// End a pass that a newer edit has cancelled, at the snapshot `keep`: nothing the pass did after it is left.
     fn cancelled(
         &mut self, keep: usize, new_text: &str,
@@ -1762,20 +1798,11 @@ impl LspSession {
                 snap.cached_semantic_tokens = None;
                 0
             } else {
-                // Keep all commands whose trailing whitespace ended strictly before `diff_pos`
-                // (so appending comments/whitespace right at `raw_end` reparses that command's
-                // trailing trivia cleanly instead of seeing raw comment text at `has_leading`).
-                let mut keep = 0usize;
-                for i in 1..self.snapshots.len() {
-                    let s = &self.snapshots[i];
-                    // Nothing goes on after a command that ends the file.
-                    if !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
-                        keep = i;
-                    } else {
-                        break;
-                    }
-                }
-                match self.rollback_to(keep, new_text, false) {
+                let (keep, sure) = self.commands_before(diff_pos);
+                match self.rollback_to(keep, new_text, false).and_then(|(keep, n)| match self.first_parsed_anew(sure, keep) {
+                    None => Ok((keep, n)),
+                    Some(anew) => self.rollback_to(anew - 1, new_text, false).map(|(keep, more)| (keep, n + more)),
+                }) {
                     Ok((actual_keep, n)) => {
                         kernel_resubmitted = n;
                         actual_keep
@@ -2276,6 +2303,7 @@ impl LspSession {
                 self.fe.next_command(&mut self.cx.ps, &mut src)
             };
             let cmd_raw_end = self.fe.file.pos as usize;
+            let cmd_parsed = self.fe.file.parsed(&stx);
             let cmd_token_end = stx
                 .tail_info()
                 .and_then(crate::parse::stx::Info::end)
@@ -2710,6 +2738,7 @@ impl LspSession {
             let snap = CommandSnapshot {
                 terminal,
                 raw_end: cmd_raw_end,
+                parsed: Some(cmd_parsed),
                 token_end: cmd_token_end,
                 elab: self.cx.e.save_command_snapshot(),
                 linters: lean_meta::save_frontend_linters(&mut self.cx.e),
@@ -2997,15 +3026,8 @@ impl LspSession {
         if diff_pos <= self.header_end {
             return Ok(lean_meta::encode_semantic_tokens_envelope(&[], Some(false)));
         }
-        let mut keep = 0usize;
-        for i in 1..self.snapshots.len() {
-            let s = &self.snapshots[i];
-            if s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
-                keep = i;
-            } else {
-                break;
-            }
-        }
+        // Of the later ones, the edited text may have other commands.
+        let (_, keep) = self.commands_before(diff_pos);
         let data = self.collect_semantic_tokens_up_to(pre_edit_file_map, keep + 1, 0, None)?;
         Ok(lean_meta::encode_semantic_tokens_envelope(&data, Some(false)))
     }
