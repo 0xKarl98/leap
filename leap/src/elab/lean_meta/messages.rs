@@ -1290,7 +1290,9 @@ pub(super) fn render_texts<C: Core>(rt: &mut Rt<MetaHost<C>>) {
         if let Some(at) = early.iter().position(|e| e.lean.as_ref().is_some_and(|e| e.message().same(lean.message()))) {
             let early = early.remove(at);
             m.text.set(early.text().to_owned()).expect("the message's text is unset");
-            m.interactive.clone_from(&early.interactive);
+            if let Some(interactive) = early.interactive.get() {
+                assert!(m.interactive.set(interactive.clone()).is_ok(), "the message is written once");
+            }
             continue;
         }
         let text = environment.with(rt, |rt| match &form {
