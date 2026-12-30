@@ -32,6 +32,7 @@
 - Functions and projections in the patterns of a `match` have info as in stock Lean: hovers and go to definition find them, and Mathlib's linters see them (#1243).
 - Proofs in which a tactic tries many steps that fail, as `linarith` does over a type without some of the instances it looks for, are faster: leap no longer builds the whole state of the proof again for every error message that nobody reads (#1273).
 - The first hover in a file is faster: in a file with a `module` header that imports Mathlib, 0.02 s instead of 0.24 s, and right after `leap cache get` 0.1 s instead of 26 s. Before, the first hover or "go to definition" there, and in some files without the header, read the documentation or positions of every module that the file imports, and downloaded what was missing for it.
+- Under a memory limit, as in a container, on CI or in a systemd slice, `leap build` estimates better how many lanes fit. Before, it counted file cache that the system can take back as used memory, and could build one module at a time to the end (#1500).
 
 ## 4.37-0.19, 4.36-0.19
 
