@@ -76,6 +76,7 @@ pub fn run(set_dir: &std::path::Path, waiting: &std::path::Path, modules: &[Stri
 pub fn unknown(module: &str, set_dir: &std::path::Path) -> String { format!("unknown module '{module}': not built in {}", set_dir.display()) }
 
 /// Why there is no export.
+#[derive(Debug)]
 pub enum Failure {
     /// The set lacks a module that is asked for.
     Unknown(String),
