@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""limited.py SECONDS CMD...: runs CMD and exits as it does. When CMD isn't done after SECONDS, stderr gets what each process it started is
-doing, all of them are ended, and the exit status is 124: the threads with their states and stacks, what they wait for, and how much the
-processes compute and read from the disk meanwhile. Linux only.
+"""limited.py SECONDS REPORT CMD...: runs CMD, whose output goes where this script's goes, and exits as it does. When CMD isn't done after
+SECONDS, all processes it started are ended, the exit status is 124, and the file REPORT, which only this makes, says what each of them
+was doing: the threads with their states and stacks, what they wait for, and how much the processes compute and read from the disk
+meanwhile. Linux only.
 
-It needs no debugger. A thread's stack is read from the process's memory, which a process may do with those it started: the words of the
-stack that follow a call instruction, by their functions' names. A few can be left over from calls that have returned."""
+It needs no debugger. A thread's stack is read from the process's memory, which a process may do with those below it: the words of the
+stack that follow a call instruction, by their functions' names. A few can be left over from calls that have returned. The report has
+what can be read: a process that isn't dumpable, for one, shows no files and no stacks. It is limited in time and size, and whatever
+goes wrong with it, the processes are ended and the exit status is 124."""
 import bisect
 import ctypes
 import os
@@ -14,12 +17,15 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
 PROC = Path('/proc')
-MARK = f'LEAP_LIMITED={os.getpid()}-{time.time_ns()}'
-FRAMES = 45  # of a thread
+REPORTING, NAMING, ENDING = 60, 25, 20  # seconds: for the report, in it for the functions' names, and to end the processes
+SIZE = 400_000  # characters of the report
+FRAMES = 30  # of a thread
 STACK = 1 << 18  # bytes of a stack that are looked at
 X86 = platform.machine() == 'x86_64'
 # The calls that say what a thread waits for, by whether the first argument is a file.
@@ -41,17 +47,20 @@ def link(path):
         return '?'
 
 
-def processes():
-    """Those that CMD started, itself included: they have the mark in their environment."""
-    found = []
+def below(pid):
+    """The processes below `pid`, by process number. An orphan is below this one, which takes it on (`PR_SET_CHILD_SUBREAPER`)."""
+    children = {}
     for p in PROC.iterdir():
-        if p.name.isdigit() and p.name != str(os.getpid()):
-            try:
-                if MARK.encode() in (p / 'environ').read_bytes().split(b'\0'):
-                    found.append(p)
-            except OSError:
-                pass
-    return sorted(found, key=lambda p: int(p.name))
+        if p.name.isdigit():
+            stat = text(p / 'stat').rpartition(')')[2].split()
+            if len(stat) > 1:
+                children.setdefault(int(stat[1]), []).append(int(p.name))
+    found, todo = [], [pid]
+    while todo:
+        new = children.pop(todo.pop(), [])
+        found += new
+        todo += new
+    return [PROC / str(pid) for pid in sorted(found)]
 
 
 def usage(p):
@@ -68,22 +77,35 @@ class Symbols:
 
     def __init__(self):
         self.files = {}
+        self.until = time.monotonic() + NAMING
+
+    def table(self, file):
+        for more in ([], ['-D']):
+            # A file, not a pipe: what a stopped `nm` leaves behind could hold a pipe open.
+            with tempfile.TemporaryFile() as out:
+                nm = subprocess.Popen(['nm', '-C', *more, '--defined-only', file], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)
+                try:
+                    nm.wait(max(self.until - time.monotonic(), 0))
+                except subprocess.TimeoutExpired:
+                    nm.kill()
+                    nm.wait()
+                    return []
+                out.seek(0)
+                rows = sorted((int(a, 16), n) for a, n in re.findall(r'^([0-9a-f]+) [tTwWiu] (.*)$', out.read().decode(errors='replace'), re.M))
+            if rows:
+                return rows
+        return []
 
     def name(self, file, at):
         if file not in self.files:
-            rows = []
-            for args in (['nm', '-C', '--defined-only', file], ['nm', '-C', '-D', '--defined-only', file]):
-                try:
-                    out = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120).stdout.decode(errors='replace')
-                except (OSError, subprocess.TimeoutExpired):
-                    out = ''
-                rows = sorted((int(a, 16), n) for a, kind, n in re.findall(r'^([0-9a-f]+) ([tTwWiu]) (.*)$', out, re.M))
-                if rows:
-                    break
+            try:
+                rows = self.table(file)
+            except OSError:
+                rows = []
             self.files[file] = ([a for a, _ in rows], [n for _, n in rows])
         starts, names = self.files[file]
         i = bisect.bisect_right(starts, at) - 1
-        return names[i] if i >= 0 else hex(at)
+        return names[i][:150] if i >= 0 else hex(at)
 
 
 def follows_call(code):
@@ -136,86 +158,147 @@ class Memory:
         return frames
 
 
-def thread(p, t, memory, symbols):
-    """The lines about thread `t` of process `p`."""
+def waits_for(p, t, memory):
+    """What thread `t` of process `p` does, as far as that can be read."""
     call = text(t / 'syscall').split()
-    state = text(t / 'stat').rpartition(')')[2].split()[:1]
-    what = ' '.join(call[:1]) or 'gone'
+    state = ''.join(text(t / 'stat').rpartition(')')[2].split()[:1]) or 'ended'
+    what = call[0] if call else 'its call is not readable'
     if len(call) == 9:
         nr, args = int(call[0]), [int(a, 16) for a in call[1:7]]
         name, has_file = CALLS.get(nr, (f'call {nr}', False))
         what = name + (f" of {args[0]}: {link(p / 'fd' / str(args[0]))}" if has_file else '')
         if name in ('poll', 'ppoll') and memory:
-            fds = struct.unpack(f'<{min(args[1], 16) * 2}i', memory.read(args[0], min(args[1], 16) * 8) or bytes(min(args[1], 16) * 8))[::2]
+            polled = memory.read(args[0], min(args[1], 16) * 8)
+            fds = struct.unpack(f'<{len(polled) // 4}i', polled[:len(polled) // 4 * 4])[::2]
             what += ' of ' + ', '.join(f"{fd}: {link(p / 'fd' / str(fd))}" for fd in fds)
-        elif name in ('futex', 'wait4', 'waitid'):
-            what += f' {hex(args[0])}' if name == 'futex' else f' {ctypes.c_int(args[0]).value}'
-    lines = [f"  thread {t.name} {text(t / 'comm').strip()}: {'/'.join(state)}, {what}, in the kernel at {text(t / 'wchan') or '-'}"]
-    if memory and len(call) in (3, 9):
-        lines += [f'      {frame}' for frame in memory.stack(int(call[-2], 16), int(call[-1], 16), symbols)]
-    return lines
+        elif name == 'futex':
+            what += f' {hex(args[0])}'
+        elif name in ('wait4', 'waitid'):
+            what += f' {ctypes.c_int(args[0]).value}'
+    return f"  thread {t.name} {text(t / 'comm').strip()}: {state}, {what}, in the kernel at {text(t / 'wchan') or '-'}"
 
 
-def report(seconds, out):
-    print(f'not done after {seconds:g} s', file=out)
-    for name in ('loadavg', 'pressure/cpu', 'pressure/io', 'pressure/memory'):
-        print(f"{name}: {' | '.join(text(PROC / name).splitlines())}", file=out)
-    print(' '.join(re.findall(r'^(?:MemAvailable|Dirty|Writeback):.*', text(PROC / 'meminfo'), re.M)), file=out)
-    before = {p: usage(p) for p in processes()}
-    time.sleep(2)
-    symbols = Symbols()
-    for p in processes():
-        now, was = usage(p), before.get(p)
-        if not now:
-            continue
-        parent = text(p / 'stat').rpartition(')')[2].split()[1]
-        print(f"\nprocess {p.name}, child of {parent}: {text(p / 'cmdline').replace(chr(0), ' ')[:300]}", file=out)
-        print(f'  {now[0]:.2f} s computed, {now[1]} page faults from the disk, {now[2] >> 20} MB read' +
-              (f'; in the last 2 s {now[0] - was[0]:.2f} s, {now[1] - was[1]}, {(now[2] - was[2]) >> 10} KB' if was else ''), file=out)
-        for fd in sorted((p / 'fd').iterdir() if os.access(p / 'fd', os.R_OK) else [], key=lambda fd: int(fd.name)):
-            locks = re.findall(r'^lock:\s*(.*)$', text(p / 'fdinfo' / fd.name), re.M)
-            if locks or link(fd).startswith(('pipe:', 'socket:')):
-                print(f"  file {fd.name}: {link(fd)}{''.join(' LOCK ' + lock for lock in locks)}", file=out)
+class Report:
+    """The file at `path`, of at most `SIZE` characters."""
+
+    def __init__(self, path):
+        self.file = open(path, 'w', errors='replace')
+        self.left = SIZE
+
+    def say(self, line):
+        if self.left <= 0:
+            return
+        line = line[:1000] + '\n'
+        self.left -= len(line)
+        self.file.write(line if self.left > 0 else '(the report is cut off here)\n')
+        self.file.flush()
+
+    def part(self, of, *args):
+        """Say each line of `of(*args)`; a process that ends meanwhile, or anything else, ends this part alone."""
         try:
-            memory = Memory(p)
-        except OSError as e:
-            memory = None
-            print(f'  no stacks: {e}', file=out)
-        for t in sorted((p / 'task').iterdir(), key=lambda t: int(t.name)):
-            print('\n'.join(thread(p, t, memory, symbols)), file=out)
-    waiting = [line for line in text(PROC / 'locks').splitlines() if '->' in line]
-    print('\nwaiting for locks:', *(waiting or ['nobody']), sep='\n  ', file=out)
+            for line in of(*args):
+                self.say(line)
+        except Exception as e:
+            self.say(f'  (nothing more here: {type(e).__name__}: {e})')
+
+
+def machine():
+    for name in ('loadavg', 'pressure/cpu', 'pressure/io', 'pressure/memory'):
+        yield f"{name}: {' | '.join(text(PROC / name).splitlines())}"
+    yield ' '.join(re.findall(r'^(?:MemAvailable|Dirty|Writeback):.*', text(PROC / 'meminfo'), re.M))
+
+
+def process(p, was):
+    parent = (text(p / 'stat').rpartition(')')[2].split() + ['?', '?'])[1]
+    yield f"\nprocess {p.name}, child of {parent}: {text(p / 'cmdline').replace(chr(0), ' ')[:300] or text(p / 'comm').strip()}"
+    if now := usage(p):
+        yield (f'  {now[0]:.2f} s computed, {now[1]} page faults from the disk, {now[2] >> 20} MB read' +
+               (f'; in the last 2 s {now[0] - was[0]:.2f} s, {now[1] - was[1]}, {(now[2] - was[2]) >> 10} KB' if was else ''))
+    try:
+        memory = Memory(p)
+    except OSError as e:
+        memory = None
+        yield f'  no stacks: {e}'
+    for t in sorted((p / 'task').iterdir(), key=lambda t: int(t.name)):
+        yield waits_for(p, t, memory)
+    for fd in sorted((p / 'fd').iterdir(), key=lambda fd: int(fd.name)):
+        locks = re.findall(r'^lock:\s*(.*)$', text(p / 'fdinfo' / fd.name), re.M)
+        if locks or link(fd).startswith(('pipe:', 'socket:')):
+            yield f"  file {fd.name}: {link(fd)}{''.join(' LOCK ' + lock for lock in locks)}"
+
+
+def stacks(p, symbols):
+    memory = Memory(p)
+    yield f'\nstacks of process {p.name}'
+    for t in sorted((p / 'task').iterdir(), key=lambda t: int(t.name)):
+        call = text(t / 'syscall').split()
+        if len(call) in (3, 9):
+            yield f"  thread {t.name} {text(t / 'comm').strip()}"
+            for frame in memory.stack(int(call[-2], 16), int(call[-1], 16), symbols):
+                yield f'      {frame}'
+
+
+def lock_waiters():
+    yield '\nwaiting for locks:'
+    yield from [f'  {line}' for line in text(PROC / 'locks').splitlines() if '->' in line] or ['  nobody']
+
+
+def report(path, seconds):
+    out = Report(path)
+    out.say(f'not done after {seconds:g} s')
+    out.part(machine)
+    before = {}
+    for p in below(os.getpid()):
+        try:
+            before[p] = usage(p)
+        except Exception:  # its part below says so, if it still fails then
+            pass
+    time.sleep(2)
+    found = below(os.getpid())
+    for p in found:
+        out.part(process, p, before.get(p))
+    out.part(lock_waiters)
+    symbols = Symbols()
+    for p in found:
+        out.part(stacks, p, symbols)
+
+
+def end_all():
+    """End what is below this process. Only its own children are ended, which keep their numbers until they are waited for here; then theirs
+    are its children."""
+    until = time.monotonic() + ENDING
+    while time.monotonic() < until:
+        for p in below(os.getpid()):
+            if text(p / 'stat').rpartition(')')[2].split()[1:2] == [str(os.getpid())]:
+                os.kill(int(p.name), signal.SIGKILL)
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        time.sleep(0.02)
 
 
 def main():
-    seconds, command = float(sys.argv[1]), sys.argv[2:]
-    # A process whose parent has ended becomes this one's child, so that its memory can be read too.
-    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-    name, _, value = MARK.partition('=')
-    child = subprocess.Popen(command, env={**os.environ, name: value})
+    seconds, path, command = float(sys.argv[1]), sys.argv[2], sys.argv[3:]
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), 'prctl(PR_SET_CHILD_SUBREAPER)')
+    child = subprocess.Popen(command)
     try:
         code = child.wait(seconds)
         sys.exit(code if code >= 0 else 128 - code)
     except subprocess.TimeoutExpired:
         pass
     try:
-        report(seconds, sys.stderr)
+        # In a thread, as the kernel can hold a reader of a process that is stuck.
+        reporter = threading.Thread(target=report, args=(path, seconds), daemon=True)
+        reporter.start()
+        reporter.join(REPORTING)
     finally:
-        sys.stderr.flush()
-        while left := processes():
-            for p in left:
-                try:
-                    os.kill(int(p.name), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            # The ended ones that nobody waits for go.
-            try:
-                while os.waitpid(-1, os.WNOHANG)[0]:
-                    pass
-            except ChildProcessError:
-                break
-            time.sleep(0.05)
-    sys.exit(124)
+        try:
+            end_all()
+        finally:
+            os._exit(124)
 
 
 if __name__ == '__main__':
