@@ -1,0 +1,1 @@
+- An `.oleap` file names its direct imports and one hash over everything below them, instead of listing every module it is built over. Mathlib's files take about 0.9 GB less on top of that, Clean's 34 MB, CompPoly's 65 MB.
