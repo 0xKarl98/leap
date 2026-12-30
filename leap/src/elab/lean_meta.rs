@@ -999,6 +999,7 @@ impl<C: Core> Host for MetaHost<C> {
                 if found || found_addr != 0 {
                     env::note_code_runs(rt, id, found_addr);
                 }
+                if ir.erase().tag() == 1 { env::note_extern_resolved(rt, id); }
                 if (id as usize) < rt.fns.imported_len() {
                     env::note_build_decl_resolved(rt, id);
                 }
@@ -3240,6 +3241,10 @@ enum RuntimeInitialization<C: Core> {
     Replay(lean_rt::interp::SharedImports<MetaHost<C>>, ReplayImports, Option<std::sync::Arc<[bool]>>),
 }
 
+/// The seed of `IO.rand`'s generator where Lean code is elaborated, so that a file's commands that draw random examples do so again in
+/// its next build. A program starts with a new one ([`env::seed_program`]).
+const BUILD_RAND_SEED: u64 = 0x329B_046D_D63F_A811;
+
 impl<C: Core> Meta<C> {
     fn load() -> Option<Box<Meta<C>>> {
         let path = runtime_search_path()?;
@@ -3600,6 +3605,7 @@ impl<C: Core> Meta<C> {
                 let out = lean_rt::calls::init_runtime(&mut rt, initialized_modules.borrow(), lean_rt::typed::Erased)
                     .unwrap_or_else(|t| panic!("meta layer: Leap.initRuntime: {}", t.0));
                 io_value(&mut rt, out, "the import runtime").unwrap_or_else(|t| panic!("meta layer: {}", t.0));
+                env::set_rand_seed(&mut rt, BUILD_RAND_SEED).unwrap_or_else(|t| panic!("meta layer: IO.setRandSeed: {}", t.0));
             }
         }
         log_meta("resolve_and_inits");
