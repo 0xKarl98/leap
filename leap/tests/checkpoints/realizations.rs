@@ -1901,3 +1901,18 @@ run_meta do
 fn restored_states_forget_reused_realizations() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/reused_realizations_after_restore.lean"))]);
 }
+
+/// A Lean task that pauses goes on with the elaborator it works for, not with the one of a scope open by then, such as a
+/// command's linters, and one that is logged goes on before its declaration's terms go.
+#[test]
+fn tasks_go_on_in_the_scope_they_work_for() {
+    let project = fixture(&[
+        ("Aeneas", include_str!("../fixtures/tasks_in_scopes_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/tasks_in_scopes.lean")),
+    ]);
+    for width in ["0", "2"] {
+        let out = project.0.join(width);
+        let stderr = run_build(&project, &out, "AeneasMeta", &[("LEAP_TEST_PROOF_WORKERS", width.into())]);
+        assert_eq!(statuses(&out, &stderr), ["Aeneas", "AeneasMeta"], "{width}: {stderr}");
+    }
+}

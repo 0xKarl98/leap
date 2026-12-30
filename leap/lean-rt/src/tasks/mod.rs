@@ -1625,4 +1625,97 @@ mod tests {
         assert_eq!(rt.trap_frames(), "prim_wait < waiter_outer");
         assert!(rt.trapped_frames.is_empty());
     }
+
+    /// A host with scopes that lend out the state of the ones around them, as the meta layer's realizations do.
+    struct Scoped {
+        /// The scope that is open.
+        open: usize,
+        /// The running task's.
+        running: usize,
+    }
+    impl Host for Scoped {
+        fn can_hold_local_handles(&self) -> bool { false }
+        fn ext_tag(_: &mut Rt<Self>, _: Ref<'_>) -> R<usize> { unreachable!() }
+        fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { unreachable!() }
+        fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { unreachable!() }
+        fn switch_task(rt: &mut Rt<Self>, out: &mut HostState, into: &mut HostState, _finished: bool, _stack_top: Option<usize>) {
+            out.0 = Some(Box::new(rt.host.running));
+            rt.host.running = into.0.take().map_or(rt.host.open, |scope| *scope.downcast().unwrap());
+            assert_eq!(rt.host.running, rt.host.open, "a task runs in a scope that is not its own");
+        }
+        fn task_place(rt: &Rt<Self>, state: &HostState) -> Place {
+            match &state.0 {
+                Some(scope) if scope.downcast_ref() == Some(&rt.host.open) => Place::Here,
+                Some(_) => Place::Elsewhere,
+                None => Place::Anywhere,
+            }
+        }
+    }
+    impl Scoped {
+        fn enter(rt: &mut Rt<Self>, scope: usize) {
+            rt.host.open = scope;
+            rt.host.running = scope;
+        }
+    }
+
+    /// Start a task of the open scope that waits for a promise and then gives `value`: the promise and the task.
+    fn waiting_task(rt: &mut Rt<Scoped>, value: usize) -> (Obj<Promise>, Obj) {
+        let promise = new_promise(rt);
+        let source = promise.borrow().task().to_owned();
+        let task = pending_task(rt, Obj::scalar(0));
+        let handle = task.clone();
+        spawn(rt, task.clone(), HostState::default(), move |rt| {
+            task_value(rt, source)?;
+            complete(rt, handle.borrow(), Obj::scalar(value))
+        });
+        (promise, task)
+    }
+
+    /// A task that could go on while a scope inside of its own is open does so when that has ended.
+    #[test]
+    fn a_task_waits_for_the_end_of_a_scope_inside_of_its_own() {
+        let mut rt = Rt::new(Scoped { open: 0, running: 0 });
+        let (promise, outer) = waiting_task(&mut rt, 5);
+        Scoped::enter(&mut rt, 1);
+        let (own_promise, own) = waiting_task(&mut rt, 7);
+        resolve(&mut rt, promise.borrow(), Obj::scalar(0)).unwrap();
+        resolve(&mut rt, own_promise.borrow(), Obj::scalar(0)).unwrap();
+        run_until(&mut rt, || false).unwrap();
+        assert!(outer.borrow().task_result().is_none());
+        assert_eq!(own.borrow().task_result().unwrap().unbox(), 7);
+        finish_scope(&mut rt);
+        assert!(outer.borrow().task_result().is_none());
+        Scoped::enter(&mut rt, 0);
+        assert_eq!(task_value(&mut rt, outer).unwrap().borrow().unbox(), 5);
+    }
+
+    /// Waiting inside a scope for a task of the one around it can't end, and says why.
+    #[test]
+    fn waiting_in_a_scope_for_a_task_around_it_fails() {
+        let mut rt = Rt::new(Scoped { open: 0, running: 0 });
+        let (promise, outer) = waiting_task(&mut rt, 5);
+        Scoped::enter(&mut rt, 1);
+        resolve(&mut rt, promise.borrow(), Obj::scalar(0)).unwrap();
+        let error = task_value(&mut rt, outer.clone()).err().expect("the task can't go on");
+        assert!(error.0.contains("goes on only after them"), "{}", error.0);
+        finish_scope(&mut rt);
+        Scoped::enter(&mut rt, 0);
+        assert_eq!(task_value(&mut rt, outer).unwrap().borrow().unbox(), 5);
+    }
+
+    /// The end of a scope finishes the scope's tasks, and fails the ones that nothing can make go on.
+    #[test]
+    fn a_scope_ends_with_its_tasks() {
+        let mut rt = Rt::new(Scoped { open: 0, running: 0 });
+        Scoped::enter(&mut rt, 1);
+        let (promise, finishes) = waiting_task(&mut rt, 7);
+        let (never, waits) = waiting_task(&mut rt, 5);
+        resolve(&mut rt, promise.borrow(), Obj::scalar(0)).unwrap();
+        finish_scope(&mut rt);
+        Scoped::enter(&mut rt, 0);
+        assert_eq!(task_value(&mut rt, finishes).unwrap().borrow().unbox(), 7);
+        assert_eq!(task_value(&mut rt, waits).err().unwrap().0, "a task ends with the realization it was started in");
+        drop(never);
+        run_until(&mut rt, || false).unwrap();
+    }
 }
