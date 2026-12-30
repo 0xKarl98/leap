@@ -1527,6 +1527,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             let failed = ws.build_with_exes(&mut plan, &modules, cfg);
             maybe_hint_update(as_lake, opts.verbosity == Verbosity::Quiet, opts.offline);
             if !failed && !opts.offline && !opts.no_cache && !opts.olean_only { ws.complete_in_background(); }
+            if !failed && !opts.olean_only { ws.image_in_background(); }
             if failed { 1 } else { 0 }
         }
         "check" => {
@@ -1693,10 +1694,10 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
                     workspace_at(&workspace).cache_complete(cfg)
                 }
-                // What a build starts when it made a dependency set (`Workspace::ready_in_background`).
-                [sub, set] if sub == "ready" => {
+                // What a build starts for the ones after it (`Workspace::ready_in_background`, `Workspace::image_in_background`).
+                [sub, set, image @ ..] if sub == "ready" && (image.is_empty() || image == ["--image"]) => {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
-                    workspace_at(&workspace).cache_ready(Path::new(set), cfg)
+                    workspace_at(&workspace).cache_ready(Path::new(set), !image.is_empty(), cfg)
                 }
                 [sub] if sub == "build-baseline" => {
                     let cfg = BuildCfg::new(LogStream::Build, &opts);
@@ -4190,6 +4191,8 @@ struct Workspace {
     /// The modules that the command takes from the cache and never elaborates, each with the artifact that it was, and the first of them that the
     /// cache turned out not to have ([`Workspace::over_builds`]).
     only_cached: std::cell::RefCell<(std::collections::BTreeMap<String, crate::artifact::Hash>, Option<String>)>,
+    /// The dependency set that this command's build found made, by an earlier one, and how many modules of the root package's the build had.
+    built_over: std::cell::RefCell<Option<(PathBuf, usize)>>,
     /// What this build is needed for, and what is built already ([`Workspace::build_needs`]).
     needed: Needed,
     /// Scoped read-only Git query memoization across this command's plan, catalog, and `natives-check` lookups.
@@ -4265,7 +4268,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -4287,7 +4290,7 @@ impl Workspace {
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(work),
             headers: std::cell::Cell::new(headers),
-            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed,
+            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed,
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -5889,7 +5892,10 @@ impl Workspace {
                 self.keep(&dep_mods);
             }
             let (base_dir, packed_msgs): (PathBuf, Vec<(String, String)>) = match base {
-                Some(p) => (p.dir, p.messages),
+                Some(p) => {
+                    *self.built_over.borrow_mut() = Some((p.dir.clone(), plan.modules.iter().filter(|m| m.package == plan.root).count()));
+                    (p.dir, p.messages)
+                }
                 None => (toolchain.to_path_buf(), Vec::new()),
             };
             let own_failed = self.run(plan, native_files, &verified_natives, &mut native_keys, &base_dir, packed_msgs, &run_out, None, modules, cfg, &exact_set, slots, lean_file, dynlibs);
@@ -9171,12 +9177,43 @@ impl Workspace {
     /// build gives needs it, and a command that starts meanwhile waits for the parts it reads.
     fn ready_in_background(&self, set: &Path) { self.start_apart("ready", &["ready".as_ref(), set.as_os_str()]); }
 
-    /// `leap cache ready SET`, which a build starts ([`Workspace::ready_in_background`]): by one such process at a time; the exit status. It runs
-    /// no job of the project, whose default targets the build may not have been asked for.
-    fn cache_ready(&self, set: &Path, cfg: BuildCfg) -> i32 {
+    /// The dependency set's own kernel image, made apart from this build when it is over the set as an earlier build left it and the project has as
+    /// many modules as an image of these needs, which is only of builds over the set's own: another set's serves the builds until then. Not
+    /// while its modules' deferred parts are downloaded ([`Workspace::complete_in_background`]), and once for a set.
+    fn image_in_background(&self) {
+        let Some((set, own)) = self.built_over.borrow_mut().take() else { return };
+        if own < crate::build::MIN_WS_KERNEL_IMAGE_MODULES || self.completion_pending().exists() || crate::elab::lean_meta::cache_base_dir().is_some()
+            || has_image(&set) || std::fs::read(self.imaged()).is_ok_and(|s| s == set.as_os_str().as_encoded_bytes())
+        {
+            return;
+        }
+        self.start_apart("ready", &["ready".as_ref(), set.as_os_str(), "--image".as_ref()]);
+    }
+
+    /// The marker of the set that an image was last made of ([`Workspace::image_in_background`]).
+    fn imaged(&self) -> PathBuf { self.state.join("ready-image") }
+
+    /// `leap cache ready SET`, which a build starts ([`Workspace::ready_in_background`], or, with `image`, [`Workspace::image_in_background`], at
+    /// the lowest priority): by one such process at a time; the exit status. It runs no job of the project, whose default targets the build may
+    /// not have been asked for, and downloads nothing for an image.
+    fn cache_ready(&self, set: &Path, image: bool, cfg: BuildCfg) -> i32 {
         self.allow(ProjectWork::None);
+        if image {
+            let _ = leap_sys::uv::setpriority(0, 19);
+            leap_sys::process::set_env_var(crate::build::partial::NO_FETCH_VAR, "1");
+        }
         let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) else { return 1 };
-        if crate::build::deps::DependencySet::is_complete(set) && !has_snapshot(set) { self.make_ready(&self.plan(&[], cfg), set, cfg); }
+        if !crate::build::deps::DependencySet::is_complete(set) { return 0; }
+        if image {
+            // Each dependency has to be whole here: one that is not would be a cache failure, which evicts it.
+            if has_image(set) || !load_set(set).dependencies_are_whole() { return 0; }
+            if write_atomic(&self.imaged(), set.as_os_str().as_encoded_bytes()).is_err() { return 0; }
+            let plan = self.plan(&[], cfg);
+            let (native_files, verified) = self.available_natives(&plan);
+            self.warm_dependency_set(&plan, &native_files, &verified, set, true);
+        } else if !has_snapshot(set) {
+            self.make_ready(&self.plan(&[], cfg), set, cfg);
+        }
         0
     }
 
@@ -12989,6 +13026,11 @@ fn has_snapshot(dir: &Path) -> bool {
     crate::build::cache::snapshot_complete(&crate::build::cache::cache_root(&crate::elab::lean_meta::cache_dir()).join(&key), &key)
 }
 
+/// Whether the kernel image of the dependency set `dir`'s own is in the user's cache.
+fn has_image(dir: &Path) -> bool {
+    crate::build::has_dependency_image(crate::build::deps::SetView::Manifest(&load_manifest(dir)))
+}
+
 /// The line of a module in a dependency set's `modules.txt`.
 fn set_line(module: &str, hash: &crate::artifact::Hash) -> String { format!("{module} {}\n", crate::artifact::hex(hash)) }
 
@@ -15704,7 +15746,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -18533,7 +18575,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -21448,7 +21490,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {
@@ -22168,7 +22210,7 @@ package dep
             headers: Default::default(),
             own_set: Default::default(),
             sources: Default::default(),
-            may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
+            may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         // A needed build forks: the threads that the outer plan left running, here past the time a fork waits for them, end before.

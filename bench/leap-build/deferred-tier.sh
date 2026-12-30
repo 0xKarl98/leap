@@ -197,6 +197,8 @@ PY
 }
 # derived_recorded: a get recorded what a package's build derived as had (base's build derived nothing, which is recorded too).
 derived_recorded() { grep -qs '"set"' "$HOME"/.cache/leap/downloads/*/*.derived; }
+# images: how many kernel images of dependency sets the cache has.
+images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
 # no_cache_failure LOG: LOG reports no cache failure.
 no_cache_failure() {
   ! grep -q "error: the leap cache: \|is not complete here" "$1" || { cat "$1" >&2; fail "$1 reports a cache failure"; }
@@ -467,7 +469,6 @@ gap() {
   ! grep -q "building it from source\|Built \(Dep\|Base\)\b" "$work/$1.log" || { cat "$work/$1.log" >&2; fail "$1: a downloaded module was built"; }
   [ "$(partial)" = "$before" ] || { cat "$work/$1.log" >&2; fail "$1: $before artifacts partial before, $(partial) after"; }
 }
-images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
 n=$(images)
 leap build Root > "$work/gap.log" 2>&1 || { cat "$work/gap.log" >&2; fail "gap: the build with a coverage gap failed with the server down"; }
 gap gap
@@ -545,8 +546,8 @@ grep -q "kernel of its own" "$work/gap-own-editor.log" || { cat "$work/gap-own-e
 gap_editor gap-own-editor-again User.lean "User.lean: Many.own : Dep.val = 41"
 leap build User > "$work/gap-own.log" 2>&1 || { cat "$work/gap-own.log" >&2; fail "gap: the build with a module of the workspace's own failed"; }
 gap gap-own
-# A project of as many modules as an image of these needs builds over another set's image, too: it downloads nothing, and writes no image of
-# its dependencies.
+# A project of as many modules as an image of these needs builds over another set's image, too. The image of its dependencies' own is made
+# apart from the builds, but not while that would need a download (section 8a).
 settle
 mkdir Own
 printf '\nlean_lib Own\n' >> lakefile.lean
@@ -765,6 +766,33 @@ stop
 leap build --offline Proof > "$work/background-offline.log" 2>&1 || { cat "$work/background-offline.log" >&2; fail "background: the offline build reading a proof failed"; }
 no_cache_failure "$work/background-offline.log"
 ! grep -q "building it from source" "$work/background-offline.log" || { cat "$work/background-offline.log" >&2; fail "background: the offline build evicted an artifact"; }
+# 8a. A project of as many modules as an image of these needs, over a part of the package: once the downloaded artifacts are whole, a build over
+# the package's image leaves the image of the dependencies' own set to be made apart from it, once, with no request, though the set was made of
+# the prefixes; the builds after it, also those after an edit of the root file alone, are over that image.
+printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > "$work/producer-ws/Root.lean"
+consumer own-image
+cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+mkdir Own
+printf '\nlean_lib Own\n' >> lakefile.lean
+for i in $(seq 16); do
+  printf 'import Dep.Basic\n\ntheorem Own.val%s : Dep.val = 41 := rfl\n' "$i" > "Own/M$i.lean"
+  printf 'import Own.M%s\n' "$i"
+done > Own.lean
+n=$(images)
+leap build Own > "$work/own-image.log" 2>&1 || { cat "$work/own-image.log" >&2; fail "own-image: the first build failed"; }
+settle
+[ "$(partial)" = 0 ] || fail "own-image: $(partial) artifacts still partial after the background completion"
+[ "$(set_links_partial)" -gt 0 ] || fail "own-image: the dependency set links no prefix, which the image is to be made from"
+stop
+for i in 1 2 3; do
+  printf '\ntheorem Own.again%s : Dep.val = 41 := rfl\n' "$i" >> Own.lean
+  leap build Own > "$work/own-image$i.log" 2>&1 || { cat "$work/own-image$i.log" >&2; fail "own-image: build $i failed with the server down"; }
+  settle
+  no_cache_failure "$work/own-image$i.log"
+  ! grep -q "building it from source\|Built \(Dep\|Base\)\b" "$work/own-image$i.log" || { cat "$work/own-image$i.log" >&2; fail "own-image: build $i built a downloaded module"; }
+done
+[ "$(images)" = $((n + 1)) ] || { cat "$work/own-image"?.log .lake/leap/ready.log >&2; fail "own-image: $(images) images after the builds, not $((n + 1))"; }
+
 # 8b. A module of a dependency that the workspace did not import at the get: a package comes whole, so that a build that comes to import it
 # takes it from the cache, without the server and with a home that cannot be written.
 for how in down written; do

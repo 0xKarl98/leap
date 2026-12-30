@@ -9,6 +9,7 @@ pub(crate) mod cache;
 mod census;
 pub(crate) mod check;
 mod checkpoint;
+pub(crate) use checkpoint::MIN_WS_KERNEL_IMAGE_MODULES;
 mod closure_names;
 pub(crate) use checkpoint::{commit_root, of_root, Waits, DEFER_ROOTS};
 pub(crate) use checkpoint::{covers_workspace_hits, has_dependency_image};
@@ -142,8 +143,8 @@ pub struct Targets<'a> {
     /// `--startup-only`: the build runs its startup, as the build of the same modules does, so that the caches its
     /// startup reads exist, and ends where it would fork its lanes or build its first module.
     pub startup_only: bool,
-    /// `--exact-image`: the build makes the dependency set's own kernel image, which a pack of the set takes along, also when one of other
-    /// modules would serve it.
+    /// `--exact-image`: the build makes the dependency set's own kernel image, also when one of other modules would serve it: a pack of the set
+    /// takes it along, and images of a workspace's own modules are of builds over it.
     pub exact_image: bool,
     /// `--run-main ARG…`, the rest of the arguments: once the single module named builds, its `main` runs with the
     /// shell arguments ARG… as `lean --run` runs it, its output (standard output and error) in OUT/MODULE.run and its
