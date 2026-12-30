@@ -79,6 +79,12 @@ for system in (False, True):
         # What an importer doesn't see.
         for n in range(2): edit(low, f"\n\ntheorem hidden{n} : 2 = 2 := rfl\n"); build(at, *(("Top.Low",) if n else ())); expect(f"{kind}, after an edit that importers don't see ({n})", at)
         expect(f"{kind}, once more", at)
+        # A module whose name needs quotes, and one with quotes that it doesn't need.
+        (at / "Top/x-y.lean").write_text("module\npublic import Top.Low\npublic def quoted : Nat := one\n"); build(at, "+Top.«x-y»"); was = run(at, "export", "Top.«x-y»", "--", "quoted")
+        edit(low, "\n\ntheorem hiddenToo : 2 = 2 := rfl\n"); build(at, "Top.Low")
+        for module in ("Top.«x-y»", "«Top».«x-y»"):
+            got = run(at, "export", module, "--", "quoted")
+            if got != was or was[0] != 0: bad.append(f"{kind}, the export of {module}: {(got[0], got[1][:300], got[2])}, was {(was[0], was[1][:300], was[2])}")
         build(at); expect(f"{kind}, after another build", at)
         old = mid.read_text(); edit(mid, "public theorem changed : 1 = 1 := rfl\n"); expect(f"{kind}, a changed import that the set has", at)
         edit(low, "\ntheorem hidden2 : 2 = 2 := rfl\n"); build(at, "Top.Low"); refused(f"{kind}, a changed import that it has lost", at, "Top.Mid")

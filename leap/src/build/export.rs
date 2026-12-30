@@ -94,7 +94,7 @@ impl From<Failure> for String {
 /// The module that lean4export's argument `s` names, as a build names it.
 pub fn module_name(s: &str) -> Result<String, String> {
     let mut names = crate::name::Names::new();
-    Ok(decode_name_lit(&mut names, s)?.map_or_else(|| s.to_owned(), |name| names.display(name).to_string()))
+    Ok(decode_name_lit(&mut names, s)?.map_or_else(|| s.to_owned(), |name| names.module_text(name)))
 }
 
 /// [`run`] over stock's environment instead of an artifact set: `dir` holds the per-module binary export of a module's
@@ -778,6 +778,14 @@ mod tests {
     use super::*;
     use crate::env::{Env as KernelEnv, LazyExpr};
     use crate::expr::BI;
+
+    /// A module keeps the quotes that its name needs, and no others.
+    #[test]
+    fn modules_are_named_as_a_build_names_them() {
+        for (written, name) in [("Top.Low", "Top.Low"), ("Top.«x-y»", "Top.«x-y»"), ("«Top».«x-y»", "Top.«x-y»"), ("Top.«A.B»", "Top.«A.B»"), ("«Top».«Low»", "Top.Low")] {
+            assert_eq!(module_name(written).unwrap(), name, "{written}");
+        }
+    }
 
     /// Export `consts` (one module) for `targets`, without the header line.
     fn export(st: &Store, consts: &[&Const], targets: &[&str]) -> Vec<String> {
