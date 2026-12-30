@@ -13174,6 +13174,8 @@ pub fn bundle_programs_command(args: &[String]) -> i32 {
         copy_bundled_slots(&work_slots, &bundled_slots);
     }
     crate::build::startup_files::bundle(&base, &out, base_set.key(), &captures);
+    executable::llvm::bundle_base_world(&base, &base_set.key(), &out)
+        .unwrap_or_else(|e| fail(&format!("bundle-programs: {e}")));
     if let Some(mut guard) = cleanup { guard.disarm(); }
     0
 }
