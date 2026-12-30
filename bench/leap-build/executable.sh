@@ -30,6 +30,7 @@ unset LEAP_BUILD_CACHE LEAP_RUN_CACHE_DIR LEAP_LEAN_PATH LEAN_PATH LEAP_NATIVE
 
 stock=$ELAN_HOME/toolchains/$LEAN_ELAN
 [ -d "$stock" ] || { echo "executable: missing stock Lean toolchain $stock" >&2; exit 2; }
+stock=$(cd "$stock" && pwd -P)
 patch=${stock##*---v}
 lean_toolchain=$(cat "$repo/leap/lean-meta/lean-toolchain")
 arch=$(uname -m)

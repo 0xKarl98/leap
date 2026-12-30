@@ -3,7 +3,7 @@
 # used to build the kit against the exact runtime and set going into the release.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-stock=$1
+stock=$(cd "$1" && pwd -P)
 release=$2
 dest=$3
 stage=$(mktemp -d)
