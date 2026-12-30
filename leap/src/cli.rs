@@ -2060,21 +2060,25 @@ fn parse_lean_version(arg: &str) -> Result<String, String> {
     }
 }
 
-/// A line of `release/versions.txt`: a Lean version leap has releases for, its newest release, and its
-/// status (`active` for the latest release's Lean version, `maintenance` for the others).
+/// A line of `release/versions.txt`: a Lean version leap has releases for, its newest release, and whether it is the
+/// default, the latest release's Lean version. The file marks that one with `default` or `active`; the others have no
+/// mark or another word.
 #[derive(Debug, PartialEq, Eq)]
 struct SiteLine {
     lean: String,
     tag: String,
-    status: String,
+    default: bool,
 }
 
 fn parse_versions(text: &str) -> Result<Vec<SiteLine>, String> {
     let mut out = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
-            [lean, tag, status] if parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) => {
-                out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), status: status.to_owned() });
+            [lean, tag, ref mark @ ..]
+                if mark.len() <= 1 && parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) =>
+            {
+                let default = matches!(mark, ["default" | "active"]);
+                out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), default });
             }
             _ => return Err(format!("unexpected line in release/versions.txt: `{line}`")),
         }
@@ -2120,11 +2124,11 @@ fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The Lean versions leap has releases for, from `release/versions.txt`; the active one's tag is the latest release.
+/// The Lean versions leap has releases for, from `release/versions.txt`; the default one's tag is the latest release.
 fn fetch_versions(url: &str) -> Result<Vec<SiteLine>, String> {
     let lines = parse_versions(&fetch_site_file(url, "release/versions.txt")?)?;
-    if let Some(active) = lines.iter().find(|l| l.status == "active") {
-        write_latest_check(&active.tag);
+    if let Some(default) = lines.iter().find(|l| l.default) {
+        write_latest_check(&default.tag);
     }
     Ok(lines)
 }
@@ -2430,7 +2434,8 @@ fn run_toolchain(args: &[String], leading: &CliOptions) -> i32 {
                 Ok(site) => {
                     println!("Released at {url}:");
                     for line in &site {
-                        println!("  Lean {}: {} ({})", line.lean, line.tag, line.status);
+                        let mark = if line.default { " (default)" } else { "" };
+                        println!("  Lean {}: {}{mark}", line.lean, line.tag);
                     }
                     0
                 }
@@ -2530,7 +2535,7 @@ fn run_self_update(args: &[String], leading: &CliOptions) -> i32 {
             println!("Lean {lean}: leap {tag} (no releases are published for Lean {lean}).");
         }
     }
-    let targets = site.iter().filter(|l| l.status == "active" || newest_installed(&l.lean).is_some());
+    let targets = site.iter().filter(|l| l.default || newest_installed(&l.lean).is_some());
     let mut changed = false;
     let mut failed = false;
     let mut installed_tags = std::collections::HashSet::new();
@@ -2616,7 +2621,7 @@ fn maybe_hint_update(as_lake: bool, quiet: bool, offline: bool) {
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "tag=$({ [ -z \"$LEAP_GITHUB_TOKEN\" ] || printf 'Authorization: Bearer %s\\n' \"$LEAP_GITHUB_TOKEN\"; } | curl -fsSL --max-time 3 -H @- \"$1\" 2>/dev/null | awk '$3 == \"active\" {print $2}') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
+                "tag=$({ [ -z \"$LEAP_GITHUB_TOKEN\" ] || printf 'Authorization: Bearer %s\\n' \"$LEAP_GITHUB_TOKEN\"; } | curl -fsSL --max-time 3 -H @- \"$1\" 2>/dev/null | awk '$3 == \"default\" || $3 == \"active\" {print $2}') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
                 "sh",
             ])
             .arg(&url)
@@ -4995,7 +5000,10 @@ impl Workspace {
             log_progress(cfg, "Resolving workspace...");
             *announced_resolving = true;
         }
-        self.update_without_manifest(cfg)?;
+        // Without a manifest the resolver makes it and goes on to the plan. Lake's output of the update is shown as it comes: a clone can take
+        // minutes.
+        let mut updating = self.lake_update().begin(&mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
+        let shown = cfg.show_info() || cfg.is_raw_lean();
         let run_tag = leap_sys::fs::unique_name();
         // Under `--olean-only` or `--no-targets`, never prepare a native sysroot or trigger inline native builds in `LakeOptions meta`.
         let (natives_sysroot_arg, natives_search_opt, natives_out_opt) = if cfg.olean_only || is_no_targets {
@@ -5113,17 +5121,20 @@ impl Workspace {
             } else {
                 None
             };
-            args[0] = if source_lock.is_some() { "meta-sources" } else { "meta" }.into();
+            args[0] = if updating.is_some() { "meta-update" } else if source_lock.is_some() { "meta-sources" } else { "meta" }.into();
+            let updates = updating.is_some();
+            if updates && shown { clear_any_transient(); }
             let _root_guard = TempPath::new(root_out.clone());
             let _root_tmp_guard = TempPath::new(root_tmp);
             let mut root_handled = false;
             let mut fetch_error = None;
-            let (code, observed, output) = run_resolver_interactive(
+            let (code, observed, mut output) = run_resolver_interactive(
                 &resolver,
                 &args,
                 &leap,
                 &self.dir,
                 &run_env,
+                (updates && shown).then_some(cfg.stream),
                 |stdin| {
                     if source_lock.is_some() && !root_handled && root_out.is_file() {
                         root_handled = true;
@@ -5146,6 +5157,8 @@ impl Workspace {
                         return;
                     }
                     drop(source_lock.take());
+                    // What a target or library runs next can start `lake` in the workspace, which waits for the end of the update.
+                    drop(updating.take());
                     meta_handled = true;
                     let res = std::fs::read(&meta_out)
                         .map_err(|e| format!("{}: {e}", meta_out.display()))
@@ -5301,6 +5314,26 @@ impl Workspace {
             if let Some(e) = fetch_error { return Err(e.into_plan_error()); }
             let _ = std::fs::remove_file(&meta_out);
             if code == 0 { self.store_lake_configs(&githash); }
+            // What the update printed is no part of what the plan's errors are told by. It is shown already, or not shown at all.
+            let mut of_update = Vec::new();
+            if updates {
+                match memchr::memmem::find(&output, UPDATED) {
+                    Some(end) => of_update.extend(output.drain(..end + UPDATED.len())),
+                    None if code != 0 => return Err(PlanError::Update(output)),
+                    None => {}
+                }
+                if code == 0 && resolved.is_none() {
+                    let io = if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured };
+                    let (code, output) = self.lake_update().run("finish-update", &[], io).unwrap_or_else(|e| fail(&e));
+                    if code != 0 { return Err(PlanError::Update(if shown { Vec::new() } else { output })); }
+                    // Else the plan would begin with an update again.
+                    if !has_manifest(&self.dir) {
+                        return Err(PlanError::Update(b"error: the update left no lake-manifest.json: a post-update hook removed it\n".to_vec()));
+                    }
+                    drop(updating);
+                    return self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline);
+                }
+            }
             if code != 0 {
                 let text = String::from_utf8_lossy(&output);
                 if !inline_custom_targets_sent && text.contains("unknown target `") {
@@ -5320,7 +5353,8 @@ impl Workspace {
             // Lake logs configuration diagnostics before the build monitor.
             // Quiet mode still displays materialization warnings.
             if !again && !cfg.show_info() && !cfg.is_raw_lean() && cfg.out_level <= LogLevel::Warning {
-                let text = String::from_utf8_lossy(&output);
+                of_update.extend_from_slice(&output);
+                let text = String::from_utf8_lossy(&of_update);
                 for (name, dir) in &plan.git_checkouts {
                     let warning = format!("warning: {name}: repository has local changes:\n  {}", dir.display());
                     if text.contains(&warning) { log_warn(cfg, &warning); }
@@ -5532,6 +5566,7 @@ impl Workspace {
                 let ctx_bg = plan_cache::context_key(&resolver, &leap, &self.dir, &self.prefix);
                 if !pkg_configs.is_empty()
                     && output.is_empty()
+                    && !updates
                     && !self.lake_config_dir().join("has-messages").exists()
                     && plan_cache::can_cache(&catalog_obs)
                 {
@@ -8757,7 +8792,7 @@ impl Workspace {
         let update = self.lake_update();
         let _lock = update.lock(true, &mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
         self.prepared_resolver(cfg);
-        update.run(packages, ProgramIo::Followed).unwrap_or_else(|e| fail(&e)).0
+        update.run("update", packages, ProgramIo::Followed).unwrap_or_else(|e| fail(&e)).0
     }
 
     fn lake_update(&self) -> LakeUpdate<'_> {
@@ -10066,6 +10101,10 @@ fn log_progress(cfg: BuildCfg, line: &str) {
     }
 }
 
+fn log_error(cfg: BuildCfg, line: &str) {
+    if !cfg.is_raw_lean() { write_log_line(cfg, line, false); }
+}
+
 /// `work`, a phase over `modules` modules that says nothing itself: once it takes long, as with cold files on a slow disk, `note` tells from
 /// time to time how far it is, on a terminal in place, and in a log ever more rarely.
 fn long_phase<R>(cfg: BuildCfg, modules: usize, note: impl Fn(std::time::Duration) -> String + Sync, work: impl FnOnce() -> R) -> R {
@@ -11242,6 +11281,7 @@ fn run_build_streaming(
     let mut last_activity = started;
     let mut startup_noted = false;
     let mut checks = crate::kernel::running::Told::of(out);
+    let mut interrupted = None;
 
     let drain_file = |path: &Path, offset: &mut u64, seen: &mut usize, seen_modules: &mut rustc_hash::FxHashMap<String, SeenRow>, failed: &mut Vec<String>, startup_noted: &mut bool| {
         let Ok(mut f) = std::fs::File::open(path) else { return };
@@ -11326,16 +11366,17 @@ fn run_build_streaming(
             last_activity = std::time::Instant::now();
         }
         if leap_sys::process::received_signal() != 0 {
+            interrupted = Some(checks.unfinished());
             #[cfg(unix)]
             if guard.pgid > 0 {
                 let _ = leap_sys::process::kill(guard.pgid, true);
             }
             break child.wait().expect("wait for the build");
         }
-        for told in checks.news() {
-            startup_noted = true;
-            log_line(cfg, &told);
-        }
+        let (errors_now, news) = checks.news();
+        startup_noted |= !errors_now.is_empty() || !news.is_empty();
+        for told in errors_now { log_error(cfg, &told); }
+        for told in news { log_line(cfg, &told); }
         if seen == 0 && !startup_noted && started.elapsed() >= std::time::Duration::from_secs(2) {
             startup_noted = true;
             log_progress(cfg, "Loading toolchain and dependency snapshot...");
@@ -11348,7 +11389,7 @@ fn run_build_streaming(
     guard.disarm();
     for told in checks.rest() { log_line(cfg, &told); }
     if leap_sys::process::received_signal() != 0 {
-        keep_interrupted_log(cfg, log_path, &crate::kernel::running::beside(out));
+        keep_interrupted_log(cfg, log_path, &interrupted.unwrap_or_else(|| checks.unfinished()));
         check_received_signal();
     }
     report_build_output(&errors).unwrap_or_else(|e| fail(&e));
@@ -11364,17 +11405,17 @@ fn run_build_streaming(
     failed
 }
 
-/// Keep the log of a build that is interrupted where a finished build has its own, with what its kernel was checking.
-fn keep_interrupted_log(cfg: BuildCfg, log_path: &Path, checks: &Path) {
+/// Keep the log of a build that is interrupted where a finished build has its own, with what was `unfinished`.
+fn keep_interrupted_log(cfg: BuildCfg, log_path: &Path, unfinished: &crate::kernel::running::Unfinished) {
     use std::io::Write;
     let kept = log_path.with_file_name("build.log");
-    let unfinished = crate::kernel::running::unfinished(checks);
     let written = std::fs::File::options().append(true).open(log_path).and_then(|mut log| {
         writeln!(log, "the build was interrupted")?;
-        unfinished.iter().try_for_each(|check| writeln!(log, "{check}"))
+        unfinished.errors.iter().map(|(error, _)| error).chain(&unfinished.checks).try_for_each(|line| writeln!(log, "{line}"))
     });
+    for (error, _) in unfinished.errors.iter().filter(|(_, told)| !told) { log_error(cfg, error); }
     if written.and_then(|()| std::fs::rename(log_path, &kept)).is_err() { return; }
-    for check in &unfinished { log_line(cfg, check); }
+    for check in &unfinished.checks { log_line(cfg, check); }
     log_line(cfg, &format!("The build was interrupted. Its log: {}", kept.display()));
 }
 
@@ -13753,16 +13794,26 @@ struct Follow {
     path: PathBuf,
     offset: u64,
     to: LogStream,
+    /// Whole lines are copied, up to this one.
+    until: Option<&'static [u8]>,
+    is_done: bool,
 }
 
 impl Follow {
     /// Copy what the file holds past what was copied: none while it does not exist yet.
     fn pump(&mut self) {
         use std::io::{Read, Seek, Write};
+        if self.is_done { return; }
         let Ok(mut file) = std::fs::File::open(&self.path) else { return };
         if file.seek(std::io::SeekFrom::Start(self.offset)).is_err() { return; }
         let mut new = Vec::new();
-        if file.read_to_end(&mut new).is_err() || new.is_empty() { return; }
+        if file.read_to_end(&mut new).is_err() { return; }
+        if let Some(until) = self.until {
+            let end = memchr::memmem::find(&new, until);
+            self.is_done = end.is_some();
+            new.truncate(end.or_else(|| memchr::memrchr(b'\n', &new).map(|at| at + 1)).unwrap_or(0));
+        }
+        if new.is_empty() { return; }
         self.offset += new.len() as u64;
         let mut out: Box<dyn Write> = match self.to {
             LogStream::Build => Box::new(std::io::stdout().lock()),
@@ -13776,7 +13827,7 @@ impl Follow {
 fn quiet_build_with_poll(
     build: &mut Command,
     log: &Path,
-    mut follow: Option<Follow>,
+    mut follow: Option<&mut Follow>,
     attached: bool,
     mut on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> Result<std::process::ExitStatus, ProgramError> {
@@ -14088,7 +14139,7 @@ fn fetch_sources(
     let results = leap_sys::process::join_managed_children(|| {
         crate::build::par::map_with_threads(names, leap_sys::process::SOURCE_FETCHES, |name| {
             let args = [String::from("fetch-source"), prefix.display().to_string(), name.clone()];
-            run_program_core(set, "LakeOptions", &args, app, cwd, &env, ProgramIo::Captured, true, |_| {})
+            run_program_core(set, "LakeOptions", &args, app, cwd, &env, ProgramIo::Captured, true, None, |_| {})
                 .map(|(code, _, output)| (code, output))
         })
     });
@@ -14171,6 +14222,12 @@ impl UpdateError {
     }
 }
 
+/// The line that ends the update's output in LakeOptions' `meta-update`.
+const UPDATED: &[u8] = b"\0updated\0\n";
+
+/// An update of a workspace without a manifest: as long as it lives, other commands wait for the update's end.
+struct Updating { _lock: Option<std::fs::File> }
+
 impl LakeUpdate<'_> {
     fn state(&self) -> PathBuf { self.dir.join(".lake/leap") }
 
@@ -14213,25 +14270,29 @@ impl LakeUpdate<'_> {
         }
     }
 
+    /// The lock for an update of a workspace without a manifest. None when it has one, which another command can have made meanwhile.
+    fn begin(&self, progress: &mut dyn FnMut(&str)) -> Result<Option<Updating>, String> {
+        if self.wait(progress)? { return Ok(None); }
+        let lock = self.lock(true, progress)?;
+        Ok((!has_manifest(self.dir)).then_some(Updating { _lock: lock }))
+    }
+
     /// Update a workspace without a manifest, or wait for the command that does.
     fn make_manifest(&self, io: ProgramIo, progress: &mut dyn FnMut(&str)) -> Result<(), UpdateError> {
-        if self.wait(progress)? { return Ok(()); }
-        let _lock = self.lock(true, progress)?;
-        // Another command can have made it meanwhile.
-        if has_manifest(self.dir) { return Ok(()); }
-        match self.run(&[], io)? {
+        let Some(_updating) = self.begin(progress)? else { return Ok(()) };
+        match self.run("update", &[], io)? {
             (0, _) => Ok(()),
             (_, output) => Err(UpdateError::Lake(output)),
         }
     }
 
-    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`): the exit status
-    /// and Lake's output.
-    fn run(&self, packages: &[String], io: ProgramIo) -> Result<(i32, Vec<u8>), String> {
+    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`), or the one that `meta-update` left
+    /// (`finish-update`): the exit status and Lake's output.
+    fn run(&self, command: &str, packages: &[String], io: ProgramIo) -> Result<(i32, Vec<u8>), String> {
         let leap = leap_sys::process::current_exe().map_err(|e| e.to_string())?;
         let state = self.state();
         let (sysroot, search) = lake_sysroot(&state, &leap)?;
-        let args: Vec<String> = ["update".to_string(), self.prefix.display().to_string(), sysroot.display().to_string()]
+        let args: Vec<String> = [command.to_string(), self.prefix.display().to_string(), sysroot.display().to_string()]
             .into_iter().chain(packages.iter().cloned()).collect();
         let resolver = resolver(self.base);
         let mut env = resolver_given(&resolver, self.base).to_vec();
@@ -14259,24 +14320,26 @@ fn run_resolver_io(set: &Path, args: &[String], app: &Path, cwd: &Path, env: &[(
 {
     plan_cache::invalidate_query_cache();
     let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone()))).collect();
-    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, io, true, |_| {}).unwrap_or_else(|e| e.exit());
+    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, io, true, None, |_| {}).unwrap_or_else(|e| e.exit());
     plan_cache::invalidate_query_cache();
     res
 }
 
 /// [`run_resolver`] with piped stdin and a poll callback so the parent can exchange data with the running resolver
-/// (`LakeOptions meta` writing metadata and then reading reached native libraries from stdin).
+/// (`LakeOptions meta` writing metadata and then reading reached native libraries from stdin). With `live`, what `meta-update` prints of the
+/// update is copied as it comes to where that build log goes. The result has the output that was not shown.
 fn run_resolver_interactive(
     set: &Path,
     args: &[String],
     app: &Path,
     cwd: &Path,
     env: &[(&str, String)],
+    live: Option<LogStream>,
     on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>) {
     plan_cache::invalidate_query_cache();
     let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone()))).collect();
-    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, ProgramIo::Piped, true, on_poll).unwrap_or_else(|e| e.exit());
+    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, ProgramIo::Piped, true, live, on_poll).unwrap_or_else(|e| e.exit());
     plan_cache::invalidate_query_cache();
     res
 }
@@ -14331,7 +14394,7 @@ impl ReplayNotice {
 fn run_program(set: &Path, module: &str, args: &[String], app: &Path, cwd: &Path, env: &[(String, Option<String>)], io: ProgramIo)
     -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>)
 {
-    run_program_core(set, module, args, app, cwd, env, io, false, |_| {}).unwrap_or_else(|e| e.exit())
+    run_program_core(set, module, args, app, cwd, env, io, false, None, |_| {}).unwrap_or_else(|e| e.exit())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14344,6 +14407,7 @@ fn run_program_core(
     env: &[(String, Option<String>)],
     io: ProgramIo,
     isolate_lake_config: bool,
+    live: Option<LogStream>,
     on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> Result<(i32, Option<lean_rt::prims::io::Observed>, Vec<u8>), ProgramError> {
     let temp = TempDir::try_new("leap-run")?;
@@ -14395,9 +14459,9 @@ fn run_program_core(
     let to = match io {
         ProgramIo::Followed => Some(LogStream::Build),
         ProgramIo::Logged(stream) => Some(stream),
-        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => None,
+        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => live,
     };
-    let follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to });
+    let mut follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to, until: live.map(|_| UPDATED), is_done: false });
     let stdin = match io {
         ProgramIo::Captured | ProgramIo::Logged(_) => Stdio::null(),
         ProgramIo::Piped => Stdio::piped(),
@@ -14410,7 +14474,7 @@ fn run_program_core(
     let mut replay_notice = (attached.is_some() && std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .then(|| ReplayNotice::new(out.join(crate::build::driver::REPLAY_NOTICE_FILE)));
     let mut on_poll = on_poll;
-    let status = quiet_build_with_poll(build.current_dir(cwd).stdin(stdin), &log, follow, attached.is_some(), |stdin| {
+    let status = quiet_build_with_poll(build.current_dir(cwd).stdin(stdin), &log, follow.as_mut(), attached.is_some(), |stdin| {
         on_poll(stdin);
         if let Some(notice) = replay_notice.as_mut()
             && let Some(line) = notice.poll(std::time::Instant::now())
@@ -14430,7 +14494,8 @@ fn run_program_core(
             &log,
         ).into());
     }
-    let (code, output) = program_exit(&out, &run_main, &dir.join("build.log"), io);
+    let (code, mut output) = program_exit(&out, &run_main, &dir.join("build.log"), io);
+    if let Some(shown) = follow.filter(|_| live.is_some()) { output.drain(..(shown.offset as usize).min(output.len())); }
     let observed = std::fs::read(out.join(format!("{run_main}.observed"))).ok()
         .map(|o| serde_json::from_slice(&o)).transpose().map_err(|e| format!("parse {module} observations: {e}"))?;
     drop(temp);
@@ -18112,11 +18177,13 @@ mod tests {
         assert!(super::lean_version_key("4.36.0-rc1") < super::lean_version_key("4.36.0"));
         assert!(super::lean_version_key("4.9.0") < super::lean_version_key("4.10.0"));
 
-        let site = super::parse_versions("4.35.0 4.35-0.6 maintenance\n4.36.0 4.36-0.6 active\n").unwrap();
-        assert_eq!(site[0], super::SiteLine { lean: "4.35.0".into(), tag: "4.35-0.6".into(), status: "maintenance".into() });
-        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "4.36-0.6".into(), status: "active".into() });
+        let site = super::parse_versions("4.35.0 4.35-0.6 -\n4.36.0 4.36-0.6 active\n").unwrap();
+        assert_eq!(site[0], super::SiteLine { lean: "4.35.0".into(), tag: "4.35-0.6".into(), default: false });
+        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "4.36-0.6".into(), default: true });
+        assert_eq!(super::parse_versions("4.35.0 4.35-0.6\n4.36.0 4.36-0.6 default\n").unwrap(), site);
         assert!(super::parse_versions("4.35.0 v0.1.5 active\n").is_ok());
-        assert!(super::parse_versions("4.35.0 4.35-0.6\n").is_err());
+        assert!(super::parse_versions("4.35.0\n").is_err());
+        assert!(super::parse_versions("4.35.0 4.35-0.6 default x\n").is_err());
         assert!(super::parse_versions("v4.35.0 4.35-0.6 active\n").is_err());
     }
 
