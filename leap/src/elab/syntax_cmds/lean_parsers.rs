@@ -125,6 +125,9 @@ impl Host for Elab<Meta> {
         }).collect::<Result<Vec<_>, _>>()?;
         lp::eval_parser(self, parser, &objs)
     }
+    fn lean_info(&mut self, h: u32) -> Result<Option<PInfo>, String> {
+        lp::imported_info(self, h)
+    }
     fn lean_run(&mut self, h: u32, input: &str, c: &Ctx, s: &mut St, native: &mut dyn FnMut(&mut dyn Host, Pid, &str, &Ctx, &mut St)) -> Result<(), String> {
         lp::run_parser_fn(self, h, input, "", c, s, &mut Native(native))
     }
