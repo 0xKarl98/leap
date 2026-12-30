@@ -2306,6 +2306,13 @@ impl Programs {
                 }
             }
         }
+        drop(lazy_world);
+        drop(import_closures);
+        drop(direct_imports);
+        drop(task_exe_names);
+        drop(topo_indices);
+        drop(base_modules);
+        drop(applied_to_world);
         drop(manifest);
 
         if needs_lake {
