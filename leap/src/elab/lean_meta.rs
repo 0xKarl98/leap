@@ -6758,6 +6758,7 @@ mod run_cache_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn proc_locks_check_survives_concurrent_flock_churn() {
         use super::pid_holds_flock_via_proc_locks;
         use std::sync::Arc;
