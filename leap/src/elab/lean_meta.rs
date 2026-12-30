@@ -999,6 +999,7 @@ impl<C: Core> Host for MetaHost<C> {
                 if found || found_addr != 0 {
                     env::note_code_runs(rt, id, found_addr);
                 }
+                if ir.erase().tag() == 1 { env::note_extern_resolved(rt, id); }
                 if (id as usize) < rt.fns.imported_len() {
                     env::note_build_decl_resolved(rt, id);
                 }
@@ -6757,6 +6758,7 @@ mod run_cache_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn proc_locks_check_survives_concurrent_flock_churn() {
         use super::pid_holds_flock_via_proc_locks;
         use std::sync::Arc;
