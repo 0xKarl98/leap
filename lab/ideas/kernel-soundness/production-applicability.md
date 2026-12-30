@@ -76,7 +76,7 @@ The worker calls `is_special_name` when selecting dependencies. The `display_nam
 
 ### Which calls does replay make?
 
-Together the replay paths use 20 session entries.
+Export replay uses 17 session operations and streaming replay uses 18. They share 15, for a total of 20 distinct session operations.
 
 - Both paths use `Input::new`, `str_name`, `num_name`, `level`, `node`, `declare` and `flush`. They also call `get_decl`, `name_key`, `get_level`, `get_node`, `visible_constant`, `declared`, `declaration_name` and `display_name`.
 - Export translation via `ToKernel::name` and `ToKernel::expr` also reaches `repeated` and `view_generation`.
@@ -240,7 +240,7 @@ The conditions above apply to each use. For runs that load saved kernel state, i
 | Build (`leap build` or `lake build`) | Each published module contains the committed kernel section. A failed source build publishes no artifact from that attempt. After an edit, a root that only imports can wait for its commit. It is elaborated, which checks its imports for clashing names, and declares nothing, but has no artifact, is in no set and is not published. No kernel has then accepted its imports together. The first build that needs it commits it as any other module. Suppressing a refusal diagnostic with `suppressElabErrors` still fails the source build. On success, check which declarations the module retained. Lean code can catch an exception or capture a diagnostic. The kernel checks any replacement separately. |
 | Command line (`leap`, `leap exe`, `--run-main`) | Checking and building carry the same guarantee as a build. Running a checked program gives no guarantee about its runtime behavior. The standalone `leap-kernel` reader for line-delimited JSON (`read_and_check` in `kernel/src/main.rs`) is outside the claim. |
 | Language server | For a completed document version, the editor receives the checking diagnostics for the submitted declarations, and an error-free result covers that version’s retained declarations. The server publishes no compiled module. |
-| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. The checker can omit imported proofs and accept their statements as axioms. Soundness then holds relative to those axioms. The consistency result does not cover declarations that depend on such extra axioms. |
+| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. The checker can omit imported proofs and accept their statements as axioms. Soundness then holds relative to those axioms. For a given input, the consistency theorem applies only at prefixes where every accepted safe axiom is one of the three standard axioms. |
 | `leanchecker --fresh`, `leap check` and `lake check` | Fresh replay includes proofs from transitive imports. The check commands can reject an axiom before completing kernel replay. Only declarations actually accepted are covered. |
 | Replay with `--from-export` | The typed calls used to check the export are covered, independently of the standalone `leap-kernel` reader. |
 
