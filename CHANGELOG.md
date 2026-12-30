@@ -7,6 +7,7 @@
 - `leap cache get` in a project that depends on Mathlib is about 1 s faster: 13.4 s instead of 14.5 s for a new project (#1408).
 - Messages that show a whole command keep its doc comments. With Lean 4.37, `/-- text -/` was shown as `/---/`.
 - `leap cache pack` ends with an error when another process changes a module's entry while its package is packed (#1369).
+- A tactic that fails in a proof inside an exposed definition no longer ends the whole run when the definition is recursive: leap crashed there and printed none of the file's messages. In other definitions, leap prints the same messages as stock Lean, where some got an error about free variables in place of the kernel's (#1518, #1525).
 - A file or script that runs with `leap env lean` or `leap lean` sees Lake's environment variables, such as `LEAN_PATH`, as with stock's `lake env lean` and `lake lean`: in its commands and in a script's `main`. Before, a script that looked for `.olean` files through them found none (#1108, #1399, #1412).
 - A build takes about 8 MB less memory, as much as 0.17 had added: leap no longer keeps a second copy of the parser of declarations (#1454).
 - `lean` no longer finds Lean's own modules when the project's build directory has a folder of their name, such as `Lake`, before them on the search path. Stock's `lean` doesn't either (#1108).

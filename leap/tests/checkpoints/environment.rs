@@ -6909,6 +6909,61 @@ run_cmd do
     assert_eq!(leap_cases, stock_cases, "leap kernel exception messages differ from stock Lean 4.37");
 }
 
+/// What `lean` prints for `fixture`, which has errors: stock's, and leap's.
+fn lean_messages_of_both(name: &'static str, source: &str) -> [String; 2] {
+    let fixture = Project::temporary(name);
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    std::fs::write(root.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+    std::fs::write(root.join("Fixture.lean"), source).unwrap();
+    std::fs::create_dir_all(root.join("shims")).unwrap();
+    std::os::unix::fs::symlink(&leap, root.join("shims/lean")).unwrap();
+    [(elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lean"), None), (root.join("shims/lean"), Some(&leap_home))].map(|(bin, home)| {
+        let mut command = Command::new(bin);
+        command.current_dir(root).arg("Fixture.lean").env("ELAN_HOME", &elan).env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        if let Some(home) = home {
+            command.env("HOME", home).env("LEAP_BUILD_CACHE", run_cache()).env("LEAP_NATIVE", "off").env("LEAP_NO_INSTR", "1");
+        }
+        let out = run_fixture_command(&mut command);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(1) && !stderr.contains("panicked"), "{stderr}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    })
+}
+
+/// A tactic that throws in a proof of an exposed definition leaves the definition with a metavariable, whose context can
+/// have variables the definition doesn't take. The second message is the kernel's, as stock's (#1518).
+#[test]
+fn a_failed_proof_in_an_exposed_definition_has_stocks_messages() {
+    let [stock, leap] = lean_messages_of_both("exposed_def_failed_proof", include_str!("../fixtures/exposed_def_failed_proof.lean"));
+    assert_eq!(stock.matches("(kernel) declaration has metavariables").count(), 2, "{stock}");
+    assert_eq!(leap, stock);
+}
+
+/// Definitions with free variables that the recursion compilers or the kernel would get: each has an error, as in stock,
+/// and no command after them is lost.
+#[test]
+fn definitions_with_free_variables_are_refused() {
+    for (name, source) in [
+        ("exposed_recursive_failed_proof", include_str!("../fixtures/exposed_recursive_failed_proof.lean")),
+        ("leaked_free_variables", include_str!("../fixtures/leaked_free_variables.lean")),
+        ("syntax_section_variable", include_str!("../fixtures/syntax_section_variable.lean")),
+    ] {
+        let [stock, leap] = lean_messages_of_both(name, source);
+        // The commands that have an error, each by the line it starts at.
+        let starts: Vec<usize> = source.lines().enumerate().filter(|(_, l)| !l.is_empty() && !l.starts_with([' ', '|', '@'])
+            && !["end", "termination_by", "decreasing_by", "partial_fixpoint"].iter().any(|k| l.starts_with(k))).map(|(i, _)| i + 1).collect();
+        let failed = |out: &str| -> std::collections::BTreeSet<usize> {
+            out.lines().filter(|l| l.contains(": error")).filter_map(|l| l.split(':').nth(1)?.parse::<usize>().ok())
+                .filter_map(|line| starts.iter().copied().rfind(|&s| s <= line)).collect()
+        };
+        assert_eq!(failed(&leap), failed(&stock), "{name}: leap\n{leap}\nstock\n{stock}");
+        let sentinels = |out: &str| out.matches("Nat.succ (n : Nat) : Nat").count();
+        assert_eq!(sentinels(&leap), source.matches("#check Nat.succ").count(), "{name}: {leap}");
+        assert_eq!(sentinels(&stock), sentinels(&leap), "{name}: {stock}");
+    }
+}
+
 /// Workspace missing-import diagnostics match stock `lake serve` (#714):
 /// - Missing modules covered by a workspace library report Lake's setup-file failure text and header range.
 /// - Missing submodules under a leap-built non-library root (`--no-olean`, no `.olean` on disk) report
