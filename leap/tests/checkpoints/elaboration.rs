@@ -1629,6 +1629,13 @@ fn bodies_of_syntax_commands_have_stocks_errors() {
     check_output_is_stocks("syntax_command_errors", include_str!("../fixtures/syntax_command_errors.lean"), "failed to infer `let` declaration type", 1);
 }
 
+/// A declaration that the kernel refuses has stock's errors, and leaves in the environment what stock leaves: a structure's default value, an
+/// opaque constant, a mutual block (#1460).
+#[test]
+fn refused_declarations_are_stocks() {
+    check_output_is_stocks("refused_declarations", include_str!("../fixtures/refused_declarations.lean"), "declaration has free variables 'OpenDefault.y._default'", 1);
+}
+
 /// A `match` and what its elaboration expands to have stock's info: types, elaborators and positions, and the types a
 /// linter infers once the declaration is over, an `example`'s too (#1439).
 #[test]

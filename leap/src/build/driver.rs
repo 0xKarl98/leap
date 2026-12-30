@@ -4920,7 +4920,7 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
             // under `Elab.async` once the tasks are done, their messages first (interleaved in snapshot preorder
             // with kernel refusals); otherwise in place, before them.
             let mut errors = Vec::new();
-            if !last_handler && let Err(x) = e.report_task_logs(0) {
+            if !last_handler && let Err(x) = e.report_task_logs_so_far() {
                 flush_pending_lint!();
                 return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason: message(e, x) });
             }

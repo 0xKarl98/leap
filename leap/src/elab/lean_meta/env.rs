@@ -6636,6 +6636,14 @@ fn constant_at<C: Core>(rt: &mut Rt<H<C>>, consts: Ref<'_>, n: Name) -> R<Option
         return Ok(None);
     }
     super::proof_worker::Owners::demand(rt, n, false)?;
+    // What the kernel has for a constant it refused.
+    if !rt.host.exts.preliminary_consts.is_empty()
+        && let Some(crate::meta::Resolved::Indexed { i, .. }) = rt.elab().m.resolve_kernel(n)
+        && rt.host.exts.preliminary_consts.contains_key(&i)
+        && let Some(replacement) = rt.elab().m.checked_kernel_replacement(n).map_err(|e| Trap(format!("{e:?}")))?
+    {
+        return replacement.map(|c| encode_constant_info(&mut rt.host, &c).map(State::from).ok_or_else(missing_proof)).transpose();
+    }
     Ok(constant_info_in::<C, true>(&mut rt.host, n))
 }
 // `SMap.find? (m) (k)` and `SMap.find?' (m) (k)`, each specialization, on the engine's constant map.

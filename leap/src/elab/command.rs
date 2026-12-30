@@ -2665,6 +2665,11 @@ impl<C: Core> Elab<C> {
                 let name = me.m.st().names.str_scoped(proj, if default.inherited { "_inherited_default" } else { "_default" });
                 use super::lean_meta::traces::Part;
                 me.structure_trace(&[Part::Text("default value after abstraction:"), Part::Indent(value)])?;
+                if me.m.st_ref().has_fvar(value) {
+                    let open = me.msg(crate::md!["Internal error: Default value contains fvars", crate::meta::msg_data::MsgData::indent_expr(value)]);
+                    let reference = me.get_ref().clone();
+                    me.log_at(&reference, super::log::Severity::Error, open)?;
+                }
                 let ty = me.m.infer(value)?;
                 let ty = me.m.instantiate_mvars(ty);
                 let unsafe_ = me.mentions_unsafe(ty) || me.mentions_unsafe(value);
