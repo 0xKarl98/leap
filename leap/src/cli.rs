@@ -1385,7 +1385,7 @@ pub(crate) fn run_check_build(project_dir: &Path, targets_file: &Path) -> i32 {
         eprintln!("project has no default targets to check");
         return 1;
     }
-    let failed = ws.build(&mut plan, &modules, cfg, true);
+    let failed = ws.build_into_set(&mut plan, &modules, cfg);
     if failed {
         return 1;
     }
@@ -3012,7 +3012,7 @@ pub(crate) fn file_module(name: &str, file: &Path, is_module: bool, imports: Vec
         untraced_olean: false,
         cli_defines: Vec::new(),
         raw_lean: false,
-        by_src_owner: false,
+        by_src_owner: false, given_imports: false, given_module: false,
         plugins: Vec::new(),
         native: None,
     }
@@ -18290,7 +18290,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -18395,7 +18395,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -18484,7 +18484,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -18746,7 +18746,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -18878,7 +18878,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -18905,7 +18905,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -18954,7 +18954,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -19035,7 +19035,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -19190,7 +19190,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -19486,7 +19486,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: true,
+            by_src_owner: true, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -19604,7 +19604,7 @@ package dep
                 untraced_olean: false,
                 cli_defines: Vec::new(),
                 raw_lean: false,
-                by_src_owner,
+                by_src_owner, given_imports: false, given_module: false,
                 plugins: Vec::new(),
                 native: None,
             }],
@@ -19804,7 +19804,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -19907,7 +19907,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -20328,7 +20328,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -20521,7 +20521,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -20782,7 +20782,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -20867,7 +20867,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -21005,7 +21005,7 @@ package dep
                 untraced_olean: false,
                 cli_defines: Vec::new(),
                 raw_lean: false,
-                by_src_owner: false,
+                by_src_owner: false, given_imports: false, given_module: false,
                 plugins: Vec::new(),
                 native: None,
             }],
@@ -21244,7 +21244,7 @@ package dep
             cli_defines: Vec::new(),
             raw_lean: false,
             precompile: false,
-            by_src_owner: true,
+            by_src_owner: true, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -21380,7 +21380,7 @@ package dep
                 cli_defines: Vec::new(),
                 raw_lean: false,
                 precompile: false,
-                by_src_owner: true,
+                by_src_owner: true, given_imports: false, given_module: false,
                 plugins: Vec::new(),
                 native: None,
             }
@@ -21617,7 +21617,7 @@ package dep
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
