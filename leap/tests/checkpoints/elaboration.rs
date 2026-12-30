@@ -2842,5 +2842,5 @@ unsafe instance instUsesUnsafe : P := u
 /// the caller's context.
 #[test]
 fn instantiating_nested_goals_takes_time_linear_in_their_number() {
-    check_project(&[("Nested", include_str!("../fixtures/instantiate_nested_goals.lean"))]);
+    check_project(&[("Aeneas", include_str!("../fixtures/instantiate_nested_goals.lean"))]);
 }
