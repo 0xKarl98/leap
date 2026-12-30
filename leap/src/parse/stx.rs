@@ -100,7 +100,7 @@ impl Stx {
                 Stx::Missing => {}
                 Stx::Atom(i, v) => (i, v).hash(h),
                 Stx::Ident(i, raw, n, pre) => {
-                    (i, n, pre.len()).hash(h);
+                    (i, n, pre).hash(h);
                     match raw {
                         IdentRaw::Span(a, b) => (a, b).hash(h),
                         IdentRaw::Text(t) => t.hash(h),

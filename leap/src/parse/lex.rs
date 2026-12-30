@@ -135,18 +135,17 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Where the text ends that decides what a parser finds at `i`, the first character it doesn't take included. Text that
-    /// is the same up to there is read the same at `i`.
+    /// Where the text ends that decides which token a parser finds at `i`, the whitespace behind it and the first character
+    /// after that included. Text that is the same up to there is read the same at `i`.
     pub fn looks_to(&self, i: usize) -> usize {
         let Some(rest) = self.src.get(i..).filter(|s| !s.is_empty()) else { return self.src.len() + 1 };
         let word = i + rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = match self.token(i) {
-            Ok(t) | Err(LexError { token: Some(t), .. }) => t.stop,
-            // Looked for the end of a string or an escaped identifier, or of a comment (`whitespace`).
-            Err(e) if !e.expected => self.src.len(),
-            Err(_) => word,
+            Ok(t) => t.trail,
+            Err(e) if e.expected => word,
+            // Something began that has no end.
+            Err(_) => self.src.len(),
         };
-        let token = if rest.starts_with("/-") && !rest.starts_with("/--") && !rest.starts_with("/-!") { self.src.len() } else { token };
         let end = word.max(token).max(self.tokens.looks_to(self.src.as_bytes(), i));
         end + self.get(end).map_or(1, char::len_utf8)
     }

@@ -2045,8 +2045,10 @@ pub struct St {
     pub drop: usize,
     pub lhs_prec: u32,
     pub pos: u32,
-    /// The furthest position a parser ended at, also one of an alternative that was given up.
+    /// The furthest position a parser ended at or a token was read at, also in an alternative that was given up.
     pub reached: u32,
+    /// Whether a parser function ran in Lean, which can read all of the text, the environment and the options.
+    pub opaque: bool,
     pub err: Option<Error>,
     tk_cache: TokenCache,
     cache: FxHashMap<(u32, Name), Vec<CacheEntry>>,
@@ -2057,7 +2059,7 @@ pub struct St {
 
 impl St {
     pub fn new(src_len: usize, pos: u32) -> St {
-        St { stack: Vec::new(), drop: 0, lhs_prec: 0, pos, reached: pos, err: None, tk_cache: TokenCache { start: src_len as u32 + 1, stop: 0, token: Stx::Missing }, cache: FxHashMap::default(), recovered: Vec::new() }
+        St { stack: Vec::new(), drop: 0, lhs_prec: 0, pos, reached: pos, opaque: false, err: None, tk_cache: TokenCache { start: src_len as u32 + 1, stop: 0, token: Stx::Missing }, cache: FxHashMap::default(), recovered: Vec::new() }
     }
     pub fn size(&self) -> usize {
         self.stack.len() - self.drop
@@ -2108,6 +2110,10 @@ impl St {
     }
     fn set_error(&mut self, e: Error) {
         self.err = Some(e);
+    }
+    /// Something began that has no end: it was looked for up to the end of the text.
+    fn read_to_end(&mut self) {
+        self.reached = u32::MAX;
     }
     fn mk_error(&mut self, msg: &str) {
         self.set_error(Error::expected(msg));
@@ -2202,6 +2208,7 @@ impl<'a> Engine<'a> {
             Ok(p) => s.pos = p as u32,
             Err(e) => {
                 s.pos = e.pos as u32;
+                s.read_to_end();
                 s.mk_unexpected(e.msg, false);
             }
         }
@@ -2740,6 +2747,7 @@ impl<'a> Engine<'a> {
                 Ok(p) => s.pos = p as u32,
                 Err(e) => {
                     s.pos = e.pos as u32;
+                    s.read_to_end();
                     s.mk_unexpected(e.msg, push_missing);
                 }
             },
@@ -2905,6 +2913,7 @@ impl<'a> Engine<'a> {
                     if lean_error.is_none() { lean_error = e.lean_error; }
                 };
                 let r = self.rt.lean_run(h, src, c, s, &mut native);
+                s.opaque = true;
                 self.dep_check = dep_check;
                 for (n, k) in unsupported {
                     *self.unsupported.entry(n).or_default() += k;
@@ -2968,6 +2977,7 @@ impl<'a> Engine<'a> {
         loop {
             let i = s.pos;
             if self.at_end(i) {
+                s.read_to_end();
                 s.mk_error("unterminated string literal");
                 s.mk_node(kind, size);
                 return;
@@ -3441,6 +3451,7 @@ impl<'a> Engine<'a> {
 
     fn token_with(&mut self, expected: impl FnOnce() -> Vec<Arc<str>>, c: &Ctx, s: &mut St) {
         let i = s.pos;
+        s.reached = s.reached.max(i);
         if self.at_end(i) {
             s.set_error(Error::new("unexpected end of input".into(), expected()));
             s.stack.push(Stx::Missing);
@@ -3480,6 +3491,7 @@ impl<'a> Engine<'a> {
                 s.stack.push(stx.clone());
                 // `mkNodeToken`: the token pushed, then its whitespace's error (`updateTokenCache` caches no error).
                 if let Some(msg) = failed {
+                    s.read_to_end();
                     s.mk_unexpected(msg, false);
                     return;
                 }
@@ -3495,6 +3507,7 @@ impl<'a> Engine<'a> {
             s.mk_error_at(e.msg, e.pos as u32, None);
         } else {
             s.pos = e.pos as u32;
+            s.read_to_end();
             s.mk_unexpected(e.msg, e.push_missing);
         }
     }

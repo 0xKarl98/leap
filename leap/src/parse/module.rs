@@ -34,6 +34,8 @@ pub struct File {
     /// Where the text ends that decided how the last command was parsed: text that is the same up to there gives the same
     /// command. What comes after a command can be part of it, or end it.
     pub looked_to: usize,
+    /// Whether the last command ran a parser function in Lean ([`St::opaque`]): `looked_to` leaves out what that read.
+    opaque: bool,
     /// The options `doc.verso` and `doc.verso.module` of the scope the next command is parsed in (the parser
     /// context's `options`).
     pub verso: bool,
@@ -41,7 +43,7 @@ pub struct File {
 }
 
 /// Where a file's next command starts, to parse it again.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Mark {
     pos: u32,
     recovering: bool,
@@ -53,19 +55,22 @@ pub struct Mark {
 pub struct Parsed {
     /// [`File::looked_to`].
     pub looked_to: usize,
+    /// [`File::opaque`].
+    pub opaque: bool,
     syntax: u64,
+    /// Whether it has parse errors, or ran a parser that isn't supported.
     errors: bool,
     verso: (bool, Option<bool>),
 }
 
 impl File {
     pub fn new(src: &str) -> File {
-        File { src: src.into(), lines: line_starts(src), pos: 0, recovering: false, has_leading: true, unsupported: FxHashMap::default(), lean_error: None, needed: Vec::new(), needed_unsupported: Vec::new(), needed_scoped: Vec::new(), needed_lean_binds: Vec::new(), errors: Vec::new(), looked_to: 0, verso: false, verso_module: None }
+        File { src: src.into(), lines: line_starts(src), pos: 0, recovering: false, has_leading: true, unsupported: FxHashMap::default(), lean_error: None, needed: Vec::new(), needed_unsupported: Vec::new(), needed_scoped: Vec::new(), needed_lean_binds: Vec::new(), errors: Vec::new(), looked_to: 0, opaque: false, verso: false, verso_module: None }
     }
 
     /// How the last command was parsed.
     pub fn parsed(&self, stx: &Stx) -> Parsed {
-        Parsed { looked_to: self.looked_to, syntax: stx.fingerprint(), errors: !self.errors.is_empty(), verso: (self.verso, self.verso_module) }
+        Parsed { looked_to: self.looked_to, opaque: self.opaque, syntax: stx.fingerprint(), errors: !self.errors.is_empty() || !self.unsupported.is_empty(), verso: (self.verso, self.verso_module) }
     }
 
     pub fn mark(&self) -> Mark {
@@ -120,7 +125,7 @@ impl File {
         e.dep_check = dep_check;
         let mut stx;
         self.errors.clear();
-        let mut reached = self.pos;
+        let (mut reached, mut opaque) = (self.pos, false);
         loop {
             if self.pos as usize >= self.src.len() {
                 let p = self.pos;
@@ -135,6 +140,7 @@ impl File {
                 e.run(ps.command, &c, &mut s);
             }
             reached = reached.max(s.reached).max(s.pos);
+            opaque |= s.opaque;
             for (pos, trailing, err) in s.recovered.drain(..) {
                 self.errors.push(err.report(pos, trailing));
             }
@@ -162,6 +168,7 @@ impl File {
             }
         }
         reached = reached.max(self.pos);
+        self.opaque = opaque;
         self.looked_to = super::lex::Lexer::new(&self.src, &scope.tokens).looks_to(reached as usize);
         self.lean_error = e.lean_error.take();
         self.needed = std::mem::take(&mut e.needed);
@@ -445,15 +452,17 @@ impl Frontend {
         }
     }
 
-    /// Whether the command that begins at `start` in the file's text now is the one `before` was, in the parser state that it
-    /// was parsed in: then how it is parsed now.
-    pub fn parses_again(&mut self, ps: &mut Parsers, src: &mut Src, start: Mark, before: &Parsed) -> Option<Parsed> {
+    /// Whether the command that begins at `start` in the file's text now is the one `before` was, which ended at `end`, in the
+    /// parser state that it was parsed in: then how it is parsed now.
+    pub fn parses_again(&mut self, ps: &mut Parsers, src: &mut Src, start: Mark, end: Mark, before: &Parsed) -> Option<Parsed> {
+        // An error can name what comes after the command. And a parser function in Lean can read more than there is here.
+        if before.errors || before.opaque { return None; }
         self.file.rewind(start);
+        self.file.unsupported.clear();
         (self.file.verso, self.file.verso_module) = before.verso;
         let stx = self.next_command(ps, src);
         let now = self.file.parsed(&stx);
-        // An error can name what comes after the command.
-        (!before.errors && !now.errors && now.syntax == before.syntax).then_some(now)
+        (!now.errors && !now.opaque && now.syntax == before.syntax && self.file.mark() == end).then_some(now)
     }
 
     /// Go back to the parser state `save` gave.

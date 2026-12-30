@@ -1660,10 +1660,13 @@ impl LspSession {
 
     /// The commands that an edit whose first change is at `diff_pos` leaves as they are: up to the first number, those whose
     /// own text, trailing whitespace included, ends before it. Up to the second, also what the parser read behind them does.
+    /// What a parser function in Lean read isn't known: as stock's server, take it to be no more than the next two commands.
     fn commands_before(&self, diff_pos: usize) -> (usize, usize) {
         // Nothing goes on after a command that ends the file.
         let own = self.snapshots[1..].iter().take_while(|s| !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos);
-        let own: Vec<_> = own.map(|s| s.parsed.as_ref().is_some_and(|p| p.looked_to <= diff_pos)).collect();
+        let own: Vec<_> = own.enumerate().map(|(i, s)| s.parsed.as_ref().is_some_and(|p| {
+            p.looked_to <= diff_pos && (!p.opaque || self.snapshots.get(i + 3).is_some_and(|after| after.raw_end < diff_pos))
+        })).collect();
         (own.len(), own.iter().take_while(|&&sure| sure).count())
     }
 
@@ -1678,7 +1681,7 @@ impl LspSession {
             let same_parser = before.parser_entries_len == end.parser_entries_len
                 && before.registered_parser_decls_len == end.registered_parser_decls_len && before.fe_saved.same(&end.fe_saved);
             let mut src = Src::new(&mut self.cx.e, None);
-            let again = if same_parser { self.fe.parses_again(&mut self.cx.ps, &mut src, before.file_mark, &parsed) } else { None };
+            let again = if same_parser { self.fe.parses_again(&mut self.cx.ps, &mut src, before.file_mark, snap.file_mark, &parsed) } else { None };
             let Some(again) = again else {
                 anew = Some(i);
                 break;
@@ -3906,6 +3909,14 @@ mod tests {
             return;
         };
         let proof = "theorem below (a b : Nat) (h : (fun x => x + 0) a = b) : a = b ∧ True := by\n  have k := h\n";
+        // A command whose parser, written in Lean, fails when a `!` comes anywhere after it.
+        let reads_ahead = "open Lean Parser Elab Command\n\
+            def quiet : Parser := { fn := fun c s => if (c.extract s.pos c.endPos).contains '!' then s.mkError \"quiet\" else s }\n\
+            @[combinator_formatter quiet] def quiet.formatter : PrettyPrinter.Formatter := pure ()\n\
+            @[combinator_parenthesizer quiet] def quiet.parenthesizer : PrettyPrinter.Parenthesizer := pure ()\n\
+            @[command_parser] def ahead := leading_parser \"ahead\" >> quiet\n\
+            @[command_elab ahead] def elabAhead : CommandElab := fun _ => logInfo \"quiet\"\n\
+            ahead\n";
         // The text above, the typed text and the text below.
         let documents = [
             (proof, "  dsimp only at h", "\n  exact ⟨h, trivial⟩\n"),
@@ -3921,11 +3932,14 @@ mod tests {
             ("def v := 1\n\n", "@[simp] theorem v_eq : v = 1 := rfl", ""),
             ("structure P where\n  x : Nat\n\n", "/-- A note. -/ @[simp] ", "theorem v_eq : 1 = 1 := rfl\n"),
             ("def w := 1\n", "open Nat in\nset_option maxRecDepth 100 in", "\ntheorem w_eq : w = 1 := rfl\n"),
+            ("def a : Nat := Nat.succ 1", " /- a note -/ + 0", "\n\n#eval a\n"),
+            ("def s := \"a\"", " ++ \"b\" ++ s!\"{1}\"", "\n\n#eval s\n"),
+            (reads_ahead, "def x := 1\n-- !", "\n"),
             ("notation \"⟪\" a \"⟫\" => a + 1\n", "example : ⟪1⟫ = 2 := rfl", "\n"),
         ];
         let dir = std::env::temp_dir().join(format!("leap-typed-text-{}", std::process::id()));
         // A change in the header takes every command back.
-        let text = |header: usize, (above, typed, below): (&str, &str, &str)| format!("import Init -- {header}\ntheorem first : 1 + 1 = 2 := by\n  decide\n\n{above}{typed}{below}");
+        let text = |header: usize, (above, typed, below): (&str, &str, &str)| format!("import Lean -- {header}\ntheorem first : 1 + 1 = 2 := by\n  decide\n\n{above}{typed}{below}");
         let header = |version: usize| if mode == "fresh" { version } else { 0 };
         let mut session = open_session(&dir, &text(header(1), (documents[0].0, "", documents[0].2)));
         let mut messages = Messages::new();
