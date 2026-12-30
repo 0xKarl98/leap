@@ -5000,7 +5000,7 @@ impl Workspace {
             log_progress(cfg, "Resolving workspace...");
             *announced_resolving = true;
         }
-        // Without a manifest the resolver makes it and goes on to the plan. Lake's output is shown as it comes until then: a clone can take
+        // Without a manifest the resolver makes it and goes on to the plan. Lake's output of the update is shown as it comes: a clone can take
         // minutes.
         let mut updating = self.lake_update().begin(&mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
         let shown = cfg.show_info() || cfg.is_raw_lean();
@@ -5123,20 +5123,18 @@ impl Workspace {
             };
             args[0] = if updating.is_some() { "meta-update" } else if source_lock.is_some() { "meta-sources" } else { "meta" }.into();
             let updates = updating.is_some();
-            let hooks = meta_out.with_extension("json.hooks");
-            let _hooks_guard = TempPath::new(hooks.clone());
             if updates && shown { clear_any_transient(); }
             let _root_guard = TempPath::new(root_out.clone());
             let _root_tmp_guard = TempPath::new(root_tmp);
             let mut root_handled = false;
             let mut fetch_error = None;
-            let (code, observed, output) = run_resolver_interactive(
+            let (code, observed, mut output) = run_resolver_interactive(
                 &resolver,
                 &args,
                 &leap,
                 &self.dir,
                 &run_env,
-                (updates && shown).then_some((cfg.stream, manifest_path.as_path())),
+                (updates && shown).then_some(cfg.stream),
                 |stdin| {
                     if source_lock.is_some() && !root_handled && root_out.is_file() {
                         root_handled = true;
@@ -5316,14 +5314,18 @@ impl Workspace {
             if let Some(e) = fetch_error { return Err(e.into_plan_error()); }
             let _ = std::fs::remove_file(&meta_out);
             if code == 0 { self.store_lake_configs(&githash); }
-            if code != 0 && updates && !has_manifest(&self.dir) { return Err(PlanError::Update(output)); }
-            if code == 0 && updating.is_some() && hooks.is_file() {
-                print_resolver_output(cfg, &output);
-                let io = if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured };
-                let (code, output) = self.lake_update().run("post-update", &[], io).unwrap_or_else(|e| fail(&e));
-                if code != 0 { return Err(PlanError::Update(if shown { Vec::new() } else { output })); }
-                updating = None;
-                continue;
+            if updates {
+                let end = memchr::memmem::find(&output, UPDATED);
+                if code != 0 && end.is_none() { return Err(PlanError::Update(output)); }
+                // What the update printed is shown already, or not shown at all.
+                if let Some(end) = end { output.drain(end..end + UPDATED.len()); }
+                if code == 0 && resolved.is_none() {
+                    let io = if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured };
+                    let (code, output) = self.lake_update().run("finish-update", &[], io).unwrap_or_else(|e| fail(&e));
+                    if code != 0 { return Err(PlanError::Update(if shown { Vec::new() } else { output })); }
+                    drop(updating);
+                    return self.try_plan_inner(targets, cfg, announced_resolving, run_custom_targets_inline);
+                }
             }
             if code != 0 {
                 let text = String::from_utf8_lossy(&output);
@@ -13786,18 +13788,26 @@ struct Follow {
     path: PathBuf,
     offset: u64,
     to: LogStream,
-    /// Nothing more is copied once this file is there.
-    until: Option<PathBuf>,
+    /// Whole lines are copied, up to this one.
+    until: Option<&'static [u8]>,
+    is_done: bool,
 }
 
 impl Follow {
     /// Copy what the file holds past what was copied: none while it does not exist yet.
     fn pump(&mut self) {
         use std::io::{Read, Seek, Write};
+        if self.is_done { return; }
         let Ok(mut file) = std::fs::File::open(&self.path) else { return };
         if file.seek(std::io::SeekFrom::Start(self.offset)).is_err() { return; }
         let mut new = Vec::new();
-        if file.read_to_end(&mut new).is_err() || new.is_empty() || self.until.as_ref().is_some_and(|file| file.exists()) { return; }
+        if file.read_to_end(&mut new).is_err() { return; }
+        if let Some(until) = self.until {
+            let end = memchr::memmem::find(&new, until);
+            self.is_done = end.is_some();
+            new.truncate(end.or_else(|| memchr::memrchr(b'\n', &new).map(|at| at + 1)).unwrap_or(0));
+        }
+        if new.is_empty() { return; }
         self.offset += new.len() as u64;
         let mut out: Box<dyn Write> = match self.to {
             LogStream::Build => Box::new(std::io::stdout().lock()),
@@ -14206,6 +14216,9 @@ impl UpdateError {
     }
 }
 
+/// The line that ends the update's output in LakeOptions' `meta-update`.
+const UPDATED: &[u8] = b"\0updated\0\n";
+
 /// An update of a workspace without a manifest: as long as it lives, other commands wait for the update's end.
 struct Updating { _lock: Option<std::fs::File> }
 
@@ -14267,8 +14280,8 @@ impl LakeUpdate<'_> {
         }
     }
 
-    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`), or what is left of one, the packages'
-    /// hooks (`post-update`): the exit status and Lake's output.
+    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`), or the one that `meta-update` left
+    /// (`finish-update`): the exit status and Lake's output.
     fn run(&self, command: &str, packages: &[String], io: ProgramIo) -> Result<(i32, Vec<u8>), String> {
         let leap = leap_sys::process::current_exe().map_err(|e| e.to_string())?;
         let state = self.state();
@@ -14307,15 +14320,15 @@ fn run_resolver_io(set: &Path, args: &[String], app: &Path, cwd: &Path, env: &[(
 }
 
 /// [`run_resolver`] with piped stdin and a poll callback so the parent can exchange data with the running resolver
-/// (`LakeOptions meta` writing metadata and then reading reached native libraries from stdin). With `live`, its output is copied as it comes to
-/// where that build log goes, until that file is there. The result has the output that was not shown.
+/// (`LakeOptions meta` writing metadata and then reading reached native libraries from stdin). With `live`, what `meta-update` prints of the
+/// update is copied as it comes to where that build log goes. The result has the output that was not shown.
 fn run_resolver_interactive(
     set: &Path,
     args: &[String],
     app: &Path,
     cwd: &Path,
     env: &[(&str, String)],
-    live: Option<(LogStream, &Path)>,
+    live: Option<LogStream>,
     on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>) {
     plan_cache::invalidate_query_cache();
@@ -14388,7 +14401,7 @@ fn run_program_core(
     env: &[(String, Option<String>)],
     io: ProgramIo,
     isolate_lake_config: bool,
-    live: Option<(LogStream, &Path)>,
+    live: Option<LogStream>,
     on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> Result<(i32, Option<lean_rt::prims::io::Observed>, Vec<u8>), ProgramError> {
     let temp = TempDir::try_new("leap-run")?;
@@ -14440,9 +14453,9 @@ fn run_program_core(
     let to = match io {
         ProgramIo::Followed => Some(LogStream::Build),
         ProgramIo::Logged(stream) => Some(stream),
-        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => live.map(|(to, _)| to),
+        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => live,
     };
-    let mut follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to, until: live.map(|(_, file)| file.to_owned()) });
+    let mut follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to, until: live.map(|_| UPDATED), is_done: false });
     let stdin = match io {
         ProgramIo::Captured | ProgramIo::Logged(_) => Stdio::null(),
         ProgramIo::Piped => Stdio::piped(),

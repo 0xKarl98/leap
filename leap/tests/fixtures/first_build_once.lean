@@ -5,6 +5,8 @@ package root
 
 require dep from "dep"
 
+#eval IO.eprintln "the configuration says this"
+
 @[default_target]
 lean_lib Root
 

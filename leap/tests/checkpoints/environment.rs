@@ -1113,7 +1113,8 @@ fn a_failed_update_hook_fails_the_command() {
 }
 
 /// The first build of a workspace with a `lakefile.lean` and no manifest starts Lake's part of leap once, also with a dependency in a local folder:
-/// it makes the manifest, plans the build and runs the custom targets. A target can start `lake` in the workspace.
+/// it makes the manifest, plans the build and runs the custom targets. A target can start `lake` in the workspace. With hooks or overrides of
+/// packages the plan is made after the update, of the workspace as Lake loads it then. What Lake says is printed once.
 #[test]
 fn the_first_build_starts_lake_once() {
     let fixture = Project::temporary("first_build_once");
@@ -1121,17 +1122,20 @@ fn the_first_build_starts_lake_once() {
     let (_, leap_home, elan) = leap_install(root);
     let lake = root.join("bin/lake");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_leap-elab"), &lake).unwrap();
-    let run = |name: &str, args: &[&str]| {
+    const DEP: &str = "import Lake\nopen Lake DSL\n\npackage dep\n\nlean_lib Dep\n";
+    const SAYS: &str = "the configuration says this";
+    let run = |name: &str, args: &[&str], more: &[(&str, &str)]| {
         let dir = root.join(name);
-        std::fs::create_dir_all(dir.join("dep")).unwrap();
         for (path, source) in [
             ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
             ("lakefile.lean", include_str!("../fixtures/first_build_once.lean")),
             ("Root.lean", "import Dep\nexample : dep = 1 := rfl\n"),
-            ("dep/lakefile.lean", "import Lake\nopen Lake DSL\n\npackage dep\n\nlean_lib Dep\n"),
+            ("dep/lakefile.lean", DEP),
             ("dep/Dep.lean", "def dep : Nat := 1\n"),
-        ] {
-            std::fs::write(dir.join(path), source).unwrap();
+        ].iter().chain(more) {
+            let file = dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
         }
         let mut command = Command::new(&lake);
         command.current_dir(&dir).args(args).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
@@ -1139,15 +1143,31 @@ fn the_first_build_starts_lake_once() {
         let out = run_fixture_command(&mut command);
         (dir, out.status.success(), [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap()).concat())
     };
-    let (dir, success, text) = run("build", &["build"]);
+    let is_once = |text: &str, said: &str| assert_eq!(text.matches(said).count(), 1, "{said}: {text}");
+    let (dir, success, text) = run("build", &["build"], &[]);
     assert!(success, "{text}");
-    assert_eq!(text.matches("no previous manifest, creating one from scratch").count(), 1, "{text}");
+    for said in ["no previous manifest, creating one from scratch", SAYS] { is_once(&text, said); }
     let ran = std::fs::read_to_string(dir.join("ran.txt")).unwrap();
     assert!(ran.contains("\0--run-main\0meta-update\0") && ran.ends_with("nested\n"), "{ran:?}");
-    // An error after the update is the plan's, and is said once.
-    let (dir, success, text) = run("unknown", &["build", "Nowhere"]);
-    assert!(!success && text.matches("unknown target `Nowhere`").count() == 1, "{text}");
+    // An error after the update is the plan's.
+    let (dir, success, text) = run("unknown", &["build", "Nowhere"], &[]);
+    assert!(!success, "{text}");
+    for said in ["no previous manifest, creating one from scratch", SAYS, "unknown target `Nowhere`"] { is_once(&text, said); }
     assert!(dir.join("lake-manifest.json").is_file());
+    // An override of a package counts, for the plan alone: the hook is that of the package that the update picked.
+    let hook = |name: &str| format!("{DEP}\npost_update pkg do\n  let root ← getRootPackage\n  IO.FS.withFile (root.dir / \"hook.txt\") .append (·.putStrLn \"{name}\")\n  \
+        IO.FS.withFile (root.dir / \"lakefile.lean\") .append (·.putStrLn \"#eval IO.eprintln \\\"said by the changed configuration\\\"\")\n");
+    let overrides = r#"{"schemaVersion":"1.3.0","packages":[{"name":"dep","type":"path","dir":"alt","inherited":false,"configFile":"lakefile.lean"}]}"#;
+    let (used, other) = (("Root.lean", "import Dep\nexample : dep = 2 := rfl\n"), ("alt/Dep.lean", "def dep : Nat := 2\n"));
+    let (_, success, text) = run("overrides", &["build"], &[used, other, ("alt/lakefile.lean", DEP), (".lake/package-overrides.json", overrides)]);
+    assert!(success, "{text}");
+    is_once(&text, SAYS);
+    let (dir, success, text) = run("hooks", &["build"], &[used, other, ("dep/lakefile.lean", &hook("dep")), ("alt/lakefile.lean", &hook("alt")),
+        (".lake/package-overrides.json", overrides)]);
+    assert!(success, "{text}");
+    // The hook changes the configuration, which the plan is made of.
+    assert_eq!(std::fs::read_to_string(dir.join("hook.txt")).unwrap(), "dep\n");
+    is_once(&text, "said by the changed configuration");
 }
 
 /// Commands that run at once in a workspace without a manifest update it once, and wait for its hook to end, also one that
