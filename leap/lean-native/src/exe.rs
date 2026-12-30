@@ -4475,7 +4475,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) fn test_emit_lean_h_inline_ir(c_sym: &str) -> Option<String> {
     let world = ExeWorld::default();
-    let mut m = ModuleEmitter::new(&world);
+    let mut m = ModuleEmitter::new(&world, "Test".to_owned());
     let me = ExeName::from_strs(&["Test", "inlineProbe"]);
     let callees: Vec<CalleeTarget> = Vec::new();
     let code = Code {
