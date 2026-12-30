@@ -1849,36 +1849,33 @@ impl Programs {
             if !to_load.is_empty() {
                 let next = AtomicUsize::new(0);
                 let worker_count = jobs.min(to_load.len()).max(1);
-                let loaded: Vec<(usize, Option<lean_native::exe_meta::ModuleWorldDelta>)> =
-                    leap_sys::process::scope(|s| {
-                        let mut handles = Vec::with_capacity(worker_count);
-                        for _ in 0..worker_count {
-                            handles.push(s.spawn(|| {
-                                let mut local = Vec::new();
-                                loop {
-                                    let p = next.fetch_add(1, Ordering::Relaxed);
-                                    if p >= to_load.len() {
-                                        break;
-                                    }
-                                    let idx = to_load[p];
-                                    let (off, dh) = cached_world_info[idx].expect("cached");
-                                    let d = llvm::load_cached_module_delta(
-                                        &tasks[idx].world_path,
-                                        off,
-                                        &dh,
-                                    );
-                                    local.push((idx, d));
+                let results = std::sync::Mutex::new(Vec::with_capacity(to_load.len()));
+                leap_sys::process::scope(|s| {
+                    for _ in 0..worker_count {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let p = next.fetch_add(1, Ordering::Relaxed);
+                                if p >= to_load.len() {
+                                    break;
                                 }
-                                local
-                            }));
-                        }
-                        let mut all = Vec::with_capacity(to_load.len());
-                        for h in handles {
-                            all.extend(h.join().expect("delta load worker panicked"));
-                        }
-                        all
-                    });
-                for (idx, d) in loaded {
+                                let idx = to_load[p];
+                                let (off, dh) = cached_world_info[idx].expect("cached");
+                                let d = llvm::load_cached_module_delta(
+                                    &tasks[idx].world_path,
+                                    off,
+                                    &dh,
+                                );
+                                local.push((idx, d));
+                            }
+                            results
+                                .lock()
+                                .expect("delta load results lock")
+                                .extend(local);
+                        });
+                    }
+                });
+                for (idx, d) in results.into_inner().expect("delta load results") {
                     deltas[idx] = d;
                 }
             }
