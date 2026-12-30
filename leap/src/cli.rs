@@ -2060,21 +2060,25 @@ fn parse_lean_version(arg: &str) -> Result<String, String> {
     }
 }
 
-/// A line of `release/versions.txt`: a Lean version leap has releases for, its newest release, and its
-/// status (`active` for the latest release's Lean version, `maintenance` for the others).
+/// A line of `release/versions.txt`: a Lean version leap has releases for, its newest release, and whether it is the
+/// default, the latest release's Lean version. The file marks that one with `default` or `active`; the others have no
+/// mark or another word.
 #[derive(Debug, PartialEq, Eq)]
 struct SiteLine {
     lean: String,
     tag: String,
-    status: String,
+    default: bool,
 }
 
 fn parse_versions(text: &str) -> Result<Vec<SiteLine>, String> {
     let mut out = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
-            [lean, tag, status] if parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) => {
-                out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), status: status.to_owned() });
+            [lean, tag, ref mark @ ..]
+                if mark.len() <= 1 && parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) =>
+            {
+                let default = matches!(mark, ["default" | "active"]);
+                out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), default });
             }
             _ => return Err(format!("unexpected line in release/versions.txt: `{line}`")),
         }
@@ -2120,11 +2124,11 @@ fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The Lean versions leap has releases for, from `release/versions.txt`; the active one's tag is the latest release.
+/// The Lean versions leap has releases for, from `release/versions.txt`; the default one's tag is the latest release.
 fn fetch_versions(url: &str) -> Result<Vec<SiteLine>, String> {
     let lines = parse_versions(&fetch_site_file(url, "release/versions.txt")?)?;
-    if let Some(active) = lines.iter().find(|l| l.status == "active") {
-        write_latest_check(&active.tag);
+    if let Some(default) = lines.iter().find(|l| l.default) {
+        write_latest_check(&default.tag);
     }
     Ok(lines)
 }
@@ -2430,7 +2434,8 @@ fn run_toolchain(args: &[String], leading: &CliOptions) -> i32 {
                 Ok(site) => {
                     println!("Released at {url}:");
                     for line in &site {
-                        println!("  Lean {}: {} ({})", line.lean, line.tag, line.status);
+                        let mark = if line.default { " (default)" } else { "" };
+                        println!("  Lean {}: {}{mark}", line.lean, line.tag);
                     }
                     0
                 }
@@ -2530,7 +2535,7 @@ fn run_self_update(args: &[String], leading: &CliOptions) -> i32 {
             println!("Lean {lean}: leap {tag} (no releases are published for Lean {lean}).");
         }
     }
-    let targets = site.iter().filter(|l| l.status == "active" || newest_installed(&l.lean).is_some());
+    let targets = site.iter().filter(|l| l.default || newest_installed(&l.lean).is_some());
     let mut changed = false;
     let mut failed = false;
     let mut installed_tags = std::collections::HashSet::new();
@@ -2616,7 +2621,7 @@ fn maybe_hint_update(as_lake: bool, quiet: bool, offline: bool) {
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "tag=$({ [ -z \"$LEAP_GITHUB_TOKEN\" ] || printf 'Authorization: Bearer %s\\n' \"$LEAP_GITHUB_TOKEN\"; } | curl -fsSL --max-time 3 -H @- \"$1\" 2>/dev/null | awk '$3 == \"active\" {print $2}') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
+                "tag=$({ [ -z \"$LEAP_GITHUB_TOKEN\" ] || printf 'Authorization: Bearer %s\\n' \"$LEAP_GITHUB_TOKEN\"; } | curl -fsSL --max-time 3 -H @- \"$1\" 2>/dev/null | awk '$3 == \"default\" || $3 == \"active\" {print $2}') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
                 "sh",
             ])
             .arg(&url)
@@ -12776,27 +12781,28 @@ fn workspace_module_infos(plan: &Plan) -> Vec<crate::lsp::refs::WorkspaceModuleI
 
 /// The workspace's modules plus Lake's `LEAN_PATH` / `LEAN_SRC_PATH` directories (including path
 /// dependencies and custom build dirs), resolved in memory via the plan cache without writing any
-/// shared `plan.json`. Empty outside a workspace or when it does not resolve.
+/// shared `plan.json`, and the directory of leap's build of it. Empty outside a workspace or when it does not resolve.
 pub(crate) fn lsp_workspace_modules(
     file: &Path,
     workspace_dir: &Path,
     lake_mode: bool,
-) -> (Vec<crate::lsp::refs::WorkspaceModuleInfo>, Vec<PathBuf>, Vec<PathBuf>) {
-    let Ok(base) = try_toolchain_set() else { return (Vec::new(), Vec::new(), Vec::new()) };
+) -> (Vec<crate::lsp::refs::WorkspaceModuleInfo>, Vec<PathBuf>, Vec<PathBuf>, Option<PathBuf>) {
+    let Ok(base) = try_toolchain_set() else { return Default::default() };
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let imports = crate::build::plan::import_names(&text);
     let Ok(Some(project)) = lsp_project(file, workspace_dir, lake_mode, &imports, &base, &mut |_| {}) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return Default::default();
     };
+    let set = crate::lsp::refs::build_set(&project.imports);
     let plan = project.plan.or_else(|| {
         let ws = lsp_open_workspace(&project.imports, &base).ok()?;
         try_workspace_plan_with_progress(&ws, &[], &mut |_| {}).ok()
     });
     plan.map_or_else(
-        || (Vec::new(), Vec::new(), Vec::new()),
+        Default::default,
         |plan| {
-            let (ilean_dirs, src_dirs) = crate::lsp::refs::collect_ilean_and_src_dirs_from_env(&plan.env);
-            (workspace_module_infos(&plan), ilean_dirs, src_dirs)
+            let (ilean_dirs, src_dirs) = crate::lsp::refs::collect_ilean_and_src_dirs_from_env(&project.imports, &plan.env);
+            (workspace_module_infos(&plan), ilean_dirs, src_dirs, Some(set))
         },
     )
 }
@@ -18106,11 +18112,13 @@ mod tests {
         assert!(super::lean_version_key("4.36.0-rc1") < super::lean_version_key("4.36.0"));
         assert!(super::lean_version_key("4.9.0") < super::lean_version_key("4.10.0"));
 
-        let site = super::parse_versions("4.35.0 4.35-0.6 maintenance\n4.36.0 4.36-0.6 active\n").unwrap();
-        assert_eq!(site[0], super::SiteLine { lean: "4.35.0".into(), tag: "4.35-0.6".into(), status: "maintenance".into() });
-        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "4.36-0.6".into(), status: "active".into() });
+        let site = super::parse_versions("4.35.0 4.35-0.6 -\n4.36.0 4.36-0.6 active\n").unwrap();
+        assert_eq!(site[0], super::SiteLine { lean: "4.35.0".into(), tag: "4.35-0.6".into(), default: false });
+        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "4.36-0.6".into(), default: true });
+        assert_eq!(super::parse_versions("4.35.0 4.35-0.6\n4.36.0 4.36-0.6 default\n").unwrap(), site);
         assert!(super::parse_versions("4.35.0 v0.1.5 active\n").is_ok());
-        assert!(super::parse_versions("4.35.0 4.35-0.6\n").is_err());
+        assert!(super::parse_versions("4.35.0\n").is_err());
+        assert!(super::parse_versions("4.35.0 4.35-0.6 default x\n").is_err());
         assert!(super::parse_versions("v4.35.0 4.35-0.6 active\n").is_err());
     }
 
