@@ -226,7 +226,7 @@ Background writers use distinct numbered destinations (`build/checkpoint.rs:2913
 
 ## 5. Local process isolation
 
-The worker verifies that clients connecting to its session sockets or sending cancellation messages have the same operating-system user ID. It keeps the file recording module-reuse permissions in a private directory and refuses to follow symbolic links when opening it (`worker.rs:2834–2864,3192–3196,3288,3539`). These checks are separate from the theorem. The assumption against outside interference still applies.
+The worker receives session connections over private Unix socket pairs. It reads cancellation requests from an inherited pipe and matches each request to a session slot and serial number. It keeps the file recording module-reuse permissions in a private directory and refuses to follow symbolic links when opening it (`worker.rs:2834–2864`). These checks are separate from the theorem. The assumption against outside interference still applies.
 
 ## 6. What each result means
 
