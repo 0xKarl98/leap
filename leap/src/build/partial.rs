@@ -487,7 +487,8 @@ fn fetch_range(url: &str, at: u64, len: u64) -> Result<Vec<u8>, String> {
     curl.args(["--silent", "--show-error", "--location", "--fail", "--retry", "2", "--range"])
         .arg(format!("{at}-{}", at + len - 1))
         .arg(url);
-    leap_sys::process::die_with_parent_cmd(&mut curl);
+    // Nothing is set up in the child, whose start would otherwise fork this process and copy its page tables: 70 ms for one with
+    // Mathlib loaded, and a search makes hundreds of requests. A `curl` that outlives this process ends at its closed pipe.
     let out = curl.output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("{url}: {} ({})", String::from_utf8_lossy(&out.stderr).trim(), out.status));
