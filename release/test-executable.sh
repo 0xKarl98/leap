@@ -826,28 +826,160 @@ LEAN
   fi
 )
 
-# Proof/theorem-only edits that produce identical LLVM IR must reuse the existing .llvm.o and
-# skip relinking the executable, while edits that change runtime IR still recompile and relink.
+# Proof/theorem-only edits must skip delta re-extraction, object recompilation, and relinking,
+# while every non-IR metadata channel that can alter a compiled executable (main return type,
+# @[export] symbol, cross-module @[extern c inline], mixed init order, unused import init,
+# compiler.postponeCompile) must invalidate the cache and rebuild.
 if [ "$(uname -s)" = Linux ]; then
   echo 'def greeting := "hi"' > Greetings.lean
   build hello
   o_file=.lake/leap/executables/"$LEAP_TEST_PATCH"/objects/Greetings.llvm.o
+  w_file=.lake/leap/executables/"$LEAP_TEST_PATCH"/objects/Greetings.llvm.o.world
   test -f "$o_file"
+  test -f "$w_file"
   before_o=$(stat -c '%i:%Y:%s' "$o_file")
+  before_w=$(stat -c '%i:%Y:%s' "$w_file")
   before_bin=$(stat -c '%i:%Y:%s' "$file")
   cat > Greetings.lean <<'LEAN'
+/-- Docstring change only. -/
 def greeting := "hi"
 theorem noIrChange : True := trivial
 LEAN
   build hello
   after_o=$(stat -c '%i:%Y:%s' "$o_file")
+  after_w=$(stat -c '%i:%Y:%s' "$w_file")
   after_bin=$(stat -c '%i:%Y:%s' "$file")
+  test "$before_w" = "$after_w" || { echo "expected .o.world reuse on theorem edit: $before_w != $after_w" >&2; exit 1; }
   test "$before_o" = "$after_o" || { echo "expected .llvm.o reuse on theorem edit: $before_o != $after_o" >&2; exit 1; }
   test "$before_bin" = "$after_bin" || { echo "expected exe reuse on theorem edit: $before_bin != $after_bin" >&2; exit 1; }
   test "$("$file" ok)" = 'hi ok'
   echo 'def greeting := "hi2"' > Greetings.lean
   build hello
   test "$("$file" ok)" = 'hi2 ok'
+
+  mkdir "$work/cache_soundness"
+  cp lean-toolchain "$work/cache_soundness/"
+  (
+    cd "$work/cache_soundness"
+    cat >lakefile.toml <<'TOML'
+name = "cache_soundness"
+[[lean_lib]]
+name = "Helper"
+[[lean_lib]]
+name = "SideEffect"
+[[lean_exe]]
+name = "cs_exe"
+root = "Main"
+TOML
+    file=.lake/build/bin/cs_exe
+    cat >SideEffect.lean <<'LEAN'
+initialize do
+  IO.println "side-init"
+LEAN
+    cat >Helper.lean <<'LEAN'
+@[extern c inline "((#1) + 1)"]
+opaque inlineBump (x : UInt64) : UInt64
+
+@[export cs_sym_a]
+def exportedHelper (x : UInt64) : UInt64 := inlineBump x
+LEAN
+    cat >Main.lean <<'LEAN'
+import Helper
+def main : IO Unit := do
+  IO.println s!"bump={exportedHelper 10}"
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe' >&2; exit 1; fi
+    test "$("$file")" = 'bump=11'
+    helper_o=.lake/leap/executables/"$LEAP_TEST_PATCH"/objects/Helper.llvm.o
+    nm "$helper_o" | grep -q ' T cs_sym_a$'
+
+    # 1. Cross-module @[extern c inline] pattern change + @[export] symbol rename without IR body change.
+    cat >Helper.lean <<'LEAN'
+@[extern c inline "((#1) + 2)"]
+opaque inlineBump (x : UInt64) : UInt64
+
+@[export cs_sym_b]
+def exportedHelper (x : UInt64) : UInt64 := inlineBump x
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe after inline/export edit' >&2; exit 1; fi
+    test "$("$file")" = 'bump=12'
+    nm "$helper_o" | grep -q ' T cs_sym_b$'
+
+    # 2. Unused import with initialize side effect must rebuild Main's initializer.
+    cat >Main.lean <<'LEAN'
+import Helper
+import SideEffect
+def main : IO Unit := do
+  IO.println s!"bump={exportedHelper 10}"
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe after adding SideEffect import' >&2; exit 1; fi
+    test "$("$file")" = "$(printf 'side-init\nbump=12')"
+
+    # 3. Swapping source order of builtin_initialize and initialize must rebuild with new order.
+    cat >Main.lean <<'LEAN'
+builtin_initialize do
+  IO.println "init-builtin"
+initialize do
+  IO.println "init-regular"
+def main : IO Unit := pure ()
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe for init order A' >&2; exit 1; fi
+    test "$("$file")" = "$(printf 'init-builtin\ninit-regular')"
+
+    cat >Main.lean <<'LEAN'
+initialize do
+  IO.println "init-regular"
+builtin_initialize do
+  IO.println "init-builtin"
+def main : IO Unit := pure ()
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe for init order B' >&2; exit 1; fi
+    test "$("$file")" = "$(printf 'init-regular\ninit-builtin')"
+
+    # 4. Flipping main between IO Unit (`pure ()`) and IO UInt32 (`pure 0` / `pure 7`) has
+    #    identical Section::Ir for `pure ()` vs `pure 0`, and must still rebuild.
+    cat >Main.lean <<'LEAN'
+def main : IO Unit := pure ()
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe for IO Unit' >&2; exit 1; fi
+    main_o=$(find .lake/leap/executables/"$LEAP_TEST_PATCH" -name 'Main.llvm.o' | head -n 1)
+    test -f "$main_o"
+    u_o=$(stat -c '%i:%Y:%s' "$main_o")
+    "$file"
+
+    cat >Main.lean <<'LEAN'
+def main : IO UInt32 := pure 0
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe for IO UInt32 0' >&2; exit 1; fi
+    z_o=$(stat -c '%i:%Y:%s' "$main_o")
+    test "$u_o" != "$z_o" || { echo 'expected Main.llvm.o rebuild on IO Unit -> IO UInt32 flip' >&2; exit 1; }
+    "$file"
+
+    cat >Main.lean <<'LEAN'
+def main : IO UInt32 := pure 7
+LEAN
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe for IO UInt32 7' >&2; exit 1; fi
+    set +e; "$file"; rc=$?; set -e
+    test "$rc" = 7 || { echo "expected exit code 7, got $rc" >&2; exit 1; }
+
+    # 5. Adding compiler.postponeCompile to a non-module file must refuse native build.
+    cat >Main.lean <<'LEAN'
+set_option compiler.postponeCompile true in
+def deferredVal : Nat := 1
+def main : IO Unit := IO.println deferredVal
+LEAN
+    build cs_exe >postpone.log 2>&1 || { cat postpone.log; exit 1; }
+    grep -F 'postponeCompile' postpone.log
+    launcher
+  )
 fi
 
 if [[ $os == Darwin ]]; then
