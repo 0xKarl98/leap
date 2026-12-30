@@ -344,9 +344,9 @@ fn ranges(file: &[u8]) -> Vec<Range> {
         out.push(Range { coder: IMPORTS, at: imports, len: end - imports, pairs: 0 });
         // The directory ends the header: its count, then an entry each of section, offset, length and hash.
         let count = u32_at(file, end)? as usize;
+        if count.checked_mul(56).and_then(|n| n.checked_add(end + 8)) != Some(header) { return None; }
         for i in 0..count {
             let entry = end + 8 + 56 * i;
-            if entry + 56 > header { return None; }
             let section = u32_at(file, entry)?;
             let at = usize::try_from(u64_at(file, entry + 8)?).ok()?;
             let len = usize::try_from(u64_at(file, entry + 16)?).ok()?.min(file.len().saturating_sub(at));
@@ -1613,6 +1613,29 @@ pub(super) mod tests {
         assert!(follower.follow(Told::Pending, || Ok(PENDING as u32), 2 * n).unwrap_err().contains("too many"));
     }
 
+    /// The costliest references that a group has room for: each to the node that was last referred to the longest ago.
+    #[test]
+    #[ignore]
+    fn measure_the_costliest_references() {
+        let n = GROUP_FOR_TEST / NODE;
+        let mut references = References::default();
+        references.start(2 * n);
+        for node in 0..n as u32 { references.written(node); }
+        for old in [1usize, 1 << 12, 1 << 20, n / 2] {
+            let mut references = References::default();
+            references.start(2 * n);
+            for node in 0..n as u32 { references.written(node); }
+            for _ in 0..old { references.follow(Told::Latest, || Ok(0), n as u32).unwrap(); }
+            // One node again and again, which takes the old ones ever further back.
+            for _ in 0..n / 2 { references.follow(Told::Recent, || Ok(0), n as u32).unwrap(); }
+            let t = std::time::Instant::now();
+            let count = (2 * n - old - n / 2).min(200_000);
+            for _ in 0..count { references.follow(Told::Recent, || Ok(old as u32 - 1), n as u32).unwrap(); }
+            println!("{old} old ones: {:.0} ns for each of {count}", t.elapsed().as_nanos() as f64 / count as f64);
+        }
+    }
+    const GROUP_FOR_TEST: usize = 32 << 20;
+
     /// A name whose string is longer than [`HASHED`] has its hash as it is.
     #[test]
     fn a_name_s_hash_is_computed_up_to_a_length() {
@@ -1641,6 +1664,51 @@ pub(super) mod tests {
         let nodes = words(&[LAM << KIND | 1, 0, PI << KIND, 0]);
         assert!(!pairs_in_order(&nodes, 2) && pairs_in_order(&words(&[LAM << KIND, 0, LET << KIND | 1, 0]), 3));
         assert_eq!(encode(&[]).len(), 4 + 8 * COLUMNS);
+    }
+
+    /// The ranges of an artifact as `crate::artifact` and `super::const_section` write it are its parts of these kinds, whole; one whose header
+    /// has more or less than its parts is not read as one with fewer ranges.
+    #[test]
+    fn the_ranges_are_those_of_a_written_artifact() {
+        use crate::artifact::{Artifact, DirectImport, Header, Import, Origin, Section};
+        use crate::env::{Const, Env, Kind, Store};
+        let dir = std::env::temp_dir().join(format!("leap-columns-ranges-{}", std::process::id()));
+        let mut st = Store::empty();
+        let constants = ["a.b", "a.c", "d"].map(|n| {
+            let (name, prop) = (st.names.of(n), st.prop());
+            let binder = st.names.of("x");
+            Const { name, lparams: vec![], ty: st.pi(binder, crate::expr::BI::Default, prop, prop), unsafe_: false, kind: Kind::Axiom }
+        });
+        let constants = super::super::const_section::write(&st, &constants.iter().collect::<Vec<_>>(), &Env::new(vec![]));
+        let region = objects(&mut Dice(3));
+        let at = |i: usize| u32_at(&constants, 8 + 4 * i).unwrap() as usize;
+        for direct in [0, 1, 3] {
+            let modules: Vec<String> = (0..direct).map(|i| format!("A.Import{i}")).collect();
+            let header = Header { module: "M".into(), origin: Origin::Built, base: [7; 32],
+                direct: modules.iter().map(|m| DirectImport { module: m.clone(), public: true, all: false, meta: false }).collect() };
+            let closure: Vec<Import> = modules.iter().map(|m| Import { module: m.clone(), hash: [3; 32], stand_in: false }).collect();
+            let sections = [(Section::Constants, &constants[..]), (Section::Entries, &region[..]), (Section::Ir, &region[..]), (Section::Records, b"records")];
+            let hash = crate::kernel::recorded::store_for_test(&dir, &header, &closure, &sections).unwrap();
+            let path = crate::artifact::path(&dir, &hash);
+            let (a, mut bytes) = (Artifact::map(&path, &hash).unwrap(), std::fs::read(&path).unwrap());
+            let found: Vec<(u8, usize, usize)> = ranges(&bytes).iter().map(|r| (r.coder, r.at, r.len)).collect();
+            let (of, header_len) = (|section| a.place(section).unwrap().0, u32_at(&bytes, 12).unwrap());
+            let c = of(Section::Constants);
+            let mut wanted = vec![(NAMES, c + at(17), at(4) * NAME), (ASCENDING, c + at(18), at(5) * 4), (ASCENDING, c + at(20), at(1) * 4), (NODES, c + at(32), at(30) * NODE + at(12) * NODE),
+                (OBJECTS, of(Section::Entries), super::region(&region).unwrap()), (OBJECTS, of(Section::Ir), super::region(&region).unwrap())];
+            assert!(wanted.iter().all(|&(_, _, len)| len > 0), "{wanted:?}");
+            if direct > 0 {
+                let (from, end) = import_list(&bytes, header_len as usize).unwrap();
+                wanted.push((IMPORTS, from, end - from));
+            }
+            wanted.sort_by_key(|&(_, at, _)| at);
+            assert_eq!(found, wanted, "{direct} imports");
+            for other in [header_len + 8, header_len - 56] {
+                bytes[12..16].copy_from_slice(&other.to_le_bytes());
+                assert!(std::panic::catch_unwind(|| ranges(&bytes)).is_err(), "a header of {other} bytes");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A group with bytes changed or missing decodes to other files or is refused: it neither panics nor runs on.

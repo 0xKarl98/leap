@@ -232,14 +232,15 @@ pub(crate) fn rebuild_file(slim: &Path, base: &Path, out: &Path) -> Result<(), S
     writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))
 }
 
-/// [`write`] of the image file `image` over the image file `base` into the new file `out`.
+/// [`write`] of the image file `image` over the image file `base` into the new file `out`, once that rebuilds to `image`.
 pub(crate) fn write_file(image: &Path, base: &Path, out: &Path) -> Result<(), String> {
     let map = |p: &Path| std::fs::File::open(p).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", p.display()));
     let (image, base) = (map(image)?, map(base)?);
     let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut writer = std::io::BufWriter::with_capacity(CHUNK, file);
     write(&image, &base, &mut writer)?;
-    writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))
+    writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))?;
+    rebuild(&map(out)?, &base, &mut std::io::sink()).map_err(|e| format!("{}: the image does not come back: {e}", out.display()))
 }
 
 /// A flat image of `sections` (width, bytes), each 8-aligned after the directory with zero padding.
