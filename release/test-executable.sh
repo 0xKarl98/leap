@@ -970,15 +970,13 @@ LEAN
     set +e; "$file"; rc=$?; set -e
     test "$rc" = 7 || { echo "expected exit code 7, got $rc" >&2; exit 1; }
 
-    # 5. Adding compiler.postponeCompile to a non-module file must refuse native build.
+    # 5. Flipping main back from IO UInt32 to IO Unit must rebuild and exit 0.
     cat >Main.lean <<'LEAN'
-set_option compiler.postponeCompile true in
-def deferredVal : Nat := 1
-def main : IO Unit := IO.println deferredVal
+def main : IO Unit := pure ()
 LEAN
-    build cs_exe >postpone.log 2>&1 || { cat postpone.log; exit 1; }
-    grep -F 'postponeCompile' postpone.log
-    launcher
+    build cs_exe
+    if launcher; then echo 'expected native cs_exe after IO UInt32 -> IO Unit flip' >&2; exit 1; fi
+    "$file"
   )
 fi
 
