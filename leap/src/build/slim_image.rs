@@ -29,7 +29,8 @@ const TERMS: usize = 3;
 const REGISTRY_SECTION: usize = 19;
 const TERMS_SECTION: usize = 0;
 const TERM: usize = 16;
-/// The most sections and the most bytes of an image that is rebuilt: a small slim form can name a large one.
+/// The most sections and the most bytes of an image that a pack has, which are fewer than the kernel's format allows: a small slim form can name a
+/// large image.
 const MOST_SECTIONS: usize = 64;
 const MOST_BYTES: usize = 16 << 30;
 /// The bytes a section's rest is written out in.
@@ -97,6 +98,7 @@ fn compressed_size(bytes: &[u8]) -> Result<u64, String> {
 pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(), String> {
     let own = sections(image)?;
     let theirs = sections(base)?;
+    if image.len() > MOST_BYTES || own.len() > MOST_SECTIONS { return Err(format!("an image of {} bytes in {} sections, more than a pack takes", image.len(), own.len())); }
     if own.len() != theirs.len() { return Err("the image and the toolchain image have different sections".into()); }
     let mut entries = Vec::with_capacity(own.len());
     let mut rests = Vec::with_capacity(own.len());
