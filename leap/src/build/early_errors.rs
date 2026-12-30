@@ -18,7 +18,12 @@ pub(super) const KEPT: usize = 3;
 struct Record { module: String, errors: Vec<String> }
 
 /// The first errors of the module that this process builds, kept until this is dropped.
-pub(super) struct Errors { file: Option<PathBuf>, record: Record }
+pub(super) struct Errors {
+    file: Option<PathBuf>,
+    record: Record,
+    /// How many errors the module's log had when it was last read.
+    logged: usize,
+}
 
 /// The file of the errors of `module` in `dir`.
 fn file(dir: &Path, module: &str) -> PathBuf { dir.join(format!("{module}.errors")) }
@@ -35,11 +40,14 @@ impl Errors {
     fn kept_in(dir: Option<&Path>, module: &str) -> Self {
         let file = dir.map(|dir| file(dir, module));
         if let Some(file) = &file { let _ = std::fs::remove_file(file); }
-        Self { file, record: Record { module: module.to_owned(), errors: Vec::new() } }
+        Self { file, record: Record { module: module.to_owned(), errors: Vec::new() }, logged: 0 }
     }
 
     /// Whether errors that are found now are kept.
     pub(super) fn wants(&self) -> bool { self.file.is_some() && self.record.errors.len() < KEPT }
+
+    /// Whether the module's log, which has `errors` errors, has new ones to keep: a long log is read again only then.
+    pub(super) fn has_new(&mut self, errors: usize) -> bool { self.wants() && std::mem::replace(&mut self.logged, errors) != errors }
 
     /// The module has `errors` by now, some of which are kept already. A build doesn't fail for want of the file.
     pub(super) fn found(&mut self, errors: Vec<String>) {

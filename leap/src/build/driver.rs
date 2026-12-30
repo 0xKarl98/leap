@@ -4635,7 +4635,7 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
     // The module's errors by now, those of the parser and of earlier commands' linters and proofs too, before a command that
     // can take long.
     macro_rules! keep_first_errors {
-        () => { if early_errors.wants() { early_errors.found(e.first_errors(super::early_errors::KEPT)); } };
+        () => { if early_errors.has_new(e.module_error_count()) { early_errors.found(e.first_errors(super::early_errors::KEPT)); } };
     }
     for k in 0.. {
         let i0 = crate::instr::raw();
@@ -5129,9 +5129,8 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
             continue;
         }
         // Its messages come with the module's end, and a later command can take long.
-        if early_errors.wants() {
-            let mut errors = e.first_errors(super::early_errors::KEPT);
-            if let Some(captured) = &mut captured_lint && let Ok(pending) = e.pending_errors(&mut captured.lint) { errors.extend(pending); }
+        keep_first_errors!();
+        if early_errors.wants() && let Some(captured) = &mut captured_lint && let Ok(errors) = e.pending_errors(&mut captured.lint) {
             early_errors.found(errors);
         }
         if let Some(proof) = scheduled {

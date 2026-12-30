@@ -774,9 +774,10 @@ impl<C: Core> Elab<C> {
         log.errors
     }
 
+    pub(crate) fn module_error_count(&self) -> usize { self.module_messages.error_entries }
+
     /// The lines of the module's first `count` errors by now.
     pub(crate) fn first_errors(&self, count: usize) -> Vec<String> {
-        if self.module_messages.error_entries == 0 { return Vec::new(); }
         self.module_messages.entries.iter().filter(|e| e.error.is_some()).filter_map(|e| e.line.clone()).take(count).collect()
     }
 
