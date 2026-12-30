@@ -739,7 +739,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_exact_stock_check_flags_and_rejects_unknown() {
+    fn parses_check_flags_and_rejects_unknown() {
         let args: Vec<String> = ["--from-export=a.ndjson", "--inadvisably-no-sandbox", "-J", "-d", "proj"]
             .iter()
             .map(|s| s.to_string())
