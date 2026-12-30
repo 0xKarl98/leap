@@ -6408,6 +6408,7 @@ impl Workspace {
                 && !cfg.olean_only
                 && has_uncovered_scheduled
                 && exact_hits.len() >= WS_PREFIX_MIN_MODULES
+                && crate::build::has_dependency_image(base_view)
             {
                 let prefix_hits = common_ws_prefix_hits(&unbuilt, &exact_hits, &uncached_names);
                 let covered = crate::build::covers_workspace_hits(base_view, &exact_hits, &uncached_names);

@@ -11,7 +11,7 @@ pub(crate) mod check;
 mod checkpoint;
 mod closure_names;
 pub(crate) use checkpoint::{commit_root, of_root, Waits, DEFER_ROOTS};
-pub(crate) use checkpoint::covers_workspace_hits;
+pub(crate) use checkpoint::{covers_workspace_hits, has_dependency_image};
 pub(crate) use driver::{ONLY_CACHED, ONLY_CACHED_STAGE};
 pub(crate) mod changes;
 pub(crate) mod compare_artifacts;
