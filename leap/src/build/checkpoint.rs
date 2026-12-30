@@ -1469,6 +1469,8 @@ pub(super) struct Zygote<'a> {
     in_flight_repacks: rustc_hash::FxHashMap<usize, InFlightRepack>,
     /// Number of currently running source/olean lane processes (for sizing repack concurrency and thread count).
     active_lanes: usize,
+    /// Last `active_lanes` count emitted to `progress.jsonl` (`usize::MAX` until first report).
+    last_reported_lanes: usize,
     /// `kernel_replayed.len()` at the last `publish_frozen` triggered for a repack wave.
     last_frozen_replayed: usize,
     /// Cumulative parallel repack stats: `(count, sum_ms, max_ms, dispatch_ms)`.
@@ -1882,7 +1884,7 @@ impl<'a> Zygote<'a> {
             module_digests, iface_hit: vec![false; n], iface_keys: vec![None; n],
             exact_all, exact_required,
             baseline_overrides, baseline_consistent,
-            in_flight_repacks: Default::default(), active_lanes: 0, last_frozen_replayed, repack_stats: (0, 0, 0, 0), renewed: 0, not_renewed: Default::default(), compared_imports: Default::default(),
+            in_flight_repacks: Default::default(), active_lanes: 0, last_reported_lanes: usize::MAX, last_frozen_replayed, repack_stats: (0, 0, 0, 0), renewed: 0, not_renewed: Default::default(), compared_imports: Default::default(),
             deferred_multi_lane_warm: None, unneeded: vec![false; n],
             published_on_stand_ins: vec![None; n] }
     }
@@ -3565,6 +3567,12 @@ impl<'a> Zygote<'a> {
 
     pub(super) fn set_active_lanes(&mut self, active: usize) {
         self.active_lanes = active;
+        if active != self.last_reported_lanes {
+            self.last_reported_lanes = active;
+            let line = format!("{{\"phase\":\"lanes\",\"active\":{active}}}\n");
+            let _ = std::io::Write::write_all(&mut self.progress, line.as_bytes());
+            let _ = std::io::Write::flush(&mut self.progress);
+        }
     }
 
     fn note_non_target_kernel_install(&mut self, k: usize) {

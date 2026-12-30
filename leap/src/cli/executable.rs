@@ -4,6 +4,30 @@
 mod kit;
 #[cfg(target_os = "linux")]
 pub(super) mod llvm;
+#[cfg(target_os = "linux")]
+mod pipeline;
+
+#[cfg(target_os = "linux")]
+pub(crate) use pipeline::DirectLlvmPipeline;
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct DirectLlvmPipeline;
+
+#[cfg(not(target_os = "linux"))]
+impl DirectLlvmPipeline {
+    pub(crate) fn seed_artifact(&self, _module: &str, _hash: Hash, _path: PathBuf) {}
+    pub(crate) fn on_module_built_hex(
+        &self,
+        _module: &str,
+        _hex_hash: &str,
+        _run_artifacts: &Path,
+        _user_store: &Path,
+    ) {
+    }
+    pub(crate) fn set_active_elab_lanes(&self, _active: usize) {}
+    pub(crate) fn cancel(&mut self) {}
+    pub(crate) fn finish(self) {}
+}
 
 use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, linked_modules, log_warn};
 use crate::artifact::{Hash, hex};
@@ -300,7 +324,7 @@ fn inspect_files_with_llvm_nm(kit: &Path, files: Vec<PathBuf>, bad: &BTreeMap<St
     Ok(None)
 }
 
-fn inspect_object_file(kit: &Path, path: &Path, bad: &BTreeMap<String, String>) -> Result<Option<String>, String> {
+pub(super) fn inspect_object_file(kit: &Path, path: &Path, bad: &BTreeMap<String, String>) -> Result<Option<String>, String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => return Ok(Some(format!("cannot inspect {}: {e}", path.display()))),
@@ -436,17 +460,40 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ObjectMeta {
-    inputs_hash: Hash,
-    o_stamp: FileStamp,
+pub(super) struct ObjectMeta {
+    pub(super) inputs_hash: Hash,
+    pub(super) o_stamp: FileStamp,
     #[serde(default)]
-    cgu_stamps: Vec<FileStamp>,
-    refused: Option<String>,
-    ll_hash: Option<Hash>,
+    pub(super) cgu_stamps: Vec<FileStamp>,
+    pub(super) refused: Option<String>,
+    pub(super) ll_hash: Option<Hash>,
 }
 
 #[cfg(target_os = "linux")]
-fn module_cgu_o_path(o_path: &Path, idx: usize) -> PathBuf {
+pub(super) fn compute_obj_inputs_hash(
+    compiler_id: &[u8; 32],
+    base_key: &Hash,
+    abi_sha256: &str,
+    content_hash: &Hash,
+    import_world_hash: &Hash,
+    needs_lake: bool,
+    flags: &lean_native::exe_build::ExeCompileFlags,
+) -> Hash {
+    let mut oh = blake3::Hasher::new();
+    oh.update(b"direct-llvm-obj-v3\0");
+    oh.update(env!("LEAP_BUILD_ID").as_bytes()).update(b"\0");
+    oh.update(compiler_id);
+    oh.update(base_key);
+    oh.update(abi_sha256.as_bytes()).update(b"\0");
+    oh.update(content_hash);
+    oh.update(import_world_hash);
+    oh.update(&[u8::from(needs_lake)]);
+    flags.hash_into(&mut oh);
+    oh.finalize().into()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn module_cgu_o_path(o_path: &Path, idx: usize) -> PathBuf {
     let fname = o_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -456,7 +503,7 @@ fn module_cgu_o_path(o_path: &Path, idx: usize) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn meta_objects_match(o_path: &Path, meta: &ObjectMeta) -> bool {
+pub(super) fn meta_objects_match(o_path: &Path, meta: &ObjectMeta) -> bool {
     if meta.cgu_stamps.is_empty() {
         file_stamp(o_path) == Some(meta.o_stamp)
     } else {
@@ -468,7 +515,7 @@ fn meta_objects_match(o_path: &Path, meta: &ObjectMeta) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn remove_stale_module_objects(o_path: &Path, prev_cgu_count: usize, new_cgu_count: usize) {
+pub(super) fn remove_stale_module_objects(o_path: &Path, prev_cgu_count: usize, new_cgu_count: usize) {
     if new_cgu_count == 0 {
         for k in 0..prev_cgu_count {
             let _ = std::fs::remove_file(module_cgu_o_path(o_path, k));
@@ -638,7 +685,7 @@ fn module_rel_path_with_ext(name: &str, ext: &str) -> PathBuf {
 /// toolchain set (`base_modules`, covered by `base_key`); an unknown or out-of-order import fails
 /// explicitly instead of being silently omitted from the object cache key.
 #[cfg(target_os = "linux")]
-fn compute_import_world_hash(
+pub(super) fn compute_import_world_hash(
     base_key: &Hash,
     module_name: &str,
     direct: &[crate::artifact::DirectImport],
@@ -2080,17 +2127,15 @@ impl Programs {
 
                 let t = &mut tasks[idx];
                 t.content_hash = Some(content_hash);
-                let mut oh = blake3::Hasher::new();
-                oh.update(b"direct-llvm-obj-v3\0");
-                oh.update(env!("LEAP_BUILD_ID").as_bytes()).update(b"\0");
-                oh.update(&compiler_id);
-                oh.update(&self.base_key);
-                oh.update(self.abi_sha256.as_bytes()).update(b"\0");
-                oh.update(&content_hash);
-                oh.update(&import_world_hash);
-                oh.update(&[u8::from(needs_lake)]);
-                t.flags.hash_into(&mut oh);
-                t.o_inputs_hash = oh.finalize().into();
+                t.o_inputs_hash = compute_obj_inputs_hash(
+                    &compiler_id,
+                    &self.base_key,
+                    &self.abi_sha256,
+                    &content_hash,
+                    &import_world_hash,
+                    needs_lake,
+                    &t.flags,
+                );
 
                 if let Ok(bytes) = std::fs::read(&t.meta_path)
                     && let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&bytes)
@@ -2887,6 +2932,23 @@ impl Programs {
         }
         self.verify_sources_unchanged(needed);
         Ok(ProgramReady::Helper(program))
+    }
+
+    pub fn start_llvm_pipeline(
+        &self,
+        ws: &Workspace,
+        plan: &Plan,
+        cfg: BuildCfg,
+    ) -> Option<DirectLlvmPipeline> {
+        #[cfg(target_os = "linux")]
+        {
+            DirectLlvmPipeline::start(self, ws, plan, cfg)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ws, plan, cfg);
+            None
+        }
     }
 
     pub fn publish(&self, ws: &Workspace, exe: &Exe, cfg: BuildCfg, check: bool) -> bool {

@@ -3246,6 +3246,7 @@ fn run_standalone_plan_build(
         cfg,
         false,
         &scope,
+        None,
     );
     if failed.is_empty() { 0 } else { 1 }
 }
@@ -5832,6 +5833,11 @@ impl Workspace {
             let cached_deps = self.cached_dep_artifacts(plan, &dep_match, &native_keys, &roots, cfg.no_olean);
             executable::Programs::prepare(self, plan, &exes, &native_keys, &cached_deps, cfg, false)
         });
+        let mut exe_pipeline = if link_exes {
+            programs.as_ref().and_then(|p| p.start_llvm_pipeline(self, plan, cfg))
+        } else {
+            None
+        };
         let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
         // Reclaim abandoned per-invocation build directories and workspace kernel staging files from
         // interrupted runs before starting this build.
@@ -5895,7 +5901,14 @@ impl Workspace {
             drop(dep_names);
             all_targets.extend(extra);
             let warm_natives = native_files.clone();
-            failed = self.run(plan, native_files, &verified_natives, &mut native_keys, &base_path, packed_msgs, &run_out, Some(all_targets), modules, cfg, &exact_set, slots, lean_file, dynlibs);
+            failed = self.run(plan, native_files, &verified_natives, &mut native_keys, &base_path, packed_msgs, &run_out, Some(all_targets), modules, cfg, &exact_set, slots, lean_file, dynlibs, exe_pipeline.as_ref());
+            if let Some(p) = exe_pipeline.as_mut() {
+                if failed.is_empty() {
+                    p.set_active_elab_lanes(0);
+                } else {
+                    p.cancel();
+                }
+            }
             let full = self.dependency_set(plan, &native_keys, cfg.no_olean, true);
             if full.is_some() && !has_ad_hoc {
                 let dep_mods = plan.dependencies_unordered();
@@ -5926,7 +5939,14 @@ impl Workspace {
                 Some(p) => (p.dir, p.messages),
                 None => (toolchain.to_path_buf(), Vec::new()),
             };
-            let own_failed = self.run(plan, native_files, &verified_natives, &mut native_keys, &base_dir, packed_msgs, &run_out, None, modules, cfg, &exact_set, slots, lean_file, dynlibs);
+            let own_failed = self.run(plan, native_files, &verified_natives, &mut native_keys, &base_dir, packed_msgs, &run_out, None, modules, cfg, &exact_set, slots, lean_file, dynlibs, exe_pipeline.as_ref());
+            if let Some(p) = exe_pipeline.as_mut() {
+                if own_failed.is_empty() {
+                    p.set_active_elab_lanes(0);
+                } else {
+                    p.cancel();
+                }
+            }
             for m in own_failed {
                 if !failed.contains(&m) {
                     failed.push(m);
@@ -6018,6 +6038,9 @@ impl Workspace {
             }
         }
         if failed.is_empty() && link_exes {
+            if let Some(p) = exe_pipeline.take() {
+                p.finish();
+            }
             for target in &plan.targets {
                 if let Some(exe) = &target.exe {
                     if let Some(programs) = &programs {
@@ -6206,6 +6229,7 @@ impl Workspace {
         slots: Option<&crate::build::executable::Slots>,
         lean_file: Option<LeanFile<'_>>,
         dynlibs: &[PathBuf],
+        exe_pipeline: Option<&executable::DirectLlvmPipeline>,
     ) -> Vec<String> {
         let is_deps = with_dependencies.is_some();
         let scheduled = with_dependencies.as_deref().unwrap_or(requested);
@@ -6452,6 +6476,22 @@ impl Workspace {
             } else {
                 None
             };
+            let base_artifacts = base.join("artifacts");
+            let user_store_dir = cache.store().to_path_buf();
+            if let Some(pipe) = exe_pipeline {
+                for (m, h) in &base_set.modules {
+                    let p = crate::artifact::path(&base_artifacts, h);
+                    if p.is_file() {
+                        pipe.seed_artifact(m, *h, p);
+                    }
+                }
+                for &(m, entry) in &exact_hits {
+                    let p = crate::artifact::path(&user_store_dir, &entry.artifact);
+                    if p.is_file() {
+                        pipe.seed_artifact(m, entry.artifact, p);
+                    }
+                }
+            }
             let unbuilt_len = unbuilt.len();
             let total = replayed_count + unbuilt_len;
             let mut ws_covered_count: usize = 0;
@@ -6726,6 +6766,7 @@ impl Workspace {
                 cfg,
                 is_deps,
                 &scope,
+                exe_pipeline,
             );
             drop(ws_lease);
             drop(stand_ins_spill);
@@ -11294,6 +11335,7 @@ fn run_build_streaming(
     cfg: BuildCfg,
     is_deps: bool,
     scope: &ReportScope<'_, '_>,
+    exe_pipeline: Option<&executable::DirectLlvmPipeline>,
 ) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     check_received_signal();
@@ -11322,6 +11364,8 @@ fn run_build_streaming(
     let mut startup_noted = false;
     let mut checks = crate::kernel::running::Told::of(out);
     let mut interrupted = None;
+    let pipe_run_artifacts = out.join("artifacts");
+    let pipe_user_store = exe_pipeline.map(|_| crate::build::user_cache::UserCache::open().store().to_path_buf());
 
     let drain_file = |path: &Path, offset: &mut u64, seen: &mut usize, seen_modules: &mut rustc_hash::FxHashMap<String, SeenRow>, failed: &mut Vec<String>, startup_noted: &mut bool| {
         let Ok(mut f) = std::fs::File::open(path) else { return };
@@ -11335,6 +11379,13 @@ fn run_build_streaming(
             if line.trim().is_empty() { continue; }
             if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
                 if let Some(module) = row["module"].as_str() {
+                    if let Some(pipe) = exe_pipeline
+                        && let Some(user_store) = pipe_user_store.as_deref()
+                        && row["status"].as_str() == Some("built")
+                        && let Some(art_hex) = row["artifact"].as_str()
+                    {
+                        pipe.on_module_built_hex(module, art_hex, &pipe_run_artifacts, user_store);
+                    }
                     let cached = row["cached"] == true;
                     let tells = || {
                         plan_warnings.contains_key(module)
@@ -11387,6 +11438,12 @@ fn run_build_streaming(
                             scope,
                         ),
                     });
+                } else if row["phase"].as_str() == Some("lanes")
+                    && let Some(active) = row["active"].as_u64()
+                {
+                    if let Some(pipe) = exe_pipeline {
+                        pipe.set_active_elab_lanes(active as usize);
+                    }
                 } else if let Some(msg) = format_phase_progress(&row) {
                     *startup_noted = true;
                     log_progress(cfg, &msg);
