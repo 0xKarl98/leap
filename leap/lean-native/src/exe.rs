@@ -330,7 +330,7 @@ impl CguSplitConfig {
             max_reg_cgus: 8,
             reg_chunk_bytes: 256 * 1024,
             split_cold: !want_size_opt,
-            min_cold_bytes: 16 * 1024,
+            min_cold_bytes: 64 * 1024,
             cold_chunk_bytes: 4 * 1024 * 1024,
         }
     }
@@ -1764,6 +1764,7 @@ fn emit_public_c_wrapper(
     decl_name: &ExeName,
     c_sym_name: &str,
     head: &DeclHead,
+    noinline_call: bool,
 ) {
     let sym = fn_sym(decl_name);
     if can_alias_public_c(head) {
@@ -1844,11 +1845,12 @@ fn emit_public_c_wrapper(
     }
     let cc = exe_fn_cc(n);
     let inner_rty = exe_fn_ret_ty(n, &head.ret);
+    let call_attr = if noinline_call { " noinline" } else { "" };
     if shimmed {
         shims.insert(call_args.len());
         let _ = writeln!(
             body_out,
-            "  %r = call i64 @leap.exe.tshim.{}(ptr {sym}, {}) noinline",
+            "  %r = call i64 @leap.exe.tshim.{}(ptr {sym}, {}){call_attr}",
             call_args.len(),
             call_args.join(", ")
         );
@@ -1857,7 +1859,7 @@ fn emit_public_c_wrapper(
         let tail_kw = if cc.is_empty() && direct_ret { "tail " } else { "" };
         let _ = writeln!(
             body_out,
-            "  %r = {tail_kw}call {cc}{inner_rty} {sym}({}) noinline",
+            "  %r = {tail_kw}call {cc}{inner_rty} {sym}({}){call_attr}",
             call_args.join(", ")
         );
         if direct_ret {
@@ -2537,12 +2539,19 @@ pub fn emit_exe_module_cgus(
             if defined_c_syms.insert(cname.clone()) {
                 let c_decl = format!("declare dso_local ptr @{cname}(...) nounwind\n");
                 if can_alias_public_c(head) {
-                    emit_public_c_wrapper(&mut fn_ir, &mut m.shims, fname, &cname, head);
+                    emit_public_c_wrapper(&mut fn_ir, &mut m.shims, fname, &cname, head, false);
                     syms_bare.push(cname.clone());
                     decls.push((cname, c_decl));
                 } else {
                     let mut w_ir = String::new();
-                    emit_public_c_wrapper(&mut w_ir, &mut m.shims, fname, &cname, head);
+                    emit_public_c_wrapper(
+                        &mut w_ir,
+                        &mut m.shims,
+                        fname,
+                        &cname,
+                        head,
+                        fn_ir.len() > 1536,
+                    );
                     non_exact_wrapper = Some(ModFn {
                         syms_bare: vec![cname.clone()],
                         decls: vec![(cname, c_decl)],
@@ -2553,10 +2562,11 @@ pub fn emit_exe_module_cgus(
             }
         }
 
-        // Straight-line 0-param closed-term initializers (no branches or switches) only construct
-        // static values and go to the cold `-O0` CGU; 0-param initializers with control flow
-        // (e.g. a loop or match inlined into a top-level constant) stay in regular `-O3` CGUs.
-        if is_straight_line_closed_init(nparams, &fn_ir) {
+        // Straight-line 0-param closed-term initializers (no Lean IR join points or `case`
+        // branches) only construct static values (even if they reference other closed terms via
+        // once-cell checks) and go to the cold `-O0` CGU; 0-param initializers with Lean-level
+        // control flow (loops or branches inlined into a top-level constant) stay in `-O3` CGUs.
+        if is_straight_line_closed_init(nparams, code) {
             cold_fns.push(ModFn {
                 syms_bare,
                 decls,
@@ -2651,12 +2661,29 @@ pub fn emit_exe_module_cgus(
             if can_alias_public_c(head)
                 && let Some(&ridx) = reg_fn_index.get(decl_name)
             {
-                emit_public_c_wrapper(&mut reg_fns[ridx].def_ir, &mut m.shims, decl_name, c_export, head);
+                emit_public_c_wrapper(
+                    &mut reg_fns[ridx].def_ir,
+                    &mut m.shims,
+                    decl_name,
+                    c_export,
+                    head,
+                    false,
+                );
                 reg_fns[ridx].syms_bare.push(c_export.clone());
                 reg_fns[ridx].decls.push((c_export.clone(), c_decl));
             } else {
                 let mut w_ir = String::new();
-                emit_public_c_wrapper(&mut w_ir, &mut m.shims, decl_name, c_export, head);
+                let large_body = reg_fn_index
+                    .get(decl_name)
+                    .is_some_and(|&ridx| reg_fns[ridx].def_ir.len() > 1536);
+                emit_public_c_wrapper(
+                    &mut w_ir,
+                    &mut m.shims,
+                    decl_name,
+                    c_export,
+                    head,
+                    large_body,
+                );
                 reg_fns.push(ModFn {
                     syms_bare: vec![c_export.clone()],
                     decls: vec![(c_export.clone(), c_decl)],
@@ -4583,8 +4610,8 @@ done:
     s
 }
 
-fn is_straight_line_closed_init(nparams: usize, fn_ir: &str) -> bool {
-    nparams == 0 && !fn_ir.contains("\n  br ") && !fn_ir.contains("\n  switch ")
+fn is_straight_line_closed_init(nparams: usize, code: &Code) -> bool {
+    nparams == 0 && code.jps.is_empty() && matches!(*code.body.term, Term::Ret(_))
 }
 
 fn partition_contiguous_lengths(lengths: &[usize], k: usize) -> Vec<Vec<usize>> {
@@ -5077,11 +5104,11 @@ mod tests {
         let mut out = String::new();
         let h_exact = mk_head(&[Ty::Object, Ty::U64], Ty::Object);
         assert!(can_alias_public_c(&h_exact));
-        emit_public_c_wrapper(&mut out, &mut shims, &nm, "l_Test_f", &h_exact);
+        emit_public_c_wrapper(&mut out, &mut shims, &nm, "l_Test_f", &h_exact, true);
         assert_eq!(out, "@l_Test_f = dso_local alias i8, ptr @t_Test_f\n");
 
-        // Narrow scalar param/return, Void param, or wide arity (> reg_limit) emits a wrapper with
-        // a `noinline` call so `opt -O3` never duplicates `@t_*` into the C wrapper.
+        // Narrow scalar param/return, Void param, or wide arity (> reg_limit) emits a wrapper:
+        // large bodies get `noinline` so `opt -O3` never duplicates `@t_*`, small ones stay inlineable.
         for h_non_exact in [
             mk_head(&[Ty::U8], Ty::Object),
             mk_head(&[Ty::Object], Ty::U8),
@@ -5090,11 +5117,16 @@ mod tests {
             mk_head(&[Ty::Object; 9], Ty::Object),
         ] {
             assert!(!can_alias_public_c(&h_non_exact));
-            let mut w = String::new();
-            emit_public_c_wrapper(&mut w, &mut shims, &nm, "l_Test_f", &h_non_exact);
-            assert!(w.contains("define dso_local "), "{w}");
-            assert!(w.contains(") noinline\n"), "{w}");
-            assert!(!w.contains(" alias "), "{w}");
+            let mut w_large = String::new();
+            emit_public_c_wrapper(&mut w_large, &mut shims, &nm, "l_Test_f", &h_non_exact, true);
+            assert!(w_large.contains("define dso_local "), "{w_large}");
+            assert!(w_large.contains(") noinline\n"), "{w_large}");
+            assert!(!w_large.contains(" alias "), "{w_large}");
+
+            let mut w_small = String::new();
+            emit_public_c_wrapper(&mut w_small, &mut shims, &nm, "l_Test_f", &h_non_exact, false);
+            assert!(w_small.contains("define dso_local "), "{w_small}");
+            assert!(!w_small.contains(") noinline\n"), "{w_small}");
         }
     }
 
@@ -5135,14 +5167,52 @@ mod tests {
             }
         }
 
-        // Only straight-line 0-param initializers go to cold `-O0`; control flow stays in `-O3`.
-        let straight = "define internal ptr @closed.0.init() {\n  %x = call ptr @lean_alloc_ctor(i32 0, i32 0, i32 0)\n  ret ptr %x\n}\n";
-        let looping = "define internal i64 @closed.1.init() {\n  br label %loop\nloop:\n  ret i64 0\n}\n";
-        let switching = "define internal i64 @closed.2.init() {\n  switch i32 %t, label %d [ i32 0, label %a ]\n}\n";
-        assert!(is_straight_line_closed_init(0, straight));
-        assert!(!is_straight_line_closed_init(1, straight));
-        assert!(!is_straight_line_closed_init(0, looping));
-        assert!(!is_straight_line_closed_init(0, switching));
+        // Only straight-line 0-param Lean IR initializers go to cold `-O0`; Lean-level control
+        // flow (join points / loops or `Case` branches) stays in `-O3`.
+        let straight = Code {
+            params: Vec::new(),
+            nvars: 1,
+            jps: Vec::new(),
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Ret(Arg::Var(0))),
+            },
+        };
+        let with_jp = Code {
+            params: Vec::new(),
+            nvars: 1,
+            jps: vec![lean_rt::ir::JoinPoint {
+                params: Vec::new(),
+                body: Block {
+                    instrs: Vec::new(),
+                    term: Box::new(Term::Ret(Arg::Var(0))),
+                },
+            }],
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Jmp(0, Vec::new())),
+            },
+        };
+        let with_case = Code {
+            params: Vec::new(),
+            nvars: 1,
+            jps: Vec::new(),
+            body: Block {
+                instrs: Vec::new(),
+                term: Box::new(Term::Case(
+                    lean_rt::obj::Obj::scalar(0)
+                        .downcast()
+                        .expect("anonymous Name"),
+                    0,
+                    Ty::Object,
+                    Vec::new(),
+                )),
+            },
+        };
+        assert!(is_straight_line_closed_init(0, &straight));
+        assert!(!is_straight_line_closed_init(1, &straight));
+        assert!(!is_straight_line_closed_init(0, &with_jp));
+        assert!(!is_straight_line_closed_init(0, &with_case));
 
         // Split config depends solely on optimization level.
         assert!(CguSplitConfig::for_opt_level(None).split_cold);
