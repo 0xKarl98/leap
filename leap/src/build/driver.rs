@@ -4632,6 +4632,11 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
             }
         };
     }
+    // The module's errors by now, those of the parser and of earlier commands' linters and proofs too, before a command that
+    // can take long.
+    macro_rules! keep_first_errors {
+        () => { if early_errors.wants() { early_errors.found(e.first_errors(super::early_errors::KEPT)); } };
+    }
     for k in 0.. {
         let i0 = crate::instr::raw();
         let start = fe.file.pos as usize;
@@ -4683,7 +4688,7 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
             break;
         }
         let is_eoi = Frontend::is_eoi(&cx.ps, &stx);
-        if is_eoi { flush_pending_lint!(); }
+        if is_eoi { flush_pending_lint!(); keep_first_errors!(); }
         if is_eoi && !e.has_end_of_input_elaborator(&stx) {
             e.enter_top_level_command(&stx, &fe.file.src);
             e.end_of_input = true;
@@ -4743,9 +4748,8 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
                 }
             }
             flush_pending_lint!(barrier);
-            // What an earlier command's linters or proof added, before a command that can take long.
-            if early_errors.wants() { early_errors.found(e.first_errors(super::early_errors::KEPT)); }
         }
+        keep_first_errors!();
         let heap_start = lean_rt::obj::small_object_reserved();
         let terminal = Frontend::is_terminal(&cx.ps, &stx);
         // The command's first line, after the whitespace and comments before it.
