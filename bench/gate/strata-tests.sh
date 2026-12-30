@@ -4,7 +4,8 @@
 # fails is a difference from stock Lean, but for those of strata-tests-known.txt, which fail with stock Lean too. Many call the solvers cvc5
 # and z3: those of Strata's own CI (its .github/actions), cvc5 in the stable safe mode, are downloaded into ~/stock-builds/solvers unless they
 # are there, each checked by its hash. OUT gets the build's log and result.json: the modules that were built and that failed. Exits 1 when one
-# that isn't known fails, or a known one doesn't, or a module of the library is missing from the log.
+# that isn't known fails, or a known one doesn't, or a module of the library is missing from the log; 3 when a solver can't be downloaded, before
+# anything is built. The solvers are programs from outside: run this only on a machine without credentials.
 set -euo pipefail
 out=$(realpath -m "$1")
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -25,8 +26,9 @@ if [ ! -d "$solvers" ]; then
   mkdir -p "$(dirname "$solvers")"
   made=$(mktemp -d "$solvers.XXXXXX")
   fetch() {
-    curl -fsSL --retry 5 -o "$made/$2.zip" "https://github.com/$1/$2.zip"
-    echo "$3  $made/$2.zip" | sha256sum -c --quiet
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$made/$2.zip" "https://github.com/$1/$2.zip" ||
+      { echo "strata-tests: https://github.com/$1/$2.zip could not be downloaded; no test ran" >&2; rm -rf "$made"; exit 3; }
+    echo "$3  $made/$2.zip" | sha256sum -c --quiet || { echo "strata-tests: $2.zip has another hash than $3; no test ran" >&2; rm -rf "$made"; exit 2; }
     python3 -m zipfile -e "$made/$2.zip" "$made"
     rm "$made/$2.zip"
   }
