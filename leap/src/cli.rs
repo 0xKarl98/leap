@@ -4256,6 +4256,36 @@ impl Workspace {
         }
     }
 
+    /// The same workspace for a plan and builds apart from this one's, which may do `work`. Not [`Workspace::new`], which claims the
+    /// workspace for the process, once and before it has threads.
+    fn apart(&self, work: ProjectWork, headers: crate::build::plan::Headers, needed: Needed) -> Workspace {
+        Workspace {
+            dir: self.dir.clone(),
+            prefix: self.prefix.clone(),
+            base: self.base.clone(),
+            state: self.state.clone(),
+            cached_plan: Default::default(),
+            plan_entry: Default::default(),
+            inline_natives: Default::default(),
+            inline_custom_targets: Default::default(),
+            inline_stock: Default::default(),
+            plan_store: Default::default(),
+            pack_prewarm: Default::default(),
+            work: std::cell::Cell::new(work),
+            headers: std::cell::Cell::new(headers),
+            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed,
+            _query_scope: plan_cache::QueryScope::enter(),
+        }
+    }
+
+    /// The same workspace for a build that this one needs first: the last of `under`, the builds that wait for one another. It forks,
+    /// so the threads that this one's plan left running end before.
+    fn for_needed(&self, under: Vec<Vec<String>>) -> Workspace {
+        self.flush_plan_store();
+        self.join_pack_prewarm();
+        self.apart(self.work.get(), self.headers.get(), Needed { under, built: self.needed.built.clone() })
+    }
+
     /// Allow the command this much of the project's own work from here on.
     fn allow(&self, work: ProjectWork) {
         self.work.set(work);
@@ -5611,10 +5641,7 @@ impl Workspace {
                 let cycle: Vec<String> = under[from..].iter().map(|t| format!("  {}", t.join(" "))).collect();
                 fail(&format!("build cycle detected:\n{}", cycle.join("\n")));
             }
-            let mut ws = Workspace::new(self.dir.clone());
-            ws.allow(self.work.get());
-            ws.headers.set(self.headers.get());
-            ws.needed = Needed { under, built: self.needed.built.clone() };
+            let ws = self.for_needed(under);
             let mut plan = ws.plan(targets, cfg);
             let modules = plan_modules(&plan);
             if ws.build_inner(&mut plan, &modules, cfg, true, Leaves::Needed, None, None, &[]) { return true; }
@@ -9075,23 +9102,7 @@ impl Workspace {
     /// the jobs of the project.
     fn default_plan(&self) -> Result<Plan, PlanError> {
         let quiet = BuildCfg { output: OutputMode::RawLean, use_ansi: false, ..BuildCfg::new(LogStream::Other, &CliOptions::default()) };
-        // Not `Workspace::new`, which claims the workspace for the process, once and before it has threads.
-        let apart = Workspace {
-            dir: self.dir.clone(),
-            prefix: self.prefix.clone(),
-            base: self.base.clone(),
-            state: self.state.clone(),
-            cached_plan: Default::default(),
-            plan_entry: Default::default(),
-            inline_natives: Default::default(),
-            inline_custom_targets: Default::default(),
-            inline_stock: Default::default(),
-            plan_store: Default::default(),
-            pack_prewarm: Default::default(),
-            work: std::cell::Cell::new(ProjectWork::None),
-            headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
-            _query_scope: plan_cache::QueryScope::enter(),
-        };
+        let apart = self.apart(ProjectWork::None, Default::default(), Default::default());
         apart.try_plan_inner(&[], quiet, &mut false, false)
     }
 
@@ -21762,6 +21773,20 @@ package dep
             may_wait: Default::default(), only_cached: Default::default(), needed: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
+        // A needed build forks: the threads that the outer plan left running, here past the time a fork waits for them, end before.
+        let ended: [_; 2] = std::array::from_fn(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        for (thread, ended) in [&ws.plan_store, &ws.pack_prewarm].into_iter().zip(&ended) {
+            let ended = ended.clone();
+            thread.borrow_mut().0 = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            }));
+        }
+        let needed = ws.for_needed(vec![vec!["@a/tool".to_owned()]]);
+        assert!(ended.iter().all(|ended| ended.load(std::sync::atomic::Ordering::Relaxed)));
+        assert!((&needed.dir, &needed.base, &needed.state) == (&ws.dir, &ws.base, &ws.state) && needed.runs_jobs());
+        drop(needed);
+
         let native_keys = std::collections::HashMap::new();
         let roots = vec!["Main".to_owned()];
 
