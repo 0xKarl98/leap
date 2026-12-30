@@ -212,7 +212,7 @@ fn capture_macos(
         match process_memory(pid) {
             Ok(mem) => {
                 let mut name = process_name(pid).unwrap_or_else(|| format!("pid-{pid}"));
-                if pid != root && name == "leap-elab" && let Some(role) = worker_role(pid) {
+                if name == "leap-elab" && let Some(role) = worker_role(pid) {
                     name = role.into();
                 }
                 processes.push(Process {
@@ -605,7 +605,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_worker_roles_change_only_descendant_names() {
+    fn macos_worker_roles_label_root_and_descendants() {
         let children = |pid| Ok(if pid == 1 { (2..=9).collect() } else { Vec::new() });
         let memory = |pid| match pid {
             8 => Err(io::Error::from_raw_os_error(libc::ESRCH)),
@@ -618,7 +618,7 @@ mod tests {
             _ => Some("leap-elab".into()),
         };
         let role = |pid| match pid {
-            2 => Some("build-worker"),
+            1 | 2 => Some("build-worker"),
             3 => Some("kernel-worker"),
             4 => Some("native-env"),
             5 => None, // Exited after the memory and short name were read.
@@ -634,7 +634,7 @@ mod tests {
         let rows = expected.as_array_mut().unwrap();
         assert_eq!(rows.len(), 7);
         for row in rows {
-            if let Some(pid @ 2..=4) = row["pid"].as_u64() {
+            if let Some(pid @ 1..=4) = row["pid"].as_u64() {
                 assert_eq!(row["name"], "leap-elab");
                 row["name"] = role(pid as u32).unwrap().into();
             }

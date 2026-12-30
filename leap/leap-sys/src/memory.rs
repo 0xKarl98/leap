@@ -185,7 +185,7 @@ pub fn process_name(pid: u32) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The known worker subcommand of a sampled `leap-elab` descendant, when available.
+/// The known worker subcommand of a sampled `leap-elab` process, when available.
 #[cfg(target_os = "macos")]
 pub fn worker_role(pid: u32) -> Option<&'static str> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?];
