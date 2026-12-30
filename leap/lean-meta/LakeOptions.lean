@@ -612,31 +612,59 @@ def pluginsJ (ws : Workspace) (lib : LeanLib) : IO Json :=
       ("module", toJson <| module.map fun mod =>
         Json.mkObj [("name", toJson mod.name.toString), ("file", toJson mod.leanFile.toString)])]
 
-/-- `ws` in which a library or executable stands for its sources, those of its modules and of what they import, with what the
-libraries of these need first: fetching one builds no Lean code, and has their trace. leap builds the Lean code that a library needs
-itself, before (`needsJ?`). -/
+/-- A job with the trace of what Lake's builds of the modules `mods` depend on, which builds no Lean code: for each of them and of the
+modules that they import, its source and what `Module.recFetchPreSetup` hashes, with what its library needs first and loads. A plugin
+that is Lean code of the workspace stands for its modules in turn. For the program `exe?`, with these modules linked, also what
+`LeanExe.recBuildExe` takes. -/
+def traceLeanCode (ws : Workspace) (mods : Array Lake.Module) (exe? : Option LeanExe) : FetchM (Job Unit) := ensureJob do
+  let mut todo := mods
+  let mut all : OrdModuleSet := .empty
+  let mut libs : Array LeanLib := #[]
+  let mut jobs : Array OpaqueJob := #[]
+  while let some next := todo.back? do
+    todo := todo.pop
+    if all.toHashSet.contains next then continue
+    let some imports ← (← next.transImports.fetch).waitUnlessCanceled?
+      | error s!"bad imports (see the '{next.name.toString}' job for details)"
+    for mod in imports.push next do
+      all := all.insert mod
+      let lib := mod.lib
+      if libs.any fun l => l.pkg.baseName == lib.pkg.baseName && l.name == lib.name then continue
+      libs := libs.push lib
+      jobs := jobs.push (← lib.extraDep.fetch).toOpaque
+      for target in lib.dynlibs ++ lib.plugins do
+        match leanDynlib? ws lib.pkg target.key with
+        | some (.inl lib) => todo := todo ++ (← lib.getModuleArray)
+        | some (.inr mod) => todo := todo.push mod
+        | none => jobs := jobs.push (← target.fetchIn lib.pkg).toOpaque
+      if exe?.isSome then
+        for target in lib.moreLinkObjs do jobs := jobs.push (← target.fetchIn lib.pkg).toOpaque
+        for target in lib.moreLinkLibs do jobs := jobs.push (← target.fetchIn lib.pkg).toOpaque
+  if let some exe := exe? then
+    for pkg in (← (← exe.pkg.transDeps.fetch).await).push exe.pkg do
+      for lib in pkg.externLibs do jobs := jobs.push (← lib.static.fetch).toOpaque
+  let overrides ← getLeanOptOverrides
+  (Job.mixArray jobs "needs").mapM fun _ => do
+    if let some exe := exe? then
+      addPureTrace (exe.exeOnlyLinkArgs ++ exe.root.linkArgs) "LeanExe.linkArgs"
+    for mod in all.toArray do
+      addTrace (← computeTrace (TextFilePath.mk mod.leanFile))
+      let options := (mod.leanOptions ++ (overrides.find? mod.pkg.baseName |>.getD {})).values.foldl (init := #[]) fun options name value =>
+        options.push s!"-D{name}={value.asCliFlagValue}"
+      let compiled := if exe?.isSome || mod.shouldPrecompile then mod.leancArgs else #[]
+      addPureTrace s!"{mod.name} {repr mod.pkg.id?} {repr mod.platformIndependent} {options} {mod.leanArgs} {compiled}" "Lean code"
+
+/-- `ws` in which a library or executable stands for its Lean code (`traceLeanCode`): fetching one builds none. leap builds the Lean code
+that a library needs itself, before (`needsJ?`). -/
 def withLeanSources (ws : Workspace) : Workspace :=
-  let sources {α : Type} (mods : Array Lake.Module) (a : α) : FetchM (Job α) := do
-    let imports ← mods.mapM (·.transImports.fetch)
-    (Job.collectArray imports "imports").bindM fun imports => do
-      let all := imports.foldl (init := mods) (· ++ ·)
-      let mut files : NameMap System.FilePath := {}
-      let mut libs : Array LeanLib := #[]
-      for mod in all do
-        files := files.insert mod.name mod.leanFile
-        unless libs.any fun lib => lib.pkg.baseName == mod.lib.pkg.baseName && lib.name == mod.lib.name do libs := libs.push mod.lib
-      let needs ← libs.mapM (·.extraDep.fetch)
-      (Job.mixArray needs "needs").mapM fun _ => do
-        for (_, file) in files do addTrace (← computeTrace (TextFilePath.mk file))
-        return a
-  let library := fun (lib : LeanLib) => do sources (← lib.getModuleArray) ()
+  let library := fun (lib : LeanLib) => do traceLeanCode ws (← lib.getModuleArray) none
   let elabArts : LibraryFacetConfig LeanLib.elabArtsFacet := mkFacetJobConfig library
   let irArts : LibraryFacetConfig LeanLib.irArtsFacet := mkFacetJobConfig library
-  let exe : LeanExeFacetConfig LeanExe.exeFacet := mkFacetJobConfig fun exe => do
-    (← sources #[exe.root] exe.file).mapM fun file => do
-      unless ← file.pathExists do
+  let exe : LeanExeFacetConfig LeanExe.exeFacet := mkFacetJobConfig fun (exe : LeanExe) => do
+    (← traceLeanCode ws #[exe.root] (some exe)).mapM fun _ => do
+      unless ← exe.file.pathExists do
         error s!"the executable {exe.name} is not built: a library or executable whose targets run it has to name it in `needs`"
-      return file
+      return exe.file
   ws.addFacetConfig elabArts.toFacetConfig |>.addFacetConfig irArts.toFacetConfig |>.addFacetConfig exe.toFacetConfig
 
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the

@@ -1555,6 +1555,71 @@ fn targets_build_the_lean_code_that_they_need() {
     }
 }
 
+/// A changed setting of what a library needs builds the library's modules again and runs its jobs, as with Lake (#1531): the arguments
+/// of a needed library's or program's modules, the plugin that these load, and what the program is compiled and linked with. Stock's
+/// builds are taken as they are, with the program that stock linked.
+#[test]
+fn settings_of_a_needed_target_are_inputs() {
+    use std::fs;
+    let fixture = Project::temporary("needs-settings");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let config = |extra: bool, tool: bool, compiler: &str, linker: &str| format!("import Lake\nopen Lake DSL\npackage p\nlean_lib Plug\n\
+        lean_lib Extra where\n  moreLeanArgs := #[\"-Dpp.universes={extra}\"]\n  plugins := #[`@/Plug:shared]\n\
+        lean_exe tool where\n  root := `Tool\n  moreLeanArgs := #[\"-Dpp.universes={tool}\"]\n  moreLeancArgs := #[{compiler}]\n  moreLinkArgs := #[{linker}]\n\
+        target generated pkg : System.FilePath := do\n  let job ← tool.fetch\n  buildFileAfterDep (pkg.dir / \"answer.txt\") job fun exe => do\n    \
+        let out ← IO.Process.run {{cmd := exe.toString}}\n    IO.FS.writeFile (pkg.dir / \"answer.txt\") out\n\
+        lean_lib App where\n  needs := #[Extra, tool, generated]\n");
+    let steps = [
+        ("cold", "lakefile.lean", config(false, false, "", "")),
+        ("nothing", "lakefile.lean", config(false, false, "", "")),
+        ("the library's arguments", "lakefile.lean", config(true, false, "", "")),
+        ("the program's arguments", "lakefile.lean", config(true, true, "", "")),
+        ("the program's compiler arguments", "lakefile.lean", config(true, true, "\"-O0\"", "")),
+        ("the program's linker arguments", "lakefile.lean", config(true, true, "\"-O0\"", "\"-s\"")),
+        ("the library's plugin", "Plug.lean", "def plug := 2\n".into()),
+        ("nothing again", "Plug.lean", "def plug := 2\n".into()),
+    ];
+    let dir_of = |bin: &std::path::Path| root.join(format!("p-{}", bin.file_name().unwrap().to_str().unwrap()));
+    let run = |bin: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(bin);
+        command.args(args).current_dir(dir_of(&stock)).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false")
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAP_BUILD_CACHE");
+        command
+    };
+    let build = |bin: &std::path::Path| {
+        let dir = dir_of(bin);
+        fs::create_dir_all(&dir).unwrap();
+        for (path, source) in [
+            ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")), ("Plug.lean", "def plug := 1\n"), ("Extra.lean", "def extra := 1\n"), ("App.lean", "def app := 1\n"),
+            ("Tool.lean", "import Lean\nopen Lean\ndef main : IO Unit := IO.println (by_elab return toExpr ((← getOptions).getBool `pp.universes false) : Bool)\n"),
+        ] { fs::write(dir.join(path), source).unwrap(); }
+        steps.iter().map(|(step, path, text)| {
+            fs::write(dir.join(path), text).unwrap();
+            let out = run_fixture_command(run(bin, &["build", "App"]).current_dir(&dir));
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "{step}, {}:\n{text}", bin.display());
+            let built: Vec<&str> = ["Extra", "Tool", "App"].into_iter()
+                .filter(|m| text.lines().any(|l| l.split_once("Built ").is_some_and(|(_, l)| l.split(' ').next() == Some(*m)))).collect();
+            format!("{step}: {built:?} {}", fs::read_to_string(dir.join("answer.txt")).unwrap())
+        }).collect::<Vec<_>>()
+    };
+    let (ours, stocks) = std::thread::scope(|s| {
+        let ours = s.spawn(|| build(&leap));
+        let stocks = build(&stock);
+        (ours.join().unwrap(), stocks)
+    });
+    for (ours, stocks) in ours.iter().zip(&stocks) { assert_eq!(ours, stocks); }
+    assert!(stocks[2].contains("false") && stocks[3].contains("true") && stocks[1].contains("[]"), "{stocks:?}");
+    let tool = dir_of(&stock).join(".lake/build/bin/tool");
+    let linked = fs::read(&tool).unwrap();
+    let out = run_fixture_command(run(&leap, &["build", "--olean-only", "+App"]).env("LEAP_EXACT_SET", "1"));
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && !text.contains("Tool") && !text.contains("tool"), "{text}");
+    assert!(fs::read(&tool).unwrap() == linked, "stock's program stays");
+}
+
 /// What a library or program needs is built before its first module, whichever command builds that: a chain of needs without an
 /// import between them, a needed program that a module looks for as it is elaborated and that the program runs, in `build`, `exe`
 /// and `test`, from a clean checkout and with the needed program gone, and what a change of each rebuilds. Programs of two packages

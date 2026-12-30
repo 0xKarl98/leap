@@ -5662,7 +5662,9 @@ impl Workspace {
         over: Option<Over<'_>>,
         dynlibs: &[PathBuf],
     ) -> bool {
-        if over.is_none() && self.runs_jobs() && self.build_needs(plan, modules, cfg) { return true; }
+        // Stock's builds are taken as they are: no job runs, and stock has built what they need.
+        let is_built_here = over.is_none() && self.runs_jobs() && !cfg.olean_only;
+        if is_built_here && self.build_needs(plan, modules, cfg) { return true; }
         let link_exes = matches!(leaves, Leaves::Programs | Leaves::Needed);
         let toolchain = over.map_or(self.base.as_path(), |over| over.base);
         assert!(self.work.get() != ProjectWork::None, "a build before the command may build the project's modules");
