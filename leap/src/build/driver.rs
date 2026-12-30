@@ -964,15 +964,16 @@ fn build_with(
         // makes of the projected image and them alone.
         let can_project = set.layers.is_some() && stripe.is_none();
         let replay_notice = run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE));
-        let prep = if is_ws_set && can_project && run_main.is_none() {
+        let mut prep = if is_ws_set && can_project && run_main.is_none() {
             packed_kernel_image(&set, &layout, &[], cache_source, true, &mut m.root_kernels.sources, &mut artifacts, &mut bound_program_extra)
                 .unwrap_or_else(|| start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &[], cache_source, false, &mut m.root_kernels.sources, &mut bound_program_extra, None))
         } else {
             start_prepare_dependencies(&mut artifacts, &modules, &set, &layout, &program_extra, cache_source, can_project, &mut m.root_kernels.sources, &mut bound_program_extra, replay_notice)
         };
+        if let KernelImagePrep::Projected(_, replay) = &mut prep { projected_replay = std::mem::take(replay); }
         let start_early = expect_kernel_work && ((lanes.is_none() && prep.is_cached())
             || (preselected_ws_kernel.is_none()
-                && (matches!(prep, KernelImagePrep::Projected(_))
+                && (matches!(prep, KernelImagePrep::Projected(..))
                     || (!*startup_only && prep.is_cached()))));
         if start_early {
             let dep_img = prep.finish();
@@ -1244,6 +1245,7 @@ fn build_with(
         && program_extra.is_empty()
         && cx.e.m.kernel.is_some()
         && deferred_dep_replay.is_none()
+        && (projected_replay.is_empty() || *startup_only)
         && !(is_ws_set && has_early_bootstrap);
     if !defer_kernel_init {
         if let Some(replay) = deferred_dep_replay.take() {
@@ -3175,7 +3177,8 @@ fn find_base_kernel_image(
 /// In-flight (or cached) preparation of the dependencies' kernel image, started right after `Modules::load_cached`
 /// so cold `kernel.image` replay overlaps with parser/runtime loading on another core.
 enum KernelImagePrep {
-    Projected(DependencyImage),
+    /// An image that has most of the set's modules or all, and the few it lacks, which the build's kernel replays over it.
+    Projected(DependencyImage, Vec<(usize, crate::kernel::worker::SectionAt)>),
     /// Shared lease already acquired at hit-check time so concurrent pruning cannot evict `kernel.image`
     /// before [`KernelImagePrep::finish`] uses it.
     Cached(super::cache::Lease, Vec<crate::kernel::worker::SectionAt>),
@@ -3189,7 +3192,7 @@ impl KernelImagePrep {
 
     fn finish(self) -> DependencyImage {
         match self {
-            Self::Projected(image) => image,
+            Self::Projected(image, _) => image,
             Self::Building(bg) => bg.join().expect("prepare the dependencies' kernel image"),
             Self::Cached(mut lease, placed) => {
                 lease.published();
@@ -3409,7 +3412,8 @@ fn packed_kernel_image_plan(
         let pre = super::checkpoint::find_ws_kernel(&source, &sections[..base], &base_artifacts, &wanted, min_matches)?;
         (super::cache::ws_kernel_root(&source), pre)
     } else {
-        let pre = dependency_kernel(&sections[..base], &base_artifacts, &wanted, &extra_by_name, suffix.len(), cache_source)?;
+        let min_matches = if program_extra.is_empty() { super::checkpoint::workspace_projection_min_matches(suffix.len()) } else { suffix.len() };
+        let pre = dependency_kernel(&sections[..base], &base_artifacts, &wanted, &extra_by_name, min_matches, cache_source)?;
         (super::cache::cache_root(cache_source), pre)
     };
     let (mut slots, mut end, missing) = project_kernel_slots(
@@ -3418,7 +3422,7 @@ fn packed_kernel_image_plan(
     )?;
     if !missing.is_empty() {
         // Prefer an exact snapshot. An installed module cannot import one absent from its image.
-        if !is_ws_set || try_read_dep_kernel_sections(&set.key(), set.modules.len(), cache_source).is_some() {
+        if try_read_dep_kernel_sections(&set.key(), set.modules.len(), cache_source).is_some() {
             return None;
         }
         if !projection_is_closed(&layout.imports[..set.modules.len()], base, &missing) {
@@ -3489,15 +3493,16 @@ fn packed_kernel_image(
     bound_extra: &mut Vec<(usize, crate::artifact::Hash)>,
 ) -> Option<KernelImagePrep> {
     let plan = packed_kernel_image_plan(set, layout, program_extra, cache_source, is_ws_set)?;
-    if !plan.replay.is_empty() { return None; }
+    // A workspace's image with modules to replay is taken before this, by the builds that use it.
+    if is_ws_set && !plan.replay.is_empty() { return None; }
     for (k, hash) in plan.sections { artifacts.set_kernel(k as usize, hash); }
     sources.image_slots = Some(plan.slots);
     *bound_extra = plan.bound_extra;
-    Some(KernelImagePrep::Projected(plan.image))
+    Some(KernelImagePrep::Projected(plan.image, plan.replay))
 }
 
 /// Keep the recovery log in elaborator indices. Only registration and kernel requests use image slots.
-fn replay_projected_modules(cx: &mut Cx, replay: Vec<(usize, crate::kernel::worker::SectionAt)>) {
+pub(super) fn replay_projected_modules(cx: &mut Cx, replay: Vec<(usize, crate::kernel::worker::SectionAt)>) {
     if replay.is_empty() { return; }
     let meta = &mut cx.e.m;
     let sources = &mut meta.root_kernels.sources;
@@ -4076,9 +4081,12 @@ fn start_prepare_dependencies(
     KernelImagePrep::Building(bg)
 }
 
-/// The language server's: the image of SET, whose layout alone is LAYOUT, for its base. As a build it takes the exact one, else one that has all of
-/// its modules or can be extended to ([`packed_kernel_image`], [`extend_dependency_image`]), else makes the exact one.
-pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet, layout: &Layout, source: &Path) -> std::io::Result<DependencyImage> {
+/// The language server's: the image of SET, whose layout alone is LAYOUT, for its base, and the modules to replay over it
+/// ([`replay_projected_modules`]). As a build it takes the exact one, else one that has all of its modules but a few or can be extended
+/// to ([`packed_kernel_image`], [`extend_dependency_image`]), else makes the exact one.
+pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet, layout: &Layout, source: &Path)
+    -> std::io::Result<(DependencyImage, Vec<(usize, crate::kernel::worker::SectionAt)>)>
+{
     use crate::artifact::Section;
     let mut placed = Vec::with_capacity(set.modules.len());
     for (k, module) in set.modules.iter().enumerate() {
@@ -4095,7 +4103,7 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
         if projected.is_none() && extend_dependency_image(set, layout, &[], &placed, &cx.artifacts, modules, source)? {
             projected = packed_kernel_image(set, layout, &[], source, false, sources, &mut cx.artifacts, &mut Vec::new());
         }
-        if let Some(image) = projected { return Ok(image.finish()); }
+        if let Some(KernelImagePrep::Projected(image, replay)) = projected { return Ok((image, replay)); }
     }
     prepare_dependency_image(source, &key, &placed, |staging| {
         let modules = cx.e.m.modules.as_ref().expect("the build's modules");
@@ -4108,7 +4116,7 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
             BootstrapImageError::Kernel(e) => std::io::Error::other(format!("kernel worker: {e}")),
             BootstrapImageError::Internal(e) | BootstrapImageError::Write(e) => std::io::Error::other(e),
         })
-    })
+    }).map(|image| (image, Vec::new()))
 }
 
 /// The dependencies' kernel image in the build cache and the kernel sections it replays.

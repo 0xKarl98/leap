@@ -12,7 +12,7 @@ use super::deps::{DependencySet, SetText};
 use super::driver::{
     self, CommandParser, Cx, Lent, SET_DATA, SET_PARTIAL_AXIOMS, SET_UNEXPOSED_DEFS, Stages, apply_parser_effects,
     deps_snapshot_with_progress, enter_module, install_dependencies, lean_exception, message,
-    prepare_dependencies, submit_declarations, visible_renames,
+    prepare_dependencies, replay_projected_modules, submit_declarations, visible_renames,
 };
 use super::layout::Layout;
 use super::plan;
@@ -898,7 +898,7 @@ impl LspBase {
         }
 
         lsp_phase("open: elab setup");
-        let mut kernel_lease = kernel_worker
+        let kernel_image = kernel_worker
             .is_ok()
             .then(|| prepare_dependencies(&mut cx, &base, &base_layout(&base), &cache_source))
             .transpose().map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
@@ -909,8 +909,10 @@ impl LspBase {
             }
             Err(reason) => Some(reason),
         };
-        if cx.e.m.kernel.is_some() {
-            kernel_lease = install_dependencies(&mut cx, kernel_lease.take().expect("kernel image"));
+        let mut kernel_lease = None;
+        if let Some((image, replay)) = kernel_image {
+            kernel_lease = install_dependencies(&mut cx, image);
+            if cx.e.m.root_kernels.sources.image_slots.is_some() { replay_projected_modules(&mut cx, replay); }
         }
         lsp_phase("open: kernel dependencies");
         Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease })
