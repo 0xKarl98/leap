@@ -147,7 +147,7 @@ pub(super) mod compiler;
 mod epochs;
 pub(super) mod lifetimes;
 mod maps;
-pub(super) use realize::{BOOTSTRAP_CONTEXT, K_MODULES, cell_context, check_global_constant, owned as retain_value, published as publish_value, retain_cell_value, transient as freeze_value};
+pub(super) use realize::{BOOTSTRAP_CONTEXT, K_MODULES, cell_context, check_global_constant, owned as retain_value, owned_delta as retain_updated_value, published as publish_value, retain_cell_value, transient as freeze_value};
 
 pub(super) use async_consts::{K_ASYNC_CONSTS, view_field as async_consts_field};
 
@@ -1563,6 +1563,10 @@ pub struct Exts {
     dep_dup_owners: FxHashMap<u32, smallvec::SmallVec<[usize; 2]>>,
     /// Imported dependency function IDs shadowed by a build module's IR declaration (e.g. `MetaRuntime` shadowing).
     shadowed_imported_fids: FxHashSet<u32>,
+    /// The functions that resolved to an `extern` in the current module's environment. Of a function that a module exports
+    /// without its body, an importer that doesn't load the module's IR (by `meta import`) has only this view, so another
+    /// module resolves it again.
+    resolved_externs: FxHashSet<u32>,
     /// `lean_module_idx`'s answers by native name, with the module, view and owners revision they hold for.
     module_idx_memo: Option<ModuleIdxMemo>,
     /// Realization queries alternate between the caller and a saved view. Keep the last view's
@@ -14036,6 +14040,11 @@ pub(super) fn note_build_decl_resolved<C: Core>(rt: &mut Rt<H<C>>, id: u32) {
     }
 }
 
+/// Function `f` resolved to an `extern` in the current module's environment.
+pub(super) fn note_extern_resolved<C: Core>(rt: &mut Rt<H<C>>, f: u32) {
+    rt.host.exts.resolved_externs.insert(f);
+}
+
 /// Collect function IDs shared across colliding dependency image pairs (`rt.ir_dup_collisions`) and
 /// their owning dependency image indices so `enter_module` rebinds them per importer without touching
 /// single-owner dependency functions.
@@ -14102,10 +14111,21 @@ fn forget_left_code<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.eval_scoped.clear();
 }
 
-/// Reset any resolved multi-owner or shadowed runtime functions when entering a new module so the next call
-/// resolves the new module's visible owner. Zero cost when no IR name has multiple owners.
+/// A module begins: the functions that resolved to an `extern` in the last module's environment resolve again.
+fn forget_resolved_externs<C: Core>(rt: &mut Rt<H<C>>) {
+    for f in std::mem::take(&mut rt.host.exts.resolved_externs) {
+        // One with an initializer keeps its value.
+        if rt.has_init(f) { continue; }
+        rt.reset_fun_for_rebind(f);
+        rt.host.exts.resolved_ir.remove(&f);
+    }
+}
+
+/// Reset any resolved multi-owner or shadowed runtime functions, and those that resolved to an `extern`, when entering a new
+/// module so the next call resolves the new module's visible owner. Zero cost when there are none.
 fn rebind_multi_owner_fns<C: Core>(rt: &mut Rt<H<C>>) {
     forget_left_code(rt);
+    forget_resolved_externs(rt);
     if !rt.host.exts.has_multi_owner_ir() {
         return;
     }
@@ -16757,6 +16777,16 @@ fn declaration_entry<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, nam
         }
     }
     let Some(i) = lean_module_idx(rt, name)? else { return Ok(Lookup::Local); };
+    // Of the one module: the state at this level holds every import's entries, whose cold data it would open.
+    if level != 0 && let Some((K_SERVER_EXTS, view)) = exts.external_word() {
+        match single_module_server_entries(rt, view, ext_idx(ext.field(0)), i)? {
+            SingleModule::Entries(entries) => {
+                return Ok(Lookup::Imported(entries.and_then(|es| search_declaration_entries_opt(es.ref_handle(), name, keys))));
+            }
+            SingleModule::OutOfRange => return Ok(Lookup::Lean),
+            SingleModule::Fallback => {}
+        }
+    }
     let s = state_from_array(rt, ext.field(0), exts)?;
     let modules = s.ref_handle().field(0);
     if i >= modules.array_size() { return Ok(Lookup::Lean); }
