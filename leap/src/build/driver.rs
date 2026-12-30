@@ -3173,6 +3173,13 @@ fn find_base_kernel_image(
             consider(&mut best, pre.dir.join("kernel.image"), pre.sections, Some(pre.lease_file));
         }
     }
+    // The entry that an image is extended from is used, as one that serves a build is: the cache lets go of the others first.
+    if let Some((path, _, Some(_))) = &best
+        && let Some(dir) = path.parent()
+        && let (Some(root), Some(key)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+    {
+        super::cache::touch_lease(root, key);
+    }
     best
 }
 
@@ -3357,6 +3364,7 @@ fn extend_dependency_image(
     hash.update(image.cache_key.as_bytes());
     for &k in &missing { hash.update(&set.modules[k].hash); }
     let key = KernelImageKeys::dependencies().key(hash.finalize().as_bytes());
+    super::cache::touch_lease(&super::cache::cache_root(source), &image.cache_key);
     let failed = |e| snapshot_error(&super::cache::cache_root(source).join(&key), e);
     let mut lease = super::cache::Lease::try_acquire(source, &key).map_err(failed)?;
     let mut refused = false;

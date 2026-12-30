@@ -562,6 +562,17 @@ for i in 1 2 3; do
   gap "gap-large$i"
 done
 [ "$(images)" = "$n" ] || { cat "$work/gap-large"?.log >&2; fail "gap: $(images) images after the builds of a project of many modules, not $n"; }
+# After many edits of a package that such a project takes, each of which leaves a snapshot and an image of the new set, the cache still has the
+# downloaded package's image, which each is made from.
+printf '\nrequire few from "%s"\n' "$work/few" >> lakefile.lean
+(exec -a lake "$leap" update) > "$work/gap-edits-update.log" 2>&1 || { cat "$work/gap-edits-update.log" >&2; fail "gap: lake update with the package again failed"; }
+sed -i '1i import Few' Own.lean
+for i in 1 2 3 4 5 6; do
+  printf '\ntheorem Few.edit%s : Dep.val = 41 := Few.val\n' "$i" >> "$work/few/Few.lean"
+  leap build Own > "$work/gap-edits$i.log" 2>&1 || { cat "$work/gap-edits$i.log" >&2; fail "gap: the build after edit $i of a package failed with the server down"; }
+  settle
+  gap "gap-edits$i"
+done
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
