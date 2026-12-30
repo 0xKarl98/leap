@@ -62,11 +62,23 @@ private def runConfigCLI (config : LoadConfig) (act : LoggerIO α) : IO α :=
 elab "lakeInternal% " mod:ident name:ident : term =>
   return .const (mkPrivateNameCore mod.getId name.getId) []
 
+/-- Whether `runPostUpdateHooks` has something to run for `pkg`. -/
+def hasPostUpdateHooks (pkg : Package) : BaseIO Bool := do
+  if pkg.postUpdateHooks.isEmpty then return false
+  return pkg.isRoot || pkg.baseName != `mathlib || (← IO.getEnv "MATHLIB_NO_CACHE_ON_UPDATE").isSome
+
 /-- Lake's `Package.runPostUpdateHooks`, but for the hook of a dependency on Mathlib: it downloads the builds of stock's
 Lean, and leap has a cache of its own. It runs when the user has set its switch, `MATHLIB_NO_CACHE_ON_UPDATE`. -/
 def runPostUpdateHooks (pkg : Package) : LakeT LoggerIO PUnit := do
-  if !pkg.isRoot && pkg.baseName == `mathlib && (← IO.getEnv "MATHLIB_NO_CACHE_ON_UPDATE").isNone then return
-  (lakeInternal% Lake.Load.Resolve Lake.Package.runPostUpdateHooks) pkg
+  if ← hasPostUpdateHooks pkg then (lakeInternal% Lake.Load.Resolve Lake.Package.runPostUpdateHooks) pkg
+
+/-- Lake's update of the dependencies of the workspace of `config`, all or `toUpdate`: they are materialized, and the manifest is written.
+The packages' post-update hooks are left to run (`runPostUpdateHooks`). -/
+def updateDependencies (config : LoadConfig) (toUpdate : NameSet) : LoggerIO Workspace := do
+  let (ws, entries) ← (lakeInternal% Lake.Load.Resolve Lake.Workspace.updateAndMaterializeCore)
+    (← Lake.loadWorkspaceRoot config) toUpdate config.leanOpts config.updateToolchain
+  (lakeInternal% Lake.Load.Resolve Lake.Workspace.writeManifest) ws entries
+  return ws
 
 /-- The workspace in the current directory as Lake loads it, with the toolchain installed at `installPath`. -/
 unsafe def loadWorkspaceHere (installPath : String) : IO Workspace := do
@@ -145,22 +157,29 @@ def withLeapExecutables (ws : Workspace) : Workspace :=
       return exe.file
   ws.addFacetConfig build.toFacetConfig
 
+/-- The configuration under which the packages' post-update hooks run: they build with `nativesSysroot`, and without Lake's cache. -/
+unsafe def loadConfigForHooks (installPath nativesSysroot : String) : IO LoadConfig := do
+  let config ← loadConfigHere installPath
+  let install ← LeanInstall.get (System.FilePath.mk nativesSysroot) (collocated := true)
+  return { config with lakeEnv := { config.lakeEnv with lean := install, lake := .ofLean install, noCache := true } }
+
+/-- Run the post-update hooks of the packages of `ws`, which is unlocked: they can start `lake` in it. -/
+def runAllPostUpdateHooks (config : LoadConfig) (ws : Workspace) : IO Unit :=
+  runConfigLogged config do (withLeapExecutables ws).runLakeT do ws.packages.forM runPostUpdateHooks
+
 /-- `lake update PACKAGE…` in the current directory, with the toolchain installed at `installPath` and Lake build
 hooks using `nativesSysroot`: Lake's `updateManifest`, which resolves the root's dependencies (all, or `packages`
 and what they require), materializes them, writes the manifest and runs the packages' post-update hooks, its log
-printed as Lake prints it. The hooks run once the workspace is unlocked: they can start `lake` in it. Exits 1 when it
-fails. -/
+printed as Lake prints it. Exits 1 when it fails. -/
 unsafe def update (installPath nativesSysroot : String) (packages : List String) : IO Unit := do
-  let config ← loadConfigHere installPath
-  let install ← LeanInstall.get (System.FilePath.mk nativesSysroot) (collocated := true)
-  let config := { config with lakeEnv := { config.lakeEnv with lean := install, lake := .ofLean install, noCache := true } }
+  let config ← loadConfigForHooks installPath nativesSysroot
   let toUpdate := packages.foldl (·.insert <| stringToLegalOrSimpleName ·) {}
-  let ws ← runConfigCLI config do
-    let (ws, entries) ← (lakeInternal% Lake.Load.Resolve Lake.Workspace.updateAndMaterializeCore)
-      (← Lake.loadWorkspaceRoot config) toUpdate config.leanOpts config.updateToolchain
-    (lakeInternal% Lake.Load.Resolve Lake.Workspace.writeManifest) ws entries
-    return ws
-  runConfigLogged config do (withLeapExecutables ws).runLakeT do ws.packages.forM runPostUpdateHooks
+  runAllPostUpdateHooks config (← runConfigCLI config (updateDependencies config toUpdate))
+
+/-- The post-update hooks that `metaUpdate` left. -/
+unsafe def postUpdate (installPath nativesSysroot : String) : IO Unit := do
+  let config ← loadConfigForHooks installPath nativesSysroot
+  runAllPostUpdateHooks config (← runConfigCLI config (Lake.loadWorkspace config))
 
 /-- Sorted JSON array of every Lean frontend option name registered in `getOptionDecls`. -/
 def frontendOptionsJson (frontend : OptionDecls) : String :=
@@ -1607,6 +1626,14 @@ unsafe def runMain : List String → IO Unit
   | "meta-sources" :: out :: installPath :: keep :: nativesSysroot :: nativesOut :: specs => do
       let ws ← loadWorkspaceWithSources installPath (out ++ ".root")
       workspaceMeta ws out keep nativesSysroot nativesOut specs
+  | "meta-update" :: out :: installPath :: keep :: nativesSysroot :: nativesOut :: specs => do
+      let config ← loadConfigHere installPath
+      let ws ← runConfigCLI config (updateDependencies config {})
+      -- What the hooks do can change the plan, and they need this process gone: they can start `lake` in the workspace.
+      if ← ws.packages.anyM (hasPostUpdateHooks ·) then
+        IO.FS.writeFile (out ++ ".hooks") ""
+      else
+        workspaceMeta ws out keep nativesSysroot nativesOut specs
   | "meta" :: out :: installPath :: keep :: nativesSysroot :: nativesOut :: specs => do
       workspaceMeta (← loadWorkspaceForCLI installPath) out keep nativesSysroot nativesOut specs
   | ["executable", input, out, installPath, kit] => do
@@ -1630,11 +1657,12 @@ unsafe def runMain : List String → IO Unit
       script ws pkg name args
   | ["fetch-source", installPath, name] => fetchSource installPath name
   | "update" :: installPath :: nativesSysroot :: packages => do update installPath nativesSysroot packages
+  | ["post-update", installPath, nativesSysroot] => do postUpdate installPath nativesSysroot
   | _ => throw <| IO.userError <|
       "expected `options TARGETS PREFIX`, `plan OUT PREFIX KEEP TARGET…`, `natives LIBRARIES OUT PREFIX NATIVES-SYSROOT`, " ++
       "`custom-targets TARGETS PREFIX NATIVES-SYSROOT`, `stock MODULES OUT PREFIX GITHASH`, " ++
       "`stock-native MODULES OUT PREFIX GITHASH`, `driver KIND OUT PREFIX`, " ++
-      "`script PACKAGE NAME PREFIX NATIVES-SYSROOT ARG…`, `fetch-source PREFIX NAME` or `update PREFIX NATIVES-SYSROOT PACKAGE…`"
+      "`script PACKAGE NAME PREFIX NATIVES-SYSROOT ARG…`, `fetch-source PREFIX NAME`, `update PREFIX NATIVES-SYSROOT PACKAGE…` or `post-update PREFIX NATIVES-SYSROOT`"
 
 end Leap.LakeOptions
 

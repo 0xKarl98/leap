@@ -5000,7 +5000,10 @@ impl Workspace {
             log_progress(cfg, "Resolving workspace...");
             *announced_resolving = true;
         }
-        self.update_without_manifest(cfg)?;
+        // Without a manifest the resolver makes it and goes on to the plan. Lake's output is shown as it comes until then: a clone can take
+        // minutes.
+        let mut updating = self.lake_update().begin(&mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
+        let shown = cfg.show_info() || cfg.is_raw_lean();
         let run_tag = leap_sys::fs::unique_name();
         // Under `--olean-only` or `--no-targets`, never prepare a native sysroot or trigger inline native builds in `LakeOptions meta`.
         let (natives_sysroot_arg, natives_search_opt, natives_out_opt) = if cfg.olean_only || is_no_targets {
@@ -5118,7 +5121,11 @@ impl Workspace {
             } else {
                 None
             };
-            args[0] = if source_lock.is_some() { "meta-sources" } else { "meta" }.into();
+            args[0] = if updating.is_some() { "meta-update" } else if source_lock.is_some() { "meta-sources" } else { "meta" }.into();
+            let updates = updating.is_some();
+            let hooks = meta_out.with_extension("json.hooks");
+            let _hooks_guard = TempPath::new(hooks.clone());
+            if updates && shown { clear_any_transient(); }
             let _root_guard = TempPath::new(root_out.clone());
             let _root_tmp_guard = TempPath::new(root_tmp);
             let mut root_handled = false;
@@ -5129,6 +5136,7 @@ impl Workspace {
                 &leap,
                 &self.dir,
                 &run_env,
+                (updates && shown).then_some((cfg.stream, manifest_path.as_path())),
                 |stdin| {
                     if source_lock.is_some() && !root_handled && root_out.is_file() {
                         root_handled = true;
@@ -5151,6 +5159,8 @@ impl Workspace {
                         return;
                     }
                     drop(source_lock.take());
+                    // What a target or library runs next can start `lake` in the workspace, which waits for the end of the update.
+                    drop(updating.take());
                     meta_handled = true;
                     let res = std::fs::read(&meta_out)
                         .map_err(|e| format!("{}: {e}", meta_out.display()))
@@ -5306,6 +5316,15 @@ impl Workspace {
             if let Some(e) = fetch_error { return Err(e.into_plan_error()); }
             let _ = std::fs::remove_file(&meta_out);
             if code == 0 { self.store_lake_configs(&githash); }
+            if code != 0 && updates && !has_manifest(&self.dir) { return Err(PlanError::Update(output)); }
+            if code == 0 && updating.is_some() && hooks.is_file() {
+                print_resolver_output(cfg, &output);
+                let io = if shown { ProgramIo::Logged(cfg.stream) } else { ProgramIo::Captured };
+                let (code, output) = self.lake_update().run("post-update", &[], io).unwrap_or_else(|e| fail(&e));
+                if code != 0 { return Err(PlanError::Update(if shown { Vec::new() } else { output })); }
+                updating = None;
+                continue;
+            }
             if code != 0 {
                 let text = String::from_utf8_lossy(&output);
                 if !inline_custom_targets_sent && text.contains("unknown target `") {
@@ -5537,6 +5556,7 @@ impl Workspace {
                 let ctx_bg = plan_cache::context_key(&resolver, &leap, &self.dir, &self.prefix);
                 if !pkg_configs.is_empty()
                     && output.is_empty()
+                    && !updates
                     && !self.lake_config_dir().join("has-messages").exists()
                     && plan_cache::can_cache(&catalog_obs)
                 {
@@ -8762,7 +8782,7 @@ impl Workspace {
         let update = self.lake_update();
         let _lock = update.lock(true, &mut |line| log_progress(cfg, line)).unwrap_or_else(|e| fail(&e));
         self.prepared_resolver(cfg);
-        update.run(packages, ProgramIo::Followed).unwrap_or_else(|e| fail(&e)).0
+        update.run("update", packages, ProgramIo::Followed).unwrap_or_else(|e| fail(&e)).0
     }
 
     fn lake_update(&self) -> LakeUpdate<'_> {
@@ -13766,6 +13786,8 @@ struct Follow {
     path: PathBuf,
     offset: u64,
     to: LogStream,
+    /// Nothing more is copied once this file is there.
+    until: Option<PathBuf>,
 }
 
 impl Follow {
@@ -13775,7 +13797,7 @@ impl Follow {
         let Ok(mut file) = std::fs::File::open(&self.path) else { return };
         if file.seek(std::io::SeekFrom::Start(self.offset)).is_err() { return; }
         let mut new = Vec::new();
-        if file.read_to_end(&mut new).is_err() || new.is_empty() { return; }
+        if file.read_to_end(&mut new).is_err() || new.is_empty() || self.until.as_ref().is_some_and(|file| file.exists()) { return; }
         self.offset += new.len() as u64;
         let mut out: Box<dyn Write> = match self.to {
             LogStream::Build => Box::new(std::io::stdout().lock()),
@@ -13789,7 +13811,7 @@ impl Follow {
 fn quiet_build_with_poll(
     build: &mut Command,
     log: &Path,
-    mut follow: Option<Follow>,
+    mut follow: Option<&mut Follow>,
     attached: bool,
     mut on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> Result<std::process::ExitStatus, ProgramError> {
@@ -14101,7 +14123,7 @@ fn fetch_sources(
     let results = leap_sys::process::join_managed_children(|| {
         crate::build::par::map_with_threads(names, leap_sys::process::SOURCE_FETCHES, |name| {
             let args = [String::from("fetch-source"), prefix.display().to_string(), name.clone()];
-            run_program_core(set, "LakeOptions", &args, app, cwd, &env, ProgramIo::Captured, true, |_| {})
+            run_program_core(set, "LakeOptions", &args, app, cwd, &env, ProgramIo::Captured, true, None, |_| {})
                 .map(|(code, _, output)| (code, output))
         })
     });
@@ -14184,6 +14206,9 @@ impl UpdateError {
     }
 }
 
+/// An update of a workspace without a manifest: as long as it lives, other commands wait for the update's end.
+struct Updating { _lock: Option<std::fs::File> }
+
 impl LakeUpdate<'_> {
     fn state(&self) -> PathBuf { self.dir.join(".lake/leap") }
 
@@ -14226,25 +14251,29 @@ impl LakeUpdate<'_> {
         }
     }
 
+    /// The lock for an update of a workspace without a manifest. None when it has one, which another command can have made meanwhile.
+    fn begin(&self, progress: &mut dyn FnMut(&str)) -> Result<Option<Updating>, String> {
+        if self.wait(progress)? { return Ok(None); }
+        let lock = self.lock(true, progress)?;
+        Ok((!has_manifest(self.dir)).then_some(Updating { _lock: lock }))
+    }
+
     /// Update a workspace without a manifest, or wait for the command that does.
     fn make_manifest(&self, io: ProgramIo, progress: &mut dyn FnMut(&str)) -> Result<(), UpdateError> {
-        if self.wait(progress)? { return Ok(()); }
-        let _lock = self.lock(true, progress)?;
-        // Another command can have made it meanwhile.
-        if has_manifest(self.dir) { return Ok(()); }
-        match self.run(&[], io)? {
+        let Some(_updating) = self.begin(progress)? else { return Ok(()) };
+        match self.run("update", &[], io)? {
             (0, _) => Ok(()),
             (_, output) => Err(UpdateError::Lake(output)),
         }
     }
 
-    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`): the exit status
-    /// and Lake's output.
-    fn run(&self, packages: &[String], io: ProgramIo) -> Result<(i32, Vec<u8>), String> {
+    /// Lake's update of the dependencies `packages`, or of all, in the resolver (LakeOptions' `update`), or what is left of one, the packages'
+    /// hooks (`post-update`): the exit status and Lake's output.
+    fn run(&self, command: &str, packages: &[String], io: ProgramIo) -> Result<(i32, Vec<u8>), String> {
         let leap = leap_sys::process::current_exe().map_err(|e| e.to_string())?;
         let state = self.state();
         let (sysroot, search) = lake_sysroot(&state, &leap)?;
-        let args: Vec<String> = ["update".to_string(), self.prefix.display().to_string(), sysroot.display().to_string()]
+        let args: Vec<String> = [command.to_string(), self.prefix.display().to_string(), sysroot.display().to_string()]
             .into_iter().chain(packages.iter().cloned()).collect();
         let resolver = resolver(self.base);
         let mut env = resolver_given(&resolver, self.base).to_vec();
@@ -14272,24 +14301,26 @@ fn run_resolver_io(set: &Path, args: &[String], app: &Path, cwd: &Path, env: &[(
 {
     plan_cache::invalidate_query_cache();
     let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone()))).collect();
-    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, io, true, |_| {}).unwrap_or_else(|e| e.exit());
+    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, io, true, None, |_| {}).unwrap_or_else(|e| e.exit());
     plan_cache::invalidate_query_cache();
     res
 }
 
 /// [`run_resolver`] with piped stdin and a poll callback so the parent can exchange data with the running resolver
-/// (`LakeOptions meta` writing metadata and then reading reached native libraries from stdin).
+/// (`LakeOptions meta` writing metadata and then reading reached native libraries from stdin). With `live`, its output is copied as it comes to
+/// where that build log goes, until that file is there. The result has the output that was not shown.
 fn run_resolver_interactive(
     set: &Path,
     args: &[String],
     app: &Path,
     cwd: &Path,
     env: &[(&str, String)],
+    live: Option<(LogStream, &Path)>,
     on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>) {
     plan_cache::invalidate_query_cache();
     let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| ((*k).to_owned(), Some(v.clone()))).collect();
-    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, ProgramIo::Piped, true, on_poll).unwrap_or_else(|e| e.exit());
+    let res = run_program_core(set, "LakeOptions", args, app, cwd, &env, ProgramIo::Piped, true, live, on_poll).unwrap_or_else(|e| e.exit());
     plan_cache::invalidate_query_cache();
     res
 }
@@ -14344,7 +14375,7 @@ impl ReplayNotice {
 fn run_program(set: &Path, module: &str, args: &[String], app: &Path, cwd: &Path, env: &[(String, Option<String>)], io: ProgramIo)
     -> (i32, Option<lean_rt::prims::io::Observed>, Vec<u8>)
 {
-    run_program_core(set, module, args, app, cwd, env, io, false, |_| {}).unwrap_or_else(|e| e.exit())
+    run_program_core(set, module, args, app, cwd, env, io, false, None, |_| {}).unwrap_or_else(|e| e.exit())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14357,6 +14388,7 @@ fn run_program_core(
     env: &[(String, Option<String>)],
     io: ProgramIo,
     isolate_lake_config: bool,
+    live: Option<(LogStream, &Path)>,
     on_poll: impl FnMut(&mut Option<std::process::ChildStdin>),
 ) -> Result<(i32, Option<lean_rt::prims::io::Observed>, Vec<u8>), ProgramError> {
     let temp = TempDir::try_new("leap-run")?;
@@ -14408,9 +14440,9 @@ fn run_program_core(
     let to = match io {
         ProgramIo::Followed => Some(LogStream::Build),
         ProgramIo::Logged(stream) => Some(stream),
-        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => None,
+        ProgramIo::Captured | ProgramIo::Piped | ProgramIo::Attached => live.map(|(to, _)| to),
     };
-    let follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to });
+    let mut follow = to.map(|to| Follow { path: out.join(format!("{run_main}.run")), offset: 0, to, until: live.map(|(_, file)| file.to_owned()) });
     let stdin = match io {
         ProgramIo::Captured | ProgramIo::Logged(_) => Stdio::null(),
         ProgramIo::Piped => Stdio::piped(),
@@ -14423,7 +14455,7 @@ fn run_program_core(
     let mut replay_notice = (attached.is_some() && std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .then(|| ReplayNotice::new(out.join(crate::build::driver::REPLAY_NOTICE_FILE)));
     let mut on_poll = on_poll;
-    let status = quiet_build_with_poll(build.current_dir(cwd).stdin(stdin), &log, follow, attached.is_some(), |stdin| {
+    let status = quiet_build_with_poll(build.current_dir(cwd).stdin(stdin), &log, follow.as_mut(), attached.is_some(), |stdin| {
         on_poll(stdin);
         if let Some(notice) = replay_notice.as_mut()
             && let Some(line) = notice.poll(std::time::Instant::now())
@@ -14443,7 +14475,8 @@ fn run_program_core(
             &log,
         ).into());
     }
-    let (code, output) = program_exit(&out, &run_main, &dir.join("build.log"), io);
+    let (code, mut output) = program_exit(&out, &run_main, &dir.join("build.log"), io);
+    if let Some(shown) = follow.filter(|_| live.is_some()) { output.drain(..(shown.offset as usize).min(output.len())); }
     let observed = std::fs::read(out.join(format!("{run_main}.observed"))).ok()
         .map(|o| serde_json::from_slice(&o)).transpose().map_err(|e| format!("parse {module} observations: {e}"))?;
     drop(temp);
