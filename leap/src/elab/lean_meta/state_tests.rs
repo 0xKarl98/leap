@@ -628,6 +628,15 @@ fn lazy_native_terms_declare_reachable_universes_before_returning_to_lean() {
     }).unwrap().join().unwrap();
 }
 
+/// `m` as Lean code extends it: with a declaration `name` like `decl`, of an index of its own.
+fn extended<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>, decl: &Obj<lean::MetavarDecl>, name: &str, index: usize) -> Obj<lean::MetavarContext> {
+    let mut decl = decl.clone().into_mut();
+    decl.set_index(Obj::<Nat>::small(1000 + index));
+    let name = rt.elab().m.st().names.str(crate::name::Name::ANON, name);
+    let name = super::super::syntax::lean_name_owned(&mut rt.host, name);
+    with_decl(rt, m, name.borrow(), decl.into_obj())
+}
+
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn released_sync_contexts_are_collected_and_pinned_contexts_restore() {
@@ -647,13 +656,20 @@ fn released_sync_contexts_are_collected_and_pinned_contexts_restore() {
             // Retain the base checkpoint just as a callback holding a version index does.
             let pin = base.clone();
             rt.elab().m.assign(id, prop);
+            let decl = declaration(base.borrow()).to_owned();
             let assigned = write_back(rt, base, &[root]).unwrap();
+            let native = rt.host.sync.versions.len() - 1;
+            // A context that only Lean code extended.
+            let lean = extended(rt, assigned.borrow(), &decl, "released", 0);
+            drop(assigned);
+            sync(rt, lean.borrow()).unwrap();
             let released = rt.host.sync.versions.len() - 1;
             let other = rt.elab().m.new_mvar(ty, MKind::Natural);
-            let mut current = hand_over(rt, assigned, &[other]).unwrap();
-            // Cross the periodic collection boundary while Lean retains a rollback checkpoint.
-            for _ in 0..4096 { current = hand_over(rt, current, &[]).unwrap(); }
+            let current = hand_over(rt, lean, &[other]).unwrap();
+            rt.host.sync.collect_versions();
             assert!(rt.host.sync.versions[pinned].point.is_some());
+            // The engine assigned `root` between the two: a context built from this one needs its save point.
+            assert!(rt.host.sync.versions[native].point.is_some());
             assert!(rt.host.sync.versions[released].point.is_none());
             assert!(rt.host.sync.versions[released].obj.is_none());
             assert!(rt.host.sync.versions.last().unwrap().point.is_some());
@@ -803,6 +819,64 @@ fn check_native_updates() {
         rt.host.sync.end_declaration();
         rt.host.hs.end_declaration();
     });
+}
+
+/// Two contexts that Lean code built from one it let go of: coming to the second, the engine keeps what it did by itself
+/// before the common one, an assignment to a variable that no context told Lean of (#1600).
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn contexts_built_from_a_released_one_keep_native_state() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let root = elab.m.new_mvar(ty, MKind::Natural);
+        let hidden = elab.m.new_mvar(ty, MKind::Natural);
+        let (E::MVar(id), E::MVar(hidden)) = (elab.m.st.get(root), elab.m.st.get(hidden)) else { unreachable!() };
+        elab.m.assign(id, prop);
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let entry = initial(rt, &[root]).unwrap();
+            let decl = declaration(entry.borrow()).to_owned();
+
+            // The engine assigns the hidden variable, and then Lean code extends the entry.
+            rt.elab().m.assign(hidden, prop);
+            let common = extended(rt, entry.borrow(), &decl, "common", 0);
+            sync(rt, common.borrow()).unwrap();
+            let [first, second] = [("first", 1), ("second", 2)].map(|(name, index)| extended(rt, common.borrow(), &decl, name, index));
+            drop(common);
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), Some(prop));
+            drop((first, second));
+
+            // The common context had the engine's version below it, which is gone when Lean code comes back to it.
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+            rt.elab().m.assign(hidden, prop);
+            let native = hand_over(rt, entry.clone(), &[]).unwrap();
+            let common = extended(rt, native.borrow(), &decl, "common again", 3);
+            sync(rt, common.borrow()).unwrap();
+            drop(native);
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+            sync(rt, common.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), Some(prop));
+            let [first, second] = [("first again", 4), ("second again", 5)].map(|(name, index)| extended(rt, common.borrow(), &decl, name, index));
+            drop(common);
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), Some(prop));
+            drop((first, second, entry, decl));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
 }
 
 /// A newer context Lean holds comes back with the engine's state after Lean restored an earlier one, also the

@@ -979,6 +979,12 @@ impl<C: Core> Sync<C> {
         }
     }
 
+    /// Put a version that left the path back on it, above whatever is the last one now. What the engine did by itself between
+    /// the versions it was recorded above and this one counts as this one's.
+    fn attach_version(&mut self, v: Version<C::Point>) {
+        self.push_version(Version { native: true, ..v });
+    }
+
     fn push_version(&mut self, mut v: Version<C::Point>) {
         let idx = self.versions.len();
         let addr = if let Some(o) = v.obj.as_ref() {
@@ -1068,7 +1074,7 @@ impl<C: Core> Sync<C> {
         if self.held.get(&v.addr()).is_some_and(|h| h.seq == v.seq) {
             self.held.remove(&v.addr());
         }
-        self.push_version(v);
+        self.attach_version(v);
         self.scanned_revision = None;
         true
     }
@@ -1082,12 +1088,12 @@ impl<C: Core> Sync<C> {
         // extension of another version. So these are collected rarely, and only the empty ones often: `base_of` passes over them.
         if self.until_collection == 0 {
             self.collect_versions();
-            self.until_collection = 1;
+            self.until_collection = self.live_versions.len().max(64);
         }
         self.until_collection -= 1;
         if self.until_empty_collection == 0 {
             self.collect_empty_versions();
-            self.until_empty_collection = 1;
+            self.until_empty_collection = self.live_versions.len().max(64);
         }
         self.until_empty_collection -= 1;
     }
@@ -2370,7 +2376,7 @@ pub fn callback_context<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Expr]) -> R<
     sync.depth = depth;
     sync.record(Version { obj: Some(base), point: Some(point), seq: 0, mvars: n, open: IdSet::default(), lmvars: IdSet::default(),
         lopen: IdSet::default(), depth, declared: IdSet::default(), renamed, clamped: false, scan_open: false, maps_empty: false, is_empty: false, native: true });
-    rt.host.sync.push_version(last);
+    rt.host.sync.attach_version(last);
     rt.host.sync.scanned_revision = None;
     let r = hand_over(rt, obj, roots)?;
     rt.host.sync.remove_version(1);
@@ -2480,7 +2486,7 @@ fn callback_locals<C: Core>(rt: &mut Rt<MetaHost<C>>, i: usize, m: Obj<lean::Met
                 if current { return Ok(m); }
                 let v = sync.held.remove(&addr).expect("a held projection");
                 let r = v.context().to_owned();
-                sync.push_version(v);
+                sync.attach_version(v);
                 sync.scanned_revision = None;
                 return Ok(r);
             }
@@ -2988,7 +2994,7 @@ fn restore_held<C: Core>(rt: &mut Rt<MetaHost<C>>, v: Version<C::Point>) {
     let keep = sync.versions.partition_point(|w| w.seq < v.seq);
     assert!(sync.floors.last().is_none_or(|f| keep > f.index), "held restore cannot go below an active call floor");
     sync.release_above(keep);
-    sync.push_version(v);
+    sync.attach_version(v);
     let i = sync.versions.len() - 1;
     enter_version(rt, i);
 }
@@ -3553,7 +3559,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
     let native = independent || {
         let (el, sync) = rt.host.elab_and_sync();
         !sync.versions[i].point.as_ref().is_some_and(|p| el.m.at_point(p))
-    };
+    } || !rt.host.hs.renames().same(&rt.host.sync.versions[i].renamed);
     let (mut open, mut declared, mut lmvars, mut lopen) = if independent {
         begin_level_scope(rt);
         (IdSet::default(), IdSet::default(), IdSet::default(), IdSet::default())
