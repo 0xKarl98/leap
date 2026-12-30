@@ -1178,6 +1178,9 @@ impl LspSession {
         if cx.e.m.kernel.is_some() && extra.iter().any(|m| unused_in_image.contains(&m.header.module)) {
             // A module that the workspace has since the template loaded: its kernel section has the name that one of the image's has.
             // The kernel that the sessions share keeps its image, and this one takes a process of its own.
+            // The base's import graph, which the template let go of ([`Artifacts::trim_for_template`]).
+            let whole = cx.artifacts.extended(&base_deps, &base_layout(&base_deps));
+            std::mem::forget(std::mem::replace(&mut cx.artifacts, whole));
             let sources = &mut cx.e.m.root_kernels.sources;
             sources.image_slots = None;
             sources.registered.clear();
