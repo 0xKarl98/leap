@@ -4589,6 +4589,7 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
     // Lean's frontend logs a command's parse and elaboration errors and goes on with the next command; a module whose
     // messages have errors fails, at its first.
     let mut first_error: Option<Status> = None;
+    let mut early_errors = super::early_errors::Errors::of(m);
     let lint_mode = std::env::var("LEAP_TEST_LINT_MODE");
     let reader_available = matches!(lint_mode.as_deref(), Ok("worker"));
     let mut pipeline = CommandPipeline {
@@ -5096,6 +5097,12 @@ fn module(cx: &mut Cx, file: &Path, display_name: Option<&str>, m: &str, k: usiz
             }
             if terminal { break; }
             continue;
+        }
+        // Its messages come with the module's end, and a later command can take long.
+        if early_errors.wants() {
+            let mut errors = e.first_errors(super::early_errors::KEPT);
+            if let Some(captured) = &captured_lint && let Ok(pending) = e.pending_errors(&captured.lint) { errors.extend(pending); }
+            early_errors.found(errors);
         }
         if let Some(proof) = scheduled {
             let Some(lint) = captured_lint else {

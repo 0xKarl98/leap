@@ -290,27 +290,36 @@ impl Notices {
 }
 
 /// What the terminal is told of the checks of a build while it runs.
-pub(crate) struct Told { dir: PathBuf, notices: Notices, notes: usize, at: Instant }
+pub(crate) struct Told { dir: PathBuf, notices: Notices, errors: crate::build::early_errors::Seen, notes: usize, at: Instant }
 
 impl Told {
     /// Of the build with the output directory `out`.
-    pub(crate) fn of(out: &Path) -> Self { Self { dir: beside(out), notices: Notices::default(), notes: 0, at: Instant::now() } }
+    pub(crate) fn of(out: &Path) -> Self { Self { dir: beside(out), notices: Notices::default(), errors: Default::default(), notes: 0, at: Instant::now() } }
 
-    /// What is new, looked for once a second: which modules start again, and what has been checked for long.
+    /// What is new, looked for once a second: which modules start again, the errors of those that go on, and what has been
+    /// checked for long.
     pub(crate) fn news(&mut self) -> Vec<String> {
         if self.at.elapsed() < TICK { return Vec::new(); }
         self.at = Instant::now();
         let mut news = self.rest();
+        news.extend(self.errors.late(&self.dir, self.at));
         news.extend(self.notices.now(&self.dir));
         news
+    }
+
+    /// For a build that is interrupted: the errors the terminal wasn't told of, and every check that has a record.
+    pub(crate) fn unfinished(&self) -> Vec<String> {
+        let mut all = self.errors.untold(&self.dir);
+        all.extend(unfinished(&self.dir));
+        all
     }
 
     /// Which modules started again since, for a build that ended.
     pub(crate) fn rest(&mut self) -> Vec<String> { notes(&self.dir, &mut self.notes) }
 }
 
-/// Every check that has a record in `dir`, for the log of a build that is interrupted.
-pub(crate) fn unfinished(dir: &Path) -> Vec<String> {
+/// Every check that has a record in `dir`.
+fn unfinished(dir: &Path) -> Vec<String> {
     records(dir).into_iter().filter(|(_, _, record)| record.panic.is_none())
         .map(|(_, _, record)| format!("{}: the kernel was checking {}", record.module, record.shown())).collect()
 }

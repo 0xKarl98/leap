@@ -11294,7 +11294,7 @@ fn run_build_streaming(
     guard.disarm();
     for told in checks.rest() { log_line(cfg, &told); }
     if leap_sys::process::received_signal() != 0 {
-        keep_interrupted_log(cfg, log_path, &crate::kernel::running::beside(out));
+        keep_interrupted_log(cfg, log_path, &checks.unfinished());
         check_received_signal();
     }
     report_build_output(&errors).unwrap_or_else(|e| fail(&e));
@@ -11310,17 +11310,16 @@ fn run_build_streaming(
     failed
 }
 
-/// Keep the log of a build that is interrupted where a finished build has its own, with what its kernel was checking.
-fn keep_interrupted_log(cfg: BuildCfg, log_path: &Path, checks: &Path) {
+/// Keep the log of a build that is interrupted where a finished build has its own, with what was `unfinished`.
+fn keep_interrupted_log(cfg: BuildCfg, log_path: &Path, unfinished: &[String]) {
     use std::io::Write;
     let kept = log_path.with_file_name("build.log");
-    let unfinished = crate::kernel::running::unfinished(checks);
     let written = std::fs::File::options().append(true).open(log_path).and_then(|mut log| {
         writeln!(log, "the build was interrupted")?;
-        unfinished.iter().try_for_each(|check| writeln!(log, "{check}"))
+        unfinished.iter().try_for_each(|told| writeln!(log, "{told}"))
     });
     if written.and_then(|()| std::fs::rename(log_path, &kept)).is_err() { return; }
-    for check in &unfinished { log_line(cfg, check); }
+    for told in unfinished { log_line(cfg, told); }
     log_line(cfg, &format!("The build was interrupted. Its log: {}", kept.display()));
 }
 

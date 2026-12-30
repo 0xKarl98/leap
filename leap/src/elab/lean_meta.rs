@@ -9045,6 +9045,19 @@ impl<C: Core> Elab<C> {
         pending
     }
 
+    /// The messages of the command that `pending` has, its own and its tasks', before its kernel checks and linters add theirs.
+    pub(crate) fn pending_messages(&mut self, pending: &PendingCommandLint) -> R<[Vec<std::rc::Rc<super::log::Message>>; 2]> {
+        self.messages_so_far(&pending.messages, &pending.task_logs)
+    }
+
+    /// The lines of the errors among [`Self::pending_messages`].
+    pub(crate) fn pending_errors(&mut self, pending: &PendingCommandLint) -> R<Vec<String>> {
+        let failed = |log: &super::log::MessageLog| log.has_errors() || log.snapshot_tasks.as_ref().is_some_and(Self::finished_task_failed);
+        if !failed(&pending.messages) && !pending.task_logs.iter().any(|t| failed(&t.log)) { return Ok(Vec::new()); }
+        let messages = self.pending_messages(pending)?;
+        Ok(messages.iter().flatten().filter(|m| m.severity == super::log::Severity::Error && !m.silent).map(|m| m.shown_line()).collect())
+    }
+
     fn freeze_lint_inputs(&mut self, top_ref: &crate::syntax::Syntax, all: Vec<Name>, info: CommandInfo) -> R<PendingCommandLint> {
         self.freeze_diagnostics();
         let guard_kind = self.m.n("Lean.guardMsgsCmd");

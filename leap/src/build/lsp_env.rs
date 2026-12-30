@@ -1812,6 +1812,8 @@ impl LspSession {
             env_len: usize,
             extra_names: Vec<crate::name::Name>,
             lint: Option<crate::elab::lean_meta::PendingCommandLint>,
+            /// The messages that were published when the command's elaboration ended.
+            shown: Vec<Rc<LogMessage>>,
         }
         // Kernel positions are captured with the editor snapshot. Releasing a command
         // advances diagnostics and the stateful linters only through the next boundary.
@@ -1843,7 +1845,7 @@ impl LspSession {
 
         macro_rules! finish_pending_entry {
             ($pk:expr, $finish_ok:expr, $take_cp:expr, $linters_end:expr) => {{
-                let PendingKernel { snap_idx, cmd_start: prev_cmd_start, env_len: prev_env_len, extra_names, lint } = $pk;
+                let PendingKernel { snap_idx, cmd_start: prev_cmd_start, env_len: prev_env_len, extra_names, lint, mut shown } = $pk;
                 if is_cancelled() {
                     pending_import_lints.clear();
                     let last_idx = snap_idx.saturating_sub(1);
@@ -1873,8 +1875,14 @@ impl LspSession {
                         Ok((msgs, extra_errors, linted_trees, sync_msg_count)) => {
                             let (rendered, _) = self.cx.e.command_messages_from(msgs, extra_errors, &top_ref);
                             let split = sync_msg_count.min(rendered.len());
-                            sync_msgs.extend(rendered[..split].iter().cloned());
-                            refusal_msgs.extend(rendered[split..].iter().cloned());
+                            let mut news = |messages: &[Rc<LogMessage>]| -> Vec<Rc<LogMessage>> {
+                                messages.iter().filter(|m| {
+                                    let at = shown.iter().position(|s| s.shows_as(m));
+                                    at.map(|at| shown.remove(at)).is_none()
+                                }).cloned().collect()
+                            };
+                            sync_msgs.extend(news(&rendered[..split]));
+                            refusal_msgs.extend(news(&rendered[split..]));
                             if !linted_trees.is_empty() {
                                 if let Some(si) = self.snapshots[snap_idx].snap_input.as_mut() {
                                     si.replace_trees(linted_trees);
@@ -2108,6 +2116,7 @@ impl LspSession {
                             env_len: self.cx.e.m.env.len(),
                             extra_names,
                             lint: None,
+                            shown: Vec::new(),
                         });
                     }
                     if let Some(t0) = t_k0 {
@@ -2323,6 +2332,7 @@ impl LspSession {
             let top_ref = stx.to_syntax();
             let mut cmd_const_names: Vec<crate::name::Name> = Vec::new();
             let mut captured_lint: Option<crate::elab::lean_meta::PendingCommandLint> = None;
+            let mut shown: Vec<Rc<LogMessage>> = Vec::new();
             self.cx.e.enter_top_level_command(&stx, &self.fe.file.src);
             self.cx.e.end_of_input = is_eoi;
             self.cx.e.suppress_elab_errors = stx.has_missing()
@@ -2427,6 +2437,15 @@ impl LspSession {
                         match pending {
                             Ok(Some(lint)) => {
                                 cmd_info = Some(lint.info.clone());
+                                // The next command can take long, and this one's kernel checks and linters end only after it began.
+                                match self.cx.e.pending_messages(&lint) {
+                                    Ok([own, of_tasks]) => {
+                                        shown = own.iter().chain(&of_tasks).cloned().collect();
+                                        cmd_msgs.extend(own);
+                                        report_msgs.extend(of_tasks);
+                                    }
+                                    Err(x) => extra_diags.push(fatal_header_diagnostic(file_map, cmd_start, format!("{x:?}"))),
+                                }
                                 captured_lint = Some(lint);
                                 deferred = true;
                             }
@@ -2693,6 +2712,7 @@ impl LspSession {
                         env_len,
                         extra_names: import_extra,
                         lint: captured_lint,
+                        shown,
                     });
                     if pending_import_lints.len() >= MAX_PENDING_IMPORT_LINTS {
                         flush_import_lints!(true);
@@ -2700,7 +2720,7 @@ impl LspSession {
                 }
             } else if captured_lint.is_some() || !extra_names.is_empty() {
                 let entry = PendingKernel {
-                    snap_idx: new_snap_idx, cmd_start, env_len, extra_names, lint: captured_lint,
+                    snap_idx: new_snap_idx, cmd_start, env_len, extra_names, lint: captured_lint, shown,
                 };
                 if submission_failed {
                     // There is no receipt for the failed submission. The command
@@ -3798,6 +3818,50 @@ mod tests {
         }
         assert!(cancelled > ROUNDS / 2, "only {cancelled} passes were cancelled");
         println!("{MARKER}{}", serde_json::to_string(&wrong).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command's messages come before the next command begins, also those of its proof: its kernel check and its linters,
+    /// which end later, add only their own.
+    #[test]
+    fn a_command_shows_its_messages_before_the_next_begins() {
+        const CHILD: &str = "LEAP_TEST_MESSAGES_BEFORE_NEXT_CHILD";
+        const MARKER: &str = "MESSAGES_BEFORE_NEXT=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_command_shows_its_messages_before_the_next_begins", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "ok");
+            return;
+        }
+        let text = |top: u32| {
+            let mut t = format!("import Init\ndef top : Nat := {top}\n");
+            for i in 0..8 {
+                t += &format!("def wrong{i} (unused{i} : Nat) : Nat := \"a\"\ntheorem open{i} (n : Nat) : n + top = top + n := by\n  skip\n");
+            }
+            t
+        };
+        let dir = std::env::temp_dir().join(format!("leap-messages-before-next-{}", std::process::id()));
+        let mut sess = open_session(&dir, &text(0));
+        for version in 1..4 {
+            let text = text(version as u32);
+            let shown = std::cell::RefCell::new(Diags::new());
+            let outcome = sess.elaborate(
+                &super::FileMap::new(&text), version, version == 1, &|| false, |ev| collect_diags(ev, &mut shown.borrow_mut()),
+                |start, _, _| {
+                    let errors = shown.borrow().iter().filter(|d| d.2 == Some(1)).count();
+                    assert_eq!(errors, text[..start].matches("wrong").count() + text[..start].matches("open").count(), "version {version}, at byte {start}");
+                },
+                |_| None, |_, _| {},
+            );
+            assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+            let shown = shown.into_inner();
+            let mut once = shown.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), shown.len(), "a message came twice: {shown:?}");
+            assert_eq!(shown.iter().filter(|d| d.2 == Some(1)).count(), 16, "{shown:?}");
+            assert_eq!(shown.iter().filter(|d| d.3.contains("unused")).count(), 8, "{shown:?}");
+        }
+        println!("{MARKER}ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
