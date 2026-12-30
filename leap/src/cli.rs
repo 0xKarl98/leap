@@ -6014,7 +6014,7 @@ impl Workspace {
         let from_oleans: usize = std::fs::read_to_string(run_out.join("status.jsonl"))
             .map_or(0, |text| text.lines().filter(|l| l.contains("\"olean\":true")).count());
         let refused = olean_refusals(&[run_out.with_extension("log")]);
-        if let Some(p) = exe_pipeline.take() {
+        if let Some(mut p) = exe_pipeline.take() {
             if failed.is_empty() && link_exes {
                 p.finish();
             } else {
