@@ -163,9 +163,9 @@ mod tests {
         let mut seen = Seen::default();
         dead_attempt(&dir, vec![error(1)]);
         assert_eq!(seen.late(&dir, start), NONE);
-        assert_eq!(seen.late(&dir, start + LATE), ["A (not finished): 1:0: error: wrong"]);
+        assert_eq!(seen.late(&dir, start + LATE), ["A (not finished): 1:0: error: wrong", "B (not finished): 3:0: error: wrong"]);
         let mut retry = Errors::kept_in(Some(&dir), "A");
-        assert_eq!(seen.late(&dir, start + 2 * LATE), ["B (not finished): 3:0: error: wrong"]);
+        assert_eq!(seen.late(&dir, start + 2 * LATE), NONE);
         retry.found(vec![error(1), error(2)]);
         assert_eq!(seen.late(&dir, start + 3 * LATE), NONE);
         assert_eq!(seen.unfinished(&dir), [(shown("A", &error(1)), true), (shown("A", &error(2)), false), (shown("B", &error(3)), true)]);

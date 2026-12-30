@@ -3947,7 +3947,8 @@ theorem late : True := by
             let shown: Vec<String> = shown.into_iter().map(|d| d.3).collect();
             assert!(matches!(&shown[..], [made, first, second] if made.starts_with("made at") && first == "first" && second == "second"), "version {version}: {shown:?}");
             assert_eq!(made.len(), 1, "formatted more than once: {made:?}");
-            assert_eq!(sess.snapshots.iter().map(|s| s.interactive_diags.len()).sum::<usize>(), 3);
+            // With the two theorems' silent `Goals accomplished!`.
+            assert_eq!(sess.snapshots.iter().map(|s| s.interactive_diags.len()).sum::<usize>(), 3 + 2);
             if let Some(before) = &before { assert_eq!(*before, shown, "a kept command's messages changed"); }
             before = Some(shown);
         }
