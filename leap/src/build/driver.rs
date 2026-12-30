@@ -4066,7 +4066,9 @@ fn start_prepare_dependencies(
     KernelImagePrep::Building(bg)
 }
 
-pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet, source: &Path) -> std::io::Result<DependencyImage> {
+/// The language server's: the image of SET, whose layout alone is LAYOUT, for its base. As a build it takes the exact one, else one that has all of
+/// its modules or can be extended to ([`packed_kernel_image`], [`extend_dependency_image`]), else makes the exact one.
+pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet, layout: &Layout, source: &Path) -> std::io::Result<DependencyImage> {
     use crate::artifact::Section;
     let mut placed = Vec::with_capacity(set.modules.len());
     for (k, module) in set.modules.iter().enumerate() {
@@ -4076,6 +4078,15 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
     }
     // The set's identities also bind the import flags and export forms used when checking each section.
     let key = KernelImageKeys::dependencies().key(&set.key());
+    if super::cache::Lease::try_acquire_bundled(&key).or_else(|| super::cache::Lease::try_acquire_existing(source, &key)).is_none() {
+        let modules = cx.e.m.modules.as_ref().expect("the build's modules");
+        let sources = &mut cx.e.m.root_kernels.sources;
+        let mut projected = packed_kernel_image(set, layout, &[], source, false, sources, &mut cx.artifacts, &mut Vec::new());
+        if projected.is_none() && extend_dependency_image(set, layout, &[], &placed, &cx.artifacts, modules, source)? {
+            projected = packed_kernel_image(set, layout, &[], source, false, sources, &mut cx.artifacts, &mut Vec::new());
+        }
+        if let Some(image) = projected { return Ok(image.finish()); }
+    }
     prepare_dependency_image(source, &key, &placed, |staging| {
         let modules = cx.e.m.modules.as_ref().expect("the build's modules");
         let sections = cx.artifacts.bootstrap_sections(&placed, modules);

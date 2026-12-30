@@ -900,7 +900,7 @@ impl LspBase {
         lsp_phase("open: elab setup");
         let mut kernel_lease = kernel_worker
             .is_ok()
-            .then(|| prepare_dependencies(&mut cx, &base, &cache_source))
+            .then(|| prepare_dependencies(&mut cx, &base, &base_layout(&base), &cache_source))
             .transpose().map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
         cx.unloaded = match kernel_worker {
             Ok(kernel) => {
@@ -1204,6 +1204,7 @@ impl LspSession {
 
         if !extra.is_empty()
             && cx.e.m.kernel.is_some()
+            && cx.e.m.root_kernels.sources.image_slots.is_none()
             && let Some(dep_sections) = dep_sections.as_deref()
         {
             let cache_source = crate::elab::lean_meta::cache_dir();
@@ -1297,6 +1298,7 @@ impl LspSession {
         lean_meta::plan_imports(&cx.e, std::iter::once(target_k as u32));
 
         if let Some(kernel) = &mut cx.e.m.kernel {
+            let sources = &mut cx.e.m.root_kernels.sources;
             let mods: Vec<(u32, String)> = (layout.deps..layout.names.len())
                 .filter(|&k| selected[k] && !in_ws_image.contains(&(k as u32)))
                 .map(|k| {
@@ -1305,14 +1307,14 @@ impl LspSession {
                     } else {
                         layout.names[k].clone()
                     };
-                    (k as u32, name)
+                    (sources.image_index(k as u32), name)
                 })
                 .collect();
             if !mods.is_empty() {
                 kernel
                     .register_modules(&mods)
                     .map_err(|e| (0, format!("register modules: {e}")))?;
-                cx.e.m.root_kernels.sources.registered.extend(mods);
+                sources.registered.extend(mods);
             }
         }
 
@@ -1466,9 +1468,8 @@ impl LspSession {
         }
         lsp_phase("open: enter target module");
 
-        let mut native_module = cx
-            .artifacts
-            .native(target_k, cx.e.m.modules.as_ref().expect("session modules"));
+        let native = cx.artifacts.native(target_k, cx.e.m.modules.as_ref().expect("session modules"));
+        let mut native_module = cx.e.m.root_kernels.sources.image_module(native);
         if let Some(live_name) = target_kernel_name {
             native_module.name = live_name;
         }
