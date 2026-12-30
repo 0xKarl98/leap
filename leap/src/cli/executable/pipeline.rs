@@ -765,9 +765,14 @@ fn run_worker(shared: Arc<PipeShared>) {
                 if shared.cancelled.load(Ordering::Relaxed) {
                     break None;
                 }
-                let allowed = shared
-                    .jobs
-                    .saturating_sub(shared.active_elab_lanes.load(Ordering::Relaxed));
+                let active = shared.active_elab_lanes.load(Ordering::Relaxed);
+                // Leave one core of headroom while elaboration lanes are active because each piped
+                // `opt | llc` worker runs two CPU-bound processes; once elaboration ends, use all cores.
+                let allowed = if active == 0 {
+                    shared.jobs
+                } else {
+                    shared.jobs.saturating_sub(active + 1)
+                };
                 if q.running_workers < allowed {
                     if let Some(item) = q.pending_cgus.pop() {
                         q.running_workers += 1;

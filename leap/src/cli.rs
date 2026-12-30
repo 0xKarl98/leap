@@ -3857,6 +3857,26 @@ static COMMAND_BEGUN: std::sync::LazyLock<std::time::SystemTime> = std::sync::La
 /// The paths of the live [`TempPath`]s, which [`exit_clean`] removes too.
 static TEMP_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// Background `--startup-only` dependency-set warmup process overlapped with workspace set
+/// publication and executable linking; waits on drop so the warmup finishes before returning.
+struct WarmDepGuard {
+    child: std::process::Child,
+    _work_guard: TempPath,
+    _dep_lease: Option<crate::build::deps::SetLock>,
+}
+
+impl WarmDepGuard {
+    fn wait(mut self) {
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for WarmDepGuard {
+    fn drop(&mut self) {
+        let _ = self.child.wait();
+    }
+}
+
 /// Remove a per-invocation temporary file or directory when dropped unless disarmed, or when the process ends by
 /// [`exit_clean`].
 pub(crate) struct TempPath(Option<PathBuf>);
@@ -5863,6 +5883,7 @@ impl Workspace {
         } else {
             ExactSet::None
         };
+        let mut warm_dep: Option<WarmDepGuard> = None;
         let base_dir = if !matches!(dep_match, DependencySetMatch::Complete(_)) && dep_count > 0 {
             // Cold or partial-cache dependency build: build remaining dependencies and workspace targets together
             // in one process over either the cached dependency prefix set (when a substantial downward-closed
@@ -5918,7 +5939,7 @@ impl Workspace {
                 && plan.dependencies_unordered().len() >= 32 && crate::build::deps::DependencySet::is_complete(&packed.dir)
                 && !has_snapshot(&packed.dir)
             {
-                self.warm_dependency_set(plan, &warm_natives, &verified_natives, &packed.dir);
+                warm_dep = self.start_warm_dependency_set(plan, &warm_natives, &verified_natives, &packed.dir);
             }
             full.map(|p| p.dir).unwrap_or(base_path)
         } else {
@@ -6060,35 +6081,39 @@ impl Workspace {
                 }
             }
         }
+        if let Some(w) = warm_dep.take() {
+            w.wait();
+        }
         // `lake lean` ends as `lean` does: the messages say what failed.
         if lean_file.is_some() && failed == modules { return true; }
         if leaves == Leaves::Needed && failed.is_empty() { return false; }
         finish_report(&failed, cfg)
     }
 
-    /// Populate the shared startup snapshot, parser caches, IR directory, and region pack for a newly
-    /// packed external dependency set so the very first incremental edit after `setup` hits warm caches.
-    fn warm_dependency_set(
+    /// Spawn the shared startup snapshot, parser caches, IR directory, and region pack warmup for a
+    /// newly packed external dependency set so it overlaps with workspace set publication and
+    /// executable linking while still completing before `Workspace::build` returns.
+    fn start_warm_dependency_set(
         &self,
         plan: &Plan,
         native_files: &[crate::build::plan::NativeFile],
         verified_natives: &rustc_hash::FxHashSet<(String, String)>,
         dep_dir: &Path,
-    ) {
-        let _dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
+    ) -> Option<WarmDepGuard> {
+        let dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
         let (dep_roots, dep_natives) = {
             let dep_set = load_set(dep_dir);
             let Some(layers) = dep_set.layers else {
                 drop(dep_set);
                 release_loaded_sets();
-                return;
+                return None;
             };
             let dep_names: rustc_hash::FxHashSet<&str> =
                 dep_set.modules.iter().map(|m| m.header.module.as_str()).collect();
             if dep_names.contains("Leap.StartupSeed") {
                 drop(dep_set);
                 release_loaded_sets();
-                return;
+                return None;
             }
             // Warm the shared dependency set across all maximal external modules (not just the current
             // target's direct imports, and excluding unused toolchain modules like `Lake` so the warmed
@@ -6122,16 +6147,16 @@ impl Workspace {
         };
         release_loaded_sets();
         if dep_roots.is_empty() {
-            return;
+            return None;
         }
         let work = self.state.join(format!("warm-{}", leap_sys::fs::unique_name()));
-        let _work_guard = TempPath::new(work.clone());
+        let work_guard = TempPath::new(work.clone());
         if std::fs::create_dir_all(&work).is_err() {
-            return;
+            return None;
         }
         let seed_file = work.join("StartupSeed.lean");
         if std::fs::write(&seed_file, "").is_err() {
-            return;
+            return None;
         }
         let imports: Vec<serde_json::Value> = dep_roots
             .iter()
@@ -6155,14 +6180,14 @@ impl Workspace {
         });
         let plan_path = work.join("plan.json");
         if std::fs::write(&plan_path, warm_plan.to_string()).is_err() {
-            return;
+            return None;
         }
         drop((dep_roots, dep_natives, imports, warm_plan));
         let build_out = work.join("build");
         let log_path = work.join("warm.log");
-        let Ok(log_file) = std::fs::File::create(&log_path) else { return };
-        let Ok(err_file) = log_file.try_clone() else { return };
-        let Ok(exe) = leap_sys::process::current_exe() else { return };
+        let log_file = std::fs::File::create(&log_path).ok()?;
+        let err_file = log_file.try_clone().ok()?;
+        let exe = leap_sys::process::current_exe().ok()?;
         let mut build = Command::new(exe);
         own_build(&mut build);
         build
@@ -6177,7 +6202,12 @@ impl Workspace {
             .stdout(log_file)
             .stderr(err_file);
         crate::elab::return_freed_memory();
-        let _ = build.status();
+        let child = build.spawn().ok()?;
+        Some(WarmDepGuard {
+            child,
+            _work_guard: work_guard,
+            _dep_lease: dep_lease,
+        })
     }
 
     /// Move this invocation's `run_out` (`build-<tag>`) and `run_out.log` into `.lake/leap/build` and
@@ -8303,7 +8333,9 @@ impl Workspace {
     fn make_ready(&self, plan: &Plan, dir: &Path, cfg: BuildCfg) {
         log_progress(cfg, "Preparing the dependencies for the first file...");
         let (native_files, verified) = self.available_natives(plan);
-        self.warm_dependency_set(plan, &native_files, &verified, dir);
+        if let Some(w) = self.start_warm_dependency_set(plan, &native_files, &verified, dir) {
+            w.wait();
+        }
     }
 
     /// The release server's keys of the workspace's dependency packages that the root's manifest pins by git
