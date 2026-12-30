@@ -938,6 +938,51 @@ fn contexts_built_from_a_released_one_without_an_assignment_keep_to_their_branch
     }).unwrap().join().unwrap();
 }
 
+/// Two contexts built from a released one that extends an empty context: the second isn't taken for an extension of another
+/// empty context that Lean code still holds, whose state the engine has more in (#1600).
+#[test]
+#[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+fn contexts_built_from_a_released_one_above_an_empty_one_keep_to_their_branch() {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+        type Native = crate::meta::Meta;
+        super::super::set_imports(&["Lean".into()]);
+        let mut layer = super::super::Meta::<Native>::load().expect("LEAP_LEAN_PATH");
+        let mut elab = Elab::new(Native::new(Store::empty(), Env::new(Vec::new()), Info::default()));
+        let prop = elab.m.st.prop();
+        let one = elab.m.st.lv.succ(crate::level::Level(0));
+        let ty = elab.m.st.sort(one);
+        let other = elab.m.st.pi(crate::name::Name::ANON, crate::expr::BI::Default, prop, prop);
+        let hidden = elab.m.new_mvar(ty, MKind::Natural);
+        let E::MVar(hidden) = elab.m.st.get(hidden) else { unreachable!() };
+        layer.rt.with_test_elab(&mut elab, |rt| {
+            let entry = initial(rt, &[]).unwrap();
+            rt.elab().m.assign(hidden, prop);
+            let unrelated = hand_over(rt, entry.clone(), &[]).unwrap();
+            sync(rt, entry.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+
+            let (lctx, insts) = (lean_lctx(rt, Ctx(0)).unwrap(), lean_insts(rt, Ctx(0)).unwrap());
+            let [lean_ty, a, b] = [ty, prop, other].map(|e| super::super::boundary::lean_expr(&mut rt.host, e));
+            let anonymous = super::super::syntax::lean_name_owned(&mut rt.host, crate::name::Name::ANON);
+            let name = Obj::<lean::Name>::of_str("_uniq.9001");
+            let common = add_expr_decl(entry.clone(), name.borrow(), expr_decl(anonymous, lctx, insts, lean_ty, 0, 0, 1, 100));
+            let common = with_counters(common, 101, 0);
+            sync(rt, common.borrow()).unwrap();
+            let [first, second] = [a, b].map(|value| assign_expr(common.clone(), name.borrow(), value));
+            drop(common);
+            sync(rt, first.borrow()).unwrap();
+            rt.host.sync.collect_versions();
+            sync(rt, second.borrow()).unwrap();
+            assert_eq!(rt.elab().m.assignment(hidden), None);
+            let id = rt.host.hs.mvar_bindings()[&NameRef(name.borrow())];
+            assert_eq!(rt.elab().m.assignment(id), Some(other));
+            drop((entry, unrelated, first, second, name));
+            rt.host.sync.end_declaration();
+            rt.host.hs.end_declaration();
+        });
+    }).unwrap().join().unwrap();
+}
+
 /// A newer context Lean holds comes back with the engine's state after Lean restored an earlier one, also the
 /// assignments of metavariables only the engine has, and back and forth.
 #[test]
@@ -2696,7 +2741,7 @@ fn cheap_instantiate_sync_classifies_same_small_and_large_disjoint() {
         scan_open: false,
         maps_empty: true,
         is_empty: false,
-        native: true,
+        barrier: true,
     });
     assert!(sync.cheap_instantiate_sync(base.borrow()), "identical address is cheap");
 
