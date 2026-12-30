@@ -176,6 +176,9 @@ pub struct Tasks {
     /// The host's state of each scheduled task that has not started ([`Host::task_context`]), by address: the task
     /// is owned by a queue, a source's dependents or a fiber while its entry lasts.
     contexts: rustc_hash::FxHashMap<usize, HostState>,
+    /// The scope that made each synchronous continuation whose source has no result yet ([`Host::task_scope`]), by address. It has
+    /// no state of its own: it runs in the task that completes its source.
+    scopes: rustc_hash::FxHashMap<usize, u64>,
     sched: Scheduler,
     pub(crate) sync: sync::Waits,
 }
@@ -235,6 +238,7 @@ impl Tasks {
         for queue in &mut self.ready {
             for task in queue.drain(..) {
                 self.contexts.remove(&(task.borrow().addr()));
+                self.scopes.remove(&(task.borrow().addr()));
             }
         }
         self.event_completions.clear();
@@ -555,21 +559,22 @@ pub fn run_until<H: Host>(rt: &mut Rt<H>, done: impl Fn() -> bool) -> R<()> {
 }
 
 /// How many milliseconds a scope waits at its end for the sleeps, blocking calls and other threads that its tasks wait for: only
-/// those in which nothing could run count.
+/// those in which nothing could run count. So a task that sleeps for no time again and again isn't stopped, like one that never waits.
 const SCOPE_END: u32 = if cfg!(test) { 300 } else { 10_000 };
 
 /// Run the tasks that belong to the open scope to their end, before the running fiber closes it. A task that waits for
 /// something else, or longer than [`SCOPE_END`], which is told on the standard error stream, fails in its wait, and with it what
-/// waits on it: stock's go on, until the process ends. So does a continuation whose source has no result yet: it would run with the state of whoever completes
-/// that. Nothing else keeps the scope open, such as an event that a task around it waits for.
+/// waits on it: stock's go on, until the process ends. So does a continuation whose source has no result yet: it would run with
+/// the state of whoever completes that. Nothing else keeps the scope open, such as an event that a task around it waits for.
 pub fn finish_scope<H: Host>(rt: &mut Rt<H>) {
     let cur = current(rt);
     let is_own = |rt: &Rt<H>, i: usize| i != cur
         && rt.tasks.sched.fibers[i].as_ref().is_some_and(|f| H::task_place(rt, &f.ctx.host) == Place::Here);
     let started = |rt: &Rt<H>| (0..rt.tasks.sched.fibers.len()).find(|&i| is_own(rt, i));
     let supplied = |rt: &Rt<H>| rt.background_tasks.iter().any(|work| work.place(rt) == Place::Here);
-    let unfinished = |rt: &Rt<H>| started(rt).is_some() || supplied(rt) || rt.tasks.ready.iter().flatten()
-        .any(|t| rt.tasks.contexts.get(&t.borrow().addr()).is_some_and(|c| H::task_place(rt, c) == Place::Here));
+    let unfinished = |rt: &Rt<H>| started(rt).is_some() || supplied(rt)
+        || rt.tasks.ready.iter().flatten().any(|t| start_place(rt, t) == Place::Here);
+    let continuations = |rt: &Rt<H>| rt.tasks.dependents.values().any(|(_, waiting)| waiting.iter().any(|t| start_place(rt, t) == Place::Here));
     // Whether something that only its own tasks started can bring one of them on.
     let can_wait = |rt: &Rt<H>| supplied(rt)
         || rt.tasks.sched.fibers.iter().enumerate().any(|(i, f)| is_own(rt, i) && f.as_ref().is_some_and(|f| f.sleeping || f.io_request.is_some()))
@@ -578,9 +583,15 @@ pub fn finish_scope<H: Host>(rt: &mut Rt<H>) {
             rt.tasks.waiters.values().any(|(task, waiting)| waiting.iter().any(|&i| is_own(rt, i))
                 && task_may_complete_remotely(task.borrow(), rt.tasks.id, std::process::id(), &state))
         };
-    let (mut waits, mut is_late) = (0, false);
+    let (mut waits, mut is_late, mut is_polled) = (0, false, false);
     loop {
-        while unfinished(rt) && matches!(step(rt, cur), Ok(true)) {}
+        // What is complete already is delivered first, also when only a continuation is left to run.
+        let stepped = loop {
+            let stepped = step(rt, cur);
+            if !matches!(stepped, Ok(true)) || !unfinished(rt) { break stepped; }
+        };
+        if stepped.is_ok() && crate::obj::has_dropped_promises() { continue; }
+        if !std::mem::replace(&mut is_polled, true) && (unfinished(rt) || continuations(rt)) && crate::prims::uv::poll_nowait(rt).is_ok() { continue; }
         if !unfinished(rt) { break; }
         if can_wait(rt) {
             is_late |= waits >= SCOPE_END;
@@ -607,7 +618,7 @@ pub fn finish_scope<H: Host>(rt: &mut Rt<H>) {
     }
     let mut dependents = std::mem::take(&mut rt.tasks.dependents);
     for (_, waiting) in dependents.values_mut() {
-        left.extend(waiting.extract_if(.., |t| rt.tasks.contexts.get(&t.borrow().addr()).is_some_and(|c| H::task_place(rt, c) == Place::Here)));
+        left.extend(waiting.extract_if(.., |t| start_place(rt, t) == Place::Here));
     }
     dependents.retain(|_, (_, waiting)| !waiting.is_empty());
     rt.tasks.dependents = dependents;
@@ -840,6 +851,7 @@ fn fail_task<H: Host>(rt: &mut Rt<H>, task: Ref<'_>, error: Trap) {
     while let Some(task) = failed.pop() {
         let t = task.borrow();
         rt.tasks.contexts.remove(&t.addr());
+        rt.tasks.scopes.remove(&t.addr());
         // One of its synchronous continuations failed after it had its result.
         if t.task_result().is_some() { continue; }
         let message = Obj::string(&error.0);
@@ -857,15 +869,17 @@ fn fail_task<H: Host>(rt: &mut Rt<H>, task: Ref<'_>, error: Trap) {
 }
 
 /// Schedule a dependent after its source gets its value. Synchronous continuations, and a bind's step forwarding
-/// the value of the task its function returned (which runs no Lean code), run in the resolver.
+/// the value of the task its function returned (which runs no Lean code), run in the resolver. A continuation from a scope
+/// around the open one waits for its own, as a task that is queued there.
 fn schedule<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<()> {
     let action = task.borrow().task_action_owned();
     let kind = action.borrow().tag();
     if kind & IO == 0 && task.borrow().is_sole_reference() {
         rt.tasks.contexts.remove(&task.borrow().addr());
+        rt.tasks.scopes.remove(&task.borrow().addr());
         return Ok(());
     }
-    if kind & (SYNC | FORWARD) == 0 {
+    if kind & (SYNC | FORWARD) == 0 || !can_start(rt, &task) {
         let priority = action.borrow().field(2).unbox();
         if priority == DEDICATED && can_start(rt, &task) {
             start_task(rt, task);
@@ -874,6 +888,7 @@ fn schedule<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<()> {
         }
         return Ok(());
     }
+    rt.tasks.scopes.remove(&task.borrow().addr());
     if let Err(error) = advance(rt, task.borrow()) {
         let trail = rt.peek_trap_frames();
         fail_task(rt, task.borrow(), with_trail(Trap(error.0.clone()), &trail));
@@ -921,7 +936,15 @@ fn run_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {
 
 /// A pure task whose only reference is the queue entry can be dropped.
 fn start_task<H: Host>(rt: &mut Rt<H>, task: Obj) -> bool {
-    let host = rt.tasks.contexts.remove(&task.borrow().addr()).expect("a scheduled task's host state");
+    let address = task.borrow().addr();
+    let host = match rt.tasks.contexts.remove(&address) {
+        Some(host) => host,
+        // A synchronous continuation has none.
+        None => {
+            rt.tasks.scopes.remove(&address);
+            H::task_context(rt)
+        }
+    };
     if task.borrow().is_sole_reference() && task.borrow().task_action_owned().borrow().tag() & IO == 0 {
         return false;
     }
@@ -981,10 +1004,18 @@ fn run_ready<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     }
 }
 
-/// Whether queued task `task` can start in the open scope.
-fn can_start<H: Host>(rt: &Rt<H>, task: &Obj) -> bool {
-    rt.tasks.contexts.get(&task.borrow().addr()).is_none_or(|c| H::task_place(rt, c) != Place::Elsewhere)
+/// Where a task that hasn't started can.
+fn start_place<H: Host>(rt: &Rt<H>, task: &Obj) -> Place {
+    let address = task.borrow().addr();
+    match (rt.tasks.contexts.get(&address), rt.tasks.scopes.get(&address)) {
+        (Some(state), _) => H::task_place(rt, state),
+        (None, Some(&scope)) => H::scope_place(rt, scope),
+        (None, None) => Place::Anywhere,
+    }
 }
+
+/// Whether task `task`, which hasn't started, can start in the open scope.
+fn can_start<H: Host>(rt: &Rt<H>, task: &Obj) -> bool { start_place(rt, task) != Place::Elsewhere }
 
 /// Start the next queued task, if there is one that can start in the open scope: whether it started, or had no one left to run
 /// for.
@@ -1045,6 +1076,7 @@ fn submit<H: Host>(rt: &mut Rt<H>, kind: u8, source: Obj, f: Obj, priority: usiz
         rt.tasks.contexts.insert(task.borrow().addr(), host);
     }
     if let Some(src) = wait_source {
+        if kind & SYNC != 0 && let Some(scope) = H::task_scope(rt) { rt.tasks.scopes.insert(task.borrow().addr(), scope); }
         wait_on(rt, src.borrow(), task.borrow());
         process_shared_completions(rt, false)?;
     } else {
@@ -1706,6 +1738,8 @@ mod tests {
         fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { unreachable!() }
         fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { unreachable!() }
         fn task_context(rt: &mut Rt<Self>) -> HostState { HostState(Some(Box::new(rt.host.running))) }
+        fn task_scope(rt: &Rt<Self>) -> Option<u64> { Some(rt.host.running as u64) }
+        fn scope_place(rt: &Rt<Self>, scope: u64) -> Place { if scope == rt.host.open as u64 { Place::Here } else { Place::Elsewhere } }
         fn switch_task(rt: &mut Rt<Self>, out: &mut HostState, into: &mut HostState, _finished: bool, _stack_top: Option<usize>) {
             out.0 = Some(Box::new(rt.host.running));
             rt.host.running = into.0.take().map_or(rt.host.open, |scope| *scope.downcast().unwrap());
@@ -1956,5 +1990,54 @@ mod tests {
         assert!(try_result(task.borrow()).unwrap().is_none());
         Scoped::enter(&mut rt, 0);
         assert_eq!(task_value(&mut rt, task).unwrap().borrow().unbox(), 7);
+    }
+
+    /// A closure for [`submit`] that gives its argument back.
+    fn identity(rt: &mut Rt<Scoped>) -> Obj {
+        rt.over_typed("prim_pure", task_pure());
+        named(rt, "prim_pure", 2, vec![Obj::scalar(0)])
+    }
+
+    /// A synchronous continuation runs in the task that completes its source, but only in its own scope: one from around the
+    /// open scope waits for that one's end, and one that is left when its scope ends fails.
+    #[test]
+    fn a_synchronous_continuation_runs_in_its_own_scope() {
+        let mut rt = Rt::new(Scoped { open: 0, running: 0 });
+        let f = identity(&mut rt);
+        let (outer_promise, own_promise, late_promise) = (new_promise(&mut rt), new_promise(&mut rt), new_promise(&mut rt));
+        let attach = |rt: &mut Rt<Scoped>, promise: &Obj<Promise>| submit(rt, SYNC, promise.borrow().task().to_owned(), f.clone(), 0).unwrap();
+        let outer = attach(&mut rt, &outer_promise);
+        Scoped::enter(&mut rt, 1);
+        let (own, late) = (attach(&mut rt, &own_promise), attach(&mut rt, &late_promise));
+        resolve(&mut rt, own_promise.borrow(), Obj::scalar(1)).unwrap();
+        assert!(try_result(own.borrow()).unwrap().is_some());
+        resolve(&mut rt, outer_promise.borrow(), Obj::scalar(2)).unwrap();
+        run_until(&mut rt, || false).unwrap();
+        assert!(try_result(outer.borrow()).unwrap().is_none());
+        finish_scope(&mut rt);
+        assert!(try_result(outer.borrow()).unwrap().is_none());
+        assert!(try_result(late.borrow()).is_err());
+        Scoped::enter(&mut rt, 0);
+        resolve(&mut rt, late_promise.borrow(), Obj::scalar(3)).unwrap();
+        assert!(try_result(late.borrow()).is_err());
+        run_until(&mut rt, || false).unwrap();
+        assert!(try_result(outer.borrow()).unwrap().is_some());
+        assert!(rt.tasks.scopes.is_empty() && rt.tasks.contexts.is_empty());
+    }
+
+    /// The end of a scope delivers a promise that was dropped just before, when only a continuation is left to run.
+    #[test]
+    fn a_scope_ends_after_what_is_complete() {
+        for kind in [0, SYNC] {
+            let mut rt = Rt::new(Scoped { open: 1, running: 1 });
+            let f = identity(&mut rt);
+            let promise = new_promise(&mut rt);
+            let source = promise.borrow().task().to_owned();
+            let after = submit(&mut rt, kind, source.clone(), f, 0).unwrap();
+            drop(promise);
+            assert!(source.borrow().task_result().is_some());
+            finish_scope(&mut rt);
+            assert!(try_result(after.borrow()).unwrap().is_some(), "{kind}");
+        }
     }
 }

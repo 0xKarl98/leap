@@ -1347,6 +1347,10 @@ pub trait Host: Sized {
     fn switch_task(_: &mut Rt<Self>, _out: &mut crate::tasks::HostState, _into: &mut crate::tasks::HostState, _finished: bool, _stack_top: Option<usize>) {}
     /// Where a suspended or queued task whose state is `state` can go on now.
     fn task_place(_: &Rt<Self>, _state: &crate::tasks::HostState) -> crate::tasks::Place { crate::tasks::Place::Anywhere }
+    /// The scope that the running task works for, unless it goes on in any.
+    fn task_scope(_: &Rt<Self>) -> Option<u64> { None }
+    /// Where what works for scope `scope` can go on now.
+    fn scope_place(_: &Rt<Self>, _scope: u64) -> crate::tasks::Place { crate::tasks::Place::Anywhere }
     /// The IR of function `f`, which the runtime does not have, added with [`Rt::add_decl`]: whether it was.
     fn resolve(_: &mut Rt<Self>, _f: u32) -> R<bool> {
         Ok(false)

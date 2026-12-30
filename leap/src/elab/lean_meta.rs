@@ -790,7 +790,7 @@ impl<C: Core> Host for MetaHost<C> {
     /// While a scope with an elaborator of its own is open, the elaborators around it have lent it their state: the tasks that
     /// work for one of them wait for its end. A task created outside elaboration works for none and goes on in any scope,
     /// unless it opened one itself. A queued task whose own scope has ended goes on in the open one.
-    fn task_place(_: &Rt<Self>, state: &lean_rt::tasks::HostState) -> lean_rt::tasks::Place {
+    fn task_place(rt: &Rt<Self>, state: &lean_rt::tasks::HostState) -> lean_rt::tasks::Place {
         use lean_rt::tasks::Place;
         let Some(state) = &state.0 else { return Place::Anywhere };
         let place = |scope: u64| if scope == lend::open_scope() { Place::Here } else { Place::Elsewhere };
@@ -798,7 +798,15 @@ impl<C: Core> Host for MetaHost<C> {
             return if fiber.free == Some(fiber.hold.scope()) { Place::Anywhere } else { place(fiber.hold.scope()) };
         }
         let (scope, _) = state.downcast_ref::<TaskContext<C>>().expect("the meta layer's task context").generation;
-        if lend::is_open(scope) { place(scope) } else { Place::Anywhere }
+        Self::scope_place(rt, scope)
+    }
+    fn task_scope(rt: &Rt<Self>) -> Option<u64> {
+        let scope = rt.host.elab.scope();
+        (rt.host.has_elab() && rt.host.free_task != Some(scope)).then_some(scope)
+    }
+    fn scope_place(_: &Rt<Self>, scope: u64) -> lean_rt::tasks::Place {
+        use lean_rt::tasks::Place;
+        if scope == lend::open_scope() { Place::Here } else if lend::is_open(scope) { Place::Elsewhere } else { Place::Anywhere }
     }
     /// Each task keeps what it holds of the layer and the elaborator (`lend::Hold`) and its own context
     /// (`TaskContext`), and the stack limit counts from its own stack. A task that has not run, or that works for no
