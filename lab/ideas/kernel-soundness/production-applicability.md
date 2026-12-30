@@ -23,7 +23,7 @@ The [results below](#6-what-each-result-means) depend on the caller and host che
 
 ## 1. Which sources and calls the check covers
 
-Application source paths are relative to `leap/src/` unless noted otherwise. The `Production-source` trailer identifies the source for the call inventory and replay paths. The `Production-lines` trailer identifies the source for the numbered references in the worker and build analysis. From the repository root, print both revisions with
+Application source paths are relative to `leap/src/` unless noted otherwise. The `Production-source` trailer identifies the source for the call inventory, replay paths and descriptions of worker and editor behavior. The `Production-lines` trailer identifies the source for the numbered references in the worker and build analysis. From the repository root, print both revisions with
 
 ```sh
 git log -1 --no-merges --grep='^Production-source: ' --format='%(trailers:key=Production-source,key=Production-lines)' -- lab/ideas/kernel-soundness/production-applicability.md
@@ -55,7 +55,7 @@ Across these modes the application uses 43 modeled operations. Of these, 27 belo
 
 Account separately for `snapshot::path`, `is_special_name`, `universe_args`, `UniverseArgs::as_slice` (also through dereferencing), `Error::exception`, `Error::provisional_constants`, and `limits::with_limits`. `kernel::configure_rules` sets the process configuration through `limits::configure` (§3).
 
-The worker calls `is_special_name` when selecting dependencies. The `display_name` operation belongs to the session trace. It may intern a name for display without installing a declaration.
+The worker’s `select_branch` uses `is_special_name` to decide which hidden declarations to retract immediately. The kernel can look up those names even when the declaration being checked does not mention them. The `display_name` operation belongs to the session trace. It may intern a name for display without installing a declaration.
 
 ### Call alphabet and release checklist
 
@@ -158,7 +158,7 @@ Export replay (`replay_consts`) and streaming replay flush before comparing gene
 
 **Cancellation.** Each connection’s request thread stores its connection in thread-local storage so `with_limits` reads the right cancellation flag for each batch. The worker clears the flag before reuse, and the cancellation listener sets it for the targeted connection. The kernel notices cancellation when it checks that flag (`worker.rs:3179,3209,3260,3680,3995,4034,4217`, `kernel/src/limits.rs:129–131`).
 
-**Creating and ending sessions.** When a build forks a lane or the editor forks a worker from its template, the child leaves the inherited worker connection alone and opens its own (`build/driver.rs:899`, `build/checkpoint.rs:1152`, `lsp/template.rs:155–163`, `build/lsp_env.rs:811–831`).
+**Creating and ending sessions.** When a build forks a lane or the editor forks a worker from its template, the child closes its copies of the inherited worker descriptors without flushing buffered requests. It takes over a separate session that the parent connected before the fork (`close_inherited_in_fork` and `BuildKernel::from_stream` in `kernel/worker.rs`, called from `build/driver.rs` and `build/lsp_env.rs`).
 
 On retirement, the main worker drops its kernel before waiting for active sessions to finish. No session can retire the main worker. On a quit request or a closed connection, the main worker exits without running the kernel’s destructor (`worker.rs:2703–2724,3557`).
 
@@ -216,9 +216,7 @@ These checks let downstream modules keep using the earlier artifact. Trace the b
 
 **Completing an import.** For a synchronous import, the client waits for a successful worker reply before recording the section as installed. If a replacement worker is taking over, the original worker forwards the module index and hash of a successful user-cache import to it before replying (`worker.rs:1123–1132,1167–1176,3760–3787`).
 
-When a packed image is used, `KernelSources::image_module` and `KernelSources::image_index` remap indices for the corresponding `ImportSection` and `EnterRoot` requests (`worker.rs:151–163,1432,1496–1506`). Before sending, `import_section_async` and `import_cached_section_async` drain one reply if the shared pending count is at least 256 (`MAX_IN_FLIGHT_IMPORTS`, `worker.rs:1143–1155`) and 16 (`worker.rs:1185–1196`) respectively.
-
-The client saves the first `import_failure` and drains pending replies through `drain_ready` and `drain_imports` before barriers, can start loading a bootstrap image asynchronously via `load_bootstrap_image_async` (where `await_bootstrap_image` or `Worker::finish` consumes the bootstrap reply via `finish_bootstrap`, `worker.rs:1298–1326,2196–2206`, `build/driver.rs:2109–2110`, `build/checkpoint.rs:1258–1259,1324–1326`), and can pipeline `import_section_async` and `begin_module_async` behind in-flight imports because those async requests do not call `finish` unless `pending`, `deferred_failure`, or `import_failure` is set (`worker.rs:1142–1158,1534–1560,2156–2207`, `build/driver.rs:907–916`, `build/checkpoint.rs:2671`).
+For packed images, the client maps module indices to the image it uses. It can send several imports before receiving their replies. Before queuing another import, `settle_before_pipelined` in `kernel/worker.rs` waits for any outstanding retraction, bootstrap load, module opening or declaration checks and handles recorded failures. Ordinary imports can overlap other imports. The client checks the pending replies at synchronization points.
 
 If a live worker refuses a synchronous import from the user cache, the build can roll back and rebuild from source (`build/checkpoint.rs:587–614`).
 
@@ -232,15 +230,15 @@ The worker verifies that clients connecting to its session sockets or sending ca
 
 ## 6. What each result means
 
-The conditions above apply to each use. For runs that load saved kernel state, include the producer history in §4.
+The kernel theorems cover accepted declarations in the calls described above, subject to the stated conditions. For runs that load saved kernel state, include the producer history in §4. The descriptions of publication, diagnostics and exit status below come from the application source. The theorems do not prove that behavior.
 
-| Use | Result covered by the theorem under those conditions |
+| Use | Which declarations are covered and how to interpret the result |
 |---|---|
 | Kernel worker | A checking reply covers the declarations the kernel actually accepted. A successful module commit returns the hash and bytes of that module’s kernel section. |
-| Build (`leap build` or `lake build`) | Each published module contains the committed kernel section. A failed source build publishes no artifact from that attempt. After an edit, a root that only imports can wait for its commit. It is elaborated, which checks its imports for clashing names, and declares nothing, but has no artifact, is in no set and is not published. No kernel has then accepted its imports together. The first build that needs it commits it as any other module. Suppressing a refusal diagnostic with `suppressElabErrors` still fails the source build. On success, check which declarations the module retained. Lean code can catch an exception or capture a diagnostic. The kernel checks any replacement separately. |
+| Build (`leap build` or `lake build`) | For a published module, trace its kernel section to the successful commit. A failed source build publishes no artifact from that attempt. An import-only root can defer its commit after an edit. Checking for name clashes during elaboration alone does not establish that the kernel accepted those imports together. On success, check which declarations the module retained. Lean code can catch an exception or capture a diagnostic. The kernel checks any replacement separately. |
 | Command line (`leap`, `leap exe`, `--run-main`) | Checking and building carry the same guarantee as a build. Running a checked program gives no guarantee about its runtime behavior. The standalone `leap-kernel` reader for line-delimited JSON (`read_and_check` in `kernel/src/main.rs`) is outside the claim. |
-| Language server | For a completed document version, the editor receives the checking diagnostics for the submitted declarations, and an error-free result covers that version’s retained declarations. The server publishes no compiled module. |
-| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. The checker can omit imported proofs and accept their statements as axioms. Soundness then holds relative to those axioms. For a given input, the consistency theorem applies only at prefixes where every accepted safe axiom is one of the three standard axioms. |
+| Language server | For a completed document version, the guarantee applies to retained declarations the kernel accepted. The editor can group or suppress diagnostics. The server publishes no compiled module. |
+| Default `leanchecker` | Each successful flush covers the accepted declarations at that point, including a final target before rollback. The checker can omit imported proofs and accept their statements as axioms. Soundness then holds relative to those axioms. For a given input, the consistency theorem applies only at prefixes where every accepted safe axiom is one of the three standard axioms at their standard statements. |
 | `leanchecker --fresh`, `leap check` and `lake check` | Fresh replay includes proofs from transitive imports. The check commands can reject an axiom before completing kernel replay. Only declarations actually accepted are covered. |
 | Replay with `--from-export` | The typed calls used to check the export are covered, independently of the standalone `leap-kernel` reader. |
 
@@ -248,35 +246,21 @@ The conditions above apply to each use. For runs that load saved kernel state, i
 
 **Worker replies.** The worker tries each permitted replacement in a separate check and keeps it only on success. Each refusal records either the accepted replacement or its absence. Strict checking allows no substitutions, and a rejected commit rolls back the module (`worker.rs:3882–3894,4135–4154,4200–4216,4270–4282`).
 
-**Submitting a build.** Leap queues new declarations for checking (`meta/visible.rs:278`). It can forget an unsubmitted declaration, but forgetting one already declared in the kernel raises an error (`core.rs:1085–1089`). Each command submits the queued names still in the environment.
+**Submitting a build.** Leap queues new declarations for checking. When asked to forget a declaration, `forget_consts` in `core.rs` first tries to retract tentative declarations and handles adoptions separately. It reports an error if a declaration outside the pending queue still stands in the kernel after those steps.
 
 At the end of a module, Leap submits the module’s own constants (filtering out adopted imported realizations via `is_own_const`), waits for the worker, and processes any outstanding refusals before writing the module. The worker skips entries it has already confirmed or refused (`build/driver.rs:2601–2619,2634–2636,2658–2716,2782–2794`, `worker.rs:2394–2400`).
 
-**Batch checks.** The reporter adds every refusal it receives to the build’s error list before deciding whether to display a diagnostic. For each affected entry in the module’s constants, `refusal_fallback` installs the checked replacement or removes the entry (`elab/log.rs:513–544,596–610`).
+**Batch checks.** The build and editor use `filter_realized_kernel_refusals` in `elab/log.rs` to report only the first refusal from each outermost `realizeConst` group. The build’s batch reporter counts each remaining refusal as an error before deciding whether to display a diagnostic. It omits a rejected group from the module’s constants. For an individual declaration it installs the checked replacement or removes the entry. A reporting error or a nonempty list of batch errors fails the source build before publication.
 
-Either a reporting error or a nonempty refusal list fails the source build, even if Lean suppresses the diagnostic because it mentions a placeholder proof inserted during error recovery (a synthetic `sorry`). The driver returns the failure before publishing the module (`build/driver.rs:2615–2619,2634–2636,2700–2706,2726–2729`).
+**Checks within a command.** Lean code running another command can receive a refusal before the batch reporter sees it. With `Elab.async false`, a refused `addDecl` can throw an exception that the caller can catch. With asynchronous checking, a snapshot task can carry the error. After waiting for snapshot tasks, Leap uses markers to detect discarded refusals (`build/driver.rs`, `elab/lean_meta/messages.rs`).
 
-**Forwarded commands.** When Lean code runs another command, Leap can take the refusals for that command’s declarations out of the queue early. The batch reporter never sees those refusals (`elab/lean_meta/boundary.rs:2977`, `core.rs:908–913`, `worker.rs:1012–1016,4061–4064`).
-
-The command reporter applies the same replacement rule. For an unsuppressed declaration, it emits a plain kernel error if structured reporting fails or if the command’s own log had no error and still has none. Errors inherited from earlier commands do not count. A surrounding command such as `#guard_msgs` can capture the messages (`elab/log.rs:190,550–594`).
-
-**Suppression by the caller.** A forwarded command inherits `suppressElabErrors` from its Lean caller. Leap marks declarations added under that flag and applies the replacement rule without logging a diagnostic for those names (`elab/lean_meta/boundary.rs:2843,2860,2881`, `elab/log.rs:618–624`).
-
-Whenever reporting a refusal adds no error to the command’s own log, Leap saves the reason separately. It passes those reasons back to the enclosing command when it restores the caller’s log (`elab/log.rs:568–594`, `elab/lean_meta/messages.rs:484–490`).
-
-**Synchronous checks.** With `Elab.async false`, a refused `addDecl` throws an exception. Leap remembers the reason and the exception’s `MessageData` object for the current command (`elab/lean_meta/kernel_exception.rs:352–391`, `elab/initialize.rs:215`, `elab/lean_meta.rs:6056–6061`).
-
-It recognizes that object directly or through wrappers up to depth 16 in `Lean.Elab.logException` and in calls to `Lean.logAt` at error severity. During those calls it records the reason when `hasSyntheticSorry` returns true or the outermost `MessageData.hasTag` test returns false. The latter test lets Lean discard a message under `suppressElabErrors` (`elab/lean_meta/boundary.rs:4418–4423`, `elab/lean_meta/messages.rs:960–1057`).
-
-A forwarded command can return a synchronous refusal as an exception or send it directly to the caller’s logger. In the latter case Leap records the reason before calling the logger if the caller set `suppressElabErrors` (`elab/lean_meta/boundary.rs:2904–2914,2968–2977`, `elab/lean_meta/kernel_exception.rs:257–278`).
-
-**At the end of the command.** If the command has no other errors, Leap adds the separately recorded reasons to the build errors. The driver also fails the build if an uncaught error exception reaches it without a logged error (`elab/log.rs:486–506`, `build/driver.rs:2534–2544,2556–2569`).
+The caller can set `suppressElabErrors`. If reporting a refusal adds no error to the command’s own log, `log_kernel_refusals_in_command_with_prior` saves the reason separately, except in an `example` that already had an error of its own. A suppressed diagnostic can therefore still fail the build.
 
 **Suppression and recovery.** The [build tests](../../../leap/tests/checkpoints/runtime.rs) cover both a [synthetic `sorry`](../../../leap/tests/fixtures/suppressed_kernel_refusal_fails_build.lean) and a caller that sets `suppressElabErrors`. With asynchronous and synchronous checking, the module’s messages show no error, yet the build fails and leaves neither an output artifact nor a user-cache entry. In the `suppressElabErrors` example, stock Lean writes a module containing the replacement axiom. Leap blocks the importer, an intentional difference from stock Lean.
 
-**Capturing a logged error.** If the command reporter logs the error, it records no separate reason for that refusal. Restoring the log removes the later entries and updates the error count (`elab/lean_meta/messages.rs:1061–1082`, `elab/log.rs:208–214`). In the [capture test](../../../leap/tests/checkpoints/runtime.rs#L556), `#drop_bad` restores the saved log directly and `#guard_msgs` captures the expected error.
+**Capturing a logged error.** The [capture test](../../../leap/tests/checkpoints/runtime.rs#L718) distinguishes five cases. With asynchronous checking, `#drop_bad` restores only the saved messages. A snapshot task still reports the kernel error. The build fails and publishes neither module.
 
-The test runs each case with synchronous and asynchronous checking. All four builds succeed and publish both modules. The declaring module reports no errors. In the importing module, `#print axioms suppressedRefusal` lists `suppressedRefusal` itself. The kernel accepted the replacement axiom.
+The other four cases succeed. Synchronous `#drop_bad` restores the message log. Asynchronous `#drop_bad_captured` waits for the new tasks and restores both the log and `snapshotTasks`. The two `#guard_msgs` cases capture the expected error with either checking mode. In all four, the importer’s `#print axioms suppressedRefusal` lists `suppressedRefusal` itself. The kernel accepted the replacement axiom.
 
 In the [caught exception test](../../../leap/tests/checkpoints/environment.rs), [Lean code](../../../leap/tests/fixtures/caught_kernel_refusal.lean) handles the exception and the module builds. The [importer](../../../leap/tests/fixtures/caught_kernel_refusal_use.lean) uses `#print axioms` to distinguish the results. The replacement for `kernelProbeBad` names itself as an axiom. The proof accepted on retry for `flippedRetried` uses no axioms.
 
@@ -286,18 +270,8 @@ If that succeeds, the stand-in becomes available to importers, while the origina
 
 **Running a target.** The command line runs the same checks. `--run-main` can execute a target that passed checking even when it differs from the reference build. It runs before any stand-in replaces that target and skips failed targets (`build/driver.rs:1267–1271,3931–3935,4153`, `cli.rs:7622–7641,7719`).
 
-**Editor diagnostics.** The language server marks each command as in progress and pipelines asynchronous kernel checking with at most one pending batch behind elaboration (`pending_kernel`, letting commands with no queued declarations pass without draining at `build/lsp_env.rs:1848–1854`).
+**Editor diagnostics.** The language server can overlap elaboration with checks for several commands. `CommandQueue` in `build/completion.rs` completes them in order. The server drains pending checks at barriers, including before commands that cannot overlap earlier checks, and at end of input. The same realization-group filter and command-level reporting rules described above affect which diagnostics appear. Wait for the requested version to finish, for example with `textDocument/waitForDiagnostics`.
 
-Before submitting the next command’s declarations, before serving an interactive request, and at end-of-input, it drains any in-flight batch through `drain_pending_kernel!` and attaches its refusal diagnostics to that command’s snapshot (`build/lsp_env.rs:1523–1589,1658–1687,1831–1973`).
+**Edits and cancellation.** To reuse the unchanged prefix after an edit, the server tries to roll back to its saved kernel checkpoint. If the checkpoint is unavailable or the worker cannot reuse it, `resubmit_retained_prefix` in `build/lsp_env.rs` submits the retained declarations again and checks the new refusal list. A refusal invalidates the prefix and causes rollback to the beginning of the file.
 
-The three branches that return `Cancelled` take `pending_kernel` and attempt rollback without invoking `drain_pending_kernel!` (`build/lsp_env.rs:1594–1601,1649–1656,1814–1823`). When imports from `begin_module_async` or `import_section_async` are pending, the end-of-input branch calls `flush_imports` (`build/lsp_env.rs:1639,1658–1662`) and submits and drains any remaining declarations before completing the version.
-
-The server reports separately recorded refusals as plain errors if the command has no other unreported error, and handles uncaught command errors that logging missed (`elab/log.rs:408–417`, `build/lsp_env.rs:1760–1780`). Each unsuppressed refusal remaining in the queue produces an error diagnostic, with plain text if formatting fails.
-
-Forwarded commands can take named refusals early as above. The caller can request suppression, and the server applies the same replacement or removal rule (`build/lsp_env.rs:1604–1703,1826–1973`, `elab/log.rs:449–482,550–594,618–624`). Wait for the file’s progress indicator to clear, or for `textDocument/waitForDiagnostics` to finish for the requested version (`lsp/worker.rs:814–819,942–948`).
-
-**Edits and cancellation.** After an edit, the server restores the saved state of the unchanged prefix, including which messages were suppressed.
-
-It first tries to retract the open module’s tentative kernel layers after a saved checkpoint via `rollback_to_command` (`Request::Retract`), keeping the already-checked prefix layers in the worker when the prefix hash matches, and falls back to `rollback_module`, `begin_module`, and resubmitting the prefix (discarding the new refusal list) if there is no checkpoint or rollback returns `false`, while `Err` propagates (`build/lsp_env.rs:1386–1407`, `worker.rs:1638–1706`).
-
-The verdict for that prefix rests on the original checks and the diagnostics saved with each command, which the editor receives again. Cancellation rolls back to the last completed, non-pending command (`snap_idx.saturating_sub(1)` when `pending_kernel` is active) and leaves the interrupted version unfinished (`elab/app.rs:499,539`, `build/lsp_env.rs:1368–1408,1491–1512,1649–1657,1814–1823`). Libraries the editor loads from the build directory still require the earlier runs in §4 (`build/lsp_env.rs:526–544`).
+Cancellation can cut the saved state back to before the earliest pending kernel check or import lint. The interrupted version is unfinished. Libraries loaded from the build directory still require the producer history in §4.
