@@ -1288,6 +1288,15 @@ mod tests {
         assert_eq!(a.header, header());
         assert_eq!(a.imports().unwrap(), over(&header(), &manifest()));
         assert_ne!(a.imports().unwrap(), over(&header(), &manifest()[..1]));
+        // Imports that count one less than there are, with it before the directory: refused by their reader itself.
+        let at = a.directory().imports_at + 32 + 4;
+        let mut bytes = std::fs::read(path(&dir, &hash)).unwrap();
+        assert_eq!(bytes[at..at + 4], 1u32.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        let short = dir.join("short.oleap");
+        std::fs::write(&short, bytes).unwrap();
+        let error = Artifact::map(&short, &hash).unwrap().imports().unwrap_err();
+        assert!(error.contains("not at the directory"), "{error}");
         assert_eq!(a.section(Section::Constants).unwrap(), b"consts");
         assert_eq!(a.section(Section::Entries).unwrap(), &region[..]);
         assert_eq!(a.section(Section::Records).unwrap(), b"");
