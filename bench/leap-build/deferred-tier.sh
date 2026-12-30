@@ -11,7 +11,8 @@
 # - over the shipped kernel image, with the server down: the build fetches nothing, and the artifacts stay partial;
 # - without the image, with the server down: the kernel replays the dependencies' sections, and their modules build
 #   from source;
-# - with a coverage gap, another dependency package built here over the downloaded one, with the server down;
+# - with a coverage gap, another dependency package built here over the downloaded one, with the server down: builds and the language server
+#   fetch nothing and build no downloaded module;
 # - a file that does not import the package of such a gap, whose modules it leaves unbuilt;
 # - `get --full` before a first build, with a coverage gap, and after a get that ended before its marker;
 # - reading a dependency's theorem proof, with the server down, serving corrupt suffixes, under --offline and
@@ -420,7 +421,9 @@ leap build Root > "$work/noimage.log" 2>&1 || { cat "$work/noimage.log" >&2; fai
 rebuilt "$work/noimage.log" "\(Dep\|Base\)"
 echo "deferred-tier: noimage: a source build made $(reproduced) evicted artifacts again"
 
-# 3. A coverage gap: a second dependency, built here, after the downloaded one, the server down.
+# 3. A coverage gap: a second dependency, built here, after the downloaded one, the server down. What the downloaded one's build derived came
+# with it, although no package holds them both, and the second one's module is added to its image: the first build, the next one, over the set of
+# both, and the language server fetch nothing and build no downloaded module.
 mkdir -p "$work/dep2"
 printf 'import Lake\nopen Lake DSL\n\npackage dep2\n\nrequire dep from git "%s" @ "main"\n\ntarget gen : Unit := do\n  IO.FS.writeFile "%s" "gen"\n  return pure ()\n\nlean_lib Dep2 where\n  needs := #[gen]\n' "$work/dep" "$work/gen-ran" > "$work/dep2/lakefile.lean"
 printf 'import Dep\n\ntheorem Dep2.val : Dep.val + 1 = 42 := rfl\n' > "$work/dep2/Dep2.lean"
@@ -432,9 +435,25 @@ consumer gap
 printf '\nrequire dep2 from git "%s" @ "main"\n' "$work/dep2" >> lakefile.lean
 printf 'import Dep2\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
 (exec -a lake "$leap" update) > "$work/gap-update.log" 2>&1 || { cat "$work/gap-update.log" >&2; fail "gap: lake update failed"; }
+# The get again, in a home that has only the packages' files: their derived ones come for the workspace with both packages.
+rm -rf "$HOME/.cache/leap/snapshots" "$HOME/.cache/leap/sets" "$HOME"/.cache/leap/downloads/*/*.derived
+leap cache get > "$work/gap-get-again.log" 2>&1 || { cat "$work/gap-get-again.log" >&2; fail "gap: leap cache get failed"; }
+ls "$HOME"/.cache/leap/snapshots/*-image-*/kernel.image > /dev/null 2>&1 || { cat "$work/gap-get-again.log" >&2; fail "gap: the get left no image of the downloaded package"; }
+rm -f .lake/leap/completion-pending
 stop
+before=$(partial)
+gap() {
+  no_cache_failure "$work/$1.log"
+  ! grep -q "building it from source\|Built \(Dep\|Base\)\b" "$work/$1.log" || { cat "$work/$1.log" >&2; fail "$1: a downloaded module was built"; }
+  [ "$(partial)" = "$before" ] || { cat "$work/$1.log" >&2; fail "$1: $before artifacts partial before, $(partial) after"; }
+}
 leap build Root > "$work/gap.log" 2>&1 || { cat "$work/gap.log" >&2; fail "gap: the build with a coverage gap failed with the server down"; }
-rebuilt "$work/gap.log" "\(Dep\|Base\)"
+gap gap
+printf '\ntheorem Root.again : Dep.val = 41 := Root.val\n' >> Root.lean
+leap build Root > "$work/gap-again.log" 2>&1 || { cat "$work/gap-again.log" >&2; fail "gap: the next build failed with the server down"; }
+gap gap-again
+LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Root.lean > "$work/gap-editor.log" 2>&1 || { cat "$work/gap-editor.log" >&2; fail "gap: the language server failed with the server down"; }
+gap gap-editor
 
 # 3a. A library's file that imports the downloaded package alone, while another of its modules imports one that the leap cache lacks: `leap env
 # lean` and `leap lean` check it, build no module of that package and run no job of its library, which `leap lean` does not when the package
