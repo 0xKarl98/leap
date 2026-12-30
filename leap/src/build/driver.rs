@@ -954,7 +954,9 @@ fn build_with(
     {
         None
     } else if kernel_worker.is_ok() {
-        let can_project = set.layers.is_some() && layout.dep_end == full_deps && stripe.is_none();
+        // Also with dependencies still to build (`layout.dep_end`): what this build then does not save, an image of them all, the next one
+        // makes of the projected image and them alone.
+        let can_project = set.layers.is_some() && stripe.is_none();
         let replay_notice = run_main.is_some().then(|| out.join(REPLAY_NOTICE_FILE));
         let prep = if is_ws_set && can_project && run_main.is_none() {
             packed_kernel_image(&set, &layout, &[], cache_source, true, &mut m.root_kernels.sources, &mut artifacts, &mut bound_program_extra)
