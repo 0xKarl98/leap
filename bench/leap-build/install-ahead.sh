@@ -63,6 +63,8 @@ def artifacts():
     assert all(found.values()), found
     return found
 
+IN_OPEN = 0x20
+
 class Opened:
     """The modules with a file, of `files` by module, that a process opens from now on, by any of its links."""
     def __init__(self, files):
@@ -71,7 +73,7 @@ class Opened:
         assert self.fd >= 0, os.strerror(ctypes.get_errno())
         for module, paths in files.items():
             for path in paths:
-                watch = libc.inotify_add_watch(self.fd, os.fsencode(path), 0x20)  # IN_OPEN
+                watch = libc.inotify_add_watch(self.fd, os.fsencode(path), IN_OPEN)
                 assert watch >= 0, os.strerror(ctypes.get_errno())
                 self.watches[watch] = module
 
@@ -79,9 +81,10 @@ class Opened:
         if not select.select([self.fd], [], [], seconds)[0]: return
         events, at = os.read(self.fd, 1 << 16), 0
         while at < len(events):
-            watch, _, _, length = struct.unpack_from("iIII", events, at)
+            watch, mask, _, length = struct.unpack_from("iIII", events, at)
             at += 16 + length
-            if watch in self.watches: self.modules.add(self.watches[watch])
+            # A watched file that is removed sends an event too.
+            if mask & IN_OPEN and watch in self.watches: self.modules.add(self.watches[watch])
 
 edit(0, False)
 finish(start())
@@ -99,6 +102,6 @@ finally:
     go.write_text("")
     out = finish(build)
 assert f"{len(siblings)} modules cached, 2 built" in out, out
-print(f"install-ahead: {' '.join(sorted(opened.modules))} opened while the edited module waited")
+print(f"install-ahead: {' '.join(sorted(opened.modules))} opened before the edited module was let go")
 PY
 echo "install-ahead: ok"
