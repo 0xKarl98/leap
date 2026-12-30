@@ -1521,21 +1521,24 @@ pub(super) mod tests {
         use std::time::Instant;
         let set = std::path::PathBuf::from(std::env::var("LEAP_COLUMNS_SET").unwrap());
         let text = std::fs::read_to_string(set.join("modules.txt")).unwrap();
-        let files: Vec<Vec<u8>> = super::super::par::map(&text.lines().filter(|l| l.split_whitespace().count() == 2).collect::<Vec<_>>(), |line| {
+        // Lean's own modules are in no pack of a package's: they are measured when the set has no others.
+        let is_lean = |line: &str| ["Init", "Std", "Lean", "Lake", "LeapMeta"].contains(&line.split(['.', ' ']).next().unwrap());
+        let lines: Vec<&str> = text.lines().filter(|l| l.split_whitespace().count() == 2).collect();
+        let others: Vec<&str> = lines.iter().copied().filter(|l| !is_lean(l)).collect();
+        let whole: Vec<(Vec<u8>, usize)> = super::super::par::map(if others.is_empty() { &lines } else { &others }, |line| {
             let hash = crate::artifact::of_hex(line.split_whitespace().nth(1).unwrap()).unwrap();
             let path = crate::artifact::path(&set.join("artifacts"), &hash);
             let cut = super::super::partial::cut(&crate::artifact::Artifact::map(&path, &hash).unwrap()).unwrap();
-            let mut bytes = std::fs::read(&path).unwrap();
-            bytes.truncate(cut);
-            bytes
+            (std::fs::read(&path).unwrap(), cut)
         });
-        let raw: usize = files.iter().map(Vec::len).sum();
+        let files: Vec<&[u8]> = whole.iter().map(|(bytes, cut)| &bytes[..*cut]).collect();
+        let raw: usize = files.iter().map(|f| f.len()).sum();
         let mut by = std::collections::BTreeMap::<u8, usize>::new();
-        for f in &files { let r = ranges(f); for r in &r { *by.entry(r.coder).or_default() += r.len; } *by.entry(PLAIN).or_default() += f.len() - r.iter().map(|r| r.len).sum::<usize>(); }
+        for &f in &files { let r = ranges(f); for r in &r { *by.entry(r.coder).or_default() += r.len; } *by.entry(PLAIN).or_default() += f.len() - r.iter().map(|r| r.len).sum::<usize>(); }
         println!("{} files, {:.1} MB; MB by coder (plain, imports, names, nodes, objects, ascending): {:.1?}", files.len(), raw as f64 / 1e6, by.values().map(|n| *n as f64 / 1e6).collect::<Vec<_>>());
         let mut groups: Vec<Vec<&[u8]>> = vec![vec![]];
         let mut size = 0;
-        for f in files.iter().filter(|f| f.len() <= 32 << 20) {
+        for &f in files.iter().filter(|f| f.len() <= 32 << 20) {
             if size + f.len() > 32 << 20 { groups.push(vec![]); size = 0; }
             size += f.len();
             groups.last_mut().unwrap().push(f);
@@ -1568,8 +1571,22 @@ pub(super) mod tests {
             std::io::copy(&mut zstd::stream::read::Decoder::new(&out[..]).unwrap(), &mut std::io::sink()).unwrap();
             println!("{name}: {:.1} MB, zstd {:.1} MB in {took:.1} s, back in {:.1} s", n as f64 / 1e6, out.len() as f64 / 1e6, t.elapsed().as_secs_f64());
         };
-        packed("as they are", &mut files.iter().map(|f| &f[..]));
+        packed("as they are", &mut files.iter().copied());
         packed("by columns", &mut done.iter().map(|d| &d.0[..]));
+        // The parts past the cuts, in frames as a deferred pack has them.
+        let frames: Vec<&[(Vec<u8>, usize)]> = whole.chunks(16).collect();
+        let t = Instant::now();
+        let sizes = super::super::par::map(&frames, |frame| {
+            use std::io::Write;
+            let t = Instant::now();
+            let mut e = zstd::stream::write::Encoder::new(Vec::new(), 19).unwrap();
+            e.long_distance_matching(true).unwrap(); e.window_log(23).unwrap();
+            let mut n = 0;
+            for (bytes, cut) in frame.iter() { n += bytes.len() - cut; e.write_all(&bytes[*cut..]).unwrap(); }
+            (n, e.finish().unwrap().len(), t.elapsed().as_secs_f64())
+        });
+        println!("deferred: {} frames, {:.1} MB, zstd {:.1} MB in {:.1} s, thread seconds {:.1}, the longest {:.1}", frames.len(), sizes.iter().map(|s| s.0).sum::<usize>() as f64 / 1e6,
+            sizes.iter().map(|s| s.1).sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64(), sizes.iter().map(|s| s.2).sum::<f64>(), sizes.iter().map(|s| s.2).fold(0.0, f64::max));
     }
 
     /// References to nodes with more than [`PENDING`] after them that are no other's child yet, and again to the same: what was told is what
