@@ -1638,6 +1638,17 @@ fn what_a_target_needs_is_built_before_it() {
                 let out = command(&dir, &["build", target]);
                 assert!(out.status.success(), "{name}, {target}:\n{}", text(&out));
             }
+            // Each again, with Lake configured anew and the other's program gone too, though the last builds had both libraries.
+            if targets.len() == 2 {
+                for (target, package) in [("RootA", "a"), ("RootB", "b")] {
+                    for (package, lib) in [("a", "A"), ("b", "B")] { fs::remove_file(dir.join(package).join(".lake/build/bin").join(format!("tool{lib}"))).unwrap(); }
+                    let out = command(&dir, &["-R", "build", target]);
+                    assert!(out.status.success(), "{name}, {target} again:\n{}", text(&out));
+                    steps.push(format!("{target} again: {}", dir.join(package).join(".lake/build/bin").join(format!("tool{}", package.to_uppercase())).is_file()));
+                    let out = command(&dir, &["build", "RootA", "RootB"]);
+                    assert!(out.status.success(), "{name}, both after {target}:\n{}", text(&out));
+                }
+            }
             for (package, lib) in [("a", "A"), ("b", "B")] {
                 let out = Command::new(dir.join(package).join(".lake/build/bin").join(format!("tool{lib}"))).current_dir(&dir).env("HOME", &leap_home).env("ELAN_HOME", &elan).output().unwrap();
                 steps.push(format!("{targets:?}: {}", String::from_utf8_lossy(&out.stdout)));

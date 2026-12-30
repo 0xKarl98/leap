@@ -5665,21 +5665,24 @@ impl Workspace {
         let link_exes = matches!(leaves, Leaves::Programs | Leaves::Needed);
         let toolchain = over.map_or(self.base.as_path(), |over| over.base);
         assert!(self.work.get() != ProjectWork::None, "a build before the command may build the project's modules");
+        // The plan keeps modules of other packages that an earlier build had. Those that wait for a needed program, which this build
+        // may be the one of, are not to be built with it, and their libraries' jobs not to be run.
+        let asked_alone = lean_file.is_some() || !plan.needs.is_empty();
         let (native_files, verified_natives) = if cfg.olean_only || !self.runs_jobs() {
             self.available_natives(plan)
         } else {
-            // A file's jobs are those of what it imports. The plan's other libraries, whose modules it keeps when they are built, have the
-            // native parts linked last: to ask Lake whether these are up to date runs their jobs.
-            let of_file = (lean_file.is_some() && !plan.natives.is_empty()).then(|| {
+            // The jobs are then those of what is asked for and what it imports. The plan's other libraries, whose modules it keeps when
+            // they are built, have the native parts linked last: to ask Lake whether these are up to date runs their jobs.
+            let asked = (asked_alone && !plan.natives.is_empty()).then(|| {
                 let mut own = plan.clone();
                 retain_modules_below(&mut own, modules, |_| false);
                 own
             });
-            let mut nf = self.natives(of_file.as_ref().unwrap_or(plan), cfg);
+            let mut nf = self.natives(asked.as_ref().unwrap_or(plan), cfg);
             self.custom_targets(plan, cfg);
             let mut verified: rustc_hash::FxHashSet<(String, String)> =
                 nf.iter().map(|r| (r.package.clone(), r.library.clone())).collect();
-            if of_file.is_some() {
+            if asked.is_some() {
                 let (linked, verified_linked) = self.natives_as_linked(plan);
                 nf.extend(linked.into_iter().filter(|r| !verified.contains(&(r.package.clone(), r.library.clone()))));
                 verified.extend(verified_linked);
@@ -5698,7 +5701,7 @@ impl Workspace {
         let mut dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.map(|_| cfg));
         // A file takes the set of all the workspace's dependencies, which serves the next file too, when they are built. It has none built
         // that it does not import.
-        if lean_file.is_some() && !matches!(dep_match, DependencySetMatch::Complete(_)) && retain_modules_below(plan, modules, |_| false) {
+        if asked_alone && !matches!(dep_match, DependencySetMatch::Complete(_)) && retain_modules_below(plan, modules, |_| false) {
             dep_match = self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, !cfg.olean_only, lean_file.map(|_| cfg));
         }
         let dep_count = plan.dependencies_unordered().len();
