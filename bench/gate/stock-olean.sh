@@ -3556,7 +3556,10 @@ def main : IO Unit := pure ()
 LEAN
 
   # 1a. Default-plan hit (`leap build` runs defaultAudit -> `leap lean A.lean` must hit plan and NOT run defaultAudit).
-  out=$(run_in "$sfpi_dir/ws" "$LEAP" build) || { echo "default build failed: $out"; exit 1; }
+  out=$(run_in "$sfpi_dir/ws" "$LEAP" build) || {
+    echo "default build failed: $out"
+    exit 1
+  }
   [ -f "$sfpi_dir/ws/.audit-ran" ] || { echo "expected .audit-ran from default build: $out"; exit 1; }
   rm -f "$sfpi_dir/ws/.audit-ran"
   txt=$(run_in "$sfpi_dir/ws" "$LEAP" -v lean A.lean) || { echo "leap lean A.lean failed: $txt"; exit 1; }
@@ -3786,7 +3789,8 @@ elab "flag_opt!" : term => do
 def hasFlag : Bool := flag_opt!
 run_meta do logInfo m!"FLAG={hasFlag}"
 LEAN
-  run_m "absent-cold" "$meta_dir/ws-absent" "$LEAP" build Abs.Flag; want_m "absent-cold" "FLAG=false"
+  run_m "absent-cold" "$meta_dir/ws-absent" "$LEAP" build Abs.Flag
+  want_m "absent-cold" "FLAG=false"
   run_m "absent-warm" "$meta_dir/ws-absent" "$LEAP" build Abs.Flag
   want_m "absent-warm" "Workspace modules up to date"
   want_m "absent-warm" "FLAG=false"
