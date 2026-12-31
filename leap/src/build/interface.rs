@@ -378,14 +378,13 @@ fn hash_str_slice(h: &mut blake3::Hasher, items: &[String]) {
 }
 
 /// Whether `rec` is invisible to a `module` importer without `import all`.
-/// `DeclRanges` lives in `.olean.server` only; `ExtraModUse { exported: false, .. }` is private; records keyed by a
+/// `DeclRanges` lives in `.olean.server` only, and no importer takes up an `ExtraModUse` (`addImportedFn _ := {}`); records keyed by a
 /// private name that is NOT exported (`private_in_public`) are hidden by `Modules::sees_entry`.
 pub(super) fn record_is_private_only(names: &Names, rec: &Record, exported_names: &FxHashSet<Name>) -> bool {
     let priv_unexported = |n: Name| names.is_private(n) && !exported_names.contains(&n);
     match rec {
         Record::DeclRanges { .. } => true,
-        Record::ExtraModUse { exported: false, .. } => true,
-        Record::ExtraModUse { exported: true, .. } => false,
+        Record::ExtraModUse { .. } => true,
         Record::Tag(_, n)
         | Record::Reducibility { name: n, .. }
         | Record::SimpUnfold { unfold: n, .. }
@@ -1505,7 +1504,7 @@ enum RecordBucketKind {
 
 const ORDERED_BUCKETS: usize = 22;
 const MAP_BUCKETS: usize = 13;
-const SET_BUCKETS: usize = 3;
+const SET_BUCKETS: usize = 2;
 
 fn classify_record(r: &Record) -> RecordBucketKind {
     match r {
@@ -1546,9 +1545,8 @@ fn classify_record(r: &Record) -> RecordBucketKind {
         Record::DeprecatedArg { .. } => RecordBucketKind::UnorderedMap(11),
         Record::MethodSpecs { .. } => RecordBucketKind::UnorderedMap(12),
         Record::Tag(..) => RecordBucketKind::UnorderedSet(0),
-        Record::ExtraModUse { .. } => RecordBucketKind::UnorderedSet(1),
-        Record::IndirectModUse { .. } => RecordBucketKind::UnorderedSet(2),
-        Record::DeclRanges { .. } => unreachable!("DeclRanges is filtered as private-only"),
+        Record::IndirectModUse { .. } => RecordBucketKind::UnorderedSet(1),
+        Record::DeclRanges { .. } | Record::ExtraModUse { .. } => unreachable!("filtered as private-only"),
     }
 }
 
@@ -2591,8 +2589,6 @@ mod tests {
             Record::Tag(Tag::Protected, g_name),
             Record::Tag(Tag::Protected, f_name),
             Record::ExtraModUse { module: dep2, exported: true, meta: false },
-            Record::ExtraModUse { module: dep1, exported: true, meta: false },
-            Record::ExtraModUse { module: dep1, exported: true, meta: false }, // duplicate ExtraModUse in StandIn
             Record::Reducibility { name: g_name, status: "reducible".into(), scope: None },
             Record::Reducibility { name: f_name, status: "semireducible".into(), scope: None },
             simp1.clone(),
@@ -2607,7 +2603,6 @@ mod tests {
             simp2.clone(),
             Record::Tag(Tag::Protected, g_name),
             Record::Reducibility { name: g_name, status: "reducible".into(), scope: None },
-            Record::ExtraModUse { module: dep2, exported: true, meta: false },
         ];
 
         let env = Env::new(vec![]);
@@ -2620,7 +2615,7 @@ mod tests {
         let pa_a = vec![serde_json::json!(["M", "g"]), serde_json::json!(["M", "f"])];
         let pa_b = vec![serde_json::json!(["M", "f"]), serde_json::json!(["M", "g"])];
 
-        // StandIn vs Built: reversed const order, interleaved/reordered unordered records, duplicate ExtraModUse,
+        // StandIn vs Built: reversed const order, interleaved/reordered unordered records, other `ExtraModUse`s,
         // reordered recursion/partial_axioms, and different hygienic macro-scope counters MUST share pub_hash.
         let cs_standin = [&t_thm, &g_def, &f_standin];
         let cs_built = [&f_built, &g_def, &t_thm];

@@ -234,8 +234,7 @@ impl Seen {
             let is_as_is = |n: &Name| exported.contains(n) && !axioms.contains(n);
             wf.retain(|n, _| is_as_is(n));
             structural.retain(|n, _| is_as_is(n));
-            // Lean exports none of the modules that a module uses.
-            records.retain(|r| r.module_use().is_none() && !super::interface::record_is_private_only(&st.names, r, &exported));
+            records.retain(|r| !super::interface::record_is_private_only(&st.names, r, &exported));
             if let Some(visibility) = module.get_mut("visibility").and_then(Value::as_object_mut) { visibility.remove("absent"); }
             if let Some(groups) = module.get_mut("recursion").and_then(Value::as_array_mut) {
                 groups.retain(|group| group.get("structural").or(group.get("wf")).and_then(Value::as_array)
@@ -484,21 +483,22 @@ fn entry_text(entry: Ref<'static>) -> String {
 
 /// What importers without `import all` see otherwise in the build `new` than in `old`, for finding out why the public digests of two
 /// builds of one source differ ([`super::interface::SelfDigests`]): each constant with the part of it, the kinds of records, and the tables
-/// with their first entries that differ.
+/// and leap's own lists with their first entries that differ.
 /// Orders that the digests leave out are no difference.
 fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
     let mut st = Store::empty();
     let (old, new) = (Seen::of(&mut st, old, Level::Exported)?, Seen::of(&mut st, new, Level::Exported)?);
-    let has: FxHashMap<Name, &Const> = new.consts.iter().map(|c| (c.name, c)).collect();
+    let has: FxHashMap<Name, (&Const, u8)> = new.consts.iter().zip(&new.declared).map(|(c, (kind, _))| (c.name, (c, *kind))).collect();
     let had: FxHashSet<Name> = old.consts.iter().map(|c| c.name).collect();
     let mut known = FxHashSet::default();
     let mut constants: std::collections::BTreeMap<String, &str> = new.consts.iter().filter(|c| !had.contains(&c.name)).map(|c| (st.names.display(c.name).to_string(), "added")).collect();
-    for c in &old.consts {
+    for (c, (declared, _)) in old.consts.iter().zip(&old.declared) {
         let mut equal = |a, b| equal_but_numbers(&st, a, b, &mut known);
         let part = match has.get(&c.name) {
             None => "gone",
-            Some(d) if c.lparams != d.lparams || c.unsafe_ != d.unsafe_ || !equal(c.ty, d.ty) => "statement",
-            Some(d) => match (&c.kind, &d.kind) {
+            Some((_, kind)) if declared != kind => "kind",
+            Some((d, _)) if c.lparams != d.lparams || c.unsafe_ != d.unsafe_ || !equal(c.ty, d.ty) => "statement",
+            Some((d, _)) => match (&c.kind, &d.kind) {
                 (Kind::Thm { value: LazyExpr::Ready(v), .. }, Kind::Thm { value: LazyExpr::Ready(w), .. }) => if equal(*v, *w) { continue } else { "proof" },
                 (Kind::Def { value: v, hints, partial, .. }, Kind::Def { value: w, hints: i, partial: q, .. }) if same(hints, i) && partial == q && equal(*v, *w) => continue,
                 (Kind::Opaque { value: v, .. }, Kind::Opaque { value: w, .. }) if equal(*v, *w) => continue,
@@ -534,11 +534,23 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
             if k < old.len().max(new.len()) { tables.insert(ext.clone(), entries.map(|e| e.get(k).map(|e| entry_text(*e)))); }
         }
     }
-    Ok(serde_json::json!({"constants": constants, "records": records, "tables": tables}))
+    // leap's own lists: the parser entries, the groups of recursive functions, the partial functions.
+    let mut lists = std::collections::BTreeMap::new();
+    for list in ["parser", "recursion", "partial_axioms"] {
+        let [a, b] = [&old, &new].map(|build| {
+            let mut entries: Vec<String> = build.module.get(list).and_then(Value::as_array).into_iter().flatten().map(Value::to_string).collect();
+            if list != "parser" { entries.sort_unstable(); }
+            entries
+        });
+        let k = a.iter().zip(&b).position(|(a, b)| a != b).unwrap_or(a.len().min(b.len()));
+        if k < a.len().max(b.len()) { lists.insert(list, [a.get(k).cloned(), b.get(k).cloned()]); }
+    }
+    Ok(serde_json::json!({"constants": constants, "records": records, "tables": tables, "lists": lists}))
 }
 
 /// `artifact-interface`: for each line `OLD NEW` of the input, two artifacts of a module, a line of JSON: whether their public digests are the
-/// same, and what importers see otherwise ([`seen_otherwise`]).
+/// same, what importers see otherwise ([`seen_otherwise`]), and which modules (whether exported, whether for code) only one of them says it uses,
+/// which importers don't see.
 pub(crate) fn interface_command() {
     for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
         let (old, new) = pair.split_once(' ').expect("two artifacts");
@@ -547,8 +559,14 @@ pub(crate) fn interface_command() {
             let module: super::module_data::ModuleData = crate::json::from_slice_deep(build.artifact.section(Section::Module).expect("module data")).expect("module data");
             module.self_digests.expect("digests").pub_hash
         };
+        let uses = |build: &Build| -> BTreeSet<(String, bool, bool)> {
+            let mut names = crate::name::Names::new();
+            let records = crate::record_bin::decode(&mut names, build.artifact.section(Section::Records).expect("records")).expect("records");
+            records.iter().filter_map(Record::module_use).map(|(module, exported, meta)| (names.display(module).to_string(), exported, meta)).collect()
+        };
+        let (had, has) = (uses(&old), uses(&new));
         let differs = seen_otherwise(&old, &new).unwrap_or_else(|e| serde_json::json!({"error": e}));
-        println!("{}", serde_json::json!({"module": new.header.module, "same": digest(&old) == digest(&new), "differs": differs}));
+        println!("{}", serde_json::json!({"module": new.header.module, "same": digest(&old) == digest(&new), "differs": differs, "uses": had.symmetric_difference(&has).collect::<Vec<_>>()}));
     }
 }
 
