@@ -68,8 +68,10 @@ pub struct Plan {
     pub workspace: WorkspaceLayout,
     /// BLAKE3 digest of the serialized `plan.json` bytes this plan was loaded from or written to,
     /// valid as long as the external dependency modules (`m.package != self.root`) and their settings,
-    /// imports, and `.olean` metadata are unchanged. Cleared whenever an external dependency module is
-    /// added, removed, or modified in place so fast dependency-memo lookups never observe stale hashes.
+    /// imports, and `.olean` metadata are unchanged. `dep_memo_fast_key` folds the external-dependency
+    /// count so added or dropped dependencies miss the fast key on their own; in-place edits to
+    /// external modules rely on clearing `source_hash` and on the `LEAP_VERIFY_DEP_MEMO_KEY`
+    /// cross-check in tests.
     #[serde(skip)]
     pub(crate) source_hash: Option<crate::artifact::Hash>,
 }

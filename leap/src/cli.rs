@@ -12598,28 +12598,32 @@ fn dep_memo_fast_key(
     h.update(base.as_os_str().as_encoded_bytes()).update(b"\0");
     h.update(&[u8::from(leap_only), u8::from(check_stock_oleans), u8::from(sync_pass)]);
     h.update(plan_hash);
-    // Order-independent 256-bit additive multiset hash over external-dependency `native_keys`
-    // (matching `dep_memo_inputs`, which only inspects `m.package != plan.root`) so stripping
-    // unrelated root-package native libraries for single-file checks never busts the fast key.
+    // Fold the count of external dependency modules (`m.package != plan.root`) so adding or dropping
+    // a dependency misses the fast key even without clearing `plan.source_hash`, and compute an
+    // order-independent 256-bit additive multiset hash over their `native_keys` (matching
+    // `dep_memo_inputs`) so stripping unrelated root-package native libraries never busts the key.
     let mut acc_lo = 0u128;
     let mut acc_hi = 0u128;
+    let mut ext_dep_count = 0u64;
     let mut dep_native_count = 0u64;
-    if !native_keys.is_empty() {
-        for m in plan.modules.iter().filter(|m| m.package != plan.root) {
-            let Some(v) = native_keys.get(&m.name) else { continue };
-            let mut eh = blake3::Hasher::new();
-            eh.update(&(m.name.len() as u64).to_le_bytes()).update(m.name.as_bytes());
-            v.hash_into(&mut eh);
-            let d = eh.finalize();
-            let bytes = d.as_bytes();
-            let lo = u128::from_le_bytes(bytes[..16].try_into().unwrap());
-            let hi = u128::from_le_bytes(bytes[16..].try_into().unwrap());
-            let (new_lo, carry) = acc_lo.overflowing_add(lo);
-            acc_lo = new_lo;
-            acc_hi = acc_hi.wrapping_add(hi).wrapping_add(u128::from(carry));
-            dep_native_count += 1;
-        }
+    let check_natives = !native_keys.is_empty();
+    for m in plan.modules.iter().filter(|m| m.package != plan.root) {
+        ext_dep_count += 1;
+        if !check_natives { continue; }
+        let Some(v) = native_keys.get(&m.name) else { continue };
+        let mut eh = blake3::Hasher::new();
+        eh.update(&(m.name.len() as u64).to_le_bytes()).update(m.name.as_bytes());
+        v.hash_into(&mut eh);
+        let d = eh.finalize();
+        let bytes = d.as_bytes();
+        let lo = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+        let hi = u128::from_le_bytes(bytes[16..].try_into().unwrap());
+        let (new_lo, carry) = acc_lo.overflowing_add(lo);
+        acc_lo = new_lo;
+        acc_hi = acc_hi.wrapping_add(hi).wrapping_add(u128::from(carry));
+        dep_native_count += 1;
     }
+    h.update(&ext_dep_count.to_le_bytes());
     h.update(&dep_native_count.to_le_bytes());
     h.update(&acc_lo.to_le_bytes());
     h.update(&acc_hi.to_le_bytes());
@@ -21399,6 +21403,15 @@ package dep
         assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &plan, &nat_diff, 0));
         assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &plan, &nat_inputs, 0));
         assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &plan, &nat_1, 1));
+        // Dropping an external dependency misses the fast key even with unchanged `source_hash` and empty `native_keys`.
+        let mut dropped_dep = plan.clone();
+        dropped_dep.modules.retain(|m| m.name != "B");
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &dropped_dep, &nat_1, 0));
+        let empty = std::collections::HashMap::new();
+        assert_ne!(
+            super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &plan, &empty, 0),
+            super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &dropped_dep, &empty, 0),
+        );
     }
 
     #[test]
