@@ -9654,6 +9654,21 @@ pub(super) fn same_ext_states<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, stamp: &
     Ok(true)
 }
 
+/// What an extension's state in the live environment is made from, apart from the module's records.
+#[derive(PartialEq)]
+pub(super) struct LiveStateMark {
+    state: Option<State>,
+    scopes: u64,
+}
+
+/// The mark of extension `ext` (an `EnvExtension`, borrowed) in the live environment: with an equal one, it has the entries it had
+/// then, and those of the records made since. `None` in a realization or a forwarded command, which have states of their own.
+pub(super) fn live_state_mark<C: Core>(rt: &Rt<H<C>>, ext: Ref<'_>) -> Option<LiveStateMark> {
+    let exts = &rt.host.exts;
+    (exts.forwarded_exts.is_none() && exts.realizations.active() == 0)
+        .then(|| LiveStateMark { state: exts.base.get(&ext_idx(ext)).cloned(), scopes: exts.scope_log.rev() })
+}
+
 /// The state of extension `ext` (an `EnvExtension`, borrowed) in the current live environment of `module`,
 /// avoiding `environment(rt, module)` in the common unforwarded, non-realization case when no records
 /// or scope operations are pending.
