@@ -1918,3 +1918,9 @@ fn tasks_go_on_in_the_scope_they_work_for() {
         assert_eq!(messages, include_str!("../fixtures/tasks_in_scopes.messages"), "{width}");
     }
 }
+
+/// The equations of a `match` are proved where a sparse `casesOn` is applied to an offset such as `n + 1`, a constructor application.
+#[test]
+fn a_match_with_a_literal_and_an_offset_has_its_equations() {
+    check_project(&[("CompPoly", include_str!("../fixtures/match_literal_equations.lean"))]);
+}
