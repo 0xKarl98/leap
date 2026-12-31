@@ -772,8 +772,7 @@ mod tests {
         let failing = crate::tasks::failed_task_for_test(&mut rt, "outer boom");
         let rt_ptr = &mut rt as *mut crate::interp::Rt<NoHost> as *mut ();
         let outer = Current::enter(rt_ptr, crate::interp::dispatch_from_c::<NoHost>);
-        // SAFETY: `failing` is a live failed `Task` object inside an active `Current` runtime.
-        let _ = unsafe { lean_task_get(word_to_o(failing.borrow().addr() as u64)) };
+        let _ = dispatch_op(RtOp::TaskGet(failing.borrow()));
         let inner = Current::enter(rt_ptr, crate::interp::dispatch_from_c::<NoHost>);
         assert!(inner.leave().is_ok(), "inner C call must not inherit outer C call's pending trap");
         let trap = outer.leave().expect_err("outer C call must retain its own trap");
