@@ -1001,3 +1001,9 @@ fn tactics_over_declarations_of_another_module_are_stocks() {
 fn a_discarded_environment_stays_discarded_for_the_next_tactic() {
     check_project(&[("CompPoly", include_str!("../fixtures/callback_environments.lean"))]);
 }
+
+/// An error thrown in `open … in` names constants as the place that reports it does.
+#[test]
+fn errors_after_open_in_name_constants_as_outside_of_it() {
+    check_project(&[("Aeneas", include_str!("../fixtures/names_after_open_in.lean"))]);
+}
