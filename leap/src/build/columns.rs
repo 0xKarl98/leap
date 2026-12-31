@@ -1605,6 +1605,27 @@ pub(super) mod tests {
             sizes.iter().map(|s| s.1).sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64(), sizes.iter().map(|s| s.2).sum::<f64>(), sizes.iter().map(|s| s.2).fold(0.0, f64::max));
     }
 
+    /// What the kernel sections of a set (`LEAP_COLUMNS_SET`) but Lean's own are, each compressed for itself, and in frames of 16.
+    #[test]
+    #[ignore]
+    fn measure_kernel_sections() {
+        let set = std::path::PathBuf::from(std::env::var("LEAP_COLUMNS_SET").unwrap());
+        let text = std::fs::read_to_string(set.join("modules.txt")).unwrap();
+        let is_lean = |line: &str| ["Init", "Std", "Lean", "Lake", "LeapMeta"].contains(&line.split(['.', ' ']).next().unwrap());
+        let lines: Vec<&str> = text.lines().filter(|l| l.split_whitespace().count() == 2 && !is_lean(l)).collect();
+        let sections: Vec<Vec<u8>> = super::super::par::map(&lines, |line| {
+            let hash = crate::artifact::of_hex(line.split_whitespace().nth(1).unwrap()).unwrap();
+            let a = crate::artifact::Artifact::map(&crate::artifact::path(&set.join("artifacts"), &hash), &hash).unwrap();
+            a.section(crate::artifact::Section::Kernel).unwrap().to_vec()
+        });
+        let raw: usize = sections.iter().map(Vec::len).sum();
+        for n in [1usize, 16] {
+            let frames: Vec<Vec<u8>> = sections.chunks(n).map(|c| c.concat()).collect();
+            let packed: usize = super::super::par::map(&frames, |f| zstd::bulk::compress(f, 19).unwrap().len()).into_iter().sum();
+            println!("GROUPS kernel sections by {n}: {} modules, {:.1} MB, zstd {:.1} MB", sections.len(), raw as f64 / 1e6, packed as f64 / 1e6);
+        }
+    }
+
     /// What the artifacts of a set (`LEAP_COLUMNS_SET`) but Lean's own are in groups that can be had one by one, each compressed for itself, by the
     /// groups' size and the modules' order.
     #[test]
