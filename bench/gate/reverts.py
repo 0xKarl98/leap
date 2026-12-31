@@ -4,7 +4,8 @@
 in the last WINDOW_DAYS, where main has changed it since, undoes the commits that changed it since: a stale index or
 checkout pushed over newer work. A deleted file counts as the content "absent" (a file main added since), unless
 CANDIDATE renamed it (`git mv`), in which case the renamed destination's content is checked instead (so pure renames
-pass, while a rename that also reverts content to an earlier version is still caught). Prints each such path and the
+pass, while a rename that also reverts content to an earlier version is still caught), or a release has moved its entries
+from changelog.d/ to CHANGELOG.md (release/changelog.py). Prints each such path and the
 commits it reverts, and exits 1, unless a commit of CANDIDATE's own (not on MAIN) names every one of them in a
 `Reverts: COMMIT` trailer (an intended revert): the main commit, or for a landing's merge one of the commits it brought in
 that changed the file, of a branch or itself a merge (another branch's landing, when main was merged into this one)."""
@@ -49,6 +50,15 @@ def renamed_paths(main_rev, cand):
     return renames
 
 
+def released(main_rev, cand, path):
+    """Whether path is a file of change notes whose lines at main_rev all stand in cand's CHANGELOG.md. There, an entry can
+    say that it is of one Lean version only."""
+    if not path.startswith('changelog.d/') or blob(cand, 'CHANGELOG.md') is None:
+        return False
+    words = lambda text: {re.sub(r'^- \*\*[^*]+ only\*\*: ', '- ', line.rstrip()) for line in text.splitlines() if line.strip()}
+    return words(git('show', f'{main_rev}:{path}')) <= words(git('show', f'{cand}:CHANGELOG.md'))
+
+
 def recent_paths(main_rev):
     """Paths touched on main_rev's first-parent line in the last WINDOW_DAYS."""
     out = git('log', '-m', '--first-parent', f'--since={WINDOW_DAYS}.days', '--name-only', '--format=', '-z', main_rev)
@@ -70,6 +80,8 @@ def main():
         dest = renames.get(path)
         new = blob(cand, dest) if dest is not None else blob(cand, path)
         if dest is not None and new == blob(main_rev, path):
+            continue
+        if new is None and released(main_rev, cand, path):
             continue
         # Main's first-parent commits that changed path in the window, newest first, each with the blob it left.
         history = git('log', '--first-parent', f'--since={WINDOW_DAYS}.days', '--format=%H', main_rev, '--', path).split()
