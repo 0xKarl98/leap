@@ -68,6 +68,10 @@ impl<C: Core> Elab<C> {
         self.with_level_names(&names, f)
     }
 
+    /// `f` as a term elaboration that starts inside another one's `MetaM` (`TermElabM.run'`): it knows no universe names, the
+    /// scope's neither, and the names it declares are its own.
+    pub(super) fn with_no_level_names<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T { self.with_level_names(&[], f) }
+
     /// The names of a header whose elaboration, in the scope of this call, began with `scope` names.
     pub(super) fn header_level_names(&self, scope: usize) -> HeaderLevelNames {
         HeaderLevelNames { names: self.level_names.to_vec(), scope }

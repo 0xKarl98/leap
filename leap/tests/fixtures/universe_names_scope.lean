@@ -1,5 +1,5 @@
 /-! A declaration's own universe names, and those its header bound, are known in its header and body, not in what is elaborated after it: termination
-measures and proofs, `where finally`, monotonicity proofs. The names of a scope are known in all of them. -/
+measures and proofs, `where finally`, monotonicity proofs. The names of a scope are known in a termination measure. -/
 universe s
 /-- error: unknown universe level `w` -/
 #guard_msgs in

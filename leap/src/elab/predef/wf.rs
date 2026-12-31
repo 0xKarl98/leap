@@ -624,7 +624,7 @@ impl<C: Core> Elab<C> {
             if gs.is_empty() {
                 continue;
             }
-            self.with_save_parent_decl_info_context(fun_name, |me| me.with_aux_name_base(fun_name, |me| match decreasing_by {
+            self.with_no_level_names(|me| me.with_save_parent_decl_info_context(fun_name, |me| me.with_aux_name_base(fun_name, |me| match decreasing_by {
                 None => {
                     for g in gs {
                         let t = me.m.instantiate_mvars(me.m.mdecl(g).ty);
@@ -649,7 +649,7 @@ impl<C: Core> Elab<C> {
                     let tactics: SmallVec<[&Syntax; 2]> = clean.iter().chain(std::iter::once(&tactic)).collect();
                     me.with_goal_copies(&gs, |me, copies| me.run_tactics_reporting(copies, &tactics))
                 }),
-            }))?;
+            })))?;
         }
         Ok(self.m.instantiate_mvars(value))
     }
