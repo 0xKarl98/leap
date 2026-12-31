@@ -501,6 +501,8 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
     let result = (|| {
         while !rt.tasks.sched.goes_on(cur) {
             if let Some(next) = rt.tasks.sched.next() {
+                // Woken already, and only letting a command go first: no other event wakes it.
+                if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { rt.tasks.sched.queue(cur, false); }
                 switch_to(rt, next);
             } else if !run_ready(rt)? {
                 if rt.tasks.sched.goes_on(cur) { continue; }
@@ -517,7 +519,7 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
                     }
                 } else if rt.tasks.sched.lets_commands_go_first(cur) {
                     if crate::prims::uv::poll_nowait(rt)? {
-                        // An event of the command's, or the end of the turn.
+                        // What the events made ready goes first. Else an event of the command's comes, or the end of the turn.
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     } else if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked {
                         // The command waits for a fiber that lets it go first.
@@ -566,7 +568,7 @@ pub(crate) fn wake<H: Host>(rt: &mut Rt<H>, f: usize) {
     if let Some(Some(fb)) = s.fibers.get_mut(f) {
         if fb.blocked {
             fb.blocked = false;
-            fb.ready_since.get_or_insert_with(std::time::Instant::now);
+            fb.ready_since = Some(std::time::Instant::now());
             if f != s.current {
                 s.queue(f, false);
             }
@@ -1329,6 +1331,83 @@ mod tests {
         for task in [other, command] { task_value(&mut rt, task).unwrap(); }
         assert_eq!(order.borrow()[0], "command");
         assert_eq!(order.borrow().len(), 3);
+    }
+
+    /// The last event of all wakes the command, which then goes on before its caller.
+    #[test]
+    fn last_event_resumes_the_command_before_its_caller() {
+        let mut rt = Rt::new(NoHost);
+        let command = pending_task(&mut rt, Obj::scalar(0));
+        let handle = command.clone();
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            let number = rt.tasks.begin_command();
+            let gate = new_promise(rt);
+            let start = gate.borrow().task().to_owned();
+            let done = handle.clone();
+            let child = pending_task(rt, Obj::scalar(0));
+            spawn(rt, child, HostState::default(), move |rt| {
+                task_value(rt, start)?;
+                task_value(rt, done)?;
+                Ok(())
+            });
+            resolve(rt, gate.borrow(), Obj::scalar(7))?;
+            sleep(rt, 20)?;
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        assert!(rt.tasks.sched.commands.is_empty(), "caller ran with the command still open");
+        task_value(&mut rt, command).unwrap();
+    }
+
+    /// The turn of a command starts when the fiber is woken, not when the fiber gave way to another while it was blocked.
+    #[test]
+    fn blocked_time_does_not_spend_a_command_turn() {
+        let mut rt = Rt::new(NoHost);
+        let command = pending_task(&mut rt, Obj::scalar(0));
+        let handle = command.clone();
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            sleep(rt, 5)?;
+            let caller = rt.tasks.sched.fibers[0].as_mut().unwrap();
+            caller.ready_since = std::time::Instant::now().checked_sub(COMMAND_TURN);
+            let number = rt.tasks.begin_command();
+            sleep(rt, 40)?;
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        sleep(&mut rt, 20).unwrap();
+        assert!(rt.tasks.sched.commands.is_empty(), "the caller did not give the new command its turn");
+        task_value(&mut rt, command).unwrap();
+    }
+
+    /// A fiber that was woken and then let a command go first goes on when the command waits for it.
+    #[test]
+    fn woken_caller_can_resolve_a_promise() {
+        let mut rt = Rt::new(NoHost);
+        let command = pending_task(&mut rt, Obj::scalar(0));
+        let handle = command.clone();
+        let reply = new_promise(&mut rt);
+        let response = reply.borrow().task().to_owned();
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            sleep(rt, 0)?;
+            let number = rt.tasks.begin_command();
+            let gate = new_promise(rt);
+            let start = gate.borrow().task().to_owned();
+            let done = handle.clone();
+            let child = pending_task(rt, Obj::scalar(0));
+            spawn(rt, child, HostState::default(), move |rt| {
+                task_value(rt, start)?;
+                task_value(rt, done)?;
+                Ok(())
+            });
+            resolve(rt, gate.borrow(), Obj::scalar(7))?;
+            sleep(rt, 20)?;
+            rt.tasks.end_command(number);
+            task_value(rt, response)?;
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        sleep(&mut rt, 5).unwrap();
+        resolve(&mut rt, reply.borrow(), Obj::scalar(3)).unwrap();
+        task_value(&mut rt, command).unwrap();
     }
 
     /// A command that waits for what a suspended fiber does next doesn't keep it from going on.
