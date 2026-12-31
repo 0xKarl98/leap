@@ -2048,7 +2048,7 @@ mod tests {
                 assert_eq!(retained.borrow().ref_count(), 2);
                 assert_eq!(retained.borrow().field(0).str(), "command-local conversion memo");
                 drop(retained);
-                let opts = super::super::super::options::caller(rt).unwrap().erase();
+                let opts = super::super::super::options::caller(rt).unwrap();
                 let profile = rt.profile.replace(lean_rt::interp::Profile::new(u64::MAX, || 0));
                 let original = native_options(rt, opts.borrow()).unwrap();
                 let calls = rt.profile.as_ref().unwrap().calls;
@@ -2056,7 +2056,7 @@ mod tests {
                 assert_eq!(rt.profile.as_ref().unwrap().calls, calls);
                 rt.profile = profile;
                 rt.elab().command.scope.options.push(("maxSynthPendingDepth".into(), "9".into()));
-                let changed = super::super::super::options::caller(rt).unwrap().erase();
+                let changed = super::super::super::options::caller(rt).unwrap();
                 rt.elab().command.scope.options.pop();
                 assert_eq!(native_options(rt, changed.borrow()).unwrap().max_synth_pending_depth, 9);
                 assert_eq!(native_options(rt, opts.borrow()).unwrap().max_synth_pending_depth, original.max_synth_pending_depth);
