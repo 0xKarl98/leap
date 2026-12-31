@@ -612,6 +612,74 @@ pub fn compile_cgu_ll_to_obj(
     res
 }
 
+/// Strip clang-emitted `"target-cpu"`, `"tune-cpu"`, and `"target-features"` attributes from
+/// `attributes #N = { ... }` lines after `llvm-link -S` so `opt -O3 -mtriple=... -mcpu=...`
+/// assigns identical target attributes to both Lean functions and `@[extern c inline]` shims,
+/// allowing `TTI::areInlineCompatible` to inline the shims and avoiding stale-feature warnings.
+fn strip_ir_target_cpu_features(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len());
+    for line in ir.split_inclusive('\n') {
+        if !line.starts_with("attributes #") {
+            out.push_str(line);
+            continue;
+        }
+        let Some(open) = line.find('{') else {
+            out.push_str(line);
+            continue;
+        };
+        let Some(close) = line.rfind('}') else {
+            out.push_str(line);
+            continue;
+        };
+        let body = &line[open + 1..close];
+        let mut kept = String::with_capacity(body.len());
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let start = i;
+            let mut in_quotes = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                } else if !in_quotes && b.is_ascii_whitespace() {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let tok = &body[start..i];
+            if tok.starts_with("\"target-cpu\"=")
+                || tok.starts_with("\"tune-cpu\"=")
+                || tok.starts_with("\"target-features\"=")
+            {
+                continue;
+            }
+            if !kept.is_empty() {
+                kept.push(' ');
+            }
+            kept.push_str(tok);
+        }
+        out.push_str(&line[..open + 1]);
+        out.push(' ');
+        if kept.is_empty() {
+            out.push_str("\"leap-shim\"=\"1\"");
+        } else {
+            out.push_str(&kept);
+        }
+        out.push(' ');
+        out.push_str(&line[close..]);
+    }
+    out
+}
+
 /// Compile in-memory LLVM IR text, optionally linked with companion LLVM bitcode `extra_bc` via
 /// bundled `llvm-link` (so `@[extern c inline]` shims inline directly into their callers), to a
 /// relocatable object file `obj` via bundled `opt`/`llc`. Takes ownership of `ll_src` so the IR
@@ -638,20 +706,32 @@ pub fn compile_ll_str_with_bc_to_obj(
         std::fs::write(&ll, &ll_src).map_err(|e| format!("{}: {e}", ll.display()))?;
         drop(ll_src);
     }
-    let linked_bc = obj.with_extension(format!("linked.{}.bc", leap_sys::fs::unique_name()));
+    let linked_ll = obj.with_extension(format!("linked.{}.ll", leap_sys::fs::unique_name()));
     let link_res = crate::run(
         Command::new(bin.join("llvm-link"))
+            .arg("-S")
             .arg(&ll)
             .arg(shim_bc)
             .arg("-o")
-            .arg(&linked_bc),
+            .arg(&linked_ll),
     );
     let _ = std::fs::remove_file(&ll);
     if let Err(e) = link_res {
-        let _ = std::fs::remove_file(&linked_bc);
+        let _ = std::fs::remove_file(&linked_ll);
         return Err(e);
     }
-    compile_ll_to_o(&bin, &linked_bc, obj, flags)
+    let linked_text = std::fs::read_to_string(&linked_ll).map_err(|e| {
+        let _ = std::fs::remove_file(&linked_ll);
+        format!("{}: {e}", linked_ll.display())
+    })?;
+    let normalized = strip_ir_target_cpu_features(&linked_text);
+    drop(linked_text);
+    if let Err(e) = std::fs::write(&linked_ll, &normalized) {
+        let _ = std::fs::remove_file(&linked_ll);
+        return Err(format!("{}: {e}", linked_ll.display()));
+    }
+    drop(normalized);
+    compile_ll_to_o(&bin, &linked_ll, obj, flags)
 }
 
 fn compile_ll_to_o(bin: &Path, ll: &Path, obj: &Path, flags: &ExeCompileFlags) -> Result<(), String> {
@@ -678,8 +758,12 @@ pub fn merge_relocatable_objects(objs: &[PathBuf], output: &Path) -> Result<(), 
     let mut cmd = {
         // lld's Mach-O driver (`rust-lld -flavor darwin`) does not implement `-r`; Apple's
         // `/usr/bin/ld` (from Xcode Command Line Tools, already required for macOS linking) does.
+        // `-keep_private_externs` preserves `hidden` (`N_PEXT`) Lean internal symbols (`t_*`) so
+        // other modules' `.o` files can still link against them after multi-CGU merging.
         let mut c = Command::new("/usr/bin/ld");
-        c.args(["-r", "-arch", "arm64", "-o"]).arg(&tmp).args(objs);
+        c.args(["-r", "-keep_private_externs", "-arch", "arm64", "-o"])
+            .arg(&tmp)
+            .args(objs);
         c
     };
     #[cfg(not(target_os = "macos"))]
@@ -1169,7 +1253,7 @@ define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable "probe-stack"=
         let flags = ExeCompileFlags::default();
 
         compile_cgu_ll_to_obj(
-            "define dso_local i64 @merge_test_a(i64 %x) nounwind {\n  %y = add i64 %x, 1\n  ret i64 %y\n}\n"
+            "define dso_local hidden i64 @merge_test_a(i64 %x) nounwind {\n  %y = add i64 %x, 1\n  ret i64 %y\n}\n"
                 .to_owned(),
             false,
             &a_o,
@@ -1188,20 +1272,69 @@ define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable "probe-stack"=
         merge_relocatable_objects(&[a_o.clone(), b_o.clone()], &merged_o).unwrap();
         assert!(merged_o.is_file());
 
+        // Verify both symbols remain external (`T`, not demoted to local `t` by `ld -r`).
         let nm = Command::new(crate::tools().join("llvm-nm"))
             .arg("--defined-only")
-            .arg("--just-symbol-name")
             .arg(&merged_o)
             .output()
             .unwrap();
         assert!(nm.status.success(), "{}", String::from_utf8_lossy(&nm.stderr));
-        let syms: Vec<&str> = std::str::from_utf8(&nm.stdout)
+        let ext_syms: Vec<&str> = std::str::from_utf8(&nm.stdout)
             .unwrap()
             .lines()
-            .map(|l| l.strip_prefix('_').unwrap_or(l))
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                let (_addr, kind, name) = (parts.next()?, parts.next()?, parts.next()?);
+                (kind == "T").then(|| name.strip_prefix('_').unwrap_or(name))
+            })
             .collect();
-        assert!(syms.contains(&"merge_test_a"), "missing merge_test_a in {syms:?}");
-        assert!(syms.contains(&"merge_test_b"), "missing merge_test_b in {syms:?}");
+        assert!(ext_syms.contains(&"merge_test_a"), "hidden symbol must remain external T: {ext_syms:?}");
+        assert!(ext_syms.contains(&"merge_test_b"), "missing merge_test_b in {ext_syms:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_ir_target_cpu_features_allows_inlining_clang_shims() {
+        let bin = crate::tools();
+        let dir = std::env::temp_dir().join(format!("leap-shim-inline-{}", leap_sys::fs::unique_name()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caller = dir.join("caller.ll");
+        let shim = dir.join("shim.ll");
+        let linked = dir.join("linked.ll");
+        std::fs::write(
+            &caller,
+            "declare i64 @inline_mix(i64, i64) nounwind\n\
+             define dso_local hidden i64 @caller_fn(i64 %a, i64 %b) nounwind {\n\
+               %r = call i64 @inline_mix(i64 %a, i64 %b)\n\
+               ret i64 %r\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &shim,
+            "target datalayout = \"e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32\"\n\
+             target triple = \"arm64-apple-macosx15.0.0\"\n\
+             define dso_local i64 @inline_mix(i64 %a, i64 %b) #0 {\n\
+               %m = mul i64 %a, 3\n\
+               %x = xor i64 %b, 7\n\
+               %r = add i64 %m, %x\n\
+               ret i64 %r\n\
+             }\n\
+             attributes #0 = { nounwind \"target-cpu\"=\"apple-m1\" \"target-features\"=\"+aes,+lse,+zcm,+zcz\" }\n",
+        )
+        .unwrap();
+        crate::run(Command::new(bin.join("llvm-link")).args(["-S"]).arg(&caller).arg(&shim).arg("-o").arg(&linked)).unwrap();
+        let normalized = strip_ir_target_cpu_features(&std::fs::read_to_string(&linked).unwrap());
+        std::fs::write(&linked, &normalized).unwrap();
+        let opt = Command::new(bin.join("opt"))
+            .args(["-O3", "-mtriple=arm64-apple-macosx14.0", "-mcpu=apple-m1", "-S"])
+            .arg(&linked)
+            .output()
+            .unwrap();
+        assert!(opt.status.success(), "{}", String::from_utf8_lossy(&opt.stderr));
+        let ir = String::from_utf8_lossy(&opt.stdout);
+        let caller_body = ir.split("define hidden i64 @caller_fn").nth(1).unwrap().split('}').next().unwrap();
+        assert!(!caller_body.contains("@inline_mix"), "inline-C shim was not inlined:\n{ir}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
