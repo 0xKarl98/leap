@@ -45,6 +45,9 @@ struct SharedState {
 
 static SHARED_STATE: LazyLock<Mutex<SharedState>> = LazyLock::new(Default::default);
 const FAILED_ACTION: usize = 1;
+/// How long a fiber that can run lets the commands of others go first ([`Tasks::begin_command`]). One of them can wait for
+/// what this fiber does next, a cancellation for example, in a loop that never lets the scheduler run out of work.
+const COMMAND_TURN: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) fn transit_enter(pid: u32) {
     *SHARED_STATE.lock().unwrap().in_transit.entry(pid).or_insert(0) += 1;
@@ -119,6 +122,10 @@ struct Fiber {
     blocked: bool,
     /// Whether it is in [`Scheduler::runnable`].
     queued: bool,
+    /// How many commands had begun when it was suspended.
+    suspended_at: Option<u64>,
+    /// Since when it can run again.
+    ready_since: Option<std::time::Instant>,
     /// Running synchronous dependents of a promise resolved by the event loop, holding the child reap epoch
     /// captured when the outermost callback dispatch began.
     event_callback: Option<u64>,
@@ -137,6 +144,9 @@ struct Scheduler {
     current: usize,
     /// The fibers that can run, in the order they became runnable, each once.
     runnable: VecDeque<usize>,
+    /// How many commands have begun, and those running: the fiber of each and its number.
+    commands_begun: u64,
+    commands: Vec<(usize, u64)>,
     /// Stacks of finished fibers, for new ones.
     pool: Vec<(fiber::Stack, crate::interp::Stack)>,
     /// A finished fiber, whose stacks go to the pool once another runs.
@@ -233,6 +243,7 @@ impl Tasks {
             }
         }
         s.runnable.clear();
+        s.commands.retain(|&(f, _)| f == s.current);
         self.waiters.clear();
         self.sync.clear();
         self.canceled.clear();
@@ -259,27 +270,63 @@ impl Scheduler {
             return;
         }
         fb.queued = true;
+        fb.ready_since.get_or_insert_with(std::time::Instant::now);
         if front { self.runnable.push_front(f) } else { self.runnable.push_back(f) }
     }
-    /// The next fiber to run other than the running one.
-    fn next(&mut self) -> Option<usize> {
-        while let Some(f) = self.runnable.pop_front() {
-            if let Some(fb) = self.fibers[f].as_mut() {
-                fb.queued = false;
-                if f != self.current {
-                    return Some(f);
-                }
+    /// The next fiber to run other than the running one, which no other's command goes before.
+    fn next(&mut self) -> Option<usize> { self.take_next(|s, f| !s.waits_for_command(f)) }
+    /// The next fiber to run other than the running one, when nothing else can go on.
+    fn next_of_any(&mut self) -> Option<usize> { self.take_next(|_, _| true) }
+
+    fn take_next(&mut self, may_run: impl Fn(&Self, usize) -> bool) -> Option<usize> {
+        let mut i = 0;
+        while let Some(&f) = self.runnable.get(i) {
+            let gone = self.fibers[f].is_none() || f == self.current;
+            if !gone && !may_run(self, f) {
+                i += 1;
+                continue;
             }
+            self.runnable.remove(i);
+            if let Some(fb) = self.fibers[f].as_mut() { fb.queued = false; }
+            if !gone { return Some(f); }
         }
         None
     }
+
+    /// Whether fiber `f`, which is in [`block`], goes on.
+    fn goes_on(&self, f: usize) -> bool { !self.fibers[f].as_ref().unwrap().blocked && !self.waits_for_command(f) }
+
+    /// Whether the running fiber `cur` or one that can run lets a command go first.
+    fn lets_commands_go_first(&self, cur: usize) -> bool {
+        !self.fibers[cur].as_ref().unwrap().blocked || self.runnable.iter().any(|&f| f != cur && self.fibers[f].is_some())
+    }
+
+    /// Whether a command of another fiber that began while `f` was suspended is still running, for which `f` waits.
+    fn waits_for_command(&self, f: usize) -> bool {
+        let fb = self.fibers[f].as_ref().unwrap();
+        let Some(at) = fb.suspended_at else { return false };
+        self.commands.iter().any(|&(other, number)| other != f && number > at)
+            && fb.ready_since.is_none_or(|t| t.elapsed() < COMMAND_TURN)
+    }
+}
+
+impl Tasks {
+    /// The running fiber begins a command, which the host elaborates in state that all fibers share: those suspended now go
+    /// on after it. Returns its number, for `end_command`.
+    pub fn begin_command(&mut self) -> u64 {
+        let s = &mut self.sched;
+        s.commands_begun += 1;
+        s.commands.push((s.current, s.commands_begun));
+        s.commands_begun
+    }
+    pub fn end_command(&mut self, number: u64) { self.sched.commands.retain(|&(_, n)| n != number); }
 }
 
 /// The running fiber's index, making the thread's own fiber the first when none has run yet.
 fn current<H: Host>(rt: &mut Rt<H>) -> usize {
     let s = &mut rt.tasks.sched;
     if s.fibers.is_empty() {
-        s.fibers.push(Some(Fiber { stack: None, sp: std::ptr::null_mut(), ctx: Context::new(crate::interp::Stack::none()), blocked: false, queued: false, event_callback: None, io_request: None, start: None, task: None }));
+        s.fibers.push(Some(Fiber { stack: None, sp: std::ptr::null_mut(), ctx: Context::new(crate::interp::Stack::none()), blocked: false, queued: false, suspended_at: None, ready_since: None, event_callback: None, io_request: None, start: None, task: None }));
     }
     s.current
 }
@@ -312,6 +359,10 @@ fn swap_context<H: Host>(rt: &mut Rt<H>, ctx: &mut Context, saving: bool) {
 fn switch_to<H: Host>(rt: &mut Rt<H>, next: usize) {
     let cur = rt.tasks.sched.current;
     debug_assert_ne!(cur, next);
+    let begun = rt.tasks.sched.commands_begun;
+    let fiber = rt.tasks.sched.fibers[cur].as_mut().unwrap();
+    let suspended_here = fiber.suspended_at.is_none();
+    fiber.suspended_at.get_or_insert(begun);
     // The running fiber's state goes to its context, then the next one's comes out of its own.
     let mut ctx = std::mem::replace(&mut rt.tasks.sched.fibers[cur].as_mut().unwrap().ctx, Context::new(crate::interp::Stack::none()));
     let next_top = rt.tasks.sched.fibers[next].as_ref().unwrap().stack.as_ref().map(|s| s.top());
@@ -331,6 +382,10 @@ fn switch_to<H: Host>(rt: &mut Rt<H>, next: usize) {
     let to = rt.tasks.sched.fibers[next].as_ref().unwrap().sp;
     crate::segv::run_on(rt.tasks.sched.fibers[next].as_ref().unwrap().stack.as_ref().map(|s| s.guard()));
     unsafe { fiber::switch(save, to) };
+    if suspended_here {
+        let fiber = rt.tasks.sched.fibers[cur].as_mut().unwrap();
+        (fiber.suspended_at, fiber.ready_since) = (None, None);
+    }
     resumed(rt);
 }
 
@@ -360,7 +415,7 @@ extern "C" fn fiber_entry<H: Host>(arg: usize) -> ! {
     // Finished: the fiber that runs next frees this one's stacks.
     let s = &mut rt.tasks.sched;
     s.finished = Some(cur);
-    let next = s.next().unwrap_or_else(|| {
+    let next = s.next().or_else(|| s.commands.iter().rev().map(|&(f, _)| f).find(|&f| f != cur)).unwrap_or_else(|| {
         // None can run: a blocked fiber runs, to find that out itself (the thread's own, which a wait always reaches).
         (0..s.fibers.len()).find(|&i| i != cur && s.fibers[i].is_some()).expect("a fiber besides a finished one")
     });
@@ -385,7 +440,7 @@ fn spawn<H: Host>(rt: &mut Rt<H>, task: Obj, host: HostState, run: impl FnOnce(&
     let s = &mut rt.tasks.sched;
     let mut ctx = Context::new(interp);
     ctx.host = host;
-    let fiber = Fiber { stack: Some(stack), sp, ctx, blocked: false, queued: false, event_callback: None, io_request: None, start: Some(start), task: Some(task) };
+    let fiber = Fiber { stack: Some(stack), sp, ctx, blocked: false, queued: false, suspended_at: None, ready_since: None, event_callback: None, io_request: None, start: Some(start), task: Some(task) };
     let id = match s.fibers.iter().position(|f| f.is_none()) {
         Some(i) => {
             s.fibers[i] = Some(fiber);
@@ -435,26 +490,40 @@ fn lasting_without_conversion<H: Host>(rt: &Rt<H>, value: Ref<'_>) -> bool {
 }
 
 /// Suspend the running fiber until something wakes it, running the others meanwhile and the event loop when none can
-/// run. Fails when nothing can wake it: no fiber can run and the loop has nothing to wait for.
+/// run. Fails when nothing can wake it: no fiber can run and the loop has nothing to wait for. Once woken, it lets the
+/// commands that others began meanwhile end first ([`Tasks::begin_command`]).
 pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
     let cur = current(rt);
-    rt.tasks.sched.fibers[cur].as_mut().unwrap().blocked = true;
+    let begun = rt.tasks.sched.commands_begun;
+    let fiber = rt.tasks.sched.fibers[cur].as_mut().unwrap();
+    fiber.blocked = true;
+    fiber.suspended_at = Some(begun);
     let result = (|| {
-        while rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked {
+        while !rt.tasks.sched.goes_on(cur) {
             if let Some(next) = rt.tasks.sched.next() {
                 switch_to(rt, next);
             } else if !run_ready(rt)? {
-                if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
+                if rt.tasks.sched.goes_on(cur) { continue; }
                 if process_shared_completions(rt, true)? { continue; }
                 if shared_pending(rt) {
                     let before = COMPLETION_GENERATION.load(Ordering::Acquire);
                     crate::prims::uv::poll_nowait(rt)?;
-                    if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { continue; }
+                    if rt.tasks.sched.goes_on(cur) { continue; }
                     if process_shared_completions(rt, true)? { continue; }
                     let (waiting, changed) = &*COMPLETION_WAIT;
                     let guard = waiting.lock().unwrap();
                     if COMPLETION_GENERATION.load(Ordering::Acquire) == before {
                         drop(changed.wait_timeout(guard, std::time::Duration::from_millis(10)).unwrap());
+                    }
+                } else if rt.tasks.sched.lets_commands_go_first(cur) {
+                    if crate::prims::uv::poll_nowait(rt)? {
+                        // An event of the command's, or the end of the turn.
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    } else if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked {
+                        // The command waits for a fiber that lets it go first.
+                        break;
+                    } else if let Some(next) = rt.tasks.sched.next_of_any() {
+                        switch_to(rt, next);
                     }
                 } else if !crate::prims::uv::run_once(rt)? {
                     return trap("waiting on something no running task or event can bring about");
@@ -463,7 +532,9 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
         }
         Ok(())
     })();
-    rt.tasks.sched.fibers[cur].as_mut().unwrap().blocked = false;
+    let fiber = rt.tasks.sched.fibers[cur].as_mut().unwrap();
+    fiber.blocked = false;
+    (fiber.suspended_at, fiber.ready_since) = (None, None);
     result
 }
 
@@ -483,7 +554,8 @@ pub fn finish<H: Host>(rt: &mut Rt<H>) -> R<()> {
         if let Some(next) = s.next() {
             switch_to(rt, next);
         } else if !run_ready(rt)? && !crate::prims::uv::run_once(rt)? {
-            return Ok(());
+            let Some(next) = rt.tasks.sched.next_of_any() else { return Ok(()) };
+            switch_to(rt, next);
         }
     }
 }
@@ -494,6 +566,7 @@ pub(crate) fn wake<H: Host>(rt: &mut Rt<H>, f: usize) {
     if let Some(Some(fb)) = s.fibers.get_mut(f) {
         if fb.blocked {
             fb.blocked = false;
+            fb.ready_since.get_or_insert_with(std::time::Instant::now);
             if f != s.current {
                 s.queue(f, false);
             }
@@ -1231,6 +1304,51 @@ mod tests {
             assert!(rt.import_thunks);
         });
         assert!(!rt.import_thunks);
+    }
+
+    /// A fiber that is suspended when another begins a command goes on after it, however soon it can run again.
+    #[test]
+    fn suspended_fibers_let_a_command_go_first() {
+        let mut rt = Rt::new(NoHost);
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let [command, other] = [(); 2].map(|()| pending_task(&mut rt, Obj::scalar(0)));
+        for (task, name, begins, first, second) in [(&other, "other", false, 5, 10), (&command, "command", true, 10, 40)] {
+            let (handle, order) = (task.clone(), order.clone());
+            spawn(&mut rt, task.clone(), HostState::default(), move |rt| {
+                sleep(rt, first)?;
+                let number = begins.then(|| rt.tasks.begin_command());
+                sleep(rt, second)?;
+                order.borrow_mut().push(name);
+                if let Some(number) = number { rt.tasks.end_command(number); }
+                complete(rt, handle.borrow(), Obj::scalar(0))
+            });
+        }
+        // This fiber and the other can run before the command ends.
+        sleep(&mut rt, 20).unwrap();
+        order.borrow_mut().push("main");
+        for task in [other, command] { task_value(&mut rt, task).unwrap(); }
+        assert_eq!(order.borrow()[0], "command");
+        assert_eq!(order.borrow().len(), 3);
+    }
+
+    /// A command that waits for what a suspended fiber does next doesn't keep it from going on.
+    #[test]
+    fn a_command_can_wait_for_a_suspended_fiber() {
+        let mut rt = Rt::new(NoHost);
+        let (promise, command) = (new_promise(&mut rt), pending_task(&mut rt, Obj::scalar(0)));
+        let (handle, awaited) = (command.clone(), promise.borrow().task().to_owned());
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            let number = rt.tasks.begin_command();
+            let value = task_value(rt, awaited)?;
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), value)
+        });
+        let start = std::time::Instant::now();
+        sleep(&mut rt, 5).unwrap();
+        resolve(&mut rt, promise.borrow(), Obj::scalar(7)).unwrap();
+        let value = task_value(&mut rt, command).unwrap();
+        assert!(start.elapsed() < COMMAND_TURN / 2);
+        drop(value);
     }
 
     #[test]

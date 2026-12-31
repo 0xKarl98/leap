@@ -3215,6 +3215,8 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
         let used = Contexts::of_names(state.used_quot_ctxts());
         (enter_command_state(module, CommandQuotation { used, next }), rt.elab().enter_lean_reader(context, scope))
     };
+    // The command changes state that the tasks share: those suspended now go on after it.
+    let turn = rt.tasks.begin_command();
     // The Lean caller's state, which it goes on with whatever the command does (its declarations keep the engine's
     // terms: `Elab::reset` defers to the command the Lean code runs in).
     let outer = rt.host.sync.suspend_command();
@@ -3273,6 +3275,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     let next = Obj::<Nat>::of_u64(crate::elab::hygiene::next_scope());
     rt.elab().leave_lean_reader(reader);
     crate::elab::hygiene::leave_command_state(caller);
+    rt.tasks.end_command(turn);
     let used = used?;
     csref.modify(rt, |st| {
         let mut st = st.into_mut();

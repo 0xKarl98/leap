@@ -232,6 +232,17 @@ fn a_task_that_ends_in_a_later_definition_leaves_its_helpers() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/task_ends_in_later_definition.lean"))]);
 }
 
+/// Commands that tasks elaborate, suspended while the module's next declarations start: each has its own terms, goals and
+/// messages, and so do the declarations.
+#[test]
+fn commands_in_tasks_go_on_after_later_declarations_start() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/command_in_a_task_across_a_declaration.lean"))]);
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/commands_in_tasks_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/commands_in_tasks_user.lean")),
+    ]);
+}
+
 /// Two that go on in the environment of one ended task at the same time both have its helpers. A proof that a reader
 /// elaborates has them too.
 #[test]

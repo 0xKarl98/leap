@@ -41,8 +41,9 @@ pub fn run_once<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     Ok(true)
 }
 
-/// Dispatch ready I/O callbacks without sleeping while another runtime may complete a task.
-pub(crate) fn poll_nowait<H: Host>(rt: &mut Rt<H>) -> R<()> {
+/// Dispatch ready I/O callbacks without sleeping, while another runtime may complete a task or a command goes first. Returns
+/// whether the loop has more to wait for.
+pub(crate) fn poll_nowait<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     if inside_run() {
         return crate::interp::trap("a task blocked inside an event callback");
     }
@@ -51,7 +52,7 @@ pub(crate) fn poll_nowait<H: Host>(rt: &mut Rt<H>) -> R<()> {
         handles::run(rt, ffi::UV_RUN_NOWAIT)?;
         crate::tasks::run_event_completions(rt)?;
     }
-    Ok(())
+    Ok(ffi::loop_alive())
 }
 
 /// `EST.Out.ok v`.
