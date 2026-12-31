@@ -2822,6 +2822,26 @@ impl Meta {
     pub fn branch_hides(&self, n: Name) -> bool {
         self.branch_viewing && self.branch_view.contains_key(&n)
     }
+    /// Whether the active branch view hides or rebinds any constant.
+    #[inline]
+    pub fn has_branch_view(&self) -> bool {
+        self.branch_viewing && !self.branch_view.is_empty()
+    }
+    /// Append names hidden (`None`) in the active branch view of the form `<first>.rec_<k>` (`k >= 1`).
+    pub fn extend_branch_hidden_nested_recursors(&self, first: Name, out: &mut Vec<Name>) {
+        if !self.branch_viewing {
+            return;
+        }
+        for (&n, &seen) in self.branch_view.iter() {
+            if seen.is_none()
+                && self.st.names.prefix(n) == first
+                && self.st.names.last_str(n).and_then(|s| s.strip_prefix("rec_"))
+                    .is_some_and(|k| !k.is_empty() && !k.starts_with('0') && k.bytes().all(|b| b.is_ascii_digit()))
+            {
+                out.push(n);
+            }
+        }
+    }
     pub(crate) fn branch_installation(&self, n: Name) -> Option<u32> {
         match self.branch_view.get(&n) {
             Some(&view) if self.branch_viewing => view,
