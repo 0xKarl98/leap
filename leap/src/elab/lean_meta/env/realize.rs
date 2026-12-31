@@ -688,7 +688,7 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// A context of the current branch for environment `env` (an `Environment` or a `Kernel.Environment`, borrowed), at
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<Rc<Context>> {
-    if !imported {
+    if !imported && rt.host.forward_depth == 0 {
         super::flush_isolated_pending(rt)?;
     }
     ensure_import_layers(rt);
