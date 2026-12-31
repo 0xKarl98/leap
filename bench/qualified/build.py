@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 REPO = Path(__file__).resolve().parent.parent.parent
 SHARED = Path.home() / 'code/leap-scratch'
@@ -206,16 +207,24 @@ def mathlib(arm, name, out):
 
 
 def lean_file(arm, out):
-    records = []
-    for home in ('filled', 'new'):
-        found, peak = out / f'{home}.json', out / f'{home}.peak'
-        with open(out / f'{home}.log', 'w') as log:
-            r = subprocess.run(['bash', REPO / 'bench/sampled.sh', peak, os.environ.get('BENCH_CPUS', '0-7'), out / f'{home}-window.json', '--',
-                                'python3', '-B', REPO / 'bench/lean-file.py', arm, home, found], stdout=log, stderr=subprocess.STDOUT)
-        peak_bytes = int(peak.read_text().split()[0]) if r.returncode == 0 else 0
-        why = f'lean-file.py exited {r.returncode}' if r.returncode != 0 else None if peak_bytes > 0 else UNSAMPLED
-        records.append({'cache': home, 'ok': why is None, 'why': why, 'window': None if why else json.loads(found.read_text()), 'lanes': None, 'startupList': None,
-                        'peakCgroup': peak_bytes})
+    """The readings of lean-file.py after its warm-up, which is not sampled. A peak is that of all the runs of a reading, of which one is alive at a time,
+    with the script that starts them."""
+    records, why = [], None
+    with tempfile.TemporaryDirectory(prefix='lean-file-') as tmp:
+        for home in ('warm-up', 'filled', 'new'):
+            found, peak = out / f'{home}.json', out / f'{home}.peak'
+            command = ['python3', '-B', REPO / 'bench/lean-file.py', arm, home, tmp, found]
+            if home != 'warm-up':
+                command = ['bash', REPO / 'bench/sampled.sh', peak, os.environ.get('BENCH_CPUS', '0-7'), out / f'{home}-window.json', '--', *command]
+            if why is None:
+                with open(out / f'{home}.log', 'w') as log:
+                    status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+                why = f'lean-file.py {home} exited {status}' if status != 0 else None
+            if home != 'warm-up':
+                peaked = int(peak.read_text().split()[0]) if why is None else 0
+                no = why or (None if peaked > 0 else UNSAMPLED)
+                records.append({'cache': home, 'ok': no is None, 'why': no, 'window': json.loads(found.read_text()) if no is None else None, 'lanes': None,
+                                'startupList': None, 'peakCgroup': peaked})
     return records
 
 
