@@ -504,7 +504,7 @@ impl<C: Core> Elab<C> {
                     let tactics: SmallVec<[&Syntax; 2]> = clean.iter().chain(std::iter::once(tac)).collect();
                     // Under `withoutModifyingState`: what the tactics add to the environment is discarded. The tactics
                     // run under `withoutErrToSorry` and `withoutRecover`, so a failure is the proof's, not logged.
-                    self.without_modifying_env(|me| me.discarding(|me| me.with_aux_name_base(caller, |me| me.without_recover(|me| me.run_tactics_on(vec![g], &tactics))))).0.is_ok_and(|rest| rest.is_empty())
+                    self.without_modifying_env(|me| me.discarding(|me| me.with_aux_name_base(caller, |me| me.with_no_level_names(|me| me.without_recover(|me| me.run_tactics_on(vec![g], &tactics)))))).0.is_ok_and(|rest| rest.is_empty())
                 };
                 self.m.restore(s2);
                 if ok {

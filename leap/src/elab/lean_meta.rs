@@ -4272,9 +4272,6 @@ impl<C: Core> Meta<C> {
         let mut ran = frame::finish(rt, &env0, r, epoch0).map_err(tr)?;
         ran.check()?;
         let term = ran.value().erase();
-        // The universe names after it, the oldest first.
-        let names = frame::decode_levels(rt, ran.out.borrow().level_names());
-        rt.elab().level_names = names;
         // The synthetic metavariables it left pending become the caller's, as in Lean's one term state.
         register_pending(rt, ran.out.borrow().pending()).map_err(tr)?;
         let e = handles::to_expr_here(&mut rt.host, term).map_err(tr)?;
@@ -8456,9 +8453,10 @@ impl<C: Core> Meta<C> {
             let lstx = syntax::to_lean_owned(&mut self.rt.host, stx);
             // Lean's `elabUsingElabFnsAux` restores the term state with the metavariable context: the pending work of
             // the terms an elaborator elaborated before it declined is gone with their metavariables, and so are the
-            // messages they logged.
+            // messages they logged and what they made of the universe names. An error keeps those.
             let term_state = boundary::NativeTermState::capture(self.rt.elab());
             let messages = self.rt.elab().messages.clone();
+            let level_names = self.rt.elab().level_names.clone();
             let r = self.run_term(f, lstx, expected);
             if !r.as_ref().err().is_none_or(crate::meta::Ex::is_abort_tactic) {
                 // Initializing the empty Lean context can fail before creating a version.
@@ -8475,6 +8473,7 @@ impl<C: Core> Meta<C> {
             match r {
                 Err(ex) if ex.is_unsupported_syntax() => {
                     self.rt.elab().messages = messages;
+                    self.rt.elab().level_names = level_names;
                     continue;
                 }
                 Err(ex) if self.rt.trace_frames => {
@@ -8688,12 +8687,12 @@ impl<C: Core> Elab<C> {
     pub(super) fn without_modifying_elab_meta_state_with_info<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let meta = self.m.save();
         let term = boundary::NativeTermState::capture(self);
-        let levels = self.level_names.len();
+        let levels = self.level_names.clone();
         let next = self.next_param_idx;
         let recs = self.let_recs_to_lift.len();
         let result = f(self);
         term.swap(self);
-        self.level_names.truncate(levels);
+        self.level_names = levels;
         self.next_param_idx = next;
         self.let_recs_to_lift.truncate(recs);
         self.m.restore(meta);
