@@ -8341,13 +8341,23 @@ impl Workspace {
         closure
     }
 
-    /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set, if it imports any, and the one that
-    /// the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a file with other imports.
+    /// Leave ready what the first build over the dependencies reads: the workspace's dependency set, or while it imports none, the one that
+    /// the derived files are of which a get took.
     fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) {
-        let own = if plan.dependencies_unordered().is_empty() { None } else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
-        let base = load_set(&self.base);
-        let derived = self.derived_sets(plan, native_keys, &base, cfg).next().filter(|dir| own.as_ref() != Some(dir));
-        for dir in own.iter().chain(&derived) { self.make_ready(plan, dir, cfg); }
+        let set = if plan.dependencies_unordered().is_empty() { self.derived_sets(plan, native_keys, &load_set(&self.base), cfg).next() }
+            else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
+        if let Some(set) = set { self.make_ready(plan, &set, cfg); }
+    }
+
+    /// Leave ready the dependency set that the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a
+    /// file whose imports the workspace's own set lacks, unless it is. It runs no job of the project.
+    fn ready_derived(&self, cfg: BuildCfg) {
+        self.allow(ProjectWork::None);
+        let plan = self.plan(&[], cfg);
+        let (rows, verified) = self.available_natives(&plan);
+        let native_keys = plan.native_fingerprints(&rows, &verified);
+        let set = self.derived_sets(&plan, &native_keys, &load_set(&self.base), cfg).next().filter(|set| !is_ready(set));
+        if let Some(set) = set { self.make_ready(&plan, &set, cfg); }
     }
 
     /// Admit the downloaded archives `downloads` ([`download_archives`]), a package's after those it depends on, each
@@ -9269,14 +9279,16 @@ impl Workspace {
     }
 
     /// `leap cache complete`, which a build starts ([`Workspace::complete_in_background`]): the workspace's dependencies'
-    /// partial artifacts completed, at the lowest priority, by one such process at a time; the exit status. Once they
-    /// are, no build starts it again until an archive brings more.
+    /// partial artifacts completed, and the set of the derived files that came with them made ready ([`Workspace::ready_derived`]), at the
+    /// lowest priority, by one such process at a time; the exit status. Once they are, no build starts it again until an archive brings more.
     fn cache_complete(&self, cfg: BuildCfg) -> i32 {
         let _ = leap_sys::uv::setpriority(0, 19);
         let lock = self.state.join("completion.lock");
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else { return 1 };
         if file.try_lock().is_err() { return 0; }
-        self.complete_dependencies(cfg)
+        let status = self.complete_dependencies(cfg);
+        if status == 0 && let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) { self.ready_derived(cfg); }
+        status
     }
 
     /// The partial artifacts of the workspace's dependencies completed, and the completion pending when it started no
@@ -13063,10 +13075,15 @@ fn set_modules(dir: &Path, base: &crate::build::deps::DependencySet) -> Option<S
     (is_over && crate::build::deps::DependencySet::is_complete(dir)).then(|| rest.to_owned())
 }
 
-/// The dependency sets over `base` in the user's cache, each with the lines of its modules past those ([`set_modules`]).
+/// The dependency sets over `base` in the user's cache, each with the lines of its modules past those ([`set_modules`]): those in their
+/// places, whose names are their keys, and none that a process still writes beside its place.
 fn sets_over(base: &crate::build::deps::DependencySet) -> impl Iterator<Item = (PathBuf, String)> {
-    std::fs::read_dir(crate::elab::lean_meta::cache_dir().join("sets")).into_iter().flatten()
-        .filter_map(|set| { let dir = set.ok()?.path(); let modules = set_modules(&dir, base)?; Some((dir, modules)) })
+    std::fs::read_dir(crate::elab::lean_meta::cache_dir().join("sets")).into_iter().flatten().filter_map(|set| {
+        let set = set.ok()?;
+        crate::artifact::of_hex(set.file_name().to_str()?).ok()?;
+        let modules = set_modules(&set.path(), base)?;
+        Some((set.path(), modules))
+    })
 }
 
 /// Whether the user's cache has the snapshot and the kernel image of the set `dir`.
