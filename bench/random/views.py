@@ -87,7 +87,7 @@ meta def ops : List (String × (Expr → MetaM MessageData)) := [
   ("whnfAll", fun e => ofExpr <| withTransparency .all <| whnf e), ("reduce", (ofExpr <| reduce ·)),
   ("unfoldDefinition?", (ofOpt <| unfoldDefinition? ·)), ("delta?", (ofOpt <| delta? ·)), ("reduceMatcher?", fun e => do
     match ← reduceMatcher? e with
-    | .reduced e => return m!"reduced {e}" | .stuck e => return m!"stuck {e}" | .notMatcher => return "not" | .partialApp => return "partial"),
+    | .reduced e => return m!"reduced {e}" | .stuck e => return m!"stuck {e.getAppFn}" | .notMatcher => return "not" | .partialApp => return "partial"),
   ("reduceRecMatcher?", (ofOpt <| reduceRecMatcher? ·)), ("reduceProj?", (ofOpt <| reduceProj? ·)), ("unfoldProjInst?", (ofOpt <| unfoldProjInst? ·)),
   ("isConstructorApp?", fun e => return m!"{(← isConstructorApp? e).map (·.name)}"), ("isConstructorApp'?", fun e => return m!"{(← isConstructorApp'? e).map (·.name)}"),
   ("getFunInfo", fun e => return m!"{(← getFunInfo e.getAppFn).paramInfo.size}"), ("mkCongrSimp?", fun e => return m!"{(← mkCongrSimp? e.getAppFn).map (·.type)}"),
@@ -100,7 +100,10 @@ meta def ops : List (String × (Expr → MetaM MessageData)) := [
   ("dsimp", fun e => do let (r, _) ← Meta.dsimp e (← Simp.mkContext {} #[] {}); return m!"{r}"),
   ("simpMatch", fun e => return m!"{(← Split.simpMatch e).expr}"), ("unfold", fun e => return m!"{(← Meta.unfold e (← head e)).expr}"),
   ("getEqnsFor?", fun e => return m!"{← getEqnsFor? (← head e)}"), ("getUnfoldEqnFor?", fun e => return m!"{← getUnfoldEqnFor? (← head e) (nonRec := true)}"),
-  ("getEquationsFor", fun e => return m!"{(← Match.getEquationsFor (← head e)).eqnNames}"), ("split", fun e => do
+  ("getEquationsFor", fun e => do
+    let n ← head e
+    if (← getMatcherInfo? n).isNone then throwError "no matcher"
+    return m!"{(← Match.getEquationsFor n).eqnNames}"), ("split", fun e => do
     let goal ← mkFreshExprSyntheticOpaqueMVar (← mkEq e e)
     return m!"{(← splitTarget? goal.mvarId!).map (·.map MessageData.ofGoal)}"),
   ("cases", fun e => do
@@ -122,7 +125,7 @@ meta def ask (steps : List (Nat × Nat × Bool)) : MetaM Unit := do logInfo (←
 /-! Some answers that say the operations do what they are for, in a view that has the constant and in one that doesn't. -/
 run_meta
   for (step, part) in [((0, 35, false), "case succ"), ((0, 35, true), "case succ"), ((29, 34, false), "case h_2"), ((29, 1, false), "check: ok"),
-      ((29, 1, true), "Unknown constant"), ((29, 10, false), "stuck Bool.rec"), ((29, 10, true), "Unknown constant"), ((43, 2, true), "whnf, exported: 1")] do
+      ((29, 1, true), "Unknown constant"), ((29, 10, false), "stuck @Bool.rec"), ((29, 10, true), "Unknown constant"), ((43, 2, true), "whnf, exported: 1")] do
     let said ← (← answers [step]).toString
     unless (said.splitOn part).length > 1 do logError m!"expected {part} in {said}"'''
 SUBJECTS, OPERATIONS = 49, 39
