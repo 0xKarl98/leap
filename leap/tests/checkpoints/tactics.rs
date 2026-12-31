@@ -133,6 +133,12 @@ fn show_coerces_its_body() {
     check_project(&[("CompPoly", include_str!("../fixtures/show_coerced_body.lean"))]);
 }
 
+/// `subst`, `injection`, `contradiction` and the others see the equation that a hypothesis' type unfolds to.
+#[test]
+fn tactics_see_equations_behind_definitions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/hidden_equations.lean"))]);
+}
+
 /// `h ▸ e` takes the equation type's level from its constant's type instantiated with the universe metavariables
 /// the application wrote, which instantiate afterwards without simplification.
 #[test]
