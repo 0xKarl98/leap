@@ -1605,6 +1605,63 @@ pub(super) mod tests {
             sizes.iter().map(|s| s.1).sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64(), sizes.iter().map(|s| s.2).sum::<f64>(), sizes.iter().map(|s| s.2).fold(0.0, f64::max));
     }
 
+    /// What the artifacts of a set (`LEAP_COLUMNS_SET`) but Lean's own are in groups that can be had one by one, each compressed for itself, by the
+    /// groups' size and the modules' order.
+    #[test]
+    #[ignore]
+    fn measure_groups() {
+        use std::time::Instant;
+        let set = std::path::PathBuf::from(std::env::var("LEAP_COLUMNS_SET").unwrap());
+        let text = std::fs::read_to_string(set.join("modules.txt")).unwrap();
+        let is_lean = |line: &str| ["Init", "Std", "Lean", "Lake", "LeapMeta"].contains(&line.split(['.', ' ']).next().unwrap());
+        let lines: Vec<&str> = text.lines().filter(|l| l.split_whitespace().count() == 2 && !is_lean(l)).collect();
+        let files: Vec<(String, Vec<String>, Vec<u8>)> = super::super::par::map(&lines, |line| {
+            let hash = crate::artifact::of_hex(line.split_whitespace().nth(1).unwrap()).unwrap();
+            let path = crate::artifact::path(&set.join("artifacts"), &hash);
+            let a = crate::artifact::Artifact::map(&path, &hash).unwrap();
+            let cut = super::super::partial::cut(&a).unwrap();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes.truncate(cut);
+            (a.header.module.clone(), a.header.direct.iter().map(|d| d.module.clone()).collect(), bytes)
+        });
+        // How many modules need each, itself with them: `files` is in the imports' order.
+        let index: HashMap<&str, usize> = files.iter().enumerate().map(|(i, f)| (&f.0[..], i)).collect();
+        let words = files.len().div_ceil(64);
+        let mut closures: Vec<Vec<u64>> = Vec::new();
+        let mut users = vec![0usize; files.len()];
+        for (i, (_, imports, _)) in files.iter().enumerate() {
+            let mut own = vec![0u64; words];
+            own[i / 64] |= 1 << (i % 64);
+            for k in imports.iter().filter_map(|m| index.get(&m[..])) { for (w, of) in own.iter_mut().zip(&closures[*k]) { *w |= of; } }
+            for (w, bits) in own.iter().enumerate() { let mut bits = *bits; while bits != 0 { users[64 * w + bits.trailing_zeros() as usize] += 1; bits &= bits - 1; } }
+            closures.push(own);
+        }
+        let mut by_use: Vec<usize> = (0..files.len()).collect();
+        by_use.sort_by_key(|&i| std::cmp::Reverse(users[i]));
+        println!("GROUPS {} files, {:.1} MB", files.len(), files.iter().map(|f| f.2.len()).sum::<usize>() as f64 / 1e6);
+        for (order, of) in [("imports' order", (0..files.len()).collect::<Vec<_>>()), ("most used first", by_use)] {
+            for size in [32usize << 20, 8 << 20, 4 << 20, 2 << 20, 1 << 20, 0] {
+                let mut groups: Vec<Vec<&[u8]>> = vec![vec![]];
+                let mut total = 0;
+                for &i in &of {
+                    let f = &files[i].2[..];
+                    if !groups.last().unwrap().is_empty() && total + f.len() > size { groups.push(vec![]); total = 0; }
+                    total += f.len();
+                    groups.last_mut().unwrap().push(f);
+                }
+                let t = Instant::now();
+                let packed = super::super::par::map(&groups, |g| {
+                    use std::io::Write;
+                    let mut e = zstd::stream::write::Encoder::new(Vec::new(), 19).unwrap();
+                    e.window_log(23).unwrap();
+                    e.write_all(&encode(g)).unwrap();
+                    e.finish().unwrap().len()
+                });
+                println!("GROUPS {order}, of {} MB: {} groups, {:.1} MB in {:.0} s", size >> 20, groups.len(), packed.iter().sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64());
+            }
+        }
+    }
+
     /// References to nodes with more than [`PENDING`] after them that are no other's child yet, and again to the same, some more than [`REACH`]
     /// ago: what was told is what is followed, and one told by more is refused.
     #[test]
