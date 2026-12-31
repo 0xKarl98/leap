@@ -257,6 +257,8 @@ pub struct MetaHost<C: Core> {
     /// The innermost scope's state of the term elaborators' extension, as last read: only a new entry replaces it, or the end of
     /// a scope that had one. A new scope shares it.
     term_entries: Option<Obj>,
+    /// What [`env::live_state_mark`] gave when `term_entries` was read.
+    term_mark: Option<env::LiveStateMark>,
     handler_state_version: u64,
     do_builtins: Option<Obj<DoBuiltins>>,
     /// Syntax kinds without a build entry in this state or a non-core entry in the images.
@@ -3077,6 +3079,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         tactic_state: None,
         term_extension: None,
         term_entries: None,
+        term_mark: None,
         handler_state_version: 1,
         do_builtins: None,
         core_macro_kinds: rustc_hash::FxHashSet::default(),
@@ -3846,6 +3849,11 @@ impl<C: Core> Meta<C> {
         };
         let Some(ext) = ext else { return };
         let rt = &mut self.rt;
+        if matches!(which, Table::Terms) {
+            let mark = env::live_state_mark(rt, ext.ref_handle());
+            if mark.is_some() && mark == rt.host.term_mark { return; }
+            rt.host.term_mark = mark;
+        }
         let module = rt.host.elab_ref().module;
         let state = env::live_built_state(rt, ext.ref_handle(), module)
             .unwrap_or_else(|e| panic!("meta layer: keyed attribute state: {e:?}"));
