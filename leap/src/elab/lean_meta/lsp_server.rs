@@ -102,11 +102,6 @@ pub(crate) fn msg_to_interactive_diag<C: Core>(
     call_io(rt, "LeapServer.msgToInteractiveDiag", vec![held(file_map), held(msg.erase()), Value::Scalar(has_widgets as u64)])
 }
 
-/// The environment of no imports.
-pub(crate) fn empty_environment<C: Core>(rt: &mut Rt<H<C>>) -> Result<Obj, String> {
-    call_io(rt, "Lean.mkEmptyEnvironment", vec![Value::Scalar(0)])
-}
-
 /// A message for the info view, and its text, which is that one's without the embedded terms and widgets
 /// (`InteractiveDiagnostic.toDiagnostic`).
 pub(super) fn write_message<C: Core>(
@@ -143,6 +138,11 @@ pub(crate) fn mk_snap_input<C: Core>(
             array(report_messages),
         ],
     )
+}
+
+/// The environment of no imports.
+pub(crate) fn empty_environment<C: Core>(rt: &mut Rt<H<C>>) -> Result<Obj, String> {
+    call_io(rt, "Lean.mkEmptyEnvironment", vec![Value::Scalar(0)])
 }
 
 pub(crate) fn mk_sticky_diag<C: Core>(rt: &mut Rt<H<C>>, file_map: Ref<'_>, msg: &str) -> Result<Obj, String> {
