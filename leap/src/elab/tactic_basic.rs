@@ -809,12 +809,7 @@ impl<C: Core> Elab<C> {
         Ok((subst, next))
     }
 
-    /// Lean's `MVarId.byCasesDec` at the `dite` universe `u`.
-    pub(super) fn by_cases_dec(&mut self, g: u32, p: Expr, inst: Expr, u: crate::level::Level, name: Name, tags: (Name, Name)) -> R<(u32, u32)> {
-        let ((gp, _), (gn, _)) = self.by_cases_dec_with_fvars(g, p, inst, u, name, tags)?;
-        Ok((gp, gn))
-    }
-
+    /// Lean's `MVarId.byCasesDec` at the `dite` universe `u`, with the hypothesis of each case.
     pub(super) fn by_cases_dec_with_fvars(&mut self, g: u32, p: Expr, inst: Expr, u: crate::level::Level, name: Name, tags: (Name, Name)) -> R<((u32, u32), (u32, u32))> {
         let target = self.goal_type(g);
         let lctx = self.m.lctx();

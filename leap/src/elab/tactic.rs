@@ -6,6 +6,7 @@
 //! them with new ones, and goals left unsolved are an error.
 use crate::meta::kabstract::Occurrences;
 use super::{Elab, Postpone, SynthKind};
+use super::stx_tmpl::Bind::{Many, One};
 use crate::core::Core;
 use crate::expr::{BI, E, Expr};
 use crate::meta::{Ex, MKind, R, Transparency as T, err};
@@ -1132,9 +1133,6 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    fn hole_stx(&self) -> Syntax {
-        Syntax::node(self.k.hole, vec![Syntax::atom("_")])
-    }
     /// `_` quoted with the information `info`.
     fn hole_stx_at(&self, info: crate::parse::stx::Info) -> Syntax {
         Syntax::node(self.k.hole, vec![Syntax::atom("_").quoted_at(info)]).quoted_at(info)
@@ -1921,20 +1919,16 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// `evalArg`'s pattern case: `intro h; match @h with | t => ?_; try clear h`, `h` a fresh hygienic name, the
-    /// tactic `match` as `refine no_implicit_lambda% (match …)` (`evalMatch`).
+    /// `evalArg`'s pattern case: `intro h; match @h with | t => ?_; try clear h`, `h` a fresh hygienic name.
     fn intro_pattern(&mut self, t: &Syntax, goals: &mut Goals) -> R<()> {
-        let name = self.macro_scoped("h");
-        let h = Syntax::with_info(crate::syntax::Node::Ident(name, crate::syntax::IdentMeta::EMPTY), t.synth_info());
-        let intro = self.ds_tac_intro(h.clone());
-        let discr = Syntax::node(self.k.explicit, vec![Syntax::atom("@"), h.clone()]);
-        let hole = Syntax::node(self.k.synthetic_hole, vec![Syntax::atom("?"), Syntax::node(self.k.hole, vec![Syntax::atom("_")])]);
-        let m = self.mk_match_one(discr, t.clone(), hole);
-        let m = Syntax::node(self.k.tactic_match, m.args().to_vec());
-        let clear = Syntax::node(self.k.tactic_clear, vec![Syntax::atom("clear"), Syntax::node(self.k.null, vec![h])]);
-        let clear = self.ds_tactic_seq(vec![clear]);
-        let clear = Syntax::node(self.k.tactic_try, vec![Syntax::atom("try"), clear]);
-        let tactic = self.quoted_tactics(vec![intro, m, clear]);
+        let info = t.synth_info();
+        let h = Syntax::ident(self.macro_scoped("h")).quoted_at(info);
+        let tactic = self.stx_with_info(info, r#"(Lean.Parser.Tactic.seq1 (null (Lean.Parser.Tactic.intro "intro" (null $h)) ";"
+            (Lean.Parser.Tactic.match "match" (null) (null) (null (Lean.Parser.Term.matchDiscr (null) (Lean.Parser.Term.explicit "@" $h))) "with"
+                (Lean.Parser.Term.matchAlts (null (Lean.Parser.Term.matchAlt "|" (null (null $t)) "=>"
+                    (Lean.Parser.Term.syntheticHole "?" (Lean.Parser.Term.hole "_")))))) ";"
+            (Lean.Parser.Tactic.tacticTry_ "try" (Lean.Parser.Tactic.tacticSeq (Lean.Parser.Tactic.tacticSeq1Indented
+                (null (Lean.Parser.Tactic.clear "clear" (null $h))))))))"#, &[("h", One(h)), ("t", One(t.clone()))]);
         self.eval_tactic(&tactic, goals)
     }
 
@@ -1950,22 +1944,22 @@ impl<C: Core> Elab<C> {
 
     /// `expandMatchAltsIntoMatchTactic` introduces each discriminant before matching all of them.
     fn tac_intro_match(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let info = stx.synth_info();
         let alts = stx.arg(1);
         let patterns = alts.arg(0).arg(0).arg(1).arg(0);
-        let mut intros = Vec::new();
+        let mut xs = Vec::new();
         let mut discrs = Vec::new();
         for _ in patterns.args().iter().step_by(2) {
-            let x = Syntax::ident(self.macro_scoped("x"));
-            intros.push(self.ds_tac_intro(x.clone()));
-            let d = Syntax::node(self.k.explicit, vec![Syntax::atom("@"), x]);
-            if !discrs.is_empty() { discrs.push(Syntax::atom(",")); }
-            discrs.push(Syntax::node(self.k.match_discr, vec![Syntax::node(self.k.null, vec![]), d]));
+            let x = Syntax::ident(self.macro_scoped("x")).quoted_at(info);
+            if !discrs.is_empty() { discrs.push(Syntax::atom(",").quoted_at(info)); }
+            discrs.push(self.stx_with_info(info, r#"(Lean.Parser.Term.matchDiscr (null) (Lean.Parser.Term.explicit "@" $x))"#, &[("x", One(x.clone()))]));
+            xs.push(x);
         }
-        let empty = Syntax::node(self.k.null, vec![]);
-        let mut expanded = Syntax::node(self.k.tactic_match, vec![Syntax::atom("match"), empty.clone(), empty,
-            Syntax::node(self.k.null, discrs), Syntax::atom("with"), alts]);
-        for intro in intros.into_iter().rev() {
-            expanded = self.quoted_tactics(vec![intro, expanded]);
+        let mut expanded = self.stx_with_info(info, r#"(Lean.Parser.Tactic.match "match" (null) (null) (null $ds*) "with" $alts)"#,
+            &[("ds", Many(discrs)), ("alts", One(alts))]);
+        for x in xs.into_iter().rev() {
+            expanded = self.stx_with_info(info, r#"(Lean.Parser.Tactic.seq1 (null (Lean.Parser.Tactic.intro "intro" (null $x)) ";" $rest))"#,
+                &[("x", One(x)), ("rest", One(expanded))]);
         }
         self.with_macro_expansion_info(stx, &expanded, |me| me.eval_tactic(&expanded, goals))
     }
