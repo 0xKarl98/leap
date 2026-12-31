@@ -3387,7 +3387,7 @@ run_meta do
     name := `Live, type := mkSort 1, ctors := [{ name := `Live.mk, type := live }] }] false
   match (← getEnv).toKernelEnv.addDeclCore 0 0 decl none with
   | .error (.alreadyDeclared _ `Live.rec) => pure ()
-  | .error ex => throwError "unexpected kernel error: {← ex.toMessageData {}}"
+  | .error ex => throwError "unexpected kernel error: {ex.toMessageData {}}"
   | .ok _ => throwError "expected alreadyDeclared for visible Live.rec"
 "#;
     fs::write(root.join("Test.lean"), src).unwrap();
