@@ -595,19 +595,11 @@ fn build_ilean_json(
     let mut used_decls: BTreeMap<&str, [u32; 8]> = BTreeMap::new();
     // References that follow one another are mostly in the same declaration.
     let mut last: Option<&Text> = None;
-    let mut record_parent = |parent: Option<&'_ Text>| {
-        let Some(p) = parent else { return };
-        if last.is_some_and(|l| Rc::ptr_eq(l, p)) { return; }
-        last = Some(p);
-        if let Some((k, &info)) = decl_ranges.get_key_value(&**p) { used_decls.insert(k.as_str(), info); }
-    };
-    for info in module_refs.values() {
-        if let Some(def) = &info.definition {
-            record_parent(def.parent_decl.as_ref());
-        }
-        for u in &info.usages {
-            record_parent(u.parent_decl.as_ref());
-        }
+    for loc in module_refs.values().flat_map(|info| info.definition.iter().chain(&info.usages)) {
+        let Some(parent) = &loc.parent_decl else { continue };
+        if last.is_some_and(|l| Rc::ptr_eq(l, parent)) { continue; }
+        last = Some(parent);
+        if let Some((decl, &ranges)) = decl_ranges.get_key_value(&**parent) { used_decls.insert(decl.as_str(), ranges); }
     }
 
     // Serialize `.ilean` v6 JSON directly with keys sorted lexicographically (`decls`, `directImports`,
