@@ -420,10 +420,7 @@ impl<C: Core> Elab<C> {
         }
         let private = self.m.st_ref().names.is_private(c.name);
         let fun_principle = reserved && (matches!(action, Some(Reserved::FunInd(..) | Reserved::FunCases(..))) || wf_induct);
-        // Under `Elab.async = false`, theorem proofs run synchronously,
-        // so non-exporting functional induction/cases realizations would weaken to `Axiom` whose
-        // motive-returning conclusion fails `subsumesInfo`'s `isPropCheap` across diamond imports.
-        let original_view = private || self.async_proof.is_some() || (fun_principle && !self.m.opts().elab_async && !self.exporting());
+        let original_view = private || self.async_proof.is_some();
         let in_public = private && self.realizes_in_public(for_const);
         let export = if proof_local {
             Exported::Absent
