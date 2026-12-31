@@ -210,6 +210,9 @@ pub struct CommandRoots {
     /// Realizations an asynchronous proof made that stay on its branch (not reserved names): the module's
     /// environment does not contain them, so map-declaration extensions export no entry of theirs.
     pub(super) branch_only_realized: PersistentSet<Name>,
+    /// The map-declaration entries of `branch_only_realized` that commands of the module made: the module exports one
+    /// once the main branch realizes its declaration too.
+    pub(super) branch_only_entries: PersistentMap<Name, crate::record::Record>,
     /// The module's private realizations the public view finds through `allRealizations` only: `addDecl` leaves
     /// them out of the public `asyncConstsMap` collection.
     /// Each with the constant of the module that it is realized for, whose realization context can export it; none when
@@ -384,12 +387,14 @@ impl PublishedCommand {
 }
 
 impl CommandState {
-    /// An entry of a map declaration extension is exported only if its
-    /// declaration belongs to the module's environment.
-    pub(super) fn exports_declaration_entry(&self, record: &crate::record::Record) -> bool {
+    /// An entry of a map declaration extension is exported only if its declaration belongs to the module's
+    /// environment: whether `record` is, one that is not kept in `branch_only_entries`.
+    pub(super) fn exports_declaration_entry(&mut self, record: &crate::record::Record) -> bool {
         use crate::record::Record;
-        !matches!(record, Record::FunIndInfo { name, .. } | Record::CongrKinds { name, .. }
-            if self.branch_only_realized.contains(name))
+        let (Record::FunIndInfo { name, .. } | Record::CongrKinds { name, .. }) = record else { return true };
+        if !self.branch_only_realized.contains(name) { return true; }
+        self.branch_only_entries.insert(*name, record.clone());
+        false
     }
 
     /// A snapshot task has to be replayed by the runtime that created it.

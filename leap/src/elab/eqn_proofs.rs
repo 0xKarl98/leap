@@ -330,6 +330,9 @@ impl<C: Core> Elab<C> {
             added_projection = self.command.main_projections.insert(n).is_none();
         } else if !self.in_example && self.command.async_realized.remove(&n).is_some() {
             proof_only = self.command.branch_only_realized.remove(&n).is_some();
+            if proof_only && let Some(entry) = self.command.branch_only_entries.get(&n) {
+                self.effects.entries.push(entry.clone());
+            }
             // Realized again on the main branch: its public view is this realization's (`asyncConstsMap.public`),
             // found before the asynchronous one's original info (`allRealizations`). Not in an `example`, whose
             // environment is discarded.
