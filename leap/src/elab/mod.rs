@@ -769,6 +769,9 @@ pub struct Elab<C: Core> {
     pub omega_heads: rustc_hash::FxHashMap<Name, std::rc::Rc<str>>,
     pub trace_omega: bool,
     pub module: Name,
+    /// The Lean `EnvironmentHeader.mainModule` when it differs from `module` (import roots use an internal
+    /// `_leap_import_root_N` key for `module`, while `mainModule` is `Name::ANON` or what `setMainModule` set).
+    pub main_module: Option<Name>,
     /// Errors raised while resuming postponed problems with `postponeOnError` off.
     pub errors: Vec<String>,
     pub trace: bool,
@@ -1207,6 +1210,7 @@ impl<C: Core> Elab<C> {
             omega_heads: Default::default(),
             trace_omega: std::env::var_os("LEAP_TRACE_OMEGA").is_some(),
             module: Name::ANON,
+            main_module: None,
             errors: Vec::new(),
             trace: std::env::var_os("LEAP_TRACE").is_some(),
             discarding_errors: 0,

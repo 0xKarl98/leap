@@ -3205,7 +3205,16 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     let check_deprecated = crate::elab::DeprecationCheck::of_lean_index(cctx.check_deprecated());
     // The command goes on in the caller's quotation context, from its state's contexts and macro scopes, and the state gets
     // those after it.
-    let module = rt.elab().module;
+    if super::env::in_active_import_root(rt) {
+        let env = csref.with_value(rt, |st| st.env().to_owned());
+        let checked = super::env::Env::of(env.borrow())?;
+        let main_mod = super::syntax::native_name_ref(&mut rt.host, checked.main_module());
+        let is_mod = checked.is_module();
+        let el = rt.elab();
+        el.main_module = Some(main_mod);
+        el.module_file = is_mod;
+    }
+    let module = rt.elab().main_module();
     let (caller, reader) = {
         use crate::elab::hygiene::{enter_command_state, CommandQuotation, Contexts};
         let state = csref.get_owned();
@@ -3241,7 +3250,11 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     let outer_meta_settings = rt.elab().m.engine().save_command_settings();
     // A declaration can be elaborated inside a tactic via liftCommandElabM.
     // Its reset must not freeze the caller's unfinished frames or consume its holes.
-    let enabled = rt.elab().info.enabled;
+    let enabled = if super::env::in_active_import_root(rt) {
+        csref.with_value(rt, |st| st.info_state().enabled())
+    } else {
+        rt.elab().info.enabled
+    };
     let outer_info = std::mem::take(&mut rt.elab().info);
     rt.elab().info.enabled = enabled;
     let caller_scopes = super::scopes::enter_state(rt, csref);

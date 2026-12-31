@@ -818,6 +818,7 @@ pub(super) fn import_root_environment<C: Core>(rt: &mut Rt<H<C>>, root: Name, na
     let mut header = header(rt, root)?.ref_handle().copy_ctor();
     header.set(0, Obj::scalar(0));
     header.set_scalar_field::<u32>(8, 0, trust_level);
+    let module_file = header.borrow().scalar_field::<u8>(8, 4) != 0;
     let consts = constants_object(&rt.host.exts, rt.host.exts.current_epoch, &rt.host.exts.added_at, header.borrow());
     let exts = rt.host.exts.version_object(0);
     let fresh = State::from(new_environment(rt, consts, exts, header)?);
@@ -851,7 +852,6 @@ pub(super) fn import_root_environment<C: Core>(rt: &mut Rt<H<C>>, root: Name, na
     super::super::RECORDS.with(|r| r.replace(outer_records));
     root_view.swap(&mut rt.host.exts);
     let epoch = rt.host.exts.current_epoch;
-    let module_file = rt.elab().module_file;
     let body = std::cell::RefCell::new(Some(ContextBody { native: native.into(), records, realizations_enabled: crate::elab::PersistentMap::default(), realization_barriers: Vec::new(), view: root_view, epoch }));
     let context = register_context(rt, |_slot| Context { module: root, module_file, body,
         template, extensions_loaded: load_exts, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot });
@@ -1343,23 +1343,28 @@ fn own_command_result_env<C: Core>(rt: &mut Rt<H<C>>, out: Ref<'_>) -> R<()> {
 /// finalized context.
 pub(super) fn run_in_command_scope<C: Core>(
     rt: &mut Rt<H<C>>,
+    input: Obj,
     command_state: Obj,
-    f: impl FnOnce(&mut Rt<H<C>>, Obj) -> R<Obj>,
+    f: impl FnOnce(&mut Rt<H<C>>, Obj, Obj) -> R<Obj>,
 ) -> R<Obj> {
     let env = command_state.borrow().field(0);
     let checked = super::Env::of(env)?;
     let src_id = if checked.engine() { checked.scope() } else { 0 };
     if src_id == 0 || rt.host.exts.realizations.active == src_id {
-        return super::super::state::isolated(rt, |rt| f(rt, command_state));
+        return super::super::state::isolated(rt, |rt| f(rt, input, command_state));
     }
     let enclosing = capture_enclosing_scope(rt);
     let suspended = suspend_live_scope(rt);
     let src_ctx = rt.host.exts.realizations.context(src_id);
+    let is_import_root = rt.host.exts.realizations.is_import_root(src_ctx.module);
+    let is_module = if is_import_root { checked.is_module() } else { src_ctx.module_file };
+    let main_module = is_import_root.then(|| super::super::syntax::native_name_ref(&mut rt.host, checked.main_module()));
+    let template = if checked.full() { environment_template(env) } else { src_ctx.template.clone() };
     let run_ctx = register_context(rt, |_slot| Context {
         module: src_ctx.module,
-        module_file: src_ctx.module_file,
+        module_file: is_module,
         body: std::cell::RefCell::new(None),
-        template: src_ctx.template.clone(),
+        template,
         extensions_loaded: src_ctx.extensions_loaded,
         built: Default::default(),
         query_view: Default::default(),
@@ -1368,17 +1373,39 @@ pub(super) fn run_in_command_scope<C: Core>(
         _slot,
     });
     let run_id = run_ctx._slot.id;
-    let (core, enabled, barriers, initial_view, initial_records, retagged_env) = {
+    let (core, enabled, barriers, mut initial_view, initial_records, retagged_env) = {
         let body = src_ctx.body();
         let retagged = retag_environment(rt, env, src_id, run_id, &body.view.added_at)?;
         let core = rt.elab().m.fork_realization(&body.native);
         (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), body.view.clone(), body.records.clone(), retagged)
     };
+    if checked.full() {
+        initial_view.declared = Some(State::of(env.field(6)));
+    }
     let command_state = replace_field(command_state.borrow(), 0, retagged_env);
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = src_ctx.module;
-    elab.module_file = src_ctx.module_file;
+    elab.main_module = main_module;
+    elab.module_file = is_module;
+    let input_src: Option<(Obj<lean_rt::view::Str>, Obj<lean_rt::view::Str>, Obj<lean::FileMap>)> = {
+        let inp = input.borrow();
+        if !inp.is_scalar() && inp.num_objs() >= 3 {
+            let s = inp.field(0).downcast::<lean_rt::view::Str>().ok();
+            let f = inp.field(1).downcast::<lean_rt::view::Str>().ok();
+            let fm = inp.field(2).downcast::<lean::FileMap>().ok();
+            match (s, f, fm) {
+                (Some(s), Some(f), Some(fm)) => {
+                    elab.file_text = s.as_str().into();
+                    elab.file_lines = crate::parse::engine::line_starts(&elab.file_text).into();
+                    Some((s.to_owned(), f.to_owned(), fm.to_owned()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1417,14 +1444,36 @@ pub(super) fn run_in_command_scope<C: Core>(
         let core_state = rt.host.replace_core_state(None);
         let realizing = std::mem::take(&mut rt.host.realizing);
         let adds_native = rt.host.adds_native.take();
+        let saved_source = input_src.map(|(s, f, fm)| {
+            let pair = Obj::pair(f.clone(), fm);
+            let prev_file_ref = rt.find_str("Leap.fileRef")
+                .and_then(|func| rt.call_objs(func, Vec::new()).ok())
+                .and_then(|r| {
+                    let cell = r.borrow().as_any_ref()?.to_owned();
+                    let prev = cell.borrow().swap(rt, pair.clone().erase()).ok()?;
+                    Some((cell, prev))
+                });
+            let prev_source = std::mem::replace(&mut rt.host.source, s);
+            let prev_file_name = rt.host.file_name_obj.replace(f);
+            let prev_diag_file = rt.host.diagnostic_file.replace(pair);
+            (prev_source, prev_file_name, prev_diag_file, prev_file_ref)
+        });
         let result = super::super::state::initial(rt, &[]).and_then(|initial| {
             drop(initial);
-            let out = f(rt, command_state)?;
+            let out = f(rt, input, command_state)?;
             super::super::messages::freeze(rt);
             own_command_result_env(rt, out.borrow())?;
             Ok(out)
         });
         super::super::messages::freeze(rt);
+        if let Some((prev_source, prev_file_name, prev_diag_file, prev_file_ref)) = saved_source {
+            rt.host.source = prev_source;
+            rt.host.file_name_obj = prev_file_name;
+            rt.host.diagnostic_file = prev_diag_file;
+            if let Some((cell, prev)) = prev_file_ref {
+                let _ = cell.borrow().swap(rt, prev);
+            }
+        }
         ensure_import_layers(rt);
         let final_native = rt.elab().m.realization_environment(false);
         let final_view = View::for_context(&rt.host.exts, rt.host.exts.realizations.declared.clone());
@@ -1758,6 +1807,84 @@ mod tests {
         assert!(map.field(1).same(Ref::scalar(0)));
         assert_eq!(map.field(0).ref_count(), 1, "the template keeps the collection as the base of later views");
         for i in 4..7 { assert!(template.field(i).same(Ref::scalar(i + 2))); }
+    }
+
+    #[test]
+    fn command_scope_template_preserves_realization_fields_without_cycles() {
+        let header = Obj::ctor(0, [Obj::string("CustomMod")], 0);
+        let realized_imported = Obj::ctor(0, [Obj::string("imported-realization-ctx")], 0);
+        let local_realizations = Obj::ctor(0, [Obj::string("local-realization-map")], 0);
+        let state = Obj::string("overwritten-native");
+        let kernel = Obj::ctor(
+            0,
+            [state.clone(), Obj::scalar(2), state.clone(), state.clone(), Obj::scalar(3), Obj::scalar(9), Obj::scalar(10), header.clone()],
+            1,
+        );
+        let base = Obj::ctor(0, [kernel.clone(), kernel.clone()], 0);
+        let task = Obj::completed_task(kernel, 1);
+        let async_consts = Obj::ctor(0, [Obj::scalar(0), Obj::scalar(0)], 0);
+        let env = State::from(Obj::ctor(
+            0,
+            [
+                base,
+                state.clone(),
+                task,
+                async_consts,
+                Obj::scalar(0),
+                realized_imported.clone(),
+                local_realizations.clone(),
+                Obj::scalar(0),
+                Obj::scalar(0),
+                Obj::scalar(0),
+                Obj::scalar(0),
+                Obj::scalar(0),
+                Obj::scalar(0),
+            ],
+            2,
+        ));
+        let template = environment_template(env.ref_handle());
+        drop(env);
+        assert_eq!(state.borrow().ref_count(), 1, "overwritten native state is released");
+        assert!(template.ref_handle().field(0).field(0).field(7).same(header.borrow()), "header preserved");
+        assert!(template.ref_handle().field(5).same(realized_imported.borrow()), "realizedImportedConsts preserved");
+        assert!(template.ref_handle().field(6).same(local_realizations.borrow()), "localRealizationCtxMap preserved");
+
+        // A child context whose template holds a parent realization keeps the parent alive while live,
+        // and drops cleanly (recycling its slot) when released.
+        let expired: Rc<std::cell::RefCell<Vec<usize>>> = Default::default();
+        let parent = Rc::new(Context {
+            module: Name(1),
+            module_file: false,
+            body: std::cell::RefCell::new(None),
+            template: State::from(Obj::scalar(0)),
+            extensions_loaded: true,
+            built: Default::default(),
+            query_view: Default::default(),
+            const2modidx: Default::default(),
+            cached_layers: std::cell::Cell::new(None),
+            _slot: ContextSlot { id: 1, identity: Default::default(), expired: expired.clone() },
+        });
+        let parent_weak = Rc::downgrade(&parent);
+        let parent_ref = Obj::ctor(0, [Obj::<lean_rt::containers::External<Root>>::new(Root::context(parent.clone())).erase()], 0);
+        let child = Rc::new(Context {
+            module: Name(1),
+            module_file: false,
+            body: std::cell::RefCell::new(None),
+            template: State::from(parent_ref),
+            extensions_loaded: true,
+            built: Default::default(),
+            query_view: Default::default(),
+            const2modidx: Default::default(),
+            cached_layers: std::cell::Cell::new(None),
+            _slot: ContextSlot { id: 2, identity: Default::default(), expired: expired.clone() },
+        });
+        let child_weak = Rc::downgrade(&child);
+        drop(parent);
+        assert!(parent_weak.upgrade().is_some(), "child template keeps parent alive");
+        drop(child);
+        assert!(child_weak.upgrade().is_none(), "child context drops without cycles");
+        assert!(parent_weak.upgrade().is_none(), "parent context drops once child is gone");
+        assert_eq!(*expired.borrow(), vec![2, 1]);
     }
 
     #[test]

@@ -3689,6 +3689,10 @@ impl<'a> Env<'a> {
     pub(super) fn is_module(self) -> bool {
         self.kernel.downcast::<lean::KernelEnvironment>().expect("resolved kernel environment").header().is_module()
     }
+    /// The Lean `EnvironmentHeader.mainModule` name of this environment.
+    pub(super) fn main_module(self) -> Ref<'a, lean::Name> {
+        self.kernel.downcast::<lean::KernelEnvironment>().expect("resolved kernel environment").header().main_module()
+    }
 }
 
 /// The extension states of the checked kernel environment of `env` (borrowed), waiting for it.
@@ -3738,11 +3742,19 @@ pub(super) fn completed_environment<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, e
 }
 
 
+/// Whether the active realization scope is an import root (`IO.processCommands` / `importModules`).
+pub(super) fn in_active_import_root<C: Core>(rt: &Rt<H<C>>) -> bool {
+    realize::in_import_root(rt, rt.host.exts.realizations.active())
+}
+
 /// Whether Lean code's elaboration in `env` (borrowed) runs on the native elaborator: in an environment of the build's
-/// own, not of an import root a running program's `importModules` made, which its own Lean frontend elaborates in, and
-/// not one that keeps constants of a discarded branch (an `example`'s matcher), which the engine does not have.
+/// own, or in an active import-root command scope with extensions loaded, and not one that keeps constants of a
+/// discarded branch (an `example`'s matcher), which the engine does not have.
 pub(super) fn elaborates_natively<C: Core>(rt: &Rt<H<C>>, env: Env<'_>) -> bool {
-    env.engine() && !realize::in_import_root(rt, env.scope()) && !rt.host.exts.sees_discarded(env)
+    env.engine()
+        && (!realize::in_import_root(rt, env.scope())
+            || (rt.host.exts.realizations.active() == env.scope() && realize::extensions_loaded(rt)))
+        && !rt.host.exts.sees_discarded(env)
 }
 
 
@@ -18217,6 +18229,7 @@ fn invalidate_after_initializers<C: Core>(
         }
     }
     forget_states(rt);
+    super::invalidate_keyed_tables(rt);
     rt.host.exts.realizations.finish_initializers(module);
     Ok(())
 }
@@ -19413,7 +19426,7 @@ lean_rt::prim! {
     fn process_commands_incrementally[C: Core](rt: H<C>, input: Obj, parser_state: Obj, command_state: Obj, old: Obj,
         w: Erased) -> Obj {
         if old.borrow().is_scalar() {
-            return realize::run_in_command_scope(rt, command_state, |rt, command_state| {
+            return realize::run_in_command_scope(rt, input, command_state, |rt, input, command_state| {
                 rt.fallback_fn((input, parser_state, command_state, old, w))
             });
         }

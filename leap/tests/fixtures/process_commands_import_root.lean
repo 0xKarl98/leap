@@ -1,0 +1,99 @@
+import Lean
+open Lean
+
+private def runCmds (env : Environment) (src : String) (fname := "<cmd>") : IO (Environment × List String × Bool) := do
+  let ictx := Parser.mkInputContext src fname
+  let mut st := Elab.Command.mkState env {} {}
+  st := { st with infoState := { st.infoState with enabled := true } }
+  let s ← Elab.IO.processCommands ictx {} st
+  let msgs ← s.commandState.messages.toList.mapM (fun m => do pure (← m.toString).trimAsciiEnd.toString)
+  return (s.commandState.env, msgs, !s.commandState.infoState.trees.isEmpty)
+
+/--
+info: priv_default: true
+priv_custom: true
+inst_clean: true
+panic_clean: true
+eval_msgs: [42, ({ x := 3, s := "hi" }, true)]
+syntax_msgs: [100, 20, 13]
+sorry_msgs: [<cmd>:1:8: warning: declaration uses `sorry`] has_info: true
+realize_msgs: [eqns(Nat.add)=some (2), eqns(localRec)=some (2), eqns(Nat.mul)=some (2)]
+branch_isolated: true
+err_recovered: true
+unloaded_ok: true
+-/
+#guard_msgs in
+#eval show IO Unit from do
+  enableInitializersExecution
+  let base ← importModules (loadExts := true) #[{ module := `Lean }] {}
+
+  -- 1. private def (default anonymous mainModule and custom setMainModule), anonymous instance, panic!
+  let (e1, m1, _) ← runCmds base "private def p0 := 1\nclass C (α : Type) where val : Nat\ninstance : C Nat := ⟨1⟩\ndef pBoom : Nat := panic! \"boom\"\n"
+  let privDefault := e1.contains (mkPrivateName e1 `p0) && !e1.constants.map₂.toList.any (fun (n, _) => n.toString.contains "_leap_import_root_")
+  let instClean := e1.constants.map₂.toList.any (fun (n, _) => n.toString.startsWith "instC") &&
+    !e1.constants.map₂.toList.any (fun (n, _) => n.toString.contains "_leap_import_root_")
+  let panicClean := match e1.find? `pBoom with
+    | some ci => !(toString ci.value!).contains "_leap_import_root_"
+    | none => false
+  let customBase := base.setMainModule `CustomMod
+  let (eCustom, mCustom, _) ← runCmds customBase "private def p1 := 2\n"
+  let privCustom := eCustom.contains (mkPrivateName customBase `p1) && m1.isEmpty && mCustom.isEmpty
+
+  -- 2. def, structure + deriving, cross-command #eval
+  let (e2, m2a, _) ← runCmds base "def baseVal := 42\nstructure Foo where\n  x : Nat\n  s : String\n  deriving Repr, DecidableEq\n"
+  let (_, m2b, _) ← runCmds e2 "#eval baseVal\n#eval (Foo.mk 3 \"hi\", decide (Foo.mk 3 \"hi\" = Foo.mk 3 \"hi\"))\n"
+  let evalMsgs := m2a ++ m2b
+
+  -- 3. infixl, macro, syntax quotation + match_syntax, scoped notation across commands
+  let (e3, m3a, _) ← runCmds base "infixl:65 \" +++ \" => fun a b => a + b * 10\nmacro \"tenx \" t:term : term => `($t * 10)\nnamespace Sc\nscoped infixl:65 \" *** \" => fun a b => a + b + 1\nend Sc\nopen Lean in\nmacro \"pick_first \" xs:term,* : term => do\n  match xs.getElems[0]? with\n  | some x => `($x)\n  | none => `(0)\n"
+  let (_, m3b, _) ← runCmds e3 "#eval 10 +++ 9\n#eval tenx 2\nopen scoped Sc in #eval (pick_first 5, 6) *** 7\n"
+
+  -- 4. sorry + infoState + diagnostic filename/position
+  let (_, m4, hasInfo) ← runCmds base "theorem s1 : True := by sorry\n"
+
+  -- 5. realizeConst + Meta.getEqnsFor? on imported and local recursive constants across chained processCommands
+  let (e5a, m5a, _) ← runCmds base "
+open Lean Meta Elab Tactic in
+elab \"check_eqns \" id:ident : tactic => do
+  let n ← resolveGlobalConstNoOverload id
+  let eqns? ← getEqnsFor? n
+  logInfo m!\"eqns({n})={eqns?.map (·.size)}\"
+
+theorem t_imp : Nat.add 1 2 = 3 := by
+  check_eqns Nat.add
+  rfl
+
+def localRec : Nat → Nat | 0 => 1 | n + 1 => localRec n + 1
+theorem t_loc : localRec 2 = 3 := by
+  check_eqns localRec
+  simp [localRec]
+"
+  let (e5b, m5b, _) ← runCmds e5a "
+theorem t_chain : localRec 3 = 4 := by
+  check_eqns Nat.mul
+  simp [localRec]
+"
+  let _ := e5b
+
+  -- 6. env branching and error recovery
+  let (eBranchA, _, _) ← runCmds e2 "def onlyInA := 1\n"
+  let (eBranchB, mErr, _) ← runCmds e2 "def bad : Nat := \"nope\"\ndef afterErr := 9\n"
+  let branchIsolated := eBranchA.contains `onlyInA && !eBranchB.contains `onlyInA && !e2.contains `onlyInA
+  let errRecovered := !mErr.isEmpty && eBranchB.contains `afterErr
+
+  -- 7. loadExts := false falls back cleanly (parser extensions unloaded, no panic)
+  let unloaded ← importModules (loadExts := false) #[{ module := `Init }] {}
+  let (eUnloaded, mUnloaded, _) ← runCmds unloaded "def u := 1\n"
+  let unloadedOk := !eUnloaded.contains `u && !mUnloaded.isEmpty
+
+  IO.println s!"priv_default: {privDefault}"
+  IO.println s!"priv_custom: {privCustom}"
+  IO.println s!"inst_clean: {instClean}"
+  IO.println s!"panic_clean: {panicClean}"
+  IO.println s!"eval_msgs: {evalMsgs}"
+  IO.println s!"syntax_msgs: {m3a ++ m3b}"
+  IO.println s!"sorry_msgs: {m4} has_info: {hasInfo}"
+  IO.println s!"realize_msgs: {m5a ++ m5b}"
+  IO.println s!"branch_isolated: {branchIsolated}"
+  IO.println s!"err_recovered: {errRecovered}"
+  IO.println s!"unloaded_ok: {unloadedOk}"
