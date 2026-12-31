@@ -2955,3 +2955,9 @@ fn section_variables_are_elaborated_in_the_visibility_of_the_command() {
 fn private_names_without_a_declaration_resolve() {
     check_project(&[("CompPoly", include_str!("../fixtures/private_names_without_a_declaration.lean"))]);
 }
+
+/// A private name that the proof of a theorem declares resolves right after the theorem, for Lean code and in a term.
+#[test]
+fn private_names_of_a_pending_proof_resolve() {
+    check_project(&[("CompPoly", include_str!("../fixtures/private_names_of_a_pending_proof.lean"))]);
+}
