@@ -4002,7 +4002,7 @@ mod tests {
             format!("{header}\n{}theorem early : 1 = {early} := rfl\ntheorem between : 2 = 2 := rfl\ntheorem below : 3 = {below} := rfl\n", "\n".repeat(moved))
         };
         let (opened, edited) = (text("import Init", 0, "1", "3"), text("import Init", 2, "5", "3"));
-        let (below, broken) = (text("import Init", 2, "5", "6"), text("import Init import", 1, "1", "3"));
+        let (below, broken) = (text("import Init", 2, "5", "6"), text("import Init import ?", 1, "1", "3"));
         // The text each session is opened with, those of its passes, and which of these end after two commands.
         let sessions: [(&str, &[&str], &[usize]); 5] = [
             (&edited, &[&edited], &[]),
@@ -4030,10 +4030,16 @@ mod tests {
         for (i, text) in texts.iter().enumerate() {
             let parsed = std::cell::Cell::new(0);
             diags.clear();
-            session.elaborate(
+            let outcome = session.elaborate(
                 &super::FileMap::new(text), i as i64 + 2, &|| stops.contains(&i) && parsed.get() > 2, |ev| collect_diags(ev, &mut diags),
                 |_, _, _| parsed.set(parsed.get() + 1), |_| None, |_, _| {},
             );
+            assert!(match outcome {
+                super::ElaborateOutcome::Fatal => *text == broken,
+                super::ElaborateOutcome::Cancelled { .. } => stops.contains(&i),
+                super::ElaborateOutcome::Done { .. } => *text != broken && !stops.contains(&i),
+                super::ElaborateOutcome::HeaderChanged => false,
+            }, "pass {i}: {outcome:?}");
         }
         println!("{MARKER}{}", serde_json::to_string(&diags).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
