@@ -2651,6 +2651,8 @@ mod tests {
             num_params: 0, num_discrs: 1, alt_num_params: vec![0], alt_infos: vec![],
             uelim_pos: None, discr_hnames: vec![None], overlaps: vec![],
         });
+        let ty = m.st.prop();
+        m.env.push(crate::env::Const { name: matcher, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
         let f = m.st.cnst(matcher, &[]);
         let prefix = m.st.apps(f, &[x, x]);
         m.sync_reducibility();
