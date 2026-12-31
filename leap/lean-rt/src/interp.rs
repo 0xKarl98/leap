@@ -9023,7 +9023,7 @@ mod tests {
 ///
 /// # Safety
 /// `rt` must point to the active `Rt<H>`, and `c` and every element of `args` must be owned Lean values.
-unsafe fn apply_from_c<H: Host>(rt: *mut (), c: O, args: &[O]) -> R<O> {
+pub(crate) unsafe fn apply_from_c<H: Host>(rt: *mut (), c: O, args: &[O]) -> R<O> {
     // SAFETY: caller guarantees `rt`, `c`, and `args` satisfy the C ABI ownership contract; `O` and `u64` share layout.
     unsafe {
         let words = std::slice::from_raw_parts(args.as_ptr() as *const u64, args.len());
@@ -9036,7 +9036,7 @@ unsafe fn apply_from_c<H: Host>(rt: *mut (), c: O, args: &[O]) -> R<O> {
 ///
 /// # Safety
 /// `rt` must point to the active `Rt<H>`, `name` must point to an encoded name buffer, and `args` must match the target's ABI.
-unsafe fn call_export_from_c<H: Host>(rt: *mut (), name: *const u8, args: &[u64]) -> R<u64> {
+pub(crate) unsafe fn call_export_from_c<H: Host>(rt: *mut (), name: *const u8, args: &[u64]) -> R<u64> {
     // SAFETY: caller guarantees `rt` points to the active `Rt<H>`.
     let rt = unsafe { &mut *(rt as *mut Rt<H>) };
     // SAFETY: the caller's: C code passes the encoding of a name.
