@@ -17,7 +17,7 @@ Mathlib from source, cold, as the workspace (mathlib-workspace) or a fresh proje
 the latter then again after a small edit, the middle of three such builds, of the project's one module (edit) and of a
 module in the middle of a real project (project-edit); or
 of a fresh project over each tool's published Mathlib cache, its download included (new-project), the same of a project
-that imports a few modules of Mathlib (new-project-part) and with the download of its packages' sources (new-project-bare), where ARM is an extracted leap release (memory-milestone/run.sh's
+that imports a few modules of Mathlib and one of another package (new-project-part) and with the download of its packages' sources (new-project-bare), where ARM is an extracted leap release (memory-milestone/run.sh's
 shapes root, user, cached, part and bare). Leap picks its own lanes. Each record
 says whether the build is a measurement (ok, or why not), with its window (bench/window.py: raw wall seconds,
 instructions, CPU time, disk reads). Every arm is measured by this checkout's scripts, whatever its own are."""

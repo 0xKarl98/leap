@@ -5,7 +5,7 @@
 # in as many lanes as it picks itself, or BENCH_LANES=N forced as `-j N` for diagnostics, over the artifact toolchain set its LeapMeta reads, with the helper programs a release bundles) or by stock's `lake build`. Shape root builds Mathlib
 # as the workspace (a fresh checkout of it with its packages); shape user builds it as a user does, as a dependency of a
 # fresh project whose one module imports Mathlib (`lake new NAME math`, Mathlib required at the pin, its manifest as
-# `lake update` writes it); shape slice builds as user does the closure of a few Mathlib modules instead (below); shape cached is user with each tool's own published cache, from an empty home: `lake exe cache get` then `lake build` against `leap cache get` then `leap build`, by the extracted release this is run in (its archives are a published release's, over the network). The packages come from the shared pinned checkouts, not the network; shape bare is cached without them: the project has only its own files, as a fresh clone of it has, and the tool's cache command first gets the packages' sources from where the manifest says, within the time; shape part is cached for a project that imports a few modules of Mathlib, as most real ones do, with stock's download asked for those alone (`lake exe cache get U/Basic.lean`). Sampled: the build cgroup's anonymous memory (bench/cgroup-anon-peak.py: its peak and that peak's parts),
+# `lake update` writes it); shape slice builds as user does the closure of a few Mathlib modules instead (below); shape cached is user with each tool's own published cache, from an empty home: `lake exe cache get` then `lake build` against `leap cache get` then `leap build`, by the extracted release this is run in (its archives are a published release's, over the network). The packages come from the shared pinned checkouts, not the network; shape bare is cached without them: the project has only its own files, as a fresh clone of it has, and the tool's cache command first gets the packages' sources from where the manifest says, within the time; shape part is cached for a project that imports a few modules of Mathlib and one of CompPoly, a package without a published cache here, as real ones do, with stock's download asked for those alone (`lake exe cache get U/Basic.lean`): the build makes CompPoly's from source. Sampled: the build cgroup's anonymous memory (bench/cgroup-anon-peak.py: its peak and that peak's parts),
 # the process tree's total Pss (bench/memory-census/peak.py) and the wall time. With BENCH_TIMED=1, for a build whose time is what counts, Pss is not sampled: walking every
 # mapped page of the tree twice a second takes about 2% of a build's CPU time, on its cores; and after the build of
 # shape user (or slice) comes the wait after a small edit: a short theorem in the project's one module is replaced, three times, and the same
@@ -68,7 +68,7 @@ else
     user|cached|bare) imports='import Mathlib' ;;
     slice) imports=$(printf 'import Mathlib.%s\n' Algebra.Group.Basic Order.Basic Data.Nat.Basic Data.List.Basic Data.Finset.Basic \
       Order.Filter.Basic Tactic.Ring Data.Rat.Defs GroupTheory.Perm.Basic) ;;
-    part) imports=$(printf 'import Mathlib.%s\n' Analysis.Calculus.Deriv.Basic Data.Real.Basic Tactic.Linarith Tactic.Ring) ;;
+    part) imports=$(printf 'import %s\n' CompPoly.Fields.BabyBear Mathlib.{Analysis.Calculus.Deriv.Basic,Data.Real.Basic,Tactic.Linarith,Tactic.Ring}) ;;
   esac
   printf '%s\n\ndef hello := "world"\n' "$imports" > "$project/U/Basic.lean"
   cat > "$project/lakefile.toml" <<EOF
@@ -91,6 +91,12 @@ rev = "$mathlib"
 [[lean_lib]]
 name = "U"
 EOF
+  if [ "$shape" = part ]; then
+    # CompPoly where Clean has it, as a second package that the project requires.
+    comppoly_url=https://github.com/Verified-zkEVM/CompPoly.git comppoly=$(git -C "$shared/projects/Clean/.lake/packages/CompPoly" rev-parse HEAD)
+    fetch "$packages/CompPoly" "$shared/projects/Clean/.lake/packages/CompPoly" "$comppoly" "$comppoly_url"
+    printf '\n[[require]]\nname = "CompPoly"\ngit = "%s"\nrev = "%s"\n' "$comppoly_url" "$comppoly" >> "$project/lakefile.toml"
+  fi
   if [ -n "$timed" ] && [ "$shape" = user ]; then
     # CompPoly with the options of its own package: none.
     cp -r --no-preserve=mode "$shared/projects/CompPoly/CompPoly" "$shared/projects/CompPoly/CompPoly.lean" "$project/"
@@ -101,7 +107,7 @@ name = "CompPoly"
 leanOptions = { relaxedAutoImplicit = true, weak.linter.mathlibStandardSet = false, maxSynthPendingDepth = 1, pp.unicode.fun = false }
 EOF
   fi
-  python3 - "$project" "$mathlib" "$mathlib_url" <<'MANIFEST'
+  python3 - "$project" "$mathlib" "$mathlib_url" "${comppoly:-}" "${comppoly_url:-}" <<'MANIFEST'
 import json, sys
 from pathlib import Path
 project, rev, url = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -109,6 +115,8 @@ inner = json.loads((project / '.lake/packages/mathlib/lake-manifest.json').read_
 entry = {'url': url, 'type': 'git', 'subDir': None, 'scope': 'leanprover-community', 'rev': rev, 'name': 'mathlib',
          'manifestFile': 'lake-manifest.json', 'inputRev': rev, 'inherited': False, 'configFile': 'lakefile.lean'}
 packages = [entry] + [{**p, 'inherited': True} for p in inner['packages']]
+if sys.argv[4]:
+    packages.insert(0, {**entry, 'url': sys.argv[5], 'scope': '', 'rev': sys.argv[4], 'name': 'CompPoly', 'inputRev': sys.argv[4]})
 (project / 'lake-manifest.json').write_text(json.dumps(
     {'version': inner['version'], 'packagesDir': '.lake/packages', 'packages': packages, 'name': 'u', 'lakeDir': '.lake'},
     indent=1) + '\n')
