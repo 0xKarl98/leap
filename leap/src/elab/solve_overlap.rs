@@ -83,7 +83,8 @@ impl<C: Core> Elab<C> {
                 continue;
             }
             let t = self.m.fdecl(x).ty;
-            let Some((lhs, rhs)) = self.injection_any_candidate(t)? else { continue };
+            // `injectionAnyCandidate?`.
+            let Some((_, lhs, rhs)) = self.match_eq_heq(t)? else { continue };
             if self.m.is_def_eq(lhs, rhs)? {
                 continue;
             }
@@ -108,26 +109,6 @@ impl<C: Core> Elab<C> {
             }
         }
         Ok(InjectionAny::Failed)
-    }
-
-    /// Lean's `injectionAnyCandidate?`.
-    fn injection_any_candidate(&mut self, t: Expr) -> R<Option<(Expr, Expr)>> {
-        if let Some((_, l, r)) = self.match_eq(t)? {
-            return Ok(Some((l, r)));
-        }
-        if let Some((a, l, b, r)) = self.match_heq(t)?
-            && self.m.is_def_eq(a, b)?
-        {
-            return Ok(Some((l, r)));
-        }
-        Ok(None)
-    }
-
-    /// `(α, a, β, b)` of `HEq a b`.
-    pub(super) fn match_heq(&mut self, t: Expr) -> R<Option<(Expr, Expr, Expr, Expr)>> {
-        let t = self.m.whnf_r(t)?;
-        let (f, args) = self.m.st_ref().app_args(t);
-        Ok((self.m.st_ref().const_name(f) == Some(self.m.n("HEq")) && args.len() == 4).then(|| (args[0], args[1], args[2], args[3])))
     }
 
     /// Lean's `injection`: `injectionCore` on `h`, then the field equations introduced, each made an `Eq` where its sides have
@@ -162,12 +143,7 @@ impl<C: Core> Elab<C> {
             }
             self.goal_type(g);
             let t = self.m.fdecl(x).ty;
-            // `matchEqHEq?`.
-            let sides = match self.match_eq(t)? {
-                Some((_, l, r)) => Some((l, r)),
-                None => self.match_heq(t)?.map(|(_, l, _, r)| (l, r)),
-            };
-            let Some((l, r)) = sides else { continue };
+            let Some((_, l, r)) = self.match_eq_heq(t)? else { continue };
             let (l, r) = (self.m.whnf(l)?, self.m.whnf(r)?);
             let raw_nat = |e: E| matches!(e, E::Nat(_) | E::BigNat(_));
             if raw_nat(self.m.st_ref().get(l)) && raw_nat(self.m.st_ref().get(r)) {

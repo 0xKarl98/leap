@@ -964,7 +964,7 @@ impl<C: Core> Elab<C> {
         config.native |= native;
         if config.revert {
             let g = self.main_goal_pub(goals)?;
-            let g = self.mvar_cleanup(g)?;
+            let g = self.mvar_cleanup(g, true)?;
             let locals = self.m.ctx_fvars(self.m.mdecl(g).lctx);
             goals[0] = self.revert_clearing_aux(g, &locals, false)?.1;
         }

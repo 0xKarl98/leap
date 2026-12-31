@@ -43,7 +43,7 @@ impl<C: Core> Elab<C> {
             t = b;
             binders += 1;
         }
-        let g = self.cleanup_unused(g);
+        let g = self.mvar_cleanup(g, false)?;
         let (xs, g) = self.intro_n(g, binders - num_eqs, &[], false, false)?;
         let (eqs, g) = self.intro_n(g, num_eqs, &[], false, false)?;
         let mut s = State { g, xs, eqs: eqs.into(), eqs_new: Vec::new() };
@@ -133,34 +133,5 @@ impl<C: Core> Elab<C> {
             self.m.set_lctx(lctx);
         }
         closed
-    }
-
-    /// Lean's `MVarId.cleanup (indirectProps := false)`: the goal without the local declarations that its type doesn't
-    /// depend on.
-    fn cleanup_unused(&mut self, g: u32) -> u32 {
-        let target = self.goal_type(g);
-        let lctx = self.m.lctx();
-        let mut used = FxHashSet::default();
-        let mut todo = vec![target];
-        while let Some(e) = todo.pop() {
-            let mut found = FxHashSet::default();
-            self.collect_fvars(e, &mut found);
-            for x in found {
-                let x = self.m.local_fvar(lctx, x).unwrap_or(x);
-                if used.insert(x) {
-                    let d = self.m.fdecl(x);
-                    let (ty, val) = (d.ty, d.val);
-                    todo.push(self.m.instantiate_mvars(ty));
-                    if let Some(v) = val { todo.push(self.m.instantiate_mvars(v)); }
-                }
-            }
-        }
-        let unused: Vec<u32> = self.m.ctx_fvars(lctx).into_iter().filter(|x| !used.contains(x)).collect();
-        let kept = self.m.ctx_erase(lctx, &unused);
-        self.m.set_lctx(kept);
-        let ng = self.new_goal_of(g, target);
-        self.m.set_lctx(lctx);
-        self.m.assign(g, ng);
-        self.mvar_id(ng)
     }
 }
