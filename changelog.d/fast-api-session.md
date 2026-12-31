@@ -1,0 +1,1 @@
+- Multi-command API elaboration sessions (`Elab.IO.processCommands`, `repl`) now stay linear in time and bounded in memory by isolating per-call variable arenas, resetting variables between top-level commands when no metavariable context or open handle survives, avoiding quadratic record-layer and task-completion scans, and keeping active-scope extension caches enabled.

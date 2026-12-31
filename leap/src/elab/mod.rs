@@ -1132,11 +1132,21 @@ impl<C: Core> Elab<C> {
         Self::with_kinds(m, k)
     }
 
+    /// Monotonically unique generation for variable-arena / trail resets across `Elab` instances.
+    pub(crate) fn next_reset_generation() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn bump_reset_generation(&mut self) {
+        self.reset_generation = Self::next_reset_generation();
+    }
+
     /// An elaborator on `m` with the syntax kinds `k`, interned in `m`'s name table.
     pub fn with_kinds(m: C, k: Kinds) -> Self {
         let module_marks = ModuleMarks::default();
         Elab {
-            reset_generation: 0,
+            reset_generation: Self::next_reset_generation(),
             m,
             reference: Syntax::missing(),
             messages: Default::default(),
@@ -1672,7 +1682,7 @@ impl<C: Core> Elab<C> {
             lean_meta::reset_forwarded_indices(self);
         } else {
             self.m.reset();
-            self.reset_generation += 1;
+            self.bump_reset_generation();
             self.task_made.clear();
         }
         // A file's declaration elaborates with its scope's options.

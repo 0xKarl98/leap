@@ -391,6 +391,11 @@ impl Handles {
     /// commands while keeping closed local/lasting term handles intact.
     pub(crate) fn forget_variable_conversions(&mut self) {
         self.forget_bindings(CONV_MVAR | CONV_FVAR | CONV_FVAR_ALT);
+        self.alpha_shared.clear();
+        self.collect_unused();
+        self.expr_data_cache.clear();
+        crate::shared::clear_map(&mut self.level_data_cache);
+        crate::shared::clear_map(&mut self.name_hash_cache);
         crate::shared::clear_map(&mut self.fvar_name);
         crate::shared::clear_name_map(&mut self.fvar_of);
         crate::shared::clear_name_map(&mut self.fvar_alts);

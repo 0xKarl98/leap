@@ -208,14 +208,18 @@ impl Tasks {
         }
         if !active { notify_shared_completion(); }
     }
+    /// Whether any cooperative fiber other than the running one is suspended or runnable.
+    pub fn has_suspended_fibers(&self) -> bool {
+        !self.sched.runnable.is_empty()
+            || self.sched.fibers.iter().enumerate().any(|(i, f)| i != self.sched.current && i != 0 && f.is_some())
+    }
     /// Whether the scheduler still has queued, dependent, waiting, or suspended cooperative tasks.
     pub fn has_pending(&self) -> bool {
         self.ready.iter().any(|q| !q.is_empty())
             || !self.dependents.is_empty()
             || !self.event_completions.is_empty()
             || !self.waiters.is_empty()
-            || !self.sched.runnable.is_empty()
-            || self.sched.fibers.iter().enumerate().any(|(i, f)| i != self.sched.current && i != 0 && f.is_some())
+            || self.has_suspended_fibers()
     }
     /// Discard queued tasks and suspended fibers whose elaboration context is ending.
     pub fn end_declaration(&mut self) {

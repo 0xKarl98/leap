@@ -8069,6 +8069,29 @@ pub(super) fn reset_forwarded_indices<C: Core>(elab: &mut Elab<C>) {
     state::replace_projection_counters(&mut meta.rt, (0, 0));
 }
 
+impl<C: Core> MetaHost<C> {
+    /// Drop host caches that reference declaration-local terms or handles before ending a declaration or rewinding scratch terms.
+    pub(super) fn clear_term_caches(&mut self) {
+        self.exts.forget_tactics(&mut self.frozen_mctxs);
+        self.reducible_target_cache = None;
+        self.unfold_reducible_caches.clear();
+        self.alpha_share_scratch = None;
+        self.live_inst_cache = None;
+        self.direct_inst_cache.clear();
+        crate::shared::clear_map(&mut self.find_neg_cache);
+        self.info_projection = None;
+        self.info_history = Default::default();
+        self.smart_unfolding_cache = None;
+        self.option_diff_cache = None;
+        self.simp_reducible_cfg_cache = None;
+        self.simp_bases_cache = None;
+        crate::shared::clear_map(&mut self.simp_closest_cache);
+        self.simproc_bases_cache = None;
+        self.simp_state_caches = None;
+        crate::shared::clear_map(&mut self.grind_parents);
+    }
+}
+
 pub fn forget_terms<C: Core>() {
     if in_forwarded_command::<C>() {
         return;
@@ -8080,25 +8103,9 @@ pub fn forget_terms<C: Core>() {
             m.rt.host.exts.forget_terms();
         }
         m.rt.host.sync.end_declaration();
-        let host = &mut m.rt.host;
-        host.exts.forget_tactics(&mut host.frozen_mctxs);
-        m.rt.host.reducible_target_cache = None;
-        m.rt.host.unfold_reducible_caches.clear();
-        m.rt.host.alpha_share_scratch = None;
-        m.rt.host.live_inst_cache = None;
-        m.rt.host.direct_inst_cache.clear();
-        crate::shared::clear_map(&mut m.rt.host.find_neg_cache);
-        m.rt.host.info_projection = None;
-        m.rt.host.info_history = Default::default();
         m.rt.host.term_states.clear();
         m.rt.host.macro_stacks.clear();
-        m.rt.host.smart_unfolding_cache = None;
-        m.rt.host.option_diff_cache = None;
-        m.rt.host.simp_reducible_cfg_cache = None;
-        m.rt.host.simp_bases_cache = None;
-        crate::shared::clear_map(&mut m.rt.host.simp_closest_cache);
-        m.rt.host.simproc_bases_cache = None;
-        crate::shared::clear_map(&mut m.rt.host.grind_parents);
+        m.rt.host.clear_term_caches();
         // Retire declaration handles after all host tables above have released their references.
         m.rt.host.hs.end_declaration();
     }

@@ -1584,10 +1584,28 @@ pub(super) fn run_in_command_scope<C: Core>(
     if suspended.is_none()
         && rt.host.exts.realizations.active == 0
         && !rt.tasks.has_pending()
+        && rt.host.forward_depth == 0
+        && rt.host.lean_frames == 0
+        && !rt.host.command
+        && rt.host.realizing.is_empty()
+        && rt.host.term_states.roots() == 0
+        && rt.host.simp_runs.is_empty()
+        && rt.host.info_conv.is_none()
+        && rt.host.thrown_environment.is_none()
+        && rt.host.elab_ref().info.trees.is_empty()
+        && rt.host.elab_ref().info.frames.is_empty()
+        && rt.host.elab_ref().tactic_lctx.is_none()
         && rt.host.hs.has_no_local_handles()
         && rt.elab().m.has_no_live_variables()
+        && rt.host.sync.has_no_live_mctxs()
     {
+        super::super::messages::freeze(rt);
+        rt.host.sync.end_declaration();
+        rt.host.macro_stacks.clear();
+        rt.host.clear_term_caches();
+        rt.host.hs.end_declaration();
         rt.elab().m.rewind_scratch_terms();
+        rt.elab().bump_reset_generation();
     }
     if let Some(ctx) = suspended { *ctx.body.borrow_mut() = None; }
     result

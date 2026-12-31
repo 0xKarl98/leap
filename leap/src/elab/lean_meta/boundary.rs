@@ -3318,6 +3318,8 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
         && rt.host.thrown_environment.is_none()
         && rt.host.elab_ref().info.trees.is_empty()
         && rt.host.elab_ref().info.frames.is_empty()
+        && rt.host.elab_ref().tactic_lctx.is_none()
+        && !rt.tasks.has_suspended_fibers()
     {
         rt.host.direct_inst_cache.clear();
         rt.host.live_inst_cache = None;
@@ -3335,7 +3337,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
             rt.host.info_projection = None;
             rt.host.info_history = Default::default();
             rt.elab().m.reset_command_variables();
-            rt.elab().reset_generation += 1;
+            rt.elab().bump_reset_generation();
         }
     }
     Ok(out)

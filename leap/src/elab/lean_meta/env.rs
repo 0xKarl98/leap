@@ -4785,14 +4785,60 @@ impl RecordLayers {
     /// A layer visible from now on, which the selected epochs do not see.
     fn bind(&mut self, layer: BoundRecordLayer, epochs: &epochs::EpochTree) {
         let ep = layer.epoch;
+        let vis = layer.visible;
         let was_empty = self.bound.is_empty();
         self.bound.push(layer);
         self.selected.clear();
-        self.all_visible_through = if was_empty {
+        self.all_visible_through = if !vis {
+            None
+        } else if was_empty {
             Some(ep)
         } else {
             self.all_visible_through.filter(|&prev| epochs.sees(ep, prev)).map(|_| ep)
         };
+    }
+
+    fn select(&mut self, epochs: &epochs::EpochTree, seen: usize, scope: super::layers::Selection) -> Vec<(RecordLayer, usize, bool)> {
+        if self.bound.is_empty() { return Vec::new(); }
+        if let Some(tip) = self.all_visible_through && epochs.sees(seen, tip) {
+            return Vec::new();
+        }
+        let selected = |b: &BoundRecordLayer| match scope {
+            super::layers::Selection::After(epoch) => b.epoch > epoch,
+            super::layers::Selection::Caller(state) => b.caller.as_ref().is_some_and(|caller| caller.ref_handle().addr() == state),
+        };
+        let changed: Vec<_> = self.bound.iter().filter(|b| selected(b))
+            .filter_map(|b| {
+                let visible = epochs.sees(seen, b.epoch);
+                (visible != b.visible).then_some((b.layer, b.epoch, visible))
+            }).collect();
+        if !changed.is_empty() {
+            for b in self.bound.iter_mut().filter(|b| selected(b)) {
+                b.visible = epochs.sees(seen, b.epoch);
+            }
+            let all_vis = self.bound.iter().all(|b| b.visible && epochs.sees(seen, b.epoch));
+            self.all_visible_through = all_vis.then_some(seen);
+        } else if self.all_visible_through.is_none()
+            && self.bound.iter().all(|b| b.visible && epochs.sees(seen, b.epoch))
+        {
+            self.all_visible_through = Some(seen);
+        }
+        changed
+    }
+
+    fn reselect(&mut self, visibility: &[(RecordLayer, bool)]) -> Vec<(RecordLayer, usize, bool)> {
+        let mut changed = Vec::new();
+        for b in self.bound.iter_mut() {
+            let Some(&(_, visible)) = visibility.iter().find(|&&(layer, _)| layer == b.layer) else { continue };
+            if visible != b.visible {
+                b.visible = visible;
+                changed.push((b.layer, b.epoch, visible));
+            }
+        }
+        if !changed.is_empty() {
+            self.all_visible_through = None;
+        }
+        changed
     }
 }
 
@@ -4820,29 +4866,8 @@ pub(super) fn bind_record_layer<C: Core, S: EnvState>(rt: &mut Rt<H<C>>, layer: 
 
 /// Changes in which record layers the selected environment sees, with the epochs that own them.
 pub(super) fn select_record_layers<C: Core>(rt: &mut Rt<H<C>>, seen: usize, scope: super::layers::Selection) -> Vec<(RecordLayer, usize, bool)> {
-    if rt.host.exts.record_layers.bound.is_empty() { return Vec::new(); }
-
     let exts = &mut rt.host.exts;
-    if let Some(tip) = exts.record_layers.all_visible_through && exts.epochs.sees(seen, tip) {
-        return Vec::new();
-    }
-    let selected = |b: &BoundRecordLayer| match scope {
-        super::layers::Selection::After(epoch) => b.epoch > epoch,
-        super::layers::Selection::Caller(state) => b.caller.as_ref().is_some_and(|caller| caller.ref_handle().addr() == state),
-    };
-    let changed: Vec<_> = exts.record_layers.bound.iter().filter(|b| selected(b))
-        .filter_map(|b| {
-            let visible = exts.epochs.sees(seen, b.epoch);
-            (visible != b.visible).then_some((b.layer, b.epoch, visible))
-        }).collect();
-    if !changed.is_empty() {
-        for b in exts.record_layers.bound.iter_mut().filter(|b| selected(b)) {
-            b.visible = exts.epochs.sees(seen, b.epoch);
-        }
-        let all_vis = exts.record_layers.bound.iter().all(|b| b.visible && exts.epochs.sees(seen, b.epoch));
-        exts.record_layers.all_visible_through = all_vis.then_some(seen);
-    }
-    changed
+    exts.record_layers.select(&exts.epochs, seen, scope)
 }
 
 /// Which record layers the environment `env` sees; none for one that is not the engine's.
@@ -4859,18 +4884,7 @@ pub(super) fn record_layer_visibility<C: Core>(rt: &Rt<H<C>>) -> Vec<(RecordLaye
 
 /// Changes that make the record layers in `visibility` visible as it says, with the epochs that own them.
 pub(super) fn reselect_record_layers<C: Core>(rt: &mut Rt<H<C>>, visibility: &[(RecordLayer, bool)]) -> Vec<(RecordLayer, usize, bool)> {
-    let mut changed = Vec::new();
-    for b in rt.host.exts.record_layers.bound.iter_mut() {
-        let Some(&(_, visible)) = visibility.iter().find(|&&(layer, _)| layer == b.layer) else { continue };
-        if visible != b.visible {
-            b.visible = visible;
-            changed.push((b.layer, b.epoch, visible));
-        }
-    }
-    if !changed.is_empty() {
-        rt.host.exts.record_layers.all_visible_through = None;
-    }
-    changed
+    rt.host.exts.record_layers.reselect(visibility)
 }
 
 /// An extension's module state with how far it has taken up the module's records and scope changes: the revision of the
