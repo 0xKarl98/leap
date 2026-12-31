@@ -98,8 +98,8 @@ mod tests {
         );
         let install_sh = include_str!("../../install.sh");
         assert!(
-            install_sh.contains("$staged/commands.txt"),
-            "install.sh must read $staged/commands.txt"
+            install_sh.contains("$dir/commands.txt"),
+            "install.sh must read $dir/commands.txt"
         );
         let test_front = include_str!("../../release/test-front.sh");
         assert!(

@@ -273,11 +273,11 @@ for patch in $leans; do
 done
 replace "$tmp/leap" "$home/bin/leap"
 mkdir -p "$home/front/bin"
-if [ -f "$staged/commands.txt" ]; then
+if [ -f "$dir/commands.txt" ]; then
   while IFS= read -r command; do
     case $command in ''|'#'*) continue ;; esac
     ln -sfn ../../bin/leap "$home/front/bin/$command"
-  done < "$staged/commands.txt"
+  done < "$dir/commands.txt"
 else
   for command in leap lean lake; do
     ln -sfn ../../bin/leap "$home/front/bin/$command"
