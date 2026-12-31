@@ -336,15 +336,17 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// Lean's `evalMatch`: the term `match` of `mkAuxiliaryMatchTerm` (one alternative per pattern group; a `_`
-    /// right side a hole tagged `parent.match_i` when there are several alternatives, the parent tag otherwise; a
-    /// tactic block a fresh `?rhs`) through `refine no_implicit_lambda% …`, then `case rhs => tac` for each tactic
-    /// block in order.
+    /// Lean's `evalMatch`: `match … with alts` as `refine no_implicit_lambda% match … with …`, each alternative's
+    /// pattern group with a hole of its own, and a `case` that runs the alternative's tactics on it.
     pub(super) fn tac_match(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;
         let parent = self.m.mdecl(g).user_name;
+        let info = stx.synth_info();
+        let quoted = |s: Syntax| s.quoted_at(info);
+        let atom = |s: &str| Syntax::atom(s).quoted_at(info);
         let alts: Vec<Syntax> = stx.arg(5).arg(0).args().to_vec();
         let (hole_k, synth_k, alt_k) = (self.k.hole, self.k.synthetic_hole, self.k.match_alt);
+        let (case_arg, binder_ident) = (self.m.st().names.of("Lean.Parser.Tactic.caseArg"), self.m.st().names.of("Lean.binderIdent"));
         let mut new_alts = Vec::new();
         let mut cases = Vec::new();
         let mut next = 1;
@@ -361,42 +363,35 @@ impl<C: Core> Elab<C> {
                         parent
                     };
                     next += 1;
-                    Syntax::node(synth_k, vec![Syntax::atom("?"), Syntax::ident(tag)])
+                    // `mkIdentFrom`: the name is at the hole.
+                    let name = Syntax::ident(tag).quoted_at(rhs.synth_info());
+                    quoted(Syntax::node(synth_k, vec![atom("?"), name]))
                 } else {
-                    let name = self.macro_scoped("rhs");
-                    cases.push((name, [alt.arg(0), alt.arg(2)], rhs.clone()));
-                    Syntax::node(synth_k, vec![Syntax::atom("?"), Syntax::ident(name)])
+                    let name = quoted(Syntax::ident(self.macro_scoped("rhs")));
+                    // `case rhs => with_annotate_state $[| =>] skip; tac`, its `=>` the alternative's.
+                    let skip = quoted(Syntax::node(self.k.tactic_skip, vec![atom("skip")]));
+                    let tokens = Syntax::node(self.k.null, vec![alt.arg(0), alt.arg(2)]);
+                    let state = quoted(Syntax::node(self.k.tactic_with_annotate_state, vec![atom("with_annotate_state"), tokens, skip]));
+                    let body = quoted(self.ds_tactic_seq(vec![state, rhs.clone()]));
+                    let tag = quoted(Syntax::node(binder_ident, vec![name.clone()]));
+                    let arg = quoted(Syntax::node(case_arg, vec![tag, quoted(Syntax::node(self.k.null, vec![]))]));
+                    let args = quoted(Syntax::node(self.k.null, vec![arg]));
+                    cases.push(quoted(Syntax::node(self.k.tactic_case, vec![atom("case"), args, alt.arg(2), body])));
+                    quoted(Syntax::node(synth_k, vec![atom("?"), name]))
                 };
                 let mut args = alt.args().to_vec();
-                args[1] = Syntax::node(Name::ANON, vec![group.clone()]);
+                args[1] = Syntax::node(self.k.null, vec![group.clone()]);
                 args[3] = new_rhs;
                 new_alts.push(Syntax::node(alt_k, args));
             }
         }
         let mut args = stx.args().to_vec();
-        args[5] = Syntax::node(self.k.match_alts, vec![Syntax::node(Name::ANON, new_alts)]);
+        args[5] = Syntax::node(self.k.match_alts, vec![Syntax::node(self.k.null, new_alts)]);
         let term = Syntax::node(self.k.match_, args);
-        let term = Syntax::node(self.k.no_implicit_lambda, vec![Syntax::atom("no_implicit_lambda%"), term]);
-        let refine = Syntax::node(self.k.tactic_refine, vec![Syntax::atom("refine"), term]);
-        // The node of `refine` and the `case`s.
-        self.take_macro_scopes(1);
-        self.eval_tactic(&refine, goals)?;
-        let (case_arg, binder_ident) = (self.m.st().names.of("Lean.Parser.Tactic.caseArg"), self.m.st().names.of("Lean.binderIdent"));
-        let info = stx.synth_info();
-        for (name, tokens, tac) in cases {
-            // `case rhs => with_annotate_state $[| =>] skip; tac`, its body quoted under the tactic's syntax.
-            let arrow = tokens[1].clone();
-            let skip = Syntax::node(self.k.tactic_skip, vec![Syntax::atom("skip").quoted_at(info)]).quoted_at(info);
-            let state = Syntax::node(self.k.tactic_with_annotate_state, vec![
-                Syntax::atom("with_annotate_state").quoted_at(info), Syntax::node(self.k.null, tokens.to_vec()), skip]).quoted_at(info);
-            let tac = self.ds_tactic_seq(vec![state, tac]).quoted_at(info);
-            let arg = Syntax::node(case_arg, vec![Syntax::node(binder_ident, vec![Syntax::ident(name)]), Syntax::node(Name::ANON, vec![])]);
-            let case = Syntax::node(self.k.tactic_case, vec![Syntax::atom("case"), Syntax::node(Name::ANON, vec![arg]), arrow, tac]);
-            // The `case` itself.
-            self.take_macro_scopes(1);
-            self.tac_case(&case, goals, true)?;
-        }
-        Ok(())
+        let term = quoted(Syntax::node(self.k.no_implicit_lambda, vec![atom("no_implicit_lambda%"), term]));
+        let refine = quoted(Syntax::node(self.k.tactic_refine, vec![atom("refine"), term]));
+        let expanded = Syntax::node(self.k.null, std::iter::once(refine).chain(cases).collect::<Vec<_>>());
+        self.with_macro_expansion_info(stx, &expanded, |me| me.eval_tactic(&expanded, goals))
     }
 
     /// Lean's `repeat' tac` (`Meta.repeat'Core` with `evalTacticAtRaw`): `tac` on each goal under `observing?`,
