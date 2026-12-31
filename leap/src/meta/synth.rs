@@ -313,6 +313,14 @@ struct Search {
     rstack: Vec<(CNode, Rc<Answer>)>,
     table: FxHashMap<Expr, Entry>,
     table_classes: u64,
+    /// Whether goals may take the answers earlier searches kept.
+    reuse: bool,
+    /// Whether a kept answer was taken whose own subgoals are not in `table`. Lean has them there, and a goal with
+    /// unused arguments counts its answer's size once if the goal without them is in the table, twice if not
+    /// (`consume`): sizes are then upper bounds of Lean's.
+    left_out_goals: bool,
+    /// Whether an answer was refused for a size that is only an upper bound.
+    refused_by_bound: bool,
 }
 
 /// Placeholder free variables `_tc.i` in table keys.
@@ -1513,6 +1521,7 @@ impl Meta {
         if subtree_classes == 0 && touched.is_none_or(|ts| ts.is_empty()) {
             return;
         }
+        s.left_out_goals = true;
         while let Some(k) = cur {
             let Some(e) = s.table.get_mut(&k) else { break };
             let holds = e.subtree_classes & subtree_classes == subtree_classes && (e.touched_overflow || match touched {
@@ -1591,7 +1600,23 @@ impl Meta {
         }
     }
 
+    /// The search for `ty`. One that takes kept answers and refuses an answer for a size that may be smaller in Lean
+    /// is made again without them.
     fn tc_main(&mut self, ty: Expr) -> R<(Option<Cached>, RootSummary)> {
+        let saved = self.save();
+        if let Some(found) = self.tc_search(ty, true)? {
+            return Ok(found);
+        }
+        self.restore(saved);
+        let now = self.heartbeats();
+        self.hb.core_init = now;
+        self.hb.synth_init = Some(now);
+        self.tc_search(ty, false).map(|found| found.expect("sizes are exact without kept answers"))
+    }
+
+    /// One search for `ty`, taking kept answers if `reuse`; `None` once it refused an answer for a size that is only an
+    /// upper bound.
+    fn tc_search(&mut self, ty: Expr, reuse: bool) -> R<Option<(Option<Cached>, RootSummary)>> {
         let base_fvars = self.fvars.len();
         let start_searches = self.synth.searches;
         let mvar = self.new_mvar(ty, MKind::Natural);
@@ -1609,6 +1634,9 @@ impl Meta {
             rstack: Vec::new(),
             table: FxHashMap::default(),
             table_classes: 0,
+            reuse,
+            left_out_goals: false,
+            refused_by_bound: false,
         };
         let snap = Snap::default();
         self.new_subgoal(&mut s, snap, root_key, mvar, Waiter::Root)?;
@@ -1664,10 +1692,13 @@ impl Meta {
                     },
                     Some(_) => RootSummary::top_level_only(1),
                 };
-                return Ok((None, summary));
+                return Ok(Some((None, summary)));
+            }
+            if s.refused_by_bound {
+                return Ok(None);
             }
             if let Some(r) = s.result.take() {
-                return Ok((Some(r), s.result_summary));
+                return Ok(Some((Some(r), s.result_summary)));
             }
         }
     }
@@ -1688,7 +1719,8 @@ impl Meta {
         let has = self.st.ex.has_any_mvar(mt);
         let mut subgoal_cache_key: Option<SynthKey> = None;
         let mut subgoal_xkey: Option<super::xcache::XKey> = None;
-        if !matches!(w, Waiter::Root)
+        if s.reuse
+            && !matches!(w, Waiter::Root)
             && !has
             && self.opts.canon_instances
             && !self.opts.trace_meta.any_enabled()
@@ -2178,6 +2210,7 @@ impl Meta {
         let ty = self.mvar_ty(id);
         if cn.size as u64 >= self.opts.synth_max_size {
             s.hit_max_size = true;
+            s.refused_by_bound |= s.left_out_goals;
             Self::taint_ancestors(s, Some(cn.key));
             self.trace_leaf(Class::Answer, |me| {
                 crate::md!["❌️ ", me.instantiate_mvars(ty), MsgData::Line,
