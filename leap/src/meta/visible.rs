@@ -1430,9 +1430,13 @@ impl Meta {
         let is_prop = |ty: Expr| self.is_prop_cheap_in(m, loaded, visible, ty);
         let mut conflicts = Vec::new();
         let mut check_slots = |name: Name, is: &[u32]| {
+            // Most names repeated in the build have one module here, or none: nothing to compare, nor to decode.
+            let mut holders = is.iter().flat_map(|&i| modules.ranked_visible_holders(visible, rank, m, i as usize));
+            let Some(one) = holders.next() else { return };
+            if holders.all(|h| h == one) { return; }
             let mut copies: Vec<(u32, u32, &Const, bool, Expr, u32)> = Vec::new();
             for &i in is {
-                if !modules.has_ranked_visible_holder(visible, rank, m, i as usize) {
+                if modules.ranked_visible_holders(visible, rank, m, i as usize).next().is_none() {
                     continue;
                 }
                 for (holder, c, lossy, ty) in modules.seen_holders(visible, i as usize, self.env.at(&self.st, i as usize)) {

@@ -2847,25 +2847,17 @@ impl Modules {
         })
     }
 
-    /// Cheap pre-check whether constant slot `i` has any holder (owner or adopter) other than `current` that is
-    /// both ranked in `rank` and visible in `v`, without decoding the constant record.
-    pub(crate) fn has_ranked_visible_holder(&self, v: &ModuleSet, rank: &[u32], current: u32, i: usize) -> bool {
-        let holder_visible = |h: u32, form: Exported| {
-            if h == current || rank.get(h as usize).copied().unwrap_or(u32::MAX) == u32::MAX {
-                return false;
-            }
+    /// The modules but `current` that `rank` ranks and through which `v` sees constant `i`: its owner and any adopters.
+    pub(crate) fn ranked_visible_holders<'a>(&'a self, v: &'a ModuleSet, rank: &'a [u32], current: u32, i: usize) -> impl Iterator<Item = u32> + 'a {
+        let adopters = if self.has_adopted(i) { self.adopted.get(&(i as u32)) } else { None };
+        std::iter::once((self.of_const[i], self.form[i])).chain(adopters.into_iter().flatten().copied()).filter(move |&(h, form)| {
+            if h == current || rank.get(h as usize).copied().unwrap_or(u32::MAX) == u32::MAX { return false; }
             match v.access(h) {
                 0 => false,
                 3 => true,
                 _ => !self.is_module[h as usize] || form != Exported::Absent,
             }
-        };
-        if holder_visible(self.of_const[i], self.form[i]) {
-            return true;
-        }
-        self.has_adopted(i) && self.adopted.get(&(i as u32)).is_some_and(|adopters| {
-            adopters.iter().any(|&(a, f)| holder_visible(a, f))
-        })
+        }).map(|(h, _)| h)
     }
 
     /// Each module in `v` that exposes constant `i` (its owner and any adopters), with the view `v` sees through
