@@ -165,6 +165,10 @@ class AcceptedTest(unittest.TestCase):
         for other in (unknown('shownDef', 'privDef'), unknown('privDef', 'Priv.a'), unknown('privDef', 'privDef') + note('Priv.a'), 'privDef, getFunInfo, exported: 2'):
             self.assertNotEqual(self.rest('exported view', stock, other), ([], []), other)
         self.assertNotEqual(self.rest('exported view', 'shownDef, getFunInfo, exported: 1', unknown('shownDef', 'shownDef')), ([], []))
+        matcher = "hiddenMatch's value"
+        self.assertEqual(self.rest('exported view', f'{matcher}, getFunInfo, exported: 5', unknown(matcher, 'hiddenMatch.match_1') + note('hiddenMatch.match_1')), ([], []))
+        self.assertNotEqual(self.rest('exported view', f'{matcher}, getFunInfo, exported: 5', unknown(matcher, 'privDef')), ([], []))
+        self.assertNotEqual(self.rest('exported view', f'{matcher}, inferType, exported: Nat', unknown(matcher, 'hiddenMatch.match_1').replace('getFunInfo', 'inferType')), ([], []))
         # What stands beside it stays.
         self.assertEqual(self.rest('exported view', stock, f'{ours}\nhiddenDef, whnf: WRONG'), ([], ['hiddenDef, whnf: WRONG']))
         self.assertEqual(self.rest('exported view', f'{stock}\nhiddenDef, whnf: 2', ours), (['hiddenDef, whnf: 2'], []))
