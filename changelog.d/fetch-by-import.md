@@ -1,0 +1,1 @@
+- **`leap cache get` downloads only what a project imports.** NUMBERS A build or a file that imports more of Mathlib later downloads just those modules, so this first time needs the network.
