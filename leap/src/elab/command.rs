@@ -500,8 +500,8 @@ impl<C: Core> Elab<C> {
         // A command of the file sees no auxiliary declaration of an earlier command's overlay, as a declaration starts
         // without one (`Meta::reset`): those the module keeps are its constants, the others left with the Lean
         // environments that had them (`#eval`'s matchers). A command Lean code runs keeps its caller's, which the
-        // caller's messages may still show.
-        if !super::lean_meta::in_forwarded_command::<C>() {
+        // caller's messages may still show, and those of a suspended task's native calls stay with their terms.
+        if !super::lean_meta::keeps_terms::<C>() {
             self.m.truncate_aux(0);
         }
         // The section variables' locals are the declaration's (`runTermElabM`'s `sectionFVars`).

@@ -410,6 +410,8 @@ pub struct MetaHost<C: Core> {
     /// How many commands Lean code has the native elaborator running (`elabCommand`): their runs' messages are their
     /// Lean callers', whose errors do not fail the native command.
     forward_depth: usize,
+    /// How many suspended tasks have native calls running (`SuspendedCalls`).
+    suspended_calls: std::rc::Rc<std::cell::Cell<usize>>,
     applied_parser_effects: Vec<(crate::parse::state::Entry, crate::parse::module::Kind)>,
     /// The commands Lean code is running, nested (a Lean elaborator's `elabCommand` of a command another Lean
     /// elaborator runs): `applied_parser_effects` stays until the outermost one has taken up its environment.
@@ -524,8 +526,24 @@ struct FiberContext<C: Core> {
 struct TaskContext<C: Core> {
     generation: u64,
     world: Option<C::Snap>,
+    /// While it is suspended with native calls running.
+    in_native_calls: Option<SuspendedCalls>,
     elaboration: TaskElaboration<C>,
     calls: TaskCalls<C>,
+}
+
+/// Counts a suspended task with native calls running, which go on with the engine's terms (`keeps_terms`).
+struct SuspendedCalls(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl SuspendedCalls {
+    fn new(count: &std::rc::Rc<std::cell::Cell<usize>>) -> Self {
+        count.set(count.get() + 1);
+        SuspendedCalls(count.clone())
+    }
+}
+
+impl Drop for SuspendedCalls {
+    fn drop(&mut self) { self.0.set(self.0.get() - 1); }
 }
 
 /// The part of a task's context that a declaration's terms make up, which ends with the declaration.
@@ -617,6 +635,7 @@ impl<C: Core> TaskContext<C> {
         TaskContext {
             generation: el.reset_generation,
             world: None,
+            in_native_calls: None,
             elaboration,
             calls: TaskCalls {
                 tasks: Vec::new(),
@@ -658,7 +677,8 @@ impl<C: Core> TaskContext<C> {
         let generation = rt.elab().reset_generation;
         let mut next = match theirs {
             Some(c) if c.generation == generation => c,
-            // A task of an earlier declaration resumes with its native calls in none of its world: its terms are gone.
+            // A task of an earlier declaration resumes in none of its world: its terms are gone. It has no native calls running
+            // (`keeps_terms`).
             Some(mut c) => {
                 c.world = None;
                 c.elaboration = TaskElaboration::fork(rt);
@@ -669,6 +689,7 @@ impl<C: Core> TaskContext<C> {
             }
             None => Box::new(TaskContext::fork(rt)),
         };
+        next.in_native_calls = None;
         let target = next.world.take();
         let m = &mut rt.elab().m;
         let origin = m.origin();
@@ -690,6 +711,9 @@ impl<C: Core> TaskContext<C> {
         (!finished).then(|| {
             next.world = mine;
             next.generation = generation;
+            if next.calls.forward_depth > 0 || !next.calls.fresh_marks.is_empty() {
+                next.in_native_calls = Some(SuspendedCalls::new(&rt.host.suspended_calls));
+            }
             next
         })
     }
@@ -3171,6 +3195,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         has_tag_depth: 0,
         thrown_environment: None,
         forward_depth: 0,
+        suspended_calls: Default::default(),
         applied_parser_effects: Vec::new(),
         lean_commands: 0,
         forwarding_parser_entries: false,
@@ -8108,13 +8133,19 @@ pub fn in_forwarded_command<C: Core>() -> bool {
     Meta::<C>::enter_alone().is_some_and(|m| m.rt.host.forward_depth > 0)
 }
 
+/// Whether the engine's terms outlive the declaration that ends: in a command it elaborates for Lean code
+/// (`in_forwarded_command`), and while a suspended task has native calls running.
+pub fn keeps_terms<C: Core>() -> bool {
+    Meta::<C>::enter_alone().is_some_and(|m| m.rt.host.forward_depth > 0 || m.rt.host.suspended_calls.get() > 0)
+}
+
 pub(super) fn reset_forwarded_indices<C: Core>(elab: &mut Elab<C>) {
     let mut meta = Meta::enter(elab).expect("a forwarded command's meta layer");
     state::replace_projection_counters(&mut meta.rt, (0, 0));
 }
 
 pub fn forget_terms<C: Core>() {
-    if in_forwarded_command::<C>() {
+    if keeps_terms::<C>() {
         return;
     }
     if let Some(mut m) = Meta::<C>::enter_alone() {

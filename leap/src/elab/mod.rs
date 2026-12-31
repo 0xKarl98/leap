@@ -1650,13 +1650,14 @@ impl<C: Core> Elab<C> {
         let large_scratch = self.in_file && (self.m.st_ref().ex.local_len() >= 1 << 18 || self.m.has_large_scratch());
         // The info trees recorded so far outlive the declaration's terms as Lean's.
         self.freeze_info_trees();
-        let forwarded = lean_meta::in_forwarded_command::<C>();
-        if !forwarded { self.freeze_diagnostics(); }
+        let kept = lean_meta::keeps_terms::<C>();
+        if !kept { self.freeze_diagnostics(); }
         for entry in self.take_aux_registrations().into_iter().rev() {
             self.undo_aux(entry.restore);
         }
-        // A command Lean code has the engine elaborate keeps the engine's terms: the Lean code holds some.
-        if forwarded {
+        // A command Lean code has the engine elaborate keeps the engine's terms: the Lean code holds some. So does a
+        // suspended task that is in a native call.
+        if kept {
             self.m.reset_settings();
             lean_meta::reset_forwarded_indices(self);
         } else {
@@ -1711,9 +1712,9 @@ impl<C: Core> Elab<C> {
         // Sweep after the command's projections and info trees have both been dropped.
         // Sweeping while either still holds them advances the geometric scan interval
         // past the point where these chunks become free.
-        let released_objects = self.in_file && self.info_readers == 0 && !forwarded
+        let released_objects = self.in_file && self.info_readers == 0 && !kept
             && lean_rt::obj::release_unused_small_objects() != 0;
-        if self.in_file && !forwarded {
+        if self.in_file && !kept {
             self.m.st().ex.release_unused_pages();
         }
         if large_scratch || released_objects {
