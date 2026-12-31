@@ -54,9 +54,32 @@ define three 3
 instance : Coe NumLit (TSyntax `annot) where
   coe n := Unhygienic.run `(annot| note $n)
 macro "marked " n:num : tactic => `(tactic| showAnnot $n)
+/-- A coercion that builds its node with the constructor. -/
+instance : Coe StrLit (TSyntax `annot) where
+  coe s := ⟨Syntax.node .none `annotNote_ #[mkAtom "note", s.raw]⟩
+macro "marked₁ " s:str : tactic => `(tactic| showAnnot $s)
+/-- One that takes a part. -/
+instance : Coe (TSyntax `scientific) (TSyntax `annot) where
+  coe n := ⟨n.raw.getArg 0⟩
+macro "marked₂ " n:scientific : tactic => `(tactic| showAnnot $n)
+/-- Alternatives, with a coercion in some. -/
+syntax "marked₃ " (num <|> str <|> ident) : tactic
+macro_rules
+  | `(tactic| marked₃ $n:num) => `(tactic| showAnnot $n)
+  | `(tactic| marked₃ $x:ident) => `(tactic| showTerm $x)
+  | `(tactic| marked₃ $s:str) => `(tactic| showTerm $s)
+/-- Quotations of a variable alone. -/
+macro "same " t:term:max : term => `($t)
+macro "annotOf " n:num : annot => `(annot| note $n)
 example : True := by
   marked 5
-  trivial
+  marked₁ "five"
+  marked₂ 5.5
+  marked₃ 5
+  marked₃ x
+  marked₃ "five"
+  showTerm (same 3)
+  exact same trivial
 
 /-! An expansion that uses the node's kind: iris-lean's `ihave`. -/
 def name? : TSyntax `ipat → MacroM Ident

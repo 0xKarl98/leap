@@ -381,11 +381,8 @@ pub fn elab_def<H: Host>(h: &mut H, name: Name, ty: &str, value: &Syntax, attrs:
 
 /// The macro of kind `k`, elaborated to `value`, whose alternatives are `alts` (a pattern and its quotation's content),
 /// for native expansion (`native_macro`) when each alternative is covered, its quotation's variables are its pattern's
-/// and `value` keeps the syntax bound to them.
+/// and `value` returns the quotations as they are written.
 pub fn native<H: Host>(h: &mut H, kind: Kind, k: Name, decl: Name, value: Expr, alts: &[(Pat, Stx)], out: &mut Out) {
-    if !super::native_macro::substitutes_unchanged(h.st(), value) {
-        return;
-    }
     let built = (|| {
         let mut q = Q::new(&mut *h);
         let mut native = Vec::new();
@@ -399,7 +396,9 @@ pub fn native<H: Host>(h: &mut H, kind: Kind, k: Name, decl: Name, value: Expr, 
         }
         Ok(native)
     })();
-    if let Ok(alts) = built {
+    if let Ok(alts) = built
+        && super::native_macro::returns_templates(h.st(), value, &alts.iter().map(|(_, t)| t).collect::<Vec<_>>())
+    {
         out.native_macros.push((kind, super::native_macro::NativeMacro { kind: k, decl, alts }));
     }
 }
