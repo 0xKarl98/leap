@@ -546,9 +546,6 @@ impl<C: Core> Elab<C> {
         if k == kk.tactic_ext {
             return self.tac_ext(stx, goals);
         }
-        if k == kk.tactic_if || k == kk.tactic_dep_if {
-            return self.tac_if(stx, k == kk.tactic_dep_if, goals);
-        }
         if k == kk.tactic_calc {
             return self.eval_calc_stx(stx, None, goals);
         }
@@ -670,16 +667,6 @@ impl<C: Core> Elab<C> {
                 }
             }
             return Ok(());
-        }
-        if k == kk.tactic_exists {
-            // `exists xs,*` is `(refine ⟨xs,*, ?_⟩; try trivial)`.
-            self.take_macro_scopes(PAREN_SCOPES + 1);
-            let mut items = stx.arg(1).args().to_vec();
-            items.push(Syntax::atom(","));
-            items.push(Syntax::node(self.k.synthetic_hole, vec![Syntax::atom("?"), self.hole_stx()]));
-            let t = Syntax::node(self.k.anonymous_ctor, vec![Syntax::atom("⟨"), Syntax::node(self.k.null, items), Syntax::atom("⟩")]);
-            self.tac_refine(&t, goals)?;
-            return self.quoted_try(goals, |me, gs| me.tac_trivial(gs));
         }
         if k == kk.tactic_generalize {
             return self.tac_generalize(stx, goals);
@@ -835,9 +822,6 @@ impl<C: Core> Elab<C> {
         if k == kk.tactic_clear {
             return self.tac_clear(stx, goals);
         }
-        if k == kk.tactic_exfalso {
-            return self.tac_exfalso(goals);
-        }
         if k == kk.tactic_change {
             return self.tac_change(&stx.arg(1), &stx.arg(2), goals);
         }
@@ -852,12 +836,6 @@ impl<C: Core> Elab<C> {
         }
         if k == kk.tactic_split {
             return self.tac_split(stx, goals);
-        }
-        if k == kk.tactic_funext {
-            return self.tac_funext(&stx.arg(1), goals);
-        }
-        if k == kk.tactic_by_cases {
-            return self.tac_by_cases(stx, goals);
         }
         if k == kk.tactic_left || k == kk.tactic_right {
             return self.tac_left_right(k == kk.tactic_right, goals);
@@ -964,26 +942,14 @@ impl<C: Core> Elab<C> {
         if k == kk.tactic_paren {
             return self.eval_tactic(&stx.arg(1), goals);
         }
-        if k == kk.tactic_next || k == kk.tactic_focus {
-            let seq = if k == kk.tactic_next { stx.arg(3) } else { stx.arg(1) };
-            if k == kk.tactic_focus {
-                // Lean's `evalFocus`: the focus shown on `focus`.
-                self.focus_token_info(&stx.arg(0), k, goals)?;
-                let g = self.main_goal(goals)?;
-                let mut inner = vec![g];
-                self.eval_tactic(&seq, &mut inner)?;
-                goals.splice(0..1, inner);
-                return Ok(());
-            }
-            // `next xs => tac` is `case _ xs => tac`: the last inaccessible hypotheses named `xs`.
-            self.take_macro_scopes(1);
-            if stx.arg(1).nargs() > 0 {
-                self.tac_rename_i(stx, goals)?;
-            }
-            let goal = self.main_goal(goals)?;
-            self.m.set_mvar_user_name(goal, Name::ANON);
-            let r = Syntax::node(self.k.null, vec![stx.arg(2), seq.clone()]);
-            return self.with_ref(&r, |me| me.tac_focus(&seq, goals));
+        if k == kk.tactic_focus {
+            // Lean's `evalFocus`: the focus shown on `focus`.
+            self.focus_token_info(&stx.arg(0), k, goals)?;
+            let g = self.main_goal(goals)?;
+            let mut inner = vec![g];
+            self.eval_tactic(&stx.arg(1), &mut inner)?;
+            goals.splice(0..1, inner);
+            return Ok(());
         }
         if k == kk.tactic_done {
             return self.tactic_done(goals);

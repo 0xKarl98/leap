@@ -1,5 +1,5 @@
 //! Tactics over hypotheses and the target (Lean's `BuiltinTactic.lean`, `Change.lean` and the
-//! `by_cases`, `exfalso`, `left`/`right` and `funext` macros).
+//! `left`/`right` tactics).
 use crate::meta::kabstract::Occurrences;
 use super::Elab;
 use super::goal::FVarSubst;
@@ -647,22 +647,6 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// `exfalso`: `refine @False.elim _ ?_`.
-    pub(super) fn tac_exfalso(&mut self, goals: &mut Goals) -> R<()> {
-        // `refine False.elim ?_`, whose term and hole take a scope each.
-        self.take_macro_scopes(3);
-        let g = self.main_goal_pub(goals)?;
-        let t = self.goal_type(g);
-        let u = self.m.get_level(t)?;
-        let f = self.m.n("False");
-        let fe = self.m.st().cnst(f, &[]);
-        let ng = self.m.new_mvar(fe, MKind::SyntheticOpaque);
-        let v = self.mk_const_app("False.elim", &[u], &[t, ng]);
-        self.m.assign(g, v);
-        goals[0] = self.mvar_id(ng);
-        Ok(())
-    }
-
     /// `change t (at h)?`: the target (or `h`'s type) replaced by a definitionally
     /// equal `t`, whose holes it fills.
     pub(super) fn tac_change(&mut self, t_stx: &Syntax, loc: &Syntax, goals: &mut Goals) -> R<()> {
@@ -754,31 +738,6 @@ impl<C: Core> Elab<C> {
         Ok(self.m.instantiate_mvars(t))
     }
 
-    /// `by_cases h : p`: `open Classical in refine if h : p then ?pos else ?neg` (`classical_cases`).
-    pub(super) fn tac_by_cases(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
-        let g = self.main_goal_pub(goals)?;
-        let h = match stx.arg(1).nargs() {
-            0 => {
-                // `by_cases h : e`, with the macro's `h`.
-                let h = self.m.n("h");
-                let h = self.add_scope(h, self.command_scope);
-                self.command_scope = self.fresh_macro_scope();
-                Syntax::ident(h)
-            }
-            _ => {
-                let b = stx.arg(1).arg(0);
-                if b.ident_name().is_some() { b } else { b.arg(0) }
-            }
-        };
-        // The macro's `?pos` and `?neg`, hygienic: each expansion's holes are its own.
-        let scope = self.command_scope;
-        let pos = self.scoped_hole("pos", scope);
-        let neg = self.scoped_hole("neg", scope);
-        let new = self.classical_cases(g, &stx.arg(2), h, pos, neg)?;
-        goals.splice(0..1, new);
-        Ok(())
-    }
-
     /// Lean's `changeLocalDecl`: hypothesis `h` reverted with the locals depending on it and introduced again with the
     /// definitionally equal type `t`, after the others.
     pub(super) fn change_local_decl(&mut self, g: u32, h: u32, t: Expr) -> R<u32> {
@@ -854,81 +813,6 @@ impl<C: Core> Elab<C> {
             self.mvar_id(next)
         };
         Ok((subst, next))
-    }
-
-    /// `if (h :)? c then pos else neg` (Lean's `expandIfThenElse`): `open Classical in refine if h : c
-    /// then ?pos else ?neg; case pos => pos; case neg => neg`, a hole branch left as a goal.
-    pub(super) fn tac_if(&mut self, stx: &Syntax, dep: bool, goals: &mut Goals) -> R<()> {
-        let g = self.main_goal_pub(goals)?;
-        let a = if dep { 3 } else { 1 };
-        let h = match dep.then(|| stx.arg(1).arg(0)).filter(|b| b.ident_name().is_some()) {
-            Some(b) => b,
-            None => {
-                let h = self.m.n("h");
-                Syntax::ident(self.add_scope(h, self.command_scope))
-            }
-        };
-        // Lean's `expandIfThenElse`: a branch that is a synthetic hole stays one, `_` becomes `?pos` (`?neg`), and a
-        // tactic block becomes a fresh hole that `case` then solves with it.
-        let mut cases = Vec::new();
-        let mut holes = Vec::new();
-        let scope = self.command_scope;
-        for (token, branch, tag) in [(stx.arg(a + 1), stx.arg(a + 2), "pos"), (stx.arg(a + 3), stx.arg(a + 4), "neg")] {
-            if branch.kind() == self.k.synthetic_hole {
-                holes.push(branch);
-            } else if branch.kind() == self.k.hole {
-                holes.push(self.scoped_hole(tag, scope));
-            } else {
-                let fresh = self.fresh_macro_scope();
-                let hole = self.scoped_hole(tag, fresh);
-                cases.push((hole.arg(1).ident_name().expect("a hole's name"), token, branch));
-                holes.push(hole);
-            }
-        }
-        let neg = holes.pop().unwrap();
-        let pos = holes.pop().unwrap();
-        // `((open Classical in refine …); case pos => …; case neg => …)`.
-        self.take_macro_scopes(2 * PAREN_SCOPES);
-        let mut new = self.classical_cases(g, &stx.arg(a), h, pos, neg)?;
-        for (tag, token, branch) in cases {
-            let Some(i) = new.iter().position(|&x| self.m.mdecl(x).user_name == tag) else {
-                return err("Case tag not found");
-            };
-            // `case tag => with_annotate_state token skip; (branch)`, the `=>` at `then` or `else`.
-            self.take_macro_scopes(1 + SEQUENCE_SCOPES + 3);
-            let g = new.remove(i);
-            self.m.set_mvar_user_name(g, Name::ANON);
-            let mut gs: Goals = vec![g];
-            let r = Syntax::node(self.k.null, vec![token, branch.clone()]);
-            self.with_ref(&r, |me| me.close_using_or_admit(&mut gs, |me, gs| me.eval_tactic(&branch, gs)))?;
-        }
-        goals.splice(0..1, new);
-        Ok(())
-    }
-
-    /// `?tag` with the macro scope `scope`, as a quotation in a macro expansion makes it.
-    fn scoped_hole(&mut self, tag: &str, scope: u64) -> Syntax {
-        let base = self.m.n(tag);
-        let name = self.add_scope(base, scope);
-        self.stx("(Lean.Parser.Term.syntheticHole \"?\" $x)", &[("x", One(Syntax::ident(name)))])
-    }
-
-    /// `open Classical in refine if h : c then pos else neg`, as `by_cases` (at `?pos` and `?neg`) and the tactic `if`
-    /// expand: the goals `refine` leaves.
-    fn classical_cases(&mut self, g: u32, c: &Syntax, h: Syntax, pos: Syntax, neg: Syntax) -> R<Goals> {
-        // The macros' `Classical`, as their quotation makes it: hygienic and preresolved to the root namespace, so a
-        // namespace `Classical` inside the current one does not take its place.
-        let n = self.m.n("Classical");
-        let scoped = self.add_scope(n, self.command_scope);
-        self.take_macro_scopes(1 + SEQUENCE_SCOPES + 1);
-        let id = Syntax::of_node(crate::syntax::Node::Ident(scoped, crate::syntax::IdentMeta::from_pre(vec![crate::syntax::Pre::Namespace(n)])));
-        let classical = Syntax::node(self.k.open_simple, vec![Syntax::node(self.k.null, vec![id])]);
-        let term = self.ds_dep_if(h, c.clone(), pos, neg);
-        self.with_open(&classical, |me| {
-            let mut new = vec![g];
-            me.tac_refine(&term, &mut new)?;
-            Ok(new)
-        })
     }
 
     /// Lean's `MVarId.byCasesDec` at the `dite` universe `u`.
@@ -1586,35 +1470,6 @@ impl<C: Core> Elab<C> {
         let f = self.m.st_ref().app_fn(t);
         let Some(c) = self.m.st_ref().const_name(f) else { return Ok(false) };
         Ok(matches!(self.m.const_kind(c), Some(crate::env::Kind::Induct { ctors, nindices, .. }) if ctors.is_empty() || *nindices > 0))
-    }
-
-    /// `funext x y …`: `apply funext; intro x` per term; without terms, `repeat (apply funext; intro)`.
-    pub(super) fn tac_funext(&mut self, names: &Syntax, goals: &mut Goals) -> R<()> {
-        let funext = self.m.n("funext");
-        if names.nargs() == 0 {
-            // `repeat (apply funext; intro)`.
-            self.take_macro_scopes(1);
-            while self
-                .backtracking(goals, |me, goals| {
-                    me.take_macro_scopes(SEQUENCE_SCOPES + PAREN_SCOPES + 1);
-                    me.apply_const_pub(funext, goals)?;
-                    me.take_macro_scopes(1);
-                    let g = me.main_goal_pub(goals)?;
-                    goals[0] = me.intro1(g, None)?;
-                    Ok(())
-                })?
-                .is_ok()
-            {}
-            return Ok(());
-        }
-        // `apply funext; intro $x:term` for each, a pattern matched as `intro` matches it, the rest as `funext $xs*`.
-        for (i, x) in names.args().iter().enumerate() {
-            self.take_macro_scopes(if i == 0 { 2 } else { 3 });
-            self.apply_const_pub(funext, goals)?;
-            let intro = self.ds_tac_intro(x.clone());
-            self.eval_tactic(&intro, goals)?;
-        }
-        Ok(())
     }
 
     /// `left`/`right` (`MVarId.nthConstructor`): the first/second constructor of the two-constructor inductive type
