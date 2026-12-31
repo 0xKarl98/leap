@@ -77,3 +77,52 @@ theorem all (f : Nat → Nat → Nat) (p : (Nat → Nat) → Prop) (w : Nat) (q 
   have q₂ : p g₂ := q g₂
   simp_all_lets
   exact ⟨id, trivial⟩
+
+/-- The caller's set applies where the call's own is empty, and its own where the caller has `zetaDelta` off. -/
+elab "check_z " n:ident : tactic => withMainContext do
+  let e ← getMainTarget
+  let set := ({} : FVarIdSet).insert (← getFVarId n)
+  let c ← Simp.mkContext { failIfUnchanged := false } #[← getSimpTheorems] (← getSimpCongrTheorems)
+  let (r, _) ← Meta.simp e c
+  logInfo m!"first {r.expr}"
+  let (r, _) ← withZetaDeltaSet set <| Meta.simp e c
+  logInfo m!"second {r.expr}"
+  let (r, _) ← Meta.simp e c
+  logInfo m!"third {r.expr}"
+  let c ← Simp.mkContext { failIfUnchanged := false, arith := true } #[{}] (← getSimpCongrTheorems)
+  withConfig (fun cfg => {cfg with zetaDelta := false}) do
+    let (a, _) ← Meta.simp e (c.setZetaDeltaSet set {})
+    logInfo m!"arith {a.expr}"
+    let (a, _) ← withZetaDeltaSet set <| Meta.simp e c
+    logInfo m!"arith in the caller's {a.expr}"
+    let (a, _) ← Meta.simp e c
+    logInfo m!"arith without {a.expr}"
+/-- info: first P (f N - f w)
+---
+info: second P 0
+---
+info: third P (f N - f w)
+---
+info: arith P (f N - f w)
+---
+info: arith in the caller's P (f N - f w)
+---
+info: arith without P (f N - f w)
+---
+info: first P (f N + f w)
+---
+info: second P (f N + f w)
+---
+info: third P (f N + f w)
+---
+info: arith P (2 * f N)
+---
+info: arith in the caller's P (2 * f N)
+---
+info: arith without P (f w + f N) -/
+#guard_msgs in
+theorem callers (w : Nat) (f : Nat → Nat) (P : Nat → Prop) (h : ∀ n, P n) : True := by
+  let N := w
+  have : P (f N - f w) := by check_z N; apply h
+  have : P (f N + f w) := by check_z N; apply h
+  trivial
