@@ -58,11 +58,6 @@ fn nat_op_val(x: Ref<Nat>, y: Ref<Nat>, fast: fn(u64, u64) -> Option<u64>, slow:
     }
     Obj::<Nat>::of_big(slow(x.big(), y.big()))
 }
-/// A binary `Nat` operation: `fast` on two small values when it does not overflow, else `slow` on big ones.
-#[inline(always)]
-fn nat_op(x: Ref<Nat>, y: Ref<Nat>, fast: fn(u64, u64) -> Option<u64>, slow: fn(BigInt, BigInt) -> BigInt) -> R<Obj<Nat>> {
-    Ok(nat_op_val(x, y, fast, slow))
-}
 /// `(x y : @& Nat)`: defines both the shared `$val` helper and the interpreter primitive `$name`.
 macro_rules! nat2 {
     ($name:ident, $val:ident, $fast:expr, $slow:expr) => {

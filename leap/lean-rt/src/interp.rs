@@ -9024,7 +9024,7 @@ mod tests {
 ///
 /// # Safety
 /// `rt` must point to the active `Rt<H>`, and any raw pointers inside `req` must satisfy the C ABI contract.
-unsafe fn dispatch_from_c<H: Host>(rt: *mut (), req: crate::capi::HostReq<'_>) -> R<u64> {
+pub(crate) unsafe fn dispatch_from_c<H: Host>(rt: *mut (), req: crate::capi::HostReq<'_>) -> R<u64> {
     // SAFETY: caller guarantees `rt` points to the active `Rt<H>` and `req` pointers are valid per C ABI.
     unsafe {
         let rt = &mut *(rt as *mut Rt<H>);
