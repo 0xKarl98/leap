@@ -15,6 +15,32 @@ elab "simp_with " h:ident " unfolding " ls:ident* " seeing " zs:ident* : tactic 
     let used ← stats.usedTheorems.toArray.filterMapM fun o => match o with | .fvar x => return some (← x.getUserName) | _ => return none
     logInfo m!"used {used}, now {← (g?.mapM fun g => g.getType)}"
     replaceMainGoal g?.toList
+/-- info: used [], now p fun x => f (x + (w + 1))
+---
+info: used [h, N], now p g
+---
+info: used [h, N], now p g
+---
+info: used [], now p fun x => f (x + (w + 1))
+---
+info: used [N], now p fun x => f (x + (w + 1))
+---
+info: used [h, N], now p g
+---
+info: used [h], now p g
+---
+error: unsolved goals
+f g : Nat → Nat
+p : (Nat → Nat) → Prop
+w : Nat
+hg : p g
+N : Nat := w + 1
+h : (fun x => f (x + N)) = g
+this✝⁶ this✝⁵ this✝⁴ this✝³ : p fun x => f (x + (w + 1))
+this✝² this✝¹ this✝ : p fun x => f (x + N)
+this : p fun x => f (x + (w + 1))
+⊢ p fun x => f (x + (w + 1)) -/
+#guard_msgs in
 theorem lists (f : Nat → Nat) (g : Nat → Nat) (p : (Nat → Nat) → Prop) (w : Nat) (hg : p g) : True := by
   let N := w + 1
   have h : (fun x => f (x + N)) = g := by sorry
@@ -38,6 +64,15 @@ elab "simp_all_lets" : tactic => do
       if d.isLet then thms := thms.addLetDeclToUnfold d.fvarId
     let (g?, _) ← simpAll g (← Simp.mkContext { maxDischargeDepth := 2 } #[thms] (← getSimpCongrTheorems))
     replaceMainGoal g?.toList
+/-- error: Application type mismatch: The argument
+  q id
+has type
+  p id
+but is expected to have type
+  True
+in the application
+  Exists.intro id (q id) -/
+#guard_msgs in
 /-- The hypotheses `x = v` of the definitions become `v = v`, permutations to `simp`. -/
 theorem all (f : Nat → Nat → Nat) (p : (Nat → Nat) → Prop) (w : Nat) (q : ∀ g, p g) : ∃ g, p g := by
   let N := w + 1
@@ -50,4 +85,4 @@ theorem all (f : Nat → Nat → Nat) (p : (Nat → Nat) → Prop) (w : Nat) (q 
   have h₂ : g₂ = fun x => f (g₁ (g₁ x + N)) (g₁ (N + g₁ x)) := rfl
   have q₂ : p g₂ := q g₂
   simp_all_lets
-  exact ⟨_, q _⟩
+  exact ⟨id, q id⟩
