@@ -133,6 +133,12 @@ fn show_coerces_its_body() {
     check_project(&[("CompPoly", include_str!("../fixtures/show_coerced_body.lean"))]);
 }
 
+/// `subst`, `injection`, `contradiction` and the others see the equation that a hypothesis' type unfolds to.
+#[test]
+fn tactics_see_equations_behind_definitions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/hidden_equations.lean"))]);
+}
+
 /// `h ▸ e` takes the equation type's level from its constant's type instantiated with the universe metavariables
 /// the application wrote, which instantiate afterwards without simplification.
 #[test]
@@ -980,8 +986,8 @@ fn nested_stuck_matches_stay_within_the_heartbeats() {
     check_project(&[("CompPoly", include_str!("../fixtures/nested_stuck_matches.lean"))]);
 }
 
-/// `subst`, `injection`, `contradiction` and the others see the equation that a hypothesis' type unfolds to.
+/// An error thrown in `open … in` names constants as the place that reports it does.
 #[test]
-fn tactics_see_equations_behind_definitions() {
-    check_project(&[("CompPoly", include_str!("../fixtures/hidden_equations.lean"))]);
+fn errors_after_open_in_name_constants_as_outside_of_it() {
+    check_project(&[("Aeneas", include_str!("../fixtures/names_after_open_in.lean"))]);
 }
