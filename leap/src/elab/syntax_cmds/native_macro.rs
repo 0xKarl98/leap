@@ -125,7 +125,7 @@ impl Known {
             nodes: std::array::from_fn(|i| n(&format!("Lean.Syntax.node{}", i + 1))), arrays: std::array::from_fn(|i| n(&format!("Array.mkArray{i}"))),
             list_to_array: n("List.toArray"), cons: n("List.cons"), nil: n("List.nil"),
             ite: n("ite"), bind: n("Bind.bind"), map: n("Functor.map"), pure: n("Pure.pure"), throw: n("MonadExcept.throw"),
-            context: [n("Lean.MonadRef.mkInfoFromRefPos"), n("Lean.getCurrMacroScope"), n("Lean.MonadQuotation.getContext")],
+            context: [n("Lean.MonadRef.mkInfoFromRefPos"), n("Lean.MonadQuotation.getCurrMacroScope"), n("Lean.MonadQuotation.getContext")],
         }
     }
 }

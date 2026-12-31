@@ -35,6 +35,30 @@ macro "term₂ " x:num : tactic => `(tactic| showTerm $x + $x)
 local macro "term₃ " x:str : tactic => `(tactic| (showTerm $x; showPat %a))
 macro "define " x:ident v:term:max : command => `(def $x := $v)
 macro "both " x:ident : tactic => `(tactic| (showPat %$x; showTerm $x))
+/-- info: («ipat%_» '%' (Lean.Parser.Tactic.rcasesPat.one h))
+---
+info: («ipat%_» '%' (Lean.Parser.Tactic.rcasesPat.one h))
+---
+info: («ipat%_» '%' (Lean.Parser.Tactic.rcasesPat.one h))
+---
+info: (Lean.Parser.Tactic.rintroPat.one (Lean.Parser.Tactic.rcasesPat.tuple '⟨' (null (Lean.Parser.Tactic.rcasesPatLo (Lean.Parser.Tactic.rcasesPatMed (null (Lean.Parser.Tactic.rcasesPat.one a))) (null)) ',' (Lean.Parser.Tactic.rcasesPatLo (Lean.Parser.Tactic.rcasesPatMed (null (Lean.Parser.Tactic.rcasesPat.one b))) (null))) '⟩'))
+---
+info: h
+---
+info: (Lean.Parser.Term.paren (Lean.Parser.Term.hygienicLParen '(' (hygieneInfo [anonymous])) h ')')
+---
+info: h
+---
+info: («term_+_» (num '3') '+' (num '3'))
+---
+info: (str '"s"')
+---
+info: («ipat%_» '%' (Lean.Parser.Tactic.rcasesPat.one a))
+---
+info: («ipat%_» '%' (Lean.Parser.Tactic.rcasesPat.one h))
+---
+info: h -/
+#guard_msgs in
 example : True := by
   pat₁ h
   pat₂ h
@@ -48,6 +72,8 @@ example : True := by
   both h
   trivial
 define three 3
+/-- info: 3 -/
+#guard_msgs in
 #eval three
 
 /-! A project's own coercion. -/
@@ -71,6 +97,20 @@ macro_rules
 /-- Quotations of a variable alone. -/
 macro "same " t:term:max : term => `($t)
 macro "annotOf " n:num : annot => `(annot| note $n)
+/-- info: (annotNote_ 'note' (num '5'))
+---
+info: (annotNote_ 'note' (str '"five"'))
+---
+info: '5.5'
+---
+info: (annotNote_ 'note' (num '5'))
+---
+info: x
+---
+info: (str '"five"')
+---
+info: (Lean.Parser.Term.paren (Lean.Parser.Term.hygienicLParen '(' (hygieneInfo [anonymous])) (termSame_ 'same' (num '3')) ')') -/
+#guard_msgs in
 example : True := by
   marked 5
   marked₁ "five"
