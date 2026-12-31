@@ -26,6 +26,9 @@ elab "#eqns " f:ident : command => liftTermElabM do
   let eqns := (← getEqnsFor? n).getD #[] ++ (← ms.mapM fun m => return (← Match.getEquationsFor m).eqnNames).flatten
   for e in eqns do logInfo m!"{e.componentsRev.head!} : {(← getConstInfo e).type}"'''
 FUNCTIONS = [
+    # A proof about the arguments can exclude that two alternatives overlap.
+    ('(n m : Nat) → n ≠ m → Nat', ['Nat', 'Nat', '_']), ('(n m : Nat) → n < m → Bool → Nat', ['Nat', 'Nat', '_', 'Bool']),
+    ('(a b : Option Nat) → a ≠ b → Nat', ['Option', 'Option', '_']), ('(a b : Bool) → (n : Nat) → a ≠ b → Nat', ['Bool', 'Bool', 'Nat', '_']),
     ('{n : Nat} → {κ : Fin n → Bool} → Q n κ → Nat', ['_', '_', 'Q']),
     ('{n : Nat} → {κ : Fin n → Bool} → Q n κ → Bool → Nat', ['_', '_', 'Q', 'Bool']),
     ('{n : Nat} → {κ : Fin n → Bool} → Q n κ → Q n κ → Nat', ['_', '_', 'Q', 'Q']),
