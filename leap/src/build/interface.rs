@@ -1576,7 +1576,15 @@ fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHas
         match classify_record(r) {
             RecordBucketKind::Ordered(i) => ordered[i].push(r),
             RecordBucketKind::Reducibility => reducibility.push(r),
-            RecordBucketKind::UnorderedMap(i) => maps[i].push(single_enc.encode_one(r)),
+            RecordBucketKind::UnorderedMap(i) => maps[i].push(match r {
+                // The order of a matcher's overlaps shows in Lean's table alone, which the exported entries have.
+                Record::Matcher { overlaps, .. } => {
+                    let mut sorted = r.clone();
+                    if let Record::Matcher { overlaps: of, .. } = &mut sorted { *of = crate::info::sorted_overlaps(overlaps); }
+                    single_enc.encode_one(&sorted)
+                }
+                r => single_enc.encode_one(r),
+            }),
             RecordBucketKind::UnorderedSet(i) => sets[i].push(single_enc.encode_one(r)),
         }
     }

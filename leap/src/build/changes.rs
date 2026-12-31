@@ -481,11 +481,12 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
         };
         constants.insert(st.names.display(c.name).to_string(), part);
     }
+    let names = &st.names;
     let of_kind = |records: &[Record]| {
         let mut kinds: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for r in records {
-            let text = format!("{r:?}");
-            kinds.entry(text.split([' ', '(']).next().unwrap_or_default().to_owned()).or_default().push(text);
+            let kind = format!("{r:?}");
+            kinds.entry(kind.split([' ', '(']).next().unwrap_or_default().to_owned()).or_default().push(r.to_json(names).to_string());
         }
         for texts in kinds.values_mut() { texts.sort_unstable(); texts.dedup(); }
         kinds
