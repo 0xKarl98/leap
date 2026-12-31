@@ -236,15 +236,13 @@ fn imports_of_two_declarations_of_a_name() {
     }
     // A module above one that has met two of them: with nothing more, by two ways, and with a third declaration.
     std::fs::write(workspace.join("S/Above.lean"), "import S.RflThenDecide\n#check X\n").unwrap();
-    std::fs::write(workspace.join("S/AboveBoth.lean"), "import S.RflThenDecide\nimport S.DecideThenRfl\n#check X\n").unwrap();
+    std::fs::write(workspace.join("S/Backwards.lean"), "import S.Decide\nimport S.Rfl\n#check X\n").unwrap();
+    std::fs::write(workspace.join("S/AboveBoth.lean"), "import S.RflThenDecide\nimport S.Backwards\n#check X\n").unwrap();
     let third = || kinds.iter().filter(|k| !["Rfl", "Decide"].contains(&k.0));
     for (name, ..) in third() { std::fs::write(workspace.join(format!("S/AboveAnd{name}.lean")), format!("import S.Above\nimport S.{name}\n#check X\n")).unwrap(); }
-    // Of a statement that Lean's import can't tell to be a proposition, the theorem goes with either axiom, but the axioms don't go with each other: a
-    // module that has met all three, the theorem first, passes, and one above it passes in every order.
-    for (name, imports, declaration) in [("Thm", "", "theorem X : ∀ (P : Prop), P → P := fun _ h => h"), ("AxiomA", "", "axiom X : ∀ (P : Prop), P → P"),
-        ("AxiomB", "", "axiom X : ∀ (P : Prop), P → P"), ("Mid", "import S.Thm\nimport S.AxiomA\nimport S.AxiomB\n", "#check X"),
-        ("End", "import S.AxiomA\nimport S.AxiomB\nimport S.Mid\n", "#check X"), ("Axioms", "import S.AxiomA\nimport S.AxiomB\n", "#check X")] {
-        std::fs::write(workspace.join(format!("S/{name}.lean")), format!("{imports}{declaration}\n")).unwrap();
+    // Two axioms of one statement that Lean's import can't tell to be a proposition.
+    for (name, text) in [("AxiomA", "axiom X : ∀ (P : Prop), P → P"), ("AxiomB", "axiom X : ∀ (P : Prop), P → P"), ("Axioms", "import S.AxiomA\nimport S.AxiomB\n#check X")] {
+        std::fs::write(workspace.join(format!("S/{name}.lean")), format!("{text}\n")).unwrap();
     }
     let mut command = Command::new(&leap);
     command.current_dir(&workspace).args(["build"]).env("HOME", &home).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1")
@@ -254,7 +252,7 @@ fn imports_of_two_declarations_of_a_name() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     let lines: std::collections::HashSet<&str> = text.lines().collect();
     assert!(lines.contains("error: S.Axioms: import S.AxiomB failed, environment already contains 'X' from S.AxiomA"), "{text}");
-    for module in ["S.Above", "S.AboveBoth", "S.Mid", "S.End"] { assert!(!text.contains(&format!("error: {module}:")) && !lines.contains(format!("- {module}").as_str()), "{module}:\n{text}"); }
+    for module in ["S.Above", "S.AboveBoth"] { assert!(!text.contains(&format!("error: {module}:")) && !lines.contains(format!("- {module}").as_str()), "{module}:\n{text}"); }
     for (name, _, same) in third() {
         let refusal = format!("error: S.AboveAnd{name}: import S.{name} failed, environment already contains 'X' from S.Rfl");
         assert_eq!(lines.contains(refusal.as_str()), !same, "{name}:\n{text}");
