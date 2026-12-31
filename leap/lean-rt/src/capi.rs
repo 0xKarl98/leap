@@ -759,6 +759,27 @@ mod tests {
         assert_eq!(state_trap.0, "capi boom");
     }
 
+    #[test]
+    fn nested_c_call_scopes_trap_to_outer_call() {
+        struct NoHost;
+        impl crate::interp::Host for NoHost {
+            fn can_hold_local_handles(&self) -> bool { false }
+            fn ext_tag(_: &mut crate::interp::Rt<Self>, _: Ref<'_>) -> crate::interp::R<usize> { unreachable!() }
+            fn ext_proj<'a>(_: &mut crate::interp::Rt<Self>, _: Ref<'a>, _: usize) -> crate::interp::R<Ref<'a>> { unreachable!() }
+            fn ext_sproj(_: &mut crate::interp::Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> crate::interp::R<u64> { unreachable!() }
+        }
+        let mut rt = crate::interp::Rt::new(NoHost);
+        let failing = crate::tasks::failed_task_for_test(&mut rt, "outer boom");
+        let rt_ptr = &mut rt as *mut crate::interp::Rt<NoHost> as *mut ();
+        let outer = Current::enter(rt_ptr, crate::interp::dispatch_from_c::<NoHost>);
+        // SAFETY: `failing` is a live failed `Task` object inside an active `Current` runtime.
+        let _ = unsafe { lean_task_get(word_to_o(failing.borrow().addr() as u64)) };
+        let inner = Current::enter(rt_ptr, crate::interp::dispatch_from_c::<NoHost>);
+        assert!(inner.leave().is_ok(), "inner C call must not inherit outer C call's pending trap");
+        let trap = outer.leave().expect_err("outer C call must retain its own trap");
+        assert_eq!(trap.0, "outer boom");
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn cadical_in_process() {

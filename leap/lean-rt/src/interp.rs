@@ -9065,4 +9065,3 @@ pub(crate) unsafe fn dispatch_from_c<H: Host>(rt: *mut (), req: crate::capi::Hos
     }
 }
 
-
