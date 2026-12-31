@@ -6715,11 +6715,15 @@ lean_rt::prim! {
             let own_header = header(rt, module)?.ref_handle().same(checked_env.header().erase());
             let n = super::syntax::native_name_ref(&mut rt.host, name.borrow());
             let e = rt.elab();
-            let st = e.m.st_ref();
-            let modules = if checked_env.is_module() { e.m.import_all_modules() } else { &[] };
-            if own_header && !st.names.is_private(n)
-                && std::iter::once(module).chain(modules.iter().copied()).all(|m| st.names.private_prefix(m, n).is_none())
-                && !e.m.env().public_proof_may_declare(st, n)
+            let imported = if checked_env.is_module() { e.m.import_all_modules().len() } else { 0 };
+            if own_header && !e.m.st_ref().names.is_private(n)
+                && (0..=imported).all(|i| {
+                    let m = if i == 0 { module } else { e.m.import_all_modules()[i - 1] };
+                    let names = &mut e.m.st().names;
+                    let prefix = names.private_prefix(m);
+                    !names.begins_private(prefix, n)
+                })
+                && !e.m.env().public_proof_may_declare(e.m.st_ref(), n)
                 && super::reserved::only_builtin_reserved_predicates(rt, env.borrow())?
             {
                 return Ok(Obj::scalar(0));

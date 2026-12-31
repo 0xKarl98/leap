@@ -626,12 +626,9 @@ impl GlobalNames for EnvNames<'_> {
 fn private_name(g: &mut impl GlobalNames, n: Name) -> Option<Name> {
     let mut unseen = None;
     for module in g.private_modules() {
-        if g.names().private_prefix(module, n).is_none() && !*unseen.get_or_insert_with(|| g.unseen_private(n)) { continue; }
-        let names = g.names();
-        let p = names.of("_private");
-        let p = names.append(p, module);
-        let p = names.num(p, 0);
-        let r = names.append(p, n);
+        let prefix = g.names().private_prefix(module);
+        if !g.names().begins_private(prefix, n) && !*unseen.get_or_insert_with(|| g.unseen_private(n)) { continue; }
+        let r = g.names().append(prefix, n);
         if g.contains(r) {
             return Some(r);
         }
