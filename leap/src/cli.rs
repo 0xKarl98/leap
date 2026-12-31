@@ -6016,6 +6016,7 @@ impl Workspace {
             left_out.retain(|m, _| !modules.contains(m));
             if plan.modules.iter().any(|m| m.package != plan.root && m.is_ad_hoc_override()) { built_raw.clear(); left_out.clear(); }
         }
+        #[cfg(target_os = "linux")]
         let mut prelinked: rustc_hash::FxHashMap<
             usize,
             (
@@ -6216,7 +6217,7 @@ impl Workspace {
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
-                            let _ = (&prelinked, idx);
+                            let _ = idx;
                             programs.publish(self, exe, cfg, false);
                         }
                     } else {

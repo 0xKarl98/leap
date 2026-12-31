@@ -3,10 +3,11 @@
 //! As the elaboration driver publishes each module's `.oleap` artifact to `progress.jsonl`,
 //! `DirectLlvmPipeline` finalizes its `.o.world` delta in topological order and compiles its
 //! dirty LLVM CGUs into the shared object cache whenever elaboration leaves cores idle
-//! (`allowed = jobs.saturating_sub(active_elab_lanes)`), as well as during post-elaboration
-//! dependency warming and workspace set updates. Every cache key, `.o.world` record, CGU `.o`
-//! file, and `.o.meta` file is identical to `try_direct_llvm_program`, so the final link step
-//! reuses all pipelined outputs directly and seamlessly finishes any remaining modules.
+//! (`allowed = jobs.saturating_sub(active_elab_lanes + 1)` while elaboration is active, and
+//! `jobs` once elaboration ends), keeping one core of headroom for active elaboration lanes.
+//! Every cache key, `.o.world` record, CGU `.o` file, and `.o.meta` file is identical to
+//! `try_direct_llvm_program`, so the final link step reuses all pipelined outputs directly
+//! and finishes any remaining modules.
 #![forbid(unsafe_code)]
 
 use super::{
