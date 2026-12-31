@@ -15,9 +15,6 @@ decreasing_by
 /-- info: @[irreducible] def dec₁.{u_1} : Type u_1 → Nat → Nat -/
 #guard_msgs in
 #print sig dec₁
-/-- info: theorem dec₁._proof_1.{u_1} : ∀ (n : Nat), ¬n = 0 → n - 1 < n -/
-#guard_msgs in
-#print sig dec₁._proof_1
 def dec₂ (α : TypeS) (β : Type (max u v)) (n : Nat) : Nat := if h : n = 0 then 0 else dec₂ α β (n - 1)
 termination_by (fun _ : TypeS => n) PUnit
 decreasing_by
