@@ -174,6 +174,14 @@ class AcceptedTest(unittest.TestCase):
         self.assertEqual(self.rest('exported view', f'{stock}\nhiddenDef, whnf: 2', ours), (['hiddenDef, whnf: 2'], []))
         self.assertNotEqual(self.rest('exported view', stock, f'hiddenDef, whnf: WRONG\n{ours}'), ([], []))
 
+    def test_the_mark_of_a_call_of_the_function_being_defined(self) -> None:
+        stock, ours = '      And (@d8.go α2 n) (@Eq α2 x x)', '      And (d8.go α2 n) (@Eq α2 x x)'
+        self.assertEqual(self.rest('universe names', stock, ours), ([], []))
+        for a, b in ((stock, ours.replace('go α2', 'go')), (stock, ours.replace('go α2', 'go α1')), (stock, ours.replace('@Eq', 'Eq')), (ours, stock),
+                     ('  @id α0 n', '  id α0 n'), ('constant d8.eq_def.[] : @d8.go α2 n', 'constant d8.eq_def.[] : d8.go α2 n')):
+            self.assertNotEqual(self.rest('universe names', a, b), ([], []), b)
+        self.assertEqual(self.rest('universe names', stock, f'{ours}\nWRONG'), ([], ['WRONG']))
+
 
 if __name__ == '__main__':
     unittest.main()

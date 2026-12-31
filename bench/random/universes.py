@@ -14,9 +14,8 @@ elab "#univs " id:ident : command => do
   let ns ← getCurrNamespace
   let made := (← getEnv).constants.map₂.toList.filter fun (c, _) => (ns ++ id.getId).isPrefixOf (privateToUserName c)
   for (c, i) in made.toArray.qsort (fun a b => a.1.toString < b.1.toString) do
-    let type ← liftTermElabM <| withOptions (fun o => pp.universes.set o true) <| addMessageContext m!"{i.type}"
-    logInfo m!"{privateToUserName c}.{i.levelParams} : {type}"
--- An error about a function being defined shows its calls with all their arguments in stock, whose type it can't look up yet.
+    let type ← liftTermElabM <| withOptions (pp.universes.set · true) <| Meta.ppExpr i.type
+    logInfo m!"constant {privateToUserName c}.{i.levelParams.map toString} : {type.pretty (width := 100000)}"
 set_option pp.explicit true
 set_option linter.unusedVariables false
 universe u v'''
