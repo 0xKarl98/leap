@@ -19,7 +19,7 @@ pub mod constructions;
 mod cases_on_same_ctor;
 mod computed_fields;
 mod config_eval;
-mod core_macros;
+mod quotations;
 mod inductive;
 pub mod congr;
 pub mod congr_simp;
@@ -2688,19 +2688,13 @@ impl<C: Core> Elab<C> {
             return Ok(TermMacro::Native);
         }
 
-        // A builtin macro that rewrites a binder or a show term must surround elaboration
-        // of the result, including postponed terms and tactics, with its macro stack entry.
-        if [self.k.struct_inst, self.k.show, self.k.fun_, self.k.explicit, self.k.forall].contains(&kind) {
+        // Lean's own macros of these kinds, which have no elaborator or one that takes what the macro leaves. The expansion surrounds the
+        // elaboration of the result, including postponed terms and tactics, with its macro stack entry.
+        let k = &self.k;
+        if [k.struct_inst, k.show, k.fun_, k.explicit, k.forall, k.assumption_term, k.tuple, k.show_term].contains(&kind) {
             return self.lean_meta_expand_interpreted_macro(stx).transpose().map(native);
         }
-        match kind {
-            kind if kind == self.k.assumption_term || kind == self.k.tuple => self.lean_meta_expand_imported_macro(stx).transpose().map(native),
-            kind if kind == self.k.show_term => {
-                let term = Syntax::node(self.k.show_term_impl, stx.args().to_vec());
-                Ok(TermMacro::Expansion(Syntax::node(self.k.no_implicit_lambda, vec![Syntax::atom("no_implicit_lambda%"), term])))
-            }
-            _ => Ok(TermMacro::Native),
-        }
+        Ok(TermMacro::Native)
     }
 
     /// `elab_term` after `elabTermAux`'s scopes: also the body of an implicit lambda (`elabImplicitLambdaAux`).

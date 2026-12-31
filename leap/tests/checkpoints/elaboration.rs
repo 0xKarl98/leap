@@ -603,6 +603,12 @@ fn declining_term_elaborator_restores_pending_work() {
     ]);
 }
 
+/// The expansions of Lean's core macros have the positions Lean gives them, and code that a deriving handler makes expands as code from a file.
+#[test]
+fn core_macros_expand_with_their_positions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/core_macro_positions.lean"))]);
+}
+
 /// The syntax the `have`, `let` and `suffices` tactics elaborate has the positions of the quotations that make it: an
 /// error about a placeholder left in a `have`'s value is reported at the tactic.
 #[test]

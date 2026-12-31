@@ -11661,7 +11661,7 @@ impl<C: Core> Elab<C> {
             // They are tried again among all of the kind.
             super::hygiene::set_next_scope(next);
         }
-        self.lean_meta_expand_imported_macro(stx)
+        self.lean_meta_expand_interpreted_macro(stx)
     }
 
     /// Run a term's macro dispatch when the module or a dependency provides a macro. The outer
@@ -11699,33 +11699,6 @@ impl<C: Core> Elab<C> {
         self.latch_handler_cache(version);
         self.dep_macro_of.insert(key, has);
         has
-    }
-
-    /// `lean_meta_expand_macro` by the imported macros: Lean's own macros of a kind ported natively expand natively
-    /// when no dependency declares one for it, taking the elaborator's scope as Lean's macro try does.
-    pub(crate) fn lean_meta_expand_imported_macro(&mut self, stx: &Stx) -> Option<crate::meta::R<Stx>> {
-        if let Some(r) = self.lean_meta_expand_core_macro(stx) {
-            return r;
-        }
-        self.lean_meta_expand_interpreted_macro(stx)
-    }
-
-    /// The native expansion by Lean's own macro of `stx`'s kind, when it is ported and no dependency declares a
-    /// macro for the kind.
-    fn lean_meta_expand_core_macro(&mut self, stx: &Stx) -> Option<Option<crate::meta::R<Stx>>> {
-        if true { return None; }
-        if !matches!(&*stx.0, crate::syntax::Node::Node(..)) || self.has_dependency_macro_of(stx) {
-            return None;
-        }
-        Some(match self.core_macro(stx)? {
-            Ok(Some(x)) => match self.record_term_macro(stx) {
-                Ok(()) => Some(Ok(x.with_quotation_info(stx.synth_info(), stx))),
-                Err(e) => Some(Err(e)),
-            },
-            Ok(None) => None,
-            Err(e) if e.is_error() || e.is_runtime() => Some(Err(e)),
-            Err(_) => Some(crate::meta::err("core macro")),
-        })
     }
 
     /// `liftMacroM`'s record of the macro `elabTermAux` expands the term `stx` with, before any elaborator of its kind,
