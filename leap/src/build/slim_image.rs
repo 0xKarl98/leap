@@ -294,6 +294,13 @@ mod tests {
         let mut slim = Vec::new();
         super::write(&image, &base, &mut slim).unwrap();
         println!("image {:.1} MB, base {:.1} MB, slim {:.1} MB in {:.1} s", image.len() as f64 / 1e6, base.len() as f64 / 1e6, slim.len() as f64 / 1e6, t.elapsed().as_secs_f64());
+        let names = ["terms", "extra", "level args", "wide masks", "nats", "strs", "levels", "names", "decls", "words", "bytes", "hints", "hint table", "level table", "name table",
+            "display table", "decl index", "free names", "free bounds", "registry"];
+        for (k, name) in names.iter().enumerate() {
+            let e: Vec<u64> = (0..7).map(|i| u64::from_le_bytes(slim[96 + 56 * k + 8 * i..][..8].try_into().unwrap())).collect();
+            let of_base = super::sections(&base).unwrap()[k].len;
+            println!("PART {name}: {:.1} MB, {:.1} of the base's {:.1} shared, form {}, rest {:.1}", e[1] as f64 / 1e6, e[4] as f64 / 1e6, of_base as f64 / 1e6, e[5], e[6] as f64 / 1e6);
+        }
         let t = Instant::now();
         super::rebuild(&slim, &base, &mut std::io::sink()).unwrap();
         println!("rebuilt in {:.1} s", t.elapsed().as_secs_f64());
