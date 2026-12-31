@@ -1375,6 +1375,7 @@ pub fn drop_records(module: &str) {
 /// entries `env0_root` had), and the states of the others, carried as the module's (`env::carry`).
 fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State, env1: Ref<'_>, harvest_parser: Option<(usize, usize)>) -> Result<Vec<LeanRecord>, String> {
     let checked = env::Env::of(env1).map_err(|lean_rt::interp::Trap(t)| t)?;
+    env::carry_forwarded_header(rt, checked);
     let env1_held = env::State::of(env1);
     let tr = |Trap(t)| format!("meta layer: {t}");
     let changed = env::changed_extensions(rt, env0_root.ref_handle(), checked).map_err(tr)?;
@@ -9814,6 +9815,7 @@ impl<C: Core> Elab<C> {
         let changed = env::changed_extensions(rt, env0.ref_handle(), checked).map_err(tr)?;
         let idxs: Vec<usize> = changed.into_iter().map(|(_, _, idx)| idx).collect();
         env::carry(rt, checked, &idxs).map_err(tr)?;
+        env::carry_forwarded_header(rt, checked);
         drop(meta);
         Ok(true)
     }

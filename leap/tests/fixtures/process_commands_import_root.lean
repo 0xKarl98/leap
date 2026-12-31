@@ -25,6 +25,9 @@ kernel_refusal: true
 branch_isolated: true
 err_recovered: true
 unloaded_ok: true
+nested_ok: true
+set_main_mod_ok: true
+nested_inc_ok: true
 no_root_leak_all: true
 -/
 #guard_msgs in
@@ -99,7 +102,69 @@ theorem badKernel : False := by evil_assign
   let (eUnloaded, mUnloaded, _) ← runCmds unloaded "def u := 1\n"
   let unloadedOk := !eUnloaded.contains `u && !mUnloaded.isEmpty
 
-  let noLeakAll := [e1, eCustom, e2, e3, e4, e5a, e5b, eBad, eBranchA, eBranchB].all noRootLeak
+  -- 9. Nested processCommands on the active import root keeps inner/outer InputContext and mainModule isolated
+  let outerBase := base.setMainModule `Outer
+  let nestedSrc := "
+open Lean Elab Command
+run_cmd do
+  let inner := (← getEnv).setMainModule `Inside
+  let src2 := \"theorem innerThm : True := by sorry\\n#check noInnerConstant\\nprivate def testInner := 77\\n\"
+  let cmd ← Elab.IO.processCommands (Parser.mkInputContext src2 \"Inner.lean\") {} (Elab.Command.mkState inner {} {})
+  for m in cmd.commandState.messages.toList do
+    logInfo m!\"INNER: {(← m.toString).trimAsciiEnd}\"
+  logInfo m!\"INNER_PRIV={cmd.commandState.env.contains (mkPrivateName inner `testInner)}\"
+private def outside := 9
+theorem outerThm : True := by sorry
+"
+  let (eNested, mNested, _) ← runCmds outerBase nestedSrc "Outer.lean"
+  let nestedOk :=
+    mNested.any (fun s => s.contains "INNER: Inner.lean:1:8: warning: declaration uses `sorry`") &&
+    mNested.any (fun s => s.contains "INNER: Inner.lean:2:7: error") &&
+    mNested.any (fun s => s.contains "INNER_PRIV=true") &&
+    mNested.any (fun s => s.startsWith "Outer.lean:" && s.contains "warning: declaration uses `sorry`") &&
+    eNested.contains (mkPrivateName outerBase `outside)
+
+  -- 10. setMainModule during processCommands propagates across native decls, callbacks, and Command.State.env
+  let beforeBase := base.setMainModule `Before
+  let modSrc := "
+open Lean Elab Command
+run_cmd modifyEnv fun env => env.setMainModule `After
+private def foo := 52
+run_cmd logInfo m!\"MOD={(← getEnv).mainModule}\"
+run_cmd do
+  let env ← getEnv
+  logInfo m!\"HAS_PRIV={env.contains (mkPrivateName env `foo)}\"
+#eval foo
+def bar := foo
+#check bar
+elab \"modHere\" : term => return toExpr ((← getEnv).mainModule.toString)
+#eval modHere
+"
+  let (eMod, mMod, _) ← runCmds beforeBase modSrc "Mod.lean"
+  let setMainModOk :=
+    mMod.any (· == "MOD=After") &&
+    mMod.any (· == "HAS_PRIV=true") &&
+    mMod.any (· == "52") &&
+    mMod.any (· == "\"After\"") &&
+    eMod.mainModule == `After &&
+    eMod.contains (mkPrivateNameCore `After `foo)
+
+  -- 11. Nested processCommandsIncrementally with `old? := some` keeps inner InputContext isolated
+  let nestedIncSrc := "
+open Lean Elab Command
+run_cmd do
+  let env ← getEnv
+  let ictx := Parser.mkInputContext \"theorem incSorry : True := by sorry\\n\" \"InnerInc.lean\"
+  let s1 ← Elab.IO.processCommandsIncrementally ictx {} (Elab.Command.mkState env {} {}) none
+  let s2 ← Elab.IO.processCommandsIncrementally ictx {} (Elab.Command.mkState env {} {}) (some s1)
+  for m in s2.commandState.messages.toList do
+    logInfo m!\"INC: {(← m.toString).trimAsciiEnd}\"
+"
+  let (eNestedInc, mNestedInc, _) ← runCmds outerBase nestedIncSrc "OuterInc.lean"
+  let nestedIncOk :=
+    mNestedInc.any (fun s => s.contains "INC: InnerInc.lean:1:8: warning: declaration uses `sorry`")
+
+  let noLeakAll := [e1, eCustom, e2, e3, e4, e5a, e5b, eBad, eBranchA, eBranchB, eNested, eMod, eNestedInc].all noRootLeak
 
   IO.println s!"priv_default: {privDefault}"
   IO.println s!"priv_custom: {privCustom}"
@@ -113,4 +178,7 @@ theorem badKernel : False := by evil_assign
   IO.println s!"branch_isolated: {branchIsolated}"
   IO.println s!"err_recovered: {errRecovered}"
   IO.println s!"unloaded_ok: {unloadedOk}"
+  IO.println s!"nested_ok: {nestedOk}"
+  IO.println s!"set_main_mod_ok: {setMainModOk}"
+  IO.println s!"nested_inc_ok: {nestedIncOk}"
   IO.println s!"no_root_leak_all: {noLeakAll}"

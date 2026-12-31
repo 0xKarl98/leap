@@ -41,6 +41,9 @@ pub(super) struct Scopes {
     /// Lean's persistent `localRealizationCtxMap`, shared by every consumer of this environment.
     declared: Option<State>,
     pub(super) active: usize,
+    /// Active `run_in_command_scope` context id (0 outside `run_in_command_scope` or inside `isolated_scope` /
+    /// `activate_command` / incremental `old? = some` runs).
+    command_scope: usize,
     invocation: usize,
     next_invocation: usize,
     objects: super::super::handles::Objects,
@@ -155,6 +158,7 @@ pub(super) struct View {
     envs: FxHashMap<u32, State>,
     forwarded_prefix: Option<usize>,
     forwarded_exts: Option<State>,
+    forwarded_header: Option<State>,
     consts: FxHashMap<u32, (super::ConstVersion, State)>,
     dependency_layer: usize,
     layers_ready: bool,
@@ -210,7 +214,7 @@ impl View {
         exts.realized_view = None;
         std::mem::swap(&mut self.declared, &mut exts.realizations.declared);
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut exts.$f);)* } }
-        fields!(base, envs, current_epoch, frames_epoch, forwarded_prefix, forwarded_exts, added_at, consts, dependency_layer, layers_ready,
+        fields!(base, envs, current_epoch, frames_epoch, forwarded_prefix, forwarded_exts, forwarded_header, added_at, consts, dependency_layer, layers_ready,
             main_module, order, scoped_dependency_layer, scoped_entries_layer, scope_log, scope_seen, initial,
             replay_local, record_module, visible, module_error, project, carried,
             entries_layer, applied, found, found_imported, found_imported_public, checked_env, record_layers, layered_bases);
@@ -240,6 +244,7 @@ impl View {
             base: exts.base.clone(),
             forwarded_prefix: exts.forwarded_prefix,
             forwarded_exts: exts.forwarded_exts.clone(),
+            forwarded_header: exts.forwarded_header.clone(),
             dependency_layer: exts.dependency_layer,
             layers_ready: exts.layers_ready,
             scoped_dependency_layer: exts.scoped_dependency_layer,
@@ -270,7 +275,7 @@ impl View {
             EMPTY_LAYERED_BASES.with(Clone::clone)
         };
         Self {
-            declared, forwarded_prefix: None, forwarded_exts: None,
+            declared, forwarded_prefix: None, forwarded_exts: None, forwarded_header: None,
             record_layers, layered_bases,
             ..Self::capture(exts)
         }
@@ -283,7 +288,7 @@ impl View {
     /// form of its binding. Swapping again goes back.
     pub(super) fn swap_extensions(&mut self, exts: &mut Exts) {
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut exts.$f);)* } }
-        fields!(base, envs, forwarded_exts, dependency_layer, layers_ready, main_module, order, scoped_dependency_layer,
+        fields!(base, envs, forwarded_exts, forwarded_header, dependency_layer, layers_ready, main_module, order, scoped_dependency_layer,
             scoped_entries_layer, scope_log, scope_seen, initial, replay_local, record_module, visible, module_error, project,
             carried, entries_layer, applied, record_layers, layered_bases);
     }
@@ -494,6 +499,7 @@ impl Scopes {
     pub(super) fn memo_cells_len(&self) -> usize { self.memo_cells.len() }
     pub(super) fn end_declaration(&mut self) { self.objects.end_declaration(); }
     pub(super) fn active(&self) -> usize { self.active }
+    pub(super) fn command_scope(&self) -> usize { self.command_scope }
     pub(super) fn is_import_root(&self, module: Name) -> bool {
         self.import_roots.values().any(|(c, _)| c.module == module)
     }
@@ -785,8 +791,9 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
     let realizations_enabled = if imported { crate::elab::PersistentMap::default() } else { rt.elab().command.realizations_enabled.clone() };
     let realization_barriers = if imported { Vec::new() } else { rt.elab().realization_barriers.clone() };
     let body = std::cell::RefCell::new(Some(ContextBody { native: native.into(), records, realizations_enabled, realization_barriers, view, epoch }));
+    let loaded = extensions_loaded(rt);
     Ok(register_context(rt, |_slot| Context { module, module_file, body,
-        template, extensions_loaded: true, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot }))
+        template, extensions_loaded: loaded, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot }))
 }
 
 /// A new context in a free slot of the registry, which holds it weakly.
@@ -1061,6 +1068,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         let revision = super::super::record_revision();
         let records = super::super::RECORDS.with(|r| r.replace(initial_records));
         let active = std::mem::replace(&mut rt.host.exts.realizations.active, id);
+        let command_scope = std::mem::replace(&mut rt.host.exts.realizations.command_scope, 0);
         let scopes = &mut rt.host.exts.realizations;
         scopes.next_invocation = scopes.next_invocation.checked_add(1).expect("realization context identities");
         assert!(scopes.next_invocation < BOOTSTRAP_CONTEXT);
@@ -1099,6 +1107,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         rt.host.hs.swap_context(&mut names);
         names.end_declaration();
         rt.host.exts.realizations.active = active;
+        rt.host.exts.realizations.command_scope = command_scope;
         rt.host.exts.realizations.invocation = invocation;
         super::super::RECORDS.with(|r| r.replace(records));
         rt.host.exts.forget_terms();
@@ -1213,6 +1222,7 @@ fn activate_command<C: Core, T>(
     };
     let records = super::super::RECORDS.with(|r| r.replace(initial_records));
     let active = std::mem::replace(&mut rt.host.exts.realizations.active, id);
+    let command_scope = std::mem::replace(&mut rt.host.exts.realizations.command_scope, 0);
     let scopes = &mut rt.host.exts.realizations;
     scopes.next_invocation = scopes.next_invocation.checked_add(1).expect("realization context identities");
     assert!(scopes.next_invocation < BOOTSTRAP_CONTEXT);
@@ -1244,6 +1254,7 @@ fn activate_command<C: Core, T>(
     rt.host.hs.swap_context(&mut names);
     names.end_declaration();
     rt.host.exts.realizations.active = active;
+    rt.host.exts.realizations.command_scope = command_scope;
     rt.host.exts.realizations.invocation = invocation;
     super::super::RECORDS.with(|r| r.replace(records));
     rt.host.exts.forget_terms();
@@ -1336,6 +1347,15 @@ fn own_command_result_env<C: Core>(rt: &mut Rt<H<C>>, out: Ref<'_>) -> R<()> {
     r
 }
 
+/// Run `f` with `command_scope` cleared so incremental (`old? = some`) calls stay on Lean's elaborator even
+/// when invoked inside an active import-root `run_in_command_scope`.
+pub(super) fn without_command_scope<C: Core, T>(rt: &mut Rt<H<C>>, f: impl FnOnce(&mut Rt<H<C>>) -> R<T>) -> R<T> {
+    let prev = std::mem::replace(&mut rt.host.exts.realizations.command_scope, 0);
+    let r = f(rt);
+    rt.host.exts.realizations.command_scope = prev;
+    r
+}
+
 /// Run `IO.processCommandsIncrementally` (when `old?` is `none`) inside a fresh mutable realization scope cloned from
 /// `command_state.env`'s context, then freeze the final state into that same scope before leaving. Every command,
 /// lookup and `addDecl` then runs directly in the active scope without per-call `fork_realization` / `Info::clone`
@@ -1350,9 +1370,13 @@ pub(super) fn run_in_command_scope<C: Core>(
     let env = command_state.borrow().field(0);
     let checked = super::Env::of(env)?;
     let src_id = if checked.engine() { checked.scope() } else { 0 };
-    if src_id == 0 || rt.host.exts.realizations.active == src_id {
+    if src_id == 0 {
         return super::super::state::isolated(rt, |rt| f(rt, input, command_state));
     }
+    let (input_str, file_name, file_map) = {
+        let inp = input.borrow().downcast::<lean::InputContext>().map_err(Trap)?;
+        (inp.input_string().to_owned(), inp.file_name().to_owned(), inp.file_map().to_owned())
+    };
     let enclosing = capture_enclosing_scope(rt);
     let suspended = suspend_live_scope(rt);
     let src_ctx = rt.host.exts.realizations.context(src_id);
@@ -1388,13 +1412,8 @@ pub(super) fn run_in_command_scope<C: Core>(
     elab.module = src_ctx.module;
     elab.main_module = main_module;
     elab.module_file = is_module;
-    let (input_str, file_name, file_map) = {
-        let inp = input.borrow().downcast::<lean::InputContext>().map_err(Trap)?;
-        let s = inp.input_string();
-        elab.file_text = s.as_str().into();
-        elab.file_lines = crate::parse::engine::line_starts(&elab.file_text).into();
-        (s.to_owned(), inp.file_name().to_owned(), inp.file_map().to_owned())
-    };
+    elab.file_text = input_str.borrow().as_str().into();
+    elab.file_lines = crate::parse::engine::line_starts(&elab.file_text).into();
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1417,6 +1436,7 @@ pub(super) fn run_in_command_scope<C: Core>(
         };
         let records = super::super::RECORDS.with(|r| r.replace(initial_records));
         let active = std::mem::replace(&mut rt.host.exts.realizations.active, run_id);
+        let command_scope = std::mem::replace(&mut rt.host.exts.realizations.command_scope, run_id);
         let scopes = &mut rt.host.exts.realizations;
         scopes.next_invocation = scopes.next_invocation.checked_add(1).expect("realization context identities");
         assert!(scopes.next_invocation < BOOTSTRAP_CONTEXT);
@@ -1496,6 +1516,7 @@ pub(super) fn run_in_command_scope<C: Core>(
         rt.host.hs.swap_context(&mut names);
         names.end_declaration();
         rt.host.exts.realizations.active = active;
+        rt.host.exts.realizations.command_scope = command_scope;
         rt.host.exts.realizations.invocation = invocation;
         super::super::RECORDS.with(|r| r.replace(records));
         rt.host.exts.forget_terms();

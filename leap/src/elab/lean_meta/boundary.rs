@@ -3319,11 +3319,15 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
     // The command elaborates in the caller's environment: what Lean code added that it no longer sees is gone
     // (`#eval` runs its action after dropping its `_eval`; the engine does not see its constants, `enter_caller`), and
     // the command's epochs descend from that environment's, so that none of them brings it back.
-    let (command_exporting, env_exts) = {
+    let (command_exporting, env_exts, env_header) = {
         let checked = super::env::Env::of(env.borrow())?;
         super::env::select_constants_epoch(rt, checked);
         super::layers::select_environment(rt, checked.epoch(), super::layers::Selection::After(0)).map_err(lean_rt::interp::Trap)?;
-        (checked.exporting(), super::env::State::of(checked.exts()))
+        (
+            checked.exporting(),
+            super::env::State::of(checked.exts()),
+            super::env::in_active_import_root(rt).then(|| super::env::State::of(checked.kernel().field(7))),
+        )
     };
     // In the caller's scopes (`Command.State.scopes`), which Lean code may have changed (`withWeakNamespace`,
     // `withScope`, `modifyScope`, the commands it ran).
@@ -3346,7 +3350,7 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
     let layer = super::layers::enter(rt);
     let r = super::env::with_forwarded_declarations(rt, consts0, |rt| {
         super::overlay::with(rt, env, |rt| {
-            super::env::with_forwarded_extensions(rt, env_exts, |rt| {
+            super::env::with_forwarded_extensions(rt, env_exts, env_header, |rt| {
                 super::options::with_native_from(rt, outer_options, opts, |rt| {
                     let el = rt.elab();
                     // In the caller's environment's scope, public when it `isExporting` (`withExporting`).
@@ -3378,7 +3382,7 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
     });
     rt.elab().info_readers -= 1;
     let layer = super::layers::leave(rt, layer);
-    let (r, states) = r?;
+    let (r, states, header) = r?;
     // The parser state changes as the command returns (`elabCommand`): what it registered is in force for the Lean
     // code's next commands and for the native elaborator's.
     let e = rt.elab();
@@ -3401,7 +3405,7 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
     // that goes back to an earlier environment drops it, as it drops what Lean code adds (`withoutModifyingEnv`, a
     // docstring's examples). Lean code's parser extension takes up the syntax it declared.
     let added: Vec<crate::name::Name> = rt.elab().effects.consts[consts0..].iter().map(|c| c.name).collect();
-    let epoch = super::env::forwarded_effects(rt, before, &added, states, csref)?;
+    let epoch = super::env::forwarded_effects(rt, before, &added, states, header, csref)?;
     if let Some(layer) = layer {
         super::env::bind_record_layer_at(rt, layer, epoch);
     }
