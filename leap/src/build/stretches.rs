@@ -7,7 +7,7 @@ use std::{io::Read, path::Path};
 
 /// The most pieces of a file, the longest and the most bytes of all.
 const MOST_PIECES: usize = 1 << 18;
-const LONGEST_PIECE: u64 = 64 << 20;
+const LONGEST_PIECE: u64 = 32 << 20;
 const MOST_BYTES: u64 = 8 << 30;
 /// Pieces with fewer bytes than this between them are asked for as one stretch, whose bytes between them are dropped.
 const BRIDGED: u64 = 64 << 10;
@@ -23,6 +23,8 @@ const ANSWER_HEAD: usize = 64 << 10;
 const REDIRECTIONS: usize = 5;
 /// The requests in a row that bring no piece after which a download has failed, and the wait before the second, doubled for each one after it.
 const ATTEMPTS: u32 = 4;
+/// The answers of one download that may break off, also after some pieces, before it has failed.
+const BROKEN: u32 = 16;
 const WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
 
 /// Where pieces lie in a file of `total` bytes: the first byte of each and the one after its last, none before the end of the one before it.
@@ -50,7 +52,8 @@ impl Pieces {
     /// it or past the file's, or too long.
     pub(crate) fn at(places: impl IntoIterator<Item = (u64, u64)>, total: u64) -> Result<Self, String> {
         let mut end = 0;
-        let places = places.into_iter().map(|(at, len)| {
+        let places = places.into_iter().enumerate().map(|(i, (at, len))| {
+            if i == MOST_PIECES { return Err(format!("more than {MOST_PIECES} pieces")); }
             if at < end || len > LONGEST_PIECE || total > MOST_BYTES || at.checked_add(len).is_none_or(|end| end > total) { return Err(format!("a piece at {at}+{len} of {total} bytes")); }
             end = at + len;
             Ok((at, end))
@@ -164,7 +167,7 @@ pub(crate) fn take_answer(body: impl Read, content_type: &str, content_range: Op
 /// curl's errors go to `errors`. A piece that `take` refuses ends the download.
 pub(crate) fn fetch(url: &str, pieces: &Pieces, wanted: impl IntoIterator<Item = usize>, errors: &Path, mut take: impl FnMut(usize, Vec<u8>) -> Result<(), String>) -> Result<u64, String> {
     let mut left: std::collections::VecDeque<usize> = wanted.into_iter().filter(|&i| { let (start, end) = pieces.place(i); start < end }).collect();
-    let (mut bytes, mut attempts) = (0, 0);
+    let (mut bytes, mut attempts, mut broken) = (0, 0, 0);
     while !left.is_empty() {
         let stretches = pieces.stretches(left.iter().copied());
         let asked = requests(&stretches).next().expect("a stretch");
@@ -183,7 +186,8 @@ pub(crate) fn fetch(url: &str, pieces: &Pieces, wanted: impl IntoIterator<Item =
             }
             Err(e) => {
                 attempts = if came > 0 { 1 } else { attempts + 1 };
-                if refused || attempts == ATTEMPTS { return Err(format!("{url}: {e}")); }
+                broken += 1;
+                if refused || attempts == ATTEMPTS || broken == BROKEN { return Err(format!("{url}: {e}")); }
                 std::thread::sleep(WAIT * 2u32.pow(attempts - 1));
             }
         }
@@ -193,11 +197,10 @@ pub(crate) fn fetch(url: &str, pieces: &Pieces, wanted: impl IntoIterator<Item =
 
 /// One request for `stretches` of the file at `url`, and its answer ([`take_answer`]).
 fn ask(url: &str, pieces: &Pieces, stretches: &[Stretch], errors: &Path, take: impl FnMut(usize, Vec<u8>) -> Result<(), String>) -> Result<(), String> {
-    let mut curl = std::process::Command::new("curl");
+    let mut curl = super::partial::curl();
     // The heads come before the body in the output, those of redirections first.
-    curl.args(["--silent", "--show-error", "--include", "--suppress-connect-headers", "--fail", "--location", "--max-redirs", &REDIRECTIONS.to_string(),
-        "--proto", "=http,https", "--proto-redir", "=http,https", "--retry", "0", "--speed-limit", "1", "--speed-time", super::partial::stalled_after(),
-        "--header", &format!("Range: {}", range_header(stretches)), "--output", "-"]).arg(url)
+    curl.args(["--silent", "--include", "--suppress-connect-headers", "--fail", "--max-redirs", &REDIRECTIONS.to_string(), "--retry", "0",
+        "--header", &format!("Range: {}", range_header(stretches)), "--output", "-", "--", url])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
         .stderr(std::fs::File::create(errors).map_err(|e| format!("{}: {e}", errors.display()))?);
     leap_sys::process::die_with_parent_cmd(&mut curl);

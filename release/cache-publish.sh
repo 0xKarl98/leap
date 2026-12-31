@@ -45,7 +45,11 @@ text=$(zstd -dcq "$dir/$manifest") || fail "$manifest does not decompress"
 # its kernel image, with that one's size, and its snapshot, each or null), and the single artifacts or null (leap/src/build/singles.rs's Singles:
 # their file, the deferred pack of what follows their first parts or null, the packs' size, the dictionary's, and a row for each artifact), nothing else; the sets'
 # keys and the artifacts (BLAKE3) and the file's and pack IDs (SHA-256) are 64 hex digits each, exactly.
-jq -se 'def hex: type == "string" and length == 64 and (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+# A baseline manifest is of packs alone, in a form that every binary of the format reads: no index entry, and `derived` null.
+[ "$role" != baseline ] || jq -se 'def hex: type == "string" and length == 64 and (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+  length == 1 and (.[0] | type == "object" and keys == ["derived", "index", "packs"] and .index == {} and .derived == null
+  and (.packs | type == "array" and length > 0 and all(hex)))' <<< "$text" > /dev/null || fail "$manifest is no baseline manifest of packs alone"
+[ "$role" = baseline ] || jq -se 'def hex: type == "string" and length == 64 and (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
   def number: type == "number" and . >= 0 and . == floor;
   def names: type == "array" and all(type == "string" and length > 0);
   length == 1 and (.[0] | type == "object" and (keys == ["derived", "index", "packs", "singles"]) and (.index | type == "object")
@@ -60,9 +64,8 @@ jq -se 'def hex: type == "string" and length == 64 and (explode | all((. >= 48 a
     and ([.first_parts, .kernels, .headers] | all(all(number))))))' <<< "$text" > /dev/null ||
   fail "$manifest is no manifest of packs, index entries, what its build derived and single artifacts"
 packs=$(jq -r '.packs[]' <<< "$text")
-derived=$(jq -r '.derived[] | .image, .snapshot | values' <<< "$text")
-[ "$(jq -c '.derived' <<< "$text")" = '[]' ] || [ "$role" = top ] || fail "a dependency's manifest names what its build derived"
-[ "$role" != baseline ] || jq -e '.index == {} and .singles == null' <<< "$text" > /dev/null || fail "a baseline manifest holds index entries or single artifacts"
+derived=$(jq -r '.derived // [] | .[] | .image, .snapshot | values' <<< "$text")
+[ -z "$derived" ] || [ "$role" = top ] || fail "a dependency's manifest names what its build derived"
 named=()
 # The single artifacts' file holds the pieces that its table has and no more, and their deferred pack is one that a pack names, below.
 sid=$(jq -r '.singles.id // empty' <<< "$text")

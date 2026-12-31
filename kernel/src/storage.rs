@@ -332,22 +332,18 @@ pub(crate) fn slot(hash: u32, len: usize) -> usize {
     ((hash as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (len - 1)
 }
 pub(crate) fn table(hashes: &[u32]) -> Vec<u64> {
-    table_within(hashes, usize::MAX).expect("no limit")
+    table_within(hashes, usize::MAX).expect("table too large")
 }
-/// [`table`], unless it takes more than `probes` steps past taken slots.
+/// [`table`], unless it takes more than `probes` steps past taken slots or is too large.
 pub(crate) fn table_within(hashes: &[u32], mut probes: usize) -> Option<Vec<u64>> {
     let cap = hashes
         .len()
         .checked_mul(2)
-        .and_then(usize::checked_next_power_of_two)
-        .expect("table too large")
+        .and_then(usize::checked_next_power_of_two)?
         .max(16);
     let mut slots = vec![0; cap];
     for (i, &hash) in hashes.iter().enumerate() {
-        let id = u32::try_from(i)
-            .expect("table exhausted")
-            .checked_add(1)
-            .expect("table exhausted");
+        let id = u32::try_from(i).ok()?.checked_add(1)?;
         let mut s = slot(hash, cap);
         while slots[s] != 0 {
             probes = probes.checked_sub(1)?;

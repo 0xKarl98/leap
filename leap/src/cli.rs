@@ -8642,6 +8642,7 @@ impl Workspace {
         }).collect();
         let others = if others.is_empty() { None } else { self.modules_plan(&others, cfg) };
         let mut got = Got::Missing;
+        let mut brought = String::new();
         for (package, fetched) in downloads {
             match fetched {
                 Fetched::Staged(mut staged) => {
@@ -8664,6 +8665,7 @@ impl Workspace {
                             self.package_index_keys(plan, native_keys, others.as_ref(), &package, &staged, &mut whole, cfg)
                         };
                         let got = staged.admit(&cache, &keys)?;
+                        for hash in staged.artifacts() { brought += &format!("{}\n", crate::artifact::hex(hash)); }
                         // What the build derived from the dependency set, of the top package, once the package is admitted:
                         // one that does not come leaves the package's admission as it is.
                         let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
@@ -8699,7 +8701,12 @@ impl Workspace {
         // tells a completion that started before it from one that saw it ([`Workspace::complete_dependencies`]).
         if matches!(got, Got::Unpacked { .. }) {
             let pending = self.completion_pending();
-            if let Err(e) = std::fs::create_dir_all(&self.state).and_then(|()| write_atomic(&pending, leap_sys::fs::unique_name().as_bytes())) {
+            let note = || -> std::io::Result<()> {
+                std::fs::create_dir_all(&self.state)?;
+                std::fs::OpenOptions::new().create(true).append(true).open(self.completion_artifacts())?.write_all(brought.as_bytes())?;
+                write_atomic(&pending, leap_sys::fs::unique_name().as_bytes())
+            };
+            if let Err(e) = note() {
                 log_warn(cfg, &format!("warning: {}: {e}", pending.display()));
             }
         }
@@ -9185,7 +9192,7 @@ impl Workspace {
         };
         // Completed before a set is made of them: its links would stay the prefixes.
         if full {
-            let status = self.complete_dependencies(cfg);
+            let status = self.complete_dependencies(true, cfg);
             if status != 0 { return status; }
         }
         self.ready_dependencies(&plan, &native_keys, cfg);
@@ -9488,6 +9495,12 @@ impl Workspace {
         self.state.join("completion-pending")
     }
 
+    /// The artifacts that this workspace's downloads brought since the last completion, a line each: what it completes besides those of the plan,
+    /// as a file that `lean` checked may import others. Another workspace's of the same packages are not its.
+    fn completion_artifacts(&self) -> PathBuf {
+        self.state.join("completion-artifacts")
+    }
+
     /// After a build that succeeded, when archives it or `leap cache get` admitted hold partial artifacts
     /// ([`Workspace::completion_pending`]): `leap cache complete` started apart from it, its output in
     /// `.lake/leap/completion.log`, to complete them while the network is there, so that a later build needs none of the
@@ -9573,29 +9586,31 @@ impl Workspace {
         let lock = self.state.join("completion.lock");
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else { return 1 };
         if file.try_lock().is_err() { return 0; }
-        let status = self.complete_dependencies(cfg);
+        let status = self.complete_dependencies(false, cfg);
         if status == 0 && let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) { self.ready_derived(cfg); }
         status
     }
 
     /// The partial artifacts of the workspace's dependencies completed, and the completion pending when it started no
     /// longer then (an archive admitted meanwhile leaves its own pending): the exit status.
-    fn complete_dependencies(&self, cfg: BuildCfg) -> i32 {
+    fn complete_dependencies(&self, full: bool, cfg: BuildCfg) -> i32 {
         let pending = std::fs::read(self.completion_pending()).ok();
         // A run apart from a read-only home cache (`lean_meta::cache_base_dir`) can complete none of its artifacts.
         if crate::elab::lean_meta::cache_base_dir().is_some() {
             log_warn(cfg, "error: ~/.cache/leap cannot be written here, so none of its partial artifacts can be completed: run `leap cache get --full` where it can");
             return 1;
         }
-        // The deferred parts of the partial artifacts of the workspace's dependency modules the user's cache has, and of
-        // those the workspace's archives brought (of a dependency the cache does not have whole), each deferred pack
-        // downloaded whole. No set is made of them first: its links would stay the prefixes.
+        // The deferred parts of the partial artifacts of the workspace's dependency modules the user's cache has, of those that its downloads
+        // brought, and, with `full`, of all that any brought of the packages that it pins. No set is made of them first: its links would stay the
+        // prefixes.
         let plan = self.plan(&[], cfg);
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
         let (mut hashes, _) = self.cached_dependencies(&plan, &native_keys, cfg.no_olean);
         let cache = crate::elab::lean_meta::cache_dir();
-        for (_, key) in self.package_keys(&plan) {
+        let brought = std::fs::read_to_string(self.completion_artifacts()).unwrap_or_default();
+        hashes.extend(brought.lines().filter_map(|hash| crate::artifact::of_hex(hash).ok()));
+        for (_, key) in self.package_keys(&plan).into_iter().filter(|_| full) {
             match crate::build::dependency_cache::admitted(&cache, &key) {
                 Ok(admitted) => hashes.extend(admitted),
                 Err(e) => {
@@ -9610,6 +9625,7 @@ impl Workspace {
             Ok(n) => {
                 if n > 0 { log_line(cfg, &format!("completed {n} artifacts from the leap cache's deferred packs")); }
                 if pending.is_some() && std::fs::read(self.completion_pending()).ok() == pending {
+                    let _ = std::fs::remove_file(self.completion_artifacts());
                     let _ = std::fs::remove_file(self.completion_pending());
                 }
                 0
@@ -9722,6 +9738,7 @@ impl Workspace {
             if archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::derived_missing(&a.key, &cache, &dependency_graph(&plan, &a.closure))) {
                 self.admit_archives(&plan, &native_keys, download_archives(archives, &plan, &self.base, cfg), cfg);
             }
+            self.note_unused(&plan, cfg);
             return Ok((plan, native_keys));
         }
         let archives = self.archives(&plan);
@@ -9745,7 +9762,16 @@ impl Workspace {
                 return Err(1);
             }
         }
+        self.note_unused(&plan, cfg);
         Ok((plan, native_keys))
+    }
+
+    /// Note the packages that the workspace pins and its plan `plan` has no module of, which `leap cache get` left in the archives: `lean` brings
+    /// their modules when a file imports them, as those of the packages that it took some of ([`Workspace::is_dependency_built`]).
+    fn note_unused(&self, plan: &Plan, cfg: BuildCfg) {
+        if crate::elab::lean_meta::cache_base_dir().is_some() { return; }
+        let unused = self.archives(plan).into_iter().filter(|a| a.modules.is_empty()).map(|a| a.key);
+        if let Err(e) = crate::build::dependency_cache::note_unused(&crate::elab::lean_meta::cache_dir(), unused) { log_warn(cfg, &format!("warning: the leap cache: {e}")); }
     }
 
     /// The manifest of the dependency package `package` for the release server's cache, with its packs, in `out`
@@ -9793,7 +9819,7 @@ impl Workspace {
                 fail(&format!("{}: the entry changed while its package was packed", path.display()));
             }
             crate::build::user_cache::Facts::remove(&mut value);
-            manifest.index.insert(crate::artifact::hex(key), value);
+            manifest.index.insert(crate::artifact::hex(key), &value);
             let artifact = crate::artifact::path(cache.store(), &entry.artifact);
             artifacts.push(artifact.strip_prefix(&root).expect("the store in the user's cache").to_path_buf());
         }
@@ -10289,8 +10315,9 @@ impl Workspace {
         if cfg.no_cache || cfg.olean_only { return false; }
         let (archives, cache) = (self.archives(plan), crate::elab::lean_meta::cache_dir());
         if !archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::had(&a.key, &cache)) { return false; }
-        let got = self.admit_archives(plan, &native_keys, download_archives(archives, plan, &self.base, cfg), cfg);
-        matches!(got, crate::build::dependency_cache::Got::Unpacked { .. }) && is_built()
+        self.admit_archives(plan, &native_keys, download_archives(archives, plan, &self.base, cfg), cfg);
+        // Also when another command has brought them meanwhile.
+        is_built()
     }
 
     /// The plan of `imports`, modules outside the toolchain that a file imports, or the first that `lean` does not find: one that
@@ -10444,7 +10471,7 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
     let (ended, others_ended) = std::sync::mpsc::channel::<()>();
     let mut others_ended = Some(others_ended);
     let toolchain = load_manifest(base).key();
-    
+
     let derived = std::sync::Arc::new(DerivedTurns::of(&archives));
     let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = archives.into_iter().enumerate().map(|(i, archive)| {
         let Archive { package, key, modules, closure } = archive;

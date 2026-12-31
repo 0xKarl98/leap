@@ -10,11 +10,11 @@ use crate::artifact::{Artifact, Hash, Section};
 use std::{collections::HashMap, io::{Read, Write}, path::{Path, PathBuf}};
 
 /// The most bytes of a first part, and of its columns, which are smaller but for their lists.
-const FIRST_PART: usize = 256 << 20;
+const FIRST_PART: usize = 64 << 20;
 const COLUMNS: usize = FIRST_PART + (1 << 20);
 /// The most bytes of a record, of a kernel section and of a header with its directory.
-const RECORD: usize = 1 << 20;
-const KERNEL: usize = 256 << 20;
+const RECORD: usize = 64 << 10;
+const KERNEL: usize = 64 << 20;
 const HEADER: usize = 4 << 20;
 /// The most bytes of the dictionary; how many first parts it is trained on at most, each a sample of this many bytes at most; and how many there
 /// have to be for one.
@@ -52,6 +52,8 @@ impl Singles {
         if self.modules.len() != n || [&self.first_parts, &self.kernels, &self.headers].iter().any(|lens| lens.len() != n) { return Err("tables of other lengths than the artifacts'".into()); }
         let hashes = self.artifacts.iter().map(|a| crate::artifact::of_hex(a)).collect::<Result<Vec<Hash>, _>>().map_err(|_| "an artifact not named by its hash")?;
         if hashes.iter().collect::<std::collections::HashSet<_>>().len() != n { return Err("an artifact twice".into()); }
+        if self.modules.iter().collect::<std::collections::HashSet<_>>().len() != n { return Err("two artifacts of one module".into()); }
+        if !super::dependency_cache::is_sha256(&self.id) || self.deferred.as_ref().is_some_and(|id| !super::dependency_cache::is_sha256(id)) { return Err("a file not named by a SHA-256".into()); }
         if self.dictionary > DICTIONARY as u64 { return Err(format!("a dictionary of {} bytes", self.dictionary)); }
         Ok((hashes, Pieces::new(std::iter::once(&self.dictionary).chain(&self.first_parts).chain(&self.kernels).chain(&self.headers).copied())?))
     }
@@ -75,13 +77,9 @@ impl Singles {
     pub(crate) const DICTIONARY_PIECE: usize = 0;
 }
 
-/// What the first parts are unpacked with: nothing, or the dictionary of the file that has them.
-pub(crate) struct Dictionary(Option<zstd::dict::DecoderDictionary<'static>>);
-
-impl Dictionary {
-    /// The dictionary that `piece` is, none when it is empty.
-    pub(crate) fn of(piece: &[u8]) -> Self { Dictionary((!piece.is_empty()).then(|| zstd::dict::DecoderDictionary::copy(piece))) }
-}
+/// What the first parts are unpacked with: the dictionary of the file that has them, none when it is empty. It is as the server sent it, and
+/// each piece's decoder takes it by itself, which refuses a damaged one.
+pub(crate) struct Dictionary(pub Vec<u8>);
 
 /// A dictionary for the packed forms `first_parts`: empty when they are too few for one.
 fn train(first_parts: &[Vec<u8>]) -> Result<Vec<u8>, String> {
@@ -102,10 +100,7 @@ fn pack(bytes: &[u8], dictionary: Option<&zstd::dict::EncoderDictionary<'_>>) ->
 
 /// What the piece `piece` unpacks to with `dictionary`, the whole of it: refused past `most` bytes.
 fn unpack(piece: &[u8], most: usize, dictionary: &Dictionary) -> Result<Vec<u8>, String> {
-    let mut decoder = match &dictionary.0 {
-        Some(dictionary) => zstd::stream::read::Decoder::with_prepared_dictionary(piece, dictionary),
-        None => zstd::stream::read::Decoder::with_buffer(piece),
-    }.map_err(|e| e.to_string())?;
+    let mut decoder = zstd::stream::read::Decoder::with_dictionary(piece, &dictionary.0).map_err(|e| e.to_string())?;
     decoder.window_log_max(super::dependency_cache::WINDOW_LOG).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     decoder.take(most as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -137,14 +132,14 @@ pub(crate) fn first_part(piece: &[u8], dictionary: &Dictionary) -> Result<(Vec<u
 
 /// The header with its directory of the artifact `hash` that `piece` holds: hashed by it.
 pub(crate) fn header(piece: &[u8], hash: &Hash) -> Result<Vec<u8>, String> {
-    let bytes = unpack(piece, HEADER, &Dictionary(None))?;
+    let bytes = unpack(piece, HEADER, &Dictionary(Vec::new()))?;
     if blake3::hash(&bytes).as_bytes() != hash { return Err("the header and directory are not the artifact's".into()); }
     Ok(bytes)
 }
 
 /// The kernel section `hash` that `piece` holds.
 pub(crate) fn kernel(piece: &[u8], hash: &Hash) -> Result<Vec<u8>, String> {
-    let bytes = unpack(piece, KERNEL, &Dictionary(None))?;
+    let bytes = unpack(piece, KERNEL, &Dictionary(Vec::new()))?;
     if blake3::hash(&bytes).as_bytes() != hash { return Err("the kernel section is not its directory's".into()); }
     Ok(bytes)
 }
@@ -181,8 +176,6 @@ pub(crate) fn write(store: &Path, artifacts: &[Hash], records: &HashMap<Hash, Re
     file.into_inner().map_err(|e| fail(e.into_error()))?.sync_all().map_err(fail)?;
     let [first_parts, kernels, headers] = lens;
     let singles = Singles { id: String::new(), packs: 0, deferred, artifacts: artifacts.iter().map(|a| crate::artifact::hex(a)).collect(), modules, dictionary: dictionary.len() as u64, first_parts, kernels, headers };
-    // As a reader takes the tables.
-    singles.places()?;
     Ok(singles)
 }
 
@@ -256,7 +249,7 @@ mod tests {
         for (i, hash) in hashes.iter().enumerate() {
             let piece = |part| { let (start, end) = pieces.place(singles.piece(part, i)); &file[start as usize..end as usize] };
             let whole = std::fs::read(crate::artifact::path(&store, hash)).unwrap();
-            let (first, record) = first_part(piece(Part::First), &Dictionary::of(&[])).unwrap();
+            let (first, record) = first_part(piece(Part::First), &Dictionary(Vec::new())).unwrap();
             let record = record.unwrap();
             assert_eq!(first, whole[..record.cut as usize]);
             partial::check_prefix(&first, hash, &record).unwrap();
@@ -288,16 +281,16 @@ mod tests {
     #[test]
     fn a_damaged_piece_is_refused() {
         let zeros = pack(&vec![0; HEADER + 1], None).unwrap();
-        assert!(zeros.len() < 10_000 && unpack(&zeros, HEADER, &Dictionary(None)).is_err() && unpack(&zeros, HEADER + 1, &Dictionary(None)).is_ok());
+        assert!(zeros.len() < 10_000 && unpack(&zeros, HEADER, &Dictionary(Vec::new())).is_err() && unpack(&zeros, HEADER + 1, &Dictionary(Vec::new())).is_ok());
         let columns = super::super::columns::encode(&[b"file"]);
         let two = super::super::columns::encode(&[b"file", b"file"]);
         let piece = |len: u32, record: &[u8], columns: &[u8]| pack(&[&len.to_le_bytes()[..], record, columns].concat(), None).unwrap();
-        assert_eq!(first_part(&piece(0, b"", &columns), &Dictionary(None)).unwrap().0, b"file");
+        assert_eq!(first_part(&piece(0, b"", &columns), &Dictionary(Vec::new())).unwrap().0, b"file");
         for (what, bad) in [("no length", pack(b"abc", None).unwrap()), ("a record past the end", piece(9, b"{}", b"")), ("a long record", piece(u32::MAX, b"{}", &columns)),
             ("no record", piece(2, b"{}", &columns)), ("two files", piece(0, b"", &two)), ("no file", piece(0, b"", b"")), ("more after it", piece(0, b"", &[&columns[..], b"x"].concat())),
             ("no frame", b"abc".to_vec()), ("a frame that ends early", { let p = piece(0, b"", &columns); p[..p.len() - 1].to_vec() })]
         {
-            assert!(first_part(&bad, &Dictionary(None)).is_err(), "{what}");
+            assert!(first_part(&bad, &Dictionary(Vec::new())).is_err(), "{what}");
         }
     }
 
@@ -317,8 +310,8 @@ mod tests {
         let (mut with, mut without) = (0, 0);
         for part in &parts {
             let piece = pack(part, Some(&prepared)).unwrap();
-            assert_eq!(first_part(&piece, &Dictionary::of(&dictionary)).unwrap().0, first_part(&pack(part, None).unwrap(), &Dictionary(None)).unwrap().0);
-            assert!(first_part(&piece, &Dictionary(None)).is_err());
+            assert_eq!(first_part(&piece, &Dictionary(dictionary.clone())).unwrap().0, first_part(&pack(part, None).unwrap(), &Dictionary(Vec::new())).unwrap().0);
+            assert!(first_part(&piece, &Dictionary(Vec::new())).is_err());
             with += piece.len();
             without += pack(part, None).unwrap().len();
         }

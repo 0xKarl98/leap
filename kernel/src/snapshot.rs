@@ -165,7 +165,7 @@ pub fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]
             Some(at) => bytes[1].get(at..at.checked_add(len)?),
         }
     };
-    let count = names.iter().map(|part| part.len() / 32).sum();
+    let count: usize = names.iter().map(|part| part.len() / 32).sum();
     let (mut keys, mut displays) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for part_of in names {
         if part_of.len() % 32 != 0 { return None; }
@@ -184,7 +184,7 @@ pub fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]
         }
     }
     // Half the slots are free: a name of a real image passes fewer than one taken slot on average.
-    let probes = 16 * count + 1024;
+    let probes = count.checked_mul(16)?.checked_add(1024)?;
     Some([crate::storage::table_within(&keys, probes)?, crate::storage::table_within(&displays, probes)?])
 }
 

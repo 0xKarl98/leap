@@ -35,6 +35,9 @@ const TERM: usize = 16;
 const NAMES_SECTION: usize = 7;
 const BYTES_SECTION: usize = 10;
 const TABLE_SECTIONS: [usize; 2] = [14, 15];
+/// The size of a name's row, and the most names of an image whose tables are made here: Mathlib's has a million.
+const NAME: usize = 32;
+const MOST_NAMES: usize = 1 << 24;
 /// The most sections and the most bytes of an image that a pack has, which are fewer than the kernel's format allows: a small slim form can name a
 /// large image.
 const MOST_SECTIONS: usize = 64;
@@ -233,6 +236,12 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
                 _ => return Err("names in another form than a slim image has".into()),
             }))
         };
+        // Two slots of 8 bytes for each name, up to a power of two: known before anything of their size is made.
+        let names = entries.get(NAMES_SECTION).ok_or("tables of names without the names")?[1];
+        let table = 8 * (2 * (names / NAME)).next_power_of_two().max(16);
+        if names % NAME != 0 || names / NAME > MOST_NAMES || TABLE_SECTIONS.iter().any(|&k| entries.get(k).is_some_and(|e| e[5] == TABLE && e[1] != table)) {
+            return Err("tables of names of another size than the names'".into());
+        }
         let (names, bytes) = (section(NAMES_SECTION)?, section(BYTES_SECTION)?);
         tables = Some(leap_kernel::snapshot::name_tables([names.0, &names.1], [bytes.0, &bytes.1]).ok_or("names of no image")?);
     }
