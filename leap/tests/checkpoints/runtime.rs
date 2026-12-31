@@ -3389,6 +3389,36 @@ run_meta do
   | .error (.alreadyDeclared _ `Live.rec) => pure ()
   | .error ex => throwError "unexpected kernel error: {ex.toMessageData {}}"
   | .ok _ => throwError "expected alreadyDeclared for visible Live.rec"
+
+run_meta do
+  let nat := mkConst ``Nat
+  let saved ← Meta.saveState
+  let id := mkLambda `n .default nat (mkBVar 0)
+  addDecl <| .defnDecl (← mkDefinitionValInferringUnsafe `N.rec_1 [] (← mkArrow nat nat) id .abbrev)
+  saved.restore
+
+  let n := mkConst `N
+  let listN := mkApp (mkConst ``List [0]) n
+  addDecl <| .inductDecl [] 0 [{
+    name := `N, type := mkSort 1, ctors := [{ name := `N.mk, type := ← mkArrow listN n }] }] false
+
+run_meta do
+  let nat := mkConst ``Nat
+  let id := mkLambda `n .default nat (mkBVar 0)
+  let s0 ← Meta.saveState
+  addDecl <| .defnDecl (← mkDefinitionValInferringUnsafe `V.rec [] (← mkArrow nat nat) id .abbrev)
+  let s1 ← Meta.saveState
+  s0.restore
+  addDecl <| .defnDecl (← mkDefinitionValInferringUnsafe `V.rec [] (← mkArrow nat nat) id .abbrev)
+  s1.restore
+
+  let v := mkConst `V
+  let decl := Declaration.inductDecl [] 0 [{
+    name := `V, type := mkSort 1, ctors := [{ name := `V.mk, type := v }] }] false
+  match (← getEnv).toKernelEnv.addDeclCore 0 0 decl none with
+  | .error (.alreadyDeclared _ `V.rec) => pure ()
+  | .error ex => throwError "unexpected kernel error for V.rec: {ex.toMessageData {}}"
+  | .ok _ => throwError "expected alreadyDeclared for restored visible V.rec"
 "#;
     fs::write(root.join("Test.lean"), src).unwrap();
     let mut command = Command::new(&leap);

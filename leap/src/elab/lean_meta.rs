@@ -11375,22 +11375,40 @@ impl<C: Core> Elab<C> {
     /// Publish a kernel-checked inductive block in the current environment.
     pub(super) fn declare_inductive(&mut self, block: &[crate::env::Const], nested: crate::env::NestedRecursors) -> Result<(), String> {
         use crate::env::Kind;
-        if block.iter().any(|c| self.m.branch_hides(c.name)) {
-            let mut names: Vec<_> = block.iter().map(|c| c.name).collect();
-            let mut types = block.iter().filter(|c| matches!(c.kind, Kind::Induct { .. }));
-            if let Some(first) = types.next() {
-                for ty in std::iter::once(first).chain(types) {
-                    names.push(self.m.st().names.str(ty.name, "rec"));
+        if self.m.has_branch_view() {
+            let mut has_visible = false;
+            let mut names = Vec::new();
+            for c in block {
+                if self.m.sees_name_in_view(c.name) {
+                    has_visible = true;
+                    break;
                 }
-                let nested = match self.m.env_get(first.name).map(|c| &c.kind) {
-                    Some(Kind::Induct { nnested, .. }) => *nnested,
-                    _ => 0,
-                };
-                for i in 1..=nested {
-                    names.push(self.m.st().names.str(first.name, &format!("rec_{i}")));
+                if self.m.branch_hides(c.name) {
+                    names.push(c.name);
                 }
             }
-            self.supersede_hidden_names(&names).map_err(|e| format!("{e:?}"))?;
+            if !has_visible {
+                let mut types = block.iter().filter(|c| matches!(c.kind, Kind::Induct { .. }));
+                if let Some(first) = types.next() {
+                    for ty in std::iter::once(first).chain(types) {
+                        if let Some(rec) = self.m.st_ref().names.find_str(ty.name, "rec") {
+                            if self.m.sees_name_in_view(rec) {
+                                has_visible = true;
+                                break;
+                            }
+                            if self.m.branch_hides(rec) {
+                                names.push(rec);
+                            }
+                        }
+                    }
+                    if !has_visible {
+                        self.m.extend_branch_hidden_nested_recursors(first.name, &mut names);
+                    }
+                }
+            }
+            if !has_visible && !names.is_empty() {
+                self.supersede_hidden_names(&names).map_err(|e| format!("{e:?}"))?;
+            }
         }
         self.checked_prefix().map_err(|e| format!("{e:?}"))?.declare_inductive(block, nested)
     }
