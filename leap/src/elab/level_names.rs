@@ -18,7 +18,7 @@ impl std::ops::Deref for LevelNames {
 impl LevelNames {
     pub(super) fn declare(&mut self, name: Name) { self.0.push(name); }
 
-    /// The list for a task or a branch of the elaboration, which goes on by itself.
+    /// The list for a task of the elaboration, which goes on by itself.
     pub(super) fn fork(&self) -> Self { Self(self.0.clone()) }
 
     /// Back to the first `len` names, those in force at a point of the same scope.
@@ -29,8 +29,8 @@ impl LevelNames {
 
     pub(super) fn replay(&mut self, names: Vec<Name>) { self.0.extend(names); }
 
-    /// The list that this elaboration goes on with after a part of it ran elsewhere: `names`, as Lean code left them, or as they
-    /// were when a proof was handed to another thread.
+    /// The list that the elaboration goes on with, `names`, after a part of it ran elsewhere: as Lean code left them, as they
+    /// were on the branch that is taken up again, or as they were when a proof was handed to another thread.
     pub(super) fn continue_with(&mut self, names: Vec<Name>) { self.0 = names; }
 }
 

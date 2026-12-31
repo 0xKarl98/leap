@@ -113,7 +113,7 @@ impl<C: Core> Elab<C> {
             }
         })?;
         let ty = self.m.mk_forall(&params, ty)?;
-        Ok(Header { ty, params, nindices, level_names: self.level_names.clone() })
+        Ok(Header { ty, params, nindices, level_names: self.level_names.to_vec() })
     }
 
     pub(super) fn inductive_header_sort(&mut self, t: Expr) -> R<(u32, Level)> {
