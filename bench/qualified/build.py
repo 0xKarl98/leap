@@ -20,7 +20,9 @@ module in the middle of a real project (project-edit); or
 of a fresh project over each tool's published Mathlib cache, its download included (new-project), the same with
 one more package, which has no published cache (new-project-more), of one that imports a few modules of Mathlib and one of another package
 (new-project-part), and with the download of its packages' sources
-(new-project-bare), where ARM is an extracted leap release (memory-milestone/run.sh's shapes root, user, cached, more, part and bare). Leap picks its own lanes. Each record
+(new-project-bare), where ARM is an extracted leap release (memory-milestone/run.sh's shapes root, user, cached, more, part and bare); or
+of `lean FILE` on small files without a project (lean-file), by stock or an extracted leap release, in a home that earlier runs filled
+(filled) and in a new one (new), its window the wall seconds alone (lean-file.py). Leap picks its own lanes. Each record
 says whether the build is a measurement (ok, or why not), with its window (bench/window.py: raw wall seconds,
 instructions, CPU time, disk reads). Every arm is measured by this checkout's scripts, whatever its own are."""
 import hashlib
@@ -41,7 +43,7 @@ PROJECTS = {'aeneas': SHARED / 'aeneas-lib/backends/lean', 'comppoly': SHARED / 
 MATHLIB = {'mathlib-workspace': 'root', 'mathlib-dependency': 'user', 'new-project': 'cached', 'new-project-more': 'more', 'new-project-part': 'part', 'new-project-bare': 'bare'}
 # The shapes over each tool's published cache.
 CACHED = ('cached', 'more', 'part', 'bare')
-UNITS = [*PROJECTS, *MATHLIB]
+UNITS = [*PROJECTS, *MATHLIB, 'lean-file']
 # Why a build is no measurement whose sampler ended before its first look (cgroup-anon-peak.py then says 0), or left nothing.
 UNSAMPLED = 'its memory was not sampled'
 # What measures stock's builds.
@@ -203,9 +205,25 @@ def mathlib(arm, name, out):
     return records
 
 
+def lean_file(arm, out):
+    records = []
+    for home in ('filled', 'new'):
+        found, peak = out / f'{home}.json', out / f'{home}.peak'
+        with open(out / f'{home}.log', 'w') as log:
+            r = subprocess.run(['bash', REPO / 'bench/sampled.sh', peak, os.environ.get('BENCH_CPUS', '0-7'), out / f'{home}-window.json', '--',
+                                'python3', '-B', REPO / 'bench/lean-file.py', arm, home, found], stdout=log, stderr=subprocess.STDOUT)
+        peak_bytes = int(peak.read_text().split()[0]) if r.returncode == 0 else 0
+        why = f'lean-file.py exited {r.returncode}' if r.returncode != 0 else None if peak_bytes > 0 else UNSAMPLED
+        records.append({'cache': home, 'ok': why is None, 'why': why, 'window': None if why else json.loads(found.read_text()), 'lanes': None, 'startupList': None,
+                        'peakCgroup': peak_bytes})
+    return records
+
+
 def unit(out, arm, name):
     if name in MATHLIB:
         records = mathlib(arm, name, out)
+    elif name == 'lean-file':
+        records = lean_file(arm, out)
     else:
         records = suite_stock(name, out) if arm == 'stock' else suite_leap(arm, name, out)
     (out / 'records.json').write_text(json.dumps([{'unit': name, **r} for r in records], indent=1) + '\n')

@@ -82,6 +82,18 @@ sys.exit({exit})
             self.assertTrue(records and not any(r['ok'] for r in records), name)
             self.assertIn('exited 2', records[0]['why'])
 
+    def lean_file(self, body):
+        """unit()'s records of `lean FILE`, whose sampled.sh, given PEAK CPUS WINDOW -- python3 -B lean-file.py ARM HOME OUT, does BODY."""
+        return self.unit('stock', 'lean-file', 'bench/sampled.sh', body)[0]
+
+    def test_lean_on_a_file_is_read_in_a_filled_and_in_a_new_home(self):
+        body = """[ $5-$6-$8 = python3--B-stock ] || exit 9\necho $PEAK > $1\necho '{"wallSeconds": 0.2}' > ${10}\n[ $9 != "$FAILS" ]\n"""
+        records = self.lean_file('PEAK=7 FAILS=\n' + body)
+        self.assertEqual([(r['cache'], r['ok'], r['why'], r['window'], r['peakCgroup']) for r in records],
+                         [(c, True, None, {'wallSeconds': 0.2}, 7) for c in ('filled', 'new')])
+        self.assertEqual([r['why'] for r in self.lean_file('PEAK=7 FAILS=new\n' + body)], [None, 'lean-file.py exited 1'])
+        self.assertEqual([r['why'] for r in self.lean_file('PEAK=0 FAILS=\n' + body)], ['its memory was not sampled'] * 2)
+
     EDITED = {'edit': "info: U/Basic.lean:7:0: 'editN' depends on axioms: [propext]\n[1/2] Built U.Basic (1s)\n[2/2] Built U (1s)",
               'project-edit': 'info: CompPoly/A.lean:7:0: editN (a b : ℕ) : a + b = b + a\n[1/3] Built CompPoly.A (1s)\n[2/3] Built CompPoly.B (1s)\n[3/3] Built CompPoly (1s)'}
     WINDOWS = [{**WINDOW, 'wallSeconds': s} for s in (3.0, 9.0, 4.0)]
