@@ -1889,31 +1889,11 @@ mod tests {
         assert_eq!(rt.trap_frames(), "prim_wait < waiter_outer");
         assert!(rt.trapped_frames.is_empty());
     }
+}
 
-    #[test]
-    fn capi_task_get_traps_on_failed_task() {
-        use crate::interp::{Kind, Own};
-        use crate::prog::Op;
-        fn boom(_rt: &mut Rt<NoHost>, _a: &[u64]) -> R<u64> { trap("capi boom") }
-        let mut rt = Rt::new(NoHost);
-        let prim_boom = test_named(&mut rt, "prim_boom");
-        rt.fns[prim_boom as usize].kind = Kind::prim(boom, Own::Borrow);
-        let task_inner = test_ir(&mut rt, "task_inner", 0,
-            vec![Op::Fap { x: 0, f: prim_boom, a: 0, n: 0 }, Op::Ret { y: 0 }], vec![]);
-
-        let failing = pending_task(&mut rt, Obj::scalar(0));
-        spawn(&mut rt, failing.clone(), HostState::default(), move |rt| {
-            let _ = rt.call(task_inner, &[])?;
-            Ok(())
-        });
-        // Task has already failed and published its trap message as its raw result cell; `lean_task_get` must trap
-        // instead of returning the trap message `String` to C as the task's value.
-        let trap_msg = {
-            let _guard = crate::capi::Current::enter(&mut rt, crate::interp::dispatch_from_c::<NoHost>);
-            // SAFETY: `failing` is a live `Task` object inside an active `Current` runtime.
-            let _ = unsafe { crate::capi::lean_task_get(failing.borrow().addr() as crate::obj::O) };
-            crate::capi::take_trap().expect("lean_task_get must trap on a failed task")
-        };
-        assert_eq!(trap_msg.0, "capi boom (in prim_boom < task_inner)");
-    }
+#[cfg(test)]
+pub(crate) fn failed_task_for_test<H: Host>(rt: &mut Rt<H>, msg: &str) -> Obj {
+    let t = pending_task(rt, Obj::scalar(0));
+    fail_task(rt, t.borrow(), Trap(msg.to_owned()));
+    t
 }

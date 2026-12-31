@@ -712,6 +712,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn task_get_and_state_trap_on_failed_task() {
+        struct NoHost;
+        impl crate::interp::Host for NoHost {
+            fn can_hold_local_handles(&self) -> bool { false }
+            fn ext_tag(_: &mut crate::interp::Rt<Self>, _: Ref<'_>) -> crate::interp::R<usize> { unreachable!() }
+            fn ext_proj<'a>(_: &mut crate::interp::Rt<Self>, _: Ref<'a>, _: usize) -> crate::interp::R<Ref<'a>> { unreachable!() }
+            fn ext_sproj(_: &mut crate::interp::Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> crate::interp::R<u64> { unreachable!() }
+        }
+        let mut rt = crate::interp::Rt::new(NoHost);
+        let failing = crate::tasks::failed_task_for_test(&mut rt, "capi boom");
+        let _guard = Current::enter(&mut rt, crate::interp::dispatch_from_c::<NoHost>);
+        // SAFETY: `failing` is a live failed `Task` object inside an active `Current` runtime.
+        let _ = unsafe { lean_task_get(word_to_o(failing.borrow().addr() as u64)) };
+        let trap_msg = take_trap().expect("lean_task_get must trap on a failed task");
+        assert_eq!(trap_msg.0, "capi boom");
+        // SAFETY: same live failed `Task` object.
+        let _ = unsafe { lean_io_get_task_state_core(word_to_o(failing.borrow().addr() as u64)) };
+        let state_trap = take_trap().expect("lean_io_get_task_state_core must trap on a failed task");
+        assert_eq!(state_trap.0, "capi boom");
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn cadical_in_process() {
