@@ -7,9 +7,10 @@
 # script wrote, regular files and directories only.
 #
 # Each invocation uses a fresh, never-recycled UID recorded in $HOME/.leap-unprivileged-uids, confirms all processes of
-# that UID have exited before copying OUT, and removes `ci`, `/Users/ci`, `/opt/leap`, and all temp files owned by that
-# UID before returning. Refuses to copy OUT or succeed if process inspection, stopping, or cleanup fails. Exits with the
-# script's status (or non-zero on isolation/cleanup failure).
+# that UID have exited before copying OUT, and removes `ci`, `/Users/ci`, `/opt/leap`, `/private/tmp` and
+# `/private/var/tmp` entries owned by that UID, and `ci`'s `DARWIN_USER_{DIR,TEMP_DIR,CACHE_DIR}` directories before
+# returning (distinct UIDs keep any other per-UID state separate). Refuses to copy OUT or succeed if process inspection,
+# stopping, or cleanup fails. Exits with the script's status (or non-zero on isolation/cleanup failure).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 real_path() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
@@ -18,7 +19,7 @@ shift 4
 
 uid_state=$HOME/.leap-unprivileged-uids
 
-if id ci > /dev/null 2>&1; then
+if id ci > /dev/null 2>&1 || dscl . -read /Users/ci > /dev/null 2>&1; then
   echo "release/macos/unprivileged.sh: refusing existing user 'ci'" >&2
   exit 1
 fi
@@ -66,7 +67,7 @@ stop_ci() {
 }
 
 clean_temp_files() {
-  local root remaining
+  local root remaining dir
   for root in /private/tmp /private/var/tmp; do
     sudo test -d "$root" || continue
     sudo find "$root" -mindepth 1 -user "$ci_uid" -prune -exec rm -rf -- {} + || {
@@ -82,18 +83,30 @@ clean_temp_files() {
       return 1
     fi
   done
-  if [ -n "${ci_darwin_dir:-}" ] && sudo test -e "$ci_darwin_dir"; then
-    sudo rm -rf -- "$ci_darwin_dir" || return 1
-    if sudo test -e "$ci_darwin_dir"; then
-      echo "release/macos/unprivileged.sh: failed to remove $ci_darwin_dir" >&2
+  for dir in ${ci_darwin_dirs[@]+"${ci_darwin_dirs[@]}"}; do
+    [ -n "$dir" ] && sudo test -e "$dir" || continue
+    sudo rm -rf -- "$dir" || return 1
+    if sudo test -e "$dir"; then
+      echo "release/macos/unprivileged.sh: failed to remove $dir" >&2
       return 1
     fi
-  fi
+  done
 }
 
 strict_cleanup() {
+  local attempt
   stop_ci || return 1
   sudo dscl . -delete /Users/ci || return 1
+  if dscl . -read /Users/ci > /dev/null 2>&1; then
+    echo "release/macos/unprivileged.sh: /Users/ci still exists in dscl after deletion" >&2
+    return 1
+  fi
+  # opendirectoryd can serve a deleted user briefly from its lookup cache after dscl -delete; flush and wait for id to clear.
+  for attempt in $(seq 1 50); do
+    sudo dscacheutil -flushcache 2>/dev/null || true
+    id ci > /dev/null 2>&1 || break
+    sleep 0.2
+  done
   if id ci > /dev/null 2>&1; then
     echo "release/macos/unprivileged.sh: user 'ci' still exists after deletion" >&2
     return 1
@@ -107,13 +120,14 @@ strict_cleanup() {
 }
 
 cleaned=0
-ci_darwin_dir=
+ci_darwin_dirs=()
 site=
 emergency_cleanup() {
   [ "$cleaned" = 1 ] && return 0
   [ -z "${site:-}" ] || rm -rf -- "$site" 2>/dev/null || true
   stop_ci || true
   sudo dscl . -delete /Users/ci 2>/dev/null || true
+  sudo dscacheutil -flushcache 2>/dev/null || true
   sudo rm -rf -- /Users/ci /opt/leap 2>/dev/null || true
   clean_temp_files || true
 }
@@ -141,12 +155,13 @@ site=
 sudo chown -R root:wheel /opt/leap
 sudo chmod -R a+rX,go-w /opt/leap
 
-# Record ci's per-user Darwin temp root if one exists (without scanning SIP-protected /private/var/folders/zz).
-ci_darwin_dir=$(sudo -u ci env -i HOME=/Users/ci USER=ci PATH=/usr/bin:/bin getconf DARWIN_USER_DIR 2>/dev/null || true)
-case "$ci_darwin_dir" in
-  /var/folders/*/* | /private/var/folders/*/*) ;;
-  *) ci_darwin_dir= ;;
-esac
+# Record ci's per-user Darwin directories if present (without scanning SIP-protected /private/var/folders/zz).
+for darwin_var in DARWIN_USER_DIR DARWIN_USER_TEMP_DIR DARWIN_USER_CACHE_DIR; do
+  dir=$(sudo -u ci env -i HOME=/Users/ci USER=ci PATH=/usr/bin:/bin getconf "$darwin_var" 2>/dev/null || true)
+  case "$dir" in
+    /var/folders/*/* | /private/var/folders/*/*) ci_darwin_dirs+=("$dir") ;;
+  esac
+done
 
 status=0
 (cd / && sudo -u ci env -i HOME=/Users/ci USER=ci PATH=/opt/leap/site/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \

@@ -48,14 +48,29 @@ class UnprivilegedTests(unittest.TestCase):
         p.chmod(0o755)
 
     def _install_stubs(self) -> None:
-        # id: succeeds only if state/ci_uid exists when asked about `ci`; otherwise delegates to /usr/bin/id.
+        # id: succeeds if state/ci_uid exists OR while stale_id counter > 0; otherwise delegates to /usr/bin/id.
         self._write_exec(
             "id",
             f"""#!/usr/bin/env bash
 if [ "${{1:-}}" = "ci" ]; then
-  [ -f "{self.state}/ci_uid" ] && exit 0 || exit 1
+  if [ -f "{self.state}/ci_uid" ]; then exit 0; fi
+  if [ -f "{self.state}/stale_id" ]; then
+    n=$(cat "{self.state}/stale_id")
+    if [ "$n" -gt 0 ]; then
+      echo $((n - 1)) > "{self.state}/stale_id"
+      exit 0
+    fi
+  fi
+  exit 1
 fi
 exec /usr/bin/id "$@"
+""",
+        )
+        # dscacheutil: records flush calls
+        self._write_exec(
+            "dscacheutil",
+            f"""#!/usr/bin/env bash
+echo "$*" >> "{self.state}/dscacheutil_calls"
 """,
         )
         # dscl: manages state/ci_uid
@@ -68,6 +83,10 @@ case "$*" in
     echo "root 0"
     if [ -f "{self.state}/ci_uid" ]; then echo "ci $(cat "{self.state}/ci_uid")"; fi
     ;;
+  ". -read /Users/ci")
+    if [ -f "{self.state}/ci_uid" ]; then echo "RecordName: ci"; exit 0; fi
+    exit 56
+    ;;
   ". -create /Users/ci")
     : > "{self.state}/ci_uid"
     ;;
@@ -78,6 +97,9 @@ case "$*" in
     ;;
   ". -delete /Users/ci")
     rm -f "{self.state}/ci_uid"
+    if [ -n "${{STALE_ID_HITS:-}}" ]; then
+      echo "$STALE_ID_HITS" > "{self.state}/stale_id"
+    fi
     ;;
   *)
     ;;
@@ -113,7 +135,7 @@ if args[:2] == ["-u", "ci"]:
             env[k] = v
             i += 1
         rest = [remap(a) for a in cmd[i:]]
-        if rest[:2] == ["getconf", "DARWIN_USER_DIR"]:
+        if rest[:1] == ["getconf"]:
             sys.exit(1)
         sys.exit(subprocess.run(rest, env=env).returncode)
     sys.exit(0)
@@ -123,6 +145,8 @@ if tool == "chown":
     sys.exit(0)
 if tool == "dscl":
     sys.exit(subprocess.run([{str(self.bin / 'dscl')!r}, *args[1:]]).returncode)
+if tool == "dscacheutil":
+    sys.exit(subprocess.run([{str(self.bin / 'dscacheutil')!r}, *args[1:]]).returncode)
 if tool == "pkill":
     (state / "pkill_calls").open("a").write(" ".join(args[1:]) + "\\n")
     sys.exit(0)
@@ -210,6 +234,13 @@ sys.exit(subprocess.run([tool, *remapped]).returncode)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refusing existing /opt/leap", r.stderr)
         self.assertTrue(marker.is_file())
+
+    def test_stale_opendirectory_cache_clears_after_flush(self) -> None:
+        out = self.tmp / "out_stale"
+        r = self._run(out, "pkg_stale", {"STALE_ID_HITS": "3"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((out / "result.txt").read_text().strip(), "ok:pkg_stale")
+        self.assertIn("-flushcache", (self.state / "dscacheutil_calls").read_text())
 
     def test_symlink_in_out_is_refused_and_still_cleans_up(self) -> None:
         out = self.tmp / "out_sym"
