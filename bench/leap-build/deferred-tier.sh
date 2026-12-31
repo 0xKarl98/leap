@@ -691,14 +691,13 @@ leap build --offline Proof > "$work/fresh-full-build.log" 2>&1 || { cat "$work/f
 no_cache_failure "$work/fresh-full-build.log"
 
 # 3c. `get --full` after a get that admitted the archive and ended before its marker: the cache's hits are completed,
-# and a build reading the proof then needs no server, though the set that the first get left links the prefixes. Base.More,
-# Base.Above and Base.Below, which the workspace does not import and only the marker would name, stay partial.
+# and a build reading the proof then needs no server, though the set that the first get left links the prefixes.
 consumer interrupted
 markers=$(find "$HOME/.cache/leap/downloads" -mindepth 2 -type f -regextype egrep -regex '.*/[0-9.]+/[0-9a-f]{64}')
 [ -n "$markers" ] || fail "interrupted: the get left no marker"
 rm $markers
 leap cache get --full > "$work/interrupted.log" 2>&1 || { cat "$work/interrupted.log" >&2; fail "interrupted: leap cache get --full failed"; }
-[ "$(partial)" = 3 ] || { cat "$work/interrupted.log" >&2; fail "interrupted: $(partial) artifacts still partial after --full, not those of Base.More, Base.Above and Base.Below alone"; }
+[ "$(partial)" = 0 ] || { cat "$work/interrupted.log" >&2; fail "interrupted: $(partial) artifacts still partial after --full"; }
 stop
 leap build --offline Proof > "$work/interrupted-build.log" 2>&1 || { cat "$work/interrupted-build.log" >&2; fail "interrupted: the build reading a proof failed offline after --full"; }
 no_cache_failure "$work/interrupted-build.log"
@@ -756,13 +755,16 @@ grep "^Proof.lean: " "$work/editor-down.log" > "$work/editor-down-proof.log" || 
 diff "$work/editor-down-proof.log" "$work/editor-up-proof.log" >&2 || fail "editor: other messages of Proof.lean with the server down than online"
 
 # 6b. A hover shows its constant's documentation, a cold entry of its module: of the modules that the file imports, that completes this one
-# alone. Opening the file the first time writes the kernel image of its imports, which completes them: they are cut back to their first
-# parts for the hover. Nothing completes them in the background, as the get's request for it is taken away.
+# alone. Opening the file the first time downloads them, as the workspace imports neither, and writes the kernel image of its imports, which
+# completes them: they are cut back to their first parts for the hover. Nothing completes them in the background, as the request for it that
+# each download leaves is taken away.
 consumer editor-hover
 rm .lake/leap/completion-pending
 printf 'module\n\nimport Base.Above\n\n#check Base.above\n' > Hover.lean
-before=$(partial)
+got=$(partial)
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean > "$work/editor-open.log" 2>&1 || { cat "$work/editor-open.log" >&2; fail "editor-hover: the language server failed on opening the file"; }
+settle
+rm -f .lake/leap/completion-pending
 python3 - "$HOME/.cache/leap" <<'PY'
 import json, os, sys
 cache = sys.argv[1]
@@ -770,7 +772,8 @@ for f in os.listdir(os.path.join(cache, 'partial')):
     if f.endswith('.json'):
         os.truncate(os.path.join(cache, 'artifacts', f[:-5] + '.oleap'), json.load(open(os.path.join(cache, 'partial', f)))['cut'])
 PY
-[ "$(partial)" = "$before" ] || fail "editor-hover: $(partial) artifacts partial once cut, not $before"
+before=$(partial)
+[ "$before" = $((got + 2)) ] || { cat "$work/editor-open.log" >&2; fail "editor-hover: opening the file left $before artifacts for $got, not the two it imports more"; }
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean > "$work/editor-open.log" 2>&1 || { cat "$work/editor-open.log" >&2; fail "editor-hover: the language server failed on opening the file again"; }
 [ "$(partial)" = "$before" ] || fail "editor-hover: opening the file again completed artifacts ($before partial before, $(partial) after)"
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean@Base.above > "$work/editor-hover.log" 2>&1 || { cat "$work/editor-hover.log" >&2; fail "editor-hover: the language server failed"; }
@@ -831,24 +834,27 @@ for i in 1 2 3; do
 done
 [ "$(images)" = $((n + 1)) ] || { cat "$work/own-image"?.log .lake/leap/ready.log >&2; fail "own-image: $(images) images after the builds, not $((n + 1))"; }
 
-# 8b. A module of a dependency that the workspace did not import at the get: a package comes whole, so that a build that comes to import it
-# takes it from the cache, without the server and with a home that cannot be written.
-for how in down written; do
+# 8b. A module of a dependency that the workspace did not import at the get: a build that comes to import it downloads it alone; without the
+# server, or with a home that cannot be written, it builds that module and no other of the dependencies' from source.
+for how in up down written; do
   consumer "later-$how"
   leap build Root > "$work/before.log" 2>&1 || { cat "$work/before.log" >&2; fail "later: the build before the import failed"; }
   settle
-  stop
+  [ $how = up ] || stop
   printf 'import Dep\nimport Base.More\n\ntheorem Later.more : Base.one + 1 = 2 := Base.more\n' > Later.lean
   printf '\nlean_lib Later\n' >> lakefile.lean
-  [ $how = down ] || cache_writable a-w
+  [ $how != written ] || cache_writable a-w
   leap build Later > "$work/later.log" 2>&1 && ok=1 || ok=
   cache_writable u+w
-  [ -n "$ok" ] && grep -q "Built Later" "$work/later.log" && ! grep -q "Built \(Dep\|Base\)" "$work/later.log" \
-    || { cat "$work/later.log" >&2; fail "later: the module did not come from the cache ($how)"; }
+  built=$(grep -o "Built \(Dep\|Base\)[A-Za-z0-9.]*" "$work/later.log" || true)
+  [ -n "$ok" ] && grep -q "Built Later" "$work/later.log" && [ "$built" = "$([ $how = up ] || echo "Built Base.More")" ] \
+    || { cat "$work/later.log" >&2; fail "later: the build did not get the module alone ($how)"; }
+  [ $how != up ] || grep -q "^downloaded base (1 modules" "$work/later.log" || { cat "$work/later.log" >&2; fail "later: the module was not downloaded alone"; }
 done
 
 # 8c. Two packages with a module of one name: one has an executable of the root Main, and the other, whose archive the server lacks, a
-# library Main with a native library that does not build. The first comes whole, its own Main with it, and the second's is left alone.
+# library Main with a native library that does not build. For a workspace that imports nothing yet the first comes whole, its own Main with it,
+# and the second's is left alone.
 pair=$work/pair
 before_pair=$HOME
 mkdir -p "$pair/pone" "$pair/qtwo" "$pair/ws"
@@ -880,7 +886,9 @@ cp -r "$pair/ws" "$pair/consumer-ws"
 cd "$pair/consumer-ws"
 cp "$pair/producer-ws/lake-manifest.json" .
 serve
+printf 'def Root.none : Nat := 0\n' > Root.lean
 leap cache get > "$work/pair-get.log" 2>&1 || { cat "$work/pair-get.log" >&2; fail "pair: leap cache get failed"; }
+cp "$pair/ws/Root.lean" Root.lean
 grep -q "^downloaded pone (2 modules" "$work/pair-get.log" && ! grep -q "warning: the leap cache\|qnative" "$work/pair-get.log" || { cat "$work/pair-get.log" >&2; fail "pair: pone did not come whole, or with a warning"; }
 leap build Root > "$work/pair-build.log" 2>&1 || { cat "$work/pair-build.log" >&2; fail "pair: the build failed"; }
 grep -q "Built Root" "$work/pair-build.log" && ! grep -q "Built \(Pone\|Main\)" "$work/pair-build.log" || { cat "$work/pair-build.log" >&2; fail "pair: the build made a module of pone's again"; }
@@ -921,6 +929,7 @@ for plan in cold warm; do
     rm -rf "$HOME/.cache/leap/index"
   fi
   touch "$pair/broken"
+  printf 'def Root.none : Nat := 0\n' > Root.lean
   leap cache get > "$work/three-get.log" 2>&1 || { cat "$work/three-get.log" >&2; fail "three: leap cache get failed ($plan)"; }
   grep -q "^downloaded rthree (2 modules" "$work/three-get.log" && ! grep -q "warning: the leap cache\|other does not build" "$work/three-get.log" || { cat "$work/three-get.log" >&2; fail "three: rthree did not come whole, or with a warning ($plan)"; }
   settle
