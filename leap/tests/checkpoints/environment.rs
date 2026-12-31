@@ -1538,6 +1538,50 @@ fn toml_workspace_needs_match_lake_options() {
     );
 }
 
+/// The configuration of a package written in Lean, once Lake has evaluated it, resolves another workspace without Lake: also with a library
+/// that needs another one first, whose key has the package's place in the first workspace.
+#[test]
+fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
+    use std::fs;
+    let fixture = Project::temporary("lean_needs_again");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("widgets/lakefile.lean", "import Lake\nopen Lake DSL System\n\npackage widgets where\n\ntarget stamp pkg : FilePath := do\n  let file := pkg.dir / \"stamp\"\n  \
+        buildFileUnlessUpToDate' file (IO.FS.writeFile file \"\")\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos where\n  needs := #[stamp]\n\n\
+        lean_lib Checks where\n  needs := #[Demos, Widgets]\n");
+    for (module, text) in [("Widgets", "def widget := 1\n"), ("Demos", "import Widgets\ndef demo := widget\n"), ("Checks", "import Demos\nexample : demo = 1 := rfl\n")] {
+        write(&format!("widgets/{module}.lean"), text);
+    }
+    write("other/lakefile.toml", "name = \"other\"\n");
+    let require = |name: &str| format!("[[require]]\nname = \"{name}\"\npath = \"../{name}\"\n\n");
+    for (ws, requires) in [("first", require("widgets")), ("second", require("widgets") + &require("other"))] {
+        write(&format!("{ws}/lakefile.toml"), &format!("name = \"{ws}\"\n\n{requires}[[lean_lib]]\nname = \"Root\"\n"));
+        write(&format!("{ws}/Root.lean"), "import Widgets\n");
+        write(&format!("{ws}/lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n"));
+    }
+    let needs = |ws: &str| {
+        let mut command = Command::new(&leap);
+        command.current_dir(root.join(ws)).args(["build", "@widgets/Checks"]).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
+            .env("LAKE_NO_CACHE", "1").env("LEAP_BUILD_LANES", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        let output = run_fixture_command(&mut command);
+        assert!(output.status.success(), "{ws}:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let plan: serde_json::Value = serde_json::from_slice(&fs::read(root.join(ws).join(".lake/leap/plan.json")).unwrap()).unwrap();
+        plan["needs"].clone()
+    };
+    let by_lake = needs("first");
+    assert!(by_lake.to_string().contains("@widgets/Demos") && by_lake.to_string().contains("@widgets/Widgets") && !by_lake.to_string().contains("stamp"), "{by_lake}");
+    // Lake makes the manifest of a workspace, and its evaluated configurations with it: what is resolved again is what counts.
+    needs("second");
+    fs::remove_dir_all(root.join("second/.lake")).unwrap();
+    assert_eq!(needs("second"), by_lake);
+    assert!(root.join("first/.lake/leap/config").exists() && !root.join("second/.lake/leap/config").exists(), "the second workspace was resolved by Lake");
+}
+
 #[test]
 fn empty_environment_is_the_engines() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/empty_environment.lean"))]);

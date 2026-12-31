@@ -1366,7 +1366,7 @@ fn canonicalize_observed(obs: &mut super::plan_cache::ObservedRecorder, path: &P
     obs.canonicalize(path)
 }
 
-const PKG_CONFIG_CACHE_VERSION: u32 = 1;
+const PKG_CONFIG_CACHE_VERSION: u32 = 2;
 
 /// Serialized `LeanConfig` extracted from a `lakefile.lean` package by `LakeOptions`.
 #[derive(Deserialize, Serialize, Clone)]
@@ -1393,6 +1393,25 @@ pub struct CachedLeanCfg {
     pub requires_module_system: bool,
 }
 
+/// A target that a library or executable needs first (`LakeOptions.neededTargetsJ`): of its own package when `package` is absent.
+#[derive(Deserialize, Serialize, Clone)]
+pub struct CachedNeed {
+    pub package: Option<String>,
+    pub name: String,
+    pub facet: Option<String>,
+}
+
+fn cached_needs_to_keys(needs: &[CachedNeed]) -> Option<Vec<BuildKey>> {
+    needs.iter().map(|need| {
+        let owner = need.package.as_deref().map_or(Some(LeanName::anonymous()), LeanName::parse)?;
+        let target = BuildKey::PackageTarget(owner, LeanName::parse(&need.name)?);
+        Some(match &need.facet {
+            Some(facet) => BuildKey::Facet(Box::new(target), LeanName::parse(facet)?),
+            None => target,
+        })
+    }).collect()
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedLibCfg {
@@ -1405,6 +1424,8 @@ pub struct CachedLibCfg {
     #[serde(default)]
     pub precompile_imports: bool,
     pub has_extra_deps: bool,
+    /// Those of its package and `extraDepTargets` too.
+    pub needs: Vec<CachedNeed>,
     /// Absent from the package configurations of toolchain sets published before it: Lake's default, `leanArts`.
     #[serde(default)]
     pub elab_only_default: bool,
@@ -1421,6 +1442,8 @@ pub struct CachedExeCfg {
     pub root: String,
     pub exe_name: String,
     pub has_extra_deps: bool,
+    /// Those of its package and `extraDepTargets` too.
+    pub needs: Vec<CachedNeed>,
     #[serde(default)]
     pub support_interpreter: bool,
     #[serde(default)]
@@ -1481,10 +1504,6 @@ pub struct CachedPkgConfig {
     pub precompile_imports: bool,
     pub more_global_server_args: Vec<String>,
     pub has_extra_dep_targets: bool,
-    /// Whether a target may need Lean code of the workspace first (`needsJ?`), which is Lake's to say. Absent from the package
-    /// configurations of toolchain sets published before it.
-    #[serde(default)]
-    pub may_need_lean: bool,
     pub has_extern_libs: bool,
     /// Absent from package configurations of toolchain sets published before native executable metadata was added.
     #[serde(default)]
@@ -1572,7 +1591,6 @@ fn cached_pkg_to_parsed(
     ws_idx: u64,
     assigned_name: Option<LeanName>,
 ) -> Option<ParsedPkgCfg> {
-    if c.may_need_lean { return None; }
     let orig_name = LeanName::parse(&c.orig_name)?;
     let base_name = assigned_name.unwrap_or_else(|| orig_name.clone());
     let key_name = base_name.push_num(ws_idx);
@@ -1597,7 +1615,7 @@ fn cached_pkg_to_parsed(
             precompile_imports: lib.precompile_imports,
             has_extra_deps: lib.has_extra_deps,
             extra_dep_targets: Vec::new(),
-            needs: Vec::new(),
+            needs: cached_needs_to_keys(&lib.needs)?,
             elab_only_default: lib.elab_only_default,
             custom_native_facet: lib.custom_native_facet.clone(),
             lean: cached_lean_cfg_to_parsed(&lib.lean)?,
@@ -1612,7 +1630,7 @@ fn cached_pkg_to_parsed(
             exe_name: exe.exe_name.clone(),
             has_extra_deps: exe.has_extra_deps,
             extra_dep_targets: Vec::new(),
-            needs: Vec::new(),
+            needs: cached_needs_to_keys(&exe.needs)?,
             support_interpreter: exe.support_interpreter,
             shared_lean: exe.shared_lean,
             exe_only_link_args: exe.exe_only_link_args.clone(),
@@ -3307,7 +3325,6 @@ mod tests {
                 precompile_imports: false,
                 more_global_server_args: Vec::new(),
                 has_extra_dep_targets: false,
-                may_need_lean: false,
                 has_extern_libs: false,
                 has_native_exe_meta: true,
                 enable_artifact_cache: None,
@@ -3623,7 +3640,6 @@ scope = "org"
                 precompile_imports: false,
                 more_global_server_args: Vec::new(),
                 has_extra_dep_targets: false,
-                may_need_lean: false,
                 has_extern_libs: false,
                 has_native_exe_meta: true,
                 enable_artifact_cache: None,
