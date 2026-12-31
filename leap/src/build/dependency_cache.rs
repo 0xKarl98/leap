@@ -895,10 +895,23 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         // The packs stream in first, one after the other, and the derived packs right after them: the link carries them
         // while the packs' artifacts are checked.
         let all = needed == Some(Needed::All);
+        // What stands between here and the server may not pass on a request for many ranges or its answer: the pack comes by a plain one, when the
+        // single artifacts do not come or are not what their hashes say.
+        let whole = |e: String| {
+            eprintln!("warning: the leap cache: {e}: downloading the whole package instead");
+            stream_packs(server, &url, &manifest, &staging, progress)
+        };
+        let mut one_by_one = false;
         let streamed = match &needed {
             None => None,
             Some(needed) => Some(match chosen(&manifest, needed).map_err(|e| format!("{url}: {e}"))? {
-                Some(some) => stream_singles(server, &some, &staging, progress)?,
+                Some(some) => match stream_singles(server, &some, &staging, progress) {
+                    Ok(streamed) => {
+                        one_by_one = true;
+                        streamed
+                    }
+                    Err(e) => whole(e)?,
+                },
                 None => stream_packs(server, &url, &manifest, &staging, progress)?,
             }),
         };
@@ -923,8 +936,13 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
             },
         };
         if let Some((packs, streamed_bytes)) = streamed {
-            artifacts = check_packs(packs, &url, server)?;
-            bytes = streamed_bytes;
+            (artifacts, bytes) = match check_packs(packs, &url, server) {
+                Err(e) if one_by_one => {
+                    let (packs, bytes) = whole(e)?;
+                    (check_packs(packs, &url, server)?, bytes)
+                }
+                checked => (checked?, streamed_bytes),
+            };
             // Of a pack too, only what is needed: the package's other modules may import packages that the workspace has nothing of.
             if let Some(Needed::Some(modules)) = &needed { artifacts.retain(|a| modules.contains(&a.module)); }
             if let Some(singles) = &manifest.singles { singles.kernels_of(&format!("{server}/{}", singles_path(&singles.id)), artifacts.iter_mut().filter_map(|a| Some((a.hash, a.record.as_mut()?))))?; }
@@ -2943,11 +2961,15 @@ pub(super) mod tests {
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, &bytes).unwrap();
         for what in ["damaged", "missing"] {
+            // They come out of the pack then, and no others.
             let cache = root.join(what);
-            assert!(get(&cache, some(&[0, 5, 30])).is_err(), "{what}");
-            assert!(has(&cache).is_empty() && !had(&key, &cache), "{what}");
+            assert!(matches!(get(&cache, some(&[0, 5, 30])).unwrap(), Got::Unpacked { modules: 3, .. }), "{what}");
+            assert_eq!(has(&cache), [0, 5, 30], "{what}");
             let _ = std::fs::remove_file(&file);
         }
+        std::fs::remove_file(&packed.path).unwrap();
+        let cache = root.join("neither");
+        assert!(get(&cache, some(&[0, 5, 30])).is_err() && has(&cache).is_empty() && !had(&key, &cache));
         let _ = std::fs::remove_dir_all(&root);
     }
 
