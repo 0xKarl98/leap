@@ -8703,7 +8703,7 @@ impl Workspace {
             let pending = self.completion_pending();
             let note = || -> std::io::Result<()> {
                 std::fs::create_dir_all(&self.state)?;
-                std::fs::OpenOptions::new().create(true).append(true).open(self.completion_artifacts())?.write_all(brought.as_bytes())?;
+                std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(self.completion_artifacts())?, brought.as_bytes())?;
                 write_atomic(&pending, leap_sys::fs::unique_name().as_bytes())
             };
             if let Err(e) = note() {

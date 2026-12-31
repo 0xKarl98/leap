@@ -2761,7 +2761,7 @@ pub(super) mod tests {
         let snapshot_files = derived_files(&from, &set.key).unwrap().snapshot.unwrap();
         let Packed { id: snapshot_id, .. } = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap();
         let key = [7; 32];
-        let index = [(crate::artifact::hex(&[1; 32]), entry(&hash))].into();
+        let index = [(crate::artifact::hex(&[1; 32]), entry(&hash))].into_iter().collect();
         let refs = DerivedRefs { set: crate::artifact::hex(&set.key), roots: vec!["B".into()], image: None, image_bytes: 0, modules: vec!["B".into()], snapshot: Some(snapshot_id) };
         write_manifest(&key, &Manifest { packs: vec![id], index, derived: vec![refs.clone()], singles: None }, &out).unwrap();
         let server = serve(out.clone());
@@ -2820,7 +2820,7 @@ pub(super) mod tests {
         let Packed { id: snapshot_id, .. } = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap();
         let key = [7; 32];
         let index_key = [1; 32];
-        let index = [(crate::artifact::hex(&index_key), entry(&hash))].into();
+        let index = [(crate::artifact::hex(&index_key), entry(&hash))].into_iter().collect();
         let refs = DerivedRefs { set: crate::artifact::hex(&set.key), roots: vec!["B".into()], image: None, image_bytes: 0, modules: vec!["B".into()], snapshot: Some(snapshot_id.clone()) };
         write_manifest(&key, &Manifest { packs: vec![id], index, derived: vec![refs], singles: None }, &out).unwrap();
         let gate = PathBuf::from(format!("{}.gate", out.join(pack_path(&snapshot_id)).display()));
