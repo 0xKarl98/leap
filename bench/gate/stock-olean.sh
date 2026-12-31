@@ -323,7 +323,8 @@ for phase in read decode records install; do
   remove "$w/fault-$phase" "$w/home-fault-$phase"
 done
 
-cp -al "$S/ml-check" "$w/mathlib" 2>/dev/null || { remove "$w/mathlib"; cp -r "$S/ml-check" "$w/mathlib"; }
+# A copy also of a checkout that is a link here: the build writes into it.
+cp -alH "$S/ml-check" "$w/mathlib" 2>/dev/null || { remove "$w/mathlib"; cp -rH "$S/ml-check" "$w/mathlib"; }
 remove "$w/mathlib/.lake/leap"
 build mathlib "$w/mathlib" Mathlib.Logic.Equiv.Array Mathlib.Computability.TuringMachine.ToPartrec; code=$?
 n=$(converted "$w/mathlib"); all=$(rows "$w/mathlib")
