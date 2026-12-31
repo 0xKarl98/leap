@@ -72,7 +72,8 @@ enum RawIdent {
     FVar(FVarName),
 }
 
-/// The bytes of the file that a reference's syntax takes, from the start to the end. They order as their [`LspRange`]s do.
+/// The bytes of the file that a reference's syntax takes, from the start to the end, each where a character starts or at the end of the file:
+/// so they are the same, and order, as their [`LspRange`]s.
 type ByteRange = (usize, usize);
 
 #[derive(Clone, Debug)]
@@ -231,7 +232,7 @@ impl IleanCollector {
                 };
                 self.raw_refs.push(RawRef {
                     ident,
-                    range,
+                    range: self.within_text(range),
                     parent_decl: parent_decl.cloned(),
                     is_binder: ti.is_binder(),
                 });
@@ -244,7 +245,7 @@ impl IleanCollector {
                 let ident = self.const_ident_from_lean_name(elab, fi.proj_name());
                 self.raw_refs.push(RawRef {
                     ident,
-                    range,
+                    range: self.within_text(range),
                     parent_decl: parent_decl.cloned(),
                     is_binder: false,
                 });
@@ -257,7 +258,7 @@ impl IleanCollector {
                 let ident = self.const_ident_from_lean_name(elab, decl_name);
                 self.raw_refs.push(RawRef {
                     ident,
-                    range,
+                    range: self.within_text(range),
                     parent_decl: parent_decl.cloned(),
                     is_binder: false,
                 });
@@ -270,13 +271,20 @@ impl IleanCollector {
                 let ident = self.const_ident_from_lean_name(elab, decl_name);
                 self.raw_refs.push(RawRef {
                     ident,
-                    range,
+                    range: self.within_text(range),
                     parent_decl: parent_decl.cloned(),
                     is_binder: false,
                 });
             }
             _ => {}
         }
+    }
+
+    /// An elaborator can give any position to its syntax: one in the middle of a character or past the end is the one before it in the
+    /// file, as in an [`LspRange`].
+    fn within_text(&self, (start, end): (usize, usize)) -> ByteRange {
+        let text = self.file_map.text();
+        (text.floor_char_boundary(start), text.floor_char_boundary(end))
     }
 
     fn expr_ident(&mut self, elab: &Elab<Meta>, expr: Ref<'_, lean::Expr>) -> Option<RawIdent> {
@@ -746,6 +754,15 @@ mod tests {
             (&[Comp::Str("x y"), Comp::Str("_hyg"), Comp::Num(3)], "x y._hyg.3"), (&[Comp::Str("n✝")], "n✝"), (&[], "[anonymous]"), (&[Comp::Str("a»")], "a»"),
         ] {
             assert_eq!(super::name_text(parts), text);
+        }
+    }
+
+    #[test]
+    fn positions_within_a_character_are_those_of_its_start() {
+        let c = IleanCollector::new("M".into(), "𝕜x", Vec::new());
+        for (range, within) in [((0, 4), (0, 4)), ((1, 4), (0, 4)), ((3, 5), (0, 5)), ((4, 6), (4, 5)), ((9, 9), (5, 5))] {
+            assert_eq!(c.within_text(range), within);
+            assert_eq!(LspRange::from_bytes(&c.file_map, range), LspRange::from_bytes(&c.file_map, within));
         }
     }
 
