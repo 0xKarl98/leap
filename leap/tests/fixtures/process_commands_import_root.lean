@@ -114,6 +114,9 @@ run_cmd do
     logInfo m!\"INNER: {(← m.toString).trimAsciiEnd}\"
   logInfo m!\"INNER_PRIV={cmd.commandState.env.contains (mkPrivateName inner `testInner)}\"
 private def outside := 9
+#check Lean.Name
+#check Name
+run_cmd logInfo m!\"OUTER_MOD={(← getEnv).mainModule}\"
 theorem outerThm : True := by sorry
 "
   let (eNested, mNested, _) ← runCmds outerBase nestedSrc "Outer.lean"
@@ -121,6 +124,9 @@ theorem outerThm : True := by sorry
     mNested.any (fun s => s.contains "INNER: Inner.lean:1:8: warning: declaration uses `sorry`") &&
     mNested.any (fun s => s.contains "INNER: Inner.lean:2:7: error") &&
     mNested.any (fun s => s.contains "INNER_PRIV=true") &&
+    mNested.any (fun s => s == "Lean.Name : Type") &&
+    (mNested.filter (· == "Lean.Name : Type")).length == 2 &&
+    mNested.any (fun s => s == "OUTER_MOD=Outer") &&
     mNested.any (fun s => s.startsWith "Outer.lean:" && s.contains "warning: declaration uses `sorry`") &&
     eNested.contains (mkPrivateName outerBase `outside)
 
@@ -159,10 +165,15 @@ run_cmd do
   let s2 ← Elab.IO.processCommandsIncrementally ictx {} (Elab.Command.mkState env {} {}) (some s1)
   for m in s2.commandState.messages.toList do
     logInfo m!\"INC: {(← m.toString).trimAsciiEnd}\"
+#check Lean.Name
+#check Name
+run_cmd logInfo m!\"OUTER_INC_MOD={(← getEnv).mainModule}\"
 "
   let (eNestedInc, mNestedInc, _) ← runCmds outerBase nestedIncSrc "OuterInc.lean"
   let nestedIncOk :=
-    mNestedInc.any (fun s => s.contains "INC: InnerInc.lean:1:8: warning: declaration uses `sorry`")
+    mNestedInc.any (fun s => s.contains "INC: InnerInc.lean:1:8: warning: declaration uses `sorry`") &&
+    (mNestedInc.filter (· == "Lean.Name : Type")).length == 2 &&
+    mNestedInc.any (fun s => s == "OUTER_INC_MOD=Outer")
 
   let noLeakAll := [e1, eCustom, e2, e3, e4, e5a, e5b, eBad, eBranchA, eBranchB, eNested, eMod, eNestedInc].all noRootLeak
 
