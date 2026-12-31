@@ -3025,3 +3025,10 @@ fn a_macro_that_declines_is_asked_once() {
         ("AeneasMeta", include_str!("../fixtures/declining_macro.lean")),
     ]);
 }
+
+/// Recursors, dependent and inherited fields, expected types, matches that leave cases out, list syntax, the reducibility of well-founded recursion
+/// and the principles of functional induction.
+#[test]
+fn declarations_of_each_kind_are_stocks() {
+    check_project(&[("CompPoly", include_str!("../fixtures/elaboration_cases.lean"))]);
+}
