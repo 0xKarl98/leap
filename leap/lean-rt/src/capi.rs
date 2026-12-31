@@ -257,6 +257,12 @@ unsafe fn apply(f: O, args: &[O]) -> O {
     ran(unsafe { apply(rt, f, args) })
 }
 
+#[cfg(test)]
+pub(crate) fn test_run_callback(f: impl FnOnce(*mut ()) -> crate::interp::R<O>) -> O {
+    let (rt, _, _) = current();
+    ran(f(rt))
+}
+
 /// The C definition of an `@[export]` declaration (`lean_native::export_code`) calls the declaration here: the one named
 /// `name` (`native::encode_name`'s bytes), with the `n` words at `args` as its parameters take them, on the runtime whose
 /// call into C runs on this thread.
