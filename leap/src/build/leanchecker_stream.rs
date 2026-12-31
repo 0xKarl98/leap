@@ -4,13 +4,13 @@
 //! Architecture:
 //! - The clean parent process runs the modeled typed `leap_kernel::parse::Input` API, closed-world checks,
 //!   duplicate-theorem checks, post-flush inductive/constructor/recursor/quotient comparisons, and exit status.
-//!   It never opens or decodes `.olean` or `.oleap` files.
+//!   Only the child decodes declarations from `.olean` or `.oleap` files for replay.
 //! - A fresh child executable (`--leanchecker-decode-child`) discovers the transitive import graph in parallel,
 //!   decodes `.oleap` (`Section::Module` + `Section::Constants` only, never `Section::Kernel`) and `.olean`
 //!   files in parallel across worker threads, deduplicates names and universe levels globally across the stream,
 //!   and writes validated binary module frames over a stdout pipe to the parent.
-//! - Any truncated stream, protocol error, invalid index, disallowed omitted proof, or non-zero child exit is a
-//!   hard failure in the parent.
+//! - Acceptance requires a complete stream with valid indices and proof coverage, and a successful child exit.
+//!   A restart with exact module views discards the flat attempt and checks a new stream.
 
 use super::const_section::{ConstSection, RawConstKind};
 use super::olean_safe::{ObjRef, OleanBufPool, SafeOlean, Val};
@@ -3717,7 +3717,7 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
 }
 
 // ---------------------------------------------------------------------------
-// Clean parent pipe reader & strict validation (parent NEVER opens .olean/.oleap)
+// Parent pipe reader and validation of decoded declarations
 // ---------------------------------------------------------------------------
 
 /// Stream indices only. The reader has no kernel handles and never accesses the input.
@@ -3751,6 +3751,7 @@ struct WireReader<R: Read> {
 
 impl<R: Read> WireReader<R> {
     fn new(r: R) -> Self {
+        // Both replay paths start their handle vectors with the anonymous name and level zero.
         Self { r, names: 1, levels: 1 }
     }
     #[inline]
@@ -5677,6 +5678,17 @@ fn spawn_decoder_child(req: &DecodeRequest) -> Result<(std::process::Child, Wire
     Ok((child, WireReader::new(BufReader::with_capacity(256 * 1024, stdout))))
 }
 
+// Dropping the completion callback on an early return must unblock a pending pipe read
+// before leaving the thread scope, including on a restart with exact module views.
+struct Decoder(Option<std::process::Child>);
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            kill_child(child);
+        }
+    }
+}
+
 fn finish_child(mut child: std::process::Child, reader: &mut WireReader<BufReader<std::process::ChildStdout>>) -> Result<(), String> {
     // Confirm no trailing bytes after TAG_EOF.
     let mut extra = [0u8; 1];
@@ -6611,17 +6623,6 @@ fn run_isolated_check_inner(
         );
     }
 
-    // Dropping the completion callback on an early return must unblock a pending pipe read
-    // before leaving the thread scope, including on a restart with exact module views.
-    struct Decoder(Option<std::process::Child>);
-    impl Drop for Decoder {
-        fn drop(&mut self) {
-            if let Some(child) = self.0.take() {
-                kill_child(child);
-            }
-        }
-    }
-
     let mut decoder = Decoder(Some(child));
     match replay_flat_stream(
         &mut reader, header, req, verbose, silent, t_total, emit_timing, k_threads, allowed_axioms_opt,
@@ -7021,6 +7022,22 @@ mod tests {
             decode_threads: Some(1),
             sandbox_ro_paths: None,
         };
+        #[cfg(panic = "unwind")]
+        {
+            struct PanickingReader;
+            impl Read for PanickingReader {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    panic!("test reader failure")
+                }
+            }
+            let bytes = encode_header(&[("A", false, true)]);
+            let header = WireReader::new(&bytes[..]).read_header(&req.targets).unwrap();
+            let result = replay_flat_stream(
+                &mut WireReader::new(PanickingReader), header, &req, false, true, Instant::now(), false,
+                std::num::NonZeroUsize::MIN, None, |_| panic!("unexpected EOF"),
+            );
+            assert_eq!(result.err().unwrap(), "decoder pipe reader panicked");
+        }
         let mut bytes = encode_header(&[("A", false, true)]);
         let mut writer = WireWriter::new(&mut bytes);
         writer.write_module(0, &DecodedMod { consts: vec![], arena: ModArena::new(), unexposed_defs: vec![] }).unwrap();
@@ -7614,6 +7631,36 @@ mod tests {
         // 1. Crafted artifact: `A` declares unused `axiom cheat`, `M` (not importing `A`) declares
         //    `theorem bad := cheat`. Flat mode must fall back to views, and views must reject `bad`.
         let hostile = build_stream(&[("A", mk_unused_axiom_mod("cheat")), ("M", mk_crafted_use_mod("bad", "cheat"))]);
+        // A restart must close a stalled writer before joining the reader. The child
+        // emits a byte after a deadline so a missing cancellation fails instead of hanging.
+        {
+            struct StalledPipe(std::process::ChildStdout);
+            impl Read for StalledPipe {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let n = self.0.read(buf)?;
+                    assert_eq!(n, 0, "decoder was not cancelled");
+                    Ok(n)
+                }
+            }
+            let mut child = Command::new("python3").args(["-c", "import time; time.sleep(20); print(1)"])
+                .stdout(Stdio::piped()).spawn().unwrap();
+            let pipe = StalledPipe(child.stdout.take().unwrap());
+            let decoder = Decoder(Some(child));
+            let mut eof = Vec::new();
+            WireWriter::new(&mut eof).write_eof(2, 0, 0, 0).unwrap();
+            let mut reader = WireReader::new(hostile.strip_suffix(&eof[..]).unwrap().chain(pipe));
+            let req = DecodeRequest {
+                fresh: true, skip_import_thm_proofs: false, targets: vec!["A".into(), "M".into()],
+                oleap_set_dir: None, lean_path: vec![], release_core_dir: None, report_target_err: false,
+                decode_threads: Some(1), sandbox_ro_paths: None,
+            };
+            let header = reader.read_header(&req.targets).unwrap();
+            let outcome = replay_flat_stream(
+                &mut reader, header, &req, false, true, Instant::now(), false, one, Some(&[]),
+                move |_| { drop(decoder); panic!("unexpected EOF") },
+            ).unwrap();
+            assert!(matches!(outcome, FlatStreamOutcome::NeedViewsFallback));
+        }
         for allowed in [&[][..], &["cheat"][..]] {
             let (fell_back, res) = run_flat_and_views(&hostile, &["A", "M"], allowed);
             assert!(fell_back, "flat mode must fall back to views on out-of-scope axiom ref (allowed={allowed:?})");
