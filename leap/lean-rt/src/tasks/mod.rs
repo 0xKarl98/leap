@@ -92,6 +92,7 @@ struct Context {
     native_cell_context: *const usize,
     native_trapped: u64,
     native_trap: Option<Trap>,
+    capi: crate::capi::FiberState,
     host: HostState,
 }
 
@@ -108,6 +109,7 @@ impl Context {
             native_cell_context: &ESCAPED_CONTEXT,
             native_trapped: 0,
             native_trap: None,
+            capi: crate::capi::FiberState::default(),
             host: HostState::default(),
         }
     }
@@ -353,6 +355,7 @@ fn swap_context<H: Host>(rt: &mut Rt<H>, ctx: &mut Context, saving: bool) {
         ctx.native_trapped = st.ctx.trapped.replace(ctx.native_trapped);
         std::mem::swap(&mut st.trap, &mut ctx.native_trap);
     }
+    crate::capi::swap_fiber_state(&mut ctx.capi);
     let beats = if saving { H::heartbeats(rt) } else { 0 };
     // The host swaps each fiber's fractional work with its registers.
     // Only the whole counter is thread-local. IO.setNumHeartbeats would

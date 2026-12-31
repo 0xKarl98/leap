@@ -216,24 +216,42 @@ pub unsafe extern "C" fn lean_uint32_of_big_nat(o: O) -> u32 {
 /// declarations it calls, and the first trap they raised.
 pub struct Current {
     previous: Option<(*mut (), Apply, Call)>,
+    previous_trapped: Option<crate::interp::Trap>,
 }
 
 type Apply = unsafe fn(*mut (), O, &[O]) -> crate::interp::R<O>;
 type Call = unsafe fn(*mut (), *const u8, &[u64]) -> crate::interp::R<u64>;
+
+/// Per-fiber C ABI callback state (`CURRENT` and `TRAPPED`), swapped with the thread-locals across [`crate::tasks`]
+/// fiber switches so concurrent C calls on different fibers stay isolated.
+#[derive(Default)]
+pub(crate) struct FiberState {
+    current: Option<(*mut (), Apply, Call)>,
+    trapped: Option<crate::interp::Trap>,
+}
 
 thread_local! {
     static CURRENT: std::cell::Cell<Option<(*mut (), Apply, Call)>> = const { std::cell::Cell::new(None) };
     static TRAPPED: std::cell::RefCell<Option<crate::interp::Trap>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(crate) fn swap_fiber_state(slot: &mut FiberState) {
+    slot.current = CURRENT.with(|c| c.replace(slot.current));
+    TRAPPED.with(|t| std::mem::swap(&mut *t.borrow_mut(), &mut slot.trapped));
+}
+
 impl Current {
     pub fn enter(rt: *mut (), apply: Apply, call: Call) -> Current {
-        Current { previous: CURRENT.with(|c| c.replace(Some((rt, apply, call)))) }
+        Current {
+            previous: CURRENT.with(|c| c.replace(Some((rt, apply, call)))),
+            previous_trapped: TRAPPED.with(|t| t.borrow_mut().take()),
+        }
     }
     /// End the call into C: its trap, if Lean code it ran raised one.
     pub fn leave(self) -> crate::interp::R<()> {
         CURRENT.with(|c| c.set(self.previous));
-        match TRAPPED.with(|t| t.borrow_mut().take()) {
+        let cur = TRAPPED.with(|t| std::mem::replace(&mut *t.borrow_mut(), self.previous_trapped));
+        match cur {
             Some(t) => Err(t),
             None => Ok(()),
         }
