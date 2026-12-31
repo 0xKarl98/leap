@@ -735,7 +735,7 @@ impl<C: Core> Elab<C> {
                 Some(v) => format!("lit:{v}"),
                 None => return err("a key's literal is not in the literal table"),
             },
-            Key::Str(n) => format!("lit:{}", super::core_macros::quote_str(names.last_str(n).expect("literal string component"))),
+            Key::Str(n) => format!("lit:{}", super::quotations::quote_str(names.last_str(n).expect("literal string component"))),
             Key::Star => "*".into(),
             Key::Other => "other".into(),
             Key::Arrow => "arrow".into(),
