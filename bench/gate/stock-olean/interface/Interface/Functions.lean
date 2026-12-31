@@ -25,6 +25,13 @@ namespace Interface
 termination_by n
 decreasing_by omega
 
+/-- Its proof depends on the list before it: `simp` rewrites the list with `pick.congr_simp`, whose binders are implicit too. -/
+@[expose] def pick {α : Type u} [DecidableEq α] (xs : List α) (h : xs ≠ []) : α := xs.head h
+
+theorem pick_append_nil {α : Type u} [DecidableEq α] (xs : List α) (h : xs ++ [] ≠ []) :
+    pick (xs ++ []) h = pick xs (by simpa using h) := by
+  simp only [List.append_nil]
+
 theorem tries_done (x : α) : (Outcome.done x).tries = 0 := by simp [Outcome.tries]
 
 theorem classify_zero (n : Nat) : classify 0 n [] = 0 := by simp [classify]

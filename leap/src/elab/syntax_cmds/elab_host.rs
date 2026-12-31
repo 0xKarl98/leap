@@ -61,10 +61,8 @@ impl<C: Core> Host for ElabHost<'_, C> {
         self.e.m.find(n)
     }
     fn finish_syntax(&mut self, out: &mut Out) -> R<()> {
-        for (entry, _) in &out.parser {
-            if let crate::parse::state::Entry::Kind(k) = entry {
-                Arc::make_mut(&mut self.view.scope).kinds.insert(*k);
-            }
+        for k in &out.kinds {
+            Arc::make_mut(&mut self.view.scope).kinds.insert(*k);
         }
         self.e.apply_out(std::mem::take(out)).and_then(|()| self.e.finish_command()).map_err(super::Error::from)
     }
@@ -728,9 +726,6 @@ impl<C: Core> Elab<C> {
             self.after_compile.push(crate::elab::AfterCompilation::ParserEntries(entries));
         }
         for (e, k) in out.parser {
-            if matches!(e, crate::parse::state::Entry::Kind(_)) {
-                continue;
-            }
             let layer = self.m.local_entry_layer();
             self.effects.parser.push(ParserEffect::Register(e, k, layer));
         }

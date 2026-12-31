@@ -5,6 +5,8 @@
 #   convert     bench/gate/stock-olean/tiny: every module converted, stock's messages replayed; a rebuild does nothing
 #   edit        then an edit of Tiny/B.lean: it builds from source, the rest from the cache, without Lake's check
 #   no-olean    then `--no-olean`: every module built by leap, none of the cache's conversions taken
+#   interface   bench/gate/stock-olean/interface: importers see the same of stock's build of each module as of leap's own, so
+#               the first edit of a file that stock built rebuilds no other; `leap-elab artifact-interface` names the rest
 #   mix-undefined  a call no import defines, one of a declaration with no compiled code (LEAP_TEST_IR_USE), ones of
 #                  functions stock's build of the import has no compiled code of (LEAP_TEST_STOCK_IR_DROP), and ones
 #                  over a damaged stock .olean of the import: refused
@@ -123,6 +125,16 @@ edit_prov=$?
 [ $code = 0 ] && [ $edit_again = 0 ] && [ $edit_root = 0 ] && [ $edit_prov = 0 ] && ! grep -q "Converting" "$out/edit.log" && [[ $b == *'"status":"built"'* && $b != *'"olean":true'* ]]
 row edit $(( $? == 0 )) "exit $code/$edit_again/$edit_root prov $edit_prov in $ms ms; $(grep -c Converting "$out/edit.log") Converting lines; Tiny.B: ${b:0:80}"
 rm -rf "$w/convert" "$w/home-convert"
+
+cp -r bench/gate/stock-olean/interface "$w/interface"
+(cd "$w/interface" && "$TC/lake" build) > "$out/interface-lake.log" 2>&1; code=$?
+cp -r "$w/interface" "$w/interface-own"
+build interface "$w/interface" && build interface-own "$w/interface-own" --no-olean || code=1
+LEAP_TOOLCHAIN=$set python3 -B bench/gate/interface.py "$BIN" "$w/interface" "$w/home-interface" "$w/interface-own" "$w/home-interface-own" \
+  > "$out/interface.txt" 2>&1; same=$?
+[ $code = 0 ] && [ "$(converted "$w/interface")" = 6 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
+row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 6 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
+rm -rf "$w/interface" "$w/interface-own" "$w/home-interface" "$w/home-interface-own"
 
 # The mixing rule, over an import leap built: bench/gate/stock-olean/mix's Mix.A built by leap alone, then the rest
 # converted over it with the same cache. Mix.Run is edited, so that leap builds it and runs Mix.Pos's converted code.
