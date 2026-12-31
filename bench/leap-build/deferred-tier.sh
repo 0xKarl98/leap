@@ -517,7 +517,7 @@ printf 'import Dep2\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
 rm -rf "$HOME/.cache/leap/snapshots" "$HOME/.cache/leap/sets" "$HOME"/.cache/leap/downloads/*/*.derived
 leap cache get > "$work/gap-get-again.log" 2>&1 || { cat "$work/gap-get-again.log" >&2; fail "gap: leap cache get failed"; }
 ls "$HOME"/.cache/leap/snapshots/*-image-*/kernel.image > /dev/null 2>&1 || { cat "$work/gap-get-again.log" >&2; fail "gap: the get left no image of the downloaded package"; }
-rm -f .lake/leap/completion-pending
+rm -rf .lake/leap/to-complete
 stop
 before=$(partial)
 gap() {
@@ -634,7 +634,7 @@ done
 # 3'. A project of many modules over the downloaded package alone, whose home cache has become read-only: builds after edits of its root file take
 # the dependencies' image from there, fetch nothing and build no downloaded module.
 consumer home
-rm -f .lake/leap/completion-pending
+rm -rf .lake/leap/to-complete
 stop
 mkdir Own
 printf '\nlean_lib Own\n' >> lakefile.lean
@@ -784,12 +784,12 @@ diff "$work/editor-down-proof.log" "$work/editor-up-proof.log" >&2 || fail "edit
 # completes them: they are cut back to their first parts for the hover. Nothing completes them in the background, as the request for it that
 # each download leaves is taken away.
 consumer editor-hover
-rm .lake/leap/completion-pending
+rm -r .lake/leap/to-complete
 printf 'module\n\nimport Base.Above\n\n#check Base.above\n' > Hover.lean
 got=$(partial)
 LEAP=$leap python3 -B "$here/deferred-tier/lsp.py" Hover.lean > "$work/editor-open.log" 2>&1 || { cat "$work/editor-open.log" >&2; fail "editor-hover: the language server failed on opening the file"; }
 settle
-rm -f .lake/leap/completion-pending
+rm -rf .lake/leap/to-complete
 python3 - "$HOME/.cache/leap" <<'PY'
 import json, os, sys
 cache = sys.argv[1]
@@ -820,7 +820,7 @@ consumer background
 leap build Root > "$work/background.log" 2>&1 || { cat "$work/background.log" >&2; fail "background: the build failed"; }
 settle
 [ "$(partial)" = 0 ] || { cat .lake/leap/completion.log >&2; fail "background: $(partial) artifacts still partial after the background completion"; }
-[ ! -e .lake/leap/completion-pending ] || { cat .lake/leap/completion.log >&2; fail "background: the completion is still pending"; }
+! ls .lake/leap/to-complete/* > /dev/null 2>&1 || { cat .lake/leap/completion.log >&2; fail "background: the completion is still pending"; }
 stop
 leap build --offline Proof > "$work/background-offline.log" 2>&1 || { cat "$work/background-offline.log" >&2; fail "background: the offline build reading a proof failed"; }
 no_cache_failure "$work/background-offline.log"

@@ -238,8 +238,9 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
         };
         // Two slots of 8 bytes for each name, up to a power of two: known before anything of their size is made.
         let names = entries.get(NAMES_SECTION).ok_or("tables of names without the names")?[1];
+        if names % NAME != 0 || names / NAME > MOST_NAMES { return Err(format!("names of {names} bytes")); }
         let table = 8 * (2 * (names / NAME)).next_power_of_two().max(16);
-        if names % NAME != 0 || names / NAME > MOST_NAMES || TABLE_SECTIONS.iter().any(|&k| entries.get(k).is_some_and(|e| e[5] == TABLE && e[1] != table)) {
+        if TABLE_SECTIONS.iter().any(|&k| entries.get(k).is_some_and(|e| e[5] == TABLE && e[1] != table)) {
             return Err("tables of names of another size than the names'".into());
         }
         let (names, bytes) = (section(NAMES_SECTION)?, section(BYTES_SECTION)?);

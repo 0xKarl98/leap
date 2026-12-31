@@ -65,7 +65,7 @@ text=$(zstd -dcq "$dir/$manifest") || fail "$manifest does not decompress"
   fail "$manifest is no manifest of packs, index entries, what its build derived and single artifacts"
 packs=$(jq -r '.packs[]' <<< "$text")
 derived=$(jq -r '.derived // [] | .[] | .image, .snapshot | values' <<< "$text")
-[ -z "$derived" ] || [ "$role" = top ] || fail "a dependency's manifest names what its build derived"
+[ "$role" != dependency ] || jq -e '.derived == []' <<< "$text" > /dev/null || fail "a dependency's manifest names what its build derived"
 named=()
 # The single artifacts' file holds the pieces that its table has and no more, and their deferred pack is one that a pack names, below.
 sid=$(jq -r '.singles.id // empty' <<< "$text")

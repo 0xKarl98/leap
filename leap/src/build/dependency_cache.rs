@@ -51,7 +51,7 @@ const ENTRIES: usize = 1 << 18;
 const ENTRY: usize = 1 << 20;
 const DERIVED: usize = 8;
 
-/// The most bytes that the first parts of the single artifacts of one download have together, with their records; and the headers of one.
+/// The most bytes that the first parts of the single artifacts of one download have together; and the headers of one.
 const FIRST_PARTS: u64 = 8 << 30;
 const HEADERS: u64 = 128 << 20;
 
@@ -194,8 +194,8 @@ impl<'de> serde::Deserialize<'de> for Index {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Baseline {
     packs: Vec<String>,
-    index: std::collections::BTreeMap<String, serde_json::Value>,
-    derived: Option<serde_json::Value>,
+    index: Index,
+    derived: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// What a build derived from its workspace's dependency set, which the top package's manifest names: the set, by its key
