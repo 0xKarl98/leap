@@ -666,8 +666,8 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
 }
 
 /// `artifact-interface`: for each line `OLD NEW` of the input, two artifacts of a module, a line of JSON: whether their public digests are the
-/// same, what importers see otherwise ([`seen_otherwise`]), which regions of tables have other digests, and which modules (whether exported, whether for code) only one of them says it uses,
-/// which importers don't see.
+/// same, what importers see otherwise ([`seen_otherwise`]), which regions of tables have other digests, and, though importers don't see it, which
+/// modules (whether exported, whether for code) only one of them says it uses.
 pub(crate) fn interface_command() {
     for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
         let (old, new) = pair.split_once(' ').expect("two artifacts");

@@ -1,1 +1,2 @@
-- The first edit of a file in a project that `lake build` has built rebuilds far fewer files that import it: `leap build` now makes the same generated lemmas, simp and `grind` entries, matcher tables and parser tables as Lean, so importers see no difference.
+- In a project that `lake build` has built, the first edit of a file with `leap build` rebuilds far fewer of the files that import it. An example from Clean: after an edit of `Clean.Circuit.Loops` that changes nothing importers see, no other file is rebuilt instead of 112, and the build takes 12 s instead of 97 s. leap now makes the lemmas and table entries that Lean generates beside a declaration as Lean does.
+  - Files that have `import all` of the edited one are still rebuilt once after its first edit.
