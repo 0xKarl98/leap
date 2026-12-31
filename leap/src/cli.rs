@@ -8293,12 +8293,12 @@ impl Workspace {
     /// The archives `leap cache get` fetches, of the workspace's dependency packages ([`Workspace::package_keys`]), a package after those it
     /// depends on.
     fn archives(&self, plan: &Plan) -> Vec<Archive> {
-        let mut modules: std::collections::HashMap<&str, usize> = Default::default();
+        let mut modules: std::collections::HashMap<&str, std::collections::BTreeSet<String>> = Default::default();
         let dependencies = plan.dependencies();
-        for m in &dependencies { if let Some(p) = m.package.as_deref() { *modules.entry(p).or_default() += 1; } }
+        for m in &dependencies { if let Some(p) = m.package.as_deref() { modules.entry(p).or_default().insert(m.name.clone()); } }
         let mut archives: Vec<Archive> = self.package_keys(plan).into_iter().map(|(package, key)| {
             let closure = self.package_closure(plan, &package);
-            Archive { modules: modules.get(package.as_str()).copied().unwrap_or(0), package, key, closure }
+            Archive { modules: modules.remove(package.as_str()).unwrap_or_default(), package, key, closure }
         }).collect();
         // A package's closure holds the closure of each package it depends on, and itself besides: it comes after them.
         archives.sort_by_key(|a| a.closure.len());
@@ -9420,7 +9420,7 @@ impl Workspace {
             // the dependency set now; a top package built here downloads nothing.
             let cache = crate::elab::lean_meta::cache_dir();
             let archives: Vec<_> = self.archives(&plan).into_iter().filter(|a| crate::build::dependency_cache::had(&a.key, &cache)).collect();
-            if archives.iter().any(|a| a.modules > 0 && crate::build::dependency_cache::derived_missing(&a.key, &cache, &dependency_graph(&plan, &a.closure))) {
+            if archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::derived_missing(&a.key, &cache, &dependency_graph(&plan, &a.closure))) {
                 self.admit_archives(&plan, &native_keys, download_archives(archives, &plan, &self.base, cfg), cfg);
             }
             return Ok((plan, native_keys));
@@ -10057,8 +10057,8 @@ impl Workspace {
 struct Archive {
     package: String,
     key: crate::artifact::Hash,
-    /// How many of the plan's modules are the package's.
-    modules: usize,
+    /// The plan's modules that are the package's.
+    modules: std::collections::BTreeSet<String>,
     /// The package and those it depends on, transitively.
     closure: std::collections::BTreeSet<String>,
 }
@@ -10103,12 +10103,15 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
     // A run that caches apart from the read-only home cache takes cached modules from the home cache alone: an archive
     // unpacked into its own cache would never be read.
     let home = crate::elab::lean_meta::cache_base_dir();
-    let largest = (0..archives.len()).max_by_key(|&i| (archives[i].modules, archives[i].closure.len()));
+    // A project that imports nothing yet takes all of each package; another nothing of one that it imports nothing of.
+    let is_new = archives.iter().all(|a| a.modules.is_empty());
+    let archives: Vec<Archive> = archives.into_iter().filter(|a| is_new || !a.modules.is_empty()).collect();
+    let largest = (0..archives.len()).max_by_key(|&i| (archives[i].modules.len(), archives[i].closure.len()));
     let others = archives.len().saturating_sub(1);
     let (ended, others_ended) = std::sync::mpsc::channel::<()>();
     let mut others_ended = Some(others_ended);
     let toolchain = load_manifest(base).key();
-    let is_new = archives.iter().all(|a| a.modules == 0);
+    
     let derived = std::sync::Arc::new(DerivedTurns::of(&archives));
     let downloads: Vec<std::thread::JoinHandle<(String, Fetched)>> = archives.into_iter().enumerate().map(|(i, archive)| {
         let Archive { package, key, modules, closure } = archive;
@@ -10116,7 +10119,8 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
         let home = home.clone();
         let ended = (!is_largest).then(|| ended.clone());
         let others_ended = is_largest.then(|| others_ended.take().expect("one largest package"));
-        let asked = (is_new || modules > 0).then(|| (dependency_graph(plan, &closure), base.to_path_buf()));
+        let asked = (dependency_graph(plan, &closure), base.to_path_buf());
+        let needed = if is_new { crate::build::dependency_cache::Needed::All } else { crate::build::dependency_cache::Needed::Some(modules) };
         let derived = derived.clone();
         std::thread::spawn(move || {
             let taken = |has: bool| derived.taken(i, has);
@@ -10134,16 +10138,17 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
                         }
                         log_line(cfg, &format!("Downloading {package} from the leap cache..."));
                     };
-                    let ask = asked.map(|(graph, base)| crate::build::dependency_cache::DerivedAsk {
+                    let (graph, base) = asked;
+                    let ask = crate::build::dependency_cache::DerivedAsk {
                         graph,
                         toolchain: crate::build::dependency_cache::ToolchainImage {
                             artifacts: toolchain,
                             make: Box::new(move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))),
                         },
                         taken: &taken,
-                    });
+                    };
                     // The largest archive shows its progress.
-                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), ask, is_largest, downloading)
+                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), needed, Some(ask), is_largest, downloading)
                         .unwrap_or_else(|e| { log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")); Fetched::Missing })
                 }
             };
@@ -17417,7 +17422,7 @@ mod tests {
     #[test]
     fn a_package_brings_its_derived_files_below_none_that_does() {
         let archives: Vec<super::Archive> = [("batteries", &["batteries"][..]), ("more", &["more"]), ("mathlib", &["batteries", "mathlib"]), ("over", &["batteries", "mathlib", "over"])]
-            .into_iter().map(|(package, closure)| super::Archive { package: package.into(), key: [0; 32], modules: 1, closure: closure.iter().map(|p| p.to_string()).collect() }).collect();
+            .into_iter().map(|(package, closure)| super::Archive { package: package.into(), key: [0; 32], modules: [String::new()].into(), closure: closure.iter().map(|p| p.to_string()).collect() }).collect();
         for (have, bring) in [
             ([false, false, true, false], [false, false, true, false]),
             ([true, false, true, false], [false, false, true, false]),

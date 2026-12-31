@@ -21,6 +21,8 @@ const HEADER: usize = 4 << 20;
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub(crate) struct Singles {
     pub id: String,
+    /// The bytes of the pack that holds the same artifacts, which is less to download when most are needed.
+    pub packs: u64,
     pub deferred: Option<String>,
     pub artifacts: Vec<String>,
     /// The module of each, by which a reader chooses: what it is of is checked against the artifact's header.
@@ -102,7 +104,7 @@ pub(crate) fn kernel(piece: &[u8], hash: &Hash) -> Result<Vec<u8>, String> {
 }
 
 /// Write the file of the single artifacts `artifacts` (their hashes, in the order it has them) of the store `store` to `to`, with the records
-/// `records` of those that are cut, whose rest is in the pack `deferred`: what the manifest says of it, but for its hash.
+/// `records` of those that are cut, whose rest is in the pack `deferred`: what the manifest says of it, but for its hash and the pack's size.
 pub(crate) fn write(store: &Path, artifacts: &[Hash], records: &HashMap<Hash, Record>, deferred: Option<String>, to: &Path) -> Result<Singles, String> {
     let fail = |e: std::io::Error| format!("{}: {e}", to.display());
     let packed = super::par::map(artifacts, |hash| -> Result<(String, [Vec<u8>; 3]), String> {
@@ -126,7 +128,7 @@ pub(crate) fn write(store: &Path, artifacts: &[Hash], records: &HashMap<Hash, Re
     }
     file.into_inner().map_err(|e| fail(e.into_error()))?.sync_all().map_err(fail)?;
     let [first_parts, kernels, headers] = lens;
-    let singles = Singles { id: String::new(), deferred, artifacts: artifacts.iter().map(|a| crate::artifact::hex(a)).collect(), modules, first_parts, kernels, headers };
+    let singles = Singles { id: String::new(), packs: 0, deferred, artifacts: artifacts.iter().map(|a| crate::artifact::hex(a)).collect(), modules, first_parts, kernels, headers };
     // As a reader takes the tables.
     singles.places()?;
     Ok(singles)
