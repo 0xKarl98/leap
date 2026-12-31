@@ -58,8 +58,10 @@ pub(super) fn realize<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, lean_rt
     // What the realizations found made already, in the caller's environment too (`realizeConst`'s replay).
     let replays: Vec<Name> = { let e = rt.elab(); let at = replayed.min(e.replayed.len()); e.replayed.drain(at..).collect() };
     super::env::replayed_constants(rt, &replays, csref)?;
-    if rt.elab().isolated_realization && rt.elab().in_file && rt.host.realizing.is_empty() && rt.elab().effects.consts.len() > consts {
-        super::env::flush_isolated_kernel_refusals(rt, csref, consts)?;
+    if rt.elab().isolated_realization && rt.elab().in_file && rt.host.realizing.is_empty()
+        && (rt.elab().effects.consts.len() > consts || rt.elab().aux_decls.len() > aux)
+    {
+        super::env::flush_isolated_kernel_refusals(rt, csref, consts, aux)?;
     }
     Ok(r)
 }

@@ -2007,6 +2007,280 @@ theorem okAfterIso : h 0 = 10 := by
     assert!(messages.contains("inside_good: thm/thm"), "{messages}");
     assert!(messages.contains("outside_good: thm/thm"), "{messages}");
 
+    // Fable point 1: `realizeConst` inside `Meta.realizeValue` whose theorem is proved by a tactic
+    // block creating an auxiliary declaration (`by decide` + `mkAuxLemma`), both checked in the
+    // returned frozen environment; plus an ill-typed version rejected by the kernel.
+    let valid_aux_source = r#"import Lean
+open Lean Meta Elab
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+structure EnvBox where
+  env : Environment
+  names : Array Name
+deriving TypeName
+
+def h : Nat → Nat := fun n => n
+
+def freezeHere (e : Environment) (opts : Options) (tagName : Name) : MetaM Environment := do
+  let .ok e1 := e.addDeclCore 0 0 (.axiomDecl {
+    name := tagName
+    levelParams := []
+    type := mkConst ``Nat
+    isUnsafe := false
+  }) none | throwError "addDeclCore failed"
+  e1.enableRealizationsForConst opts tagName
+
+def extractFrozen (env : Environment) (decl : Name) (tag : Nat) : IO Environment := do
+  let dyn ← env.realizeValue decl ({ tag } : IsoKey) fun rEnv _ =>
+    return .mk ({ env := rEnv, names := #[] } : EnvBox)
+  let some box := dyn.get? EnvBox | throw (IO.userError "bad dyn")
+  return box.env
+
+def runAuxValid : MetaM Unit := do
+  let env ← getEnv
+  setEnv (← env.enableRealizationsForConst (← getOptions) ``h)
+  let box : EnvBox ← Meta.realizeValue ``h ({ tag := 1 } : IsoKey) do
+    let auxNames ← IO.mkRef (#[] : Array Name)
+    Meta.realizeConst ``h `h.withAux do
+      let ty ← Term.TermElabM.run' do
+        let stx ← `(term| 1 + 1 = 2)
+        let e ← Term.elabTerm stx (some (mkSort .zero))
+        Term.synthesizeSyntheticMVarsNoPostponing
+        instantiateMVars e
+      let pf ← Term.TermElabM.run' do
+        let stx ← `(term| by decide)
+        let e ← Term.elabTerm stx (some ty)
+        Term.synthesizeSyntheticMVarsNoPostponing
+        instantiateMVars e
+      let aux ← mkAuxLemma [] ty pf
+      auxNames.set #[aux, `h.withAux]
+      addDecl (.thmDecl {
+        name := `h.withAux
+        levelParams := []
+        type := ty
+        value := mkConst aux
+      })
+    let e ← getEnv
+    pure ⟨← freezeHere e (← getOptions) `hDummyAux, ← auxNames.get⟩
+  let froz ← extractFrozen box.env `hDummyAux 10
+  let mut parts := #[]
+  for n in box.names do
+    let k := match froz.checked.get.find? n with
+      | some (.thmInfo _) => "thm"
+      | some (.axiomInfo _) => "axiom"
+      | none => "none"
+      | _ => "other"
+    let lvls := (froz.find? n).map (·.levelParams.map Level.param) |>.getD []
+    let kc := match Kernel.check froz {} (mkConst n lvls) with | .ok _ => "ok" | .error _ => "err"
+    parts := parts.push s!"{k}/{kc}"
+  IO.println s!"aux_valid: {String.intercalate "," parts.toList}"
+
+#eval runAuxValid
+"#;
+    let project = fixture_header_references(&[("Aeneas", valid_aux_source)]);
+    let out = project.0.join("out");
+    let log = run_build_header_references(&project, &out, "Aeneas", &[]);
+    let row = rows(&out).remove(0);
+    let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
+    assert_eq!(row["status"], "built", "aux_valid\n{messages}\n{log}");
+    assert!(messages.contains("aux_valid: thm/ok,thm/ok"), "aux_valid\n{messages}");
+
+    let bogus_aux_source = r#"import Lean
+open Lean Meta
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+structure EnvBox where
+  env : Environment
+  names : Array Name
+deriving TypeName
+
+def h : Nat → Nat := fun n => n
+
+def freezeHere (e : Environment) (opts : Options) (tagName : Name) : MetaM Environment := do
+  let .ok e1 := e.addDeclCore 0 0 (.axiomDecl {
+    name := tagName
+    levelParams := []
+    type := mkConst ``Nat
+    isUnsafe := false
+  }) none | throwError "addDeclCore failed"
+  e1.enableRealizationsForConst opts tagName
+
+def extractFrozen (env : Environment) (decl : Name) (tag : Nat) : IO Environment := do
+  let dyn ← env.realizeValue decl ({ tag } : IsoKey) fun rEnv _ =>
+    return .mk ({ env := rEnv, names := #[] } : EnvBox)
+  let some box := dyn.get? EnvBox | throw (IO.userError "bad dyn")
+  return box.env
+
+def runAuxBogus : MetaM Unit := do
+  let env ← getEnv
+  setEnv (← env.enableRealizationsForConst (← getOptions) ``h)
+  let box : EnvBox ← Meta.realizeValue ``h ({ tag := 1 } : IsoKey) do
+    let auxNames ← IO.mkRef (#[] : Array Name)
+    Meta.realizeConst ``h `h.withBogusAux do
+      let aux ← mkAuxLemma [] (mkConst ``False) (mkConst ``True.intro)
+      auxNames.set #[aux, `h.withBogusAux]
+      addDecl (.thmDecl {
+        name := `h.withBogusAux
+        levelParams := []
+        type := mkConst ``False
+        value := mkConst aux
+      })
+    let e ← getEnv
+    pure ⟨← freezeHere e (← getOptions) `hDummyBogusAux, ← auxNames.get⟩
+  let froz ← extractFrozen box.env `hDummyBogusAux 10
+  let mut parts := #[]
+  for n in box.names do
+    let k := match froz.checked.get.find? n with
+      | some (.thmInfo _) => "thm"
+      | none => "none"
+      | _ => "other"
+    let kc := match Kernel.check froz {} (mkConst n) with | .ok _ => "ok" | .error _ => "err"
+    parts := parts.push s!"{k}/{kc}"
+  IO.println s!"aux_bogus: {String.intercalate "," parts.toList}"
+
+#eval runAuxBogus
+"#;
+    let project = fixture_header_references(&[("Aeneas", bogus_aux_source)]);
+    let out = project.0.join("out");
+    let log = run_build_header_references(&project, &out, "Aeneas", &[]);
+    let row = rows(&out).remove(0);
+    let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
+    assert_eq!(row["status"], "failed", "aux_bogus\n{messages}\n{log}");
+    assert!(messages.contains("(kernel)"), "aux_bogus\n{messages}\n{log}");
+    assert!(messages.contains("aux_bogus: none/err,none/err"), "aux_bogus\n{messages}");
+
+    // Astra's negative case: discarding snapshot tasks inside `realizeConst` must still fail the
+    // build because `isolated_scope` transfers `pending_kernel_markers` to the outer elaborator.
+    let discarded_snapshot_source = r#"import Lean
+open Lean Meta
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+def h : Nat := 0
+
+def runDiscardedSnapshot : MetaM Unit := do
+  setEnv (← (← getEnv).enableRealizationsForConst (← getOptions) ``h)
+  let _ : IsoKey ← Meta.realizeValue ``h ({ tag := 0 } : IsoKey) do
+    Meta.realizeConst ``h `h.badDiscarded do
+      addDecl (.thmDecl {
+        name := `h.badDiscarded
+        levelParams := []
+        type := mkConst ``False
+        value := mkConst ``True.intro
+      })
+      discard Core.getAndEmptySnapshotTasks
+    return ⟨0⟩
+
+#eval runDiscardedSnapshot
+"#;
+    let project = fixture_header_references(&[("Aeneas", discarded_snapshot_source)]);
+    let out = project.0.join("out");
+    let log = run_build_header_references(&project, &out, "Aeneas", &[]);
+    let row = rows(&out).remove(0);
+    let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
+    assert_eq!(row["status"], "failed", "discarded snapshot\n{messages}\n{log}");
+
+    // Fable point 2: running program (`--run-main`) using `importModules` + `Meta.realizeValue`
+    // directly outside `run_in_command_scope`.
+    let run_main_source = r#"import Lean
+open Lean Meta
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+structure ProgOut where
+  env : Environment
+  summary : String
+deriving TypeName
+
+def ciKind (o : Option ConstantInfo) : String :=
+  match o with
+  | none => "none"
+  | some (.thmInfo _) => "thm"
+  | some (.axiomInfo _) => "axiom"
+  | some _ => "other"
+
+def runProgramIso : MetaM String := do
+  let env ← getEnv
+  let .ok env := env.addDeclCore 0 0 (.defnDecl {
+    name := `progH
+    levelParams := []
+    type := mkConst ``Nat
+    value := mkNatLit 0
+    hints := .abbrev
+    safety := .safe
+  }) none | throwError "addDeclCore progH failed"
+  let env ← env.enableRealizationsForConst (← getOptions) `progH
+  setEnv env
+  let out : ProgOut ← Meta.realizeValue `progH ({ tag := 1 } : IsoKey) do
+    Meta.realizeConst `progH `progH.good do
+      addDecl (.thmDecl {
+        name := `progH.good
+        levelParams := []
+        type := mkConst ``True
+        value := mkConst ``True.intro
+      })
+    let mut caughtKernel := false
+    try
+      Meta.realizeConst `progH `progH.bogus do
+        addDecl (.thmDecl {
+          name := `progH.bogus
+          levelParams := []
+          type := mkConst ``False
+          value := mkConst ``True.intro
+        })
+    catch e =>
+      if ((← e.toMessageData.toString).splitOn "(kernel)").length > 1 then
+        caughtKernel := true
+    let e ← getEnv
+    let kcGood := match Kernel.check e {} (mkConst `progH.good) with | .ok _ => "ok" | .error _ => "err"
+    let kcBogus := match Kernel.check e {} (mkConst `progH.bogus) with | .ok _ => "ok" | .error _ => "err"
+    pure ⟨e, s!"prog_good={ciKind (e.checked.get.find? `progH.good)}/{kcGood} prog_bogus={ciKind (e.checked.get.find? `progH.bogus)}/{kcBogus} caught={caughtKernel}"⟩
+  return out.summary
+
+unsafe def main : IO Unit := do
+  enableInitializersExecution
+  let env ← importModules (loadExts := true) #[{ module := `Lean }] {}
+  let ctx : Core.Context := { fileName := "<run>", fileMap := default }
+  let (summary, st) ← (runProgramIso.run').toIO ctx { env }
+  IO.println summary
+  let mut hasKernelErr := false
+  for msg in st.messages.toList do
+    if ((← msg.toString).splitOn "(kernel)").length > 1 then
+      hasKernelErr := true
+  for t in st.snapshotTasks do
+    for snap in t.task.get.getAll do
+      for msg in snap.diagnostics.msgLog.toList do
+        if ((← msg.toString).splitOn "(kernel)").length > 1 then
+          hasKernelErr := true
+  IO.println s!"prog_kernel_err={hasKernelErr}"
+"#;
+    let project = fixture_header_references(&[("Aeneas", run_main_source)]);
+    let out = project.0.join("out-run");
+    let output = build_with(&project, &out, &["--header-references", "Aeneas", "--run-main"], &[]);
+    assert!(
+        output.status.success(),
+        "run-main build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run_out = std::fs::read_to_string(out.join("Aeneas.run")).expect("Aeneas.run");
+    let run_exit = std::fs::read_to_string(out.join("Aeneas.run-exit")).expect("Aeneas.run-exit");
+    assert_eq!(run_exit.trim(), "0", "run-main exit={run_exit}\n{run_out}");
+    assert!(run_out.contains("prog_good=thm/ok prog_bogus=none/err"), "run-main\n{run_out}");
+    assert!(
+        run_out.contains("prog_kernel_err=true") || run_out.contains("caught=true"),
+        "run-main\n{run_out}"
+    );
+
     for (label, opt_line) in [("async_true", ""), ("async_false", "set_option Elab.async false\n")] {
         let bogus_realize = format!(
             r#"import Lean

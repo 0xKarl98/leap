@@ -1034,12 +1034,20 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
     };
     // The fork shares the caller's term store and so its name table.
     let in_file = rt.elab().in_file;
+    let outer_pending: Vec<Name> = if in_file && !rt.elab().m.engine().kernel_pending.is_empty() {
+        rt.elab().m.engine().kernel_pending.iter().copied()
+            .filter(|&n| core.env().index_of(n).is_some())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = ctx.module;
     elab.module_file = ctx.module_file;
     elab.in_file = in_file;
     elab.isolated_realization = true;
+    elab.isolated_outer_pending = outer_pending;
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1088,12 +1096,21 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
             drop(initial);
             f(rt)
         });
-        if !query && rt.elab().in_file {
-            let flush = rt.elab().m.submit_pending_kernel_declarations();
-            if result.is_ok()
-                && let Err(e) = flush
-            {
-                result = Err(Trap(super::super::messages::ex_text(rt, &e)));
+        if rt.elab().in_file {
+            if !rt.elab().aux_decls.is_empty() {
+                rt.elab().stage_isolated_outer_pending();
+                if let Err(e) = rt.elab().commit_aux_since(0) && result.is_ok() {
+                    result = Err(Trap(super::super::messages::ex_text(rt, &e)));
+                }
+            }
+            if !rt.elab().m.engine().kernel_pending.is_empty() {
+                rt.elab().stage_isolated_outer_pending();
+                let flush = rt.elab().m.submit_pending_kernel_declarations();
+                if result.is_ok()
+                    && let Err(e) = flush
+                {
+                    result = Err(Trap(super::super::messages::ex_text(rt, &e)));
+                }
             }
         }
         rt.host.realize_scope = prev_realize_scope;
@@ -1140,7 +1157,12 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         }
         result
     });
+    if !elab.isolated_submitted_outer.is_empty() {
+        let submitted = &elab.isolated_submitted_outer;
+        rt.elab().m.engine().kernel_pending.retain(|n| !submitted.contains(n));
+    }
     rt.elab().messages.suppressed_kernel_refusals.append(elab.messages.suppressed_kernel_refusals);
+    rt.elab().messages.pending_kernel_markers.extend(elab.messages.pending_kernel_markers);
     rt.elab().m.restore_realization(elab.m);
     if let Some(ctx) = suspended { *ctx.body.borrow_mut() = None; }
     result
@@ -1387,10 +1409,12 @@ pub(super) fn run_in_command_scope<C: Core>(
         (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), body.view.clone(), body.records.clone(), retagged)
     };
     let command_state = replace_field(command_state.borrow(), 0, retagged_env);
+    let in_file = rt.elab().in_file;
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = src_ctx.module;
     elab.module_file = src_ctx.module_file;
+    elab.in_file = in_file;
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1512,23 +1536,10 @@ pub(super) fn with_environment<C: Core, T>(rt: &mut Rt<H<C>>, env: super::Env<'_
     with_scope(rt, env.scope(), f)
 }
 
-/// Submit any declarations queued on the enclosing elaborator before entering an `isolated_scope`
-/// that may check declarations against that prefix in the shared `BuildKernel`.
-fn submit_outer_pending_for_isolated<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
-    if rt.elab().in_file {
-        let res = rt.elab().checked_prefix().and_then(|m| m.submit_pending_kernel_declarations());
-        if let Err(e) = res {
-            return Err(Trap(super::super::messages::ex_text(rt, &e)));
-        }
-    }
-    Ok(())
-}
-
 /// A write to a saved environment creates a new branch, leaving its declaration-time context intact.
 pub(super) fn with_core_environment<C: Core, T>(rt: &mut Rt<H<C>>, state: super::CoreRef<'_>, f: impl FnOnce(&mut Rt<H<C>>) -> R<T>) -> R<T> {
     let id = state.with_value(rt, |st| super::Env::lean(st.env()).scope());
     if id == 0 || rt.host.exts.realizations.active == id { return f(rt); }
-    submit_outer_pending_for_isolated(rt)?;
     isolated_scope(rt, id, false, |rt| {
         let result = f(rt)?;
         let env = state.get_owned().borrow().env().to_owned();
@@ -1544,7 +1555,6 @@ pub(super) fn with_core_environment<C: Core, T>(rt: &mut Rt<H<C>>, state: super:
 pub(super) fn add_to_saved<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, add: impl FnOnce(&mut Rt<H<C>>) -> R<Obj>) -> R<Obj> {
     let id = env.scope();
     if id == 0 || rt.host.exts.realizations.active == id { return add(rt); }
-    submit_outer_pending_for_isolated(rt)?;
     let template = rt.host.exts.realizations.context(id).template.clone();
     isolated_scope(rt, id, false, |rt| {
         let r = add(rt)?;
@@ -1721,7 +1731,6 @@ fn isolated_in<C: Core>(rt: &mut Rt<H<C>>, action: Ref<'_>, env: super::Env<'_>,
     // The cache retains the result, not the action. Copy captured local handles only on a miss, while
     // their caller's native name maps are still active.
     let action = owned(rt, action)?;
-    submit_outer_pending_for_isolated(rt)?;
     crate::elab::hygiene::with_realization_scope(|| isolated_scope(rt, id, false, |rt| {
         rt.elab().command_scope = crate::elab::hygiene::FRONTEND_SCOPE;
         let hygiene = rt.elab().m.opts().hygiene;

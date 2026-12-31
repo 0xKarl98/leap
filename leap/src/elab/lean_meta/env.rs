@@ -18520,6 +18520,9 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
         None
     };
     let result = (|| -> R<Obj> {
+        if rt.elab().isolated_realization && rt.elab().in_file {
+            rt.elab().stage_isolated_outer_pending();
+        }
         super::proof_worker::Owners::submit_prefix(rt)?;
         let added: crate::meta::R<Vec<Name>> = match if d.is_scalar() { 4 } else { d.obj_tag() } {
             0..=3 | 5 => {
@@ -19241,7 +19244,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             rt.elab().m.kernel_refuse(name, text, fallback, replacement);
             added_constants(rt, &[name], state)?;
             if isolated_direct {
-                flush_isolated_kernel_refusals(rt, state, consts0)?;
+                flush_isolated_kernel_refusals(rt, state, consts0, 0)?;
             }
             return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
         }
@@ -19302,7 +19305,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         }
         added_constants(rt, &names, state)?;
         if isolated_direct {
-            flush_isolated_kernel_refusals(rt, state, consts0)?;
+            flush_isolated_kernel_refusals(rt, state, consts0, 0)?;
         }
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
     }
@@ -19887,7 +19890,7 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     })();
     let realized = result.as_ref().is_ok_and(|o| o.borrow().obj_tag() == 0);
     super::layers::leave_into(rt, layer, core_state)?;
-    let (ext_replays, real_exts, env1_consts) = if realized {
+    let (ext_replays, real_exts, mut env1_consts) = if realized {
         let env1 = core_state.get_owned().borrow().env().to_owned();
         let checked1 = Env::of(env1.borrow()).ok();
         let exts = pre_restore_exts.or_else(|| checked1.map(|e| e.exts().to_owned()));
@@ -19912,10 +19915,12 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         };
         rt.elab().memoize_realization(n, start, snapshot);
         if is_outermost && rt.elab().isolated_realization && rt.elab().in_file {
-            flush_isolated_kernel_refusals(rt, core_state, start.consts)?;
+            flush_isolated_kernel_refusals(rt, core_state, start.consts, start.aux_decls)?;
             let updated = lean_rt::calls::realization_snapshot(rt, outer.borrow(), core_state.get_owned().borrow())?
                 .borrow().get().map(|t| t.to_owned());
             rt.elab().command.realized_by.set_snapshot(n, updated);
+            let env1 = core_state.get_owned().borrow().env().to_owned();
+            env1_consts = Env::of(env1.borrow()).ok().map(|e| e.constants().to_owned());
         }
         if !ext_replays.is_empty()
             && let Some(env1_consts) = &env1_consts
@@ -19940,25 +19945,50 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
                 }
             }
         }
-    } else if is_outermost && rt.elab().isolated_realization && rt.elab().in_file && rt.elab().effects.consts.len() > start.consts {
-        rt.elab().record_realized_kernel_group(&start);
-        flush_isolated_kernel_refusals(rt, core_state, start.consts)?;
+    } else if is_outermost && rt.elab().isolated_realization && rt.elab().in_file
+        && (rt.elab().effects.consts.len() > start.consts || rt.elab().aux_decls.len() > start.aux_decls)
+    {
+        let aborted: Vec<Name> = rt.elab().effects.consts.drain(start.consts..).map(|c| c.name).collect();
+        let _ = rt.elab().drain_aux_decls(start.aux_decls);
+        if !aborted.is_empty() {
+            let _ = rt.elab().m.retract_declarations(&aborted);
+            let _ = rt.elab().m.forget_consts(&aborted);
+        }
     }
     result
 }
 
-/// Submit and finish kernel checks for declarations added inside `isolated_scope` from
-/// `effects.consts[from..]`, recording refusals and fallbacks on `core_state` before the
-/// temporary elaborator exits and drops its pending kernel list.
+/// Publish any auxiliary declarations queued since `aux_from`, then submit and finish kernel checks
+/// for declarations added inside `isolated_scope` from `effects.consts[consts_from..]`, recording
+/// refusals and fallbacks on `core_state` before the temporary elaborator exits and drops its queues.
 pub(super) fn flush_isolated_kernel_refusals<C: Core>(
     rt: &mut Rt<H<C>>,
     core_state: CoreRef<'_>,
-    from: usize,
+    consts_from: usize,
+    aux_from: usize,
 ) -> R<()> {
+    rt.elab().stage_isolated_outer_pending();
     let saved = super::messages::enter(rt, super::messages::Caller::Core(core_state.to_owned()));
-    let check_res = rt.elab().report_command_kernel_refusals(from);
+    let res = (|| -> R<()> {
+        if rt.elab().aux_decls.len() > aux_from {
+            let aux_names: Vec<Name> = rt.elab().aux_decls[aux_from..].iter().map(|d| d.name).collect();
+            let queued = rt.elab().new_entries.len();
+            let committed = rt.elab().commit_aux_since(aux_from);
+            if let Err(e) = committed {
+                return Err(lean_rt::interp::Trap(super::messages::ex_text(rt, &e)));
+            }
+            let recs = rt.elab().new_entries.split_off(queued);
+            rt.elab().publish_entries(recs);
+            added_constants(rt, &aux_names, core_state)?;
+        }
+        if rt.elab().effects.consts.len() > consts_from {
+            rt.elab().report_command_kernel_refusals(consts_from)
+                .map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+        }
+        Ok(())
+    })();
     let leave_res = super::messages::leave(rt, saved);
-    check_res.map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+    res?;
     leave_res
 }
 
