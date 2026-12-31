@@ -1107,7 +1107,9 @@ mod tests {
         }
         let (a, b, c) = (generation(&input, "gens_x"), generation(&input, "gens_b0"), generation(&input, "gens_y"));
         assert!(a < b && b < c && generation(&input, "semiOutParam") == b);
-        assert_eq!(ns_lex_order(&input.jobs, &input.env)[..5], [0, 1, 2, 3, 4]);
+        let order = ns_lex_order(&input.jobs, &input.env);
+        let names: Vec<_> = order.iter().take(6).map(|&i| input.name_text(input.jobs[i].decl.name)).collect();
+        assert_eq!(names, ["autoParam", "gens_x", "gens_z_last", "gens_b0", "semiOutParam", "gens_y"]);
         input.flush().unwrap();
         let (before, kept) = store_of("gens_z_last");
         assert!(before == Some(a) && kept > 0, "{before:?} {kept}");
