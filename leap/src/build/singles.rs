@@ -235,7 +235,7 @@ mod tests {
                 deferred: partial::Deferred { url: "beside".into(), frame_at: 0, frame: 1, offset: 0, len: (whole.len() - cut) as u64 } })
         }).collect();
         let to = root.join("singles");
-        let singles = write(&store, &hashes, &records, Some("d".repeat(64)), &to).unwrap();
+        let singles = Singles { id: "a".repeat(64), ..write(&store, &hashes, &records, Some("d".repeat(64)), &to).unwrap() };
         (std::fs::read(&to).unwrap(), singles, store, hashes)
     }
 
@@ -268,7 +268,8 @@ mod tests {
         let root = temp("tables");
         let (_, good, _, _) = fixture(&root);
         type Change = fn(&mut Singles);
-        let changes: [(&str, Change); 7] = [("a long dictionary", |s| s.dictionary = DICTIONARY as u64 + 1), ("a module less", |s| { s.modules.pop(); }), ("a length less", |s| { s.kernels.pop(); }), ("a length more", |s| s.headers.push(1)), ("an artifact twice", |s| s.artifacts[1] = s.artifacts[0].clone()),
+        let changes: [(&str, Change); 9] = [("a long dictionary", |s| s.dictionary = DICTIONARY as u64 + 1), ("a module less", |s| { s.modules.pop(); }), ("a length less", |s| { s.kernels.pop(); }), ("a length more", |s| s.headers.push(1)), ("an artifact twice", |s| s.artifacts[1] = s.artifacts[0].clone()),
+            ("a module twice", |s| s.modules[1] = s.modules[0].clone()), ("another name than a hash", |s| s.id = "../x".into()),
             ("no hash", |s| s.artifacts[0] = "../x".into()), ("a long piece", |s| s.first_parts[0] = u64::MAX)];
         for (what, change) in changes {
             let mut bad = good.clone();
@@ -312,6 +313,7 @@ mod tests {
             let piece = pack(part, Some(&prepared)).unwrap();
             assert_eq!(first_part(&piece, &Dictionary(dictionary.clone())).unwrap().0, first_part(&pack(part, None).unwrap(), &Dictionary(Vec::new())).unwrap().0);
             assert!(first_part(&piece, &Dictionary(Vec::new())).is_err());
+            assert!(first_part(&piece, &Dictionary([&dictionary[..4], &[0xff; 60]].concat())).is_err());
             with += piece.len();
             without += pack(part, None).unwrap().len();
         }

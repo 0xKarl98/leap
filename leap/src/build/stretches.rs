@@ -470,6 +470,20 @@ mod tests {
         }
     }
 
+    /// A server whose every answer brings a piece and breaks off is not asked for ever.
+    #[test]
+    fn a_download_that_breaks_off_often_fails() {
+        let (pieces, bytes) = file(&(0..200).map(|i| if i % 2 == 0 { 3 } else { BRIDGED + 1 }).collect::<Vec<_>>());
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = requests.clone();
+        let url = serve(move |_, range| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            whole(&answer(&bytes, &named(range)))[..400].to_vec()
+        });
+        assert!(fetched(&url, &pieces, &(0..200).step_by(2).collect::<Vec<_>>()).is_err());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), BROKEN);
+    }
+
     #[test]
     fn an_answer_that_is_not_partial_is_refused() {
         let (pieces, bytes) = file(&[10, 100_000, 10]);

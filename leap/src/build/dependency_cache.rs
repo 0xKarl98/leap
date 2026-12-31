@@ -2357,7 +2357,7 @@ pub(super) mod tests {
         for (name, value) in [(lettered.to_uppercase(), entry(&hash)), ("k".to_string(), entry(&hash)), ("../../x".to_string(), entry(&hash)), (lettered, serde_json::json!({"artifact": "a"}))] {
             let out = root.join("out-bad");
             let _ = std::fs::remove_dir_all(&out);
-            write_manifest(&[8; 32], &Manifest { packs: vec![id.clone()], index: [(name.clone(), value)].into(), ..Default::default() }, &out).unwrap();
+            write_manifest(&[8; 32], &Manifest { packs: vec![id.clone()], index: [(name.clone(), value)].into_iter().collect(), ..Default::default() }, &out).unwrap();
             std::fs::create_dir_all(out.join(pack_path(&id)).parent().unwrap()).unwrap();
             std::fs::copy(root.join("out").join(pack_path(&id)), out.join(pack_path(&id))).unwrap();
             let into = root.join("into");
@@ -2963,6 +2963,52 @@ pub(super) mod tests {
         // A project that imports nothing yet takes the whole one.
         assert_eq!(taken(&[]), 1000);
         assert_eq!(choice(&[], &DependencyGraph(vec![])), None);
+        // One without an image costs as much as making it: a smaller image is taken before it, and it when there is no other.
+        let bare = DerivedRefs { image: None, image_bytes: 0, ..of(0, 0..1000) };
+        let graph = DependencyGraph(vec![("999".into(), vec![])]);
+        assert_eq!(choice(&[bare.clone(), derived[1].clone()], &graph), Some(&derived[1]));
+        assert_eq!(choice(std::slice::from_ref(&bare), &graph), Some(&bare));
+    }
+
+    /// The binaries that read a baseline may be older or newer than the one that wrote it.
+    #[test]
+    fn a_baseline_manifest_has_one_form() {
+        let out = std::env::temp_dir().join(format!("leap-dependency-cache-baseline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let path = write_baseline(&[7; 32], vec!["ab".into()], &out).unwrap();
+        let text = r#"{"packs":["ab"],"index":{},"derived":null}"#;
+        assert_eq!(String::from_utf8(zstd::decode_all(&std::fs::read(path).unwrap()[..]).unwrap()).unwrap(), text);
+        assert_eq!(serde_json::from_str::<Baseline>(text).unwrap().packs, ["ab"]);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn an_index_of_bad_entries_is_refused() {
+        let key = "a".repeat(64);
+        let read = |entries: &str| serde_json::from_str::<Index>(entries).map(|index| index.0.len());
+        assert_eq!(read(&format!(r#"{{"{key}":{{}}}}"#)).unwrap(), 1);
+        for bad in [format!(r#"{{"{key}":{{}},"{key}":{{}}}}"#), r#"{"a":{}}"#.into(), format!(r#"{{"{key}":"{}"}}"#, "x".repeat(ENTRY))] {
+            assert!(read(&bad).is_err(), "{}", &bad[..bad.len().min(200)]);
+        }
+    }
+
+    /// Two artifacts that name places on the server in their records, which are the client's to tell.
+    #[test]
+    fn a_record_names_no_place_on_the_server() {
+        let root = std::env::temp_dir().join(format!("leap-dependency-cache-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hash = super::super::partial::tests::artifact(&root.join("artifacts"), b"records");
+        let rel = crate::artifact::path(Path::new("artifacts"), &hash);
+        let Packed { records, .. } = write_pack(&root, std::slice::from_ref(&rel), &root.join("out"), 1, Form::Columns).unwrap();
+        let record = &records[&hash];
+        let first = std::fs::read(root.join(&rel)).unwrap()[..record.cut as usize].to_vec();
+        let check = |record: super::super::partial::Record| check_artifact(&root, rel.clone(), &hash, &first, Some(record), Some("there")).map(|a| a.record.unwrap().deferred.url);
+        assert_eq!(check(record.clone()).unwrap(), "there");
+        let mut bad = [record.clone(), record.clone()];
+        bad[0].kernel = Some(super::super::partial::KernelPiece { url: "--output".into(), total: 1, at: 0, len: 1 });
+        bad[1].deferred.url = "http://elsewhere".into();
+        for bad in bad { assert!(check(bad).is_err()); }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Of a package of which a workspace needs some modules, those come, one by one; a second workspace gets what the first did not take, and
@@ -3028,7 +3074,17 @@ pub(super) mod tests {
         assert!(matches!(get(&cache, Needed::All).unwrap(), Got::Unpacked { modules: 40, .. }));
         assert!(matches!(get(&cache, some(&[8])).unwrap(), Got::Had));
         assert_eq!((has(&cache).len(), admitted(&cache, &key).unwrap().len()), (40, 40));
-        // The kernel sections of prefixes come by themselves, into files that go once their artifacts are whole.
+        // Two gets for different modules at one time: what each took is noted.
+        let both = root.join("both");
+        let staged = [1, 2].map(|i| match download_from(&server, &key, &both, some(&[i]), None, false, || {}).unwrap() { Fetched::Staged(staged) => staged, _ => panic!("not staged") });
+        for mut staged in staged {
+            staged.admit_artifacts(&both, |_| true).unwrap();
+            let keys = all_keys(&staged);
+            staged.admit(&both, &keys).unwrap();
+        }
+        assert_eq!((has(&both), admitted(&both, &key).unwrap().len()), (vec![1, 2], 2));
+        assert!(matches!(get(&both, some(&[1, 2])).unwrap(), Got::Had));
+        // The kernel sections of prefixes come by themselves, into files that stay when their artifacts are completed: a replay may have chosen them.
         let at = |i: usize| {
             let (offset, len, hash) = crate::artifact::Artifact::open(&from.join("artifacts"), &hashes[i]).unwrap().place(crate::artifact::Section::Kernel).unwrap();
             crate::kernel::worker::SectionAt { path: cache.join(&files[i]), offset: offset as u64, len: len as u64, hash }
@@ -3038,7 +3094,12 @@ pub(super) mod tests {
         for at in &ats { assert_eq!((std::fs::read(&at.path).unwrap(), at.offset, at.path.parent()), (b"kernel".to_vec(), 0, Some(&*cache.join("kernels")))); }
         assert!(std::fs::metadata(cache.join(&files[0])).unwrap().len() < std::fs::metadata(from.join(&files[0])).unwrap().len(), "a prefix was completed");
         super::super::partial::complete_all(&cache, &[hashes[0]]).unwrap();
-        assert!(!ats[1].path.exists());
+        assert_eq!(std::fs::read(&ats[1].path).unwrap(), b"kernel");
+        // One of as many other bytes comes again.
+        std::fs::write(&ats[0].path, b"damage").unwrap();
+        let mut again = [at(30)];
+        super::super::partial::alone(&cache, &mut again);
+        assert_eq!((std::fs::read(&again[0].path).unwrap(), &again[0].path), (b"kernel".to_vec(), &ats[0].path));
         // Of a module that isn't here, the header and the index entry alone.
         let lacking = |module: &str| [("p".to_owned(), key, std::collections::BTreeSet::from([module.to_owned()]))];
         let headers = Headers::fetch_from(&server, &root.join("other"), &lacking("M3")).unwrap();
@@ -3049,6 +3110,8 @@ pub(super) mod tests {
         for section in [crate::artifact::Section::Constants, crate::artifact::Section::Kernel] { assert_eq!(directory.place(section).unwrap(), whole.place(section).unwrap()); }
         assert!(headers.header(&hashes[4]).is_err() && !root.join("other/artifacts").exists() && !root.join("other/index").exists());
         assert!(Headers::fetch_from(&server, &root.join("other"), &lacking("Other")).unwrap().packages.is_empty());
+        // Two packages that both have the module.
+        assert!(Headers::fetch_from(&server, &root.join("other"), &[lacking("M3"), lacking("M3")].concat()).is_err());
         drop(headers);
         let left: Vec<_> = std::fs::read_dir(root.join("other")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["downloads"], "the headers' directory stays");
@@ -3068,6 +3131,22 @@ pub(super) mod tests {
             assert_eq!(has(&cache), [0, 5, 30], "{what}");
             let _ = std::fs::remove_file(&file);
         }
+        // A dictionary that is none, of a file that is what its hash says.
+        let (key, mut hostile) = ([9; 32], [&[0x37, 0xa4, 0x30, 0xec][..], &[0xff; 60]].concat());
+        let dictionary = hostile.len() as u64;
+        bytes[at as usize + 40_000] ^= 1;
+        hostile.extend(&bytes);
+        std::fs::write(&file, &hostile).unwrap();
+        let singles = super::super::singles::Singles { id: sha256(&file).unwrap(), dictionary, ..singles };
+        std::fs::rename(&file, out.join(singles_path(&singles.id))).unwrap();
+        let index = hashes.iter().enumerate().map(|(i, h)| (crate::artifact::hex(&entry_key(i)), entry(h))).collect();
+        write_manifest(&key, &Manifest { packs: vec![packed.id.clone()], index, derived: vec![], singles: Some(singles) }, &out).unwrap();
+        let cache = root.join("dictionary");
+        let Fetched::Staged(staged) = download_from(&server, &key, &cache, some(&[0, 5, 30]), None, false, || {}).unwrap() else { panic!("not staged") };
+        assert_eq!(staged.modules().collect::<std::collections::BTreeSet<_>>(), ["M0", "M5", "M30"].into());
+        assert!(staged.artifacts.iter().all(|a| a.root.file_name() == Some("pack-0".as_ref()) && a.record.as_ref().unwrap().kernel.is_none()), "taken from the single artifacts");
+        drop(staged);
+        let key = [7; 32];
         std::fs::remove_file(&packed.path).unwrap();
         let cache = root.join("neither");
         assert!(get(&cache, some(&[0, 5, 30])).is_err() && has(&cache).is_empty() && !had(&key, &cache));
@@ -3091,7 +3170,7 @@ pub(super) mod tests {
         let key = [7; 32];
         let good = root.join("good");
         let Packed { id, path: pack, .. } = write_pack(&from, std::slice::from_ref(&artifact), &good, 2, Form::Columns).unwrap();
-        let manifest = Manifest { packs: vec![id.clone()], index: [(crate::artifact::hex(&entry_key), entry(&hash))].into(), ..Default::default() };
+        let manifest = Manifest { packs: vec![id.clone()], index: [(crate::artifact::hex(&entry_key), entry(&hash))].into_iter().collect(), ..Default::default() };
         write_manifest(&key, &manifest, &good).unwrap();
         let bytes = std::fs::read(&pack).unwrap();
         // A server like the good one, with its pack as given or none.

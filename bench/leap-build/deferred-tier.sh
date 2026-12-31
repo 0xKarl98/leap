@@ -289,6 +289,20 @@ grep -q "^downloaded what a build derived from dep's dependency set" "$work/imag
 ends_in() { tail -qn 1 "$HOME"/.cache/leap/sets/*/modules.txt | grep -q "^$1 "; }
 startups() { find "$HOME/.cache/leap/startup" -name olean-entries.bin | wc -l; }
 printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
+# The workspace imports base alone, and a file of it then dep, a package that the get left in its archive: `lean` brings it. What this workspace
+# completes is that; another one of the same home, which imports base alone too, leaves dep's artifacts as they are.
+brings=base consumer unused
+printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
+leap env lean Scratch.lean > "$work/unused.log" 2>&1 && grep -q "Dep.thm : Dep.val + 1 = 42" "$work/unused.log" \
+  || { cat "$work/unused.log" >&2; fail "unused: lean failed on a file that imports a package that the workspace does not"; }
+n=$(partial)
+mkdir "$work/unused-other"
+tar --exclude=./.lake/leap --exclude=./.lake/build -cf - . | tar -C "$work/unused-other" -xf -
+(cd "$work/unused-other" && leap cache get && leap cache complete) > "$work/unused-other.log" 2>&1 || { cat "$work/unused-other.log" >&2; fail "unused: another workspace's get or completion failed"; }
+[ "$(partial)" -gt 0 ] && [ "$(partial)" -lt "$n" ] || { cat "$work/unused-other.log" >&2; fail "unused: another workspace's completion left $(partial) of $n partial artifacts"; }
+rm -rf "$work/unused-other"
+leap cache complete > "$work/unused-complete.log" 2>&1 || { cat "$work/unused-complete.log" >&2; fail "unused: the completion failed"; }
+[ "$(partial)" = 0 ] || { cat "$work/unused-complete.log" >&2; fail "unused: the completion left $(partial) partial artifacts"; }
 brings=base consumer changing
 [ "$(find "$HOME/.cache/leap/artifacts" -name '*.oleap' | wc -l)" -lt 10 ] || fail "changing: the get brought more of base than the workspace imports"
 cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
