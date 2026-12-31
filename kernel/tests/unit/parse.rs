@@ -31,12 +31,6 @@ impl Input {
             FastStep::Reject => None,
         }
     }
-
-    /// Check all queued jobs synchronously using a stack-local batch: all workers are joined and
-    /// every term and environment lease is retired before returning.
-    fn check_queued(&mut self, store_budget: usize) -> Result<()> {
-        self.check_queued_with_order((store_budget, store_budget), false)
-    }
 }
 
 impl CheckingBudget {
@@ -52,10 +46,8 @@ mod tests {
         Input::new(NonZeroUsize::new(threads).unwrap())
     }
 
-    /// `reorder_jobs` schedules each job once, after the jobs whose constants its declaration uses, from tables of the
-    /// jobs' names and the nodes their declarations reach.
     #[test]
-    fn reordered_jobs_are_a_topological_permutation() {
+    fn namespace_order_breaks_ties_by_submission_and_can_reverse_dependencies() {
         use crate::declaration::{Declaration, Safety, Signature};
         use crate::env::Hints;
         let mut input = input_with(1);
@@ -63,35 +55,18 @@ mod tests {
         let bound = input.t.node(Node::Bound(0));
         let identity = input.t.node(Node::Lam(prop, bound));
         let arrow = input.t.node(Node::Pi(prop, prop));
-        for k in 0..10_000u32 {
-            input.t.node(Node::Nat(std::sync::Arc::new(k.into())));
-        }
-        let mut uses = Vec::new();
-        let mut previous: Option<Name> = None;
-        for k in 0..2 * REORDER_MIN_JOBS {
-            let name = input.env.name(&format!("d{k}"));
-            let value = match previous {
-                Some(p) if k % 3 != 0 => {
-                    uses.push((name, p));
-                    input.t.constant(p, &[])
-                }
-                _ => identity,
-            };
+        let source = input.env.name("Z.source");
+        let reference = input.t.constant(source, &[]);
+        for i in 0..REORDER_MIN_JOBS {
+            let name = if i == 0 { source } else { input.env.name(&format!("A.d{i}")) };
+            let value = if i == 0 { identity } else { reference };
             input.declare(Declaration::Definition {
                 signature: Signature { name, params: vec![], ty: arrow }, value, hints: Hints::Abbrev, safety: Safety::Safe,
             }).unwrap();
-            previous = Some(name);
         }
-        let order = reorder_jobs(&input.jobs, &input.t);
-        let mut seen = vec![false; input.jobs.len()];
-        for &i in &order {
-            assert!(!std::mem::replace(&mut seen[i], true), "job {i} scheduled twice");
-        }
-        assert!(seen.iter().all(|&s| s), "every job scheduled");
-        let position: FxHashMap<Name, usize> = order.iter().enumerate().map(|(at, &i)| (input.jobs[i].decl.name, at)).collect();
-        for (user, used) in uses {
-            assert!(position[&used] < position[&user]);
-        }
+        let order = ns_lex_order(&input.jobs, &input.env);
+        assert_eq!(order, (1..REORDER_MIN_JOBS).chain([0]).collect::<Vec<_>>());
+        input.flush().unwrap();
     }
 
     /// A dependency memo over a large store holds the pages of the nodes a module's declarations reach, not the store.
@@ -775,8 +750,7 @@ mod tests {
     }
 
     /// A reordered batch reports its first failing declaration in submission order, also when the error of a later
-    /// one, checked first, mentions a worker panic: `worker panic` uses `a`, so it is scheduled right after `a`,
-    /// before the earlier `first_wrong`.
+    /// one checked first mentions a worker panic.
     #[test]
     fn a_diagnostic_mentioning_a_worker_panic_is_reported_in_submission_order() {
         use crate::declaration::{Declaration, Safety, Signature};
@@ -788,7 +762,7 @@ mod tests {
         let arrow = input.t.node(Node::Pi(prop, prop));
         let a = input.env.name("a");
         let uses_a = input.t.constant(a, &[]);
-        let mut batch = vec![("first", arrow, identity), ("a", arrow, identity), ("first_wrong", prop, identity), ("worker panic", prop, uses_a)];
+        let mut batch = vec![("first", arrow, identity), ("a", arrow, identity), ("first_wrong", prop, identity), ("b_worker panic", prop, uses_a)];
         let fillers: Vec<String> = (batch.len()..REORDER_MIN_JOBS).map(|i| format!("ok{i}")).collect();
         batch.extend(fillers.iter().map(|n| (n.as_str(), arrow, identity)));
         for (name, ty, value) in batch {
@@ -797,7 +771,9 @@ mod tests {
                 signature: Signature { name, params: vec![], ty }, value, hints: Hints::Abbrev, safety: Safety::Safe,
             }).unwrap();
         }
+        assert_eq!(ns_lex_order(&input.jobs, &input.env)[..2], [1, 3]);
         let error = input.flush().unwrap_err().to_string();
+        assert_eq!(checks_of("b_worker panic"), 1);
         assert!(error.contains("first_wrong"), "{error}");
     }
 
@@ -832,6 +808,9 @@ mod tests {
             declare(&mut input, &format!("ok{i}"), arrow, identity);
             i += 1;
         }
+        let order = ns_lex_order(&input.jobs, &input.env);
+        let panic = order.iter().position(|&i| i == LOCAL_CHUNK + 4).unwrap();
+        assert!(panic >= LOCAL_CHUNK && panic < order.iter().position(|&i| i == 2).unwrap());
         let error = input.flush().unwrap_err().to_string();
         assert!(error.contains("worker panic"), "{error}");
     }
@@ -965,8 +944,8 @@ mod tests {
         assert!(!input.t.leased() && !input.env.held());
     }
 
-    /// A panic in the cold re-check is caught and reported: the schedule checks `rc_first` and `rc_a` and fails on
-    /// `rc_late`, which uses `rc_a`; the re-check then reaches the earlier probe, which panics on the calling thread.
+    /// The worker checks `b_rc_a` and `b_rc_first` and fails on
+    /// `b_rc_late`, which uses `b_rc_a`; the re-check then reaches the earlier probe, which panics on the calling thread.
     #[test]
     fn a_panic_in_the_cold_recheck_is_reported() {
         use crate::declaration::{Declaration, Safety, Signature};
@@ -976,9 +955,9 @@ mod tests {
         let bound = input.t.node(Node::Bound(0));
         let identity = input.t.node(Node::Lam(prop, bound));
         let arrow = input.t.node(Node::Pi(prop, prop));
-        let a = input.env.name("rc_a");
+        let a = input.env.name("b_rc_a");
         let uses_a = input.t.constant(a, &[]);
-        let mut batch = vec![("rc_first", arrow, identity), ("rc_a", arrow, identity), (PANIC_PROBE, arrow, identity), ("rc_late", prop, uses_a)];
+        let mut batch = vec![("b_rc_first", arrow, identity), ("b_rc_a", arrow, identity), (PANIC_PROBE, arrow, identity), ("b_rc_late", prop, uses_a)];
         let fillers: Vec<String> = (batch.len()..REORDER_MIN_JOBS).map(|i| format!("rc_ok{i}")).collect();
         batch.extend(fillers.iter().map(|n| (n.as_str(), arrow, identity)));
         for (name, ty, value) in batch {
@@ -987,10 +966,13 @@ mod tests {
                 signature: Signature { name, params: vec![], ty }, value, hints: Hints::Abbrev, safety: Safety::Safe,
             }).unwrap();
         }
+        assert_eq!(ns_lex_order(&input.jobs, &input.env)[..4], [1, 0, 3, 2]);
         let err = input.flush().unwrap_err();
         assert!(matches!(err, crate::error::Error::Internal(_)) && err.exit_code() == 3, "{err:?}");
         let error = err.to_string();
         assert!(error.contains("worker panic"), "{error}");
+        assert_eq!(checks_of("b_rc_late"), 1);
+        assert!(PANICKED.lock().unwrap().contains(&std::thread::current().id()));
         assert!(input.flush().is_err());
     }
 
@@ -1057,7 +1039,7 @@ mod tests {
 
     /// A reordered batch over context generations serves each check a store of its job's generation, in the worker
     /// and in the cold re-check. The worker walks `gens_x`, a theorem whose check records a native authorisation, to
-    /// `gens_a_last` in its generation, crosses into the next at `gens_b0` (after `autoParam`) and the one after at
+    /// `gens_z_last` in its generation, crosses into the next at `gens_b0` (after `autoParam`) and the one after at
     /// `gens_y` (after `semiOutParam`), each with a fresh store keeping the verdicts, as no engine-known name resolves
     /// differently, and returns that store. The re-check of a later batch, which `settle_batch` hands the last store a
     /// worker returned, checks `gens_d0` (after `optParam`) with it.
@@ -1096,18 +1078,19 @@ mod tests {
         };
         let generation = |input: &Input, name: &str| queued(input, input.env.name_map()[name]).context.generation;
         theorem(&mut input, "gens_x");
-        define(&mut input, "gens_a_last", arrow, identity);
+        define(&mut input, "gens_z_last", arrow, identity);
         axiom_named(&mut input, "autoParam", prop);
         define(&mut input, "gens_b0", arrow, identity);
         axiom_named(&mut input, "semiOutParam", prop);
         theorem(&mut input, "gens_y");
         for i in input.jobs.len()..REORDER_MIN_JOBS {
-            define(&mut input, &format!("gens_c{i}"), arrow, identity);
+            define(&mut input, &format!("gens_z{i}"), arrow, identity);
         }
         let (a, b, c) = (generation(&input, "gens_x"), generation(&input, "gens_b0"), generation(&input, "gens_y"));
         assert!(a < b && b < c && generation(&input, "semiOutParam") == b);
+        assert_eq!(ns_lex_order(&input.jobs, &input.env)[..5], [0, 1, 2, 3, 4]);
         input.flush().unwrap();
-        let (before, kept) = store_of("gens_a_last");
+        let (before, kept) = store_of("gens_z_last");
         assert!(before == Some(a) && kept > 0, "{before:?} {kept}");
         assert_eq!(store_of("gens_b0"), (Some(a), kept));
         assert_eq!(store_of("gens_y").0, Some(b));
@@ -1258,13 +1241,13 @@ mod tests {
         let mut input = input_with(2);
         declare_identities(&mut input, "lr_", 8);
         checkers::tests::plan_starts(1);
-        assert!(input.check_queued(1).is_err());
+        assert!(input.check_queued((1, 1)).is_err());
         checkers::tests::end_plan();
         assert!(input.take_large_checking_release());
         assert!(!input.take_large_checking_release());
         let mut settled = input_with(2);
         declare_identities(&mut settled, "ls_", 8);
-        settled.check_queued(1).unwrap();
+        settled.check_queued((1, 1)).unwrap();
         assert!(settled.take_large_checking_release());
         assert!(!settled.take_large_checking_release());
     }
@@ -1393,9 +1376,8 @@ mod tests {
         assert!(failure_of.is_some_and(|(at, e)| at == 0 && matches!(e, crate::error::Error::Internal(_)) && e.exit_code() == 3) && panicked && store.is_none());
     }
 
-    /// A panic is reported, and suppresses the retry, also when another worker's ordinary error has the smaller index:
-    /// one worker panics on `panic`, at the end of its range, which starts after `wrong`; the other fails first on
-    /// `wrong`, so `panic`, earlier than `wrong` but not checked, would be checked again on the calling thread.
+    /// One worker panics at the end of its range while the other encounters an ordinary error.
+    /// The panic takes precedence and suppresses the cold retry on the caller.
     #[test]
     fn a_panic_suppresses_the_retry_of_another_workers_failure() {
         use crate::declaration::{Declaration, Safety, Signature};
@@ -1412,13 +1394,13 @@ mod tests {
             }).unwrap();
             input.t.constant(name, &[])
         };
-        // The schedule: `first`, `a` and the chain below `a`, then `panic` closing the first worker's half, then `wrong`
+        // The schedule: `a`, `a_first` and the chain below `a`, then `panic` closing the first worker's half, then `d_wrong`
         // opening the second's, then the fillers.
         let half = REORDER_MIN_JOBS / 2;
-        declare(&mut input, "first", arrow, identity);
+        declare(&mut input, "a_first", arrow, identity);
         let mut link = declare(&mut input, "a", arrow, identity);
         declare(&mut input, PANIC_PROBE, arrow, identity);
-        declare(&mut input, "wrong", prop, identity);
+        declare(&mut input, "d_wrong", prop, identity);
         for i in 0..half - 3 {
             link = declare(&mut input, &format!("chain{i}"), arrow, link);
         }
@@ -1427,6 +1409,7 @@ mod tests {
             declare(&mut input, &format!("ok{i}"), arrow, identity);
             i += 1;
         }
+        assert_eq!(ns_lex_order(&input.jobs, &input.env)[half - 1..=half], [2, 3]);
         let err = input.flush().unwrap_err();
         assert!(matches!(err, crate::error::Error::Internal(_)) && err.exit_code() == 3, "{err:?}");
         let error = err.to_string();
@@ -1481,7 +1464,7 @@ mod tests {
                 hints: Hints::Abbrev, safety: Safety::Safe,
             }).unwrap();
             // A budget the size of an empty store exercises a real release with a small declaration.
-            let r = input.check_queued(Store::default().size());
+            let r = input.check_queued((Store::default().size(), Store::default().size()));
             let r = input.transaction_result(r);
             assert_eq!(r.is_ok(), accepted);
             assert!(input.take_large_checking_release());
@@ -1928,8 +1911,8 @@ mod tests {
         let order = ns_lex_order(&input.jobs, &input.env);
         assert_eq!(order, vec![4, 2, 3, 1, 0, 5]);
 
-        // 6. reorder_jobs preserves topological dependencies on frozen arenas.
-        let dep_src = input.env.name("DepSrc");
+        // 6. Namespace order can schedule a use before its source on frozen arenas.
+        let dep_src = input.env.name("ZDepSrc");
         let dep_use = input.env.name("DepUse");
         let dep_src_const = input.t.constant(dep_src, &[]);
         let arrow = input.t.node(Node::Pi(prop, prop));
@@ -1948,11 +1931,11 @@ mod tests {
             safety: crate::declaration::Safety::Safe,
         }).unwrap();
         input.t.freeze();
-        let ordered = reorder_jobs(&input.jobs, &input.t);
+        let ordered = ns_lex_order(&input.jobs, &input.env);
         assert_eq!(ordered.len(), input.jobs.len());
         let p_src = ordered.iter().position(|&i| input.jobs[i].decl.name == dep_src).unwrap();
         let p_use = ordered.iter().position(|&i| input.jobs[i].decl.name == dep_use).unwrap();
-        assert!(p_src < p_use);
+        assert!(p_use < p_src);
 
         // 7. A failing monotonic check_dependencies clears deps_ok so no speculatively marked
         // parent node survives and a repeated check still rejects the missing dependency.
