@@ -498,7 +498,7 @@ impl Meta {
         let r = (|| {
             let goal = if has_outs || !self.st.ex.has_any_mvar(ty) { self.preprocess_out_param(ty)? } else { ty };
             goal_eq_ty = goal == ty;
-            self.tc_main_budgeted(goal)
+            self.tc_search(goal)
         })();
         self.searching -= 1;
         let mut deps = std::mem::replace(&mut self.synth.deps, outer_deps);
@@ -1318,14 +1318,25 @@ impl Meta {
         r
     }
 
+    /// The search for `ty`. One that takes kept answers and refuses an answer for a size that may be smaller in Lean
+    /// is made again without them.
+    fn tc_search(&mut self, ty: Expr) -> R<(Option<Cached>, RootSummary)> {
+        let saved = self.save();
+        if let Some(found) = self.tc_main_budgeted(ty, true)? {
+            return Ok(found);
+        }
+        self.restore(saved);
+        self.tc_main_budgeted(ty, false).map(|found| found.expect("sizes are exact without kept answers"))
+    }
+
     /// `SynthInstance.main`: the search under `withCurrHeartbeats`, the core budget and the typeclass one counted from
     /// its start, a runtime error inside it (a spent budget, the recursion limit) reported as Lean does.
-    fn tc_main_budgeted(&mut self, ty: Expr) -> R<(Option<Cached>, RootSummary)> {
+    fn tc_main_budgeted(&mut self, ty: Expr, reuse: bool) -> R<Option<(Option<Cached>, RootSummary)>> {
         let now = self.heartbeats();
         let core_init = std::mem::replace(&mut self.hb.core_init, now);
         let synth_init = self.hb.synth_init.replace(now);
         let timeout = self.hb.timeout.take();
-        let r = self.tc_main(ty);
+        let r = self.tc_main(ty, reuse);
         // A runtime error (`tryCatchRuntimeEx`) is reported as Lean's `throwError`, an ordinary error: an enclosing
         // search rethrows it as it is, and the spent budget it reported is no longer pending. So is an error a spent
         // budget ended, which a step that cannot fail (`whnf`) met first.
@@ -1600,23 +1611,9 @@ impl Meta {
         }
     }
 
-    /// The search for `ty`. One that takes kept answers and refuses an answer for a size that may be smaller in Lean
-    /// is made again without them.
-    fn tc_main(&mut self, ty: Expr) -> R<(Option<Cached>, RootSummary)> {
-        let saved = self.save();
-        if let Some(found) = self.tc_search(ty, true)? {
-            return Ok(found);
-        }
-        self.restore(saved);
-        let now = self.heartbeats();
-        self.hb.core_init = now;
-        self.hb.synth_init = Some(now);
-        self.tc_search(ty, false).map(|found| found.expect("sizes are exact without kept answers"))
-    }
-
     /// One search for `ty`, taking kept answers if `reuse`; `None` once it refused an answer for a size that is only an
     /// upper bound.
-    fn tc_search(&mut self, ty: Expr, reuse: bool) -> R<Option<(Option<Cached>, RootSummary)>> {
+    fn tc_main(&mut self, ty: Expr, reuse: bool) -> R<Option<(Option<Cached>, RootSummary)>> {
         let base_fvars = self.fvars.len();
         let start_searches = self.synth.searches;
         let mvar = self.new_mvar(ty, MKind::Natural);
