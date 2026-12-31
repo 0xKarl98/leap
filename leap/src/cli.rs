@@ -10018,10 +10018,18 @@ impl Workspace {
 
     /// Whether the dependency modules of `plan` are built for this workspace: the user's cache has each one, of its source as it is,
     /// over the native parts that the workspace linked last ([`Workspace::natives_as_linked`]). It is asked for a file that `lean` checks, whose
-    /// set has them ([`Workspace::wider_set`]).
+    /// set has them ([`Workspace::wider_set`]). Those that it lacks are downloaded when `leap cache get` took others from the archives of their
+    /// packages: it takes what the workspace imports alone, and the rest is as good as built.
     fn is_dependency_built(&self, plan: &Plan, cfg: BuildCfg) -> bool {
         let (natives, linked) = self.natives_as_linked(plan);
-        matches!(self.dependency_set_match(plan, &plan.native_fingerprints(&natives, &linked), cfg.no_olean, true, false, Some(cfg)), DependencySetMatch::Complete(_))
+        let native_keys = plan.native_fingerprints(&natives, &linked);
+        let is_built = || matches!(self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, false, Some(cfg)), DependencySetMatch::Complete(_));
+        if is_built() { return true; }
+        if cfg.no_cache || cfg.olean_only { return false; }
+        let (archives, cache) = (self.archives(plan), crate::elab::lean_meta::cache_dir());
+        if !archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::had(&a.key, &cache)) { return false; }
+        let got = self.admit_archives(plan, &native_keys, download_archives(archives, plan, &self.base, cfg), cfg);
+        matches!(got, crate::build::dependency_cache::Got::Unpacked { .. }) && is_built()
     }
 
     /// The plan of `imports`, modules outside the toolchain that a file imports, or the first that `lean` does not find: one that
