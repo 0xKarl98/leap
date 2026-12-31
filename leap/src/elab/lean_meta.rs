@@ -12099,7 +12099,7 @@ impl<C: Core> Elab<C> {
             fs
         };
         let out = if fs.is_empty() && is_quot_kind {
-            if let Some(e) = &meta.rt.host.exts.module_error {
+            if let Some(e) = &meta.rt.host.exts.states.module_error {
                 Some(err(e.clone()))
             } else if let (Some(adapt), Some(expand)) = (
                 meta.rt.find_str("Lean.Elab.Term.adaptExpander"),
