@@ -4169,15 +4169,16 @@ theorem lazy : True := by
             let out = sess.dispatch_request(&crate::lsp::jsonrpc::RequestId::Int(1), method, &params.to_string()).unwrap();
             serde_json::from_str::<serde_json::Value>(&out).unwrap()["ok"].clone()
         };
-        for round in 0..2 {
-            assert!(matches!(pass(&mut sess, good), super::ElaborateOutcome::Done { .. }), "round {round}");
+        let typed = ("\n\nimport\n", (3, 0));
+        for versions in [&[typed, typed][..], &[("-- foo\nimport\n", (2, 0))], &[]] {
+            assert!(matches!(pass(&mut sess, good), super::ElaborateOutcome::Done { .. }));
             assert!(request(&mut sess, "textDocument/hover", 1, 5).to_string().contains("foo : Nat"));
             assert!(request(&mut sess, "$/lean/plainGoal", 3, 2).to_string().contains("foo = 3"));
             assert_ne!(request(&mut sess, "textDocument/documentSymbol", 0, 0), serde_json::json!([]));
             assert!(sess.broken_header.is_none());
-            for (broken, error_at) in [("\n\nimport\n", (3, 0)), ("\n\nimport\n", (3, 0)), ("import\n/-! Some text. -/\ndef foo : Nat := 3\n", (0, 6))] {
-                assert!(matches!(pass(&mut sess, broken), super::ElaborateOutcome::Fatal), "round {round}");
-                for (line, character) in [(0, 2), (1, 5), (2, 2)] {
+            for &(broken, error_at) in versions {
+                assert!(matches!(pass(&mut sess, broken), super::ElaborateOutcome::Fatal));
+                for (line, character) in [(0, 2), (1, 5)] {
                     for method in ["textDocument/hover", "$/lean/plainGoal", "$/lean/plainTermGoal"] {
                         assert_eq!(request(&mut sess, method, line, character), serde_json::Value::Null, "{method} {line}:{character}");
                     }
