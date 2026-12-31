@@ -534,16 +534,17 @@ pub fn recorded_cut_by(hash: &Hash, met: fn(io::Error) -> io::Error) -> Result<O
     usize::try_from(cut).map(Some).map_err(|_| format!("{}: cut {cut}", path.display()))
 }
 
-/// How much of an artifact's file there is to read: all of it, or a partial artifact's prefix up to its cut.
+/// How much of an artifact's file there is to read: all of it, a partial artifact's prefix up to its cut, or its header with its directory alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Extent {
     Whole(usize),
     Cut(usize),
+    Header(usize),
 }
 
 impl Extent {
     fn len(self) -> usize {
-        match self { Extent::Whole(len) | Extent::Cut(len) => len }
+        match self { Extent::Whole(len) | Extent::Cut(len) | Extent::Header(len) => len }
     }
 }
 
@@ -835,6 +836,13 @@ impl Artifact {
         Ok(())
     }
 
+    /// The header and the directory that `bytes` are, of the artifact `hash`, whose file is not here.
+    pub fn header_alone(bytes: &[u8], hash: &Hash) -> Result<(Header, Directory), String> {
+        if blake3::hash(bytes).as_bytes() != hash { return Err("the header and directory are not the artifact's".into()); }
+        let (header, imports_at, entries, header_len) = Self::read_header(bytes, bytes, 0, Extent::Header(bytes.len()))?;
+        Ok((header, Directory::new(imports_at, header_len, entries)))
+    }
+
     /// The header that `bytes`, a file's first bytes up to its imports at least, begin with.
     pub fn head(bytes: &[u8]) -> Result<Header, String> {
         Self::read_head(bytes).map(|(header, _, _)| header)
@@ -1046,6 +1054,7 @@ impl Artifact {
         let directory = Directory::new(imports_at, header_len, entries);
         match extent {
             Extent::Whole(len) if directory.end() != len => Err("trailing module artifact bytes".into()),
+            Extent::Header(len) if header_len != len => Err("bytes after the directory".into()),
             Extent::Cut(cut) if !(cut < directory.end() && directory.cut_at(cut)) => Err(format!("no partial artifact's cut at {cut}")),
             _ => Ok(directory.entries),
         }
@@ -1366,6 +1375,11 @@ mod tests {
         let (_, _, entries, _) = Artifact::read_header(&bytes, &bytes, 0, Extent::Whole(bytes.len())).unwrap();
         let at = |s| entries.iter().find(|e: &&Entry| e.section == s).unwrap().offset;
         let cut = |n: usize| Artifact::read_header(&bytes[..n], &bytes[..n], 0, Extent::Cut(n));
+        // The header alone: neither shorter nor longer, and of its artifact alone.
+        let (_, _, _, header_len) = Artifact::read_header(&bytes, &bytes, 0, Extent::Whole(bytes.len())).unwrap();
+        let alone = |n: usize| Artifact::header_alone(&bytes[..n], blake3::hash(&bytes[..n]).as_bytes());
+        assert_eq!(alone(header_len).unwrap().1.entries.iter().map(|e| (e.offset, e.len, e.hash)).collect::<Vec<_>>(), entries.iter().map(|e| (e.offset, e.len, e.hash)).collect::<Vec<_>>());
+        assert!(alone(header_len - 1).is_err() && alone(header_len + 1).is_err() && Artifact::header_alone(&bytes[..header_len], &[0; 32]).is_err());
         assert!(cut(at(Section::Constants) + 100).is_ok());
         assert!(cut(at(Section::Constants) + 300).is_ok());
         for n in [at(Section::Constants), at(Section::Records) + 3, at(Section::Kernel) + 2, at(Section::ColdEntries) + 10, at(Section::Ilean) + 4] {

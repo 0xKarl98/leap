@@ -233,6 +233,8 @@ pub(crate) struct UserCache {
     file_stamps: RwLock<Option<FileStampStore>>,
     /// The index of an archive being admitted, read where the cache's own has no entry ([`UserCache::with_staged`]).
     staged: Option<PathBuf>,
+    /// The headers of artifacts that are not in the store, by their hashes, which stand for them in a lookup ([`UserCache::with_headers`]).
+    headers: Option<PathBuf>,
     /// The file `lean` checks ([`UserCache::for_lean_file`]).
     lean_file: Option<PathBuf>,
     /// Whether lookups for [`UserCache::lean_file`] must always miss (e.g. `--load-dynlib`, which is not in the cache key).
@@ -871,6 +873,7 @@ impl UserCache {
             stamps_dir,
             file_stamps: RwLock::new(None),
             staged: None,
+            headers: None,
             lean_file: None,
             bypass_lean_file: false,
             set: Mutex::new(None),
@@ -921,6 +924,14 @@ impl UserCache {
         let mut cache = UserCache::open();
         cache.stamps_dir = None;
         cache.staged = Some(staged);
+        cache
+    }
+
+    /// [`UserCache::with_staged`] with entries of artifacts of which only the headers are here, in the directory `headers`: what a lookup finds
+    /// tells which artifacts a set's modules have, not that they are here.
+    pub(crate) fn with_headers(staged: PathBuf, headers: PathBuf) -> UserCache {
+        let mut cache = UserCache::with_staged(staged);
+        cache.headers = Some(headers);
         cache
     }
 
@@ -1471,7 +1482,7 @@ impl UserCache {
         let artifact = crate::artifact::of_hex(entry.artifact.as_str().expect("an index entry's artifact"))
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let stored = crate::artifact::path(&self.read_store, &artifact);
-        let file = regular_file(&stored)?;
+        let file = regular_file(&stored).or_else(|| regular_file(&self.headers.as_ref()?.join(crate::artifact::hex(&artifact))))?;
         if crate::build::partial::evicted(&artifact, &stored) {
             return None;
         }
@@ -3008,6 +3019,7 @@ mod tests {
                 stamps_dir: Some(stamps_dir.clone()),
                 file_stamps: std::sync::RwLock::new(None),
                 staged: None,
+                headers: None,
                 lean_file: None,
                 bypass_lean_file: false,
                 set: std::sync::Mutex::new(None),
@@ -3076,6 +3088,7 @@ mod tests {
             stamps_dir: None,
             file_stamps: std::sync::RwLock::new(None),
             staged: None,
+            headers: None,
             lean_file: None,
             bypass_lean_file: false,
             set: std::sync::Mutex::new(None),
@@ -3153,6 +3166,7 @@ mod tests {
             stamps_dir: None,
             file_stamps: std::sync::RwLock::new(None),
             staged: None,
+            headers: None,
             lean_file: None,
             bypass_lean_file: false,
             set: std::sync::Mutex::new(None),
