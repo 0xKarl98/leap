@@ -352,6 +352,8 @@ pub struct Input {
     /// `Input::rollback`, and on exit from `read_inner`.
     pub(super) recording_deps: bool,
     import_hints: bool,
+    /// Whether an imported section's terms are entered without a search for equal ones ([`Input::enter_sections_apart`]).
+    pub(crate) sections_apart: bool,
     stream_memo: StreamMemo,
     large_checking_release: bool,
     /// Value stores kept from batch to batch, one per worker.
@@ -711,6 +713,7 @@ impl Input {
             jobs: Vec::new(),
             recording_deps: false,
             import_hints: true,
+            sections_apart: false,
             stream_memo: StreamMemo::default(),
             large_checking_release: false,
             stores: Vec::new(),
@@ -2696,6 +2699,11 @@ impl Input {
         }
         pages::trim_decoded_pages(self);
         Ok(())
+    }
+    /// Enter the terms of the sections imported from here on without a search for equal ones, but for string literals ([`Input::append_node`]):
+    /// a section has each of its own terms once, and its terms then follow each other in the input, so that an image of it is smaller to send.
+    pub fn enter_sections_apart(&mut self) {
+        self.sections_apart = true;
     }
     /// Release what the input keeps to enter equal terms once, but for the terms of the image it was loaded from: later terms equal to one entered
     /// since are entered again, which changes no verdict.

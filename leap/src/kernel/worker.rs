@@ -6848,9 +6848,11 @@ fn write_bootstrap_image_bounded(
     {
         return Ok(None);
     }
-    // An image over another has the index of that one's terms alone, as the images that builds write: that of its own terms, which only saves
-    // a later term from being entered twice, would be more than half of it.
+    // An image over another is as those that builds write: each module's terms follow each other, equal ones of two modules apart, and it has
+    // the index of the other one's terms alone. An index of its own terms, which only saves a later term from being entered twice, would be more
+    // than half of it, and terms entered once for all modules would make the modules' tables of them twice as large to send.
     let extends = start > 0;
+    if extends { kernel.input.enter_sections_apart(); }
     let save = |kernel: &mut Kernel, path: &std::path::Path, end| {
         if extends { kernel.input.release_new_hints(); }
         leap_kernel::snapshot::write_bootstrap(&kernel.input, path, &order[..end], crate::artifact::toolchain())
@@ -6891,6 +6893,7 @@ fn write_bootstrap_image_bounded(
         let mapped = load(&prefix, &order[..end]);
         std::fs::remove_file(&prefix).map_err(|e| BootstrapImageError::Write(format!("{}: {e}", prefix.display())))?;
         kernel = mapped?;
+        if extends { kernel.input.enter_sections_apart(); }
         start = end;
         remaining -= bytes;
         if std::env::var_os("LEAP_LOG_STARTUP").is_some() {

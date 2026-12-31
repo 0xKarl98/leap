@@ -2488,9 +2488,10 @@ impl Storage {
         let leaf = crate::verified_leaf_scope::parameters(&node, levels);
         self.node(node, leaf, true)
     }
-    /// Intern a node whose universe references and leaf metadata were validated by the artifact reader.
-    pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool) -> Option<u32> {
-        self.node(node, polymorphic_leaf, true)
+    /// Enter a node whose universe references and leaf metadata were validated by the artifact reader, with `use_hints` as one with an equal node
+    /// that is there.
+    pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool, use_hints: bool) -> Option<u32> {
+        self.node(node, polymorphic_leaf, use_hints)
     }
     pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>, use_hints: bool) -> Option<u32> {
         if !crate::verified_leaf_scope::levels_before(&node, levels.len()) {

@@ -1716,6 +1716,55 @@ fn a_restaged_replay_is_the_replay() {
     }
 }
 
+/// An image whose later sections were entered apart ([`Input::enter_sections_apart`]) has the same modules as one whose equal terms are one: a
+/// module checked over it commits the same section, and every declaration has the same identity.
+#[test]
+fn sections_entered_apart_are_the_same_modules() {
+    use crate::snapshot::{load_bootstrap_mapped, write_bootstrap};
+    let mut producer = input();
+    let foundation_module = module(1, "Foundation", &[]);
+    let f = foundation(&mut producer, &foundation_module);
+    let over_f = [Import { module: 1, hash: f.hash }; 2];
+    let dependent_module = module(2, "Dependent", &over_f);
+    let d = dependent(&mut producer, &dependent_module);
+    let over_d = [Import { module: 2, hash: d.hash }];
+    let holder = module(3, "Holder", &over_d);
+    let e = holds_alias(&mut producer, &holder, "AliasHolds");
+    let over_e = [Import { module: 3, hash: e.hash }];
+    let checked = module(4, "Checked", &over_e);
+
+    let over_image = |apart: bool| {
+        let files = [BootstrapImageFile::new(), BootstrapImageFile::new()];
+        let mut input = input();
+        import(&mut input, &foundation_module, &f);
+        let mut sections = vec![(1, f.hash)];
+        write_bootstrap(&input, &files[0].0, &sections, TOOLCHAIN).unwrap();
+        let mut input = load_bootstrap_mapped(files[0].backing(|_| {}), &sections, TOOLCHAIN, NonZeroUsize::MIN).unwrap();
+        if apart { input.enter_sections_apart(); }
+        for (module, section) in [(&dependent_module, &d), (&holder, &e)] {
+            import(&mut input, module, section);
+            sections.push((module.index, section.hash));
+        }
+        input.release_new_hints();
+        write_bootstrap(&input, &files[1].0, &sections, TOOLCHAIN).unwrap();
+        let mut input = load_bootstrap_mapped(files[1].backing(|_| {}), &sections, TOOLCHAIN, NonZeroUsize::MIN).unwrap();
+        let nodes = input.t.node_len();
+        let section = {
+            input.name_native_module(checked.index, checked.name).unwrap();
+            holds_alias(&mut input, &checked, "AliasAgain")
+        };
+        let identities: Vec<_> = ["Claim", "Claim.proof", "Alias", "AliasProof", "AliasHolds", "AliasAgain", "Witness", "Witness.intro", "Witness.rec"].iter().map(|name| {
+            let name = input.env.name(name);
+            let name = input.visible_constant(name);
+            input.declaration_identity(name).unwrap()
+        }).collect();
+        (nodes, input.count, section.bytes, section.hash, identities)
+    };
+    let (merged, apart) = (over_image(false), over_image(true));
+    assert!(apart.0 > merged.0, "{} nodes apart, {} merged", apart.0, merged.0);
+    assert!(apart.1 == merged.1 && apart.2 == merged.2 && apart.3 == merged.3 && apart.4 == merged.4);
+}
+
 #[test]
 fn a_restage_refuses_an_open_checkpoint_and_an_entered_module() {
     use crate::snapshot::write_bootstrap;

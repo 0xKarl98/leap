@@ -627,10 +627,11 @@ pub(super) fn read_terms(
             }
             _ => return Err("invalid kernel artifact term tag".into()),
         };
+        let use_hints = !input.sections_apart || matches!(node, Node::Str(_));
         let id = input
             .t
             .scope
-            .construct_artifact(node, polymorphic)
+            .construct_artifact(node, polymorphic, use_hints)
             .ok_or("invalid kernel artifact term")?;
         rows.terms.push(id);
         needs.push(required);
