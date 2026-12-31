@@ -49,6 +49,11 @@ namespace AesopRule
 @[irreducible] def Good (n : Nat) : Prop := True
 @[aesop safe apply]
 theorem good (n : Nat) : Good n := by with_unfolding_all exact True.intro
+
+/-- Without the attribute: `aesop` alone doesn't prove it. -/
+@[irreducible] def Plain (n : Nat) : Prop := True
+theorem plain (n : Nat) : Plain n := by with_unfolding_all exact True.intro
+
 end AesopRule
 end
 

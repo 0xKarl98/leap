@@ -45,6 +45,11 @@ end
 @[expose] public section
 namespace AesopRule
 theorem use (n : Nat) : Good n := by aesop
+
+theorem use_plain (n : Nat) : Plain n := by
+  fail_if_success (aesop; done)
+  exact plain n
+
 end AesopRule
 end
 

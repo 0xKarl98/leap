@@ -449,6 +449,10 @@ Hint: Available tags:
 theorem conv_goal (x y : Nat) : ConvTags.value x y = ConvTags.value x y := by
   conv => lhs; congr; case z => skip
 
+example (x y : Nat) : ConvTags.value x y = ConvTags.value x y := by
+  fail_if_success conv => lhs; congr; case y => tactic => exact True.intro
+  rfl
+
 /--
 error: Type mismatch
   True.intro
