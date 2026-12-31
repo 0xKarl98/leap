@@ -54,17 +54,17 @@ fn retain_stored<H: Host>(rt: &mut Rt<H>, target: usize, value: Obj, previous: u
 // `ST.Ref`: `(σ α : erased) (r : @& Ref) ... (world)`.
 crate::prim! {
     pub(crate) fn ref_mk(rt, _s: Erased, _t: Erased, v: Obj, _w: Erased) -> Obj {
-        capi_st_mk_ref(rt, v)
+        st_mk_ref(rt, v)
     }
 }
 crate::prim! {
     pub(crate) fn ref_get(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
-        capi_st_ref_get(rt, r)
+        st_ref_get(rt, r)
     }
 }
 crate::prim! {
     pub(crate) fn ref_put(rt, _s: Erased, _t: Erased, r: Ref, v: Obj, _w: Erased) -> Obj {
-        capi_st_ref_put(rt, r, v)
+        st_ref_put(rt, r, v)
     }
 }
 
@@ -102,7 +102,7 @@ crate::prim! {
 }
 crate::prim! {
     pub(crate) fn ref_take(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
-        capi_st_ref_take(rt, r)
+        st_ref_take(rt, r)
     }
 }
 crate::prim! {
@@ -334,13 +334,13 @@ crate::prim! {
 crate::prim! {
     /// `dbgTrace (msg) (f)`: `msg` on the standard error stream, then `f ()`.
     pub(crate) fn dbg_trace(rt, _t: Erased, msg: Obj, f: Obj) -> Obj {
-        capi_dbg_trace(rt, msg, f)
+        dbg_trace_in(rt, msg, f)
     }
 }
 crate::prim! {
     /// `dbgTraceIfShared (s : @&) (a)`: `a`, after a message when it is shared.
     pub(crate) fn dbg_trace_if_shared(rt, _t: Erased, s: Ref, a: Obj) -> Obj {
-        capi_dbg_trace_if_shared(rt, s, a)
+        dbg_trace_if_shared_in(rt, s, a)
     }
 }
 crate::prim! {
@@ -705,15 +705,15 @@ pub(crate) fn capi_thunk_get<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<usize> {
         Ok(v.into_raw() as usize)
     }
 }
-/// `lean_dbg_trace` from C inside an active `Rt`.
-pub(crate) fn capi_dbg_trace<H: Host>(rt: &mut Rt<H>, msg: Obj, f: Obj) -> R<Obj> {
+/// `dbgTrace` / `lean_dbg_trace`.
+pub(crate) fn dbg_trace_in<H: Host>(rt: &mut Rt<H>, msg: Obj, f: Obj) -> R<Obj> {
     rt.check_reader_side_effect()?;
     rt.observe_str(msg.borrow().addr());
     super::io::eprintln(rt, msg.borrow().str())?;
     rt.apply_obj(f, [Obj::scalar(0)])
 }
-/// `lean_dbg_trace_if_shared` from C inside an active `Rt`.
-pub(crate) fn capi_dbg_trace_if_shared<H: Host>(rt: &mut Rt<H>, s: Ref<'_>, a: Obj) -> R<Obj> {
+/// `dbgTraceIfShared` / `lean_dbg_trace_if_shared`.
+pub(crate) fn dbg_trace_if_shared_in<H: Host>(rt: &mut Rt<H>, s: Ref<'_>, a: Obj) -> R<Obj> {
     rt.check_reader_side_effect()?;
     if !a.borrow().is_scalar() && a.borrow().is_shared() {
         rt.observe_str(s.addr());
@@ -721,24 +721,28 @@ pub(crate) fn capi_dbg_trace_if_shared<H: Host>(rt: &mut Rt<H>, s: Ref<'_>, a: O
     }
     Ok(a)
 }
-/// `lean_st_mk_ref` from C inside an active `Rt`.
-pub(crate) fn capi_st_mk_ref<H: Host>(rt: &mut Rt<H>, v: Obj) -> R<Obj> {
+/// `ST.Prim.mkRef` / `lean_st_mk_ref`.
+#[inline(always)]
+pub(crate) fn st_mk_ref<H: Host>(rt: &mut Rt<H>, v: Obj) -> R<Obj> {
     Ok(cell(rt, REF, v, Obj::scalar(0)))
 }
-/// `lean_st_ref_get` from C inside an active `Rt`.
-pub(crate) fn capi_st_ref_get<H: Host>(_rt: &mut Rt<H>, r: Ref<'_>) -> R<Obj> {
+/// `ST.Prim.Ref.get` / `lean_st_ref_get`.
+#[inline(always)]
+pub(crate) fn st_ref_get<H: Host>(_rt: &mut Rt<H>, r: Ref<'_>) -> R<Obj> {
     if r.is_persistent() || r.is_shared_cell() {
         mark_impure();
     }
     Ok(r.read_ref_cell(false))
 }
-/// `lean_st_ref_put` from C inside an active `Rt`.
-pub(crate) fn capi_st_ref_put<H: Host>(rt: &mut Rt<H>, r: Ref<'_>, v: Obj) -> R<Obj> {
+/// `ST.Prim.Ref.set` / `lean_st_ref_put`.
+#[inline(always)]
+pub(crate) fn st_ref_put<H: Host>(rt: &mut Rt<H>, r: Ref<'_>, v: Obj) -> R<Obj> {
     ref_set(rt, r, v)?;
     Ok(Obj::scalar(0))
 }
-/// `lean_st_ref_take` from C inside an active `Rt`.
-pub(crate) fn capi_st_ref_take<H: Host>(rt: &mut Rt<H>, r: Ref<'_>) -> R<Obj> {
+/// `ST.Prim.Ref.take` / `lean_st_ref_take`.
+#[inline(always)]
+pub(crate) fn st_ref_take<H: Host>(rt: &mut Rt<H>, r: Ref<'_>) -> R<Obj> {
     rt.check_shared_ref_write(r)?;
     mark_impure();
     let value = r.read_ref_cell(true);
@@ -747,8 +751,9 @@ pub(crate) fn capi_st_ref_take<H: Host>(rt: &mut Rt<H>, r: Ref<'_>) -> R<Obj> {
     }
     Ok(value)
 }
-/// `lean_st_ref_swap` from C inside an active `Rt`.
-pub(crate) fn capi_st_ref_swap<H: Host>(rt: &mut Rt<H>, r: Ref<'_>, v: Obj) -> R<Obj> {
+/// `ST.Prim.Ref.swap` / `lean_st_ref_swap`.
+#[inline(always)]
+pub(crate) fn st_ref_swap<H: Host>(rt: &mut Rt<H>, r: Ref<'_>, v: Obj) -> R<Obj> {
     swap_ref(rt, r, v)
 }
 /// `lean_io_result_show_error` from C inside an active `Rt`.

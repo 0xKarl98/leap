@@ -405,7 +405,7 @@ capi_unsafe! {
             match crate::tasks::try_result(r) {
                 Ok(Some(v)) => word_to_o(v.addr() as u64),
                 Err(trap) => internal_panic(&trap.0),
-                Ok(None) => word_to_o(dispatch_op(RtOp::TaskGet(r))),
+                Ok(None) => internal_panic("lean_task_get on a pending task outside a Lean runtime"),
             }
         }
     };
@@ -418,7 +418,7 @@ capi_unsafe! {
             match crate::tasks::try_result(r) {
                 Ok(Some(_)) => 2,
                 Err(trap) => internal_panic(&trap.0),
-                Ok(None) => dispatch_op(RtOp::IoGetTaskState(r)) as u8,
+                Ok(None) => internal_panic("lean_io_get_task_state_core on a pending task outside a Lean runtime"),
             }
         }
     };

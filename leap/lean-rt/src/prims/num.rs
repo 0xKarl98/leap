@@ -61,6 +61,7 @@ fn nat_op_val(x: Ref<Nat>, y: Ref<Nat>, fast: fn(u64, u64) -> Option<u64>, slow:
 /// `(x y : @& Nat)`: defines both the shared `$val` helper and the interpreter primitive `$name`.
 macro_rules! nat2 {
     ($name:ident, $val:ident, $fast:expr, $slow:expr) => {
+        #[inline(always)]
         pub(crate) fn $val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> {
             nat_op_val(x, y, $fast, $slow)
         }
@@ -136,9 +137,11 @@ crate::prim! {
     }
 }
 
+#[inline(always)]
 pub(crate) fn nat_eq_val(x: Ref<Nat>, y: Ref<Nat>) -> bool {
     if x.is_scalar() || y.is_scalar() { x.same(y) } else { x.big() == y.big() }
 }
+#[inline(always)]
 pub(crate) fn nat_lt_val(x: Ref<Nat>, y: Ref<Nat>) -> bool {
     match (x.small(), y.small()) {
         (Some(a), Some(b)) => a < b,
@@ -147,6 +150,7 @@ pub(crate) fn nat_lt_val(x: Ref<Nat>, y: Ref<Nat>) -> bool {
         (None, None) => x.big() < y.big(),
     }
 }
+#[inline(always)]
 pub(crate) fn nat_le_val(x: Ref<Nat>, y: Ref<Nat>) -> bool {
     match (x.small(), y.small()) {
         (Some(a), Some(b)) => a <= b,
@@ -155,6 +159,7 @@ pub(crate) fn nat_le_val(x: Ref<Nat>, y: Ref<Nat>) -> bool {
         (None, None) => x.big() <= y.big(),
     }
 }
+#[inline(always)]
 pub(crate) fn nat_log2_val(x: Ref<Nat>) -> Obj<Nat> {
     Obj::small(match x.small() {
         Some(0) => 0,
@@ -178,6 +183,7 @@ crate::prim! {
 }
 crate::prim! { pub(crate) fn nat_log2(rt, x: Ref<Nat>) -> Obj<Nat> { Ok(nat_log2_val(x)) } }
 /// `lean_nat_hash`: hash of `x` depending on all its bits (`x` itself when `< 2^64`).
+#[inline(always)]
 pub fn nat_hash_val(x: Ref<Nat>) -> u64 {
     if let Some(s) = x.small() {
         return s as u64;
@@ -255,6 +261,7 @@ fn int_op_val(x: Ref<Int>, y: Ref<Int>, fast: fn(i64, i64) -> Option<i64>, slow:
 /// `(x y : @& Int)`: defines both the shared `$val` helper and the interpreter primitive `$name`.
 macro_rules! int2 {
     ($name:ident, $val:ident, $fast:expr, $slow:expr) => {
+        #[inline(always)]
         pub(crate) fn $val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> {
             int_op_val(x, y, $fast, $slow)
         }
@@ -299,21 +306,25 @@ crate::prim! {
     }
 }
 
+#[inline(always)]
 pub(crate) fn int_neg_val(x: Ref<Int>) -> Obj<Int> {
     match x.small() {
         Some(a) => Obj::of_i64(-a),
         None => Obj::<Int>::of_int(-x.big()),
     }
 }
+#[inline(always)]
 pub(crate) fn int_eq_val(x: Ref<Int>, y: Ref<Int>) -> bool {
     if x.is_scalar() || y.is_scalar() { x.same(y) } else { x.big() == y.big() }
 }
+#[inline(always)]
 pub(crate) fn int_lt_val(x: Ref<Int>, y: Ref<Int>) -> bool {
     match (x.small(), y.small()) {
         (Some(a), Some(b)) => a < b,
         _ => x.big() < y.big(),
     }
 }
+#[inline(always)]
 pub(crate) fn int_le_val(x: Ref<Int>, y: Ref<Int>) -> bool {
     match (x.small(), y.small()) {
         (Some(a), Some(b)) => a <= b,
@@ -351,6 +362,7 @@ crate::prim! {
         })
     }
 }
+#[inline(always)]
 pub(crate) fn int_nonneg_val(x: Ref<Int>) -> bool {
     match x.small() { Some(a) => a >= 0, None => !x.big().is_negative() }
 }

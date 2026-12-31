@@ -281,8 +281,11 @@ crate::prim! {
         Ok(s.bytes()[p.borrow().unbox()])
     }
 }
+#[inline(always)]
 pub(crate) fn string_eq_val(s: Ref<Str>, t: Ref<Str>) -> bool { s.bytes() == t.bytes() }
+#[inline(always)]
 pub(crate) fn string_lt_val(s: Ref<Str>, t: Ref<Str>) -> bool { s.bytes() < t.bytes() }
+#[inline(always)]
 pub(crate) fn string_compare_val(s: Ref<Str>, t: Ref<Str>) -> u8 {
     match s.bytes().cmp(t.bytes()) {
         std::cmp::Ordering::Less => 0,
@@ -290,15 +293,19 @@ pub(crate) fn string_compare_val(s: Ref<Str>, t: Ref<Str>) -> u8 {
         std::cmp::Ordering::Greater => 2,
     }
 }
+#[inline(always)]
 pub(crate) fn string_hash_val(s: Ref<Str>) -> u64 { string_hash(s.bytes()) }
+#[inline(always)]
 pub(crate) fn string_memcmp_val(x: Ref<Str>, y: Ref<Str>, l: Ref, r: Ref, n: Ref) -> bool {
     let (l, r, n) = (l.unbox(), r.unbox(), n.unbox());
     x.bytes()[l..l + n] == y.bytes()[r..r + n]
 }
+#[inline(always)]
 pub(crate) fn string_memcmp_lt_val(x: Ref<Str>, y: Ref<Str>, l: Ref, r: Ref, n: Ref) -> bool {
     let (l, r, n) = (l.unbox(), r.unbox(), n.unbox());
     x.bytes()[l..l + n] < y.bytes()[r..r + n]
 }
+#[inline(always)]
 pub(crate) fn string_memcmp_compare_val(x: Ref<Str>, y: Ref<Str>, l: Ref, r: Ref, n: Ref) -> u8 {
     let (l, r, n) = (l.unbox(), r.unbox(), n.unbox());
     match x.bytes()[l..l + n].cmp(&y.bytes()[r..r + n]) {
@@ -479,6 +486,7 @@ crate::prim! {
         Ok(dest.copy_slice(src, src_off.borrow().index(), dest_off.borrow().index(), len.borrow().index(), exact != 0))
     }
 }
+#[inline(always)]
 pub(crate) fn ba_hash_val(b: Ref<ByteArray>) -> u64 { string_hash(b.as_slice()) }
 pub(crate) fn ba_mk_val(a: Obj<Array<Any>>) -> Obj<ByteArray> {
     let v: Vec<u8> = a.borrow().iter().map(|x| x.unbox() as u8).collect();
@@ -553,6 +561,7 @@ crate::prim! {
 fn slice_bytes<'a>(s: Ref<'a>) -> &'a [u8] {
     &s.field(0).bytes()[s.field(1).unbox()..s.field(2).unbox()]
 }
+#[inline(always)]
 pub(crate) fn slice_hash_val(s: Ref) -> u64 { string_hash(slice_bytes(s)) }
 crate::prim! {
     /// `String.Slice.hash (s : @& Slice)`.
@@ -562,7 +571,9 @@ crate::prim! {
     }
 }
 
+#[inline(always)]
 pub(crate) fn ba_lt_val(a: Ref<ByteArray>, b: Ref<ByteArray>) -> bool { a.as_slice() < b.as_slice() }
+#[inline(always)]
 pub(crate) fn ba_compare_val(a: Ref<ByteArray>, b: Ref<ByteArray>) -> u8 {
     match a.as_slice().cmp(b.as_slice()) {
         std::cmp::Ordering::Less => 0,
