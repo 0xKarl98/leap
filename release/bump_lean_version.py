@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
-"""release/bump_lean_version.py: update a leap checkout to a newer Lean version on the same X.Y line.
+"""release/bump_lean_version.py: advance a leap checkout from a Lean release candidate to a later RC or final release.
 
 Subcommands:
   bump NEW_VERSION
-      Move this checkout from its current base Lean version (leap/lean-meta/lean-toolchain) to
-      NEW_VERSION (e.g. 4.38.0-rc2 -> 4.38.0) using the installed stock toolchain under ELAN_HOME:
-        1. Rewrite all tracked non-kernel lean-toolchain files to leanprover/lean4:vNEW_VERSION.
-        2. Update leap/lean-meta/lean-patches.tsv with NEW_VERSION's githash and OpenSSL version.
-        3. Sync leap/lean-sysroot/include/lean/{config.h,lean.h,mimalloc.h,version.h} from stock.
-        4. Verify release/leantar/<ver>/ covers stock's leantar and stock's GNU libraries match
-           release/kit-sources/libraries.tsv for this platform.
-        5. Fetch NEW_VERSION's upstream build recipes and add their SHA-256 rows to
-           release/kit-sources/sources.tsv.
-        6. Check Lean-version drift against the prior version with bench/gate/lean-drift.py,
-           carrying forward rows whose Lean and Rust digests are unchanged and exiting nonzero if
-           any changed Lean declaration needs manual review.
+      Move this checkout from its current Lean release candidate `X.Y.Z-rcN` (in
+      leap/lean-meta/lean-toolchain) to a newer numeric RC `X.Y.Z-rcM` (M > N) or the stable
+      release `X.Y.Z` of the same X.Y.Z using the installed stock toolchain under ELAN_HOME.
+      Prepares and validates every change before writing any file:
+        1. Verify all tracked non-kernel lean-toolchain files, leap/lean-meta/lean-patches.tsv,
+           stock metadata (--githash, Lean.openSSLVersion, version.h), release/leantar/<ver>/,
+           and stock's GNU libraries against release/kit-sources/libraries.tsv.
+        2. Fetch NEW_VERSION's upstream build recipes and validate the updated
+           release/kit-sources/sources.tsv for all platforms.
+        3. Check Lean-version drift against the prior RC with bench/gate/lean-drift.py, carrying
+           forward only rows whose Lean and Rust digests are unchanged.
+        4. Atomically write the updated files. Exits 2 after writing if any changed Lean
+           declaration requires manual review in bench/gate/lean-drift.tsv.
 
   tables TOOLCHAIN_SET [LEAP_ELAB]
       Generate release/executable-abi/ and release/executable-loaders/ for this checkout's base
-      Lean version over TOOLCHAIN_SET using LEAP_ELAB (default: leap/target/release/leap-elab),
-      and diff against the previous table if one exists on the same X.Y line.
+      Lean version over TOOLCHAIN_SET using LEAP_ELAB (default: leap/target/release/leap-elab)
+      into temporary regular files, atomically replace the destinations on success (never
+      following symlinks), and diff against the previous table on the same X.Y line.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 import kit_sources
@@ -53,7 +56,8 @@ RECIPE_PATHS = (
     ".github/workflows/build-template.yml",
 )
 RECIPE_BASE_URL = "https://raw.githubusercontent.com/leanprover/lean4"
-VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?$")
+RC_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)-rc([1-9]\d*)$")
+TARGET_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$")
 
 
 class Refused(Exception):
@@ -80,11 +84,30 @@ def stock_toolchain_dir(version: str) -> Path:
     return elan_home() / "toolchains" / f"leanprover--lean4---v{version}"
 
 
-def parse_version(version: str) -> tuple[int, int, int, str]:
-    m = VERSION_RE.fullmatch(version)
-    if not m:
-        raise Refused(f"invalid Lean version {version!r} (expected X.Y.Z or X.Y.Z-rcN)")
-    return int(m[1]), int(m[2]), int(m[3]), m[4] or ""
+def validate_rc_advance(old_version: str, new_version: str) -> tuple[int, int, int]:
+    """Verify OLD_VERSION is an RC `X.Y.Z-rcN` advancing to a strictly newer `X.Y.Z-rcM` or stable `X.Y.Z`."""
+    m_old = RC_VERSION_RE.fullmatch(old_version)
+    if not m_old:
+        raise Refused(
+            f"bump_lean_version.py only advances a release candidate (X.Y.Z-rcN) to a later RC or stable release "
+            f"of the same X.Y.Z; checkout is {old_version!r} (to add a stable patch row, edit lean-patches.tsv directly)"
+        )
+    m_new = TARGET_VERSION_RE.fullmatch(new_version)
+    if not m_new:
+        raise Refused(f"invalid target Lean version {new_version!r} (expected X.Y.Z or X.Y.Z-rcN)")
+    old_xyz = (int(m_old[1]), int(m_old[2]), int(m_old[3]))
+    new_xyz = (int(m_new[1]), int(m_new[2]), int(m_new[3]))
+    if old_xyz != new_xyz:
+        raise Refused(
+            f"bump_lean_version.py only advances within the same X.Y.Z release; "
+            f"checkout is {old_version}, requested {new_version}"
+        )
+    old_rc = int(m_old[4])
+    if m_new[4] is not None:
+        new_rc = int(m_new[4])
+        if new_rc <= old_rc:
+            raise Refused(f"target {new_version} is not strictly newer than {old_version}")
+    return old_xyz
 
 
 def read_base_version(repo: Path) -> str:
@@ -96,6 +119,29 @@ def read_base_version(repo: Path) -> str:
 
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically replace PATH with a regular file containing DATA, never following a symlink at PATH."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def ensure_targets_clean(repo: Path, rel_paths: list[str]) -> None:
+    """Refuse if any target file has uncommitted working-tree or staged edits."""
+    status = git(repo, "status", "--porcelain", "--", *rel_paths)
+    dirty = [line[3:] for line in status.splitlines() if line.strip()]
+    if dirty:
+        raise Refused(f"target file(s) have uncommitted local edits: {', '.join(dirty)}")
 
 
 def stock_metadata(stock: Path, expected_version: str) -> tuple[str, str, str]:
@@ -134,12 +180,12 @@ def stock_metadata(stock: Path, expected_version: str) -> tuple[str, str, str]:
     return githash, ssl_lines[0], leantar_ver
 
 
-def update_toolchains(repo: Path, old_version: str, new_version: str) -> tuple[list[str], list[str]]:
-    """Rewrite all tracked non-kernel lean-toolchain files; return (updated_paths, kernel_notices)."""
+def plan_toolchains(repo: Path, old_version: str, new_version: str) -> tuple[dict[str, bytes], list[str]]:
+    """Plan updates for all tracked non-kernel lean-toolchain files; return (writes, kernel_notices)."""
     tracked = [p for p in git(repo, "ls-files", "**/lean-toolchain", "lean-toolchain").splitlines() if p]
     old_text = f"leanprover/lean4:v{old_version}"
-    new_text = f"leanprover/lean4:v{new_version}\n"
-    updated: list[str] = []
+    new_bytes = f"leanprover/lean4:v{new_version}\n".encode()
+    writes: dict[str, bytes] = {}
     kernel_notices: list[str] = []
     for rel in sorted(tracked):
         p = repo / rel
@@ -150,50 +196,56 @@ def update_toolchains(repo: Path, old_version: str, new_version: str) -> tuple[l
             continue
         if cur != old_text:
             raise Refused(f"{rel} contains {cur!r}, expected {old_text!r}")
-        p.write_text(new_text)
-        updated.append(rel)
-    if str(TOOLCHAIN_FILE) not in updated:
+        writes[rel] = new_bytes
+    if str(TOOLCHAIN_FILE) not in writes:
         raise Refused(f"{TOOLCHAIN_FILE} was not among tracked lean-toolchain files")
-    return updated, kernel_notices
+    return writes, kernel_notices
 
 
-def update_patches_tsv(repo: Path, old_version: str, new_version: str, githash: str, openssl_hex: str) -> None:
-    """Replace OLD_VERSION's row with NEW_VERSION in leap/lean-meta/lean-patches.tsv and validate it."""
+def plan_patches_tsv(repo: Path, old_version: str, new_version: str, githash: str, openssl_hex: str) -> bytes:
+    """Plan and validate leap/lean-meta/lean-patches.tsv for advancing a single RC row to NEW_VERSION."""
     path = repo / PATCHES_FILE
     lines = path.read_text().splitlines(keepends=True)
-    replaced = False
+    data_rows: list[str] = []
     out: list[str] = []
     for line in lines:
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             cols = stripped.split("\t")
+            data_rows.append(cols[0])
             if cols[0] == old_version:
                 out.append(f"{new_version}\t{githash}\t{openssl_hex}\n")
-                replaced = True
                 continue
         out.append(line)
-    if not replaced:
-        raise Refused(f"{PATCHES_FILE} has no row for {old_version}")
+    if data_rows != [old_version]:
+        raise Refused(
+            f"{PATCHES_FILE} lists {data_rows!r}; expected a single base RC row [{old_version!r}]"
+        )
     new_text = "".join(out)
-    # Validate with bench/gate/lean-patches.py's own parser.
-    spec = importlib.util.spec_from_file_location("lean_patches", repo / "bench/gate/lean-patches.py")
-    assert spec is not None and spec.loader is not None
-    lp = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(lp)
+    prev_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("lean_patches", repo / "bench/gate/lean-patches.py")
+        assert spec is not None and spec.loader is not None
+        lp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lp)
+    finally:
+        sys.dont_write_bytecode = prev_bytecode
     try:
         lp.parse_patches(new_text, new_version)
     except ValueError as e:
         raise Refused(f"updated {PATCHES_FILE} is invalid: {e}") from e
-    path.write_text(new_text)
+    return new_text.encode()
 
 
-def sync_sysroot_headers(repo: Path, stock: Path) -> dict[str, str]:
-    """Copy stock's include/lean headers into leap/lean-sysroot/include/lean; return status per file."""
-    dst_dir = repo / "leap/lean-sysroot/include/lean"
+def plan_sysroot_headers(repo: Path, stock: Path) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Read stock's include/lean headers and return (writes_by_relpath, status_by_name)."""
+    writes: dict[str, bytes] = {}
     status: dict[str, str] = {}
     for name in SYSROOT_HEADERS:
         src = stock / "include/lean" / name
-        dst = dst_dir / name
+        rel = f"leap/lean-sysroot/include/lean/{name}"
+        dst = repo / rel
         if not src.is_file():
             raise Refused(f"stock toolchain lacks {src}")
         new_bytes = src.read_bytes()
@@ -201,9 +253,9 @@ def sync_sysroot_headers(repo: Path, stock: Path) -> dict[str, str]:
         if new_bytes == old_bytes:
             status[name] = "unchanged"
         else:
-            dst.write_bytes(new_bytes)
+            writes[rel] = new_bytes
             status[name] = "changed"
-    return status
+    return writes, status
 
 
 def verify_leantar_lock(repo: Path, leantar_ver: str) -> None:
@@ -229,7 +281,6 @@ def verify_stock_gnu_libraries(repo: Path, stock: Path, platform: str, version: 
     found: dict[str, str] = {}
     for root, dirs, files in os.walk(lib_dir):
         root_p = Path(root)
-        # Skip clang's own runtime tree (mirrors kit_sources.GNU regex).
         for name in sorted(dirs) + sorted(files):
             full = root_p / name
             rel = "lib/" + full.relative_to(lib_dir).as_posix()
@@ -252,13 +303,13 @@ def fetch_recipe(url: str) -> bytes:
         return resp.read()
 
 
-def update_kit_sources(
+def plan_kit_sources(
     repo: Path,
     new_version: str,
     fetcher=None,
     base_url: str = RECIPE_BASE_URL,
-) -> list[str]:
-    """Fetch NEW_VERSION's recipe files, update release/kit-sources/sources.tsv, and verify all platforms."""
+) -> tuple[bytes, list[str]]:
+    """Fetch NEW_VERSION's recipe files, build updated sources.tsv in memory, and validate all platforms."""
     all_needed = set(kit_sources.RECIPES) | set(kit_sources.DARWIN_RECIPES)
     if set(RECIPE_PATHS) != all_needed:
         raise Refused(f"RECIPE_PATHS out of sync with kit_sources: {set(RECIPE_PATHS) ^ all_needed}")
@@ -269,11 +320,13 @@ def update_kit_sources(
     new_rows: list[str] = []
     for rel in RECIPE_PATHS:
         url = f"{base_url}/v{new_version}/{rel}"
-        data = fetch(url)
+        try:
+            data = fetch(url)
+        except Exception as e:
+            raise Refused(f"failed to fetch recipe {url}: {e}") from e
         digest = hashlib.sha256(data).hexdigest()
         new_rows.append(f"{digest}\t{prefix}{rel}\t{url}\n")
 
-    # Preserve existing rows for other versions; replace any existing rows for new_version in place or append.
     existing = sources_path.read_text().splitlines(keepends=True)
     kept = [
         line for line in existing
@@ -281,30 +334,38 @@ def update_kit_sources(
     ]
     if kept and not kept[-1].endswith("\n"):
         kept[-1] += "\n"
-    sources_path.write_text("".join(kept) + "".join(new_rows))
+    new_text = "".join(kept) + "".join(new_rows)
 
-    # Validate via kit_sources.rows for every supported platform (with TABLES pointed at repo).
-    old_tables = kit_sources.TABLES
-    kit_sources.TABLES = repo / "release/kit-sources"
-    try:
-        for plat in kit_sources.COMPONENTS:
-            kit_sources.rows(plat, [new_version])
-    finally:
-        kit_sources.TABLES = old_tables
-    return [f"{prefix}{rel}" for rel in RECIPE_PATHS]
+    # Validate in a temporary directory without touching the repo.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_tables = Path(tmp)
+        shutil.copy(repo / "release/kit-sources/libraries.tsv", tmp_tables / "libraries.tsv")
+        (tmp_tables / "sources.tsv").write_text(new_text)
+        old_tables = kit_sources.TABLES
+        kit_sources.TABLES = tmp_tables
+        try:
+            for plat in kit_sources.COMPONENTS:
+                kit_sources.rows(plat, [new_version])
+        finally:
+            kit_sources.TABLES = old_tables
+    return new_text.encode(), [f"{prefix}{rel}" for rel in RECIPE_PATHS]
 
 
-def update_lean_drift(repo: Path, old_version: str, new_version: str) -> tuple[int, list[str]]:
-    """Check Lean drift for vOLD->vNEW and any prior (from_v -> vOLD) pairs in bench/gate/lean-drift.tsv.
+def plan_lean_drift(repo: Path, old_version: str, new_version: str) -> tuple[bytes | None, int, list[str]]:
+    """Plan bench/gate/lean-drift.tsv updates for vOLD->vNEW and any prior (from_v -> vOLD) pairs.
 
     Carries forward reviewed rows only when (kind, name, digest_from, digest_to, code_digest) match
-    identically. Returns (carried_count, needs_review_rows).
+    identically. Refuses if OLD_VERSION's stock sources are missing. Returns (new_bytes_or_none,
+    carried_count, needs_review_rows).
     """
     old_tag = f"v{old_version}"
     new_tag = f"v{new_version}"
     old_stock = stock_toolchain_dir(old_version)
     if not (old_stock / "src/lean").is_dir():
-        return 0, [f"# skipped lean-drift check: {old_stock}/src/lean is not installed"]
+        raise Refused(
+            f"cannot check Lean drift: {old_stock}/src/lean is not installed "
+            f"(run `elan toolchain install leanprover/lean4:{old_tag}` first)"
+        )
 
     drift_path = repo / DRIFT_TSV
     existing_lines = drift_path.read_text().splitlines(keepends=True) if drift_path.is_file() else []
@@ -366,27 +427,21 @@ def update_lean_drift(repo: Path, old_version: str, new_version: str) -> tuple[i
             else:
                 needs_review.append(f"{fv}\t{tv}\t{kind}\t{name}\t{da}\t{db}\t{chash}\tTODO")
 
-    if added_rows:
-        if not existing_lines:
-            existing_lines = ["# Reviewed Lean-version drift items (from\tto\tkind\titem\tdigest_from\tdigest_to\tcode_digest\tnote)\n"]
-        elif not existing_lines[-1].endswith("\n"):
-            existing_lines[-1] += "\n"
-        drift_path.write_text("".join(existing_lines) + "".join(added_rows))
-    return len(added_rows), needs_review
+    if not added_rows:
+        return None, 0, needs_review
+    if not existing_lines:
+        existing_lines = ["# Reviewed Lean-version drift items (from\tto\tkind\titem\tdigest_from\tdigest_to\tcode_digest\tnote)\n"]
+    elif not existing_lines[-1].endswith("\n"):
+        existing_lines[-1] += "\n"
+    new_bytes = ("".join(existing_lines) + "".join(added_rows)).encode()
+    return new_bytes, len(added_rows), needs_review
 
 
 def cmd_bump(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     old_version = read_base_version(repo)
     new_version = args.new_version.removeprefix("v")
-    old_maj, old_min, _, _ = parse_version(old_version)
-    new_maj, new_min, _, _ = parse_version(new_version)
-    if (old_maj, old_min) != (new_maj, new_min):
-        raise Refused(
-            f"bump_lean_version.py bumps within one Lean X.Y line; checkout is {old_version}, requested {new_version}"
-        )
-    if old_version == new_version:
-        raise Refused(f"checkout is already at Lean {new_version}")
+    validate_rc_advance(old_version, new_version)
 
     stock = stock_toolchain_dir(new_version)
     githash, openssl_hex, leantar_ver = stock_metadata(stock, new_version)
@@ -395,14 +450,30 @@ def cmd_bump(args: argparse.Namespace) -> int:
     verify_leantar_lock(repo, leantar_ver)
     verify_stock_gnu_libraries(repo, stock, platform, new_version)
 
-    updated_tc, kernel_notices = update_toolchains(repo, old_version, new_version)
-    update_patches_tsv(repo, old_version, new_version, githash, openssl_hex)
-    header_status = sync_sysroot_headers(repo, stock)
-    added_recipes = update_kit_sources(repo, new_version)
-    carried, needs_review = update_lean_drift(repo, old_version, new_version)
+    # Phase 1: prepare and validate all edits in memory before touching any file.
+    tc_writes, kernel_notices = plan_toolchains(repo, old_version, new_version)
+    patches_bytes = plan_patches_tsv(repo, old_version, new_version, githash, openssl_hex)
+    header_writes, header_status = plan_sysroot_headers(repo, stock)
+    sources_bytes, added_recipes = plan_kit_sources(repo, new_version)
+    drift_bytes, carried, needs_review = plan_lean_drift(repo, old_version, new_version)
+
+    all_writes: dict[str, bytes] = {
+        **tc_writes,
+        str(PATCHES_FILE): patches_bytes,
+        **header_writes,
+        "release/kit-sources/sources.tsv": sources_bytes,
+    }
+    if drift_bytes is not None:
+        all_writes[str(DRIFT_TSV)] = drift_bytes
+
+    ensure_targets_clean(repo, sorted(all_writes))
+
+    # Phase 2: apply all validated writes atomically.
+    for rel, data in sorted(all_writes.items()):
+        atomic_write_bytes(repo / rel, data)
 
     print(f"Bumped Lean {old_version} -> {new_version} (githash={githash[:12]}, openssl={openssl_hex}, leantar={leantar_ver})")
-    print(f"  lean-toolchain files updated ({len(updated_tc)}): {', '.join(updated_tc)}")
+    print(f"  lean-toolchain files updated ({len(tc_writes)}): {', '.join(sorted(tc_writes))}")
     print(f"  sysroot headers: {', '.join(f'{k}={v}' for k, v in header_status.items())}")
     if header_status.get("lean.h") == "changed" or header_status.get("mimalloc.h") == "changed":
         print("  WARNING: lean.h or mimalloc.h changed — inspect `git diff leap/lean-sysroot/include/lean/`!")
@@ -422,6 +493,10 @@ def cmd_bump(args: argparse.Namespace) -> int:
 def cmd_tables(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     version = read_base_version(repo)
+    m = TARGET_VERSION_RE.fullmatch(version)
+    if not m:
+        raise Refused(f"invalid base Lean version {version!r}")
+    maj, minor = int(m[1]), int(m[2])
     name = f"leanprover--lean4---v{version}"
     stock = stock_toolchain_dir(version)
     if not (stock / "bin/lean").is_file():
@@ -436,18 +511,25 @@ def cmd_tables(args: argparse.Namespace) -> int:
     abi_path = repo / "release/executable-abi" / f"{name}.tsv"
     loaders_path = repo / "release/executable-loaders" / f"{name}.tsv"
     env = {**os.environ, "LEAP_TOOLCHAIN": str(toolchain_set)}
-    res = subprocess.run(
-        [str(leap_elab), "executable-abi", version, str(stock), str(loaders_path)],
-        env=env,
-        check=True,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    abi_path.write_text(res.stdout)
+
+    # Generate both tables into temporary regular files first so a failure or symlink destination
+    # never clobbers an older version's table.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_loaders = Path(tmp) / "loaders.tsv"
+        res = subprocess.run(
+            [str(leap_elab), "executable-abi", version, str(stock), str(tmp_loaders)],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        abi_bytes = res.stdout.encode()
+        loaders_bytes = tmp_loaders.read_bytes()
+
+    atomic_write_bytes(abi_path, abi_bytes)
+    atomic_write_bytes(loaders_path, loaders_bytes)
     print(f"Wrote {abi_path.relative_to(repo)} and {loaders_path.relative_to(repo)}")
 
-    # Diff against any prior RC/patch table on the same X.Y line for quick review.
-    maj, minor, _, _ = parse_version(version)
     prefix = f"leanprover--lean4---v{maj}.{minor}."
     for kind, target in (("abi", abi_path), ("loaders", loaders_path)):
         peers = sorted(
@@ -466,12 +548,12 @@ def cmd_tables(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Bump this checkout to a newer Lean version on the same X.Y line.")
+    ap = argparse.ArgumentParser(description="Advance a leap checkout from a Lean RC to a later RC or final release.")
     ap.add_argument("--repo", default=str(REPO), help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_bump = sub.add_parser("bump", help="Update toolchains, patches table, sysroot headers, kit sources, and drift check")
-    p_bump.add_argument("new_version", help="Target Lean version on the same X.Y line (e.g. 4.38.0)")
+    p_bump = sub.add_parser("bump", help="Advance X.Y.Z-rcN to a later RC or stable X.Y.Z")
+    p_bump.add_argument("new_version", help="Target Lean version on the same X.Y.Z (e.g. 4.38.0 or 4.38.0-rc3)")
     p_bump.set_defaults(func=cmd_bump)
 
     p_tables = sub.add_parser("tables", help="Generate release/executable-{abi,loaders} for this checkout's Lean version")
