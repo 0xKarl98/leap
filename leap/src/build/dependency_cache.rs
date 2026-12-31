@@ -898,15 +898,12 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         let mut bytes = 0;
         // The packs stream in first, one after the other, and the derived packs right after them: the link carries them
         // while the packs' artifacts are checked.
-        let mut all = false;
+        let all = needed == Some(Needed::All);
         let streamed = match &needed {
             None => None,
             Some(needed) => Some(match chosen(&manifest, needed).map_err(|e| format!("{url}: {e}"))? {
                 Some(some) => stream_singles(server, &some, &staging)?,
-                None => {
-                    all = true;
-                    stream_packs(server, &url, &manifest, &staging, progress)?
-                }
+                None => stream_packs(server, &url, &manifest, &staging, progress)?,
             }),
         };
         // Of the package whose closure the workspace's set is, the pack of what the build derived from the set: one that
@@ -932,11 +929,12 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         if let Some((packs, streamed_bytes)) = streamed {
             artifacts = check_packs(packs, &url, server)?;
             bytes = streamed_bytes;
+            // Of a pack too, only what is needed: the package's other modules may import packages that the workspace has nothing of.
+            if let Some(Needed::Some(modules)) = &needed { artifacts.retain(|a| modules.contains(&a.module)); }
             if let Some(singles) = &manifest.singles { singles.kernels_of(&format!("{server}/{}", singles_path(&singles.id)), artifacts.iter_mut().filter_map(|a| Some((a.hash, a.record.as_mut()?))))?; }
             // The index entries, which the manifest holds, each of an entry's form, under its key.
             let index = staging.join("files/index");
             std::fs::create_dir_all(&index).map_err(|e| format!("{}: {e}", index.display()))?;
-            // Of single artifacts, those of the ones that came.
             let came: std::collections::HashSet<String> = artifacts.iter().map(|a| crate::artifact::hex(&a.hash)).collect();
             entries = stage_entries(&manifest, &url, &index, |artifact| all || came.contains(artifact))?;
         }
@@ -2845,6 +2843,11 @@ pub(super) mod tests {
         // As much to download as the pack, and all.
         let whole = root.join("whole");
         assert!(matches!(get(&whole, some(&(0..40).collect::<Vec<_>>())).unwrap(), Got::Unpacked { modules: 40, .. }));
+        // Of the pack, only the modules needed: all but one.
+        let most = root.join("most");
+        assert!(matches!(get(&most, some(&(1..40).collect::<Vec<_>>())).unwrap(), Got::Unpacked { modules: 39, .. }));
+        assert_eq!(has(&most), (1..40).collect::<Vec<_>>());
+        assert!(matches!(get(&most, some(&[0])).unwrap(), Got::Unpacked { modules: 1, .. }));
         assert!(matches!(get(&cache, Needed::All).unwrap(), Got::Unpacked { modules: 40, .. }));
         assert!(matches!(get(&cache, some(&[8])).unwrap(), Got::Had));
         assert_eq!((has(&cache).len(), admitted(&cache, &key).unwrap().len()), (40, 40));
