@@ -5931,7 +5931,7 @@ impl Workspace {
             );
             if let Some(p) = exe_pipeline.as_mut() {
                 if failed.is_empty() {
-                    p.set_active_elab_lanes(0);
+                    p.set_spare_cores(0);
                 } else {
                     p.cancel();
                 }
@@ -5988,7 +5988,7 @@ impl Workspace {
             );
             if let Some(p) = exe_pipeline.as_mut() {
                 if own_failed.is_empty() {
-                    p.set_active_elab_lanes(0);
+                    p.set_spare_cores(0);
                 } else {
                     p.cancel();
                 }
@@ -6030,7 +6030,12 @@ impl Workspace {
         let do_set_update = update_set || !built_raw.is_empty();
         #[cfg(target_os = "linux")]
         let overlap_targets: Vec<(usize, &crate::build::plan::Exe, PathBuf)> =
-            if do_set_update && failed.is_empty() && link_exes && programs.is_some() {
+            if do_set_update
+                && self.built_set() == self.set()
+                && failed.is_empty()
+                && link_exes
+                && programs.is_some()
+            {
                 plan.targets
                     .iter()
                     .enumerate()
@@ -6103,6 +6108,12 @@ impl Workspace {
         if !overlap_targets.is_empty()
             && let Some(programs) = programs.as_ref()
         {
+            // Match `DependencySet::update` / `try_update_incremental` exactly: every base module
+            // wins over `built_raw`, and `built_raw` supplies all non-base modules built in this
+            // run. Keeping `base_manifest` alive across the scope holds `base`'s reader lease;
+            // neither `base/artifacts`, `run_store`, nor `user_store` is pruned by the concurrent
+            // `ws.set()` update. Targets needing any module outside `base ∪ built_raw` fall back
+            // to the post-update `SetManifest::load(self.set())` path.
             let run_store = run_out.join("artifacts");
             let user_store = crate::build::user_cache::UserCache::open().store().to_path_buf();
             let base_store = base.join("artifacts");
@@ -6117,53 +6128,60 @@ impl Workspace {
                 q.is_file().then_some(q)
             };
             let base_manifest = crate::build::deps::SetManifest::load(&base);
-            for (m, h) in base_manifest.modules {
-                if let Some(p) = resolve_in(&h, &base_store, &user_store) {
-                    pre_artifacts.insert(m, (h, p));
-                }
-            }
-            let set_dir = self.set();
-            if set_dir.join("modules.txt").is_file() {
-                let set_store = set_dir.join("artifacts");
-                let prev_manifest = crate::build::deps::SetManifest::load(&set_dir);
-                for (m, h) in prev_manifest.modules {
-                    if let Some(p) = resolve_in(&h, &set_store, &user_store) {
-                        pre_artifacts.insert(m, (h, p));
-                    }
+            let mut base_names: rustc_hash::FxHashSet<&str> =
+                rustc_hash::FxHashSet::with_capacity_and_hasher(base_manifest.modules.len(), Default::default());
+            for (m, h) in &base_manifest.modules {
+                base_names.insert(m.as_str());
+                if let Some(p) = resolve_in(h, &base_store, &user_store) {
+                    pre_artifacts.insert(m.clone(), (*h, p));
                 }
             }
             for (m, h) in &built_raw {
+                if base_names.contains(m.as_str()) {
+                    continue;
+                }
                 if let Some(p) = resolve_in(h, &run_store, &user_store) {
                     pre_artifacts.insert(m.clone(), (*h, p));
                 }
             }
-            let link_paths = executable::DirectLinkPaths {
-                dir: self.dir.clone(),
-                state: self.state.clone(),
-                base: self.base.clone(),
-            };
-            let linked_res = std::sync::Mutex::new(Vec::with_capacity(overlap_targets.len()));
-            leap_sys::process::scope(|s| {
-                s.spawn(|| {
-                    let mut out = Vec::with_capacity(overlap_targets.len());
-                    for &(idx, exe, ref file) in &overlap_targets {
-                        let (res, warns) = programs.build_direct_llvm_overlapped(
-                            &link_paths,
-                            exe,
-                            file,
-                            &pre_artifacts,
-                            cfg,
-                        );
-                        if let Some(res) = res {
-                            out.push((idx, file.clone(), res, warns));
-                        }
-                    }
-                    *linked_res.lock().expect("overlapped direct-LLVM link lock") = out;
-                });
+            drop(base_names);
+            let covered_targets: Vec<(usize, &crate::build::plan::Exe, PathBuf)> = overlap_targets
+                .into_iter()
+                .filter(|(_, exe, _)| programs.closure_covered(&exe.root, &pre_artifacts))
+                .collect();
+            if covered_targets.is_empty() {
+                drop(base_manifest);
                 run_post_elab(built_raw, left_out, &mut from_oleans, &mut refused);
-            });
-            for (idx, file, res, warns) in linked_res.into_inner().expect("overlapped direct-LLVM link") {
-                prelinked.insert(idx, (file, res, warns));
+            } else {
+                let link_paths = executable::DirectLinkPaths {
+                    dir: self.dir.clone(),
+                    state: self.state.clone(),
+                    base: self.base.clone(),
+                };
+                let linked_res = std::sync::Mutex::new(Vec::with_capacity(covered_targets.len()));
+                leap_sys::process::scope(|s| {
+                    s.spawn(|| {
+                        let mut out = Vec::with_capacity(covered_targets.len());
+                        for &(idx, exe, ref file) in &covered_targets {
+                            let (res, warns) = programs.build_direct_llvm_overlapped(
+                                &link_paths,
+                                exe,
+                                file,
+                                &pre_artifacts,
+                                cfg,
+                            );
+                            if let Some(res) = res {
+                                out.push((idx, file.clone(), res, warns));
+                            }
+                        }
+                        *linked_res.lock().expect("overlapped direct-LLVM link lock") = out;
+                    });
+                    run_post_elab(built_raw, left_out, &mut from_oleans, &mut refused);
+                });
+                drop(base_manifest);
+                for (idx, file, res, warns) in linked_res.into_inner().expect("overlapped direct-LLVM link") {
+                    prelinked.insert(idx, (file, res, warns));
+                }
             }
         } else {
             run_post_elab(built_raw, left_out, &mut from_oleans, &mut refused);
@@ -6659,6 +6677,9 @@ impl Workspace {
             let user_store_dir = cache.store().to_path_buf();
             if let Some(pipe) = exe_pipeline {
                 for (m, h) in &base_set.modules {
+                    if !pipe.needs_module(m) {
+                        continue;
+                    }
                     let p = crate::artifact::path(&base_artifacts, h);
                     if p.is_file() {
                         pipe.seed_artifact(m, *h, p);
@@ -6670,6 +6691,9 @@ impl Workspace {
                     }
                 }
                 for &(m, entry) in &exact_hits {
+                    if !pipe.needs_module(m) {
+                        continue;
+                    }
                     let p = crate::artifact::path(&user_store_dir, &entry.artifact);
                     if p.is_file() {
                         pipe.seed_artifact(m, entry.artifact, p);
@@ -6842,6 +6866,11 @@ impl Workspace {
                     build.env_remove("LEAP_EXACT_SET");
                     build.env_remove("LEAP_EXACT_TARGETS");
                 }
+            }
+            if exe_pipeline.is_some() {
+                build.env("LEAP_REPORT_SPARE_CORES", "1");
+            } else {
+                build.env_remove("LEAP_REPORT_SPARE_CORES");
             }
             if let Some(waiting) = &waiting { build.env(crate::build::DEFER_ROOTS, &waiting.dir); }
             let only_cached: String = self.only_cached.borrow().0.keys().flat_map(|m| [m, "\n"]).collect();
@@ -11717,11 +11746,11 @@ fn run_build_streaming(
                             scope,
                         ),
                     });
-                } else if row["phase"].as_str() == Some("lanes")
-                    && let Some(active) = row["active"].as_u64()
+                } else if row["phase"].as_str() == Some("spare")
+                    && let Some(spare) = row["cores"].as_u64()
                 {
                     if let Some(pipe) = exe_pipeline {
-                        pipe.set_active_elab_lanes(active as usize);
+                        pipe.set_spare_cores(spare as usize);
                     }
                 } else if let Some(msg) = format_phase_progress(&row) {
                     *startup_noted = true;

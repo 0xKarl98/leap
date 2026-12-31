@@ -1750,6 +1750,18 @@ impl Programs {
         }
     }
 
+    /// Whether every module in `root`'s executable closure is present in `artifacts`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn closure_covered(
+        &self,
+        root: &str,
+        artifacts: &FxHashMap<String, (Hash, PathBuf)>,
+    ) -> bool {
+        self.closures
+            .get(root)
+            .is_some_and(|needed| needed.iter().all(|m| artifacts.contains_key(m.as_str())))
+    }
+
     /// Build and link a pure-Lean direct-LLVM executable from pre-resolved artifacts so linking
     /// can overlap with `DependencySet::update` inside a scoped worker thread without touching
     /// `ws.set()`, stderr, or exiting the process. Returns `None` when the target needs the main

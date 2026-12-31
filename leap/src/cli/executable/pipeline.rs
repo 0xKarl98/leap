@@ -2,9 +2,9 @@
 //!
 //! As the elaboration driver publishes each module's `.oleap` artifact to `progress.jsonl`,
 //! `DirectLlvmPipeline` finalizes its `.o.world` delta in topological order and compiles its
-//! dirty LLVM CGUs into the shared object cache whenever elaboration leaves cores idle
-//! (`allowed = jobs.saturating_sub(active_elab_lanes + 1)` while elaboration is active, and
-//! `jobs` once elaboration ends), keeping one core of headroom for active elaboration lanes.
+//! dirty LLVM CGUs into the shared object cache using only spare cores the driver explicitly
+//! reports it could run work on (not held back by memory, concurrent builds, or borrowed proof
+//! slots) but has no ready elaboration work for, and up to `jobs` once elaboration ends.
 //! Every cache key, `.o.world` record, CGU `.o` file, and `.o.meta` file is identical to
 //! `try_direct_llvm_program`, so the final link step reuses all pipelined outputs directly
 //! and finishes any remaining modules.
@@ -19,12 +19,12 @@ use crate::artifact::{DirectImport, Hash};
 use crate::build::executable::file_stamp;
 use crate::build::plan::{Exe, ExeLinkSpec};
 use lean_native::exe::CguSplitConfig;
-use lean_native::exe_build::ExeCompileFlags;
+use lean_native::exe_build::{CancelGroup, ExeCompileFlags};
 use lean_native::exe_meta::{ExeName, ExeWorld, ModSet, ModuleWorldDelta};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 
 struct PipeTask {
@@ -72,13 +72,14 @@ struct PipeQueue {
 
 struct PipeShared {
     tasks: Vec<PipeTask>,
+    needed_names: FxHashSet<String>,
     kit: PathBuf,
     symbols: BTreeMap<String, String>,
     compiler_id: [u8; 32],
     abi_sha256: String,
     jobs: usize,
-    active_elab_lanes: AtomicUsize,
-    cancelled: AtomicBool,
+    spare_cores: AtomicUsize,
+    cancel: CancelGroup,
     world: RwLock<Option<ExeWorld>>,
     compile_inputs: Vec<Mutex<Option<ReadyCompileInput>>>,
     mod_states: Vec<Mutex<Option<PipeModState>>>,
@@ -199,15 +200,17 @@ impl DirectLlvmPipeline {
             });
         }
         let n = tasks.len();
+        let needed_names: FxHashSet<String> = idx_by_name.keys().cloned().collect();
         let shared = Arc::new(PipeShared {
             tasks,
+            needed_names,
             kit,
             symbols: programs.symbols.clone(),
             compiler_id,
             abi_sha256: programs.abi_sha256.clone(),
             jobs,
-            active_elab_lanes: AtomicUsize::new(jobs),
-            cancelled: AtomicBool::new(false),
+            spare_cores: AtomicUsize::new(0),
+            cancel: CancelGroup::new(),
             world: RwLock::new(None),
             compile_inputs: (0..n).map(|_| Mutex::new(None)).collect(),
             mod_states: (0..n).map(|_| Mutex::new(None)).collect(),
@@ -243,7 +246,7 @@ impl DirectLlvmPipeline {
             }
         }
         if workers.is_empty() {
-            shared.cancelled.store(true, Ordering::Relaxed);
+            shared.cancel.cancel();
             drop(tx);
             shared.cv.notify_all();
             let _ = coord.join();
@@ -259,8 +262,16 @@ impl DirectLlvmPipeline {
         })
     }
 
+    /// Whether `module` belongs to this pipeline's executable closure.
+    pub(crate) fn needs_module(&self, module: &str) -> bool {
+        self.shared.needed_names.contains(module)
+    }
+
     /// Seed modules already present in a base set or `UserCache` before the child build starts.
     pub(crate) fn seed_artifact(&self, module: &str, hash: Hash, path: PathBuf) {
+        if !self.needs_module(module) {
+            return;
+        }
         if let Some(tx) = &self.tx {
             let _ = tx.send(PipeEvent::Built {
                 module: module.to_owned(),
@@ -278,6 +289,9 @@ impl DirectLlvmPipeline {
         run_artifacts: &Path,
         user_store: &Path,
     ) {
+        if !self.needs_module(module) {
+            return;
+        }
         let Some(hash) = parse_hex_hash(hex_hash) else {
             return;
         };
@@ -295,22 +309,23 @@ impl DirectLlvmPipeline {
         self.seed_artifact(module, hash, path);
     }
 
-    /// Update the live count of active elaboration lanes so LLVM CGU workers use only idle cores.
-    pub(crate) fn set_active_elab_lanes(&self, active: usize) {
-        let prev = self.shared.active_elab_lanes.swap(active, Ordering::Relaxed);
-        if prev != active {
+    /// Update the live count of spare cores the elaboration driver can lend to LLVM CGU workers.
+    pub(crate) fn set_spare_cores(&self, spare: usize) {
+        let prev = self.shared.spare_cores.swap(spare, Ordering::Relaxed);
+        if prev != spare {
             let _g = self.shared.queue.lock().unwrap();
             self.shared.cv.notify_all();
         }
     }
 
-    /// Abort any remaining background compilation (used when elaboration fails) and join threads.
+    /// Abort any remaining background compilation (killing in-flight `opt`/`llc` subprocesses)
+    /// and join all pipeline threads.
     pub(crate) fn cancel(&mut self) {
         if self.finished {
             return;
         }
         self.finished = true;
-        self.shared.cancelled.store(true, Ordering::Relaxed);
+        self.shared.cancel.cancel();
         self.tx.take();
         {
             let mut q = self.shared.queue.lock().unwrap();
@@ -327,7 +342,7 @@ impl DirectLlvmPipeline {
             return;
         }
         self.finished = true;
-        self.set_active_elab_lanes(0);
+        self.set_spare_cores(self.shared.jobs);
         self.tx.take();
         {
             let _g = self.shared.queue.lock().unwrap();
@@ -470,7 +485,7 @@ fn run_coordinator(
     let mut arrived_paths: Vec<Option<(Hash, PathBuf)>> = vec![None; n];
 
     for ev in rx {
-        if shared.cancelled.load(Ordering::Relaxed) {
+        if shared.cancel.is_cancelled() {
             break;
         }
         let PipeEvent::Built { module, hash, path } = ev;
@@ -495,7 +510,7 @@ fn run_coordinator(
             let mut progressed = false;
             let mut i = 0;
             while i < waiting.len() {
-                if shared.cancelled.load(Ordering::Relaxed) {
+                if shared.cancel.is_cancelled() {
                     break;
                 }
                 let cand = waiting[i];
@@ -675,8 +690,13 @@ fn compile_pipe_cgu(shared: &PipeShared, item: PipeCguItem) {
         leap_sys::fs::unique_name()
     ));
 
-    let compile_res =
-        lean_native::exe_build::compile_cgu_ll_to_obj(item.ll_ir, item.is_cold, &o_tmp, &t.flags);
+    let compile_res = lean_native::exe_build::compile_cgu_ll_to_obj_cancelable(
+        item.ll_ir,
+        item.is_cold,
+        &o_tmp,
+        &t.flags,
+        Some(&shared.cancel),
+    );
 
     let mut failed = false;
     let mut cgu_refused: Option<String> = None;
@@ -763,17 +783,10 @@ fn run_worker(shared: Arc<PipeShared>) {
         let next_work = {
             let mut q = shared.queue.lock().unwrap();
             loop {
-                if shared.cancelled.load(Ordering::Relaxed) {
+                if shared.cancel.is_cancelled() {
                     break None;
                 }
-                let active = shared.active_elab_lanes.load(Ordering::Relaxed);
-                // Leave one core of headroom while elaboration lanes are active because each piped
-                // `opt | llc` worker runs two CPU-bound processes; once elaboration ends, use all cores.
-                let allowed = if active == 0 {
-                    shared.jobs
-                } else {
-                    shared.jobs.saturating_sub(active + 1)
-                };
+                let allowed = shared.spare_cores.load(Ordering::Relaxed).min(shared.jobs);
                 if q.running_workers < allowed {
                     if let Some(item) = q.pending_cgus.pop() {
                         q.running_workers += 1;
@@ -906,7 +919,7 @@ fn run_worker(shared: Arc<PipeShared>) {
                 {
                     let mut q = shared.queue.lock().unwrap();
                     q.emitting -= 1;
-                    if !rest_items.is_empty() && !shared.cancelled.load(Ordering::Relaxed) {
+                    if !rest_items.is_empty() && !shared.cancel.is_cancelled() {
                         q.pending_cgus.extend(rest_items);
                         q.pending_cgus.sort_by_key(|it| it.ll_ir.len());
                     }
