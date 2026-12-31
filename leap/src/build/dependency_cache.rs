@@ -122,9 +122,9 @@ fn deferred_path(id: &str) -> String {
     format!("{}/packs/{id}.deferred", crate::artifact::hex(&crate::artifact::toolchain()))
 }
 
-/// The path of a file of single artifacts in the server's cache.
+/// The path of the file `id` (its SHA-256 in hex) of single artifacts, which a manifest names: `FORMAT/packs/ID.singles`.
 fn singles_path(id: &str) -> String {
-    format!("{}/singles/{id}", crate::artifact::hex(&crate::artifact::toolchain()))
+    format!("{}/packs/{id}.singles", crate::artifact::hex(&crate::artifact::toolchain()))
 }
 
 /// A package's build by a binary, in the server's cache: the packs that hold its artifacts, by ID; its index entries,
@@ -1812,9 +1812,9 @@ pub(crate) struct Packed {
 }
 
 /// The file of the single artifacts `artifacts`, those of the pack `packed` of the user's cache `cache` in the order it has them, in
-/// `OUT/FORMAT/singles/ID`: what the manifest says of it, and its path.
+/// `OUT/FORMAT/packs/ID.singles`: what the manifest says of it, and its path.
 pub(crate) fn write_singles(cache: &Path, packed: &Packed, artifacts: &[Hash], out: &Path) -> Result<(super::singles::Singles, PathBuf), String> {
-    let dir = out.join(singles_path("x")).parent().expect("the directory of single artifacts").to_path_buf();
+    let dir = out.join(singles_path("x")).parent().expect("the packs' directory").to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let staging = dir.join(format!(".singles-{}.tmp", leap_sys::fs::unique_name()));
     let mut singles = super::singles::write(&cache.join("artifacts"), artifacts, &packed.records, packed.deferred.clone(), &staging)?;

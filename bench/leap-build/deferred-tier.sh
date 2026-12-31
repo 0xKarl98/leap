@@ -342,14 +342,14 @@ served, how = sys.argv[1], sys.argv[2]
 manifests = [os.path.join(d, f) for d, _, fs in os.walk(served) for f in fs if f.endswith('.json.zst') and d.endswith('manifests')]
 for path in manifests:
     m = json.loads(subprocess.run(['zstd', '-dcq', path], check=True, capture_output=True).stdout)
-    if m.get('derived') and m['derived'].get('snapshot'):
+    if m['derived'] and m['derived'][0]['snapshot']:
         break
 else:
     sys.exit('no manifest names a snapshot')
 if not os.path.exists(path + '.orig'):
     shutil.copy(path, path + '.orig')
 packs = os.path.join(os.path.dirname(os.path.dirname(path)), 'packs')
-tar = subprocess.run(['zstd', '-dcq', os.path.join(packs, m['derived']['snapshot'] + '.tar.zst')], check=True, capture_output=True).stdout
+tar = subprocess.run(['zstd', '-dcq', os.path.join(packs, m['derived'][0]['snapshot'] + '.tar.zst')], check=True, capture_output=True).stdout
 members = []
 with tarfile.open(fileobj=io.BytesIO(tar)) as t:
     for info in t.getmembers():
@@ -392,7 +392,7 @@ with tarfile.open(fileobj=out, mode='w', format=tarfile.USTAR_FORMAT) as t:
 packed = subprocess.run(['zstd', '-q', '-c'], input=out.getvalue(), check=True, capture_output=True).stdout
 pack_id = hashlib.sha256(packed).hexdigest()
 open(os.path.join(packs, pack_id + '.tar.zst'), 'wb').write(packed)
-m['derived']['snapshot'] = pack_id
+m['derived'][0]['snapshot'] = pack_id
 compressed = subprocess.run(['zstd', '-q', '-c'], input=json.dumps(m).encode(), check=True, capture_output=True).stdout
 open(path, 'wb').write(compressed)
 PY
@@ -406,8 +406,8 @@ for d, _, fs in os.walk(served):
     for f in fs:
         if d.endswith('manifests') and f.endswith('.json.zst'):
             m = json.loads(subprocess.run(['zstd', '-dcq', os.path.join(d, f)], check=True, capture_output=True).stdout)
-            if m.get('derived'):
-                print(m['derived']['set'])
+            if m['derived']:
+                print(m['derived'][0]['set'])
                 sys.exit()
 sys.exit('no manifest names what a build derived')
 PY
