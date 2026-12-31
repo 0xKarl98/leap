@@ -615,10 +615,10 @@ fn macro_expansions_have_their_quotations_coercions() {
     let macros = std::fs::read_to_string(macros).unwrap();
     let kinds = |how: &str| -> Vec<String> { macros.lines().filter_map(|l| l.strip_suffix(how)).map(|k| k.trim_end().to_owned()).collect() };
     // Quotations as they are written: of a variable whose kind is the one asked for, or only changed to it.
-    assert_eq!(kinds(" native"), ["NATIVE"]);
+    assert_eq!(kinds(" native"), ["tacticFun₁_", "tacticFun₂_", "tacticTerm₁_", "tacticTerm₂_", "_private.AeneasMeta.0.tacticTerm₃_", "annotAnnotOf_"]);
     // A coercion that adds nodes or takes some away, by Lean's quotation, a project's or the constructor, in all
     // alternatives or one, and a variable alone.
-    assert_eq!(kinds(" code"), ["CODE"]);
+    assert_eq!(kinds(" code"), ["tacticPat₁_", "tacticPat₂_", "pat₃", "tacticIntro₁_", "commandDefine__", "tacticBoth_", "tacticMarked_", "tacticMarked₁_", "tacticMarked₂_", "tacticMarked₃___", "termSame_", "tacticIpure_:_"]);
 }
 
 /// A `·` function's expansion rebuilds the nodes it passes through as synthetic: a deprecated syntax inside one is
