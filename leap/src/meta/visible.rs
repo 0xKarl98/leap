@@ -1416,8 +1416,8 @@ pub struct ParserVisibilitySaved {
 impl Meta {
     /// Lean's refusal of the current module's imports (`importModules`' `throwAlreadyImported`): a name two modules of
     /// its import closure both declare, in the forms it sees them, where neither copy subsumes the other. Lean adds the
-    /// closure's modules in import order and keeps a copy that subsumes the one before it; the message names the
-    /// module whose copy was refused and the module that first declared the name.
+    /// closure's modules in import order and keeps a copy that subsumes the one before it, and doesn't compare again what one of
+    /// the direct imports has met; the message names the module whose copy was refused and the module that first declared the name.
     pub fn import_conflict(&self) -> Option<String> {
         let m = self.modules.as_ref().and_then(|modules| modules.current).expect("import_conflict before enter_module");
         let (Some(loaded), Some(visible)) = (&self.loaded, &self.visible) else { panic!("import_conflict before enter_module") };
@@ -1432,12 +1432,12 @@ impl Meta {
         let views = std::cell::OnceCell::new();
         let mut check_slots = |name: Name, is: &[u32]| {
             // Most names repeated in the build have one module here, or none: nothing to compare, nor to decode.
-            let mut holders = is.iter().flat_map(|&i| modules.ranked_visible_holders(visible, rank, m, i as usize));
-            let Some(one) = holders.next() else { return };
-            if holders.all(|h| h == one) { return; }
-            // The copies that one import has met already were compared for it: most of them, in a large project.
+            let holders = || is.iter().flat_map(|&i| modules.ranked_visible_holders(visible, rank, m, i as usize));
+            let Some(one) = holders().next() else { return };
+            if holders().all(|h| h == one) { return; }
+            // As in Lean's `checkImportConflicts`, the copies that one direct import has met are compared already, when it was built.
             let views = views.get_or_init(|| modules.views_of_imports(m));
-            if views.as_ref().is_some_and(|views| modules.seen_alike_by_an_import(views, visible, m, is)) { return; }
+            if views.as_ref().is_some_and(|views| views.one_sees(visible, holders())) { return; }
             let mut copies: Vec<(u32, u32, &Const, bool, Expr, u32)> = Vec::new();
             for &i in is {
                 if modules.ranked_visible_holders(visible, rank, m, i as usize).next().is_none() {
