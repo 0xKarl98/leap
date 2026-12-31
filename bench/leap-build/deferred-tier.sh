@@ -322,6 +322,12 @@ for has in both none; do
   if [ $has = both ]; then [ "$(ls "$HOME/.cache/leap/sets")" = "$before" ] || fail "part: a file made a set of its own"
   else ends_in Dep && [ "$(ls "$HOME/.cache/leap/sets" | wc -l)" = 1 ] || fail "part: the files made other sets than that of the derived files"; fi
 done
+# A set that a process still writes, whole but not yet in its place, is taken by none.
+set=$HOME/.cache/leap/sets/$(ls "$HOME/.cache/leap/sets")
+mv "$set" "$set.tmp.1"
+leap env lean Scratch.lean > "$work/part-writing.log" 2>&1 || { cat "$work/part-writing.log" >&2; fail "part: lean failed beside a set being written"; }
+[ -d "$set" ] || fail "part: a file took a set that was being written"
+rm -rf "$set.tmp.1"
 
 # The language server opens a file of the package that the workspace imports none of, whose module the package's image has.
 settle
