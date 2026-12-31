@@ -15,8 +15,6 @@ inductive Entry where
 
 initialize entries : Lean.SimplePersistentEnvExtension Entry (Array Entry) ←
   Lean.registerSimplePersistentEnvExtension {
-    -- Its text is that of an extension of Lean's that leap leaves out of what it compares; but it is one string.
-    name := Lean.Name.mkSimple "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt"
     addEntryFn := Array.push
     addImportedFn := fun imported => imported.foldl (· ++ ·) #[]
   }

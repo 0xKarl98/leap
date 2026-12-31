@@ -8,9 +8,9 @@
 #   interface   bench/gate/stock-olean/interface: importers see the same of stock's build of each module as of leap's own, so
 #               the first edit of a file that stock built rebuilds no other; `leap-elab artifact-interface` names the rest
 #   observed-C-B  the other way round, bench/gate/stock-olean/observed: a change C of something that is no declaration but that an
-#               importer's elaborator reads (`entry`: a hidden name's number in an entry of the project's own extension, whose name has the
-#               text of one that leap leaves out; `mark`: a mark on a definition's value) gives the importer its new value, over stock's
-#               build (B `stock`) and over leap's (`own`; a mark isn't in those)
+#               importer's elaborator reads (`entry`: a hidden name's number in an entry of the project's own extension; `mark`: a mark on a
+#               definition's value) gives the importer its new value, over stock's build (B `stock`) and over leap's (`own`; a mark isn't in
+#               those)
 #   mix-undefined  a call no import defines, one of a declaration with no compiled code (LEAP_TEST_IR_USE), ones of
 #                  functions stock's build of the import has no compiled code of (LEAP_TEST_STOCK_IR_DROP), and ones
 #                  over a damaged stock .olean of the import: refused
