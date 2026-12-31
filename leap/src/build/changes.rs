@@ -103,11 +103,28 @@ fn same(a: &impl Debug, b: &impl Debug) -> bool { format!("{a:?}") == format!("{
 
 fn elements(array: Ref<'static>) -> impl Iterator<Item = Ref<'static>> { (0..array.array_size()).map(move |i| array.array_get(i)) }
 
+/// `o` as a name, if all of it is one: a type may have constructors of a name's layout, as `Level.max` has.
+fn as_name(o: Ref<'static>) -> Option<Ref<'static, lean_rt::views::Name>> {
+    use lean_rt::obj::ObjKind;
+    let mut at = o;
+    loop {
+        let (tag, [prefix, part]) = (at.object_kind(), at.ctor_fields()?) else { return None };
+        let is_part = match tag {
+            ObjKind::Ctor(1) => part.object_kind() == ObjKind::String,
+            ObjKind::Ctor(2) => matches!(part.object_kind(), ObjKind::Scalar | ObjKind::BigNum),
+            _ => false,
+        };
+        if !is_part { return None; }
+        if prefix.is_scalar() { return if prefix.unbox() == 0 { o.downcast().ok() } else { None }; }
+        at = *prefix;
+    }
+}
+
 /// The declaration that an entry of a table by name is of: the entry, the first field of it, or that field's.
 fn key(entry: Ref<'static>) -> Option<Ref<'static, lean_rt::views::Name>> {
     let mut at = entry;
     for _ in 0..3 {
-        if let Ok(name) = at.downcast::<lean_rt::views::Name>() { return Some(name); }
+        if let Some(name) = as_name(at) { return Some(name); }
         at = *at.ctor_fields()?.first()?;
     }
     None
@@ -453,6 +470,76 @@ fn equal_but_numbers(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, 
     equal
 }
 
+/// Where two terms first differ in more than the numbers of hidden binders: the functions and binders on the way there, and both subterms' heads.
+fn first_difference(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, Expr)>, path: &mut String) -> Option<String> {
+    if equal_but_numbers(st, a, b, known) { return None; }
+    let hidden = |n: Name| st.names.has_macro_scopes(n).then(|| st.names.erase_macro_scopes(n));
+    let name = |n: Name, m: Name| n == m || hidden(n).is_some_and(|n| hidden(m) == Some(n));
+    let show = |e: Expr| {
+        let (head, args) = st.app_args(e);
+        let head = match st.get(head) {
+            E::Const(n, us) => format!("{}.{{{}}}", st.names.display(n), st.lv.list_get(us).len()),
+            E::Lam(n, i, ..) => format!("fun {} {i:?}", st.names.display(n)),
+            E::Pi(n, i, ..) => format!("forall {} {i:?}", st.names.display(n)),
+            E::Let(n, ..) => format!("let {}", st.names.display(n)),
+            E::MData(kv, _) => format!("mdata {:?}", st.kv_entries(kv).iter().map(|(k, _)| st.names.display(*k).to_string()).collect::<Vec<_>>()),
+            other => format!("{other:?}"),
+        };
+        format!("{head} /{}", args.len())
+    };
+    let depth = path.len();
+    let ((f, xs), (g, ys)) = (st.app_args(a), st.app_args(b));
+    let mut below: Vec<(String, Expr, Expr)> = Vec::new();
+    if !xs.is_empty() && xs.len() == ys.len() && equal_but_numbers(st, f, g, known) {
+        let head = show(f);
+        let head = head.split(['.', ' ']).filter(|part| !part.starts_with(['{', '/'])).next_back().unwrap_or_default().to_owned();
+        below.extend(xs.iter().zip(&ys).enumerate().map(|(i, (x, y))| (format!("{head}#{i} "), *x, *y)));
+    }
+    match (st.get(a), st.get(b)) {
+        (E::Lam(n, i, t, x), E::Lam(m, j, u, y)) | (E::Pi(n, i, t, x), E::Pi(m, j, u, y)) if name(n, m) && i == j => below.extend([("type ".into(), t, u), ("body ".into(), x, y)]),
+        (E::Let(n, t, v, x, d), E::Let(m, u, w, y, e)) if name(n, m) && d == e => below.extend([("type ".into(), t, u), ("value ".into(), v, w), ("body ".into(), x, y)]),
+        (E::MData(k, x), E::MData(l, y)) if k == l => below.push(("mdata ".into(), x, y)),
+        (E::Proj(n, i, x), E::Proj(m, j, y)) if n == m && i == j => below.push(("proj ".into(), x, y)),
+        _ => {}
+    }
+    for (step, x, y) in below {
+        path.push_str(&step);
+        let found = first_difference(st, x, y, known, path);
+        path.truncate(depth);
+        if found.is_some() { return found; }
+    }
+    Some(format!("{path}: {} || {}", show(a), show(b)))
+}
+
+/// Whether two entries differ at most in the macro scopes of hidden binders, which the digests leave out (`hash_exported_entries`).
+fn same_but_numbers(a: Ref<'static>, b: Ref<'static>) -> bool {
+    use lean_rt::name::Comp;
+    // A hidden name without its macro scopes.
+    let bare = |name: Ref<'static>| -> Option<Vec<Comp<'static>>> {
+        let mut parts = lean_rt::name::name_components(as_name(name)?);
+        let at = parts.iter().rposition(|c| matches!(c, Comp::Str("_@")))?;
+        parts[at..].iter().any(|c| matches!(c, Comp::Str("_hyg"))).then(|| { parts.truncate(at); parts })
+    };
+    let mut left = vec![(a, b)];
+    let mut met = FxHashSet::default();
+    while let Some((a, b)) = left.pop() {
+        if a.same(b) || !met.insert((a.addr(), b.addr())) { continue; }
+        let is_same = if let (Some((_, xs, p)), Some((_, ys, q))) = (a.ctor_parts(), b.ctor_parts()) {
+            let is_term = matches!((a.object_kind(), xs.len()), (lean_rt::obj::ObjKind::Ctor(6 | 7), 3) | (lean_rt::obj::ObjKind::Ctor(8), 4));
+            let is_hidden = is_term && xs.len() == ys.len() && bare(xs[0]).is_some_and(|x| bare(ys[0]) == Some(x));
+            left.extend(xs.iter().copied().zip(ys.iter().copied()).skip(usize::from(is_hidden)));
+            a.object_kind() == b.object_kind() && xs.len() == ys.len() && p == q
+        } else if a.object_kind() == lean_rt::obj::ObjKind::Array && b.object_kind() == lean_rt::obj::ObjKind::Array {
+            left.extend(elements(a).zip(elements(b)));
+            a.array_size() == b.array_size()
+        } else {
+            a.same_plain_data(b, &mut FxHashSet::default())
+        };
+        if !is_same { return false; }
+    }
+    true
+}
+
 /// An entry as text of limited length: names, strings and numbers as they are, other objects as their constructor's number and fields.
 fn entry_text(entry: Ref<'static>) -> String {
     use lean_rt::obj::ObjKind;
@@ -460,7 +547,7 @@ fn entry_text(entry: Ref<'static>) -> String {
     fn go(o: Ref<'static>, depth: usize, out: &mut String) {
         if out.len() > 2000 || depth == 0 { return out.push('…'); }
         if o.is_scalar() { return write!(out, "{}", o.unbox()).expect("a string"); }
-        if let Ok(name) = o.downcast::<lean_rt::views::Name>() { return out.push_str(&lean_rt::name::to_string(name)); }
+        if let Some(name) = as_name(o) { return out.push_str(&lean_rt::name::to_string(name)); }
         match o.object_kind() {
             ObjKind::Ctor(tag) => {
                 write!(out, "({tag}").expect("a string");
@@ -482,8 +569,8 @@ fn entry_text(entry: Ref<'static>) -> String {
 }
 
 /// What importers without `import all` see otherwise in the build `new` than in `old`, for finding out why the public digests of two
-/// builds of one source differ ([`super::interface::SelfDigests`]): each constant with the part of it, the kinds of records, and the tables
-/// and leap's own lists with their first entries that differ.
+/// builds of one source differ ([`super::interface::SelfDigests`]): each constant with the part of it and the first place, and the kinds of records
+/// (of each simp or `grind` set), the tables and leap's own lists with their first entries that differ.
 /// Orders that the digests leave out are no difference.
 fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
     let mut st = Store::empty();
@@ -491,12 +578,14 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
     let has: FxHashMap<Name, (&Const, u8)> = new.consts.iter().zip(&new.declared).map(|(c, (kind, _))| (c.name, (c, *kind))).collect();
     let had: FxHashSet<Name> = old.consts.iter().map(|c| c.name).collect();
     let mut known = FxHashSet::default();
-    let mut constants: std::collections::BTreeMap<String, &str> = new.consts.iter().filter(|c| !had.contains(&c.name)).map(|c| (st.names.display(c.name).to_string(), "added")).collect();
+    let group = |k: &Kind| match k { Kind::Thm { all, .. } | Kind::Def { all, .. } | Kind::Opaque { all, .. } => format!("{all:?}"), _ => String::new() };
+    let mut constants: std::collections::BTreeMap<String, String> = new.consts.iter().filter(|c| !had.contains(&c.name)).map(|c| (st.names.display(c.name).to_string(), "added".into())).collect();
     for (c, (declared, _)) in old.consts.iter().zip(&old.declared) {
         let mut equal = |a, b| equal_but_numbers(&st, a, b, &mut known);
         let part = match has.get(&c.name) {
             None => "gone",
             Some((_, kind)) if declared != kind => "kind",
+            Some((d, _)) if group(&c.kind) != group(&d.kind) => "group",
             Some((d, _)) if c.lparams != d.lparams || c.unsafe_ != d.unsafe_ || !equal(c.ty, d.ty) => "statement",
             Some((d, _)) => match (&c.kind, &d.kind) {
                 (Kind::Thm { value: LazyExpr::Ready(v), .. }, Kind::Thm { value: LazyExpr::Ready(w), .. }) => if equal(*v, *w) { continue } else { "proof" },
@@ -508,29 +597,57 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
                 _ => "value",
             },
         };
-        constants.insert(st.names.display(c.name).to_string(), part);
+        let terms = |c: &Const| [Some(c.ty), match &c.kind {
+            Kind::Thm { value: LazyExpr::Ready(v), .. } | Kind::Def { value: v, .. } | Kind::Opaque { value: v, .. } => Some(*v),
+            _ => None,
+        }];
+        let place = has.get(&c.name).and_then(|(d, _)| terms(c).into_iter().zip(terms(d)).find_map(|(a, b)| first_difference(&st, a?, b?, &mut known, &mut String::new())));
+        constants.insert(st.names.display(c.name).to_string(), format!("{part} {}", place.unwrap_or_default()));
+    }
+    // What the equations of a recursive function are made of.
+    for name in old.wf.keys().chain(new.wf.keys()) {
+        let mut equal = |a, b| equal_but_numbers(&st, a, b, &mut known);
+        let rest = |i: &crate::env::WfEqnInfo| format!("{:?}", (&i.lparams, &i.decl_names, i.non_rec, i.num_fixed, &i.perms, &i.rev_deps));
+        if !old.wf.get(name).zip(new.wf.get(name)).is_some_and(|(a, b)| equal(a.ty, b.ty) && equal(a.value, b.value) && rest(a) == rest(b)) {
+            constants.entry(st.names.display(*name).to_string()).or_insert_with(|| "equations".into());
+        }
+    }
+    for name in old.structural.keys().chain(new.structural.keys()) {
+        let mut equal = |a, b| equal_but_numbers(&st, a, b, &mut known);
+        let rest = |i: &crate::env::StructuralEqnInfo| format!("{:?}", (&i.lparams, &i.decl_names, i.rec_arg_pos, i.num_fixed, &i.perms, &i.rev_deps));
+        if !old.structural.get(name).zip(new.structural.get(name)).is_some_and(|(a, b)| equal(a.ty, b.ty) && equal(a.value, b.value) && rest(a) == rest(b)) {
+            constants.entry(st.names.display(*name).to_string()).or_insert_with(|| "equations".into());
+        }
     }
     let names = &st.names;
     let of_kind = |records: &[Record]| {
-        let mut kinds: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        let mut kinds: std::collections::BTreeMap<String, (bool, Vec<String>)> = Default::default();
         for r in records {
             let kind = format!("{r:?}");
-            kinds.entry(kind.split([' ', '(']).next().unwrap_or_default().to_owned()).or_default().push(r.to_json(names).to_string());
+            let kind = kind.split([' ', '(']).next().unwrap_or_default();
+            let set = super::interface::record_set(r).map(|set| names.display(set).to_string());
+            let is_ordered = super::interface::is_ordered(r);
+            kinds.entry(set.map_or(kind.to_owned(), |set| format!("{kind} {set}"))).or_insert((is_ordered, Vec::new())).1.push(r.to_json(names).to_string());
         }
-        for texts in kinds.values_mut() { texts.sort_unstable(); texts.dedup(); }
+        for (_, texts) in kinds.values_mut().filter(|(is_ordered, _)| !is_ordered) { texts.sort_unstable(); texts.dedup(); }
         kinds
     };
     let (had, has) = (of_kind(&old.records), of_kind(&new.records));
-    let records: Vec<&String> = had.keys().chain(has.keys()).collect::<BTreeSet<_>>().into_iter().filter(|k| had.get(*k) != has.get(*k)).collect();
+    let mut records = std::collections::BTreeMap::new();
+    for kind in had.keys().chain(has.keys()) {
+        let [a, b] = [&had, &has].map(|kinds| kinds.get(kind).map_or(&[][..], |(_, texts)| texts));
+        let k = a.iter().zip(b).position(|(a, b)| a != b).unwrap_or(a.len().min(b.len()));
+        if k < a.len().max(b.len()) { records.insert(kind, [a.get(k), b.get(k)]); }
+    }
     let mut equal = FxHashSet::default();
     let mut tables = std::collections::BTreeMap::new();
     for (old, new) in old.entries.iter().zip(&new.entries).skip(1) {
         for ext in old.iter().chain(new).map(|(ext, _)| ext) {
-            // The digests have the kinds of the constants in its place (`interface::PRIVATE_CONST_KINDS_EXT`).
-            if ext.ends_with("Lean.privateConstKindsExt") { continue; }
+            // The digests have the kinds of the constants in its place.
+            if ext == super::interface::PRIVATE_CONST_KINDS_EXT { continue; }
             let entries = [old, new].map(|tables| table(tables, ext).into_iter().flat_map(elements).collect::<Vec<_>>());
             let [old, new] = &entries;
-            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal)).unwrap_or(old.len().min(new.len()));
+            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal) && !same_but_numbers(*a, *b)).unwrap_or(old.len().min(new.len()));
             if k < old.len().max(new.len()) { tables.insert(ext.clone(), entries.map(|e| e.get(k).map(|e| entry_text(*e)))); }
         }
     }
@@ -549,7 +666,7 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
 }
 
 /// `artifact-interface`: for each line `OLD NEW` of the input, two artifacts of a module, a line of JSON: whether their public digests are the
-/// same, what importers see otherwise ([`seen_otherwise`]), and which modules (whether exported, whether for code) only one of them says it uses,
+/// same, what importers see otherwise ([`seen_otherwise`]), which regions of tables have other digests, and which modules (whether exported, whether for code) only one of them says it uses,
 /// which importers don't see.
 pub(crate) fn interface_command() {
     for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
@@ -565,8 +682,13 @@ pub(crate) fn interface_command() {
             records.iter().filter_map(Record::module_use).map(|(module, exported, meta)| (names.display(module).to_string(), exported, meta)).collect()
         };
         let (had, has) = (uses(&old), uses(&new));
+        // By the digest's own functions, for what the comparison doesn't show.
+        let tables = |build: &Build, section| build.artifact.has_section(section)
+            .then(|| super::interface::exported_entries_hash(build.artifact.section(section).expect("tables")).expect("tables"));
+        let parts: Vec<&str> = [("tables", Section::Entries), ("cold tables", Section::ColdEntries)].into_iter()
+            .filter(|(_, section)| tables(&old, *section) != tables(&new, *section)).map(|(part, _)| part).collect();
         let differs = seen_otherwise(&old, &new).unwrap_or_else(|e| serde_json::json!({"error": e}));
-        println!("{}", serde_json::json!({"module": new.header.module, "same": digest(&old) == digest(&new), "differs": differs, "uses": had.symmetric_difference(&has).collect::<Vec<_>>()}));
+        println!("{}", serde_json::json!({"module": new.header.module, "same": digest(&old) == digest(&new), "differs": differs, "parts": parts, "uses": had.symmetric_difference(&has).collect::<Vec<_>>()}));
     }
 }
 

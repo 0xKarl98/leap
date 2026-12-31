@@ -354,6 +354,17 @@ pub(crate) fn empty_exported_entries_hash() -> Hash {
     *blake3::hash(b"leap interface exported entries empty v1").as_bytes()
 }
 
+/// Stock `.olean` emits this extension in exported entries while Leap resolves `Lean.getOriginalConstKind?` natively
+/// from the private constant table. Original kinds of `Exported::Axiom` declarations are hashed directly into
+/// `pub_hash` by [`compute_self_digests`].
+pub(super) const PRIVATE_CONST_KINDS_EXT: &str = "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt";
+
+/// The hash of what the region of tables `bytes` exports.
+pub(crate) fn exported_entries_hash(bytes: &[u8]) -> Result<Hash, String> {
+    let hash = lean_rt::region::hash_exported_entries(bytes, PRIVATE_CONST_KINDS_EXT).map_err(|e| format!("meta layer: hashing exported entries: {e}"))?;
+    Ok(hash.unwrap_or_else(empty_exported_entries_hash))
+}
+
 fn hash_header(h: &mut blake3::Hasher, header: &Header, include_origin: bool) {
     h.update(&(header.module.len() as u64).to_le_bytes());
     h.update(header.module.as_bytes());
@@ -1550,8 +1561,13 @@ fn classify_record(r: &Record) -> RecordBucketKind {
     }
 }
 
+/// Whether the order of the records of its kind counts.
+pub(super) fn is_ordered(r: &Record) -> bool {
+    !matches!(r, Record::DeclRanges { .. } | Record::ExtraModUse { .. }) && matches!(classify_record(r), RecordBucketKind::Ordered(_))
+}
+
 /// The simp or `grind` set that a record adds to.
-fn record_set(r: &Record) -> Option<Name> {
+pub(super) fn record_set(r: &Record) -> Option<Name> {
     match *r {
         Record::SimpThm { set, .. } | Record::SimpUnfold { set, .. } | Record::SimpUnfoldThms { set, .. } | Record::Simproc { set, .. }
         | Record::GrindEmatch { set, .. } | Record::GrindExt { set, .. } | Record::GrindCases { set, .. } | Record::GrindInj { set, .. }

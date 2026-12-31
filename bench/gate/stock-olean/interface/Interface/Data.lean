@@ -15,6 +15,19 @@ inductive Outcome (α : Type u) where
   | failed (reason : String)
   | again (next : Outcome α) (tries : Nat)
 
+/-- Nested in lists: the lemmas about the size of those are exported too. -/
+inductive Tree (α : Type u) where
+  | leaf (value : α)
+  | node (children : List (Tree α))
+
+mutual
+inductive EvenLength {α : Type u} : List α → Prop where
+  | nil : EvenLength []
+  | cons (x : α) (rest : OddLength xs) : EvenLength (x :: xs)
+inductive OddLength {α : Type u} : List α → Prop where
+  | cons (x : α) (rest : EvenLength xs) : OddLength (x :: xs)
+end
+
 inductive Steps {α : Type u} [DecidableEq α] : List α → List α → Prop where
   | stop : Steps xs xs
   | drop [Inhabited α] (h : x ≠ default) (rest : Steps xs ys) : Steps (x :: xs) ys

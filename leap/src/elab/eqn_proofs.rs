@@ -431,7 +431,7 @@ impl<C: Core> Elab<C> {
             // The public environment consults allRealizations only for names reserved
             // in that view. isFunInductName and isFunCasesName require a definition.
             Exported::Absent
-        } else if original_view && reserved {
+        } else if original_view && (lean_reserved || wf_induct || self.is_reserved_in_public(c.name)) {
             Exported::AsIs
         } else if private {
             Exported::Absent
@@ -889,6 +889,14 @@ pub(in crate::elab) fn hcongr_suffix_arity(s: &str) -> Option<usize> {
 }
 
 impl<C: Core> Elab<C> {
+    /// Whether `n` is reserved in the exported view, by which Lean's exported environment finds it in `allRealizations`.
+    pub(in crate::elab) fn is_reserved_in_public(&mut self, n: Name) -> bool {
+        let saved = self.replace_exporting(true);
+        let reserved = self.reserved_name(n);
+        self.set_exporting(saved);
+        reserved.is_some()
+    }
+
     /// `n` as a reserved name not yet realized: `f.eq_N` and `f.eq_def` exactly as `mkEqLikeNameFor` names them
     /// (`declFromEqLikeName`), `m.eq_N` and `m.splitter` of a matcher `m` (`isMatchEqName?`), a functional principle,
     /// or `f.congr_simp` and `f.hcongr_N` of any constant `f`.
@@ -919,7 +927,9 @@ impl<C: Core> Elab<C> {
             return self.m.find(p).is_some().then_some(Reserved::HCongr(p, arity));
         }
         if s == "else_eq" {
-            return self.m.info().sparse_cases_on.contains_key(&p).then_some(Reserved::SparseCasesOnEq(p));
+            // The exported view has the entries of an imported module's exported constants alone (`mkMapDeclarationExtension`).
+            let is_seen = !self.exporting() || !self.is_imported_const(p) || self.m.contains_public(p);
+            return (is_seen && self.m.info().sparse_cases_on.contains_key(&p)).then_some(Reserved::SparseCasesOnEq(p));
         }
         if let Some(idx) = s.strip_prefix("congr_eq_").and_then(slice_to_nat) {
             return self.m.info().matchers.contains_key(&p).then_some(Reserved::MatchCongrEq(p, idx));

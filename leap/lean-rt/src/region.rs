@@ -1571,9 +1571,11 @@ pub mod module_data {
 ///
 /// Filters out any extension named `skip_ext` and any extension with an empty entries array, sorts
 /// the surviving `(ext_name, entries)` pairs by extension name, and streams every reachable object
-/// in canonical preorder with dense DAG back-reference IDs (independent of `part_base`, extension
+/// after the ones that it refers to, by their numbers in this order (independent of `part_base`, extension
 /// order, and `server`/`private` siblings, since `Compactor` structurally deduplicates all
 /// non-`MPZ`/non-`REF` objects via `SharedMap`).
+///
+/// The macro scopes of a hidden binder in a term are left out, as in the constants: they are the elaborator's numbers.
 ///
 /// Returns `Ok(None)` when the exported slice has no surviving non-empty extensions.
 pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8; 32]>, Error> {
@@ -1740,7 +1742,7 @@ pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8;
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
 
     static H_EXPORTED: std::sync::LazyLock<blake3::Hasher> =
-        std::sync::LazyLock::new(|| blake3::Hasher::new_derive_key("leap exported entries v2"));
+        std::sync::LazyLock::new(|| blake3::Hasher::new_derive_key("leap exported entries v3"));
     let mut h = H_EXPORTED.clone();
     let mut hbuf: Vec<u8> = Vec::with_capacity(16384);
     #[inline(always)]
@@ -1760,151 +1762,129 @@ pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8;
 
     push_bytes(&mut h, &mut hbuf, &(pairs.len() as u64).to_le_bytes());
 
-    // Direct 8-byte-aligned offset table (`0` = unvisited, `id + 1` = assigned canonical ID); zero-initialized
-    // pages avoid hash-table probes and untouched pages stay unmapped.
-    let mut visited: Vec<u32> = vec![0u32; (bytes.len() >> 3) + 1];
-    let mut next_id: u32 = 0;
-    let mut stack: Vec<u64> = Vec::with_capacity(256);
+    // `Expr.lam`, `Expr.forallE` and `Expr.letE` name their binder first. No other type has constructors of their layout with a name there.
+    let binder_prefix = |tag: u8, n_fields: usize, name: u64| -> Result<Option<u64>, Error> {
+        if name & 1 == 1 || !matches!((tag, n_fields), (6 | 7, 3) | (8, 4)) { return Ok(None); }
+        let component = |w: u64| -> Result<Option<(u8, u64, u64)>, Error> {
+            if w & 1 == 1 { return Ok(None); }
+            let off = resolve_off(w)?;
+            if bytes[off + 6] != 2 || !matches!(bytes[off + 7], 1 | 2) { return Ok(None); }
+            Ok(Some((bytes[off + 7], read_u64(off + 8)?, read_u64(off + 16)?)))
+        };
+        let mut at = name;
+        let mut is_hidden = false;
+        while let Some((kind, prefix, part)) = component(at)? {
+            if kind == 1 {
+                if part & 1 == 1 || bytes[resolve_off(part)? + 7] != STRING { return Ok(None); }
+                match decode_str(part)? {
+                    "_@" => return Ok(is_hidden.then_some(prefix)),
+                    "_hyg" => is_hidden = true,
+                    _ if !is_hidden => return Ok(None),
+                    _ => {}
+                }
+            }
+            at = prefix;
+        }
+        Ok(None)
+    };
+    // The objects that `off` refers to, and of a constructor with a hidden binder the name without its macro scopes in the name's place.
+    let children = |off: usize, out: &mut Vec<u64>| -> Result<bool, Error> {
+        out.clear();
+        let (tag, other) = (bytes[off + 7], bytes[off + 6]);
+        let (first, len) = match tag {
+            _ if tag <= MAX_CTOR_TAG => (off + 8, other as usize),
+            ARRAY => (off + 24, read_u64(off + 8)? as usize),
+            THUNK | TASK | REF => (off + 8, 1),
+            CLOSURE => {
+                out.push(read_u64(off + 8)?);
+                (off + 24, ((read_u64(off + 16)? >> 16) & 0xffff) as usize)
+            }
+            _ => (off, 0),
+        };
+        if len > bytes.len() / 8 { return Err(fail("more fields than the region holds")); }
+        for i in 0..len { out.push(read_u64(first + 8 * i)?); }
+        let hidden = if tag <= MAX_CTOR_TAG && len > 0 { binder_prefix(tag, len, out[0])? } else { None };
+        if let Some(prefix) = hidden { out[0] = prefix; }
+        Ok(hidden.is_some())
+    };
+
+    // Each object's number plus one, by its place (`0`: not met yet; [`OPEN`]: its fields are being numbered). Zero-initialized pages avoid
+    // hash-table probes and untouched pages stay unmapped.
+    const OPEN: u32 = u32::MAX;
+    let mut numbers: Vec<u32> = vec![0u32; (bytes.len() >> 3) + 1];
+    // The region has equal objects once, but for big numbers and terms that differ in a hidden binder's macro scopes only: whether an object
+    // has one of these in it, and the numbers of those by their content.
+    let mut may_repeat: Vec<bool> = Vec::new();
+    let mut by_content: rustc_hash::FxHashMap<Box<[u8]>, u32> = Default::default();
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(256);
+    let (mut fields, mut content) = (Vec::with_capacity(64), Vec::with_capacity(256));
 
     for (_, pair_word) in pairs {
-        stack.push(pair_word);
-        while let Some(w) = stack.pop() {
-            if w & 1 == 1 {
-                let mut tmp = [0u8; 9];
-                tmp[0] = 0;
-                tmp[1..9].copy_from_slice(&w.to_le_bytes());
-                push_bytes(&mut h, &mut hbuf, &tmp);
+        let pair_off = resolve_off(pair_word)?;
+        stack.push((pair_off, false));
+        while let Some((off, is_ready)) = stack.pop() {
+            let is_hidden = children(off, &mut fields)?;
+            if !is_ready {
+                match numbers[off >> 3] {
+                    0 => numbers[off >> 3] = OPEN,
+                    OPEN => return Err(fail("an object within itself")),
+                    _ => continue,
+                }
+                stack.push((off, true));
+                for &w in fields.iter().rev() {
+                    if w & 1 == 0 {
+                        let child = resolve_off(w)?;
+                        if matches!(numbers[child >> 3], 0 | OPEN) { stack.push((child, false)); }
+                    }
+                }
                 continue;
             }
-            let off = resolve_off(w)?;
-            let tag = bytes[off + 7];
-            if tag == MPZ {
-                // `MPZ` objects are not interned by `SharedMap`; hash their value inline.
-                let signed = read_i32(off + 12)?;
-                let nlimbs = signed.unsigned_abs() as usize;
-                let end = off
-                    .checked_add(24)
-                    .and_then(|p| p.checked_add(nlimbs.checked_mul(8)?))
-                    .ok_or_else(|| fail("mpz overflow"))?;
-                let payload = bytes.get(off + 24..end).ok_or_else(|| fail("truncated mpz limbs"))?;
-                let mut hdr = [0u8; 6];
-                hdr[0] = 2;
-                hdr[1] = MPZ;
-                hdr[2..6].copy_from_slice(&signed.to_le_bytes());
-                push_bytes(&mut h, &mut hbuf, &hdr);
-                push_bytes(&mut h, &mut hbuf, payload);
-                continue;
-            }
-            let slot = &mut visited[off >> 3];
-            let prev = *slot;
-            if prev != 0 {
-                let mut tmp = [0u8; 5];
-                tmp[0] = 1;
-                tmp[1..5].copy_from_slice(&(prev - 1).to_le_bytes());
-                push_bytes(&mut h, &mut hbuf, &tmp);
-                continue;
-            }
-            let id = next_id;
-            next_id = next_id.wrapping_add(1);
-            *slot = id.wrapping_add(1);
-
-            let other = bytes[off + 6];
-            if tag <= MAX_CTOR_TAG {
-                let cs_sz = read_u16(off + 4)? as usize;
-                let n_fields = other as usize;
-                let scalar_start = 8 + 8 * n_fields;
-                if cs_sz < scalar_start {
-                    return Err(fail("ctor cs_sz smaller than fields"));
+            let (tag, other) = (bytes[off + 7], bytes[off + 6]);
+            let mut repeats = tag == MPZ || is_hidden;
+            content.clear();
+            content.extend_from_slice(&[tag, other, u8::from(is_hidden)]);
+            let plain = match tag {
+                _ if tag <= MAX_CTOR_TAG => {
+                    let (from, size) = (8 + 8 * other as usize, read_u16(off + 4)? as usize);
+                    if size < from { return Err(fail("ctor cs_sz smaller than fields")); }
+                    (off + from, size - from)
                 }
-                let scalar_len = cs_sz - scalar_start;
-                let scalar_end = off.checked_add(cs_sz).ok_or_else(|| fail("ctor overflow"))?;
-                let scalars = bytes
-                    .get(off + scalar_start..scalar_end)
-                    .ok_or_else(|| fail("truncated ctor scalars"))?;
-                let mut hdr = [0u8; 7];
-                hdr[0] = 2;
-                hdr[1] = tag;
-                hdr[2] = other;
-                hdr[3..7].copy_from_slice(&(scalar_len as u32).to_le_bytes());
-                push_bytes(&mut h, &mut hbuf, &hdr);
-                if !scalars.is_empty() {
-                    push_bytes(&mut h, &mut hbuf, scalars);
+                ARRAY | THUNK | TASK | REF => (off, 0),
+                CLOSURE => (off + 16, 8),
+                SCALAR_ARRAY => (off + 24, (read_u64(off + 8)? as usize).checked_mul(other as usize).ok_or_else(|| fail("scalar array overflow"))?),
+                STRING => (off + 32, read_u64(off + 8)? as usize),
+                MPZ => {
+                    let signed = read_i32(off + 12)?;
+                    content.extend_from_slice(&signed.to_le_bytes());
+                    (off + 24, 8 * signed.unsigned_abs() as usize)
                 }
-                for i in (0..n_fields).rev() {
-                    stack.push(read_u64(off + 8 + 8 * i)?);
-                }
-            } else {
-                match tag {
-                    ARRAY => {
-                        let len = read_u64(off + 8)? as usize;
-                        let mut hdr = [0u8; 10];
-                        hdr[0] = 2;
-                        hdr[1] = ARRAY;
-                        hdr[2..10].copy_from_slice(&(len as u64).to_le_bytes());
-                        push_bytes(&mut h, &mut hbuf, &hdr);
-                        let data_end = off
-                            .checked_add(24)
-                            .and_then(|p| p.checked_add(len.checked_mul(8)?))
-                            .ok_or_else(|| fail("array overflow"))?;
-                        if data_end > bytes.len() {
-                            return Err(fail("truncated array elements"));
-                        }
-                        for i in (0..len).rev() {
-                            stack.push(read_u64(off + 24 + 8 * i)?);
-                        }
-                    }
-                    SCALAR_ARRAY => {
-                        let len = read_u64(off + 8)? as usize;
-                        let nbytes = len.checked_mul(other as usize).ok_or_else(|| fail("scalar array overflow"))?;
-                        let end = off.checked_add(24).and_then(|p| p.checked_add(nbytes)).ok_or_else(|| fail("scalar array end overflow"))?;
-                        let payload = bytes.get(off + 24..end).ok_or_else(|| fail("truncated scalar array"))?;
-                        let mut hdr = [0u8; 11];
-                        hdr[0] = 2;
-                        hdr[1] = SCALAR_ARRAY;
-                        hdr[2] = other;
-                        hdr[3..11].copy_from_slice(&(len as u64).to_le_bytes());
-                        push_bytes(&mut h, &mut hbuf, &hdr);
-                        push_bytes(&mut h, &mut hbuf, payload);
-                    }
-                    STRING => {
-                        let len = read_u64(off + 8)? as usize;
-                        let end = off.checked_add(32).and_then(|p| p.checked_add(len)).ok_or_else(|| fail("string overflow"))?;
-                        let payload = bytes.get(off + 32..end).ok_or_else(|| fail("truncated string"))?;
-                        let mut hdr = [0u8; 10];
-                        hdr[0] = 2;
-                        hdr[1] = STRING;
-                        hdr[2..10].copy_from_slice(&(len as u64).to_le_bytes());
-                        push_bytes(&mut h, &mut hbuf, &hdr);
-                        push_bytes(&mut h, &mut hbuf, payload);
-                    }
-                    THUNK | TASK | REF => {
-                        push_bytes(&mut h, &mut hbuf, &[2, tag]);
-                        stack.push(read_u64(off + 8)?);
-                    }
-                    CLOSURE => {
-                        let arity_fixed = read_u64(off + 16)?;
-                        let fixed = ((arity_fixed >> 16) & 0xffff) as usize;
-                        let data_end = off
-                            .checked_add(24)
-                            .and_then(|p| p.checked_add(fixed.checked_mul(8)?))
-                            .ok_or_else(|| fail("closure overflow"))?;
-                        if data_end > bytes.len() {
-                            return Err(fail("truncated closure args"));
-                        }
-                        let mut hdr = [0u8; 10];
-                        hdr[0] = 2;
-                        hdr[1] = CLOSURE;
-                        hdr[2..10].copy_from_slice(&arity_fixed.to_le_bytes());
-                        push_bytes(&mut h, &mut hbuf, &hdr);
-                        for i in (0..fixed).rev() {
-                            stack.push(read_u64(off + 24 + 8 * i)?);
-                        }
-                        stack.push(read_u64(off + 8)?);
-                    }
-                    _ => return Err(Error::Format(format!("unexpected compacted tag {tag}"))),
+                _ => return Err(Error::Format(format!("unexpected compacted tag {tag}"))),
+            };
+            let plain = plain.0.checked_add(plain.1).and_then(|end| bytes.get(plain.0..end)).ok_or_else(|| fail("truncated object"))?;
+            content.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+            content.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+            content.extend_from_slice(plain);
+            for &w in &fields {
+                if w & 1 == 1 {
+                    content.push(0);
+                    content.extend_from_slice(&w.to_le_bytes());
+                } else {
+                    let number = numbers[resolve_off(w)? >> 3] - 1;
+                    repeats |= may_repeat[number as usize];
+                    content.push(1);
+                    content.extend_from_slice(&number.to_le_bytes());
                 }
             }
+            let next = may_repeat.len() as u32;
+            let number = if repeats { *by_content.entry(content.as_slice().into()).or_insert(next) } else { next };
+            if number == next {
+                may_repeat.push(repeats);
+                push_bytes(&mut h, &mut hbuf, &content);
+            }
+            numbers[off >> 3] = number + 1;
         }
+        push_bytes(&mut h, &mut hbuf, &[0xff]);
+        push_bytes(&mut h, &mut hbuf, &(numbers[pair_off >> 3] - 1).to_le_bytes());
     }
 
     if !hbuf.is_empty() {
@@ -2284,6 +2264,22 @@ mod tests {
         assert_eq!(h1, h2, "hash must ignore base, extension order, skipped/empty extensions, and server/private siblings");
         assert_ne!(h1, h3, "hash must change when an exported entry changes");
         assert_eq!(he, None, "skipped + empty extensions only must yield None");
+
+        // Terms under hidden binders `x._@.M._hyg.k`, and big numbers, each an object of its own.
+        let hidden = |x: &str, k: usize| Obj::ctor(2, [mk_name(&[x, "_@", "M", "_hyg"]), Obj::scalar(k)], 8);
+        let lam = |binder: Obj| Obj::ctor(6, [binder, Obj::string("type"), Obj::string("body")], 9);
+        let big = || Obj::ctor(9, [Obj::big_int(num_bigint::BigInt::from(1u128 << 80))], 8);
+        let hash = |vals: Vec<Obj>| {
+            let root = mk_root(vec![mk_pair(mk_name(&["Lean", "extA"]), vals)], Vec::new(), Vec::new());
+            let c = compact(root.borrow(), 0x1000_0000_0000, &mut |_| unreachable!()).unwrap();
+            hash_exported_entries(&c.bytes, skip).unwrap().expect("non-empty")
+        };
+        assert_eq!(hash(vec![lam(hidden("x", 5)), lam(hidden("x", 7))]), hash(vec![lam(hidden("x", 6)), lam(hidden("x", 6))]));
+        assert_ne!(hash(vec![lam(hidden("x", 5))]), hash(vec![lam(hidden("y", 5))]), "the binder's own name counts");
+        assert_ne!(hash(vec![lam(hidden("x", 5))]), hash(vec![lam(mk_name(&["x"]))]), "and whether it is hidden");
+        assert_ne!(hash(vec![hidden("x", 5)]), hash(vec![hidden("x", 7)]), "a name that is no binder's counts whole");
+        let shared = big();
+        assert_eq!(hash(vec![big(), big()]), hash(vec![shared.clone(), shared]));
     }
 
     #[test]

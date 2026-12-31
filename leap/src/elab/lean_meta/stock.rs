@@ -98,6 +98,13 @@ fn expr<C: Core>(h: &mut H<C>, e: Ref<lean::Expr>) -> Result<crate::expr::Expr, 
     super::handles::to_expr_closed(h, e.erase()).map_err(|t| t.0)
 }
 
+/// The type or value `e` of a definition, theorem, opaque constant or axiom as leap stores its own ([`crate::env::strip_unexported_mdata`]): stock's keep, for one, the marks
+/// of a pattern's syntax in the types that the pattern gave.
+fn stored_expr<C: Core>(h: &mut H<C>, e: Ref<lean::Expr>) -> Result<crate::expr::Expr, String> {
+    let e = expr(h, e)?;
+    Ok(crate::env::strip_unexported_mdata(h.elab_held().m.st(), e))
+}
+
 /// The constants named `names` of the module whose `.olean` part `d` is: each its constant, none when `d` has none of
 /// that name. Only those are converted.
 pub(super) fn constants_named<C: Core>(h: &mut H<C>, d: Ref<'_, lean::ModuleData>, names: &[Name]) -> Result<Vec<Option<Const>>, String> {
@@ -137,7 +144,10 @@ fn constant<C: Core>(h: &mut H<C>, info: Ref<lean::ConstantInfo>) -> Result<Cons
     let what = || lean_rt::name::to_string(cv.name());
     let name = native_name_ref(h, cv.name());
     let lparams = names(h, cv.level_params());
-    let ty = expr(h, cv.type_())?;
+    let ty = match info.view() {
+        V::AxiomInfo(_) | V::DefnInfo(_) | V::ThmInfo(_) | V::OpaqueInfo(_) => stored_expr(h, cv.type_())?,
+        V::QuotInfo(_) | V::InductInfo(_) | V::CtorInfo(_) | V::RecInfo(_) => expr(h, cv.type_())?,
+    };
     let (kind, unsafe_) = match info.view() {
         V::AxiomInfo(c) => (Kind::Axiom, c.val().is_unsafe()),
         V::DefnInfo(c) => {
@@ -151,15 +161,15 @@ fn constant<C: Core>(h: &mut H<C>, info: Ref<lean::ConstantInfo>) -> Result<Cons
             let safety = v.safety();
             if safety > 2 { return Err(format!("{}: definition safety {safety}", what())); }
             let all = Block::of(name, names(h, v.all()));
-            (Kind::Def { value: expr(h, v.value())?, hints, all, partial: safety == 2 }, safety == 0)
+            (Kind::Def { value: stored_expr(h, v.value())?, hints, all, partial: safety == 2 }, safety == 0)
         }
         V::ThmInfo(c) => {
             let v = c.val();
-            (Kind::Thm { value: expr(h, v.value())?.into(), all: Block::of(name, names(h, v.all())) }, false)
+            (Kind::Thm { value: stored_expr(h, v.value())?.into(), all: Block::of(name, names(h, v.all())) }, false)
         }
         V::OpaqueInfo(c) => {
             let v = c.val();
-            (Kind::Opaque { value: expr(h, v.value())?, all: Block::of(name, names(h, v.all())) }, v.is_unsafe())
+            (Kind::Opaque { value: stored_expr(h, v.value())?, all: Block::of(name, names(h, v.all())) }, v.is_unsafe())
         }
         V::QuotInfo(c) => {
             let kind = c.val().kind();

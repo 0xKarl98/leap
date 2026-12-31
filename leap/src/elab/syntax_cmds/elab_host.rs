@@ -743,18 +743,11 @@ impl<C: Core> Elab<C> {
             self.add_native_macro(kind, m);
         }
         for (k, decl, kind) in out.macros {
-            // Lean's `[macro k]` entry, which Lean code and the importers' macro expansion read, once `decl` is compiled.
+            // Lean's `[macro k]` entry, which Lean code and the importers' macro expansion read, once `decl` is compiled: the attribute's
+            // own, of which the module's record is made (`KEPT_RECORDED_EXTENSIONS`).
             let inst = self.attr_instance("macro", k, kind);
             let deprecated = self.syntax_is_deprecated(k)?;
             self.with_deprecation_context(deprecated, |me| me.defer_attribute(decl, &inst));
-            let scope = match kind {
-                Kind::Global => None,
-                Kind::Scoped(ns) => Some(ns),
-                Kind::Local => continue,
-            };
-            let rec = crate::record::Record::Macro { name: k, decl, scope };
-            self.m.add_entry(&rec);
-            self.effects.entries.push(rec);
         }
         // `@[app_unexpander c] decl`, Lean's entry the pretty printer reads, once `decl` is compiled.
         // Lean 4.37 `elabNotation`: `delabDecl` (including its `@[app_unexpander]` attribute) runs under `withoutCheckDeprecated`.

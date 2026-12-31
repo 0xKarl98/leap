@@ -41,4 +41,9 @@ theorem classify_le (m n : Nat) : classify m n [] ≤ m + 7 := by
 
 theorem halve_small (n : Nat) (h : n < 2) : halve n = n := by rw [halve]; simp [h]
 
+def ignore {α : Type u} {β : Type v} (_ : α → β) : Nat := 0
+
+/-- The type of the pairs comes from the pattern alone, whose syntax stock's build keeps marked in it. -/
+@[expose] def ignorePairs {α : Type u} {β : Type v} (f : α → β → Nat) : Nat := ignore (fun (a, b) => f a b)
+
 end Interface
