@@ -61,12 +61,99 @@ def strip_c_comments(text: str) -> str:
     return re.sub(r"//[^\n]*", "", text)
 
 
+# Explicit ownership expectations for `lean.h` functions whose parameters are written as unannotated `lean_object *`
+# instead of `lean_obj_arg` / `b_lean_obj_arg` (`"own"` -> `own(p)`, `"bor"` -> `bor(p)`/`opt_bor(p)`,
+# `"raw"` -> raw pointer passed straight to allocator or `HostReq::Apply`, `None` -> non-object param).
+UNANNOTATED_OBJ_OWNERSHIP: dict[str, tuple[str | None, ...]] = {
+    "lean_panic_fn": ("own", "own"),
+    "lean_panic_fn_borrowed": ("bor", "own"),
+    "lean_free_object": ("raw",),
+    "lean_dec_ref_cold": ("own",),
+    "lean_inc_ref_huge_n": ("bor", None),
+    "lean_mark_mt": ("bor",),
+    "lean_mark_persistent": ("bor",),
+    "lean_object_byte_size": ("bor",),
+    "lean_object_data_byte_size": ("bor",),
+    "lean_thunk_get_core": ("bor",),
+    "lean_apply_n": ("raw", None, None),
+    "lean_apply_m": ("raw", None, None),
+}
+
+
+def split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split `text` on `sep` at parenthesis/bracket/brace depth 0."""
+    out: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            out.append(text[start:i])
+            start = i + 1
+    out.append(text[start:])
+    return out
+
+
+def parse_lean_h_protos(text: str) -> dict[str, list[str]]:
+    """Return `{symbol: [c_param_decl, ...]}` for every callable export prototype in `lean.h`."""
+    clean = strip_c_comments(text)
+    protos: dict[str, list[str]] = {}
+    pat = re.compile(
+        r"(?:\bLEAN_EXPORT\b[^;={]*?|(?:^|\n)\s*(?:extern\s+)?void\s+)\b(lean_[a-zA-Z0-9_]+)\s*\(",
+    )
+    for m in pat.finditer(clean):
+        name = m.group(1)
+        if name in protos:
+            continue
+        i = m.end()
+        depth = 1
+        while i < len(clean) and depth > 0:
+            if clean[i] == "(":
+                depth += 1
+            elif clean[i] == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            continue
+        rest = clean[i:].lstrip()
+        if not rest.startswith(";"):
+            continue
+        arg_str = " ".join(clean[m.end() : i - 1].split())
+        if arg_str in ("", "void"):
+            protos[name] = []
+        else:
+            protos[name] = [p.strip() for p in split_top_level(arg_str, ",") if p.strip()]
+    return protos
+
+
+def expected_c_ownership(name: str, params: list[str]) -> list[str | None]:
+    """Expected ownership mode per parameter (`'own'`, `'bor'`, `'raw'`, or `None` for non-objects)."""
+    if name in UNANNOTATED_OBJ_OWNERSHIP:
+        return list(UNANNOTATED_OBJ_OWNERSHIP[name])
+    if re.fullmatch(r"lean_apply_([1-9]|1[0-6])", name):
+        return ["raw"] * len(params)
+    if name.startswith(("lean_nat_big_", "lean_int_big_")):
+        return ["bor" if "lean_object" in p else None for p in params]
+    out: list[str | None] = []
+    for p in params:
+        if re.search(r"\bb_lean_obj_arg\b", p):
+            out.append("bor")
+        elif re.search(r"\b(?:u_)?lean_obj_arg\b", p):
+            out.append("own")
+        elif "lean_object" in p and "**" not in p and "(*" not in p:
+            out.append("unannotated")
+        else:
+            out.append(None)
+    return out
+
+
 def parse_lean_h(text: str) -> tuple[set[str], set[str], set[str]]:
     """Return `(exports, inlines, inline_called_exports)` from `lean.h`."""
     clean = strip_c_comments(text)
-    exports = set(re.findall(r"\bLEAN_EXPORT\b[^;={]*?\b(lean_[a-zA-Z0-9_]+)\s*\(", clean))
-    # Also capture non-`LEAN_EXPORT` runtime prototypes declared directly in `lean.h` (e.g. `lean_notify_assert`).
-    exports.update(re.findall(r"(?m)^\s*(?:extern\s+)?void\s+(lean_[a-zA-Z0-9_]+)\s*\([^;{]*\)\s*;", clean))
+    exports = set(parse_lean_h_protos(text))
     inlines = set(re.findall(r"\bstatic\s+inline\b[^;={]*?\b(lean_[a-zA-Z0-9_]+)\s*\(", clean))
     inline_called: set[str] = set()
     for m in re.finditer(r"\bstatic\s+inline\b[^{;]*\{", clean):
@@ -98,43 +185,77 @@ def strip_rust_comments_and_tests(text: str) -> str:
     return re.sub(r"//[^\n]*", "", text)
 
 
-def parse_capi_exports(capi_rs: str) -> set[str]:
-    """Extract every `lean_*` C ABI symbol exported by `leap/lean-rt/src/capi.rs`."""
+def parse_capi_sigs(capi_rs: str) -> dict[str, tuple[list[tuple[str, str]], str, str]]:
+    """Return `{symbol: ([(param_name, param_ty), ...], body, kind)}` for every `lean_*` export in `capi.rs`."""
     code = strip_rust_comments_and_tests(capi_rs)
-    syms: set[str] = set()
+    sigs: dict[str, tuple[list[tuple[str, str]], str, str]] = {}
+
+    def parse_rust_params(arg_str: str) -> list[tuple[str, str]]:
+        params: list[tuple[str, str]] = []
+        for p in split_top_level(arg_str, ","):
+            p = p.strip()
+            if not p:
+                continue
+            if ":" in p:
+                nm, ty = p.split(":", 1)
+                params.append((nm.strip(), ty.strip()))
+            else:
+                params.append((p, ""))
+        return params
+
     # Direct `#[unsafe(no_mangle)] pub [unsafe] extern "C" fn lean_*`.
-    syms.update(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(lean_[a-zA-Z0-9_]+)\s*\(', code))
-    # Declarative export macro blocks: `capi_safe! { ... }`, `capi_unsafe! { ... }`, `capi_once_cold! { ... }`,
-    # `lean_apply_fns! { ... }`.
-    for m in re.finditer(r"\b(?:capi_safe|capi_unsafe|capi_once_cold|lean_apply_fns)!\s*\{", code):
+    for m in re.finditer(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(lean_[a-zA-Z0-9_]+)\s*\(([^)]*)\)[^{]*\{', code):
+        name = m.group(1)
         i = m.end() - 1
         depth = 0
         start = i + 1
         while i < len(code):
-            ch = code[i]
-            if ch == "{":
+            if code[i] == "{":
                 depth += 1
-            elif ch == "}":
+            elif code[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        sigs[name] = (parse_rust_params(m.group(2)), code[start:i], "direct")
+
+    # Declarative export macro blocks.
+    for m in re.finditer(r"\b(capi_safe|capi_unsafe|capi_once_cold|lean_apply_fns)!\s*\{", code):
+        kind = m.group(1)
+        i = m.end() - 1
+        depth = 0
+        start = i + 1
+        while i < len(code):
+            if code[i] == "{":
+                depth += 1
+            elif code[i] == "}":
                 depth -= 1
                 if depth == 0:
                     break
             i += 1
         block = code[start:i]
-        # Top-level macro items start at brace depth 0 inside the block, separated by `;`.
-        item_start = 0
-        bdepth = 0
-        for j, ch in enumerate(block):
-            if ch == "{":
-                bdepth += 1
-            elif ch == "}":
-                bdepth -= 1
-            elif ch == ";" and bdepth == 0:
-                item = block[item_start:j].strip()
-                item_start = j + 1
-                hm = re.match(r"^(lean_[a-zA-Z0-9_]+)\s*\(", item)
-                if hm:
-                    syms.add(hm.group(1))
-    return syms
+        for raw_item in split_top_level(block, ";"):
+            item = raw_item.strip()
+            if not item:
+                continue
+            hm = re.match(r"^(lean_[a-zA-Z0-9_]+)\s*\(([^)]*)\)(.*)$", item, re.S)
+            if not hm:
+                continue
+            name, arg_str, tail = hm.group(1), hm.group(2), hm.group(3)
+            if kind == "capi_once_cold":
+                sigs[name] = ([("loc", "*mut T"), ("tok", "*mut OnceCell"), ("init", "fn")], "", kind)
+            elif kind == "lean_apply_fns":
+                args = [a.strip() for a in split_top_level(arg_str, ",") if a.strip()]
+                sigs[name] = ([("f", "O"), *((a, "O") for a in args)], "", kind)
+            else:
+                body = tail.split("=>", 1)[1].strip() if "=>" in tail else ""
+                sigs[name] = (parse_rust_params(arg_str), body, kind)
+    return sigs
+
+
+def parse_capi_exports(capi_rs: str) -> set[str]:
+    """Extract every `lean_*` C ABI symbol exported by `leap/lean-rt/src/capi.rs`."""
+    return set(parse_capi_sigs(capi_rs))
 
 
 def parse_externs_registered(externs_rs: str, meta_externs_rs: str) -> set[str]:
@@ -204,7 +325,9 @@ def scan_stock_externs(src_lean_dir: Path, h_all: set[str]) -> set[str]:
 def check_capi_surface(lean_h: str, capi_rs: str) -> list[str]:
     errors: list[str] = []
     exports, _inlines, inline_called = parse_lean_h(lean_h)
-    capi_syms = parse_capi_exports(capi_rs)
+    protos = parse_lean_h_protos(lean_h)
+    capi_sigs = parse_capi_sigs(capi_rs)
+    capi_syms = set(capi_sigs)
 
     # Inline-called LEAN_EXPORTs can never be excluded.
     bad_excluded = sorted(inline_called & set(STANDALONE_ONLY))
@@ -230,6 +353,37 @@ def check_capi_surface(lean_h: str, capi_rs: str) -> list[str]:
         errors.append(
             f"capi.rs: {len(stale)} exported lean_* symbol(s) not declared LEAN_EXPORT in lean.h:\n"
             + "\n".join(f"  - {s}" for s in stale)
+        )
+
+    # Verify arity and object-parameter ownership (`own` vs `bor`/`opt_bor`) for every matched export.
+    sig_errors: list[str] = []
+    for sym in sorted(capi_syms & exports):
+        c_params = protos[sym]
+        r_params, body, kind = capi_sigs[sym]
+        if len(c_params) != len(r_params):
+            sig_errors.append(f"{sym}: arity mismatch (lean.h has {len(c_params)}, capi.rs has {len(r_params)})")
+            continue
+        if kind in ("capi_once_cold", "lean_apply_fns"):
+            continue
+        expected = expected_c_ownership(sym, c_params)
+        for i, (exp, (rname, _rty)) in enumerate(zip(expected, r_params)):
+            if exp is None or exp == "raw":
+                continue
+            if exp == "unannotated":
+                sig_errors.append(
+                    f"{sym} arg {i} ({rname}): unannotated `lean_object *` in lean.h; add to UNANNOTATED_OBJ_OWNERSHIP"
+                )
+                continue
+            uses_own = bool(re.search(rf"\bown(?:::<[^>]+>)?\s*\(\s*{re.escape(rname)}\s*\)", body))
+            uses_bor = bool(re.search(rf"\b(?:opt_)?bor(?:::<[^>]+>)?\s*\(\s*{re.escape(rname)}\s*\)", body))
+            if exp == "own" and (not uses_own or uses_bor):
+                sig_errors.append(f"{sym} arg {i} ({rname}): lean.h takes owned `{c_params[i]}` but capi.rs does not use `own({rname})`")
+            elif exp == "bor" and (not uses_bor or uses_own):
+                sig_errors.append(f"{sym} arg {i} ({rname}): lean.h takes borrowed `{c_params[i]}` but capi.rs does not use `bor({rname})`")
+    if sig_errors:
+        errors.append(
+            f"capi.rs: {len(sig_errors)} signature/ownership mismatch(es) against lean.h:\n"
+            + "\n".join(f"  - {e}" for e in sig_errors)
         )
     return errors
 

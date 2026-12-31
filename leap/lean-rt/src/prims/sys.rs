@@ -54,21 +54,17 @@ fn retain_stored<H: Host>(rt: &mut Rt<H>, target: usize, value: Obj, previous: u
 // `ST.Ref`: `(σ α : erased) (r : @& Ref) ... (world)`.
 crate::prim! {
     pub(crate) fn ref_mk(rt, _s: Erased, _t: Erased, v: Obj, _w: Erased) -> Obj {
-        Ok(cell(rt, REF, v, Obj::scalar(0)))
+        capi_st_mk_ref(rt, v)
     }
 }
 crate::prim! {
     pub(crate) fn ref_get(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
-        if r.is_persistent() || r.is_shared_cell() {
-            mark_impure();
-        }
-        Ok(r.read_ref_cell(false))
+        capi_st_ref_get(rt, r)
     }
 }
 crate::prim! {
     pub(crate) fn ref_put(rt, _s: Erased, _t: Erased, r: Ref, v: Obj, _w: Erased) -> Obj {
-        ref_set(rt, r, v)?;
-        Ok(Obj::scalar(0))
+        capi_st_ref_put(rt, r, v)
     }
 }
 
@@ -106,14 +102,7 @@ crate::prim! {
 }
 crate::prim! {
     pub(crate) fn ref_take(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
-        rt.check_shared_ref_write(r)?;
-        mark_impure();
-        let value = r.read_ref_cell(true);
-        // A converted or outer-context cell's next write replaces what this takes (`Ref.modify` takes, then puts).
-        if r.is_shared_cell() || r.cell_context() != *H::cell_context(rt) {
-            rt.taken.insert(r.addr(), value.borrow().addr());
-        }
-        Ok(value)
+        capi_st_ref_take(rt, r)
     }
 }
 crate::prim! {
@@ -345,21 +334,13 @@ crate::prim! {
 crate::prim! {
     /// `dbgTrace (msg) (f)`: `msg` on the standard error stream, then `f ()`.
     pub(crate) fn dbg_trace(rt, _t: Erased, msg: Obj, f: Obj) -> Obj {
-        rt.check_reader_side_effect()?;
-        rt.observe_str(msg.borrow().addr());
-        super::io::eprintln(rt, msg.borrow().str())?;
-        rt.apply_obj(f, [Obj::scalar(0)])
+        capi_dbg_trace(rt, msg, f)
     }
 }
 crate::prim! {
     /// `dbgTraceIfShared (s : @&) (a)`: `a`, after a message when it is shared.
     pub(crate) fn dbg_trace_if_shared(rt, _t: Erased, s: Ref, a: Obj) -> Obj {
-        rt.check_reader_side_effect()?;
-        if !a.borrow().is_scalar() && a.borrow().is_shared() {
-            rt.observe_str(s.addr());
-            super::io::eprintln(rt, &format!("shared RC {}", s.str()))?;
-        }
-        Ok(a)
+        capi_dbg_trace_if_shared(rt, s, a)
     }
 }
 crate::prim! {
@@ -718,7 +699,8 @@ pub(crate) fn capi_thunk_get<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<usize> {
         drop(v);
         Ok(cached.addr())
     } else {
-        // Local read-only force did not store into `t`; keep the value alive so the borrowed pointer stays valid.
+        // Local read-only force did not store into `t`; marking persistent intentionally leaks one value per such call
+        // so the borrowed pointer stays valid for the C caller.
         v.mark_persistent();
         Ok(v.into_raw() as usize)
     }

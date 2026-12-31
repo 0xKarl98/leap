@@ -116,7 +116,9 @@ pub(crate) fn byte_array_push(b: Obj<ByteArray>, v: u8) -> Obj { string::ba_push
 pub(crate) fn byte_array_lt(a: Ref<'_, ByteArray>, b: Ref<'_, ByteArray>) -> u8 { u8::from(string::ba_lt_val(a, b)) }
 pub(crate) fn byte_array_compare(a: Ref<'_, ByteArray>, b: Ref<'_, ByteArray>) -> u8 { string::ba_compare_val(a, b) }
 pub(crate) fn byte_array_hash(b: Ref<'_, ByteArray>) -> u64 { string::ba_hash_val(b) }
-pub(crate) fn float_array_mk(a: Obj<Array<Any>>) -> Obj { string::fa_mk_val(a).erase() }
+pub(crate) fn float_array_mk(a: Obj<Array<Any>>) -> Obj {
+    string::fa_mk_val(a).unwrap_or_else(|t| panic!("{}", t.0)).erase()
+}
 pub(crate) fn float_array_data(a: Obj<FloatArray>) -> Obj { string::fa_data_val(a).erase() }
 pub(crate) fn float_array_push(a: Obj<FloatArray>, x: f64) -> Obj { string::fa_push_val(a, x).erase() }
 
@@ -139,22 +141,67 @@ pub(crate) fn string_push_cold(s: Obj<Str>, c: u32) -> Obj {
     s.push_char(ch).erase()
 }
 pub(crate) fn string_mk(l: Obj<List<Any>>) -> Obj { string::string_mk_val(l).erase() }
-pub(crate) fn string_utf8_get(s: Ref<'_, Str>, i: Ref<'_>) -> u32 { string::string_utf8_get_val(s, i) }
+pub(crate) fn string_utf8_get(s: Ref<'_, Str>, i: Ref<'_>) -> u32 {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    string::string_utf8_get_val(s, i)
+}
 pub(crate) fn string_utf8_get_fast_cold(bytes: &[u8], i: usize, c: u8) -> u32 { string::string_utf8_get_fast_cold_val(bytes, i, c) }
-pub(crate) fn string_utf8_next(s: Ref<'_, Str>, p: Ref<'_, Nat>) -> Obj { string::string_utf8_next_val(s, p).erase() }
+pub(crate) fn string_utf8_next(s: Ref<'_, Str>, p: Ref<'_, Nat>) -> Obj {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    string::string_utf8_next_val(s, p).erase()
+}
 pub(crate) fn string_utf8_next_fast_cold(i: usize, c: u8) -> Obj { string::string_utf8_next_fast_cold_val(i, c).erase() }
-pub(crate) fn string_utf8_prev(s: Ref<'_, Str>, p: Ref<'_, Nat>) -> Obj { string::string_utf8_prev_val(s, p).erase() }
-pub(crate) fn string_utf8_set(s: Obj<Str>, p: Ref<'_>, c: u32) -> Obj { string::string_utf8_set_val(s, p, c).erase() }
-pub(crate) fn string_utf8_extract(s: Ref<'_, Str>, b: Ref<'_>, e: Ref<'_>) -> Obj { string::string_utf8_extract_val(s, b, e).erase() }
-pub(crate) fn string_eq_cold(s: Ref<'_, Str>, t: Ref<'_, Str>) -> u8 { u8::from(string::string_eq_val(s, t)) }
-pub(crate) fn string_lt(s: Ref<'_, Str>, t: Ref<'_, Str>) -> u8 { u8::from(string::string_lt_val(s, t)) }
-pub(crate) fn string_compare(s: Ref<'_, Str>, t: Ref<'_, Str>) -> u8 { string::string_compare_val(s, t) }
-pub(crate) fn string_hash(s: Ref<'_, Str>) -> u64 { string::string_hash_val(s) }
+pub(crate) fn string_utf8_prev(s: Ref<'_, Str>, p: Ref<'_, Nat>) -> Obj {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    string::string_utf8_prev_val(s, p).erase()
+}
+pub(crate) fn string_utf8_set(s: Obj<Str>, p: Ref<'_>, c: u32) -> Obj {
+    crate::interp::observe_str_capi(s.borrow().erase_any().addr());
+    string::string_utf8_set_val(s, p, c).erase()
+}
+pub(crate) fn string_utf8_extract(s: Ref<'_, Str>, b: Ref<'_>, e: Ref<'_>) -> Obj {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    string::string_utf8_extract_val(s, b, e).erase()
+}
+pub(crate) fn string_eq_cold(s: Ref<'_, Str>, t: Ref<'_, Str>) -> u8 {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    crate::interp::observe_str_capi(t.erase_any().addr());
+    u8::from(string::string_eq_val(s, t))
+}
+pub(crate) fn string_lt(s: Ref<'_, Str>, t: Ref<'_, Str>) -> u8 {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    crate::interp::observe_str_capi(t.erase_any().addr());
+    u8::from(string::string_lt_val(s, t))
+}
+pub(crate) fn string_compare(s: Ref<'_, Str>, t: Ref<'_, Str>) -> u8 {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    crate::interp::observe_str_capi(t.erase_any().addr());
+    string::string_compare_val(s, t)
+}
+pub(crate) fn string_hash(s: Ref<'_, Str>) -> u64 {
+    crate::interp::observe_str_capi(s.erase_any().addr());
+    string::string_hash_val(s)
+}
 pub(crate) fn string_of_usize(n: usize) -> Obj { string::string_of_usize_val(n).erase() }
-pub(crate) fn string_memcmp(x: Ref<'_, Str>, y: Ref<'_, Str>, l: Ref<'_>, r: Ref<'_>, n: Ref<'_>) -> u8 { u8::from(string::string_memcmp_val(x, y, l, r, n)) }
-pub(crate) fn string_memcmp_lt(x: Ref<'_, Str>, y: Ref<'_, Str>, l: Ref<'_>, r: Ref<'_>, n: Ref<'_>) -> u8 { u8::from(string::string_memcmp_lt_val(x, y, l, r, n)) }
-pub(crate) fn string_memcmp_compare(x: Ref<'_, Str>, y: Ref<'_, Str>, l: Ref<'_>, r: Ref<'_>, n: Ref<'_>) -> u8 { string::string_memcmp_compare_val(x, y, l, r, n) }
-pub(crate) fn slice_hash(s: Ref<'_>) -> u64 { string::slice_hash_val(s) }
+pub(crate) fn string_memcmp(x: Ref<'_, Str>, y: Ref<'_, Str>, l: Ref<'_>, r: Ref<'_>, n: Ref<'_>) -> u8 {
+    crate::interp::observe_str_capi(x.erase_any().addr());
+    crate::interp::observe_str_capi(y.erase_any().addr());
+    u8::from(string::string_memcmp_val(x, y, l, r, n))
+}
+pub(crate) fn string_memcmp_lt(x: Ref<'_, Str>, y: Ref<'_, Str>, l: Ref<'_>, r: Ref<'_>, n: Ref<'_>) -> u8 {
+    crate::interp::observe_str_capi(x.erase_any().addr());
+    crate::interp::observe_str_capi(y.erase_any().addr());
+    u8::from(string::string_memcmp_lt_val(x, y, l, r, n))
+}
+pub(crate) fn string_memcmp_compare(x: Ref<'_, Str>, y: Ref<'_, Str>, l: Ref<'_>, r: Ref<'_>, n: Ref<'_>) -> u8 {
+    crate::interp::observe_str_capi(x.erase_any().addr());
+    crate::interp::observe_str_capi(y.erase_any().addr());
+    string::string_memcmp_compare_val(x, y, l, r, n)
+}
+pub(crate) fn slice_hash(s: Ref<'_>) -> u64 {
+    crate::interp::observe_str_capi(s.field(0).addr());
+    string::slice_hash_val(s)
+}
 
 // Nat & Int.
 
@@ -178,7 +225,9 @@ pub(crate) fn nat_gcd(a: Ref<'_, Nat>, b: Ref<'_, Nat>) -> Obj { num::nat_gcd_va
 pub(crate) fn nat_extended_gcd(a: Ref<'_, Nat>, b: Ref<'_, Nat>) -> Obj { num::nat_extended_gcd_val(a, b) }
 pub(crate) fn nat_log2(a: Ref<'_, Nat>) -> Obj { num::nat_log2_val(a).erase() }
 pub(crate) fn nat_pow(a: Ref<'_, Nat>, b: Ref<'_, Nat>) -> Obj { num::nat_pow_val(a, b).erase() }
-pub(crate) fn nat_powmod(b: Ref<'_, Nat>, e: Ref<'_, Nat>, m: Ref<'_, Nat>) -> Obj { num::nat_powmod_val(b, e, m).erase() }
+pub(crate) fn nat_powmod(b: Ref<'_, Nat>, e: Ref<'_, Nat>, m: Ref<'_, Nat>) -> Obj {
+    num::nat_powmod_val(b, e, m).unwrap_or_else(|t| panic!("{}", t.0)).erase()
+}
 pub(crate) fn nat_trailing_zeros(a: Ref<'_, Nat>) -> Obj { num::nat_trailing_zeros_val(a).erase() }
 pub(crate) fn nat_size_in_bytes(a: Ref<'_, Nat>) -> usize { num::nat_size_in_bytes_val(a) }
 pub(crate) fn nat_big_hash(a: Ref<'_, Nat>) -> u64 { num::nat_hash_val(a) }

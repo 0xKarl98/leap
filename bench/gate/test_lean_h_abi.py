@@ -39,7 +39,7 @@ class TestLeanHAbi(unittest.TestCase):
 #[unsafe(no_mangle)]
 pub extern "C" fn lean_alloc_object(sz: usize) -> O { todo!() }
 capi_unsafe! {
-    lean_array_set_panic(a: O, v: O) -> O => { let _ = (a, v); todo!() };
+    lean_array_set_panic(a: O, v: O) -> O => imp::array_set_panic(own(a), own(v)).into_raw();
     lean_mk_io_user_error(m: O) -> O => imp::mk_io_user_error(own(m)).into_raw();
 }
 #[cfg(test)]
@@ -49,6 +49,22 @@ mod tests {
 """
         self.assertEqual(MOD.parse_capi_exports(capi), {"lean_alloc_object", "lean_array_set_panic", "lean_mk_io_user_error"})
         self.assertEqual(MOD.check_capi_surface(SAMPLE_H, capi), [])
+
+    def test_check_capi_surface_catches_arity_and_ownership_mismatches(self) -> None:
+        h = """
+LEAN_EXPORT lean_obj_res lean_foo(lean_obj_arg a, b_lean_obj_arg b);
+LEAN_EXPORT lean_obj_res lean_bar(lean_obj_arg a);
+"""
+        bad_own = """
+capi_unsafe! {
+    lean_foo(a: O, b: O) -> O => imp::foo(bor(a), own(b)).into_raw();
+    lean_bar(a: O, extra: usize) -> O => imp::bar(own(a), extra).into_raw();
+}
+"""
+        errs = "\n".join(MOD.check_capi_surface(h, bad_own))
+        self.assertIn("lean_foo arg 0", errs)
+        self.assertIn("lean_foo arg 1", errs)
+        self.assertIn("lean_bar: arity mismatch", errs)
 
     def test_check_capi_surface_catches_missing_inline_direct_and_stale(self) -> None:
         capi = """

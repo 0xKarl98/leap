@@ -398,13 +398,29 @@ capi_unsafe! {
         word_to_o(dispatch_op(RtOp::TaskBind { x: own(x), f: own(f), prio, sync }))
     };
     lean_task_get(t: O) -> O => {
-        let r = bor(t);
-        if let Some(v) = r.task_result() { word_to_o(v.addr() as u64) } else { word_to_o(dispatch_op(RtOp::TaskGet(r))) }
+        let r = bor::<Any>(t);
+        if try_current().is_some() {
+            word_to_o(dispatch_op(RtOp::TaskGet(r)))
+        } else {
+            match crate::tasks::try_result(r) {
+                Ok(Some(v)) => word_to_o(v.addr() as u64),
+                Err(trap) => internal_panic(&trap.0),
+                Ok(None) => word_to_o(dispatch_op(RtOp::TaskGet(r))),
+            }
+        }
     };
     lean_io_cancel_core(t: O) -> () => { let _ = dispatch_op(RtOp::IoCancel(bor(t))); };
     lean_io_get_task_state_core(t: O) -> u8 => {
-        let r = bor(t);
-        if r.task_result().is_some() { 2 } else { dispatch_op(RtOp::IoGetTaskState(r)) as u8 }
+        let r = bor::<Any>(t);
+        if try_current().is_some() {
+            dispatch_op(RtOp::IoGetTaskState(r)) as u8
+        } else {
+            match crate::tasks::try_result(r) {
+                Ok(Some(_)) => 2,
+                Err(trap) => internal_panic(&trap.0),
+                Ok(None) => dispatch_op(RtOp::IoGetTaskState(r)) as u8,
+            }
+        }
     };
     lean_io_wait_any_core(task_list: O) -> O => word_to_o(dispatch_op(RtOp::IoWaitAny(bor(task_list))));
     lean_dbg_trace(s: O, f: O) -> O => word_to_o(dispatch_op(RtOp::DbgTrace { msg: own(s), f: own(f) }));
