@@ -37,15 +37,31 @@ pub fn nat_u64(o: Ref<'_>) -> u64 {
     if o.is_scalar() { o.unbox() as u64 } else { big(o).to_u64_digits().1.first().copied().unwrap_or(0) }
 }
 
-/// A binary `Nat` operation: `fast` on two small values when it does not overflow, else `slow` on big ones.
+/// Low 64 two's-complement bits of an `Int` (`lean_int*_of_big_int`).
+pub(crate) fn int_u64_wrapping(n: Ref<Int>) -> u64 {
+    if let Some(a) = n.small() {
+        return a as u64;
+    }
+    let v = n.big();
+    let m: BigInt = BigInt::one() << 64;
+    let r: BigInt = ((v % &m) + &m) % &m;
+    r.to_u64().unwrap()
+}
+
+/// Binary `Nat` op returning `Obj<Nat>` directly (shared by `prim!` and C ABI).
 #[inline(always)]
-fn nat_op(x: Ref<Nat>, y: Ref<Nat>, fast: fn(u64, u64) -> Option<u64>, slow: fn(BigInt, BigInt) -> BigInt) -> R<Obj<Nat>> {
+fn nat_op_val(x: Ref<Nat>, y: Ref<Nat>, fast: fn(u64, u64) -> Option<u64>, slow: fn(BigInt, BigInt) -> BigInt) -> Obj<Nat> {
     if let (Some(a), Some(b)) = (x.small(), y.small())
         && let Some(r) = fast(a as u64, b as u64)
     {
-        return Ok(Obj::of_u64(r));
+        return Obj::of_u64(r);
     }
-    Ok(Obj::<Nat>::of_big(slow(x.big(), y.big())))
+    Obj::<Nat>::of_big(slow(x.big(), y.big()))
+}
+/// A binary `Nat` operation: `fast` on two small values when it does not overflow, else `slow` on big ones.
+#[inline(always)]
+fn nat_op(x: Ref<Nat>, y: Ref<Nat>, fast: fn(u64, u64) -> Option<u64>, slow: fn(BigInt, BigInt) -> BigInt) -> R<Obj<Nat>> {
+    Ok(nat_op_val(x, y, fast, slow))
 }
 /// `(x y : @& Nat)`.
 macro_rules! nat2 {
@@ -854,6 +870,142 @@ libm1f!(f32_abs, fabsf);
 crate::prim! { pub(crate) fn f32_atan2(rt, y: f32, x: f32) -> f32 { Ok(atan2f(y, x)) } }
 crate::prim! { pub(crate) fn f32_pow(rt, x: f32, y: f32) -> f32 { Ok(powf(x, y)) } }
 crate::prim! { pub(crate) fn f32_fma(rt, x: f32, y: f32, z: f32) -> f32 { Ok(fmaf(x, y, z)) } }
+
+pub(crate) fn nat_succ_val(x: Ref<Nat>) -> Obj<Nat> {
+    match x.small() {
+        Some(a) => Obj::of_u64(a as u64 + 1),
+        None => Obj::<Nat>::of_big(x.big() + 1),
+    }
+}
+pub(crate) fn nat_add_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| a.checked_add(b), |a, b| a + b) }
+pub(crate) fn nat_sub_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(a.saturating_sub(b)), |a, b| if a > b { a - b } else { BigInt::zero() }) }
+pub(crate) fn nat_mul_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| a.checked_mul(b), |a, b| a * b) }
+pub(crate) fn nat_overflow_mul_val(a1: usize, a2: usize) -> Obj<Nat> { Obj::<Nat>::of_big(BigInt::from(a1 as u128 * a2 as u128)) }
+pub(crate) fn nat_div_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, nat_div_fast, nat_div_slow) }
+pub(crate) fn nat_mod_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(if b == 0 { a } else { a % b }), |a, b| if b.is_zero() { a } else { a % b }) }
+pub(crate) fn nat_gcd_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(a.gcd(&b)), |a, b| a.gcd(&b)) }
+pub(crate) fn nat_land_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(a & b), |a, b| a & b) }
+pub(crate) fn nat_lor_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(a | b), |a, b| a | b) }
+pub(crate) fn nat_xor_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(a ^ b), |a, b| a ^ b) }
+pub(crate) fn nat_shiftr_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, |a, b| Some(if b >= 64 { 0 } else { a >> b }), |a, b| a >> b.to_usize().unwrap_or(usize::MAX)) }
+pub(crate) fn nat_shiftl_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, nat_shiftl_fast, nat_shiftl_slow) }
+pub(crate) fn nat_pow_val(x: Ref<Nat>, y: Ref<Nat>) -> Obj<Nat> { nat_op_val(x, y, nat_pow_fast, nat_pow_slow) }
+pub(crate) fn nat_eq_val(x: Ref<Nat>, y: Ref<Nat>) -> bool { if x.is_scalar() || y.is_scalar() { x.same(y) } else { x.big() == y.big() } }
+pub(crate) fn nat_lt_val(x: Ref<Nat>, y: Ref<Nat>) -> bool { match (x.small(), y.small()) { (Some(a), Some(b)) => a < b, _ => x.big() < y.big() } }
+pub(crate) fn nat_le_val(x: Ref<Nat>, y: Ref<Nat>) -> bool { match (x.small(), y.small()) { (Some(a), Some(b)) => a <= b, _ => x.big() <= y.big() } }
+pub(crate) fn nat_log2_val(x: Ref<Nat>) -> Obj<Nat> {
+    Obj::small(match x.small() {
+        Some(0) => 0,
+        Some(a) => (usize::BITS - 1 - a.leading_zeros()) as usize,
+        None => { let v = x.big(); if v.is_zero() { 0 } else { v.bits() as usize - 1 } }
+    })
+}
+pub(crate) fn nat_trailing_zeros_val(x: Ref<Nat>) -> Obj<Nat> {
+    if let Some(s) = x.small() { return Obj::small(if s == 0 { 0 } else { s.trailing_zeros() as usize }); }
+    Obj::<Nat>::of_u64(x.big().trailing_zeros().unwrap_or(0))
+}
+pub(crate) fn int_trailing_zeros_val(x: Ref<Int>) -> Obj<Nat> {
+    if let Some(s) = x.small() { return Obj::small(if s == 0 { 0 } else { s.trailing_zeros() as usize }); }
+    Obj::<Nat>::of_u64(x.big().trailing_zeros().unwrap_or(0))
+}
+/// `lean_nat_size_in_bytes`: upper bound on the size in bytes of `a` (one word for scalars).
+pub(crate) fn nat_size_in_bytes_val(x: Ref<Nat>) -> usize {
+    if x.is_scalar() { return std::mem::size_of::<usize>(); }
+    let bits = x.big().bits() as usize;
+    ((bits + 63) / 64).max(1) * std::mem::size_of::<u64>()
+}
+pub(crate) fn nat_powmod_val(b: Ref<Nat>, e: Ref<Nat>, m: Ref<Nat>) -> Obj<Nat> {
+    let (bv, mv) = (b.big(), m.big());
+    if mv.is_zero() {
+        let Some(ev) = e.small() else {
+            return Obj::of_u64(if bv.is_one() { 1 } else if bv.is_zero() { 0 } else { panic!("exponent too large") });
+        };
+        return Obj::<Nat>::of_big(num_traits::pow(bv, ev));
+    }
+    Obj::<Nat>::of_big(bv.modpow(&e.big(), &mv))
+}
+pub(crate) fn nat_extended_gcd_val(a: Ref<Nat>, b: Ref<Nat>) -> Obj {
+    if let (Some(a), Some(b)) = (a.small(), b.small()) {
+        let (mut r, mut s, mut t) = (a as u128, 1i128, 0i128);
+        let (mut r2, mut s2, mut t2) = (b as u128, 0i128, 1i128);
+        while r != 0 {
+            let q = (r2 / r) as i128;
+            let rem = r2 % r;
+            let ns = s2 - q * s;
+            let nt = t2 - q * t;
+            r2 = r; s2 = s; t2 = t;
+            r = rem; s = ns; t = nt;
+        }
+        return Obj::ctor(0, [Obj::<Nat>::of_u64(r2 as u64).erase(), Obj::<Int>::of_int(BigInt::from(s2)).erase(), Obj::<Int>::of_int(BigInt::from(t2)).erase()], 0);
+    }
+    let (mut r, mut s, mut t) = (a.big(), BigInt::from(1), BigInt::zero());
+    let (mut r2, mut s2, mut t2) = (b.big(), BigInt::zero(), BigInt::from(1));
+    while !r.is_zero() {
+        let (q, rem) = r2.div_rem(&r);
+        let ns = s2 - &q * &s;
+        let nt = t2 - &q * &t;
+        r2 = r; s2 = s; t2 = t;
+        r = rem; s = ns; t = nt;
+    }
+    Obj::ctor(0, [Obj::<Nat>::of_big(r2).erase(), Obj::<Int>::of_int(s2).erase(), Obj::<Int>::of_int(t2).erase()], 0)
+}
+pub(crate) fn int_neg_val(x: Ref<Int>) -> Obj<Int> {
+    match x.small() { Some(a) => Obj::of_i64(-a), None => Obj::<Int>::of_int(-x.big()) }
+}
+pub(crate) fn int_add_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, |a, b| Some(a + b), |a, b| a + b).unwrap() }
+pub(crate) fn int_sub_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, |a, b| Some(a - b), |a, b| a - b).unwrap() }
+pub(crate) fn int_mul_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, |a, b| Some(a * b), |a, b| a * b).unwrap() }
+pub(crate) fn int_div_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, int_tdiv_fast, int_tdiv_slow).unwrap() }
+pub(crate) fn int_mod_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, |a, b| Some(if b == 0 { a } else { a % b }), |a, b| if b.is_zero() { a } else { a % b }).unwrap() }
+pub(crate) fn int_ediv_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, |a, b| Some(if b == 0 { 0 } else { a.div_euclid(b) }), ediv).unwrap() }
+pub(crate) fn int_emod_val(x: Ref<Int>, y: Ref<Int>) -> Obj<Int> { int_op(x, y, |a, b| Some(if b == 0 { a } else { a.rem_euclid(b) }), emod).unwrap() }
+pub(crate) fn int_eq_val(x: Ref<Int>, y: Ref<Int>) -> bool { if x.is_scalar() || y.is_scalar() { x.same(y) } else { x.big() == y.big() } }
+pub(crate) fn int_lt_val(x: Ref<Int>, y: Ref<Int>) -> bool { match (x.small(), y.small()) { (Some(a), Some(b)) => a < b, _ => x.big() < y.big() } }
+pub(crate) fn int_le_val(x: Ref<Int>, y: Ref<Int>) -> bool { match (x.small(), y.small()) { (Some(a), Some(b)) => a <= b, _ => x.big() <= y.big() } }
+pub(crate) fn int_nonneg_val(x: Ref<Int>) -> bool { match x.small() { Some(a) => a >= 0, None => !x.big().is_negative() } }
+/// `lean_big_int_to_nat` consumes `a` (guaranteed non-negative by `lean_int_to_nat`).
+pub(crate) fn big_int_to_nat_val(a: Obj<Int>) -> Obj<Nat> {
+    let v = a.borrow().big();
+    drop(a);
+    Obj::<Nat>::of_big(if v.is_negative() { BigInt::zero() } else { v })
+}
+pub(crate) fn float_to_bits_val(x: f64) -> u64 { canonical_bits(x.to_bits()) }
+pub(crate) fn float_of_bits_val(x: u64) -> f64 { f64::from_bits(canonical_bits(x)) }
+pub(crate) fn float_to_string_val(x: f64) -> Obj<Str> {
+    let s = if x.is_nan() { "NaN".to_string() } else if x.is_infinite() { if x > 0.0 { "inf".into() } else { "-inf".into() } } else { format!("{x:.6}") };
+    Obj::string_of(&s)
+}
+pub(crate) fn float_frexp_val(x: f64) -> Obj<Prod<Float, Int>> {
+    let mut e = 0i32;
+    let m = frexp(x, &mut e);
+    Obj::pair(Obj::<Float>::boxed(m), Obj::of_i64(if x.is_finite() { e as i64 } else { 0 }))
+}
+pub(crate) fn float_scaleb_val(x: f64, i: Ref<Int>) -> f64 {
+    match i.small() {
+        Some(k) => scalbn(x, k as i32),
+        None if x == 0.0 || i.big().is_negative() => 0.0,
+        None => x * f64::INFINITY,
+    }
+}
+pub(crate) fn float32_to_bits_val(x: f32) -> u32 { canonical_bits32(x.to_bits()) }
+pub(crate) fn float32_of_bits_val(x: u32) -> f32 { f32::from_bits(canonical_bits32(x)) }
+pub(crate) fn float32_to_string_val(x: f32) -> Obj<Str> {
+    let x = x as f64;
+    let s = if x.is_nan() { "NaN".to_string() } else if x.is_infinite() { if x > 0.0 { "inf".into() } else { "-inf".into() } } else { format!("{x:.6}") };
+    Obj::string_of(&s)
+}
+pub(crate) fn float32_frexp_val(x: f32) -> Obj<Prod<Float32, Int>> {
+    let mut e = 0i32;
+    let m = frexpf(x, &mut e);
+    Obj::pair(Obj::<Float32>::boxed(m), Obj::of_i64(if x.is_finite() { e as i64 } else { 0 }))
+}
+pub(crate) fn float32_scaleb_val(x: f32, i: Ref<Int>) -> f32 {
+    match i.small() {
+        Some(k) => scalbnf(x, k as i32),
+        None if x == 0.0 || i.big().is_negative() => 0.0,
+        None => x * f32::INFINITY,
+    }
+}
 
 #[cfg(test)]
 mod tests {

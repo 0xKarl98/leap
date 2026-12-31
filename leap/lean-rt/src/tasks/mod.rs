@@ -1292,6 +1292,96 @@ crate::prim! {
     }
 }
 
+/// C ABI task helpers (`lean_task_*`, `lean_io_*_core`, `lean_dbg_sleep`).
+pub(crate) fn capi_task_pure<H: Host>(rt: &mut Rt<H>, v: Obj) -> R<Obj> {
+    Ok(pure_task(rt, v))
+}
+pub(crate) fn capi_task_spawn<H: Host>(rt: &mut Rt<H>, c: Obj, prio: u32) -> R<Obj> {
+    submit(rt, START, Obj::scalar(0), c, (prio.min(DEDICATED as u32)) as usize)
+}
+pub(crate) fn capi_task_map<H: Host>(rt: &mut Rt<H>, f: Obj, t: Obj, prio: u32, sync: bool) -> R<Obj> {
+    map_or_bind(rt, 0, t, f, Obj::scalar(prio.min(DEDICATED as u32) as usize), u8::from(sync))
+}
+pub(crate) fn capi_task_bind<H: Host>(rt: &mut Rt<H>, x: Obj, f: Obj, prio: u32, sync: bool) -> R<Obj> {
+    map_or_bind(rt, BIND, x, f, Obj::scalar(prio.min(DEDICATED as u32) as usize), u8::from(sync))
+}
+pub(crate) fn capi_task_get<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<usize> {
+    crate::obj::mark_impure();
+    let owned = task_value(rt, t.to_owned())?;
+    let addr = t.task_result().map_or_else(|| {
+        owned.mark_persistent();
+        owned.clone().into_raw() as usize
+    }, |r| r.addr());
+    drop(owned);
+    Ok(addr)
+}
+pub(crate) fn capi_io_cancel<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<()> {
+    if value(rt, t)?.is_none() {
+        cancel(rt, t);
+    }
+    Ok(())
+}
+pub(crate) fn capi_io_check_canceled<H: Host>(rt: &mut Rt<H>) -> R<bool> {
+    let cur = current(rt);
+    let t = rt.tasks.sched.fibers[cur].as_ref().unwrap().task.as_ref();
+    Ok(t.is_some_and(|task| rt.tasks.canceled.contains_key(&(task.borrow().addr()))))
+}
+pub(crate) fn capi_io_task_state<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<u8> {
+    if value(rt, t)?.is_some() {
+        return Ok(2);
+    }
+    Ok(if t.task_action_scalar().is_none() { 0 } else { 1 })
+}
+/// `lean_io_wait_any_core (task_list : @& List (Task α))`: returns the borrowed address of the first finished task.
+pub(crate) fn capi_io_wait_any<H: Host>(rt: &mut Rt<H>, tasks: Ref<'_>) -> R<usize> {
+    loop {
+        let mut l = tasks;
+        while !l.is_scalar() {
+            let t = l.field(0);
+            if value(rt, t)?.is_some() {
+                return Ok(t.addr());
+            }
+            l = l.field(1);
+        }
+        if run_ready(rt)? {
+            continue;
+        }
+        let me = running(rt);
+        let mut l = tasks;
+        while !l.is_scalar() {
+            let t = l.field(0);
+            rt.tasks.waiters.entry(t.addr()).or_insert_with(|| (t.to_owned(), Vec::new())).1.push(me);
+            if t.task_owner() != rt.tasks.id { t.task_observe(); }
+            l = l.field(1);
+        }
+        let mut complete = false;
+        l = tasks;
+        while !l.is_scalar() {
+            complete |= !matches!(value(rt, l.field(0)), Ok(None));
+            l = l.field(1);
+        }
+        if complete {
+            l = tasks;
+            while !l.is_scalar() {
+                unwatch(rt, l.field(0), me);
+                l = l.field(1);
+            }
+            continue;
+        }
+        let result = block(rt);
+        l = tasks;
+        while !l.is_scalar() {
+            unwatch(rt, l.field(0), me);
+            l = l.field(1);
+        }
+        result?;
+    }
+}
+pub(crate) fn capi_dbg_sleep<H: Host>(rt: &mut Rt<H>, ms: u32, f: Obj) -> R<Obj> {
+    sleep(rt, ms as u64)?;
+    rt.apply_obj(f, [Obj::scalar(0)])
+}
+
 pub(crate) use sync::{condvar_new, condvar_notify_all, condvar_notify_one, condvar_wait, mutex_lock, mutex_new, mutex_try_lock, mutex_unlock, recmutex_lock, recmutex_try_lock, recmutex_unlock, shared_read, shared_try_read, shared_try_write, shared_unlock_read, shared_unlock_write, shared_write};
 
 #[cfg(test)]
