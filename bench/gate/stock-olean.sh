@@ -50,27 +50,24 @@ trap 'remove "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out"
 results=$out/results.jsonl
 row() { python3 -c 'import json, sys; print(json.dumps({"case": sys.argv[1], "pass": sys.argv[2] == "1", "detail": sys.argv[3]}))' "$@" >> "$results"; }
-# What the builds in the workspaces under each DIR started apart from themselves, `leap cache ready`, which writes there and in their homes
-# after they have ended (its pid in .lake/leap/ready.pid): the pids that still run.
-readying() {
-  local dir file pid
+# settle DIR...: what the builds in the workspaces under each DIR started apart from themselves, `leap cache ready`, has ended: it writes there and
+# in their homes after them, and what it makes is there for a later build. Its pid is in the workspace's .lake/leap/ready.pid, which can be older
+# than the workspace's directory, copied with it: only a process of this leap that runs this command in that workspace is waited for.
+settle() {
+  local dir file pid argv
   for dir; do
     for file in "$dir"/{,.lake/leap/,*/.lake/leap/,*/*/.lake/leap/}ready.pid; do
       [ -e "$file" ] || continue
-      pid=$(cat "$file")
-      [[ $(tr '\0' ' ' < "/proc/$pid/cmdline") != *' cache ready '* ]] || echo "$pid"
+      pid=$(cat "$file" 2> /dev/null) || continue
+      while [ "/proc/$pid/exe" -ef "$BIN" ] && [ "/proc/$pid/cwd" -ef "${file%/.lake/leap/ready.pid}" ] && mapfile -d '' argv 2> /dev/null < "/proc/$pid/cmdline" \
+        && [ "${argv[*]:1:2}" = 'cache ready' ]; do
+        sleep 0.1
+      done
     done
-  done 2> /dev/null
+  done
 }
-# settle DIR...: it has ended, and what a later build takes is there.
-settle() { while [ -n "$(readying "$@")" ]; do sleep 0.1; done; }
 # remove DIR...: the workspaces and homes gone, and nothing writes there again.
-remove() {
-  local pid
-  for pid in $(readying "$@"); do kill -9 -- "-$pid" 2> /dev/null; done
-  settle "$@"
-  rm -rf "$@"
-}
+remove() { settle "$@"; rm -rf "$@"; }
 # A `leap build` in DIR with the HOME of HOME_NAME (by default NAME, a fresh one), its output in OUT/NAME.log; the leap
 # cache out of reach.
 build() {
@@ -324,8 +321,8 @@ for phase in read decode records install; do
 done
 
 # A copy also of a checkout that is a link here: the build writes into it.
-cp -alH "$S/ml-check" "$w/mathlib" 2>/dev/null || { remove "$w/mathlib"; cp -rH "$S/ml-check" "$w/mathlib"; }
-remove "$w/mathlib/.lake/leap"
+cp -alH "$S/ml-check" "$w/mathlib" 2>/dev/null || { rm -rf "$w/mathlib"; cp -rH "$S/ml-check" "$w/mathlib"; }
+rm -rf "$w/mathlib/.lake/leap"
 build mathlib "$w/mathlib" Mathlib.Logic.Equiv.Array Mathlib.Computability.TuringMachine.ToPartrec; code=$?
 n=$(converted "$w/mathlib"); all=$(rows "$w/mathlib")
 # Over a toolchain set of this revision's Lean core (its core key, leapmeta-key.py core) leap's build names every
