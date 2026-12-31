@@ -31,8 +31,6 @@ theorem remaining_eq (limit i : Nat) : remaining limit i = limit - i := by
 theorem countdown_eq (n acc : Nat) : countdown n acc = n + acc := by
   fun_induction countdown n acc <;> simp_all <;> omega
 
-def syncPrinciple := @countdownSync.induct_unfolding
-
 theorem choose_le (n : Nat) : choose n ≤ n := by
   fun_cases choose n <;> simp_all [choose]
 
