@@ -2270,7 +2270,7 @@ impl Env {
     pub(crate) fn public_proof_may_declare(&self, st: &Store, mut n: Name) -> bool {
         if self.consts.pending.is_empty() { return false; }
         while !n.is_anon() {
-            if self.index_of(n).is_some_and(|i| i >= self.imported_len()) { return true; }
+            if self.unseen_index_of(n).is_some_and(|i| i >= self.imported_len()) { return true; }
             n = st.names.prefix(n);
         }
         false
