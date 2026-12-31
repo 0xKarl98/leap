@@ -243,6 +243,15 @@ fn commands_in_tasks_go_on_after_later_declarations_start() {
     ]);
 }
 
+/// Tasks made by `Command.wrapAsync` can be kept in a global reference, and later commands get their results.
+#[test]
+fn tasks_in_global_references_give_their_results_later() {
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/tasks_in_global_references_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/tasks_in_global_references_user.lean")),
+    ]);
+}
+
 /// Two that go on in the environment of one ended task at the same time both have its helpers. A proof that a reader
 /// elaborates has them too.
 #[test]
