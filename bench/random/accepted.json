@@ -6,7 +6,7 @@
   },
   {
     "component": "universe names",
-    "lines": "(?P<before>[^@]*)@(?P<call>d\\d+b?(?:\\.(?:go|loop))? [^@]*)\n=>\n(?P=before)(?P=call)",
-    "reason": "The text of an error about a declaration that both refuse: Lean shows a call of the function being defined with `@`, as it can't look up its type yet. leap knows the type and shows the call without."
+    "lines": "(?P<before>[^@]*)@(?P<call>d\\d+b?(?:\\.(?:go|loop))?)(?P<a> α0)?(?P<b> α1)?(?P<c> α2)?(?P<rest> [^@]*)\n=>\n(?P=before)(?P=call)(?(a)(?: α0)?)(?(b)(?: α1)?)(?(c)(?: α2)?)(?P=rest)",
+    "reason": "The text of an error about a declaration that both refuse: Lean shows a call of the function being defined with `@` and its implicit arguments, as it can't look up its type yet. leap knows the type and shows the call as usual."
   }
 ]
