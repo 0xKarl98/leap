@@ -1485,6 +1485,7 @@ mod tests {
             });
             resolve(rt, gate.borrow(), Obj::scalar(7))?;
             sleep(rt, 20)?;
+            assert!(value(rt, response.borrow())?.is_none(), "the caller went on before the command waited");
             task_value(rt, response)?;
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), Obj::scalar(0))
@@ -1500,6 +1501,7 @@ mod tests {
     #[test]
     fn a_command_can_wait_for_a_suspended_fiber() {
         let mut rt = Rt::new(NoHost);
+        let start = std::time::Instant::now();
         let (promise, command) = (new_promise(&mut rt), pending_task(&mut rt, Obj::scalar(0)));
         let (handle, awaited) = (command.clone(), promise.borrow().task().to_owned());
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
@@ -1508,7 +1510,6 @@ mod tests {
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), value)
         });
-        let start = std::time::Instant::now();
         sleep(&mut rt, 5).unwrap();
         resolve(&mut rt, promise.borrow(), Obj::scalar(7)).unwrap();
         let value = task_value(&mut rt, command).unwrap();
