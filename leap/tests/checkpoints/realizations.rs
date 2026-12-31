@@ -1960,16 +1960,22 @@ def runValidIso : MetaM Unit := do
   setEnv (← env.enableRealizationsForConst (← getOptions) ``h)
   let box1 : EnvBox ← Meta.realizeValue ``h ({ tag := 1 } : IsoKey) do
     let eqns ← Match.getEquationsForImpl matchName
+    let some defEqns ← getEqnsFor? ``h | throwError "no eqns for h"
+    let allEqns := eqns.eqnNames ++ defEqns
     let e ← getEnv
     let mut parts := #[]
-    for n in eqns.eqnNames do
+    for n in allEqns do
       parts := parts.push s!"{ciKind (e.find? n)}/{ciKind (e.checked.get.find? n)}"
     IO.println s!"inside_match: {String.intercalate "," parts.toList}"
-    pure ⟨← freezeHere e (← getOptions) `hDummy1, eqns.eqnNames⟩
+    pure ⟨← freezeHere e (← getOptions) `hDummy1, allEqns⟩
   let froz1 ← extractFrozen box1.env `hDummy1 10
   let mut outParts := #[]
   for n in box1.names do
-    outParts := outParts.push s!"{ciKind (froz1.find? n)}/{ciKind (froz1.checked.get.find? n)}"
+    let lvls := (froz1.find? n).map (·.levelParams.map Level.param) |>.getD []
+    let c := mkConst n lvls
+    let kc := match Kernel.check froz1 {} c with | .ok _ => "ok" | .error _ => "err"
+    let kd := match Kernel.isDefEq froz1 {} c c with | .ok true => "ok" | _ => "err"
+    outParts := outParts.push s!"{ciKind (froz1.find? n)}/{ciKind (froz1.checked.get.find? n)}/{kc}/{kd}"
   IO.println s!"outside_match: {String.intercalate "," outParts.toList}"
   let box2 : EnvBox ← Meta.realizeValue ``h ({ tag := 2 } : IsoKey) do
     Meta.realizeConst ``h `h.goodInIso do
@@ -1996,8 +2002,8 @@ theorem okAfterIso : h 0 = 10 := by
     let row = rows(&out).remove(0);
     let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
     assert_eq!(row["status"], "built", "{messages}\n{log}");
-    assert!(messages.contains("inside_match: thm/thm,thm/thm"), "{messages}");
-    assert!(messages.contains("outside_match: thm/thm,thm/thm"), "{messages}");
+    assert!(messages.contains("inside_match: thm/thm,thm/thm,thm/thm,thm/thm"), "{messages}");
+    assert!(messages.contains("outside_match: thm/thm/ok/ok,thm/thm/ok/ok,thm/thm/ok/ok,thm/thm/ok/ok"), "{messages}");
     assert!(messages.contains("inside_good: thm/thm"), "{messages}");
     assert!(messages.contains("outside_good: thm/thm"), "{messages}");
 
@@ -2055,7 +2061,9 @@ def runBogusRealize : MetaM Unit := do
     IO.println s!"inside_bogus: {{ciKind (e.find? `h.bogusInIso)}}/{{ciKind (e.checked.get.find? `h.bogusInIso)}}"
     pure ⟨← freezeHere e (← getOptions) `hDummy⟩
   let froz ← extractFrozen box.env `hDummy 10
-  IO.println s!"outside_bogus: {{ciKind (froz.find? `h.bogusInIso)}}/{{ciKind (froz.checked.get.find? `h.bogusInIso)}}"
+  let kc := match Kernel.check froz {{}} (mkConst `h.bogusInIso) with | .ok _ => "ok" | .error _ => "err"
+  let kd := match Kernel.isDefEq froz {{}} (mkConst `h.bogusInIso) (mkConst ``True.intro) with | .ok true => "true" | .ok false => "false" | .error _ => "err"
+  IO.println s!"outside_bogus: {{ciKind (froz.find? `h.bogusInIso)}}/{{ciKind (froz.checked.get.find? `h.bogusInIso)}}/{{kc}}/{{kd}}"
 
 #eval runBogusRealize
 "#
@@ -2068,7 +2076,7 @@ def runBogusRealize : MetaM Unit := do
         assert_eq!(row["status"], "failed", "{label}: expected failed build\n{messages}\n{log}");
         assert!(messages.contains("(kernel)"), "{label}: expected kernel error\n{messages}\n{log}");
         assert!(messages.contains("inside_bogus: thm/none"), "{label}\n{messages}");
-        assert!(messages.contains("outside_bogus: thm/none"), "{label}\n{messages}");
+        assert!(messages.contains("outside_bogus: thm/none/err/err"), "{label}\n{messages}");
     }
 
     let bogus_direct_async = r#"import Lean
