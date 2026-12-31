@@ -516,7 +516,12 @@ mod tests {
         assert!(probe_addr(&addr));
         // Simulate an ended or SIGKILL'd template: drop the listener without cleaning up the file.
         drop(first);
-        assert!(!probe_addr(&addr));
+        // A process that another test starts has the listener too, until it runs its program.
+        let dropped = std::time::Instant::now();
+        while probe_addr(&addr) {
+            assert!(dropped.elapsed() < std::time::Duration::from_secs(30), "the dropped listener still answers");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // A second template for the same watchdog and base must remove the stale socket and rebind.
         let second = bind_socket_in(dir.path(), &name).unwrap().expect("second template must rebind over stale socket");
         assert!(probe_addr(&addr));
