@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import run
 
@@ -91,6 +92,19 @@ class RunTest(unittest.TestCase):
         self.assert_no_comparison('stock: ended by signal 15', stock=crash, leap=crash)
         fail = "if '#synth' in text: status = 1; answers = []; print('no memory', file=sys.stderr)"
         self.assert_no_comparison('stock: exit status 1: no memory', stock=fail, leap=fail)
+
+    def test_a_side_that_is_not_done_in_time(self) -> None:
+        def changes(slow: set[str]) -> list[tuple[str, str]]:
+            def elaborate(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                if command[0] in slow:
+                    raise subprocess.TimeoutExpired(command, run.TIMEOUT)
+                return subprocess.CompletedProcess(command, 0, '', '')
+            with tempfile.TemporaryDirectory() as work, unittest.mock.patch('run.subprocess.run', elaborate):
+                return run.Case('x', '', [], [], Path(work), (run.Side(['stock'], {}), run.Side(['leap'], {}))).changes([])
+        self.assertEqual(changes({'leap'}), [('exit status 0', f'not done after {run.TIMEOUT} s')])
+        for slow in ({'stock'}, {'stock', 'leap'}):
+            with self.assertRaises(run.NoComparison):
+                changes(slow)
 
     def test_programs_that_do_not_answer_are_no_comparison(self) -> None:
         self.assert_no_comparison('stock does not answer', stock='answers = []', leap='answers = []')

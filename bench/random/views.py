@@ -76,6 +76,9 @@ meta def subjects : MetaM (Array (String × Expr)) := withoutExporting do
 meta def shown (x : MetaM MessageData) : MetaM MessageData := do
   -- The message keeps the context that has its metavariables.
   try withTheReader Core.Context (fun c => { c with maxRecDepth := 200 }) <| withNewMCtxDepth do addMessageContext (← x) catch e => return m!"! {e.toMessageData}"
+meta def head (e : Expr) : MetaM Name := do
+  let some n := e.getAppFn.constName? | throwError "no constant"
+  return n
 meta def ofExpr (x : MetaM Expr) : MetaM MessageData := return m!"{← x}"
 meta def ofOpt (x : MetaM (Option Expr)) : MetaM MessageData := return m!"{← x}"
 meta def ops : List (String × (Expr → MetaM MessageData)) := [
@@ -95,9 +98,9 @@ meta def ops : List (String × (Expr → MetaM MessageData)) := [
     let (r, _) ← Meta.simp e (← Simp.mkContext {} #[] {}); return m!"{r.expr}"),
   ("simp all", fun e => do let (r, _) ← Meta.simp e (← Simp.Context.mkDefault) (← Simp.getSimprocs >>= fun s => pure #[s]); return m!"{r.expr}"),
   ("dsimp", fun e => do let (r, _) ← Meta.dsimp e (← Simp.mkContext {} #[] {}); return m!"{r}"),
-  ("simpMatch", fun e => return m!"{(← Split.simpMatch e).expr}"), ("unfold", fun e => return m!"{(← Meta.unfold e (e.getAppFn.constName?.getD `none)).expr}"),
-  ("getEqnsFor?", fun e => return m!"{← getEqnsFor? (e.getAppFn.constName?.getD `none)}"), ("getUnfoldEqnFor?", fun e => return m!"{← getUnfoldEqnFor? (e.getAppFn.constName?.getD `none) (nonRec := true)}"),
-  ("getEquationsFor", fun e => return m!"{(← Match.getEquationsFor (e.getAppFn.constName?.getD `none)).eqnNames}"), ("split", fun e => do
+  ("simpMatch", fun e => return m!"{(← Split.simpMatch e).expr}"), ("unfold", fun e => return m!"{(← Meta.unfold e (← head e)).expr}"),
+  ("getEqnsFor?", fun e => return m!"{← getEqnsFor? (← head e)}"), ("getUnfoldEqnFor?", fun e => return m!"{← getUnfoldEqnFor? (← head e) (nonRec := true)}"),
+  ("getEquationsFor", fun e => return m!"{(← Match.getEquationsFor (← head e)).eqnNames}"), ("split", fun e => do
     let goal ← mkFreshExprSyntheticOpaqueMVar (← mkEq e e)
     return m!"{(← splitTarget? goal.mvarId!).map (·.map MessageData.ofGoal)}"),
   ("cases", fun e => do
@@ -105,8 +108,8 @@ meta def ops : List (String × (Expr → MetaM MessageData)) := [
     let (xs, goal) ← goal.mvarId!.generalize #[{ expr := e }]
     return m!"{(← goal.cases xs[0]!).map (MessageData.ofGoal ·.mvarId)}"),
   ("rfl", fun e => do let goal ← mkFreshExprSyntheticOpaqueMVar (← mkEq e (← whnf e)); goal.mvarId!.refl; return m!"{← instantiateMVars goal}"),
-  ("getUnfoldableConst?", fun e => return m!"{(← getUnfoldableConst? (e.getAppFn.constName?.getD `none)).map (·.name)}"),
-  ("getMatcherInfo?", fun e => return m!"{(← getMatcherInfo? (e.getAppFn.constName?.getD `none)).map (·.numAlts)}")]
+  ("getUnfoldableConst?", fun e => return m!"{(← getUnfoldableConst? (← head e)).map (·.name)}"),
+  ("getMatcherInfo?", fun e => return m!"{(← getMatcherInfo? (← head e)).map (·.numAlts)}")]
 /-- The operations on the subjects, each in the exported view or the module's own, in one run, so that what an earlier one leaves is there for the next. -/
 meta def answers (steps : List (Nat × Nat × Bool)) : MetaM MessageData := do
   let mut m := m!""
