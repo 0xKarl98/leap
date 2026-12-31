@@ -332,6 +332,10 @@ pub(crate) fn slot(hash: u32, len: usize) -> usize {
     ((hash as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (len - 1)
 }
 pub(crate) fn table(hashes: &[u32]) -> Vec<u64> {
+    table_within(hashes, usize::MAX).expect("no limit")
+}
+/// [`table`], unless it takes more than `probes` steps past taken slots.
+pub(crate) fn table_within(hashes: &[u32], mut probes: usize) -> Option<Vec<u64>> {
     let cap = hashes
         .len()
         .checked_mul(2)
@@ -346,11 +350,12 @@ pub(crate) fn table(hashes: &[u32]) -> Vec<u64> {
             .expect("table exhausted");
         let mut s = slot(hash, cap);
         while slots[s] != 0 {
+            probes = probes.checked_sub(1)?;
             s = (s + 1) & (cap - 1);
         }
         slots[s] = (hash as u64) << 32 | id as u64;
     }
-    slots
+    Some(slots)
 }
 
 #[derive(Clone)]

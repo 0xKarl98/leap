@@ -150,6 +150,44 @@ pub fn write_bootstrap(
     result
 }
 
+/// An image's hash tables of its names, by their keys and by how they are shown (its sections `NAME_TABLE` and `DISPLAY_TABLE`), made of its
+/// sections of names and of bytes (`NAMES`, `BYTES`), each given in two parts that follow each other: as [`write_bootstrap`] writes them, so that
+/// an image can be sent without them. None for sections of no image, which a part cuts within a name or a string. They need not be those of an
+/// image that was written here: the time is bounded by their size.
+pub fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]> {
+    // An image has each string once, for the record that has it.
+    let mut left = bytes[0].len().checked_add(bytes[1].len())?;
+    let mut part = |at: &[u32]| -> Option<&[u8]> {
+        let (at, len) = (usize::try_from(u64::from(at[0]) | u64::from(at[1]) << 32).ok()?, at[2] as usize);
+        left = left.checked_sub(len)?;
+        match at.checked_sub(bytes[0].len()) {
+            None => bytes[0].get(at..at.checked_add(len)?),
+            Some(at) => bytes[1].get(at..at.checked_add(len)?),
+        }
+    };
+    let count = names.iter().map(|part| part.len() / 32).sum();
+    let (mut keys, mut displays) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    for part_of in names {
+        if part_of.len() % 32 != 0 { return None; }
+        for record in part_of.chunks_exact(32) {
+            let word = |i: usize| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().expect("4 bytes"));
+            let words: [u32; 8] = std::array::from_fn(word);
+            let component = part(&words[2..5])?;
+            let key = match words[0] {
+                0 => NameKey::Root,
+                1 => NameKey::Str(words[1], std::str::from_utf8(component).ok()?.into()),
+                2 => NameKey::Num(words[1], BigUint::from_bytes_le(component)),
+                _ => return None,
+            };
+            keys.push(key.stable_hash());
+            displays.push(std::str::from_utf8(part(&words[5..8])?).ok()?.stable_hash());
+        }
+    }
+    // Half the slots are free: a name of a real image passes fewer than one taken slot on average.
+    let probes = 16 * count + 1024;
+    Some([crate::storage::table_within(&keys, probes)?, crate::storage::table_within(&displays, probes)?])
+}
+
 /// Load a recorded dependency replay from its immutable mapping and check its
 /// registry against the expected ordered replay and toolchain.
 pub fn load_bootstrap_mapped(

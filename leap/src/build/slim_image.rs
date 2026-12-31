@@ -1,7 +1,8 @@
 //! A kernel image as a pack carries it (`kernel.slim`): each section without the prefix it shares with the same section
 //! of a base image, the toolchain set's kernel image, which a consumer of the same binary has, and the rest of each
 //! section byte-transposed by its records where that compresses better, the registry by its columns
-//! ([`super::columns::encode_registry`]) and the terms by theirs ([`super::columns::encode_terms`]); the bytes outside the sections (the header and
+//! ([`super::columns::encode_registry`]) and the terms by theirs ([`super::columns::encode_terms`]); the hash tables of the names not at all, as
+//! they are made again of the names ([`leap_kernel::snapshot::name_tables`]); the bytes outside the sections (the header and
 //! the sections' padding) as they are. [`rebuild`] makes the image again over the same base, which its BLAKE3 names, and
 //! checks the image's BLAKE3.
 //!
@@ -13,22 +14,27 @@
 use std::io::Write;
 use std::path::Path;
 
-const MAGIC: &[u8; 16] = b"leap-slim-image2";
+const MAGIC: &[u8; 16] = b"leap-slim-image3";
 /// A flat kernel image's envelope (`kernel/src/flat.rs`): its magic, then its version, hash name, fingerprint, length,
 /// stamp, declaration count, section count and file length, then a directory of `(id, width, count, offset)` words.
 const IMAGE_MAGIC: &[u8; 8] = b"leapbase";
 const DIRECTORY: usize = 88;
 const SECTION_COUNT: usize = 72;
-/// The forms of a section's rest: as it is, byte-transposed, or the registry's or the terms' columns.
+/// The forms of a section's rest: as it is, byte-transposed, the registry's or the terms' columns, or nothing, a table of the names.
 const PLAIN: usize = 0;
 const TRANSPOSED: usize = 1;
 const REGISTRY: usize = 2;
 const TERMS: usize = 3;
+const TABLE: usize = 4;
 /// The places in the directory of the registry and the terms (`BOOTSTRAP` and `PACKED_NODES` in `kernel/src/flat.rs`,
-/// counted from 0), and the size of a term's row.
+/// counted from 0), and the size of a term's row; of the names and the bytes that theirs are among (`NAMES`, `BYTES`), and of the names' tables, by
+/// their keys and as they are shown (`NAME_TABLE`, `DISPLAY_TABLE`).
 const REGISTRY_SECTION: usize = 19;
 const TERMS_SECTION: usize = 0;
 const TERM: usize = 16;
+const NAMES_SECTION: usize = 7;
+const BYTES_SECTION: usize = 10;
+const TABLE_SECTIONS: [usize; 2] = [14, 15];
 /// The most sections and the most bytes of an image that a pack has, which are fewer than the kernel's format allows: a small slim form can name a
 /// large image.
 const MOST_SECTIONS: usize = 64;
@@ -94,6 +100,20 @@ fn compressed_size(bytes: &[u8]) -> Result<u64, String> {
     Ok(encoder.finish().map_err(|e| e.to_string())?.0)
 }
 
+/// The records of `width` bytes whose transposed bytes are `rest` ([`transpose`]), given to `put` piece after piece.
+fn transposed_back(rest: &[u8], width: usize, mut put: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    if width == 0 || rest.len() % width != 0 { return Err("a transposed section of partial records".into()); }
+    let n = rest.len() / width;
+    let mut buf = Vec::with_capacity(CHUNK);
+    for r in 0..n {
+        buf.extend((0..width).map(|j| rest[j * n + r]));
+        if buf.len() >= CHUNK { put(&buf)?; buf.clear(); }
+    }
+    put(&buf)
+}
+
+fn le_bytes(words: &[u64]) -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() }
+
 /// Write the slim form of the flat kernel image `image` over the base image `base` to `out`.
 pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(), String> {
     let own = sections(image)?;
@@ -102,8 +122,15 @@ pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(
     if own.len() != theirs.len() { return Err("the image and the toolchain image have different sections".into()); }
     let mut entries = Vec::with_capacity(own.len());
     let mut rests = Vec::with_capacity(own.len());
+    let of = |k: usize| own.get(k).map(|s| [&image[s.offset..s.offset + s.len], &[]]);
+    let tables = of(NAMES_SECTION).zip(of(BYTES_SECTION)).and_then(|(names, bytes)| leap_kernel::snapshot::name_tables(names, bytes)).map(|tables| tables.map(|t| le_bytes(&t)));
     for (k, (s, b)) in own.iter().zip(&theirs).enumerate() {
         let (mine, from) = (&image[s.offset..s.offset + s.len], &base[b.offset..b.offset + b.len]);
+        if let Some(i) = TABLE_SECTIONS.iter().position(|&t| t == k) && tables.as_ref().is_some_and(|tables| tables[i] == mine) {
+            entries.push([s.offset, s.len, s.width, b.offset, 0, TABLE, 0]);
+            rests.push(Vec::new());
+            continue;
+        }
         if let Some(columns) = (k == REGISTRY_SECTION).then(|| super::columns::encode_registry(mine)).flatten() {
             entries.push([s.offset, s.len, s.width, b.offset, 0, REGISTRY, columns.len()]);
             rests.push(columns);
@@ -187,12 +214,28 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
             PLAIN | TRANSPOSED => rest == len,
             REGISTRY => k == REGISTRY_SECTION && shared == 0,
             TERMS => k == TERMS_SECTION && shared % TERM == 0,
+            TABLE => TABLE_SECTIONS.contains(&k) && shared == 0 && len == 0,
             _ => return Err("an unknown section form".into()),
         };
         if !fits { return Err("a rest of another length or form than its section's".into()); }
         rests.push(take(len)?);
     }
     if at != slim.len() { return Err("trailing bytes".into()); }
+    // The names' tables, of the sections of names and bytes.
+    let mut tables = None;
+    if entries.iter().any(|e| e[5] == TABLE) {
+        let section = |k: usize| -> Result<(&[u8], std::borrow::Cow<'_, [u8]>), String> {
+            let [_, _, width, base_offset, shared, form, _] = *entries.get(k).ok_or("tables of names without the names")?;
+            let shared = base.get(base_offset..base_offset.checked_add(shared).ok_or("out of range")?).ok_or("a prefix outside the toolchain image")?;
+            Ok((shared, match form {
+                PLAIN => rests[k].into(),
+                TRANSPOSED => { let mut rows = Vec::with_capacity(rests[k].len()); transposed_back(rests[k], width, |b| { rows.extend_from_slice(b); Ok(()) })?; rows.into() }
+                _ => return Err("names in another form than a slim image has".into()),
+            }))
+        };
+        let (names, bytes) = (section(NAMES_SECTION)?, section(BYTES_SECTION)?);
+        tables = Some(leap_kernel::snapshot::name_tables([names.0, &names.1], [bytes.0, &bytes.1]).ok_or("names of no image")?);
+    }
     let mut hasher = blake3::Hasher::new();
     let mut put = |b: &[u8]| -> Result<(), String> {
         hasher.update(b);
@@ -214,15 +257,10 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
         };
         match form {
             PLAIN => put(rest)?,
-            TRANSPOSED => {
-                if width == 0 || rest.len() % width != 0 { return Err("a transposed section of partial records".into()); }
-                let n = rest.len() / width;
-                let mut buf = Vec::with_capacity(CHUNK);
-                for r in 0..n {
-                    buf.extend((0..width).map(|j| rest[j * n + r]));
-                    if buf.len() >= CHUNK { put(&buf)?; buf.clear(); }
-                }
-                put(&buf)?;
+            TRANSPOSED => transposed_back(rest, width, &mut put)?,
+            TABLE => {
+                let i = TABLE_SECTIONS.iter().position(|&t| t == k).expect("a table's section");
+                for some in tables.as_ref().expect("the names' tables")[i].chunks(CHUNK / 8) { put(&le_bytes(some))?; }
             }
             REGISTRY => super::columns::decode_registry(rest, size, &mut put)?,
             TERMS => super::columns::decode_terms(rest, u32::try_from(shared / TERM).map_err(|_| "a term out of range")?, &mut put)?,
@@ -307,6 +345,44 @@ mod tests {
         assert!(super::rebuild(&slim[..slim.len() - 1], &base, &mut Vec::new()).is_err());
     }
 
+    /// The tables of an image's names are not in its slim form, and come back; an image with other tables has them.
+    #[test]
+    fn the_tables_of_names_are_made_again() {
+        let names = |n: usize| -> (Vec<u8>, Vec<u8>) {
+            let (mut names, mut bytes) = (Vec::new(), Vec::new());
+            for i in 0..n as u32 {
+                let text = format!("name{i}");
+                let at = bytes.len() as u32;
+                for word in [1, i / 2, at, 0, text.len() as u32, at + text.len() as u32, 0, text.len() as u32] { names.extend(word.to_le_bytes()); }
+                bytes.extend(text.repeat(2).into_bytes());
+            }
+            (names, bytes)
+        };
+        let of = |n: usize, table: &dyn Fn(Vec<u8>) -> Vec<u8>| {
+            let (names, bytes) = names(n);
+            let tables = leap_kernel::snapshot::name_tables([&names, &[]], [&bytes, &[]]).unwrap().map(|t| table(super::le_bytes(&t)));
+            let mut sections = vec![(4, Vec::new()); 16];
+            sections[super::NAMES_SECTION] = (32, names);
+            sections[super::BYTES_SECTION] = (1, bytes);
+            for (k, t) in super::TABLE_SECTIONS.into_iter().zip(tables) { sections[k] = (8, t); }
+            image(&sections)
+        };
+        let (base, full) = (of(300, &|t| t), of(5000, &|t| t));
+        let mut slim = Vec::new();
+        super::write(&full, &base, &mut slim).unwrap();
+        // Each table has two slots of 8 bytes or more for a name.
+        assert!(slim.len() + 2 * 2 * 8 * 5000 < full.len(), "{} of {} bytes", slim.len(), full.len());
+        let mut again = Vec::new();
+        super::rebuild(&slim, &base, &mut again).unwrap();
+        assert!(again == full);
+        let other = of(5000, &|mut t| { t[0] ^= 1; t });
+        let mut slim = Vec::new();
+        super::write(&other, &base, &mut slim).unwrap();
+        let mut again = Vec::new();
+        super::rebuild(&slim, &base, &mut again).unwrap();
+        assert!(again == other);
+    }
+
     /// A small slim form of a large image is refused before anything is written: more sections or bytes than any image has, more of the base
     /// than there is, a registry or terms in another section's place.
     #[test]
@@ -330,7 +406,7 @@ mod tests {
         refused(&slim(2 * n, &copies(2)), "more from the toolchain image");
         refused(&slim(super::MOST_BYTES + 1, &[]), "bytes in 0 sections");
         refused(&slim(n - 1, &[[0, n - 1, 1, 0, n, super::PLAIN, 0]]), "a prefix longer than its section");
-        for form in [super::REGISTRY, super::TERMS] {
+        for form in [super::REGISTRY, super::TERMS, super::TABLE] {
             let entries = [[0, 0, 1, 0, 0, super::PLAIN, 0], [0, n, 16, 0, 0, form, 0]];
             refused(&slim(n, &entries), "form than its section's");
         }
