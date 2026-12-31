@@ -132,8 +132,8 @@ cp -r "$w/interface" "$w/interface-own"
 build interface "$w/interface" && build interface-own "$w/interface-own" --no-olean || code=1
 LEAP_TOOLCHAIN=$set python3 -B bench/gate/interface.py "$BIN" "$w/interface" "$w/home-interface" "$w/interface-own" "$w/home-interface-own" \
   > "$out/interface.txt" 2>&1; same=$?
-[ $code = 0 ] && [ "$(converted "$w/interface")" = 6 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
-row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 6 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
+[ $code = 0 ] && [ "$(converted "$w/interface")" = 7 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
+row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 7 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
 rm -rf "$w/interface" "$w/interface-own" "$w/home-interface" "$w/home-interface-own"
 
 # The mixing rule, over an import leap built: bench/gate/stock-olean/mix's Mix.A built by leap alone, then the rest

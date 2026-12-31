@@ -889,6 +889,11 @@ pub(in crate::elab) fn hcongr_suffix_arity(s: &str) -> Option<usize> {
 }
 
 impl<C: Core> Elab<C> {
+    /// Whether the current view has the constant `n`: when exporting, whether importers see it.
+    fn is_in_view(&self, n: Name) -> bool {
+        if self.module_file && self.exporting() { self.m.contains_public(n) } else { self.m.find(n).is_some() }
+    }
+
     /// Whether `n` is reserved in the exported view, by which Lean's exported environment finds it in `allRealizations`.
     pub(in crate::elab) fn is_reserved_in_public(&mut self, n: Name) -> bool {
         let saved = self.replace_exporting(true);
@@ -921,15 +926,14 @@ impl<C: Core> Elab<C> {
         let s = names.last_str(n)?.to_string();
         let p = names.prefix(n);
         if s == "congr_simp" {
-            return self.m.find(p).is_some().then_some(Reserved::CongrSimp(p));
+            return self.is_in_view(p).then_some(Reserved::CongrSimp(p));
         }
         if let Some(arity) = hcongr_suffix_arity(&s) {
-            return self.m.find(p).is_some().then_some(Reserved::HCongr(p, arity));
+            return self.is_in_view(p).then_some(Reserved::HCongr(p, arity));
         }
         if s == "else_eq" {
             // The exported view has the entries of an imported module's exported constants alone (`mkMapDeclarationExtension`).
-            let is_seen = !self.exporting() || !self.is_imported_const(p) || self.m.contains_public(p);
-            return (is_seen && self.m.info().sparse_cases_on.contains_key(&p)).then_some(Reserved::SparseCasesOnEq(p));
+            return ((!self.is_imported_const(p) || self.is_in_view(p)) && self.m.info().sparse_cases_on.contains_key(&p)).then_some(Reserved::SparseCasesOnEq(p));
         }
         if let Some(idx) = s.strip_prefix("congr_eq_").and_then(slice_to_nat) {
             return self.m.info().matchers.contains_key(&p).then_some(Reserved::MatchCongrEq(p, idx));

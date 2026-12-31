@@ -46,4 +46,46 @@ def ignore {α : Type u} {β : Type v} (_ : α → β) : Nat := 0
 /-- The type of the pairs comes from the pattern alone, whose syntax stock's build keeps marked in it. -/
 @[expose] def ignorePairs {α : Type u} {β : Type v} (f : α → β → Nat) : Nat := ignore (fun (a, b) => f a b)
 
+/-- Two arguments split together: unfolding it proves a goal that simplification renames and leaves the same. -/
+def allPairs (p : α → β → Bool) (xs : List α) (ys : List β) : Bool :=
+  match xs, ys with
+  | [], _ => true
+  | _, [] => true
+  | x :: xs, y :: ys => p x y && allPairs p xs ys
+
+theorem allPairs_nil (p : α → β → Bool) (ys : List β) : allPairs p [] ys = true := by
+  unfold allPairs; rfl
+
+mutual
+/-- Not by structural recursion: packed into one function, whose result's type depends on the case. -/
+def evens (xs : List α) (n : Nat) : List α := match n with
+  | 0 => []
+  | n + 1 => match xs with
+    | [] => []
+    | x :: xs => x :: (odds xs n).toList
+termination_by n
+def odds (xs : List α) (n : Nat) : Array α := match n with
+  | 0 => #[]
+  | n + 1 => match xs with
+    | [] => #[]
+    | _ :: xs => (evens xs n).toArray
+termination_by n
+end
+
+inductive Machine where
+  | halted
+  | stuck (at_ : Nat)
+  | running (at_ : Nat)
+
+/-- The equations of the last case hold where the cases before it don't: their proofs reduce both `match`es. -/
+@[expose] def run (fuel : Nat) (m : Machine) : Option Machine :=
+  match m with
+  | .halted | .stuck _ => some m
+  | _ =>
+    match fuel with
+    | 0 => none
+    | fuel + 1 => run fuel (if fuel = 3 then .halted else m)
+
+theorem run_zero (n : Nat) : run 0 (.running n) = none := by simp [run]
+
 end Interface
