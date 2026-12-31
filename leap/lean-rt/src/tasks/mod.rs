@@ -1328,19 +1328,27 @@ mod tests {
         let mut rt = Rt::new(NoHost);
         let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let [command, other] = [(); 2].map(|()| pending_task(&mut rt, Obj::scalar(0)));
-        for (task, name, begins, first, second) in [(&other, "other", false, 5, 10), (&command, "command", true, 10, 40)] {
-            let (handle, order) = (task.clone(), order.clone());
-            spawn(&mut rt, task.clone(), HostState::default(), move |rt| {
-                sleep(rt, first)?;
-                let number = begins.then(|| rt.tasks.begin_command());
-                sleep(rt, second)?;
-                order.borrow_mut().push(name);
-                if let Some(number) = number { rt.tasks.end_command(number); }
-                complete(rt, handle.borrow(), Obj::scalar(0))
-            });
-        }
-        // This fiber and the other can run before the command ends.
-        sleep(&mut rt, 20).unwrap();
+        let promise = new_promise(&mut rt);
+        let begun = promise.borrow().task().to_owned();
+        let (handle, awaited, of_other) = (other.clone(), begun.clone(), order.clone());
+        spawn(&mut rt, other.clone(), HostState::default(), move |rt| {
+            task_value(rt, awaited)?;
+            of_other.borrow_mut().push("other");
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        let (handle, of_command) = (command.clone(), order.clone());
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            // No event is dispatched before the caller waits, too.
+            sleep(rt, 0)?;
+            let number = rt.tasks.begin_command();
+            // The caller and the other can run from here on.
+            resolve(rt, promise.borrow(), Obj::scalar(7))?;
+            sleep(rt, 20)?;
+            of_command.borrow_mut().push("command");
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        task_value(&mut rt, begun).unwrap();
         order.borrow_mut().push("main");
         for task in [other, command] { task_value(&mut rt, task).unwrap(); }
         assert_eq!(order.borrow()[0], "command");
@@ -1433,16 +1441,20 @@ mod tests {
         let mut rt = Rt::new(NoHost);
         let command = pending_task(&mut rt, Obj::scalar(0));
         let handle = command.clone();
+        let promise = new_promise(&mut rt);
+        let begun = promise.borrow().task().to_owned();
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
-            sleep(rt, 5)?;
+            // No event is dispatched before the caller waits.
+            sleep(rt, 0)?;
             let caller = rt.tasks.sched.fibers[0].as_mut().unwrap();
             caller.ready_since = std::time::Instant::now().checked_sub(COMMAND_TURN);
             let number = rt.tasks.begin_command();
-            sleep(rt, 40)?;
+            resolve(rt, promise.borrow(), Obj::scalar(7))?;
+            sleep(rt, 20)?;
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), Obj::scalar(0))
         });
-        sleep(&mut rt, 20).unwrap();
+        task_value(&mut rt, begun).unwrap();
         assert!(rt.tasks.sched.commands.is_empty(), "the caller did not give the new command its turn");
         task_value(&mut rt, command).unwrap();
     }
@@ -1455,9 +1467,13 @@ mod tests {
         let handle = command.clone();
         let reply = new_promise(&mut rt);
         let response = reply.borrow().task().to_owned();
+        let promise = new_promise(&mut rt);
+        let begun = promise.borrow().task().to_owned();
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            // No event is dispatched before the caller waits.
             sleep(rt, 0)?;
             let number = rt.tasks.begin_command();
+            resolve(rt, promise.borrow(), Obj::scalar(7))?;
             let gate = new_promise(rt);
             let start = gate.borrow().task().to_owned();
             let done = handle.clone();
@@ -1469,19 +1485,23 @@ mod tests {
             });
             resolve(rt, gate.borrow(), Obj::scalar(7))?;
             sleep(rt, 20)?;
-            rt.tasks.end_command(number);
+            assert!(value(rt, response.borrow())?.is_none(), "the caller went on before the command waited");
             task_value(rt, response)?;
+            rt.tasks.end_command(number);
             complete(rt, handle.borrow(), Obj::scalar(0))
         });
-        sleep(&mut rt, 5).unwrap();
+        let start = std::time::Instant::now();
+        task_value(&mut rt, begun).unwrap();
         resolve(&mut rt, reply.borrow(), Obj::scalar(3)).unwrap();
         task_value(&mut rt, command).unwrap();
+        assert!(start.elapsed() < COMMAND_TURN / 2);
     }
 
     /// A command that waits for what a suspended fiber does next doesn't keep it from going on.
     #[test]
     fn a_command_can_wait_for_a_suspended_fiber() {
         let mut rt = Rt::new(NoHost);
+        let start = std::time::Instant::now();
         let (promise, command) = (new_promise(&mut rt), pending_task(&mut rt, Obj::scalar(0)));
         let (handle, awaited) = (command.clone(), promise.borrow().task().to_owned());
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
@@ -1490,7 +1510,6 @@ mod tests {
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), value)
         });
-        let start = std::time::Instant::now();
         sleep(&mut rt, 5).unwrap();
         resolve(&mut rt, promise.borrow(), Obj::scalar(7)).unwrap();
         let value = task_value(&mut rt, command).unwrap();
