@@ -1342,7 +1342,7 @@ pub(crate) fn fetch_artifacts(key: &Hash, cache: &Path, select: impl Fn(&str) ->
         if !fetch(&url, &compressed, false)? { return Ok(None); }
         let file = std::fs::File::open(&compressed).map_err(|e| format!("{}: {e}", compressed.display()))?;
         let manifest: Baseline = read_manifest(file).map_err(|e| format!("{url}: {e}"))?;
-        if !manifest.index.is_empty() || manifest.derived.is_some() { return Err(format!("{url}: not a baseline manifest of packs alone")); }
+        if !manifest.index.0.is_empty() || manifest.derived.is_some() { return Err(format!("{url}: not a baseline manifest of packs alone")); }
         let (packs, _) = stream_packs(&server, &url, &manifest.packs, &staging, progress)?;
         let artifacts = check_packs(packs, &url, &server)?;
         let selected: Vec<StagedArtifact> = artifacts.into_iter().filter(|a| select(&a.module)).collect();
