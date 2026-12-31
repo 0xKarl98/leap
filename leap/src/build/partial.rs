@@ -37,6 +37,17 @@ pub(crate) struct Record {
     /// The extensions whose entries the artifact's ColdEntries section holds, as its module data names them
     /// (`ModuleData::cold_entries_exts`): none when it does not, an empty list when it holds none.
     pub cold_exts: Option<Vec<String>>,
+    /// Where the artifact's kernel section is by itself ([`super::singles`]), which adds the module to a kernel image without its proofs.
+    pub kernel: Option<KernelPiece>,
+}
+
+/// The piece that has a kernel section by itself: `len` bytes from `at` of the file at `url`, of `total` bytes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KernelPiece {
+    pub url: String,
+    pub total: u64,
+    pub at: u64,
+    pub len: u64,
 }
 
 /// Why an artifact could not be completed: no verdict on the Lean input, a cache failure the build reports as such. It
@@ -613,6 +624,9 @@ fn complete_locked<F: AsRef<[u8]>>(cache: &Path, hash: &Hash, prefix_from: &Path
         let _ = std::fs::remove_file(&temp);
         return Err(fail(format!("{}: {e}", temp.display())));
     }
+    if record.kernel.is_some() && let Ok((_, _, kernel)) = Artifact::map(&path, hash).and_then(|a| a.place(Section::Kernel)) {
+        let _ = std::fs::remove_file(kernels(cache).join(crate::artifact::hex(&kernel)));
+    }
     Ok(path)
 }
 
@@ -693,6 +707,50 @@ fn frame_runs<T>(frames: std::collections::BTreeMap<(u64, u64), T>) -> Vec<Vec<(
         }
     }
     runs
+}
+
+/// The kernel sections of partial artifacts by themselves, by their hashes, until the artifacts are completed.
+fn kernels(cache: &Path) -> PathBuf { cache.join("kernels") }
+
+/// `ats` with the kernel sections of partial artifacts that are pieces by themselves ([`KernelPiece`]) downloaded and in their own files, each
+/// checked against its hash. One that does not come so stays as it is, past its artifact's end, for [`complete_sections`].
+pub(crate) fn kernel_sections_alone(mut ats: Vec<crate::kernel::worker::SectionAt>) -> Vec<crate::kernel::worker::SectionAt> {
+    if fetch_allowed().is_err() || crate::elab::lean_meta::cache_base_dir().is_some() { return ats; }
+    alone(&crate::artifact::user_cache(), &mut ats);
+    ats
+}
+
+pub(super) fn alone(cache: &Path, ats: &mut [crate::kernel::worker::SectionAt]) {
+    let dir = kernels(cache);
+    let mut by_file: std::collections::BTreeMap<(String, u64), Vec<(u64, u64, usize)>> = Default::default();
+    for (i, at) in ats.iter_mut().enumerate() {
+        if std::fs::metadata(&at.path).is_ok_and(|m| at.offset.checked_add(at.len).is_some_and(|end| end <= m.len())) { continue; }
+        let own = dir.join(crate::artifact::hex(&at.hash));
+        if std::fs::metadata(&own).is_ok_and(|m| m.len() == at.len as u64) {
+            (at.path, at.offset) = (own, 0);
+            continue;
+        }
+        let Some(piece) = crate::artifact::hash_of(&at.path).and_then(|hash| record(cache, &hash).ok()?).and_then(|r| r.kernel) else { continue };
+        by_file.entry((piece.url, piece.total)).or_default().push((piece.at, piece.len, i));
+    }
+    if by_file.is_empty() || std::fs::create_dir_all(&dir).is_err() { return; }
+    for ((url, total), mut places) in by_file {
+        places.sort_unstable();
+        places.dedup_by_key(|&mut (at, ..)| at);
+        let Ok(pieces) = super::stretches::Pieces::at(places.iter().map(|&(at, len, _)| (at, len)), total) else { continue };
+        let errors = temp(&dir, "errors", &ats[places[0].2].hash);
+        // What came stays when the rest does not.
+        let _ = super::stretches::fetch(&url, &pieces, 0..places.len(), &errors, |n, piece| {
+            let at = &mut ats[places[n].2];
+            let bytes = super::singles::kernel(&piece, &at.hash)?;
+            if bytes.len() != at.len as usize { return Err("a kernel section of another length".into()); }
+            let (own, staged) = (dir.join(crate::artifact::hex(&at.hash)), temp(&dir, "kernel", &at.hash));
+            std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, &own)).map_err(|e| format!("{}: {e}", own.display()))?;
+            (at.path, at.offset) = (own, 0);
+            Ok(())
+        });
+        let _ = std::fs::remove_file(&errors);
+    }
 }
 
 /// Complete together the partial artifacts whose kernel sections among `ats` lie past their files' ends
@@ -1045,6 +1103,7 @@ pub(crate) mod tests {
             cut: at as u64, prefix: blake3::hash(prefix).to_hex().to_string(), suffix: suffix_digest,
             deferred: Deferred { url: url.clone(), frame_at: 7, frame: frame.len() as u64, offset: 100, len: suffix.len() as u64 },
             cold_exts: None,
+            kernel: None,
         };
         let write_record = |r: &Record| {
             std::fs::create_dir_all(records(&cache)).unwrap();
@@ -1116,6 +1175,7 @@ pub(crate) mod tests {
             cut: at as u64, prefix: blake3::hash(prefix).to_hex().to_string(), suffix: blake3::hash(suffix).to_hex().to_string(),
             deferred: Deferred { url: url.into(), frame_at: 0, frame: frame.len() as u64, offset: 0, len: suffix.len() as u64 },
             cold_exts: None,
+            kernel: None,
         }).unwrap();
         std::fs::write(&path, prefix).unwrap();
         (path, whole, frame)
@@ -1538,7 +1598,7 @@ pub(crate) mod tests {
         let whole = std::fs::read(&path).unwrap();
         let at = cut(&Artifact::map(&path, &hash).unwrap()).unwrap();
         let record = Record { cut: at as u64, prefix: blake3::hash(&whole[..at]).to_hex().to_string(), suffix: blake3::hash(&whole[at..]).to_hex().to_string(),
-            deferred: Deferred { url: "http://127.0.0.1:1/none".into(), frame_at: 0, frame: 1, offset: 0, len: 1 }, cold_exts: Some(Vec::new()) };
+            deferred: Deferred { url: "http://127.0.0.1:1/none".into(), frame_at: 0, frame: 1, offset: 0, len: 1 }, cold_exts: Some(Vec::new()), kernel: None };
         let staged = root.join("staged");
         std::fs::write(&staged, &whole[..at]).unwrap();
         admit(&cache, &hash, &record, &staged).unwrap();

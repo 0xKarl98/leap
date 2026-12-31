@@ -46,6 +46,18 @@ impl Singles {
         Ok((hashes, Pieces::new(self.first_parts.iter().chain(&self.kernels).chain(&self.headers).copied())?))
     }
 
+    /// Say in the records `records` of artifacts where their kernel sections are in this file, at `url`.
+    pub(crate) fn kernels_of<'a>(&self, url: &str, records: impl Iterator<Item = (Hash, &'a mut Record)>) -> Result<(), String> {
+        let (hashes, pieces) = self.places()?;
+        let at: HashMap<&Hash, usize> = hashes.iter().enumerate().map(|(i, hash)| (hash, i)).collect();
+        for (hash, record) in records {
+            let Some(&i) = at.get(&hash) else { continue };
+            let (start, end) = pieces.place(self.piece(Part::Kernel, i));
+            record.kernel = (start < end).then(|| super::partial::KernelPiece { url: url.to_owned(), total: pieces.total(), at: start, len: end - start });
+        }
+        Ok(())
+    }
+
     /// The number of the piece that holds `part` of the artifact `i`.
     pub(crate) fn piece(&self, part: Part, i: usize) -> usize { part as usize * self.artifacts.len() + i }
 }
@@ -186,7 +198,7 @@ mod tests {
             let whole = std::fs::read(crate::artifact::path(&store, hash)).unwrap();
             let cut = partial::cut(&Artifact::open(&store, hash).unwrap()).unwrap();
             let digest = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
-            (*hash, Record { cut: cut as u64, prefix: digest(&whole[..cut]), suffix: digest(&whole[cut..]), cold_exts: None,
+            (*hash, Record { cut: cut as u64, prefix: digest(&whole[..cut]), suffix: digest(&whole[cut..]), cold_exts: None, kernel: None,
                 deferred: partial::Deferred { url: "beside".into(), frame_at: 0, frame: 1, offset: 0, len: (whole.len() - cut) as u64 } })
         }).collect();
         let to = root.join("singles");

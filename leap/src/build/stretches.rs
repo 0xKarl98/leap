@@ -27,29 +27,44 @@ const WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test)
 /// The seconds without a byte after which an answer has broken off.
 const STALL: &str = if cfg!(test) { "3" } else { "30" };
 
-/// Where pieces lie that follow each other in a file, by their lengths: the end of each, after that of the one before.
-pub(crate) struct Pieces(Vec<u64>);
+/// Where pieces lie in a file of `total` bytes: the first byte of each and the one after its last, none before the end of the one before it.
+pub(crate) struct Pieces {
+    places: Vec<(u64, u64)>,
+    total: u64,
+}
 
 impl Pieces {
-    /// Refused when they are more, longer or more bytes than a file's.
+    /// Pieces of the lengths `lens` that follow each other and are the whole file: refused when they are more, longer or more bytes than a file's.
     pub(crate) fn new(lens: impl IntoIterator<Item = u64>) -> Result<Self, String> {
-        let mut ends = Vec::new();
+        let mut places = Vec::new();
         let mut end = 0u64;
         for len in lens {
-            if ends.len() == MOST_PIECES { return Err(format!("more than {MOST_PIECES} pieces")); }
+            if places.len() == MOST_PIECES { return Err(format!("more than {MOST_PIECES} pieces")); }
             if len > LONGEST_PIECE { return Err(format!("a piece of {len} bytes")); }
+            places.push((end, end + len));
             end += len;
             if end > MOST_BYTES { return Err(format!("more than {MOST_BYTES} bytes")); }
-            ends.push(end);
         }
-        Ok(Pieces(ends))
+        Ok(Pieces { places, total: end })
+    }
+
+    /// Pieces at `places`, each its first byte and its length, of a file of `total` bytes: refused when one is before the end of the one before
+    /// it or past the file's, or too long.
+    pub(crate) fn at(places: impl IntoIterator<Item = (u64, u64)>, total: u64) -> Result<Self, String> {
+        let mut end = 0;
+        let places = places.into_iter().map(|(at, len)| {
+            if at < end || len > LONGEST_PIECE || total > MOST_BYTES || at.checked_add(len).is_none_or(|end| end > total) { return Err(format!("a piece at {at}+{len} of {total} bytes")); }
+            end = at + len;
+            Ok((at, end))
+        }).collect::<Result<Vec<_>, String>>()?;
+        Ok(Pieces { places, total })
     }
 
     /// The first byte of the piece `i` and the one after its last.
-    pub(crate) fn place(&self, i: usize) -> (u64, u64) { (if i == 0 { 0 } else { self.0[i - 1] }, self.0[i]) }
+    pub(crate) fn place(&self, i: usize) -> (u64, u64) { self.places[i] }
 
-    /// The bytes of all.
-    pub(crate) fn total(&self) -> u64 { self.0.last().copied().unwrap_or(0) }
+    /// The bytes of the file.
+    pub(crate) fn total(&self) -> u64 { self.total }
 
     /// The stretches that hold the pieces `wanted`, which ascend, in order, each with the pieces it holds: an empty piece is in none.
     pub(crate) fn stretches(&self, wanted: impl IntoIterator<Item = usize>) -> Vec<Stretch> {
@@ -348,6 +363,10 @@ mod tests {
 
     #[test]
     fn a_table_of_too_much_is_refused() {
+        assert_eq!(Pieces::at([(5, 10), (15, 0), (20, 1)], 21).unwrap().places, [(5, 15), (15, 15), (20, 21)]);
+        for (places, total) in [(vec![(5, 10), (14, 1)], 21), (vec![(5, 10)], 14), (vec![(u64::MAX, 2)], u64::MAX), (vec![(0, LONGEST_PIECE + 1)], MOST_BYTES), (vec![(0, 1)], MOST_BYTES + 1)] {
+            assert!(Pieces::at(places.iter().copied(), total).is_err(), "{places:?} of {total}");
+        }
         assert!(Pieces::new([LONGEST_PIECE]).is_ok() && Pieces::new([LONGEST_PIECE + 1]).is_err() && Pieces::new([u64::MAX, u64::MAX]).is_err());
         assert!(Pieces::new((0..128).map(|_| LONGEST_PIECE)).is_ok() && Pieces::new((0..129).map(|_| LONGEST_PIECE)).is_err());
         assert!(Pieces::new((0..=MOST_PIECES).map(|_| 0)).is_err());

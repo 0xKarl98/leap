@@ -932,6 +932,7 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         if let Some((packs, streamed_bytes)) = streamed {
             artifacts = check_packs(packs, &url, server)?;
             bytes = streamed_bytes;
+            if let Some(singles) = &manifest.singles { singles.kernels_of(&format!("{server}/{}", singles_path(&singles.id)), artifacts.iter_mut().filter_map(|a| Some((a.hash, a.record.as_mut()?))))?; }
             // The index entries, which the manifest holds, each of an entry's form, under its key.
             let index = staging.join("files/index");
             std::fs::create_dir_all(&index).map_err(|e| format!("{}: {e}", index.display()))?;
@@ -1693,6 +1694,7 @@ pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u
                 suffix: blake3::hash(suffix).to_hex().to_string(),
                 deferred: super::partial::Deferred { url: DEFERRED.to_string(), frame_at: 0, frame: 0, offset: bytes.len() as u64, len: suffix.len() as u64 },
                 cold_exts: cold.clone(),
+                kernel: None,
             });
             bytes.extend_from_slice(suffix);
         }
@@ -2846,6 +2848,17 @@ pub(super) mod tests {
         assert!(matches!(get(&cache, Needed::All).unwrap(), Got::Unpacked { modules: 40, .. }));
         assert!(matches!(get(&cache, some(&[8])).unwrap(), Got::Had));
         assert_eq!((has(&cache).len(), admitted(&cache, &key).unwrap().len()), (40, 40));
+        // The kernel sections of prefixes come by themselves, into files that go once their artifacts are whole.
+        let at = |i: usize| {
+            let (offset, len, hash) = crate::artifact::Artifact::open(&from.join("artifacts"), &hashes[i]).unwrap().place(crate::artifact::Section::Kernel).unwrap();
+            crate::kernel::worker::SectionAt { path: cache.join(&files[i]), offset: offset as u64, len: len as u64, hash }
+        };
+        let mut ats = [at(30), at(0)];
+        super::super::partial::alone(&cache, &mut ats);
+        for at in &ats { assert_eq!((std::fs::read(&at.path).unwrap(), at.offset, at.path.parent()), (b"kernel".to_vec(), 0, Some(&*cache.join("kernels")))); }
+        assert!(std::fs::metadata(cache.join(&files[0])).unwrap().len() < std::fs::metadata(from.join(&files[0])).unwrap().len(), "a prefix was completed");
+        super::super::partial::complete_all(&cache, &[hashes[0]]).unwrap();
+        assert!(!ats[1].path.exists());
         // Of a module that isn't here, the header and the index entry alone.
         let lacking = |module: &str| [("p".to_owned(), key, std::collections::BTreeSet::from([module.to_owned()]))];
         let headers = Headers::fetch_from(&server, &root.join("other"), &lacking("M3")).unwrap();
