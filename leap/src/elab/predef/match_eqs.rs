@@ -588,35 +588,29 @@ impl<C: Core> Elab<C> {
                     return Ok(None);
                 }
                 if matches!(self.m.st_ref().get(rhs), E::FVar(_)) && xs.iter().any(|&(x, _, _)| x == rhs) {
-                    // `substCore`: the hypotheses that depend on `rhs` are reverted and reintroduced with `lhs` for
-                    // it, in their order, after the others, keeping their names.
-                    let ri = self.m.fvar_id(rhs);
+                    // `substCore`: the hypotheses that depend on `rhs`, directly or through another one, are reverted and
+                    // reintroduced with `lhs` for it, in their order, after the others, keeping their names.
                     xs.retain(|&(x, _, _)| x != rhs);
+                    let mut replaced = vec![(self.m.fvar_id(rhs), lhs)];
                     let mut moved: Vec<(u64, usize, usize)> = Vec::new();
-                    for (i, (_, e, s)) in eqs.iter_mut().enumerate() {
-                        if self.has_local(*e, rhs) {
-                            *e = self.replace_fvar(*e, ri, lhs);
-                            moved.push((*s, 0, i));
+                    // A variable's type mentions only variables before it.
+                    for (i, (x, _, s)) in xs.iter_mut().enumerate() {
+                        let id = self.m.fvar_id(*x);
+                        let d = self.m.fdecl(id).clone();
+                        let t = self.replace_fvars_in_order(d.ty, &replaced);
+                        if t != d.ty {
+                            *x = self.m.push_local(d.name, t, None, d.bi, false);
+                            replaced.push((id, *x));
+                            moved.push((*s, 2, i));
                         }
                     }
-                    for (i, (_, e, s)) in eqs_new.iter_mut().enumerate() {
-                        if self.has_local(*e, rhs) {
-                            *e = self.replace_fvar(*e, ri, lhs);
-                            moved.push((*s, 1, i));
-                        }
-                    }
-                    for i in 0..xs.len() {
-                        let (x, xname, s) = xs[i];
-                        let d = self.m.fdecl(self.m.fvar_id(x)).clone();
-                        if self.has_local(d.ty, rhs) {
-                            let t = self.replace_fvar(d.ty, ri, lhs);
-                            let y = self.m.push_local(d.name, t, None, d.bi, false);
-                            let xi = self.m.fvar_id(x);
-                            for (_, e, _) in eqs.iter_mut().chain(eqs_new.iter_mut()) {
-                                *e = self.replace_fvar(*e, xi, y);
-                            }
-                            xs[i] = (y, xname, s);
-                            moved.push((s, 2, i));
+                    for (list, i, e, s) in eqs.iter_mut().enumerate().map(|(i, (_, e, s))| (0, i, e, s))
+                        .chain(eqs_new.iter_mut().enumerate().map(|(i, (_, e, s))| (1, i, e, s)))
+                    {
+                        let t = self.replace_fvars_in_order(*e, &replaced);
+                        if t != *e {
+                            *e = t;
+                            moved.push((*s, list, i));
                         }
                     }
                     moved.sort();
@@ -689,6 +683,11 @@ impl<C: Core> Elab<C> {
         let used_names: Vec<Name> = used.iter().map(|&(_, n)| n).collect();
         let r = self.m.mk_forall(&used_exprs, r)?;
         Ok(Some(Self::rename_pi_binders(self.m.st(), r, &used_names)))
+    }
+
+    /// `e` with each variable of `replaced` replaced by its term, one after the other.
+    fn replace_fvars_in_order(&mut self, e: Expr, replaced: &[(u32, Expr)]) -> Expr {
+        replaced.iter().fold(e, |e, &(id, by)| self.replace_fvar(e, id, by))
     }
 
     /// Rename the first `names.len()` `Pi` binders of `e` to `names`.
