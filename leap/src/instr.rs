@@ -26,15 +26,29 @@ impl CounterSlot {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Excluding {
+    depth: u32,
+    start: u64,
+    acc: u64,
+}
+
+/// A suspended fiber's active [`excluding`] nesting depth and accumulated excluded instructions.
+#[derive(Clone, Copy, Default)]
+pub struct FiberExcluding {
+    depth: u32,
+    acc: u64,
+}
+
 thread_local! {
     // All subsequent spans on this thread share the same cumulative counters.
     static UNSOUND: Cell<bool> = const { Cell::new(false) };
     static FD: RefCell<CounterSlot> = const { RefCell::new(CounterSlot::Unopened) };
     /// A counter that also takes in the threads this one starts, once they end.
     static FD_THREADS: RefCell<CounterSlot> = const { RefCell::new(CounterSlot::Unopened) };
-    /// Instructions of excluded spans so far, and the depth of the running ones.
+    /// Instructions of excluded spans so far, and the active excluded span of the running fiber.
     static EXCLUDED: Cell<u64> = const { Cell::new(0) };
-    static EXCLUDING: Cell<u32> = const { Cell::new(0) };
+    static EXCLUDING: Cell<Excluding> = const { Cell::new(Excluding { depth: 0, start: 0, acc: 0 }) };
     static BACKGROUND: Cell<u64> = const { Cell::new(0) };
     static BACKGROUND_CPU: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
     static UNCHARGED: Cell<u64> = const { Cell::new(0) };
@@ -83,7 +97,7 @@ pub fn after_fork() {
     }
     for total in [&EXCLUDED, &BACKGROUND, &UNCHARGED, &TOOLS, &TOOLS_CYCLES, &BACKGROUND_CYCLES] { total.set(0); }
     UNSOUND.set(false);
-    EXCLUDING.set(0);
+    EXCLUDING.set(Excluding::default());
     BACKGROUND_CPU.set([0; 2]);
     TOOLS_CPU.set([0; 2]);
 }
@@ -125,16 +139,43 @@ pub fn count() -> u64 {
 /// and the instructions excluded.
 pub fn excluding<T>(f: impl FnOnce() -> T) -> (T, u64) {
     if !enabled() { return (f(), 0); }
-    let outer = EXCLUDING.get() == 0;
-    EXCLUDING.set(EXCLUDING.get() + 1);
-    let a = raw();
+    let cur = EXCLUDING.get();
+    let outer = cur.depth == 0;
+    EXCLUDING.set(if outer {
+        Excluding { depth: 1, start: raw(), acc: 0 }
+    } else {
+        Excluding { depth: cur.depth + 1, ..cur }
+    });
     let r = f();
-    let d = delta(raw(), a);
-    EXCLUDING.set(EXCLUDING.get() - 1);
+    let cur = EXCLUDING.get();
+    let next_depth = cur.depth - 1;
     if outer {
+        let d = delta(raw(), cur.start);
         EXCLUDED.set(EXCLUDED.get() + d);
+        EXCLUDING.set(Excluding::default());
+        (r, cur.acc + d)
+    } else {
+        EXCLUDING.set(Excluding { depth: next_depth, ..cur });
+        (r, 0)
     }
-    (r, if outer { d } else { 0 })
+}
+
+/// Bank any in-flight [`excluding`] span of the outgoing fiber and resume `other`'s on a fiber switch.
+pub fn swap_excluding(other: &mut FiberExcluding) {
+    let cur = EXCLUDING.get();
+    if cur.depth == 0 && other.depth == 0 {
+        return;
+    }
+    let now = raw();
+    let out = if cur.depth > 0 {
+        let d = delta(now, cur.start);
+        EXCLUDED.set(EXCLUDED.get() + d);
+        FiberExcluding { depth: cur.depth, acc: cur.acc + d }
+    } else {
+        FiberExcluding::default()
+    };
+    EXCLUDING.set(Excluding { depth: other.depth, start: if other.depth > 0 { now } else { 0 }, acc: other.acc });
+    *other = out;
 }
 
 /// Instructions retired in user mode by this thread and the threads it started and that have ended, since the
@@ -326,6 +367,26 @@ mod tests {
         assert!(counters_sound());
         assert_eq!(delta(1 << 47, 0), 0);
         assert!(!counters_sound());
+    }
+
+    #[test]
+    fn excluding_depth_is_isolated_per_fiber() {
+        after_fork();
+        let mut other = FiberExcluding::default();
+        let ((), d_outer) = excluding(|| {
+            assert_eq!(EXCLUDING.get().depth, 1);
+            swap_excluding(&mut other);
+            assert_eq!(EXCLUDING.get().depth, 0);
+            let ((), d_inner) = excluding(|| {
+                assert_eq!(EXCLUDING.get().depth, 1);
+            });
+            assert_eq!(EXCLUDING.get().depth, 0);
+            let _ = d_inner;
+            swap_excluding(&mut other);
+            assert_eq!(EXCLUDING.get().depth, 1);
+        });
+        assert_eq!(EXCLUDING.get().depth, 0);
+        let _ = d_outer;
     }
 
     #[test]

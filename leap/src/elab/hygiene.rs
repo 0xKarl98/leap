@@ -107,6 +107,25 @@ pub(super) fn restore_quotation(saved: &SavedQuotation) {
     QUOT.with(|q| q.borrow_mut().clone_from(&saved.0));
 }
 
+/// A fiber's hygiene quotation state, swapped at every task switch (`TaskContext::exchange`).
+pub(super) struct FiberQuot(Quot);
+
+impl FiberQuot {
+    /// Initial quotation state for a newly forked task: inherits the creator's context and counter without sharing
+    /// its deferred-handler cell.
+    pub(super) fn fork() -> Self {
+        QUOT.with(|q| {
+            let mut copy = q.borrow().clone();
+            copy.handlers = None;
+            Self(copy)
+        })
+    }
+}
+
+pub(super) fn swap_fiber_quot(other: &mut FiberQuot) {
+    QUOT.with(|q| std::mem::swap(&mut *q.borrow_mut(), &mut other.0));
+}
+
 impl Default for Quot {
     fn default() -> Self {
         Quot { module: None, used: Contexts::default(), context: None, next: FIRST_SCOPE, handlers: None }
@@ -623,5 +642,26 @@ mod tests {
         assert!(v.name.is_anon() && v.imported.is_anon() && v.ctx.is_anon() && v.scopes.is_empty());
         let b = name(&mut names, &["b"]);
         assert_eq!(name_append(&mut names, n, b), b);
+    }
+
+    #[test]
+    fn quot_state_is_isolated_per_fiber() {
+        let mut names = Names::new();
+        let m = name(&mut names, &["Mod"]);
+        let saved_outer = save_quotation();
+        set_command_quotation(m, CommandQuotation { used: Contexts::default(), next: 10 });
+        let mut other = FiberQuot::fork();
+        with_realization_scope(|| {
+            assert_eq!(next_scope(), FIRST_SCOPE);
+            assert_eq!(command_quot_context(m), Some(Name::ANON));
+            swap_fiber_quot(&mut other);
+            assert_eq!(next_scope(), 10);
+            advance_next_scope(42);
+            swap_fiber_quot(&mut other);
+            assert_eq!(next_scope(), FIRST_SCOPE);
+            assert_eq!(command_quot_context(m), Some(Name::ANON));
+        });
+        assert_eq!(next_scope(), 10);
+        restore_quotation(&saved_outer);
     }
 }

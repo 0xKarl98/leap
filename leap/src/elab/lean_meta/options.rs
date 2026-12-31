@@ -34,6 +34,19 @@ fn inherited() -> Option<(Obj<lean::Options>, usize, u64)> {
     INHERITED.with_borrow(|i| i.clone())
 }
 
+/// A fiber's inherited Lean options snapshot, swapped at every task switch (`TaskContext::exchange`).
+pub(super) struct FiberInherited(Option<(Obj<lean::Options>, usize, u64)>);
+
+impl FiberInherited {
+    pub(super) fn fork() -> Self {
+        Self(inherited())
+    }
+}
+
+pub(super) fn swap_inherited(other: &mut FiberInherited) {
+    INHERITED.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), &mut other.0));
+}
+
 /// `Lean.OptionFlags` bits (see `Lean.OptionFlags.ofOptions` in `Lean/CoreM.lean`).
 pub(super) const OPT_FLAG_SMART_UNFOLDING: u16 = 0x080;
 pub(super) const OPT_FLAG_DIAG: u16 = 0x200;
@@ -1053,6 +1066,28 @@ mod tests {
             result
         });
         assert_eq!(result, Err("failed native elaboration"));
+        assert!(inherited().is_none());
+    }
+
+    #[test]
+    fn inherited_options_are_isolated_per_fiber() {
+        assert!(inherited().is_none());
+        let mk_opts = || Obj::<lean::Options>::new(Obj::<lean::TreeImpl<lean::Name, lean::DataValue>>::leaf(), false);
+        let (a, b) = (mk_opts(), mk_opts());
+        let (a_addr, b_addr) = (a.borrow().addr(), b.borrow().addr());
+        let installed = || inherited().map(|(o, from, _)| (o.borrow().addr(), from));
+        with_snapshot(a, 1, || {
+            assert_eq!(installed(), Some((a_addr, 1)));
+            let mut other = FiberInherited(None);
+            swap_inherited(&mut other);
+            assert_eq!(installed(), None);
+            with_snapshot(b, 2, || {
+                assert_eq!(installed(), Some((b_addr, 2)));
+            });
+            assert_eq!(installed(), None);
+            swap_inherited(&mut other);
+            assert_eq!(installed(), Some((a_addr, 1)));
+        });
         assert!(inherited().is_none());
     }
 }
