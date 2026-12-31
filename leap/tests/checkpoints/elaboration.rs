@@ -231,6 +231,19 @@ fn private_in_public_lean_add_decl() {
     check_project(&[("CompPoly", include_str!("../fixtures/private_in_public_simps.lean"))]);
 }
 
+/// `resolvePrivateName` answers also for a name that no private name in the table begins like: reserved names, constants that
+/// Lean code holds, another module's header.
+#[test]
+fn private_names_without_a_declaration_resolve() {
+    check_project(&[("Aeneas", include_str!("../fixtures/private_names_without_a_declaration.lean"))]);
+}
+
+/// A private name that the proof of a theorem declares resolves right after the theorem, for Lean code and in a term.
+#[test]
+fn private_names_of_a_pending_proof_resolve() {
+    check_project(&[("Aeneas", include_str!("../fixtures/private_names_of_a_pending_proof.lean"))]);
+}
+
 /// A term postpones when its expected type's reducible weak head normal form is a metavariable application.
 #[test]
 fn postpone_at_reducible_mvar_head() {
@@ -2871,7 +2884,8 @@ fn instantiating_nested_goals_takes_time_linear_in_their_number() {
 /// A syntax made of an imported parser adds that parser's tokens to its module, as in stock, also when the build read the
 /// parser from its built module: here the parser is scoped and leap runs its function in Lean, so that an importer of the
 /// syntax has the parser's symbol from the syntax alone. The modules before the parser get the build to use lanes. A function to
-/// parsers that leap runs in Lean gets its argument with the argument's tokens.
+/// parsers that leap runs in Lean gets its argument with the argument's tokens. A quotation that names the scoped parser reads its symbol
+/// too (`parserOfStack`).
 #[test]
 fn a_syntax_has_the_tokens_of_an_imported_parser() {
     let fixture = Project::temporary("imported_parser_tokens");
@@ -2892,6 +2906,7 @@ fn a_syntax_has_the_tokens_of_an_imported_parser() {
     write("T/Syntax.lean", include_str!("../fixtures/imported_parser_tokens_syntax.lean"));
     write("T/Argument.lean", include_str!("../fixtures/imported_parser_tokens_argument.lean"));
     write("T/Use.lean", "module\nimport T.Syntax\ntheorem use : (sub∘⊠⊠3) = 3 := rfl\n");
+    write("T/Quote.lean", "module\nimport T.Parser\nimport T.Argument\nopen Lean\nmeta def quoted : MacroM Syntax := `(Hidden.boxed| ⊠⊠3)\n");
     let mut command = Command::new(&leap);
     command.args(["build", "--no-olean"]).current_dir(&dir).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_LANES", "4")
         .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH").env_remove("LEAP_BUILD_CACHE");
