@@ -1575,8 +1575,6 @@ pub(super) mod tests {
         assert!(old.follow(Told::Recent, || Ok(REACH as u32 + 5), next).is_err());
     }
 
-    const GROUP_FOR_TEST: usize = 32 << 20;
-
     /// A name whose string is longer than [`HASHED`] has its hash as it is.
     #[test]
     fn a_name_s_hash_is_computed_up_to_a_length() {
