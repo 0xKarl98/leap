@@ -73,13 +73,17 @@ class FixtureLeftovers(unittest.TestCase):
     def test_a_runner_and_the_children_it_keeps_starting_go_and_another_program_stays(self):
         for source, target in (('sleep', self.binaries / 'child'), ('bash', self.binaries / 'runner'), ('sleep', self.root / 'real/other')):
             shutil.copy(shutil.which(source), target)
-        other = subprocess.Popen([self.root / 'real/other', '30'])
+        # All live longer than the sweeps take on any machine.
+        other = subprocess.Popen([self.root / 'real/other', '600'])
         runner = subprocess.Popen([self.root / 'tree/leap/target/fixtures/runner', '-c',
-                                   f"while :; do '{self.binaries}/child' 30 & sleep 0.02; done"], stderr=subprocess.DEVNULL)
+                                   f"while :; do '{self.binaries}/child' 600 & sleep 0.02; done"], stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 60
         while len(self.running(self.binaries)) < 5:
+            self.assertIsNone(runner.poll())
+            self.assertLess(time.monotonic(), deadline, 'the runner started no five processes')
             time.sleep(0.02)
         self.assertEqual(self.part('kill -TERM $$')[0], 143)
-        runner.wait(timeout=10)
+        runner.wait(timeout=60)
         self.assertEqual(self.running(self.binaries), [])
         self.assertIsNone(other.poll())
         other.kill()
