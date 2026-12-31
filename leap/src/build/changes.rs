@@ -454,8 +454,37 @@ fn equal_but_numbers(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, 
     equal
 }
 
+/// An entry as text of limited length: names, strings and numbers as they are, other objects as their constructor's number and fields.
+fn entry_text(entry: Ref<'static>) -> String {
+    use lean_rt::obj::ObjKind;
+    use std::fmt::Write;
+    fn go(o: Ref<'static>, depth: usize, out: &mut String) {
+        if out.len() > 2000 || depth == 0 { return out.push('…'); }
+        if o.is_scalar() { return write!(out, "{}", o.unbox()).expect("a string"); }
+        if let Ok(name) = o.downcast::<lean_rt::views::Name>() { return out.push_str(&lean_rt::name::to_string(name)); }
+        match o.object_kind() {
+            ObjKind::Ctor(tag) => {
+                write!(out, "({tag}").expect("a string");
+                for field in o.ctor_fields().unwrap_or_default() { out.push(' '); go(*field, depth - 1, out); }
+                out.push(')');
+            }
+            ObjKind::Array => {
+                out.push('[');
+                for (i, e) in elements(o).enumerate() { if i > 0 { out.push(' '); } go(e, depth - 1, out); }
+                out.push(']');
+            }
+            ObjKind::String => write!(out, "{:?}", o.str()).expect("a string"),
+            other => write!(out, "<{other:?}>").expect("a string"),
+        }
+    }
+    let mut out = String::new();
+    go(entry, 24, &mut out);
+    out
+}
+
 /// What importers without `import all` see otherwise in the build `new` than in `old`, for finding out why the public digests of two
-/// builds of one source differ ([`super::interface::SelfDigests`]): each constant with the part of it, the kinds of records and the tables.
+/// builds of one source differ ([`super::interface::SelfDigests`]): each constant with the part of it, the kinds of records, and the tables
+/// with their first entries that differ.
 /// Orders that the digests leave out are no difference.
 fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
     let mut st = Store::empty();
@@ -494,12 +523,15 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
     let (had, has) = (of_kind(&old.records), of_kind(&new.records));
     let records: Vec<&String> = had.keys().chain(has.keys()).collect::<BTreeSet<_>>().into_iter().filter(|k| had.get(*k) != has.get(*k)).collect();
     let mut equal = FxHashSet::default();
-    let mut tables = BTreeSet::new();
+    let mut tables = std::collections::BTreeMap::new();
     for (old, new) in old.entries.iter().zip(&new.entries).skip(1) {
         for ext in old.iter().chain(new).map(|(ext, _)| ext) {
             // The digests have the kinds of the constants in its place (`interface::PRIVATE_CONST_KINDS_EXT`).
             if ext.ends_with("Lean.privateConstKindsExt") { continue; }
-            if !table(old, ext).zip(table(new, ext)).is_some_and(|(a, b)| a.same_plain_data(b, &mut equal)) { tables.insert(ext.clone()); }
+            let entries = [old, new].map(|tables| table(tables, ext).into_iter().flat_map(elements).collect::<Vec<_>>());
+            let [old, new] = &entries;
+            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal)).unwrap_or(old.len().min(new.len()));
+            if k < old.len().max(new.len()) { tables.insert(ext.clone(), entries.map(|e| e.get(k).map(|e| entry_text(*e)))); }
         }
     }
     Ok(serde_json::json!({"constants": constants, "records": records, "tables": tables}))
