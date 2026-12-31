@@ -3137,7 +3137,8 @@ pub(super) mod tests {
         bytes[at as usize + 40_000] ^= 1;
         hostile.extend(&bytes);
         std::fs::write(&file, &hostile).unwrap();
-        let singles = super::super::singles::Singles { id: sha256(&file).unwrap(), dictionary, ..singles };
+        let mut singles = singles;
+        (singles.id, singles.dictionary) = (sha256(&file).unwrap(), dictionary);
         std::fs::rename(&file, out.join(singles_path(&singles.id))).unwrap();
         let index = hashes.iter().enumerate().map(|(i, h)| (crate::artifact::hex(&entry_key(i)), entry(h))).collect();
         write_manifest(&key, &Manifest { packs: vec![packed.id.clone()], index, derived: vec![], singles: Some(singles) }, &out).unwrap();
