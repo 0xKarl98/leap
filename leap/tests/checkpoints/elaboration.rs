@@ -231,6 +231,19 @@ fn private_in_public_lean_add_decl() {
     check_project(&[("CompPoly", include_str!("../fixtures/private_in_public_simps.lean"))]);
 }
 
+/// `resolvePrivateName` answers also for a name that no private name in the table begins like: reserved names, constants that
+/// Lean code holds, another module's header.
+#[test]
+fn private_names_without_a_declaration_resolve() {
+    check_project(&[("Aeneas", include_str!("../fixtures/private_names_without_a_declaration.lean"))]);
+}
+
+/// A private name that the proof of a theorem declares resolves right after the theorem, for Lean code and in a term.
+#[test]
+fn private_names_of_a_pending_proof_resolve() {
+    check_project(&[("Aeneas", include_str!("../fixtures/private_names_of_a_pending_proof.lean"))]);
+}
+
 /// A term postpones when its expected type's reducible weak head normal form is a metavariable application.
 #[test]
 fn postpone_at_reducible_mvar_head() {
@@ -2947,17 +2960,4 @@ fn section_variables_are_elaborated_in_the_visibility_of_the_command() {
     let public_section = ["true", "true", "false", "false", "true"];
     let expected = ["true", "true", "false", "false", "true", "true", "false", "false", "false", "false", "true", "false", "false", "false", "false"];
     assert_eq!(said, [&expected[..], &public_section[..]].concat(), "{messages}");
-}
-
-/// `resolvePrivateName` answers also for a name that no private name in the table begins like: reserved names, constants that
-/// Lean code holds, another module's header.
-#[test]
-fn private_names_without_a_declaration_resolve() {
-    check_project(&[("Aeneas", include_str!("../fixtures/private_names_without_a_declaration.lean"))]);
-}
-
-/// A private name that the proof of a theorem declares resolves right after the theorem, for Lean code and in a term.
-#[test]
-fn private_names_of_a_pending_proof_resolve() {
-    check_project(&[("Aeneas", include_str!("../fixtures/private_names_of_a_pending_proof.lean"))]);
 }
