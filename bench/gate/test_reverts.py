@@ -98,7 +98,7 @@ class RevertsTests(unittest.TestCase):
     def test_change_notes_that_a_release_moved_to_the_changelog_are_no_revert(self):
         self.write("CHANGELOG.md", "## Unreleased\n\n## 0.1\n\n- Old.\n")
         self.commit("changelog")
-        self.write("changelog.d/a.md", "- **Faster.**\n  Much.\n- Second.\n")
+        self.write("changelog.d/a.md", "\n- **Faster.**\n  Much.\n- Second.\n")
         self.write("changelog.d/b.md", "- Lost.\n")
         self.write("changelog.d/c.md", "- Third.\n  - Except here.\n")
         main_rev = self.commit("notes")

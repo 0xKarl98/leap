@@ -57,7 +57,7 @@ def released(main_rev, cand, path):
         return False
     def entries(rev, name):
         parts = re.split(r'\n(?=\S)', git('show', f'{rev}:{name}'))
-        return {re.sub(r'^- \*\*[^*]+ only\*\*: ', '- ', '\n'.join(l.rstrip() for l in part.splitlines() if l.strip())) for part in parts}
+        return {re.sub(r'^- \*\*[^*]+ only\*\*: ', '- ', '\n'.join(l.rstrip() for l in part.splitlines() if l.strip())) for part in parts if part.strip()}
     return entries(main_rev, path) <= entries(cand, 'CHANGELOG.md')
 
 
