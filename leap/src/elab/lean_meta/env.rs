@@ -18568,9 +18568,6 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
         None
     };
     let result = (|| -> R<Obj> {
-        if rt.elab().isolated_realization && rt.elab().in_file {
-            rt.elab().stage_isolated_outer_pending();
-        }
         super::proof_worker::Owners::submit_prefix(rt)?;
         let added: crate::meta::R<Vec<Name>> = match if d.is_scalar() { 4 } else { d.obj_tag() } {
             0..=3 | 5 => {
@@ -18686,7 +18683,8 @@ fn add_decl_here<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, d: Ref<'_>, check: bo
 }
 
 fn add_inductive_decl<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, nested_frontend: bool) -> R<Obj<lean_rt::view::IoResult<Any>>> {
-    if !(rt.host.command && rt.host.realizing.is_empty() || nested_frontend) {
+    let in_forwarded_decl = rt.host.forward_depth > 0 && !rt.host.command;
+    if !(rt.host.command && rt.host.realizing.is_empty() || (nested_frontend && !in_forwarded_decl)) {
         return super::boundary::meta_error(rt, "addDecl from Lean code: an inductive type outside a command elaborator");
     }
     let env = call.state.get_owned().borrow().env().to_owned();
@@ -19196,10 +19194,11 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         let msg = format!("attribute {attr}: Lean's code adds {}, which must be the native elaborator's", names.join(", "));
         return super::boundary::meta_error(rt, &msg);
     }
-    let isolated_direct = rt.elab().isolated_realization && rt.elab().in_file && rt.host.realizing.is_empty();
+    let in_forwarded_decl = rt.host.forward_depth > 0 && !rt.host.command;
+    let isolated_direct = rt.elab().isolated_realization && rt.elab().in_file && rt.host.realizing.is_empty() && !in_forwarded_decl;
     // Command elaboration publishes constants in its environment. A nested frontend publishes and checks them
     // before saving its environment, so later commands can use them in kernel queries and inductive declarations.
-    if rt.host.command && rt.host.realizing.is_empty() || nested_frontend || isolated_direct {
+    if rt.host.command && rt.host.realizing.is_empty() || (nested_frontend && !in_forwarded_decl) || isolated_direct {
         let consts0 = rt.elab().effects.consts.len();
         let async_check = async_check && !nested_frontend;
         let state = call.state;
@@ -20001,8 +20000,9 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         if rt.elab().isolated_flushed_consts > rt.elab().effects.consts.len() {
             rt.elab().isolated_flushed_consts = rt.elab().effects.consts.len();
         }
+        let mut aborted_aux: Vec<Name> = Vec::new();
         if rt.elab().aux_decls.len() > start.aux_decls {
-            let aborted_aux: Vec<Name> = rt.elab().drain_aux_decls(start.aux_decls).into_iter().map(|d| d.name).collect();
+            aborted_aux = rt.elab().drain_aux_decls(start.aux_decls).into_iter().map(|d| d.name).collect();
             if !aborted_aux.is_empty() {
                 rt.elab().m.retract_pending_decide(&aborted_aux);
             }
@@ -20011,9 +20011,16 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
             rt.elab().m.truncate_aux(start.m_aux);
         }
         rt.elab().undo_aux_registrations_since(start.aux_registrations);
+        let mut aborted_realizations = aborted_consts.clone();
+        aborted_realizations.extend(aborted_aux.iter().copied());
+        if !aborted_realizations.is_empty() {
+            rt.elab().forget_realizations(&aborted_realizations);
+        }
         if !aborted_consts.is_empty() {
-            let _ = rt.elab().m.retract_declarations(&aborted_consts);
-            let _ = rt.elab().m.forget_consts(&aborted_consts);
+            rt.elab().m.retract_declarations(&aborted_consts)
+                .map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+            rt.elab().m.forget_consts(&aborted_consts)
+                .map_err(lean_rt::interp::Trap)?;
         }
     }
     result
@@ -20033,7 +20040,6 @@ pub(super) fn flush_isolated_kernel_refusals<C: Core>(
     if !has_aux && !has_consts {
         return Ok(());
     }
-    rt.elab().stage_isolated_outer_pending();
     let saved = super::messages::enter(rt, super::messages::Caller::Core(core_state.to_owned()));
     let res = (|| -> R<()> {
         if !rt.elab().aux_decls.is_empty() {
@@ -20074,7 +20080,6 @@ pub(super) fn flush_isolated_pending<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
     if !has_aux && !has_consts && !has_pending {
         return Ok(());
     }
-    rt.elab().stage_isolated_outer_pending();
     if has_aux {
         let queued = rt.elab().new_entries.len();
         if let Err(e) = rt.elab().commit_aux_since(0) {
@@ -20093,7 +20098,12 @@ pub(super) fn flush_isolated_pending<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
             let active = rt.elab().filter_realized_kernel_refusals(refusals);
             if !active.is_empty() {
                 let mut consts = std::mem::take(&mut rt.elab().effects.consts);
-                rt.elab().apply_refusal_fallbacks(&active, &mut consts);
+                if !rt.host.realizing.is_empty() {
+                    let refused_names: Vec<Name> = active.iter().map(|r| r.name(rt.elab().m.st())).collect();
+                    rt.elab().omit_realized_kernel_group(&refused_names, &mut consts);
+                } else {
+                    rt.elab().apply_refusal_fallbacks(&active, &mut consts);
+                }
                 rt.elab().effects.consts = consts;
                 for r in &active {
                     let name = r.name(rt.elab().m.st());

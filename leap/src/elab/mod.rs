@@ -674,12 +674,6 @@ pub struct Elab<C: Core> {
     /// Whether this elaborator belongs to a temporary scope (`isolated_scope` or `run_in_command_scope`)
     /// that exits without an enclosing command's kernel-refusal sweep.
     pub(in crate::elab) isolated_realization: bool,
-    /// Unsubmitted declarations from the enclosing elaborator that are visible in this isolated scope,
-    /// staged onto `m.kernel_pending` lazily only if this scope actually checks a declaration.
-    pub(in crate::elab) isolated_outer_pending: Vec<Name>,
-    /// Subset of `isolated_outer_pending` staged onto `m.kernel_pending` during this isolated scope;
-    /// entries no longer pending in `m.kernel_pending` on exit are removed from the enclosing scope.
-    pub(in crate::elab) isolated_staged_outer: Vec<Name>,
     /// Prefix of `effects.consts` already kernel-checked and refusal-flushed in this isolated scope.
     pub(in crate::elab) isolated_flushed_consts: usize,
     /// The short name of the declaration being elaborated (Lean's `shortDeclName`), for recursive calls.
@@ -1191,8 +1185,6 @@ impl<C: Core> Elab<C> {
             new_entries: Default::default(),
             in_file: false,
             isolated_realization: false,
-            isolated_outer_pending: Vec::new(),
-            isolated_staged_outer: Vec::new(),
             isolated_flushed_consts: 0,
             decl_short: Name::ANON,
             aux_rec_decls: Default::default(),
@@ -3748,29 +3740,6 @@ impl<C: Core> Elab<C> {
             self.realized_kernel_group_of.insert(c, gid);
         }
         self.realized_kernel_groups.push(RealizedKernelGroup { consts, checked: None, reported: false });
-    }
-
-    /// Prepend any unsubmitted declarations inherited from the enclosing elaborator onto this
-    /// `isolated_scope`'s `kernel_pending` list before checking or submitting declarations.
-    pub(in crate::elab) fn stage_isolated_outer_pending(&mut self) {
-        if self.isolated_outer_pending.is_empty() {
-            return;
-        }
-        let outer = std::mem::take(&mut self.isolated_outer_pending);
-        let m = self.m.engine();
-        let mut next = Vec::with_capacity(outer.len() + m.kernel_pending.len());
-        for &n in &outer {
-            if !next.contains(&n) {
-                next.push(n);
-            }
-        }
-        for &n in m.kernel_pending.iter() {
-            if !next.contains(&n) {
-                next.push(n);
-            }
-        }
-        *m.kernel_pending = next;
-        self.isolated_staged_outer.extend(outer);
     }
 }
 

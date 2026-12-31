@@ -2769,4 +2769,233 @@ run_cmd liftTermElabM do
     let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
     assert_eq!(row["status"], "built", "proc_inc bad\n{messages}\n{log}");
     assert!(messages.contains("neonC_bad: rel=none/err dir=axiom/ok kernelErrs=2"), "proc_inc bad\n{messages}");
+
+    // Fable point 1: inside `run_in_command_scope`, a tactic calling `addDecl` during a native
+    // declaration (`first | (aux; tac_adding_decl; fail) | (aux; exact trivial)`) must queue into
+    // `aux_decls` rather than publishing early, so backtracking truncates cleanly without name
+    // collisions on retry.
+    let tactic_backtrack_in_session = r#"import Lean
+open Lean Meta Elab
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+structure EnvBox where
+  env : Environment
+deriving TypeName
+
+elab "addAuxThenFail" : tactic => do
+  let some parent ← Term.getDeclName? | throwError "no decl"
+  let n := parent ++ `tacAux
+  liftM (m := CoreM) <| addDecl (.thmDecl {
+    name := n
+    levelParams := []
+    type := mkConst ``True
+    value := mkConst ``True.intro
+  })
+  throwError "intentional tactic fail"
+
+def h : Nat := 0
+
+def extractFrozen (env : Environment) (decl : Name) (tag : Nat) : IO Environment := do
+  let dyn ← env.realizeValue decl ({ tag } : IsoKey) fun rEnv _ =>
+    return .mk ({ env := rEnv } : EnvBox)
+  let some box := dyn.get? EnvBox | throw (IO.userError "bad dyn")
+  return box.env
+
+def runFable1 : MetaM Unit := do
+  let env ← (← getEnv).enableRealizationsForConst (← getOptions) ``h
+  let froz ← extractFrozen env ``h 1
+  let src := "
+theorem tRetry : True := by
+  have h1 : 1 + 1 = 2 := by decide
+  first
+  | (have h2 : 2 + 2 = 4 := by decide
+     addAuxThenFail)
+  | (have h2 : 2 + 2 = 4 := by decide
+     exact trivial)
+"
+  let ictx := Parser.mkInputContext src "Retry.lean"
+  let r ← Elab.IO.processCommandsIncrementally ictx {} (Elab.Command.mkState froz {} {}) none
+  let mut hasErr := false
+  for m in r.commandState.messages.toList do
+    if m.severity == .error then
+      IO.println s!"ERR: {← m.toString}"
+      hasErr := true
+  let ok := match Kernel.check r.commandState.env {} (mkConst `tRetry) with | .ok _ => "ok" | .error _ => "err"
+  IO.println s!"fable1: ok={ok} err={hasErr}"
+
+#eval runFable1
+"#;
+    let project = fixture_header_references(&[("Aeneas", tactic_backtrack_in_session)]);
+    let out = project.0.join("out");
+    let log = run_build_header_references(&project, &out, "Aeneas", &[]);
+    let row = rows(&out).remove(0);
+    let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
+    assert_eq!(row["status"], "built", "fable1 tactic backtrack\n{messages}\n{log}");
+    assert!(messages.contains("fable1: ok=ok err=false"), "fable1 tactic backtrack\n{messages}");
+
+    // Fable point 2: freezing an environment inside an active `realizeConst` body and escaping it
+    // via an `IO.Ref` before aborting must flush and omit the ill-typed declaration before
+    // `freeze_context` snapshots it and must still fail the build.
+    let freeze_in_realize_const_body = r#"import Lean
+open Lean Meta
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+structure EnvBox where
+  env : Environment
+deriving TypeName
+
+def h : Nat := 0
+
+def ciKind (o : Option ConstantInfo) : String :=
+  match o with
+  | none => "none"
+  | some (.thmInfo _) => "thm"
+  | some (.axiomInfo _) => "axiom"
+  | some _ => "other"
+
+def extractFrozen (env : Environment) (decl : Name) (tag : Nat) : IO Environment := do
+  let dyn ← env.realizeValue decl ({ tag } : IsoKey) fun rEnv _ =>
+    return .mk ({ env := rEnv } : EnvBox)
+  let some box := dyn.get? EnvBox | throw (IO.userError "bad dyn")
+  return box.env
+
+def runFable2 : MetaM Unit := do
+  let escapedEnvRef ← IO.mkRef (none : Option Environment)
+  setEnv (← (← getEnv).enableRealizationsForConst (← getOptions) ``h)
+  let _ : IsoKey ← Meta.realizeValue ``h ({ tag := 1 } : IsoKey) do
+    try
+      Meta.realizeConst ``h `h.escapeInBody do
+        addDecl (.thmDecl {
+          name := `h.escapeInBody
+          levelParams := []
+          type := mkConst ``False
+          value := mkConst ``True.intro
+        })
+        let froz ← (← getEnv).enableRealizationsForConst (← getOptions) `h.escapeInBody
+        escapedEnvRef.set (some froz)
+        throwError "abort after escape"
+    catch _ => pure ()
+    return ⟨0⟩
+  let some escaped ← escapedEnvRef.get | throwError "missing escaped env"
+  let froz ← extractFrozen escaped `h.escapeInBody 10
+  let kc := match Kernel.check froz {} (mkConst `h.escapeInBody) with | .ok _ => "ok" | .error _ => "err"
+  IO.println s!"fable2: checked={ciKind (froz.checked.get.find? `h.escapeInBody)}/{kc}"
+
+#eval runFable2
+"#;
+    let project = fixture_header_references(&[("Aeneas", freeze_in_realize_const_body)]);
+    let out = project.0.join("out");
+    let log = run_build_header_references(&project, &out, "Aeneas", &[]);
+    let row = rows(&out).remove(0);
+    let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
+    assert_eq!(row["status"], "failed", "fable2 freeze in realizeConst\n{messages}\n{log}");
+    assert!(messages.contains("fable2: checked=none/err"), "fable2 freeze in realizeConst\n{messages}");
+
+    // Neon point 1: unsubmitted outer `def`s in `kernel_pending` must be staged lazily on every
+    // kernel entry point inside `isolated_scope` and `run_in_command_scope` (`Kernel.check`,
+    // `checked.get.find?`, sync `addDecl`, `by decide`, and `IO.processCommandsIncrementally`).
+    // Use five distinct pending outer defs so each path independently hits an unsubmitted entry.
+    let outer_pending_kernel_paths = r#"import Lean
+open Lean Meta Elab Command
+
+structure IsoKey where
+  tag : Nat
+deriving BEq, Hashable, TypeName
+
+structure EnvBox where
+  env : Environment
+deriving TypeName
+
+structure StrBox where
+  s : String
+deriving TypeName
+
+def ciKind (o : Option ConstantInfo) : String :=
+  match o with
+  | none => "none"
+  | some (.defnInfo _) => "defn"
+  | some (.thmInfo _) => "thm"
+  | some (.axiomInfo _) => "axiom"
+  | some _ => "other"
+
+def extractFrozen (env : Environment) (decl : Name) (tag : Nat) : IO Environment := do
+  let dyn ← env.realizeValue decl ({ tag } : IsoKey) fun rEnv _ =>
+    return .mk ({ env := rEnv } : EnvBox)
+  let some box := dyn.get? EnvBox | throw (IO.userError "bad dyn")
+  return box.env
+
+def addOuterPending (n : Name) (v : Nat) : MetaM Unit := do
+  addDecl (.defnDecl {
+    name := n
+    levelParams := []
+    type := mkConst ``Nat
+    value := mkNatLit v
+    hints := .abbrev
+    safety := .safe
+  })
+  setEnv (← (← getEnv).enableRealizationsForConst (← getOptions) n)
+
+run_cmd liftTermElabM do
+  addOuterPending `outerPending1 7
+  let s1 : StrBox ← Meta.realizeValue `outerPending1 ({ tag := 1 } : IsoKey) do
+    let e ← getEnv
+    let kc := match Kernel.check e {} (mkConst `outerPending1) with | .ok _ => "ok" | .error _ => "err"
+    return ⟨s!"kc={kc}"⟩
+
+  addOuterPending `outerPending2 7
+  let s2 : StrBox ← Meta.realizeValue `outerPending2 ({ tag := 2 } : IsoKey) do
+    let e ← getEnv
+    return ⟨s!"chk={ciKind (e.checked.get.find? `outerPending2)}"⟩
+
+  addOuterPending `outerPending3 7
+  let s3 : StrBox ← Meta.realizeValue `outerPending3 ({ tag := 3 } : IsoKey) do
+    withOptions (Elab.async.set · false) do
+      let eqTy ← mkEq (mkConst `outerPending3) (mkNatLit 7)
+      addDecl (.thmDecl {
+        name := `outerPending3.useSync
+        levelParams := []
+        type := eqTy
+        value := ← mkEqRefl (mkNatLit 7)
+      })
+    return ⟨"sync=ok"⟩
+
+  addOuterPending `outerPending4 7
+  let s4 : StrBox ← Meta.realizeValue `outerPending4 ({ tag := 4 } : IsoKey) do
+    let eqTy ← mkEq (mkConst `outerPending4) (mkNatLit 7)
+    let stx ← `(by decide)
+    let _ ← (do
+      let p ← Term.elabTerm stx (some eqTy)
+      Term.synthesizeSyntheticMVarsNoPostponing
+      instantiateMVars p).run'
+    return ⟨"decide=ok"⟩
+
+  addOuterPending `outerPending5 7
+  let froz ← extractFrozen (← getEnv) `outerPending5 5
+  let src := "theorem useOuterProc : outerPending5 = 7 := rfl\n"
+  let ictx := Parser.mkInputContext src "OuterProc.lean"
+  let r ← Elab.IO.processCommandsIncrementally ictx {} (Elab.Command.mkState froz {} {}) none
+  let mut procErr := false
+  for m in r.commandState.messages.toList do
+    if m.severity == .error then
+      IO.println s!"PROC_ERR: {← m.toString}"
+      procErr := true
+  let kcProc := match Kernel.check r.commandState.env {} (mkConst `useOuterProc) with | .ok _ => "ok" | .error _ => "err"
+  IO.println s!"outer_pending: {s1.s} {s2.s} {s3.s} {s4.s} proc={kcProc}/err={procErr}"
+"#;
+    let project = fixture_header_references(&[("Aeneas", outer_pending_kernel_paths)]);
+    let out = project.0.join("out");
+    let log = run_build_header_references(&project, &out, "Aeneas", &[]);
+    let row = rows(&out).remove(0);
+    let messages = std::fs::read_to_string(out.join("Aeneas.messages")).unwrap_or_default();
+    assert_eq!(row["status"], "built", "outer_pending kernel paths\n{messages}\n{log}");
+    assert!(
+        messages.contains("outer_pending: kc=ok chk=defn sync=ok decide=ok proc=ok/err=false"),
+        "outer_pending kernel paths\n{messages}"
+    );
 }

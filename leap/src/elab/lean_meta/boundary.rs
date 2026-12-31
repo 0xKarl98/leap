@@ -3360,6 +3360,9 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, _syntax: Ref<'_, lean::Syntax>,
                         }
                     }
                     el.report_command_kernel_refusals(consts0)?;
+                    if el.isolated_realization {
+                        el.isolated_flushed_consts = el.effects.consts.len();
+                    }
                     Ok(None)
                 })
             })

@@ -682,7 +682,7 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// A context of the current branch for environment `env` (an `Environment` or a `Kernel.Environment`, borrowed), at
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<Rc<Context>> {
-    if !imported && rt.host.realizing.is_empty() {
+    if !imported {
         super::flush_isolated_pending(rt)?;
     }
     ensure_import_layers(rt);
@@ -1023,19 +1023,52 @@ pub(super) fn capture_enclosing_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<supe
     })
 }
 
-/// Unsubmitted kernel declarations from the enclosing elaborator whose exact installation is
-/// visible in `core`, so an isolated scope stages them lazily only if it checks a declaration.
-fn visible_outer_pending<C: Core>(rt: &mut Rt<H<C>>, core: &C, in_file: bool) -> Vec<Name> {
+/// Capture unsubmitted kernel declarations and their exact environment indices from the enclosing
+/// elaborator BEFORE `fork_realization` swaps `env` out of the outer engine.
+fn capture_outer_pending<C: Core>(rt: &mut Rt<H<C>>, in_file: bool) -> Vec<(Name, usize)> {
     if !in_file {
         return Vec::new();
     }
     let engine = rt.elab().m.engine();
-    if engine.kernel_pending.is_empty() {
+    if engine.isolated_outer_pending.is_empty() && engine.kernel_pending.is_empty() {
         return Vec::new();
     }
-    engine.kernel_pending.iter().copied()
-        .filter(|&n| core.env().index_of(n).is_some_and(|i| engine.env.index_of(n) == Some(i)))
+    let mut out = Vec::new();
+    for &n in engine.isolated_outer_pending.iter().chain(engine.kernel_pending.iter()) {
+        if let Some(i) = engine.env.index_of(n)
+            && !out.iter().any(|&(m, _)| m == n)
+        {
+            out.push((n, i));
+        }
+    }
+    out
+}
+
+/// Filter `captured` (`capture_outer_pending`) to entries whose exact installation is visible in `core`.
+fn filter_visible_outer_pending<C: Core>(core: &C, captured: Vec<(Name, usize)>) -> Vec<Name> {
+    captured.into_iter()
+        .filter_map(|(n, i)| (core.env().index_of(n) == Some(i)).then_some(n))
         .collect()
+}
+
+/// Remove outer pending declarations that an isolated scope actually submitted to the kernel from
+/// the enclosing scope's pending lists (forwarding any that belonged to an outer isolated scope).
+fn propagate_submitted_outer_pending<C: Core>(outer: &mut crate::meta::Meta, inner: &mut C) {
+    let submitted = std::mem::take(&mut inner.engine().isolated_submitted_outer);
+    if submitted.is_empty() {
+        return;
+    }
+    outer.kernel_pending.retain(|n| !submitted.contains(n));
+    if !outer.isolated_outer_pending.is_empty() {
+        for &n in &submitted {
+            if let Some(pos) = outer.isolated_outer_pending.iter().position(|&x| x == n) {
+                outer.isolated_outer_pending.remove(pos);
+                if !outer.isolated_submitted_outer.contains(&n) {
+                    outer.isolated_submitted_outer.push(n);
+                }
+            }
+        }
+    }
 }
 
 #[cold]
@@ -1044,6 +1077,8 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
     let enclosing = capture_enclosing_scope(rt);
     let suspended = suspend_live_scope(rt);
     let ctx = rt.host.exts.realizations.context(id);
+    let in_file = rt.elab().in_file;
+    let captured_pending = capture_outer_pending(rt, in_file);
     let (core, enabled, barriers, initial_view, initial_records) = {
         let body = ctx.body();
         let core = rt.elab().m.fork_realization(&body.native);
@@ -1051,15 +1086,14 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), initial_view, body.records.clone())
     };
     // The fork shares the caller's term store and so its name table.
-    let in_file = rt.elab().in_file;
-    let outer_pending = visible_outer_pending(rt, &core, in_file);
+    let outer_pending = filter_visible_outer_pending(&core, captured_pending);
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = ctx.module;
     elab.module_file = ctx.module_file;
     elab.in_file = in_file;
     elab.isolated_realization = true;
-    elab.isolated_outer_pending = outer_pending;
+    elab.m.engine().isolated_outer_pending = outer_pending;
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1096,6 +1130,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         let reducibility = std::mem::take(&mut rt.host.reducibility);
         let grind = std::mem::take(&mut rt.host.grind_simprocs);
         let command = std::mem::replace(&mut rt.host.command, false);
+        let forward_depth = std::mem::replace(&mut rt.host.forward_depth, 0);
         let lean_frames = std::mem::replace(&mut rt.host.lean_frames, 0);
         let core_state = rt.host.replace_core_state(None);
         let realizing = std::mem::take(&mut rt.host.realizing);
@@ -1117,6 +1152,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         rt.host.realizing = realizing;
         rt.host.replace_core_state(core_state);
         rt.host.lean_frames = lean_frames;
+        rt.host.forward_depth = forward_depth;
         rt.host.command = command;
         rt.host.grind_simprocs = grind;
         rt.host.reducibility = reducibility;
@@ -1155,11 +1191,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         }
         result
     });
-    if !elab.isolated_staged_outer.is_empty() {
-        let still_pending = &elab.m.engine().kernel_pending;
-        let staged = &elab.isolated_staged_outer;
-        rt.elab().m.engine().kernel_pending.retain(|n| !staged.contains(n) || still_pending.contains(n));
-    }
+    propagate_submitted_outer_pending(rt.elab().m.engine(), &mut elab.m);
     rt.elab().messages.suppressed_kernel_refusals.append(elab.messages.suppressed_kernel_refusals);
     rt.elab().messages.pending_kernel_markers.extend(elab.messages.pending_kernel_markers);
     rt.elab().m.restore_realization(elab.m);
@@ -1401,6 +1433,8 @@ pub(super) fn run_in_command_scope<C: Core>(
         _slot,
     });
     let run_id = run_ctx._slot.id;
+    let in_file = rt.elab().in_file;
+    let captured_pending = capture_outer_pending(rt, in_file);
     let (core, enabled, barriers, initial_view, initial_records, retagged_env) = {
         let body = src_ctx.body();
         let retagged = retag_environment(rt, env, src_id, run_id, &body.view.added_at)?;
@@ -1408,15 +1442,14 @@ pub(super) fn run_in_command_scope<C: Core>(
         (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), body.view.clone(), body.records.clone(), retagged)
     };
     let command_state = replace_field(command_state.borrow(), 0, retagged_env);
-    let in_file = rt.elab().in_file;
-    let outer_pending = visible_outer_pending(rt, &core, in_file);
+    let outer_pending = filter_visible_outer_pending(&core, captured_pending);
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = src_ctx.module;
     elab.module_file = src_ctx.module_file;
     elab.in_file = in_file;
     elab.isolated_realization = in_file;
-    elab.isolated_outer_pending = outer_pending;
+    elab.m.engine().isolated_outer_pending = outer_pending;
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1451,6 +1484,7 @@ pub(super) fn run_in_command_scope<C: Core>(
         let reducibility = std::mem::take(&mut rt.host.reducibility);
         let grind = std::mem::take(&mut rt.host.grind_simprocs);
         let command = std::mem::replace(&mut rt.host.command, false);
+        let forward_depth = std::mem::replace(&mut rt.host.forward_depth, 0);
         let lean_frames = std::mem::replace(&mut rt.host.lean_frames, 0);
         let core_state = rt.host.replace_core_state(None);
         let realizing = std::mem::take(&mut rt.host.realizing);
@@ -1486,6 +1520,7 @@ pub(super) fn run_in_command_scope<C: Core>(
         rt.host.realizing = realizing;
         rt.host.replace_core_state(core_state);
         rt.host.lean_frames = lean_frames;
+        rt.host.forward_depth = forward_depth;
         rt.host.command = command;
         rt.host.grind_simprocs = grind;
         rt.host.reducibility = reducibility;
@@ -1513,11 +1548,7 @@ pub(super) fn run_in_command_scope<C: Core>(
         }
         result
     });
-    if !elab.isolated_staged_outer.is_empty() {
-        let still_pending = &elab.m.engine().kernel_pending;
-        let staged = &elab.isolated_staged_outer;
-        rt.elab().m.engine().kernel_pending.retain(|n| !staged.contains(n) || still_pending.contains(n));
-    }
+    propagate_submitted_outer_pending(rt.elab().m.engine(), &mut elab.m);
     rt.elab().messages.suppressed_kernel_refusals.append(elab.messages.suppressed_kernel_refusals);
     rt.elab().messages.pending_kernel_markers.extend(elab.messages.pending_kernel_markers);
     rt.elab().m.restore_realization(elab.m);
