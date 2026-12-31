@@ -67,7 +67,7 @@ impl<C: Core> Elab<C> {
             let out = out.map_err(trap)?;
             let mut ran = frame::finish(rt, &env0, out, epoch0).map_err(trap)?;
             let levels = frame::decode_levels(rt, ran.out.borrow().level_names());
-            rt.elab().level_names = levels;
+            rt.elab().level_names.continue_with(levels);
             register_pending(rt, ran.out.borrow().pending()).map_err(trap)?;
             match ran.check() {
                 Ok(()) => decode(rt, ran.value()).map_err(trap),

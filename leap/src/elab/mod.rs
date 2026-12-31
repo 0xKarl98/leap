@@ -65,6 +65,7 @@ pub mod let_rec;
 pub mod local_entries;
 mod module_list;
 mod level_errors;
+mod level_names;
 pub mod mutual_def;
 mod mvar_errors;
 pub mod notation;
@@ -725,12 +726,7 @@ pub struct Elab<C: Core> {
     pub synth: Synth,
     pub synth_refs: SynthRefs,
     pub stuck_tc_mvars: StuckTCMVars,
-    /// Universe names usable in the declaration, in order.
-    /// Universe names of the declaration, oldest first (Lean keeps them newest first).
-    pub level_names: Vec<Name>,
-    /// Lean's `scopeLevelNames` of the declaration: its universe names before its own `.{…}`, the scope's and those
-    /// its section variables bound.
-    pub scope_level_names: Vec<Name>,
+    pub level_names: level_names::LevelNames,
     pub next_param_idx: u32,
     mvar_errors: mvar_errors::MVarErrors,
     pub may_postpone: bool,
@@ -1207,8 +1203,7 @@ impl<C: Core> Elab<C> {
             synth: Synth::default(),
             synth_refs: SynthRefs::default(),
             stuck_tc_mvars: StuckTCMVars::default(),
-            level_names: Vec::new(),
-            scope_level_names: Vec::new(),
+            level_names: Default::default(),
             next_param_idx: 1,
             mvar_errors: Default::default(),
             may_postpone: true,
@@ -1697,7 +1692,7 @@ impl<C: Core> Elab<C> {
         self.synth.clear();
         self.synth_refs.clear();
         self.stuck_tc_mvars.clear();
-        self.level_names.clear();
+        self.level_names.rewind(0);
         self.next_param_idx = 1;
         self.mvar_errors = Default::default();
         self.may_postpone = true;
@@ -2832,7 +2827,7 @@ impl<C: Core> Elab<C> {
             reader: self.term_reader.clone(),
             options: *self.m.opts(),
             decl_name: self.decl_name,
-            level_names: self.level_names.clone(),
+            level_names: self.level_names.to_vec(),
             check_deprecated: self.check_deprecated,
         }
     }
@@ -2845,17 +2840,15 @@ impl<C: Core> Elab<C> {
         let opens = std::mem::replace(&mut self.command.scope.opens, context.opens.clone());
         let scope_options = std::mem::replace(&mut self.command.scope.options, context.scope_options.clone());
         let options = std::mem::replace(self.m.opts_mut(), context.options);
-        let levels = std::mem::replace(&mut self.level_names, context.level_names.clone());
         let decl = std::mem::replace(&mut self.decl_name, context.decl_name);
         let recover = std::mem::replace(&mut self.err_to_sorry, context.err_to_sorry);
         let reader = std::mem::replace(&mut self.term_reader, context.reader.clone());
         let check = std::mem::replace(&mut self.check_deprecated, context.check_deprecated);
-        let r = context.inherited_options.with(|| f(self));
+        let r = context.inherited_options.with(|| self.with_level_names(&context.level_names, f));
         self.check_deprecated = check;
         self.term_reader = reader;
         self.err_to_sorry = recover;
         self.decl_name = decl;
-        self.level_names = levels;
         *self.m.opts_mut() = options;
         self.command.scope.options = scope_options;
         self.command.scope.opens = opens;
@@ -3406,7 +3399,7 @@ impl<C: Core> Elab<C> {
                     // `mkIdent paramName`: the name as an identifier, its macro scopes sanitized.
                     return self.throw_msg(crate::md!["unknown universe level `", MsgData::Syntax(Syntax::ident(n)), "`"]);
                 }
-                self.level_names.push(n);
+                self.level_names.declare(n);
             }
             return Ok(self.m.st().lv.param(n));
         }
@@ -3422,7 +3415,7 @@ impl<C: Core> Elab<C> {
         loop {
             let n = self.m.st().names.of(&format!("u_{i}"));
             if !self.level_names.contains(&n) {
-                self.level_names.push(n);
+                self.level_names.declare(n);
                 return self.m.st().lv.param(n);
             }
             i += 1;
@@ -3438,7 +3431,7 @@ impl<C: Core> Elab<C> {
         let mut taken: Vec<Name> = Vec::new();
         let mut cache = rustc_hash::FxHashMap::default();
         let r = self.l2p_main(e, &mut taken, &mut cache);
-        self.level_names.extend(taken);
+        taken.into_iter().for_each(|n| self.level_names.declare(n));
         self.m.instantiate_mvars(r)
     }
 
@@ -3446,9 +3439,7 @@ impl<C: Core> Elab<C> {
     /// definitions whose headers have the universe names `header`. A name that a body made is free again, as `u_1` of a
     /// `Type*` in it: a universe that the header left open can get it, and is the same then.
     pub(in crate::elab) fn type_level_mvars_to_params<'a>(&mut self, header: &[Name], types: impl IntoIterator<Item = &'a mut Expr>) {
-        let body = std::mem::replace(&mut self.level_names, header.to_vec());
-        for ty in types { *ty = self.level_mvar_to_param(*ty); }
-        self.level_names = body;
+        self.with_level_names(header, |me| for ty in types { *ty = me.level_mvar_to_param(*ty); });
     }
 
     fn l2p_main(&mut self, e: Expr, taken: &mut Vec<Name>, cache: &mut rustc_hash::FxHashMap<Expr, Expr>) -> Expr {

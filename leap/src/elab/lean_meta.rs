@@ -4255,7 +4255,7 @@ impl<C: Core> Meta<C> {
         let term = ran.value().erase();
         // The universe names after it, the oldest first.
         let names = frame::decode_levels(rt, ran.out.borrow().level_names());
-        rt.elab().level_names = names;
+        rt.elab().level_names.continue_with(names);
         // The synthetic metavariables it left pending become the caller's, as in Lean's one term state.
         register_pending(rt, ran.out.borrow().pending()).map_err(tr)?;
         let e = handles::to_expr_here(&mut rt.host, term).map_err(tr)?;
@@ -8645,7 +8645,7 @@ impl<C: Core> Elab<C> {
         let recs = self.let_recs_to_lift.len();
         let result = f(self);
         term.swap(self);
-        self.level_names.truncate(levels);
+        self.level_names.rewind(levels);
         self.next_param_idx = next;
         self.let_recs_to_lift.truncate(recs);
         self.m.restore(meta);
