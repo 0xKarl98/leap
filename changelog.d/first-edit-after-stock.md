@@ -1,0 +1,1 @@
+- The first edit of a file in a project that `lake build` has built rebuilds far fewer files that import it: `leap build` now makes the same generated lemmas, simp and `grind` entries, matcher tables and parser tables as Lean, so importers see no difference.
