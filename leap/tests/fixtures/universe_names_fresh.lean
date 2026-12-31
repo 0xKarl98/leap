@@ -29,7 +29,7 @@ error: (kernel) declaration has metavariables 'dec₃'
 ---
 error: (kernel) declaration has metavariables 'dec₃.eq_def' -/
 #guard_msgs in
-def dec₃ (n : Nat) : Nat := if h : n = 0 then 0 else dec₃ (n - 1)
+noncomputable def dec₃ (n : Nat) : Nat := if h : n = 0 then 0 else dec₃ (n - 1)
 termination_by n
 decreasing_by
   have : ∀ γ : Type u, Nonempty (γ → γ) := fun _ => ⟨id⟩
