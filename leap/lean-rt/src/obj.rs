@@ -3472,10 +3472,7 @@ fn push_borrowable_children(r: Ref<'_>, out: &mut smallvec::SmallVec<[O; 32]>) {
         GraphNode::Compound(fields) => out.extend(fields.iter().map(|c| c.0)),
         GraphNode::Ref if r.is_shared_cell() => {}
         GraphNode::Thunk if r.is_shared_cell() => out.push(r.thunk_value_raw()),
-        GraphNode::Task => {
-            out.push(r.task_result_raw());
-            out.push(r.cell_fun_atomic().load(Ordering::Acquire));
-        }
+        GraphNode::Task => unreachable!("the marks take a task's result alone (`mark_task_result`)"),
         GraphNode::Promise => {
             out.push(r.cell_val_atomic().load(Ordering::Relaxed));
             out.push(r.cell_fun_raw_relaxed());
