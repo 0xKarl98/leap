@@ -1749,10 +1749,7 @@ fn sections_entered_apart_are_the_same_modules() {
         write_bootstrap(&input, &files[1].0, &sections, TOOLCHAIN).unwrap();
         let mut input = load_bootstrap_mapped(files[1].backing(|_| {}), &sections, TOOLCHAIN, NonZeroUsize::MIN).unwrap();
         let nodes = input.t.node_len();
-        let section = {
-            input.name_native_module(checked.index, checked.name).unwrap();
-            holds_alias(&mut input, &checked, "AliasAgain")
-        };
+        let section = holds_alias(&mut input, &checked, "AliasAgain");
         let identities: Vec<_> = ["Claim", "Claim.proof", "Alias", "AliasProof", "AliasHolds", "AliasAgain", "Witness", "Witness.intro", "Witness.rec"].iter().map(|name| {
             let name = input.env.name(name);
             let name = input.visible_constant(name);
