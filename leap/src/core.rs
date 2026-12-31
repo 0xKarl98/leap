@@ -103,6 +103,7 @@ pub trait Core: 'static {
     fn realization_environment(&mut self, imported: bool) -> crate::meta::realize::Environment;
     fn fork_realization(&mut self, env: &crate::meta::realize::Environment) -> Self;
     fn independent_command_locals(&mut self, outer: &mut Self);
+    fn keep_command_locals(&mut self);
     fn has_no_live_variables(&self) -> bool;
     fn rewind_scratch_terms(&mut self);
     fn reset_command_variables(&mut self);
@@ -973,6 +974,7 @@ impl Core for Meta {
     fn realization_environment(&mut self, imported: bool) -> crate::meta::realize::Environment { Meta::realization_environment(self, imported) }
     fn fork_realization(&mut self, env: &crate::meta::realize::Environment) -> Self { Meta::fork_realization(self, env) }
     fn independent_command_locals(&mut self, outer: &mut Self) { Meta::independent_command_locals(self, outer) }
+    fn keep_command_locals(&mut self) { Meta::keep_command_locals(self) }
     fn has_no_live_variables(&self) -> bool { Meta::has_no_live_variables(self) }
     fn rewind_scratch_terms(&mut self) { Meta::rewind_scratch_terms(self) }
     fn reset_command_variables(&mut self) { Meta::reset_command_variables(self) }

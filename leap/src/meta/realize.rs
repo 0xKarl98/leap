@@ -677,6 +677,13 @@ impl Meta {
         self.st.clear_fvar_aliases();
     }
 
+    /// Cancel `independent_command_locals` before `restore_realization` if an open handle escaped the
+    /// command scope, so `restore_realization` transfers this scope's variable arenas into the caller.
+    pub(crate) fn keep_command_locals(&mut self) {
+        let parent = self.realization_parent.as_mut().expect("an isolated command scope");
+        parent.independent_locals = false;
+    }
+
     pub(crate) fn has_no_live_variables(&self) -> bool {
         self.fvars.len() <= 1 && self.ctx_nodes.len() <= 1 && self.mvars.is_empty() && self.lmvars.is_empty()
     }

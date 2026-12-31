@@ -8091,33 +8091,74 @@ pub(super) fn reset_forwarded_indices<C: Core>(elab: &mut Elab<C>) {
     state::replace_projection_counters(&mut meta.rt, (0, 0));
 }
 
-/// Whether every other suspended cooperative fiber has no active native elaboration call or live `MetavarContext`.
-pub(super) fn other_fibers_idle<C: Core>(rt: &Rt<MetaHost<C>>) -> bool {
-    rt.tasks.all_other_fibers(|host| {
-        let Some(ctx) = host.as_deref().and_then(|a| a.downcast_ref::<TaskContext<C>>()) else {
-            return true;
-        };
-        ctx.calls.forward_depth == 0
-            && ctx.calls.lean_frames == 0
-            && !ctx.calls.command
-            && ctx.calls.realizing.is_empty()
-            && ctx.calls.term_states.roots() == 0
-            && ctx.calls.simp_runs.is_empty()
-            && ctx.calls.info_conv.is_none()
-            && ctx.elaboration.sync.has_no_live_mctxs_readonly()
+fn task_context_idle<C: Core>(ctx: &TaskContext<C>) -> bool {
+    ctx.calls.forward_depth == 0
+        && ctx.calls.lean_frames == 0
+        && !ctx.calls.command
+        && ctx.calls.realizing.is_empty()
+        && ctx.calls.term_states.roots() == 0
+        && ctx.calls.simp_runs.is_empty()
+        && ctx.calls.info_conv.is_none()
+        && ctx.elaboration.sync.has_no_live_mctxs_readonly()
+}
+
+/// Whether every other cooperative fiber (including fiber 0) has no active native elaboration call
+/// or live `MetavarContext`. Fails closed on unexpected host-state types.
+fn other_fibers_idle<C: Core>(rt: &Rt<MetaHost<C>>) -> bool {
+    rt.tasks.all_other_fibers(|host| match host.as_deref() {
+        None => true,
+        Some(b) => {
+            if let Some(fc) = b.downcast_ref::<FiberContext<C>>() {
+                fc.task.as_deref().is_none_or(task_context_idle)
+            } else if let Some(tc) = b.downcast_ref::<TaskContext<C>>() {
+                task_context_idle(tc)
+            } else {
+                false
+            }
+        }
     })
 }
 
+/// Canonical liveness check shared by between-command variable resets, `independent_command_locals`,
+/// and post-scope scratch-term rewinds. When all structural guards pass, clears volatile host caches
+/// and sweeps unused local handle slots before checking `Sync::has_no_live_mctxs()`.
+pub(super) fn host_idle_for_reset<C: Core>(rt: &mut Rt<MetaHost<C>>) -> bool {
+    if rt.host.forward_depth != 0
+        || rt.host.lean_frames != 0
+        || rt.host.command
+        || !rt.host.realizing.is_empty()
+        || rt.host.term_states.roots() != 0
+        || !rt.host.simp_runs.is_empty()
+        || rt.host.info_conv.is_some()
+        || rt.host.thrown_environment.is_some()
+        || !rt.host.elab_ref().info.trees.is_empty()
+        || !rt.host.elab_ref().info.frames.is_empty()
+        || rt.host.elab_ref().tactic_lctx.is_some()
+        || !other_fibers_idle(rt)
+    {
+        return false;
+    }
+    rt.host.clear_volatile_caches();
+    rt.host.hs.sweep_unused_local_entries();
+    rt.host.sync.has_no_live_mctxs()
+}
+
 impl<C: Core> MetaHost<C> {
-    /// Drop host caches that reference declaration-local terms or handles before ending a declaration or rewinding scratch terms.
-    pub(super) fn clear_term_caches(&mut self) {
-        self.exts.forget_tactics(&mut self.frozen_mctxs);
+    /// Drop volatile per-command host caches that cannot affect observable Lean state.
+    pub(super) fn clear_volatile_caches(&mut self) {
+        self.direct_inst_cache.clear();
+        self.live_inst_cache = None;
         self.reducible_target_cache = None;
         self.unfold_reducible_caches.clear();
         self.alpha_share_scratch = None;
-        self.live_inst_cache = None;
-        self.direct_inst_cache.clear();
+        self.simp_state_caches = None;
         crate::shared::clear_map(&mut self.find_neg_cache);
+    }
+
+    /// Drop host caches that reference declaration-local terms or handles before ending a declaration or rewinding scratch terms.
+    pub(super) fn clear_term_caches(&mut self) {
+        self.exts.forget_tactics(&mut self.frozen_mctxs);
+        self.clear_volatile_caches();
         self.info_projection = None;
         self.info_history = Default::default();
         self.smart_unfolding_cache = None;
@@ -8126,7 +8167,6 @@ impl<C: Core> MetaHost<C> {
         self.simp_bases_cache = None;
         crate::shared::clear_map(&mut self.simp_closest_cache);
         self.simproc_bases_cache = None;
-        self.simp_state_caches = None;
         crate::shared::clear_map(&mut self.grind_parents);
     }
 }

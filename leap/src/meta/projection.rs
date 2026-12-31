@@ -194,7 +194,7 @@ type Variables = SmallVec<[Variable; 4]>;
 struct Dependencies {
     terms: FxHashMap<Expr, Variables>,
     levels: FxHashMap<Level, Variables>,
-    locals: FxHashMap<u32, LocalDependencies>,
+    locals: Vec<Option<LocalDependencies>>,
 }
 
 struct LocalDependencies {
@@ -248,14 +248,10 @@ impl ReferenceWalk {
 }
 
 /// A projection's visits to an arena. Each index is marked in the current walk's generation.
-/// Anchoring `marks` at the first visited ID and routing large jumps to `overflow` avoids
-/// allocating a `0..max_id` table when IDs start high (e.g. in multi-command API sessions).
 #[derive(Default)]
 struct Visits {
     generation: u32,
-    base: Option<u32>,
     marks: Vec<u32>,
-    overflow: FxHashMap<u32, u32>,
 }
 
 impl Visits {
@@ -263,29 +259,13 @@ impl Visits {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.marks.fill(0);
-            self.overflow.clear();
             self.generation = 1;
         }
     }
 
     fn insert(&mut self, id: u32) -> bool {
-        let base = *self.base.get_or_insert(id);
-        if id < base {
-            let mark = self.overflow.entry(id).or_insert(0);
-            if *mark == self.generation { return false; }
-            *mark = self.generation;
-            return true;
-        }
-        let i = (id - base) as usize;
-        if i >= self.marks.len() {
-            if i > 1024 && i >= self.marks.len().saturating_mul(4).max(1024) {
-                let mark = self.overflow.entry(id).or_insert(0);
-                if *mark == self.generation { return false; }
-                *mark = self.generation;
-                return true;
-            }
-            self.marks.resize(i + 1, 0);
-        }
+        let i = id as usize;
+        if i >= self.marks.len() { self.marks.resize(i + 1, 0); }
         let mark = &mut self.marks[i];
         if *mark == self.generation { return false; }
         *mark = self.generation;
@@ -295,15 +275,16 @@ impl Visits {
 
 impl Dependencies {
     fn local(&mut self, m: &Meta, c: Ctx) -> Option<&LocalDependencies> {
-        let key = c.0;
-        if !self.locals.contains_key(&key) {
+        let i = c.0 as usize;
+        if i >= self.locals.len() { self.locals.resize_with(i + 1, || None); }
+        if self.locals[i].is_none() {
             let (parent, x) = m.ctx_tail(c)?;
             let d = m.fdecl(x);
             let mut variables = Variables::from_slice(self.term(m, d.ty));
             if let Some(value) = d.val { variables.extend_from_slice(self.term(m, value)); }
-            self.locals.insert(key, LocalDependencies { parent, variables });
+            self.locals[i] = Some(LocalDependencies { parent, variables });
         }
-        self.locals.get(&key)
+        self.locals[i].as_ref()
     }
 
     fn term(&mut self, m: &impl Core, e: Expr) -> &[Variable] {
@@ -767,35 +748,5 @@ mod tests {
         let mut expected = vec![Variable::Expr(id1), Variable::Expr(id2)];
         expected.sort_unstable();
         assert!(deps.term(&m, parent) == expected.as_slice());
-    }
-
-    #[test]
-    fn visits_sparse_high_ids_stay_compact_and_reset() {
-        let mut visits = Visits::default();
-        visits.reset();
-        assert!(visits.insert(100_000));
-        assert!(!visits.insert(100_000));
-        assert!(visits.insert(100_003));
-        assert!(!visits.insert(100_003));
-        // Backward ID and large forward jump route to `overflow` without allocating a giant gap.
-        assert!(visits.insert(5));
-        assert!(!visits.insert(5));
-        assert!(visits.insert(250_000));
-        assert!(!visits.insert(250_000));
-        assert!(visits.marks.len() <= 8);
-        assert_eq!(visits.overflow.len(), 2);
-
-        visits.reset();
-        assert!(visits.insert(100_000));
-        assert!(visits.insert(5));
-        assert!(visits.insert(250_000));
-
-        // Generation wraparound resets both dense `marks` and `overflow`.
-        visits.generation = u32::MAX;
-        visits.reset();
-        assert_eq!(visits.generation, 1);
-        assert!(visits.overflow.is_empty());
-        assert!(visits.insert(100_000));
-        assert!(visits.insert(5));
     }
 }

@@ -387,12 +387,54 @@ impl Handles {
         })
     }
 
+    /// Sweep all unreferenced local handle slots (including duplicate slots not currently indexed in
+    /// `local`/`local_lv`) and retired handles, cascading through projected fields to fixpoint.
+    pub(crate) fn sweep_unused_local_entries(&mut self) {
+        self.release_retired();
+        self.applications.clear();
+        self.term_front.clear();
+        self.alpha_shared.clear();
+        self.equal_apps = None;
+        let _meter = super::meters::enter(super::meters::Kind::Terms);
+        let mut todo: Vec<usize> = (0..self.local_entries.len())
+            .filter(|&i| self.local_handle(i).is_some_and(|(_, entry)| entry.is_unused()))
+            .collect();
+        while let Some(i) = todo.pop() {
+            let Some((k, entry)) = self.local_handle(i) else { continue; };
+            if !entry.is_unused() { continue; }
+            let id = self.local_slots[i].id;
+            let map = if k == K_EXPR { &mut self.local } else { &mut self.local_lv };
+            if map.get(&id) == Some(&(i | LOCAL)) {
+                map.remove(&id);
+            }
+            let mut entry = self.local_entries[i].take().expect("a live handle's slot");
+            self.free_slots.push(i);
+            for field in entry.take_fields().into_iter().flatten() {
+                let mut children_to_release = vec![field.borrow()];
+                while let Some(child) = children_to_release.pop() {
+                    if child.is_scalar() { continue; }
+                    match kind_of(child) {
+                        Some((K_EXPR | K_LEVEL, HandleSlot::Local(j))) => todo.push(j),
+                        _ if child.is_sole_reference() => children_to_release.extend(child.children()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.release_retired();
+        self.local_durable.clear();
+    }
+
+    /// Release variable-dependent conversion memos before checking whether any open local handle survived.
+    pub(crate) fn forget_variable_memos(&mut self) {
+        self.forget_bindings(CONV_MVAR | CONV_FVAR | CONV_FVAR_ALT);
+    }
+
     /// Drop conversion memos and variable-name tables after resetting native variables between top-level
     /// commands while keeping closed local/lasting term handles intact.
     pub(crate) fn forget_variable_conversions(&mut self) {
         self.forget_bindings(CONV_MVAR | CONV_FVAR | CONV_FVAR_ALT);
-        self.alpha_shared.clear();
-        self.collect_unused();
+        self.sweep_unused_local_entries();
         self.expr_data_cache.clear();
         crate::shared::clear_map(&mut self.level_data_cache);
         crate::shared::clear_map(&mut self.name_hash_cache);
