@@ -723,14 +723,16 @@ mod tests {
         }
         let mut rt = crate::interp::Rt::new(NoHost);
         let failing = crate::tasks::failed_task_for_test(&mut rt, "capi boom");
-        let _guard = Current::enter(&mut rt, crate::interp::dispatch_from_c::<NoHost>);
+        let rt_ptr = &mut rt as *mut crate::interp::Rt<NoHost> as *mut ();
+        let g1 = Current::enter(rt_ptr, crate::interp::dispatch_from_c::<NoHost>);
         // SAFETY: `failing` is a live failed `Task` object inside an active `Current` runtime.
         let _ = unsafe { lean_task_get(word_to_o(failing.borrow().addr() as u64)) };
-        let trap_msg = take_trap().expect("lean_task_get must trap on a failed task");
+        let trap_msg = g1.leave().expect_err("lean_task_get must trap on a failed task");
         assert_eq!(trap_msg.0, "capi boom");
+        let g2 = Current::enter(rt_ptr, crate::interp::dispatch_from_c::<NoHost>);
         // SAFETY: same live failed `Task` object.
         let _ = unsafe { lean_io_get_task_state_core(word_to_o(failing.borrow().addr() as u64)) };
-        let state_trap = take_trap().expect("lean_io_get_task_state_core must trap on a failed task");
+        let state_trap = g2.leave().expect_err("lean_io_get_task_state_core must trap on a failed task");
         assert_eq!(state_trap.0, "capi boom");
     }
 
