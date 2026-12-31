@@ -9629,8 +9629,8 @@ pub(super) struct LiveStateMark {
 /// then, and those of the records made since. `None` in a realization or a forwarded command, which have states of their own.
 pub(super) fn live_state_mark<C: Core>(rt: &Rt<H<C>>, ext: Ref<'_>) -> Option<LiveStateMark> {
     let exts = &rt.host.exts;
-    (exts.forwarded_exts.is_none() && exts.realizations.active() == 0)
-        .then(|| LiveStateMark { state: exts.base.get(&ext_idx(ext)).cloned(), scopes: exts.scope_log.rev() })
+    (exts.states.forwarded_exts.is_none() && exts.realizations.active() == 0)
+        .then(|| LiveStateMark { state: exts.states.base.get(&ext_idx(ext)).cloned(), scopes: exts.states.scope_log.rev() })
 }
 
 /// The state of extension `ext` (an `EnvExtension`, borrowed) in the current live environment of `module`,
