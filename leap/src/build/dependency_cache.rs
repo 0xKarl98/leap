@@ -2914,7 +2914,10 @@ pub(super) mod tests {
         assert!(headers.header(&hashes[4]).is_err() && !root.join("other/artifacts").exists() && !root.join("other/index").exists());
         assert!(Headers::fetch_from(&server, &root.join("other"), &lacking("Other")).unwrap().packages.is_empty());
         drop(headers);
-        assert!(std::fs::read_dir(root.join("other")).unwrap().next().is_none(), "the headers' directory stays");
+        let left: Vec<_> = std::fs::read_dir(root.join("other")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["downloads"], "the headers' directory stays");
+        // The manifest is not asked for again.
+        assert!(Headers::fetch_from("http://127.0.0.1:1", &root.join("other"), &lacking("Other")).is_ok());
         // Another byte in a piece, and none of the file.
         let (_, pieces) = singles.places().unwrap();
         let (at, _) = pieces.place(singles.piece(super::super::singles::Part::First, 5));
