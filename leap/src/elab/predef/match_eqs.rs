@@ -22,25 +22,6 @@ pub struct MatchEqns {
 }
 
 impl<C: Core> Elab<C> {
-    /// The Lean `EnvironmentHeader.mainModule` for private names, quotation contexts and sorry labels.
-    #[inline]
-    pub fn main_module(&self) -> Name {
-        self.main_module.unwrap_or(self.module)
-    }
-
-    /// Source text for the current command: the parser view's when parsed natively, else `file_text`
-    /// (populated for Lean-parsed `IO.processCommands` runs).
-    #[inline]
-    pub(crate) fn source_text(&self) -> &str {
-        self.parser_view.as_ref().map_or(&self.file_text, |v| &v.src)
-    }
-
-    /// Owned handle to [`Self::source_text`].
-    #[inline]
-    pub(crate) fn source_arc(&self) -> std::sync::Arc<str> {
-        self.parser_view.as_ref().map_or_else(|| self.file_text.clone(), |v| v.src.clone())
-    }
-
     /// Lean's `mkPrivateName`: `_private.<module>.0.n` for the user name of `n`.
     pub fn mk_private_name(&mut self, n: Name) -> Name {
         let n = self.private_to_user(n);

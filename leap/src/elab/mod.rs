@@ -1309,6 +1309,26 @@ impl<C: Core> Elab<C> {
         }
     }
 
+    /// The Lean `EnvironmentHeader.mainModule` for private names, quotation contexts, anonymous instances, `panic!`,
+    /// and `sorry` labels.
+    #[inline]
+    pub fn main_module(&self) -> Name {
+        self.main_module.unwrap_or(self.module)
+    }
+
+    /// Source text for the current command: the parser view's when parsed natively, else `file_text`
+    /// (populated for Lean-parsed `IO.processCommands` runs).
+    #[inline]
+    pub(crate) fn source_text(&self) -> &str {
+        self.parser_view.as_ref().map_or(&self.file_text, |v| &v.src)
+    }
+
+    /// Owned handle to [`Self::source_text`].
+    #[inline]
+    pub(crate) fn source_arc(&self) -> std::sync::Arc<str> {
+        self.parser_view.as_ref().map_or_else(|| self.file_text.clone(), |v| v.src.clone())
+    }
+
     /// The registrations of the auxiliary declarations registered since the `aux_restore` entry `from`, as they are
     /// now.
     pub(super) fn aux_registrations(&self, from: usize) -> Vec<decl::AuxRestore> {

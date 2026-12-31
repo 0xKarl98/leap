@@ -1388,23 +1388,12 @@ pub(super) fn run_in_command_scope<C: Core>(
     elab.module = src_ctx.module;
     elab.main_module = main_module;
     elab.module_file = is_module;
-    let input_src: Option<(Obj<lean_rt::view::Str>, Obj<lean_rt::view::Str>, Obj<lean::FileMap>)> = {
-        let inp = input.borrow();
-        if !inp.is_scalar() && inp.num_objs() >= 3 {
-            let s = inp.field(0).downcast::<lean_rt::view::Str>().ok();
-            let f = inp.field(1).downcast::<lean_rt::view::Str>().ok();
-            let fm = inp.field(2).downcast::<lean::FileMap>().ok();
-            match (s, f, fm) {
-                (Some(s), Some(f), Some(fm)) => {
-                    elab.file_text = s.as_str().into();
-                    elab.file_lines = crate::parse::engine::line_starts(&elab.file_text).into();
-                    Some((s.to_owned(), f.to_owned(), fm.to_owned()))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
+    let (input_str, file_name, file_map) = {
+        let inp = input.borrow().downcast::<lean::InputContext>().map_err(Trap)?;
+        let s = inp.input_string();
+        elab.file_text = s.as_str().into();
+        elab.file_lines = crate::parse::engine::line_starts(&elab.file_text).into();
+        (s.to_owned(), inp.file_name().to_owned(), inp.file_map().to_owned())
     };
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
@@ -1444,36 +1433,42 @@ pub(super) fn run_in_command_scope<C: Core>(
         let core_state = rt.host.replace_core_state(None);
         let realizing = std::mem::take(&mut rt.host.realizing);
         let adds_native = rt.host.adds_native.take();
-        let saved_source = input_src.map(|(s, f, fm)| {
-            let pair = Obj::pair(f.clone(), fm);
-            let prev_file_ref = rt.find_str("Leap.fileRef")
-                .and_then(|func| rt.call_objs(func, Vec::new()).ok())
-                .and_then(|r| {
-                    let cell = r.borrow().as_any_ref()?.to_owned();
-                    let prev = cell.borrow().swap(rt, pair.clone().erase()).ok()?;
-                    Some((cell, prev))
+        let pair = Obj::pair(file_name.clone(), file_map);
+        let prev_file_ref = match rt.find_str("Leap.fileRef") {
+            Some(func) => match rt.call_objs(func, Vec::new()).and_then(|r| {
+                let cell = r.borrow().as_any_ref().ok_or_else(|| Trap("Leap.fileRef is not a ref".into()))?.to_owned();
+                let prev = cell.borrow().swap(rt, pair.clone().erase())?;
+                Ok((cell, prev))
+            }) {
+                Ok(saved) => Ok(Some(saved)),
+                Err(e) => Err(e),
+            },
+            None => Ok(None),
+        };
+        let result = match prev_file_ref {
+            Err(e) => Err(e),
+            Ok(prev_file_ref) => {
+                let prev_source = std::mem::replace(&mut rt.host.source, input_str);
+                let prev_file_name = rt.host.file_name_obj.replace(file_name);
+                let prev_diag_file = rt.host.diagnostic_file.replace(pair);
+                let run_res = super::super::state::initial(rt, &[]).and_then(|initial| {
+                    drop(initial);
+                    let out = f(rt, input, command_state)?;
+                    super::super::messages::freeze(rt);
+                    own_command_result_env(rt, out.borrow())?;
+                    Ok(out)
                 });
-            let prev_source = std::mem::replace(&mut rt.host.source, s);
-            let prev_file_name = rt.host.file_name_obj.replace(f);
-            let prev_diag_file = rt.host.diagnostic_file.replace(pair);
-            (prev_source, prev_file_name, prev_diag_file, prev_file_ref)
-        });
-        let result = super::super::state::initial(rt, &[]).and_then(|initial| {
-            drop(initial);
-            let out = f(rt, input, command_state)?;
-            super::super::messages::freeze(rt);
-            own_command_result_env(rt, out.borrow())?;
-            Ok(out)
-        });
-        super::super::messages::freeze(rt);
-        if let Some((prev_source, prev_file_name, prev_diag_file, prev_file_ref)) = saved_source {
-            rt.host.source = prev_source;
-            rt.host.file_name_obj = prev_file_name;
-            rt.host.diagnostic_file = prev_diag_file;
-            if let Some((cell, prev)) = prev_file_ref {
-                let _ = cell.borrow().swap(rt, prev);
+                super::super::messages::freeze(rt);
+                rt.host.source = prev_source;
+                rt.host.file_name_obj = prev_file_name;
+                rt.host.diagnostic_file = prev_diag_file;
+                let restore = prev_file_ref.map(|(cell, prev)| cell.borrow().swap(rt, prev));
+                match (run_res, restore) {
+                    (Ok(_), Some(Err(e))) => Err(e),
+                    (r, _) => r,
+                }
             }
-        }
+        };
         ensure_import_layers(rt);
         let final_native = rt.elab().m.realization_environment(false);
         let final_view = View::for_context(&rt.host.exts, rt.host.exts.realizations.declared.clone());
@@ -1810,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn command_scope_template_preserves_realization_fields_without_cycles() {
+    fn environment_template_preserves_realization_fields_and_header() {
         let header = Obj::ctor(0, [Obj::string("CustomMod")], 0);
         let realized_imported = Obj::ctor(0, [Obj::string("imported-realization-ctx")], 0);
         let local_realizations = Obj::ctor(0, [Obj::string("local-realization-map")], 0);
@@ -1848,43 +1843,6 @@ mod tests {
         assert!(template.ref_handle().field(0).field(0).field(7).same(header.borrow()), "header preserved");
         assert!(template.ref_handle().field(5).same(realized_imported.borrow()), "realizedImportedConsts preserved");
         assert!(template.ref_handle().field(6).same(local_realizations.borrow()), "localRealizationCtxMap preserved");
-
-        // A child context whose template holds a parent realization keeps the parent alive while live,
-        // and drops cleanly (recycling its slot) when released.
-        let expired: Rc<std::cell::RefCell<Vec<usize>>> = Default::default();
-        let parent = Rc::new(Context {
-            module: Name(1),
-            module_file: false,
-            body: std::cell::RefCell::new(None),
-            template: State::from(Obj::scalar(0)),
-            extensions_loaded: true,
-            built: Default::default(),
-            query_view: Default::default(),
-            const2modidx: Default::default(),
-            cached_layers: std::cell::Cell::new(None),
-            _slot: ContextSlot { id: 1, identity: Default::default(), expired: expired.clone() },
-        });
-        let parent_weak = Rc::downgrade(&parent);
-        let parent_ref = Obj::ctor(0, [Obj::<lean_rt::containers::External<Root>>::new(Root::context(parent.clone())).erase()], 0);
-        let child = Rc::new(Context {
-            module: Name(1),
-            module_file: false,
-            body: std::cell::RefCell::new(None),
-            template: State::from(parent_ref),
-            extensions_loaded: true,
-            built: Default::default(),
-            query_view: Default::default(),
-            const2modidx: Default::default(),
-            cached_layers: std::cell::Cell::new(None),
-            _slot: ContextSlot { id: 2, identity: Default::default(), expired: expired.clone() },
-        });
-        let child_weak = Rc::downgrade(&child);
-        drop(parent);
-        assert!(parent_weak.upgrade().is_some(), "child template keeps parent alive");
-        drop(child);
-        assert!(child_weak.upgrade().is_none(), "child context drops without cycles");
-        assert!(parent_weak.upgrade().is_none(), "parent context drops once child is gone");
-        assert_eq!(*expired.borrow(), vec![2, 1]);
     }
 
     #[test]

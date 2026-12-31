@@ -9,18 +9,23 @@ private def runCmds (env : Environment) (src : String) (fname := "<cmd>") : IO (
   let msgs ← s.commandState.messages.toList.mapM (fun m => do pure (← m.toString).trimAsciiEnd.toString)
   return (s.commandState.env, msgs, !s.commandState.infoState.trees.isEmpty)
 
+private def noRootLeak (env : Environment) : Bool :=
+  !env.constants.map₂.toList.any (fun (n, _) => n.toString.contains "_leap_import_root_")
+
 /--
 info: priv_default: true
 priv_custom: true
 inst_clean: true
 panic_clean: true
 eval_msgs: [42, ({ x := 3, s := "hi" }, true)]
-syntax_msgs: [100, 20, 13]
+syntax_msgs: [100, 20, 13, 12, 99]
 sorry_msgs: [<cmd>:1:8: warning: declaration uses `sorry`] has_info: true
 realize_msgs: [eqns(Nat.add)=some (2), eqns(localRec)=some (2), eqns(Nat.mul)=some (2)]
+kernel_refusal: true
 branch_isolated: true
 err_recovered: true
 unloaded_ok: true
+no_root_leak_all: true
 -/
 #guard_msgs in
 #eval show IO Unit from do
@@ -29,9 +34,8 @@ unloaded_ok: true
 
   -- 1. private def (default anonymous mainModule and custom setMainModule), anonymous instance, panic!
   let (e1, m1, _) ← runCmds base "private def p0 := 1\nclass C (α : Type) where val : Nat\ninstance : C Nat := ⟨1⟩\ndef pBoom : Nat := panic! \"boom\"\n"
-  let privDefault := e1.contains (mkPrivateName e1 `p0) && !e1.constants.map₂.toList.any (fun (n, _) => n.toString.contains "_leap_import_root_")
-  let instClean := e1.constants.map₂.toList.any (fun (n, _) => n.toString.startsWith "instC") &&
-    !e1.constants.map₂.toList.any (fun (n, _) => n.toString.contains "_leap_import_root_")
+  let privDefault := e1.contains (mkPrivateName e1 `p0) && noRootLeak e1
+  let instClean := e1.constants.map₂.toList.any (fun (n, _) => n.toString.startsWith "instC") && noRootLeak e1
   let panicClean := match e1.find? `pBoom with
     | some ci => !(toString ci.value!).contains "_leap_import_root_"
     | none => false
@@ -44,12 +48,12 @@ unloaded_ok: true
   let (_, m2b, _) ← runCmds e2 "#eval baseVal\n#eval (Foo.mk 3 \"hi\", decide (Foo.mk 3 \"hi\" = Foo.mk 3 \"hi\"))\n"
   let evalMsgs := m2a ++ m2b
 
-  -- 3. infixl, macro, syntax quotation + match_syntax, scoped notation across commands
-  let (e3, m3a, _) ← runCmds base "infixl:65 \" +++ \" => fun a b => a + b * 10\nmacro \"tenx \" t:term : term => `($t * 10)\nnamespace Sc\nscoped infixl:65 \" *** \" => fun a b => a + b + 1\nend Sc\nopen Lean in\nmacro \"pick_first \" xs:term,* : term => do\n  match xs.getElems[0]? with\n  | some x => `($x)\n  | none => `(0)\n"
-  let (_, m3b, _) ← runCmds e3 "#eval 10 +++ 9\n#eval tenx 2\nopen scoped Sc in #eval (pick_first 5, 6) *** 7\n"
+  -- 3. infixl, macro, syntax quotation + real syntax match (elabMatchSyntax), scoped notation across commands
+  let (e3, m3a, _) ← runCmds base "infixl:65 \" +++ \" => fun a b => a + b * 10\nmacro \"tenx \" t:term : term => `($t * 10)\nnamespace Sc\nscoped infixl:65 \" *** \" => fun a b => a + b + 1\nend Sc\nopen Lean in\nmacro \"swap_add \" stx:term : term => do\n  match stx with\n  | `(($a + $b)) => `($b * $a)\n  | _ => `(99)\n"
+  let (_, m3b, _) ← runCmds e3 "#eval 10 +++ 9\n#eval tenx 2\nopen scoped Sc in #eval 5 *** 7\n#eval swap_add (3 + 4)\n#eval swap_add 7\n"
 
   -- 4. sorry + infoState + diagnostic filename/position
-  let (_, m4, hasInfo) ← runCmds base "theorem s1 : True := by sorry\n"
+  let (e4, m4, hasInfo) ← runCmds base "theorem s1 : True := by sorry\n"
 
   -- 5. realizeConst + Meta.getEqnsFor? on imported and local recursive constants across chained processCommands
   let (e5a, m5a, _) ← runCmds base "
@@ -73,18 +77,29 @@ theorem t_chain : localRec 3 = 4 := by
   check_eqns Nat.mul
   simp [localRec]
 "
-  let _ := e5b
 
-  -- 6. env branching and error recovery
+  -- 6. kernel refusal reaches commandState.messages as stock gives it
+  let (eBad, mBad, _) ← runCmds base "
+open Lean Elab Tactic in
+elab \"evil_assign\" : tactic => do
+  (← getMainGoal).assign (Lean.mkConst ``True.intro)
+
+theorem badKernel : False := by evil_assign
+"
+  let kernelRefusal := mBad.any (fun s => s.contains "(kernel)" && s.contains "declaration type mismatch")
+
+  -- 7. env branching and error recovery
   let (eBranchA, _, _) ← runCmds e2 "def onlyInA := 1\n"
   let (eBranchB, mErr, _) ← runCmds e2 "def bad : Nat := \"nope\"\ndef afterErr := 9\n"
   let branchIsolated := eBranchA.contains `onlyInA && !eBranchB.contains `onlyInA && !e2.contains `onlyInA
   let errRecovered := !mErr.isEmpty && eBranchB.contains `afterErr
 
-  -- 7. loadExts := false falls back cleanly (parser extensions unloaded, no panic)
+  -- 8. loadExts := false falls back cleanly (parser extensions unloaded, no panic)
   let unloaded ← importModules (loadExts := false) #[{ module := `Init }] {}
   let (eUnloaded, mUnloaded, _) ← runCmds unloaded "def u := 1\n"
   let unloadedOk := !eUnloaded.contains `u && !mUnloaded.isEmpty
+
+  let noLeakAll := [e1, eCustom, e2, e3, e4, e5a, e5b, eBad, eBranchA, eBranchB].all noRootLeak
 
   IO.println s!"priv_default: {privDefault}"
   IO.println s!"priv_custom: {privCustom}"
@@ -94,6 +109,8 @@ theorem t_chain : localRec 3 = 4 := by
   IO.println s!"syntax_msgs: {m3a ++ m3b}"
   IO.println s!"sorry_msgs: {m4} has_info: {hasInfo}"
   IO.println s!"realize_msgs: {m5a ++ m5b}"
+  IO.println s!"kernel_refusal: {kernelRefusal}"
   IO.println s!"branch_isolated: {branchIsolated}"
   IO.println s!"err_recovered: {errRecovered}"
   IO.println s!"unloaded_ok: {unloadedOk}"
+  IO.println s!"no_root_leak_all: {noLeakAll}"

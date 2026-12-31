@@ -18212,6 +18212,9 @@ fn invalidate_after_initializers<C: Core>(
                 rt.host.exts.dependency_states.retain(|&(_, j), _| j != i && Some(j) != parser_i);
             }
             rt.host.exts.imported_states.retain(|&(_, j), _| j != i && Some(j) != parser_i);
+            if realize::in_import_root(rt, rt.host.exts.realizations.active()) {
+                super::invalidate_keyed_tables(rt);
+            }
         }
         InitInvalidation::All => {
             rt.host.exts.scoped_imports.clear();
@@ -18226,10 +18229,10 @@ fn invalidate_after_initializers<C: Core>(
             rt.host.exts.registries.clear();
             rt.host.exts.envs.clear();
             rt.host.exts.resolve_env = None;
+            super::invalidate_keyed_tables(rt);
         }
     }
     forget_states(rt);
-    super::invalidate_keyed_tables(rt);
     rt.host.exts.realizations.finish_initializers(module);
     Ok(())
 }
