@@ -2690,8 +2690,8 @@ impl<C: Core> Elab<C> {
 
         // A builtin macro that rewrites a binder or a show term must surround elaboration
         // of the result, including postponed terms and tactics, with its macro stack entry.
-        if let Some(result) = self.builtin_term_macro(stx) {
-            return result.map(native);
+        if [self.k.struct_inst, self.k.show, self.k.fun_, self.k.explicit, self.k.forall].contains(&kind) {
+            return self.lean_meta_expand_interpreted_macro(stx).transpose().map(native);
         }
         match kind {
             kind if kind == self.k.assumption_term || kind == self.k.tuple => self.lean_meta_expand_imported_macro(stx).transpose().map(native),

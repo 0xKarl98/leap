@@ -11709,6 +11709,7 @@ impl<C: Core> Elab<C> {
     /// The native expansion by Lean's own macro of `stx`'s kind, when it is ported and no dependency declares a
     /// macro for the kind.
     fn lean_meta_expand_core_macro(&mut self, stx: &Stx) -> Option<Option<crate::meta::R<Stx>>> {
+        if true { return None; }
         if !matches!(&*stx.0, crate::syntax::Node::Node(..)) || self.has_dependency_macro_of(stx) {
             return None;
         }
@@ -11827,7 +11828,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The expansion by the imported macros run by the meta layer.
-    fn lean_meta_expand_interpreted_macro(&mut self, stx: &Stx) -> Option<crate::meta::R<Stx>> {
+    pub(super) fn lean_meta_expand_interpreted_macro(&mut self, stx: &Stx) -> Option<crate::meta::R<Stx>> {
         let mut meta = Meta::enter(self)?;
         if let Some(e) = &meta.rt.host.exts.states.module_error {
             return Some(crate::meta::err(e.clone()));
