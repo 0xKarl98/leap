@@ -799,10 +799,10 @@ impl Headers {
     fn fetch_from(server: &str, cache: &Path, lacking: &[(String, Hash, std::collections::BTreeSet<String>)]) -> Result<Headers, String> {
         let staging = tempdir(cache, DOWNLOAD)?;
         for dir in ["index", "headers"] { std::fs::create_dir_all(staging.join(dir)).map_err(|e| format!("{}: {e}", staging.display()))?; }
-        let fetched = std::thread::scope(|s| {
+        let fetched = leap_sys::process::scope(|s| {
             let fetches: Vec<_> = lacking.iter().enumerate().map(|(i, (package, key, modules))| {
                 let staging = &staging;
-                s.spawn(move || Self::of_package(server, staging, i, key, modules).map_err(|e| format!("{package}: {e}")))
+                s.spawn_join(move || Self::of_package(server, staging, i, key, modules).map_err(|e| format!("{package}: {e}")))
             }).collect();
             fetches.into_iter().map(|f| f.join().expect("a download of headers")).collect::<Result<Vec<Vec<Hash>>, String>>()
         })?;
@@ -1034,7 +1034,7 @@ fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path) -> Result<(Ve
     let receive = Mutex::new(receive);
     // The files unpacked, or the first failure, with which the download ends.
     let files: Mutex<Result<Vec<PathBuf>, String>> = Mutex::new(Ok(Vec::new()));
-    let fetched = std::thread::scope(|s| {
+    let fetched = leap_sys::process::scope(|s| {
         for _ in 0..DECODERS {
             s.spawn(|| loop {
                 let next = receive.lock().expect("the pieces").recv();
