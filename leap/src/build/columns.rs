@@ -1661,7 +1661,7 @@ pub(super) mod tests {
         by_use.sort_by_key(|&i| std::cmp::Reverse(users[i]));
         println!("GROUPS {} files, {:.1} MB", files.len(), files.iter().map(|f| f.2.len()).sum::<usize>() as f64 / 1e6);
         for (order, of) in [("imports' order", (0..files.len()).collect::<Vec<_>>()), ("most used first", by_use)] {
-            for size in [32usize << 20, 8 << 20, 4 << 20, 2 << 20, 1 << 20, 0] {
+            for size in [32usize << 20, 0] {
                 let mut groups: Vec<Vec<&[u8]>> = vec![vec![]];
                 let mut total = 0;
                 for &i in &of {
@@ -1678,6 +1678,10 @@ pub(super) mod tests {
                     e.write_all(&encode(g)).unwrap();
                     e.finish().unwrap().len()
                 });
+                if size == 0 && let Ok(to) = std::env::var("LEAP_SIZES") {
+                    let head = |f: &[u8]| { let dir = u32_at(f, 12).unwrap() as usize; zstd::encode_all(&f[..dir], 19).unwrap().len() };
+                    std::fs::write(to, of.iter().zip(&packed).map(|(&i, p)| format!("{} {} {p} {} {}\n", files[i].0, files[i].2.len(), head(&files[i].2), files[i].1.join(","))).collect::<String>()).unwrap();
+                }
                 println!("GROUPS {order}, of {} MB: {} groups, {:.1} MB in {:.0} s", size >> 20, groups.len(), packed.iter().sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64());
             }
         }
