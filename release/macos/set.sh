@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # release/macos/set.sh OUT: the artifact toolchain set of this checkout for macOS arm64, into OUT/leap/set:
-# Lean core and LeapMeta built from source by the checkout's leap-elab (cargo's `release` profile, with its native
-# library), each module of Lean core compared with stock's. Fails when one differs.
+# Lean core and LeapMeta built from source by the checkout's leap-elab (reusing an already-built `target/measure`
+# when present, else cargo's `release` profile, with its native library), each module of Lean core compared with
+# stock's. Fails when one differs.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1")
-(cd leap && cargo build --release -q --bin leap-elab --bin leap-launch --bin leap-unpack && cd lean-meta && lake build -q)
+if [ -x leap/target/measure/leap-elab ] && [ -x leap/target/measure/leap-launch ] && [ -x leap/target/measure/leap-unpack ] && [ ! -e leap/target/release ]; then
+  ln -s measure leap/target/release
+  (cd leap/lean-meta && lake build -q)
+else
+  (cd leap && cargo build --release -q --bin leap-elab --bin leap-launch --bin leap-unpack && cd lean-meta && lake build -q)
+fi
 (cd leap && ./native.sh target/release/leap-elab)
 mkdir -p "$out" "$HOME/code/leap-scratch/baseline-run/out" "$HOME/code/leap-scratch/deps/leap"
 run_part() {

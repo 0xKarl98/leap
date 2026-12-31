@@ -4,7 +4,9 @@
 # environment, no sudo, and nothing of the runner's to read or change. TAG is the release build RELEASE's
 # (release/build.sh's output) on a release site (release/aarch64/site.sh) that install.sh reads; INPUT, a directory or
 # empty, is at /opt/leap/input. The checkout, the site and INPUT are root's copies under /opt/leap. OUT gets what the
-# script wrote, regular files and directories only. Exits with the script's status.
+# script wrote, regular files and directories only. On exit, stops all of `ci`'s processes and removes `ci`, `/Users/ci`,
+# `/opt/leap`, and any files owned by `ci` under temporary directories so a subsequent invocation starts from a clean
+# isolated user. Exits with the script's status.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 real_path() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
@@ -30,6 +32,22 @@ if [ -z "$ci_uid" ]; then
   echo "release/macos/unprivileged.sh: no unused UID in 599..699" >&2
   exit 1
 fi
+kill_ci() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sudo pkill -KILL -u "$ci_uid" 2>/dev/null || true
+    pgrep -u "$ci_uid" >/dev/null 2>&1 || return 0
+    sleep 0.2
+  done
+  sudo pkill -KILL -u "$ci_uid" 2>/dev/null || true
+}
+cleanup() {
+  kill_ci
+  sudo dscl . -delete /Users/ci 2>/dev/null || true
+  sudo rm -rf /Users/ci /opt/leap
+  sudo find /private/tmp /private/var/tmp /private/var/folders -mindepth 1 -user "$ci_uid" -prune -exec rm -rf -- {} + 2>/dev/null || true
+}
+trap cleanup EXIT
+
 sudo dscl . -create /Users/ci
 sudo dscl . -create /Users/ci UserShell /bin/bash
 sudo dscl . -create /Users/ci RealName "CI"
@@ -53,7 +71,7 @@ status=0
   LEAP_RELEASE_URL=file:///opt/leap/site LEAP_DOWNLOAD_URL=file:///opt/leap/site/download \
   bash "/opt/leap/checkout/release/$script" "$tag" "$@" /Users/ci/out) || status=$?
 # Stop the user's processes before reading what it wrote.
-sudo pkill -KILL -u ci || true
+kill_ci
 if sudo test -d /Users/ci/out; then
   other=$(sudo find /Users/ci/out ! -type f ! -type d | head -5)
   [ -z "$other" ] || { echo "release/macos/unprivileged.sh: $script wrote more than files: $other" >&2; exit 1; }
