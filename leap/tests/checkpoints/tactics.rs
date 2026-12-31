@@ -979,3 +979,9 @@ fn open_in_a_nested_tactic_keeps_the_metavariables_around_it() {
 fn nested_stuck_matches_stay_within_the_heartbeats() {
     check_project(&[("CompPoly", include_str!("../fixtures/nested_stuck_matches.lean"))]);
 }
+
+/// `subst`, `injection`, `contradiction` and the others see the equation that a hypothesis' type unfolds to.
+#[test]
+fn tactics_see_equations_behind_definitions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/hidden_equations.lean"))]);
+}
