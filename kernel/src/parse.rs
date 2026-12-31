@@ -2800,7 +2800,7 @@ impl Input {
         } else {
             (0..jobs.len()).collect()
         });
-        let (env, snapshot) = self.env.snapshot_for_checking();
+        let (env, snapshot) = self.env.snapshot_for_checking(reordered);
         // The batch owns the one checking environment; the workers get clones of it, members of its family.
         let batch = Batch {
             jobs: jobs.clone(),

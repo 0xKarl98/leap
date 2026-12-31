@@ -321,7 +321,7 @@ mod tests {
         let late = Job { context: std::sync::Arc::clone(&queued(&input, later).context), ..late };
         input.flush().unwrap();
         input.t.freeze();
-        let (env, env_lease) = input.env.snapshot_for_checking();
+        let (env, env_lease) = input.env.snapshot_for_checking(true);
         let nat = env.name_map()["Nat"];
         let (base, lease) = input.t.fork_leased();
         let (_, _, r) = check_job(base.fork(), &env, Store::default(), &early);
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(late.context.get("Nat"), Some(nat));
         input.flush().unwrap();
         input.t.freeze();
-        let (env, env_lease) = input.env.snapshot_for_checking();
+        let (env, env_lease) = input.env.snapshot_for_checking(true);
         let (base, lease) = input.t.fork_leased();
         let (_, warm, r) = check_job(base.fork(), &env, Store::default(), &early);
         r.unwrap();
@@ -474,7 +474,7 @@ mod tests {
         axiom_named(&mut input, crate::nbe::EAGER_REDUCE_NAME, prop);
         let unknown = axiom_named(&mut input, "unknown", at);
         input.t.freeze();
-        let (env, env_lease) = input.env.snapshot_for_checking();
+        let (env, env_lease) = input.env.snapshot_for_checking(true);
         let (base, lease) = input.t.fork_leased();
         let (job, same, other, unknown) = (queued(&input, x), queued(&input, same), queued(&input, other), queued(&input, unknown));
         assert_eq!(same.context.generation, job.context.generation);
@@ -854,7 +854,7 @@ mod tests {
             }).unwrap();
         }
         input.t.freeze();
-        let (env, env_lease) = input.env.snapshot_for_checking();
+        let (env, env_lease) = input.env.snapshot_for_checking(true);
         let order = [0, 1, 2];
         let (base, lease) = input.t.fork_leased();
         let ((r, _, _, panicked, covered), reusable) =
@@ -898,12 +898,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn checking_snapshots_use_dense_tables_only_for_large_batches() {
+        for n in [REORDER_MIN_JOBS - 1, REORDER_MIN_JOBS, REORDER_MIN_JOBS + 1] {
+            let mut input = input_with(1);
+            let names: Vec<_> = (0..n).map(|i| format!("threshold{i}")).collect();
+            queue_identities(&mut input, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            let (workers, batch) = input.dispatch_batch((STORE_BASE_BYTES, STORE_BYTES)).unwrap();
+            let dense = batch.env.checking_cache().is_some_and(|cache| cache.dense_decls.is_some() && cache.decl_meta.is_some());
+            assert_eq!(dense, n >= REORDER_MIN_JOBS);
+            for job in batch.jobs.iter() {
+                let name = job.decl.name;
+                assert!(batch.env.contains_decl(name));
+                assert!(std::ptr::eq(batch.env.get_opt(name).unwrap(), job.decl.as_ref()));
+            }
+            input.settle_batch(workers, batch).unwrap();
+            assert!(!input.t.leased() && !input.env.held());
+        }
+    }
+
     /// Run `settle_batch` on `input`'s queued jobs using a single synthetic worker that yields
     /// `outcome`, or panics when it is `None`, updating `transaction_failed` via `transaction_result`.
     fn settle_synthetic(input: &mut Input, outcome: Option<Outcome>) -> Result<()> {
         let jobs = std::sync::Arc::new(std::mem::take(&mut input.jobs));
         let order = std::sync::Arc::new((0..jobs.len()).collect::<Vec<_>>());
-        let (env, snapshot) = input.env.snapshot_for_checking();
+        let (env, snapshot) = input.env.snapshot_for_checking(true);
         let batch = Batch { snapshot, jobs, env, order, reordered: false, store_base: STORE_BYTES, store_max: STORE_BYTES };
         // The worker needs no terms: its fork's family is gone at once.
         input.t.freeze();
@@ -994,7 +1013,7 @@ mod tests {
             }).unwrap();
         }
         input.t.freeze();
-        let (env, env_lease) = input.env.snapshot_for_checking();
+        let (env, env_lease) = input.env.snapshot_for_checking(true);
         let order: Vec<usize> = (0..10).collect();
         let queues = [std::sync::Mutex::new((0, 0)), std::sync::Mutex::new((0, 10))];
         let (base, lease) = input.t.fork_leased();
@@ -1105,7 +1124,7 @@ mod tests {
         assert!(d > c);
         input.t.freeze();
         let jobs = std::mem::take(&mut input.jobs);
-        let (env, snapshot) = input.env.snapshot_for_checking();
+        let (env, snapshot) = input.env.snapshot_for_checking(true);
         let batch = Batch {
             snapshot,
             order: std::sync::Arc::new((0..jobs.len()).collect()),
