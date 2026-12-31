@@ -179,6 +179,8 @@ pub struct Tasks {
     /// The scope that made each synchronous continuation whose source has no result yet ([`Host::task_scope`]), by address. It has
     /// no state of its own: it runs in the task that completes its source.
     scopes: rustc_hash::FxHashMap<usize, u64>,
+    /// The fiber that closes a scope ([`finish_scope`]): what waits there can't be ended, so continuations run on fibers of their own.
+    closing: Option<usize>,
     sched: Scheduler,
     pub(crate) sync: sync::Waits,
 }
@@ -583,6 +585,7 @@ pub fn finish_scope<H: Host>(rt: &mut Rt<H>) {
             rt.tasks.waiters.values().any(|(task, waiting)| waiting.iter().any(|&i| is_own(rt, i))
                 && task_may_complete_remotely(task.borrow(), rt.tasks.id, std::process::id(), &state))
         };
+    let outer = rt.tasks.closing.replace(cur);
     let (mut waits, mut is_late, mut is_polled) = (0, false, false);
     loop {
         // What is complete already is delivered first, also when only a continuation is left to run.
@@ -623,6 +626,7 @@ pub fn finish_scope<H: Host>(rt: &mut Rt<H>) {
     dependents.retain(|_, (_, waiting)| !waiting.is_empty());
     rt.tasks.dependents = dependents;
     for task in left { fail_task(rt, task.borrow(), Trap(SCOPE_ENDED.into())); }
+    rt.tasks.closing = outer;
     if is_late {
         let _ = crate::prims::io::eprintln(rt, &format!("warning: a task still ran {} s after the elaboration that started it, and was ended", SCOPE_END / 1000));
     }
@@ -888,6 +892,10 @@ fn schedule<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<()> {
         }
         return Ok(());
     }
+    if kind & (SYNC | FORWARD) == SYNC && rt.tasks.closing == Some(rt.tasks.sched.current) {
+        start_task(rt, task);
+        return Ok(());
+    }
     rt.tasks.scopes.remove(&task.borrow().addr());
     if let Err(error) = advance(rt, task.borrow()) {
         let trail = rt.peek_trap_frames();
@@ -923,15 +931,16 @@ pub(crate) fn flush_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {
 }
 
 fn run_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {
+    let mut error = None;
     for address in take_dropped_promises() {
         // A waiter or dependent owns the task. The address alone may refer to a freed cell.
         let task = rt.tasks.dependents.get(&address).map(|(t, _)| t.clone())
             .or_else(|| rt.tasks.waiters.get(&address).map(|(t, _)| t.clone()));
-        if let Some(task) = task && task.borrow().task_result().is_some() {
-            run_dependents(rt, task.borrow())?;
+        if let Some(task) = task && task.borrow().task_result().is_some() && let Err(e) = run_dependents(rt, task.borrow()) {
+            error.get_or_insert(e);
         }
     }
-    Ok(())
+    error.map_or(Ok(()), Err)
 }
 
 /// A pure task whose only reference is the queue entry can be dropped.
@@ -2038,6 +2047,42 @@ mod tests {
             assert!(source.borrow().task_result().is_some());
             finish_scope(&mut rt);
             assert!(try_result(after.borrow()).unwrap().is_some(), "{kind}");
+        }
+    }
+
+    /// A synchronous continuation that a closing scope still runs can be ended like any other task.
+    #[test]
+    fn a_closing_scope_ends_a_continuation_that_sleeps() {
+        fn long_sleep(rt: &mut Rt<Scoped>, _args: &[u64]) -> R<u64> {
+            loop { sleep(rt, 5)?; }
+        }
+        let _event_loop = crate::interp::tests::TASK_UV_TEST.lock().unwrap();
+        let mut rt = Rt::new(Scoped { open: 1, running: 1 });
+        rt.over("long_sleep", long_sleep, crate::interp::Own::Borrow);
+        let f = named(&mut rt, "long_sleep", 1, vec![]);
+        let promise = new_promise(&mut rt);
+        let task = submit(&mut rt, SYNC, promise.borrow().task().to_owned(), f, 0).unwrap();
+        drop(promise);
+        finish_scope(&mut rt);
+        assert!(try_result(task.borrow()).err().unwrap().0.contains(SCOPE_ENDED));
+    }
+
+    /// Of several dropped promises, one whose continuation fails doesn't keep the others from their own.
+    #[test]
+    fn every_dropped_promise_is_delivered() {
+        for closes in [true, false] {
+            let mut rt = Rt::new(Scoped { open: 1, running: 1 });
+            rt.over_typed("prim_get", option_get_or_block());
+            let good = identity(&mut rt);
+            let bad = named(&mut rt, "prim_get", 3, vec![Obj::scalar(0), Obj::scalar(0)]);
+            let (p, q) = (new_promise(&mut rt), new_promise(&mut rt));
+            let fails = submit(&mut rt, SYNC, p.borrow().task().to_owned(), bad, 0).unwrap();
+            let runs = submit(&mut rt, SYNC, q.borrow().task().to_owned(), good, 0).unwrap();
+            drop(p);
+            drop(q);
+            if closes { finish_scope(&mut rt) } else { assert!(run_until(&mut rt, || false).is_err()) }
+            assert!(try_result(fails.borrow()).is_err_and(|e| !e.0.contains(SCOPE_ENDED)), "{closes}");
+            assert!(try_result(runs.borrow()).unwrap().is_some(), "{closes}");
         }
     }
 }
