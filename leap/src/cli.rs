@@ -8276,11 +8276,16 @@ impl Workspace {
     /// revision (`build::dependency_cache::key`), one archive each: the package with the most of the plan's modules
     /// first, those the plan has none of last, in the manifest's order.
     fn package_keys(&self, plan: &Plan) -> Vec<(String, crate::artifact::Hash)> {
+        self.package_keys_by_size(|| packages_by_size(&plan.dependencies()))
+    }
+
+    /// Defer the sizes so `package_keys` can skip ordering the dependencies when there is no manifest.
+    fn package_keys_by_size<'a>(&self, by_size: impl FnOnce() -> Vec<(&'a str, usize)>) -> Vec<(String, crate::artifact::Hash)> {
         let read = |path: &Path| std::fs::read_to_string(path).ok();
         let Some(manifest) = read(&self.dir.join("lake-manifest.json")) else { return Vec::new() };
         let pins = crate::build::dependency_cache::pinned(&manifest).unwrap_or_default();
         let base = load_manifest(&self.base).key();
-        let mut packages: Vec<&str> = packages_by_size(&plan.dependencies()).into_iter().map(|(p, _)| p).collect();
+        let mut packages: Vec<&str> = by_size().into_iter().map(|(p, _)| p).collect();
         for (name, _) in &pins {
             if !packages.contains(&name.as_str()) { packages.push(name); }
         }
@@ -8293,11 +8298,14 @@ impl Workspace {
     /// The archives `leap cache get` fetches, of the workspace's dependency packages ([`Workspace::package_keys`]), a package after those it
     /// depends on.
     fn archives(&self, plan: &Plan) -> Vec<Archive> {
-        let mut modules: std::collections::HashMap<&str, usize> = Default::default();
         let dependencies = plan.dependencies();
+        let keys = self.package_keys_by_size(|| packages_by_size(&dependencies));
+        if keys.is_empty() { return Vec::new(); }
+        let mut modules: std::collections::HashMap<&str, usize> = Default::default();
         for m in &dependencies { if let Some(p) = m.package.as_deref() { *modules.entry(p).or_default() += 1; } }
-        let mut archives: Vec<Archive> = self.package_keys(plan).into_iter().map(|(package, key)| {
-            let closure = self.package_closure(plan, &package);
+        let imports = Self::package_imports(&dependencies);
+        let mut archives: Vec<Archive> = keys.into_iter().map(|(package, key)| {
+            let closure = self.package_closure(&imports, &package);
             Archive { modules: modules.get(package.as_str()).copied().unwrap_or(0), package, key, closure }
         }).collect();
         // A package's closure holds the closure of each package it depends on, and itself besides: it comes after them.
@@ -8320,17 +8328,21 @@ impl Workspace {
         (tops.len() == 1).then(|| tops[0])
     }
 
-    /// The dependency package `package` and the packages it depends on, transitively: those its own manifest pins and
-    /// those whose modules the plan's modules of it import.
-    fn package_closure(&self, plan: &Plan, package: &str) -> std::collections::BTreeSet<String> {
-        let deps = plan.dependencies();
+    /// The packages each dependency package imports through its modules.
+    fn package_imports<'a>(deps: &[&'a crate::build::plan::Module]) -> PackageImports<'a> {
         let package_of: std::collections::HashMap<&str, &str> =
             deps.iter().filter_map(|m| Some((m.name.as_str(), m.package.as_deref()?))).collect();
-        let mut imports: std::collections::HashMap<&str, std::collections::BTreeSet<&str>> = Default::default();
-        for m in &deps {
+        let mut imports = PackageImports::default();
+        for m in deps {
             let Some(p) = m.package.as_deref() else { continue };
             imports.entry(p).or_default().extend(m.dependencies().filter_map(|d| package_of.get(d).copied()).filter(|&q| q != p));
         }
+        imports
+    }
+
+    /// The dependency package `package` and the packages it depends on, transitively: those its own manifest pins and
+    /// those whose modules the plan's modules of it import.
+    fn package_closure(&self, imports: &PackageImports<'_>, package: &str) -> std::collections::BTreeSet<String> {
         let mut closure = std::collections::BTreeSet::new();
         let mut todo = vec![package.to_string()];
         while let Some(p) = todo.pop() {
@@ -8341,13 +8353,23 @@ impl Workspace {
         closure
     }
 
-    /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set, if it imports any, and the one that
-    /// the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a file with other imports.
+    /// Leave ready what the first build over the dependencies reads: the workspace's dependency set, or while it imports none, the one that
+    /// the derived files are of which a get took.
     fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) {
-        let own = if plan.dependencies_unordered().is_empty() { None } else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
-        let base = load_set(&self.base);
-        let derived = self.derived_sets(plan, native_keys, &base, cfg).next().filter(|dir| own.as_ref() != Some(dir));
-        for dir in own.iter().chain(&derived) { self.make_ready(plan, dir, cfg); }
+        let set = if plan.dependencies_unordered().is_empty() { self.derived_sets(plan, native_keys, &load_set(&self.base), cfg).next() }
+            else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
+        if let Some(set) = set { self.make_ready(plan, &set, cfg); }
+    }
+
+    /// Leave ready the dependency set that the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a
+    /// file whose imports the workspace's own set lacks, unless it is. It runs no job of the project.
+    fn ready_derived(&self, cfg: BuildCfg) {
+        self.allow(ProjectWork::None);
+        let plan = self.plan(&[], cfg);
+        let (rows, verified) = self.available_natives(&plan);
+        let native_keys = plan.native_fingerprints(&rows, &verified);
+        let set = self.derived_sets(&plan, &native_keys, &load_set(&self.base), cfg).next().filter(|set| !is_ready(set));
+        if let Some(set) = set { self.make_ready(&plan, &set, cfg); }
     }
 
     /// Admit the downloaded archives `downloads` ([`download_archives`]), a package's after those it depends on, each
@@ -8524,8 +8546,8 @@ impl Workspace {
         cfg: BuildCfg) -> std::collections::HashMap<crate::artifact::Hash, String>
     {
         let keys_of = |plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>| -> std::collections::HashMap<crate::artifact::Hash, String> {
-            let closure = self.package_closure(plan, package);
             let deps = plan.dependencies();
+            let closure = self.package_closure(&Self::package_imports(&deps), package);
             let modules: Vec<&crate::build::plan::Module> =
                 deps.iter().copied().filter(|m| m.package.as_deref().is_some_and(|p| closure.contains(p))).collect();
             let own: std::collections::HashSet<&str> =
@@ -9269,14 +9291,16 @@ impl Workspace {
     }
 
     /// `leap cache complete`, which a build starts ([`Workspace::complete_in_background`]): the workspace's dependencies'
-    /// partial artifacts completed, at the lowest priority, by one such process at a time; the exit status. Once they
-    /// are, no build starts it again until an archive brings more.
+    /// partial artifacts completed, and the set of the derived files that came with them made ready ([`Workspace::ready_derived`]), at the
+    /// lowest priority, by one such process at a time; the exit status. Once they are, no build starts it again until an archive brings more.
     fn cache_complete(&self, cfg: BuildCfg) -> i32 {
         let _ = leap_sys::uv::setpriority(0, 19);
         let lock = self.state.join("completion.lock");
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else { return 1 };
         if file.try_lock().is_err() { return 0; }
-        self.complete_dependencies(cfg)
+        let status = self.complete_dependencies(cfg);
+        if status == 0 && let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) { self.ready_derived(cfg); }
+        status
     }
 
     /// The partial artifacts of the workspace's dependencies completed, and the completion pending when it started no
@@ -10045,6 +10069,8 @@ impl Workspace {
         });
     }
 }
+
+type PackageImports<'a> = std::collections::HashMap<&'a str, std::collections::BTreeSet<&'a str>>;
 
 /// A dependency package of the workspace, whose archive `leap cache get` asks for ([`Workspace::archives`]).
 struct Archive {
@@ -13063,10 +13089,15 @@ fn set_modules(dir: &Path, base: &crate::build::deps::DependencySet) -> Option<S
     (is_over && crate::build::deps::DependencySet::is_complete(dir)).then(|| rest.to_owned())
 }
 
-/// The dependency sets over `base` in the user's cache, each with the lines of its modules past those ([`set_modules`]).
+/// The dependency sets over `base` in the user's cache, each with the lines of its modules past those ([`set_modules`]): those in their
+/// places, whose names are their keys, and none that a process still writes beside its place.
 fn sets_over(base: &crate::build::deps::DependencySet) -> impl Iterator<Item = (PathBuf, String)> {
-    std::fs::read_dir(crate::elab::lean_meta::cache_dir().join("sets")).into_iter().flatten()
-        .filter_map(|set| { let dir = set.ok()?.path(); let modules = set_modules(&dir, base)?; Some((dir, modules)) })
+    std::fs::read_dir(crate::elab::lean_meta::cache_dir().join("sets")).into_iter().flatten().filter_map(|set| {
+        let set = set.ok()?;
+        crate::artifact::of_hex(set.file_name().to_str()?).ok()?;
+        let modules = set_modules(&set.path(), base)?;
+        Some((set.path(), modules))
+    })
 }
 
 /// Whether the user's cache has the snapshot and the kernel image of the set `dir`.
