@@ -559,12 +559,14 @@ pub fn finish<H: Host>(rt: &mut Rt<H>) -> R<()> {
         s.queue(cur, false);
         if let Some(next) = s.next() {
             switch_to(rt, next);
-        } else if !run_ready(rt)? && !crate::prims::uv::run_once(rt)? {
+        } else if !run_ready(rt)? {
             // Looking for ready tasks can have woken a fiber.
-            let s = &mut rt.tasks.sched;
-            let next = match s.next() { None => s.next_of_any(), next => next };
-            let Some(next) = next else { return Ok(()) };
-            switch_to(rt, next);
+            if let Some(next) = rt.tasks.sched.next() {
+                switch_to(rt, next);
+            } else if !crate::prims::uv::run_once(rt)? {
+                let Some(next) = rt.tasks.sched.next_of_any() else { return Ok(()) };
+                switch_to(rt, next);
+            }
         }
     }
 }
@@ -1395,6 +1397,29 @@ mod tests {
         });
         assert!(rt.tasks.sched.commands.is_empty(), "caller ran with the command still open");
         task_value(&mut rt, command).unwrap();
+    }
+
+    /// At the end of a program, a dropped promise wakes a fiber before the event loop waits for an event.
+    #[test]
+    fn finish_delivers_a_dropped_promise_before_waiting_for_io() {
+        use std::sync::atomic::AtomicBool;
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn tick(_: *mut c_void) { FIRED.store(true, Ordering::Relaxed); }
+        let mut rt = Rt::new(NoHost);
+        let timer = crate::prims::uv::UvHandle::timer().unwrap();
+        let promise = new_promise(&mut rt);
+        let dropped = promise.borrow().task().to_owned();
+        let child = pending_task(&mut rt, Obj::scalar(0));
+        spawn(&mut rt, child, HostState::default(), move |rt| {
+            task_value(rt, dropped)?;
+            timer.timer_stop();
+            timer.close();
+            Ok(())
+        });
+        assert_eq!(timer.timer_start(tick, 100, 0), 0);
+        drop(promise);
+        finish(&mut rt).unwrap();
+        assert!(!FIRED.load(Ordering::Relaxed));
     }
 
     /// The turn of a command starts when the fiber is woken, not when the fiber gave way to another while it was blocked.
