@@ -1378,6 +1378,7 @@ fn inference_and_checking_report_the_constant_with_its_universe_arguments() {
 #[test]
 fn overlapping_patterns_on_dependent_families_have_equations() {
     check_project(&[("CompPoly", include_str!("../fixtures/match_overlap_types.lean"))]);
+}
 
 /// Reducing a `match` fails where its matcher is no constant of the view, as that of a definition whose body isn't exposed.
 #[test]
