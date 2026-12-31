@@ -1100,7 +1100,7 @@ fn capture_outer_pending<C: Core>(rt: &mut Rt<H<C>>, in_file: bool) -> Vec<(Name
     }
     let mut out = Vec::new();
     for &n in engine.isolated_outer_pending.iter().chain(engine.kernel_pending.iter()) {
-        if let Some(i) = engine.env.index_of(n)
+        if let Some(i) = engine.const_index(n)
             && !out.iter().any(|&(m, _)| m == n)
         {
             out.push((n, i));
@@ -1112,7 +1112,7 @@ fn capture_outer_pending<C: Core>(rt: &mut Rt<H<C>>, in_file: bool) -> Vec<(Name
 /// Filter `captured` (`capture_outer_pending`) to entries whose exact installation is visible in `core`.
 fn filter_visible_outer_pending<C: Core>(core: &C, captured: Vec<(Name, usize)>) -> Vec<Name> {
     captured.into_iter()
-        .filter_map(|(n, i)| (core.env().index_of(n) == Some(i)).then_some(n))
+        .filter_map(|(n, i)| (core.const_index(n) == Some(i)).then_some(n))
         .collect()
 }
 
