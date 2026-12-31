@@ -803,7 +803,7 @@ impl Headers {
         let fetched = leap_sys::process::scope(|s| {
             let fetches: Vec<_> = lacking.iter().enumerate().map(|(i, (package, key, modules))| {
                 let staging = &staging;
-                s.spawn_join(move || Self::of_package(server, staging, i, key, modules).map_err(|e| format!("{package}: {e}")))
+                s.spawn_join(move || Self::of_package(server, cache, staging, i, key, modules).map_err(|e| format!("{package}: {e}")))
             }).collect();
             fetches.into_iter().map(|f| f.join().expect("a download of headers")).collect::<Result<Vec<Vec<Hash>>, String>>()
         })?;
@@ -812,11 +812,9 @@ impl Headers {
     }
 
     /// The headers of the modules `modules` of the package of `key`, the `i`th, with their index entries: the entries' keys.
-    fn of_package(server: &str, staging: &Path, i: usize, key: &Hash, modules: &std::collections::BTreeSet<String>) -> Result<Vec<Hash>, String> {
+    fn of_package(server: &str, cache: &Path, staging: &Path, i: usize, key: &Hash, modules: &std::collections::BTreeSet<String>) -> Result<Vec<Hash>, String> {
         let url = format!("{server}/{}", manifest_path(key));
-        let compressed = staging.join(format!("manifest-{i}.json.zst"));
-        if !fetch(&url, &compressed, false)? { return Err(format!("{url}: not on the server")); }
-        let manifest = std::fs::File::open(&compressed).map_err(|e| e.to_string()).and_then(read_manifest).map_err(|e| format!("{url}: {e}"))?;
+        let manifest = manifest_of(server, key, cache, staging)?.ok_or_else(|| format!("{url}: not on the server"))?;
         let singles = manifest.singles.as_ref().ok_or_else(|| format!("{url}: no single artifacts"))?;
         if !is_sha256(&singles.id) { return Err(format!("{url}: single artifacts not named by a SHA-256")); }
         let (hashes, pieces) = singles.places().map_err(|e| format!("{url}: {e}"))?;
@@ -884,13 +882,10 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
     let staging = tempdir(cache, DOWNLOAD)?;
     let result = (|| {
         // The manifest first, small: a package the server lacks is known before anything large downloads.
-        let compressed = staging.join("manifest.json.zst");
-        if !fetch(&url, &compressed, false)? {
+        let Some(manifest) = manifest_of(server, key, cache, &staging)? else {
             std::fs::write(&missing, format!("{url}\n")).map_err(|e| format!("{}: {e}", missing.display()))?;
             return Ok(None);
-        }
-        let file = std::fs::File::open(&compressed).map_err(|e| format!("{}: {e}", compressed.display()))?;
-        let manifest = read_manifest(file).map_err(|e| format!("{url}: {e}"))?;
+        };
         if recorded.is_none() { derived = derived.filter(|ask| (ask.taken)(!manifest.derived.is_empty()) || manifest.derived.is_empty()); }
         let derived_marker = derived.map(|ask| (marker.with_extension("derived"), ask.graph, ask.toolchain));
         downloading();
@@ -903,7 +898,7 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         let streamed = match &needed {
             None => None,
             Some(needed) => Some(match chosen(&manifest, needed).map_err(|e| format!("{url}: {e}"))? {
-                Some(some) => stream_singles(server, &some, &staging)?,
+                Some(some) => stream_singles(server, &some, &staging, progress)?,
                 None => stream_packs(server, &url, &manifest, &staging, progress)?,
             }),
         };
@@ -1001,9 +996,38 @@ fn chosen<'a>(manifest: &'a Manifest, needed: &Needed) -> Result<Option<SomeOf<'
     Ok((bytes < singles.packs).then_some(SomeOf { singles, pieces, hashes, taken }))
 }
 
+/// How much of a download has come, on standard error, a line that goes when the download ends.
+struct Progress {
+    all: u64,
+    came: u64,
+    /// When it was last drawn: none when it isn't shown.
+    drawn: Option<std::time::Instant>,
+}
+
+impl Progress {
+    /// Of a download of `all` bytes, when it is `wanted` and standard error is a terminal.
+    fn of(wanted: bool, all: u64) -> Self {
+        Progress { all, came: 0, drawn: (wanted && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(std::time::Instant::now) }
+    }
+
+    fn came(&mut self, bytes: u64) {
+        self.came += bytes;
+        let Some(drawn) = self.drawn.as_mut().filter(|drawn| drawn.elapsed().as_millis() >= 100) else { return };
+        *drawn = std::time::Instant::now();
+        let _ = write!(std::io::stderr(), "\r{} of {} MB", self.came / 1_000_000, self.all / 1_000_000);
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.drawn.is_some() { let _ = write!(std::io::stderr(), "\r\x1b[K"); }
+    }
+}
+
 /// The single artifacts `some`, from the server directory `server` into `staging`, unpacked while they arrive, as a pack's are ([`stream_packs`]):
 /// not checked yet ([`check_packs`]). The size of what was asked for.
-fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path) -> Result<(Vec<StreamedPack>, u64), String> {
+/// With `progress`, how much has come on standard error when it is a terminal.
+fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path, progress: bool) -> Result<(Vec<StreamedPack>, u64), String> {
     use std::sync::{atomic::{AtomicU64, Ordering}, mpsc::sync_channel, Mutex};
     if some.taken.is_empty() { return Ok((Vec::new(), 0)); }
     let id = &some.singles.id;
@@ -1049,8 +1073,10 @@ fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path) -> Result<(Ve
         }
         let send = send;
         let wanted = some.taken.iter().map(|&i| some.singles.piece(super::singles::Part::First, i));
+        let mut shown = Progress::of(progress, wanted.clone().map(|i| some.pieces.place(i)).map(|(start, end)| end - start).sum());
         super::stretches::fetch(&url, &some.pieces, wanted, &staging.join("curl-singles.err"), |i, piece| {
             if files.lock().expect("the files").is_err() { return Err("a piece that does not unpack".into()); }
+            shown.came(piece.len() as u64);
             send.send((i, piece)).map_err(|_| "no reader of the pieces".into())
         })
     });
@@ -1633,6 +1659,20 @@ pub(crate) fn write_manifest(key: &Hash, manifest: &Manifest, out: &Path) -> Res
     std::fs::write(&staging, bytes).map_err(|e| format!("{}: {e}", staging.display()))?;
     if !put(&staging, &path)? { return Err(format!("{}: packed already", path.display())); }
     Ok(path)
+}
+
+/// The manifest of `key` from the user's cache `cache`, where it stays (`downloads/VERSION/KEY.manifest`) for the modules that a workspace
+/// comes to need later, or from the server directory `server`, by way of `staging`: none when that has none. It never changes under its key.
+fn manifest_of(server: &str, key: &Hash, cache: &Path, staging: &Path) -> Result<Option<Manifest>, String> {
+    let kept = download_marker(cache, key).with_extension("manifest");
+    if let Ok(file) = std::fs::File::open(&kept) && let Ok(manifest) = read_manifest(file) { return Ok(Some(manifest)); }
+    let url = format!("{server}/{}", manifest_path(key));
+    let compressed = staging.join(format!("manifest-{}.json.zst", leap_sys::fs::unique_name()));
+    if !fetch(&url, &compressed, false)? { return Ok(None); }
+    let manifest = std::fs::File::open(&compressed).map_err(|e| e.to_string()).and_then(read_manifest).map_err(|e| format!("{url}: {e}"))?;
+    let dir = kept.parent().expect("the downloads' directory");
+    std::fs::create_dir_all(dir).and_then(|()| std::fs::rename(&compressed, &kept)).map_err(|e| format!("{}: {e}", kept.display()))?;
+    Ok(Some(manifest))
 }
 
 /// The manifest that `file`, from the server, holds compressed.
