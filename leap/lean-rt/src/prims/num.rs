@@ -901,17 +901,17 @@ mod tests {
         let huge = Obj::<Nat>::of_big(BigInt::one() << 100usize);
         let huge_small = Obj::<Nat>::of_u64(1_000_000);
 
-        assert_eq!(nat_op(zero.borrow(), huge.borrow(), nat_shiftl_fast, nat_shiftl_slow).unwrap().borrow().big(), BigInt::zero());
-        assert_eq!(nat_op(zero.borrow(), huge_small.borrow(), nat_shiftl_fast, nat_shiftl_slow).unwrap().borrow().big(), BigInt::zero());
-        assert_eq!(nat_op(three.borrow(), four.borrow(), nat_shiftl_fast, nat_shiftl_slow).unwrap().borrow().big(), BigInt::from(48u64));
+        assert_eq!(nat_shiftl_val(zero.borrow(), huge.borrow()).borrow().big(), BigInt::zero());
+        assert_eq!(nat_shiftl_val(zero.borrow(), huge_small.borrow()).borrow().big(), BigInt::zero());
+        assert_eq!(nat_shiftl_val(three.borrow(), four.borrow()).borrow().big(), BigInt::from(48u64));
 
-        assert_eq!(nat_op(one.borrow(), huge.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::one());
-        assert_eq!(nat_op(one.borrow(), huge_small.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::one());
-        assert_eq!(nat_op(zero.borrow(), huge.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::zero());
-        assert_eq!(nat_op(zero.borrow(), huge_small.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::zero());
-        assert_eq!(nat_op(zero.borrow(), zero.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::one());
-        assert_eq!(nat_op(huge.borrow(), zero.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::one());
-        assert_eq!(nat_op(three.borrow(), four.borrow(), nat_pow_fast, nat_pow_slow).unwrap().borrow().big(), BigInt::from(81u64));
+        assert_eq!(nat_pow_val(one.borrow(), huge.borrow()).borrow().big(), BigInt::one());
+        assert_eq!(nat_pow_val(one.borrow(), huge_small.borrow()).borrow().big(), BigInt::one());
+        assert_eq!(nat_pow_val(zero.borrow(), huge.borrow()).borrow().big(), BigInt::zero());
+        assert_eq!(nat_pow_val(zero.borrow(), huge_small.borrow()).borrow().big(), BigInt::zero());
+        assert_eq!(nat_pow_val(zero.borrow(), zero.borrow()).borrow().big(), BigInt::one());
+        assert_eq!(nat_pow_val(huge.borrow(), zero.borrow()).borrow().big(), BigInt::one());
+        assert_eq!(nat_pow_val(three.borrow(), four.borrow()).borrow().big(), BigInt::from(81u64));
     }
 
     #[test]
