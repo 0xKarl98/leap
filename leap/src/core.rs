@@ -1155,7 +1155,7 @@ impl Core for Meta {
                 self.refusal_source = Some(RefusalSource::decls(pending.into_iter().cloned().collect()));
                 return Err(e);
             }
-            self.kernel_pending.clear();
+            self.clear_kernel_pending();
         }
         Ok(())
     }
@@ -1183,7 +1183,7 @@ impl Core for Meta {
                 self.refusal_source = Some(RefusalSource::decls(pending.into_iter().cloned().collect()));
                 return Err(e);
             }
-            self.kernel_pending.clear();
+            self.clear_kernel_pending();
         }
         self.clear_kernel_report();
         let Some(kernel) = self.kernel.as_mut() else { return Ok(None) };
