@@ -113,11 +113,43 @@ mod tests {
                     }
                 }
             };
+            // What a module's imports see, all at once, is what each sees by itself. Constant `c` is module `c`'s, and 3's is module 9's too.
+            modules.of_const = (0..16).collect::<Vec<u32>>().into();
+            modules.adopted = FxHashMap::from_iter([(3, vec![(9, Exported::AsIs)])]).into();
+            modules.adopted_bits = vec![1 << 3].into();
+            let check_views = |modules: &Modules| {
+                for m in 0..modules.names.len() as u32 {
+                    let direct: Vec<u32> = modules.imports[m as usize].iter().map(|i| i.module).collect();
+                    let Some(views) = modules.views_of_imports(m) else {
+                        assert!(modules.imports.iter().enumerate().any(|(u, imports)| imports.iter().any(|i| i.module as usize >= u)), "seed {seed}: a graph in order has views");
+                        continue;
+                    };
+                    let seen: Vec<ModuleSet> = direct.iter().map(|&x| modules.visible(x)).collect();
+                    for u in 0..modules.names.len() {
+                        for (d, set) in seen.iter().enumerate() {
+                            let access = if views.all[u] >> d & 1 != 0 { 3 } else { views.exported[u] >> d & 1 };
+                            assert_eq!(access, set.access(u as u32), "seed {seed}, {m}'s import {}, of {u}", direct[d]);
+                        }
+                    }
+                    let own = modules.visible(m);
+                    for a in 0..16u32 {
+                        for b in 0..a {
+                            let mut holders = vec![a, b];
+                            if a == 3 || b == 3 { holders.push(9); }
+                            holders.retain(|&h| h != m);
+                            let alike = direct.iter().zip(&seen).any(|(x, set)| holders.iter().all(|&h| h != *x && set.access(h) == own.access(h)));
+                            assert_eq!(modules.seen_alike_by_an_import(&views, &own, m, &[a, b]), alike, "seed {seed}, root {m}, constants {a} and {b}");
+                        }
+                    }
+                }
+            };
             check(&modules);
+            check_views(&modules);
             let saved = modules.clone();
             let replacement = modules.stand_in(5);
             check(&modules);
             check(&saved);
+            check_views(&modules);
             for (before, after) in saved.imports.iter().zip(modules.imports.iter()) {
                 if before.iter().any(|i| i.module == 5) {
                     assert!(!after.iter().any(|i| i.module == 5));
@@ -1322,6 +1354,9 @@ pub(crate) fn bodies_seen<I: Iterator<Item = u32>>(root: u32, all: impl Fn(u32) 
     }
     private
 }
+
+/// The direct imports of a module, and by module the bits of those that see all of it, and of those that see its exports alone.
+pub(crate) struct ViewsOfImports { direct: Vec<u32>, all: Vec<u64>, exported: Vec<u64> }
 
 /// Access to declarations along an import path. The root's private import level applies transitively.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2845,6 +2880,47 @@ impl Modules {
                 .iter()
                 .any(|&(m, form)| loaded.contains(m) && (form == Exported::AsIs || !self.is_module[m as usize]))
         })
+    }
+
+    /// What the first 64 direct imports of `m` see themselves: a bit for each of them. None when a module comes before one it imports.
+    pub(crate) fn views_of_imports(&self, m: u32) -> Option<ViewsOfImports> {
+        // By module and level, the direct imports that reach it so.
+        let mut reached = vec![[0u64; 3]; self.imports.len()];
+        let slot = |level: ImportAccess| match level { ImportAccess::Exported => 0, ImportAccess::All => 1, ImportAccess::Legacy => 2 };
+        let direct: Vec<u32> = self.imports[m as usize].iter().take(64).map(|i| i.module).collect();
+        for (d, &x) in direct.iter().enumerate() {
+            let level = if self.is_module(x) { ImportAccess::All } else { ImportAccess::Legacy };
+            reached[x as usize][slot(level)] |= 1 << d;
+        }
+        for u in (0..self.imports.len()).rev() {
+            let by = reached[u];
+            if by == [0; 3] { continue; }
+            for i in &self.imports[u] {
+                if i.module as usize >= u { return None; }
+                for level in [ImportAccess::Exported, ImportAccess::All, ImportAccess::Legacy] {
+                    if by[slot(level)] != 0 && let Some(through) = level.through(i) {
+                        reached[i.module as usize][slot(through)] |= by[slot(level)];
+                    }
+                }
+            }
+        }
+        Some(ViewsOfImports { direct, all: reached.iter().map(|r| r[1] | r[2]).collect(), exported: reached.iter().map(|r| r[0] & !(r[1] | r[2])).collect() })
+    }
+
+    /// Whether a direct import of `current` sees each module that has one of the constants `slots` just as `v` does, and has none of them itself. Its own
+    /// import has compared them then ([`crate::meta::Meta::import_conflict`]).
+    pub(crate) fn seen_alike_by_an_import(&self, views: &ViewsOfImports, v: &ModuleSet, current: u32, slots: &[u32]) -> bool {
+        let mut alike = u64::MAX >> (64 - views.direct.len().max(1));
+        for &i in slots {
+            let adopters = if self.has_adopted(i as usize) { self.adopted.get(&i) } else { None };
+            for h in std::iter::once(self.of_const[i as usize]).chain(adopters.into_iter().flatten().map(|&(h, _)| h)) {
+                if h == current { continue; }
+                let (all, exported) = (views.all[h as usize], views.exported[h as usize]);
+                alike &= match v.access(h) { 0 => !(all | exported), 1 => exported, _ => all };
+                for (d, &x) in views.direct.iter().enumerate() { if x == h { alike &= !(1 << d); } }
+            }
+        }
+        !views.direct.is_empty() && alike != 0
     }
 
     /// The modules but `current` that `rank` ranks and through which `v` sees constant `i`: its owner and any adopters.
