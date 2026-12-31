@@ -604,6 +604,12 @@ fn refine_lift_syntax_has_its_reference_positions() {
     check_project(&[("CompPoly", include_str!("../fixtures/tactic_refine_lift_positions.lean"))]);
 }
 
+/// A macro's expansion has the coercions its definition was elaborated with, Lean's and the project's.
+#[test]
+fn macro_expansions_have_their_quotations_coercions() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/macro_coercions.lean"))]);
+}
+
 /// A `·` function's expansion rebuilds the nodes it passes through as synthetic: a deprecated syntax inside one is
 /// reported at the macro.
 #[test]
