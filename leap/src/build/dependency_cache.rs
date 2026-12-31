@@ -1160,9 +1160,9 @@ fn extract(archive: impl Read, what: &str, staging: &Path, role: Role) -> Result
     // The decoders' alone: when the last of them has ended, however it did, nothing more can be sent.
     let received = std::sync::Arc::new(std::sync::Mutex::new(received));
     let failed = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
+    leap_sys::process::scope(|scope| {
         let failed = &failed;
-        let decoders: Vec<_> = std::iter::repeat_n(received, DECODERS).map(|received| scope.spawn(move || -> Result<Vec<PathBuf>, String> {
+        let decoders: Vec<_> = std::iter::repeat_n(received, DECODERS).map(|received| scope.spawn_join(move || -> Result<Vec<PathBuf>, String> {
             let mut files = Vec::new();
             let mut result = Ok(());
             loop {
@@ -1174,6 +1174,8 @@ fn extract(archive: impl Read, what: &str, staging: &Path, role: Role) -> Result
                 if result.is_err() { failed.store(true, std::sync::atomic::Ordering::Release); }
             }
         })).collect();
+        // It goes before the decoders, which end once it has and are waited for when they go, also in a panic.
+        let sent = sent;
         let files = extract_with(archive, what, staging, role, || !failed.load(std::sync::atomic::Ordering::Acquire), |group| sent.send(group).is_ok());
         drop(sent);
         // A decoder's failure ended the stream: it is the cause.
