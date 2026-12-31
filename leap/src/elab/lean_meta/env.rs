@@ -6719,7 +6719,7 @@ lean_rt::prim! {
             let modules = if checked_env.is_module() { e.m.import_all_modules() } else { &[] };
             if own_header && !st.names.is_private(n)
                 && std::iter::once(module).chain(modules.iter().copied()).all(|m| st.names.private_prefix(m, n).is_none())
-                && !e.m.env().proof_may_declare(st, n)
+                && !e.m.env().public_proof_may_declare(st, n)
                 && super::reserved::only_builtin_reserved_predicates(rt, env.borrow())?
             {
                 return Ok(Obj::scalar(0));

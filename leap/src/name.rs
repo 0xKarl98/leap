@@ -790,17 +790,6 @@ impl Names {
         let prefix = self.find(self.find_append(private, module)?, Part::Num(0))?;
         self.find(prefix, self.part(self.root(n))).map(|_| prefix)
     }
-    /// The components of `n` without a private name's prefix (`privateToUserName`).
-    pub fn user_parts(&self, n: Name) -> Vec<Part> {
-        let mut parts = self.parts(n);
-        if self.is_private(n)
-            && let Some(i) = parts.iter().position(|p| matches!(p, Part::Num(_)))
-            && parts[i] == Part::Num(0)
-        {
-            parts.drain(..=i);
-        }
-        parts
-    }
     pub fn is_private(&self, n: Name) -> bool {
         let r = self.root(n);
         self.last_str(r) == Some("_private")

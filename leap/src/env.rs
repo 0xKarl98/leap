@@ -2206,8 +2206,18 @@ impl Env {
     ) -> Option<(Name, usize)> {
         if self.consts.pending.is_empty() || name == Name::ANON { return None; }
         let names = &st.names;
+        // privateToUserName drops only the private module prefix.
         // Macro scopes remain part of the name in the normalized trie.
-        let user = |n| names.user_parts(n);
+        let user = |n| {
+            let mut parts = names.parts(n);
+            if names.is_private(n)
+                && let Some(i) = parts.iter().position(|p| matches!(p, crate::name::Part::Num(_)))
+                && parts[i] == crate::name::Part::Num(0)
+            {
+                parts.drain(..=i);
+            }
+            parts
+        };
         let private = names.is_private(name);
         let mut query = None;
         let (parent, i, _, exact) = self.consts.pending.iter().filter_map(|(&local, p)| {
@@ -2226,13 +2236,15 @@ impl Env {
         (!exact).then_some((parent, i))
     }
 
-    /// Whether a pending proof can declare `n`, or `n` made private: names that the store may not have yet (`proof_parent`).
-    pub(crate) fn proof_may_declare(&self, st: &Store, n: Name) -> bool {
-        let names = &st.names;
-        self.consts.pending.values().any(|p| {
-            let parent = p.signature.name;
-            if names.is_private(parent) { names.parts(n).starts_with(&names.user_parts(parent)) } else { names.is_prefix_of(parent, n) }
-        })
+    /// Whether the pending proof of a public theorem can declare `n` made private, a name that the store may not have yet
+    /// (`proof_parent`): one of the module's constants is a prefix of `n`.
+    pub(crate) fn public_proof_may_declare(&self, st: &Store, mut n: Name) -> bool {
+        if self.consts.pending.is_empty() { return false; }
+        while !n.is_anon() {
+            if self.index_of(n).is_some_and(|i| i >= self.imported_len()) { return true; }
+            n = st.names.prefix(n);
+        }
+        false
     }
 
     pub(crate) fn nested_constant(&self, st: &Store, index: usize, n: Name, public: bool) -> Option<&Const> {

@@ -565,12 +565,12 @@ impl<C: Core> GlobalNames for Elab<C> {
         }
         ms
     }
-    /// A reserved name can stand for a constant of another module (`List.filter.match_1.splitter`), and a pending proof
-    /// declares names of its own.
+    /// A reserved name can stand for a constant of another module (`List.filter.match_1.splitter`), and the pending proof of a
+    /// public theorem declares private names of its own.
     fn unseen_private(&self, n: Name) -> bool {
         let st = self.m.st_ref();
         st.names.last_str(n).is_some_and(|s| super::lean_meta::reserved::could_match_builtin_reserved_suffix(s.as_bytes()))
-            || self.m.env().proof_may_declare(st, n)
+            || self.m.env().public_proof_may_declare(st, n)
     }
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>> {
         self.command.scope.opens.clone()
