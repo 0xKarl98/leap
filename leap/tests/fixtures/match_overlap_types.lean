@@ -82,3 +82,205 @@ def R.f : {n : Nat} → {κ : Fin n → Bool} → {v : (i : Fin n) → κ i = tr
       (∀ (i : Fin x) (h : x_1 i = true) (p q : R x x_1 x_2), x_3 = R.a i h → x_4 = p.b q → False) → x_3.f x_4 = 2 -/
 #guard_msgs in
 #check @R.f.eq_4
+
+/-! An earlier alternative that a proof among the arguments excludes: the hypothesis about it is redundant. -/
+def pick : (n m : Nat) → n ≠ m → Nat
+ | 0, _, _ => 0
+ | _, 0, _ => 1
+ | _, _, _ => 2
+theorem pick_second : ∀ (x : Nat) (h : x ≠ 0), pick x 0 h = 1 := @pick.eq_2
+/-- info: pick.match_1.eq_1 : ∀ (motive : (x x_1 : Nat) → x ≠ x_1 → Sort u_1) (x : Nat) (x_1 : 0 ≠ x)
+  (h_1 : (x : Nat) → (x_2 : 0 ≠ x) → motive 0 x x_2) (h_2 : (x : Nat) → (x_2 : x ≠ 0) → motive x 0 x_2)
+  (h_3 : (x x_2 : Nat) → (x_3 : x ≠ x_2) → motive x x_2 x_3),
+  (match 0, x, x_1 with
+    | 0, x, x_2 => h_1 x x_2
+    | x, 0, x_2 => h_2 x x_2
+    | x, x_2, x_3 => h_3 x x_2 x_3) =
+    h_1 x x_1 -/
+#guard_msgs in
+#check @pick.match_1.eq_1
+/-- info: pick.match_1.eq_2 : ∀ (motive : (x x_1 : Nat) → x ≠ x_1 → Sort u_1) (x : Nat) (x_1 : x ≠ 0)
+  (h_1 : (x : Nat) → (x_2 : 0 ≠ x) → motive 0 x x_2) (h_2 : (x : Nat) → (x_2 : x ≠ 0) → motive x 0 x_2)
+  (h_3 : (x x_2 : Nat) → (x_3 : x ≠ x_2) → motive x x_2 x_3),
+  (match x, 0, x_1 with
+    | 0, x, x_2 => h_1 x x_2
+    | x, 0, x_2 => h_2 x x_2
+    | x, x_2, x_3 => h_3 x x_2 x_3) =
+    h_2 x x_1 -/
+#guard_msgs in
+#check @pick.match_1.eq_2
+/-- info: pick.match_1.eq_3 : ∀ (motive : (x x_1 : Nat) → x ≠ x_1 → Sort u_1) (x x_1 : Nat) (x_2 : x ≠ x_1)
+  (h_1 : (x : Nat) → (x_3 : 0 ≠ x) → motive 0 x x_3) (h_2 : (x : Nat) → (x_3 : x ≠ 0) → motive x 0 x_3)
+  (h_3 : (x x_3 : Nat) → (x_4 : x ≠ x_3) → motive x x_3 x_4),
+  (∀ (x_3 : 0 ≠ x_1), x = 0 → x_2 ≍ x_3 → False) →
+    (∀ (x_4 : x ≠ 0), x_1 = 0 → x_2 ≍ x_4 → False) →
+      (match x, x_1, x_2 with
+        | 0, x, x_5 => h_1 x x_5
+        | x, 0, x_5 => h_2 x x_5
+        | x, x_5, x_6 => h_3 x x_5 x_6) =
+        h_3 x x_1 x_2 -/
+#guard_msgs in
+#check @pick.match_1.eq_3
+/-- info: pick.match_1.splitter : (motive : (x x_1 : Nat) → x ≠ x_1 → Sort u_1) →
+  (x x_1 : Nat) →
+    (x_2 : x ≠ x_1) →
+      ((x : Nat) → (x_3 : 0 ≠ x) → motive 0 x x_3) →
+        ((x : Nat) → (x_3 : x ≠ 0) → motive x 0 x_3) →
+          ((x x_3 : Nat) →
+              (x_4 : x ≠ x_3) →
+                (∀ (x_5 : 0 ≠ x_3), x = 0 → x_4 ≍ x_5 → False) →
+                  (∀ (x_6 : x ≠ 0), x_3 = 0 → x_4 ≍ x_6 → False) → motive x x_3 x_4) →
+            motive x x_1 x_2 -/
+#guard_msgs in
+#check @pick.match_1.splitter
+/-- info: pick.eq_1 : ∀ (x : Nat) (x_1 : 0 ≠ x), pick 0 x x_1 = 0 -/
+#guard_msgs in
+#check @pick.eq_1
+/-- info: pick.eq_2 : ∀ (x : Nat) (x_4 : x ≠ 0), pick x 0 x_4 = 1 -/
+#guard_msgs in
+#check @pick.eq_2
+/-- info: pick.eq_3 : ∀ (x x_1 : Nat) (x_2 : x ≠ x_1),
+  (∀ (x_3 : 0 ≠ x_1), x = 0 → x_2 ≍ x_3 → False) → (∀ (x_3 : x ≠ 0), x_1 = 0 → x_2 ≍ x_3 → False) → pick x x_1 x_2 = 2 -/
+#guard_msgs in
+#check @pick.eq_3
+def pickLt : (n m : Nat) → n < m → Nat
+ | 0, _, _ => 0
+ | 1, _, _ => 1
+ | _, 0, _ => 2
+ | _, 1, _ => 3
+ | _, _, _ => 4
+/-- info: pickLt.match_1.eq_3 : ∀ (motive : (x x_1 : Nat) → x < x_1 → Sort u_1) (x : Nat) (x_1 : x < 0)
+  (h_1 : (x : Nat) → (x_2 : 0 < x) → motive 0 x x_2) (h_2 : (x : Nat) → (x_2 : 1 < x) → motive 1 x x_2)
+  (h_3 : (x : Nat) → (x_2 : x < 0) → motive x 0 x_2) (h_4 : (x : Nat) → (x_2 : x < 1) → motive x 1 x_2)
+  (h_5 : (x x_2 : Nat) → (x_3 : x < x_2) → motive x x_2 x_3),
+  (match x, 0, x_1 with
+    | 0, x, x_2 => h_1 x x_2
+    | 1, x, x_2 => h_2 x x_2
+    | x, 0, x_2 => h_3 x x_2
+    | x, 1, x_2 => h_4 x x_2
+    | x, x_2, x_3 => h_5 x x_2 x_3) =
+    h_3 x x_1 -/
+#guard_msgs in
+#check @pickLt.match_1.eq_3
+/-- info: pickLt.match_1.eq_4 : ∀ (motive : (x x_1 : Nat) → x < x_1 → Sort u_1) (x : Nat) (x_1 : x < 1)
+  (h_1 : (x : Nat) → (x_2 : 0 < x) → motive 0 x x_2) (h_2 : (x : Nat) → (x_2 : 1 < x) → motive 1 x x_2)
+  (h_3 : (x : Nat) → (x_2 : x < 0) → motive x 0 x_2) (h_4 : (x : Nat) → (x_2 : x < 1) → motive x 1 x_2)
+  (h_5 : (x x_2 : Nat) → (x_3 : x < x_2) → motive x x_2 x_3),
+  (∀ (x_2 : 0 < 1), x = 0 → x_1 ≍ x_2 → False) →
+    (match x, 1, x_1 with
+      | 0, x, x_3 => h_1 x x_3
+      | 1, x, x_3 => h_2 x x_3
+      | x, 0, x_3 => h_3 x x_3
+      | x, 1, x_3 => h_4 x x_3
+      | x, x_3, x_4 => h_5 x x_3 x_4) =
+      h_4 x x_1 -/
+#guard_msgs in
+#check @pickLt.match_1.eq_4
+/-- info: pickLt.eq_4 : ∀ (x : Nat) (x_4 : x < 1), (∀ (x_1 : 0 < 1), x = 0 → x_4 ≍ x_1 → False) → pickLt x 1 x_4 = 3 -/
+#guard_msgs in
+#check @pickLt.eq_4
+/-- info: pickLt.eq_5 : ∀ (x x_1 : Nat) (x_2 : x < x_1),
+  (∀ (x_3 : 0 < x_1), x = 0 → x_2 ≍ x_3 → False) →
+    (∀ (x_3 : 1 < x_1), x = 1 → x_2 ≍ x_3 → False) →
+      (∀ (x_3 : x < 0), x_1 = 0 → x_2 ≍ x_3 → False) →
+        (∀ (x_3 : x < 1), x_1 = 1 → x_2 ≍ x_3 → False) → pickLt x x_1 x_2 = 4 -/
+#guard_msgs in
+#check @pickLt.eq_5
+def ends : (n : Nat) → (a b : Fin n) → a ≠ b → Nat
+ | _, ⟨0, _⟩, _, _ => 0
+ | _, _, ⟨0, _⟩, _ => 1
+ | _, ⟨i + 1, _⟩, ⟨j + 1, _⟩, _ => i + j
+/-- info: ends.match_1.eq_2 : ∀ (motive : (x : Nat) → (x_1 x_2 : Fin x) → x_1 ≠ x_2 → Sort u_1) (n : Nat) (x : Fin n)
+  (isLt : 0 < n) (x_1 : x ≠ ⟨0, isLt⟩)
+  (h_1 : (n : Nat) → (isLt : 0 < n) → (x : Fin n) → (x_2 : ⟨0, isLt⟩ ≠ x) → motive n ⟨0, isLt⟩ x x_2)
+  (h_2 : (n : Nat) → (x : Fin n) → (isLt : 0 < n) → (x_2 : x ≠ ⟨0, isLt⟩) → motive n x ⟨0, isLt⟩ x_2)
+  (h_3 :
+    (n i : Nat) →
+      (isLt : i + 1 < n) →
+        (j : Nat) →
+          (isLt_1 : j + 1 < n) → (x : ⟨i + 1, isLt⟩ ≠ ⟨j + 1, isLt_1⟩) → motive n ⟨i.succ, isLt⟩ ⟨j.succ, isLt_1⟩ x),
+  (match n, x, ⟨0, isLt⟩, x_1 with
+    | n, ⟨0, isLt⟩, x, x_2 => h_1 n isLt x x_2
+    | n, x, ⟨0, isLt⟩, x_2 => h_2 n x isLt x_2
+    | n, ⟨i.succ, isLt⟩, ⟨j.succ, isLt_1⟩, x => h_3 n i isLt j isLt_1 x) =
+    h_2 n x isLt x_1 -/
+#guard_msgs in
+#check @ends.match_1.eq_2
+/-- info: ends.match_1.eq_3 : ∀ (motive : (x : Nat) → (x_1 x_2 : Fin x) → x_1 ≠ x_2 → Sort u_1) (n i : Nat) (isLt : i + 1 < n)
+  (j : Nat) (isLt_1 : j + 1 < n) (x : ⟨i + 1, isLt⟩ ≠ ⟨j + 1, isLt_1⟩)
+  (h_1 : (n : Nat) → (isLt : 0 < n) → (x : Fin n) → (x_1 : ⟨0, isLt⟩ ≠ x) → motive n ⟨0, isLt⟩ x x_1)
+  (h_2 : (n : Nat) → (x : Fin n) → (isLt : 0 < n) → (x_1 : x ≠ ⟨0, isLt⟩) → motive n x ⟨0, isLt⟩ x_1)
+  (h_3 :
+    (n i : Nat) →
+      (isLt : i + 1 < n) →
+        (j : Nat) →
+          (isLt_2 : j + 1 < n) → (x : ⟨i + 1, isLt⟩ ≠ ⟨j + 1, isLt_2⟩) → motive n ⟨i.succ, isLt⟩ ⟨j.succ, isLt_2⟩ x),
+  (match n, ⟨i.succ, isLt⟩, ⟨j.succ, isLt_1⟩, x with
+    | n, ⟨0, isLt⟩, x, x_1 => h_1 n isLt x x_1
+    | n, x, ⟨0, isLt⟩, x_1 => h_2 n x isLt x_1
+    | n, ⟨i.succ, isLt⟩, ⟨j.succ, isLt_2⟩, x => h_3 n i isLt j isLt_2 x) =
+    h_3 n i isLt j isLt_1 x -/
+#guard_msgs in
+#check @ends.match_1.eq_3
+/-- info: ends.eq_2 : ∀ (x : Nat) (x_1 : Fin x) (isLt : 0 < x) (x_5 : x_1 ≠ ⟨0, isLt⟩), ends x x_1 ⟨0, isLt⟩ x_5 = 1 -/
+#guard_msgs in
+#check @ends.eq_2
+def lists : (xs ys : List Nat) → xs ≠ ys → Nat
+ | [], _, _ => 0
+ | _, [], _ => 1
+ | [_], [_], _ => 2
+ | x :: _, y :: _, _ => x + y
+/-- info: lists.match_1.eq_2 : ∀ (motive : (x x_1 : List Nat) → x ≠ x_1 → Sort u_1) (x : List Nat) (x_1 : x ≠ [])
+  (h_1 : (x : List Nat) → (x_2 : [] ≠ x) → motive [] x x_2) (h_2 : (x : List Nat) → (x_2 : x ≠ []) → motive x [] x_2)
+  (h_3 : (head head_1 : Nat) → (x : [head] ≠ [head_1]) → motive [head] [head_1] x)
+  (h_4 :
+    (x : Nat) →
+      (tail : List Nat) →
+        (y : Nat) → (tail_1 : List Nat) → (x_2 : x :: tail ≠ y :: tail_1) → motive (x :: tail) (y :: tail_1) x_2),
+  (match x, [], x_1 with
+    | [], x, x_2 => h_1 x x_2
+    | x, [], x_2 => h_2 x x_2
+    | [head], [head_1], x => h_3 head head_1 x
+    | x :: tail, y :: tail_1, x_2 => h_4 x tail y tail_1 x_2) =
+    h_2 x x_1 -/
+#guard_msgs in
+#check @lists.match_1.eq_2
+/-- info: lists.match_1.eq_3 : ∀ (motive : (x x_1 : List Nat) → x ≠ x_1 → Sort u_1) (head head_1 : Nat) (x : [head] ≠ [head_1])
+  (h_1 : (x : List Nat) → (x_1 : [] ≠ x) → motive [] x x_1) (h_2 : (x : List Nat) → (x_1 : x ≠ []) → motive x [] x_1)
+  (h_3 : (head head_2 : Nat) → (x : [head] ≠ [head_2]) → motive [head] [head_2] x)
+  (h_4 :
+    (x : Nat) →
+      (tail : List Nat) →
+        (y : Nat) → (tail_1 : List Nat) → (x_1 : x :: tail ≠ y :: tail_1) → motive (x :: tail) (y :: tail_1) x_1),
+  (match [head], [head_1], x with
+    | [], x, x_1 => h_1 x x_1
+    | x, [], x_1 => h_2 x x_1
+    | [head], [head_2], x => h_3 head head_2 x
+    | x :: tail, y :: tail_1, x_1 => h_4 x tail y tail_1 x_1) =
+    h_3 head head_1 x -/
+#guard_msgs in
+#check @lists.match_1.eq_3
+/-- info: lists.match_1.eq_4 : ∀ (motive : (x x_1 : List Nat) → x ≠ x_1 → Sort u_1) (x : Nat) (tail : List Nat) (y : Nat)
+  (tail_1 : List Nat) (x_1 : x :: tail ≠ y :: tail_1) (h_1 : (x : List Nat) → (x_2 : [] ≠ x) → motive [] x x_2)
+  (h_2 : (x : List Nat) → (x_2 : x ≠ []) → motive x [] x_2)
+  (h_3 : (head head_1 : Nat) → (x : [head] ≠ [head_1]) → motive [head] [head_1] x)
+  (h_4 :
+    (x : Nat) →
+      (tail : List Nat) →
+        (y : Nat) → (tail_2 : List Nat) → (x_2 : x :: tail ≠ y :: tail_2) → motive (x :: tail) (y :: tail_2) x_2),
+  (∀ (x_2 : [x] ≠ [y]), tail = [] → tail_1 = [] → x_1 ≍ x_2 → False) →
+    (match x :: tail, y :: tail_1, x_1 with
+      | [], x, x_3 => h_1 x x_3
+      | x, [], x_3 => h_2 x x_3
+      | [head], [head_1], x => h_3 head head_1 x
+      | x :: tail, y :: tail_2, x_3 => h_4 x tail y tail_2 x_3) =
+      h_4 x tail y tail_1 x_1 -/
+#guard_msgs in
+#check @lists.match_1.eq_4
+/-- info: lists.eq_2 : ∀ (x : List Nat) (x_4 : x ≠ []), lists x [] x_4 = 1 -/
+#guard_msgs in
+#check @lists.eq_2
+/-- info: lists.eq_4 : ∀ (x_3 : Nat) (tail : List Nat) (y : Nat) (tail_1 : List Nat) (x_4 : x_3 :: tail ≠ y :: tail_1),
+  (∀ (x : [x_3] ≠ [y]), tail = [] → tail_1 = [] → x_4 ≍ x → False) → lists (x_3 :: tail) (y :: tail_1) x_4 = x_3 + y -/
+#guard_msgs in
+#check @lists.eq_4
