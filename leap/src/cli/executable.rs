@@ -8,13 +8,19 @@ pub(super) mod llvm;
 mod pipeline;
 
 #[cfg(target_os = "linux")]
-pub(crate) use pipeline::DirectLlvmPipeline;
+pub(crate) use pipeline::{DirectLlvmPipeline, PipelineHandoff};
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct PipelineHandoff;
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) struct DirectLlvmPipeline;
 
 #[cfg(not(target_os = "linux"))]
 impl DirectLlvmPipeline {
+    pub(crate) fn needs_module(&self, _module: &str) -> bool {
+        false
+    }
     pub(crate) fn seed_artifact(&self, _module: &str, _hash: Hash, _path: PathBuf) {}
     pub(crate) fn on_module_built_hex(
         &self,
@@ -24,9 +30,11 @@ impl DirectLlvmPipeline {
         _user_store: &Path,
     ) {
     }
-    pub(crate) fn set_active_elab_lanes(&self, _active: usize) {}
+    pub(crate) fn set_spare_cores(&self, _spare: usize) {}
     pub(crate) fn cancel(&mut self) {}
-    pub(crate) fn finish(self) {}
+    pub(crate) fn stop_for_link(self) -> Option<PipelineHandoff> {
+        None
+    }
 }
 
 use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, linked_modules, log_warn};
@@ -1719,6 +1727,7 @@ impl Programs {
         kit: &Path,
         needed: &[String],
         checked: &rustc_hash::FxHashSet<String>,
+        handed_world: Option<PipelineHandoff>,
         cfg: BuildCfg,
         check: bool,
     ) -> Result<ProgramReady, String> {
@@ -1736,6 +1745,7 @@ impl Programs {
             needed,
             checked,
             None,
+            handed_world,
             cfg,
             check,
             &mut warnings,
@@ -1773,6 +1783,7 @@ impl Programs {
         exe: &Exe,
         file: &Path,
         pre_artifacts: &FxHashMap<String, (Hash, PathBuf)>,
+        handed_world: Option<PipelineHandoff>,
         cfg: BuildCfg,
     ) -> (Option<Result<ProgramReady, DirectLinkErr>>, Vec<String>) {
         let mut warnings = Vec::new();
@@ -1826,6 +1837,7 @@ impl Programs {
             needed,
             checked,
             Some(pre_artifacts),
+            handed_world,
             cfg,
             false,
             &mut warnings,
@@ -1848,6 +1860,7 @@ impl Programs {
         needed: &[String],
         checked: &rustc_hash::FxHashSet<String>,
         pre_artifacts: Option<&FxHashMap<String, (Hash, PathBuf)>>,
+        handed_world: Option<PipelineHandoff>,
         cfg: BuildCfg,
         check: bool,
         warnings: &mut Vec<String>,
@@ -2162,6 +2175,22 @@ impl Programs {
         let mut dirty_indices: Vec<usize> = Vec::new();
         let mut lazy_world: Option<lean_native::exe_meta::ExeWorld> = None;
         let mut applied_to_world: Vec<bool> = vec![false; tasks.len()];
+        if let Some(hw) = handed_world
+            && hw.root == exe.root
+            && hw.applied_art_hashes.len() == tasks.len()
+            && hw
+                .applied_art_hashes
+                .iter()
+                .enumerate()
+                .all(|(idx, opt)| opt.is_none_or(|h| h == tasks[idx].art_hash))
+        {
+            for (idx, opt) in hw.applied_art_hashes.iter().enumerate() {
+                if opt.is_some() {
+                    applied_to_world[idx] = true;
+                }
+            }
+            lazy_world = Some(hw.world);
+        }
 
         let ensure_world = |lazy_world: &mut Option<lean_native::exe_meta::ExeWorld>,
                             deltas: &mut [Option<lean_native::exe_meta::ModuleWorldDelta>],
@@ -3069,7 +3098,14 @@ impl Programs {
         Ok(ProgramReady::Direct(program))
     }
 
-    fn program(&self, ws: &Workspace, exe: &Exe, cfg: BuildCfg, check: bool) -> Result<ProgramReady, String> {
+    fn program(
+        &self,
+        ws: &Workspace,
+        exe: &Exe,
+        handed_world: Option<PipelineHandoff>,
+        cfg: BuildCfg,
+        check: bool,
+    ) -> Result<ProgramReady, String> {
         if let Some(reason) = self.refused.get(&exe.root) {
             return Err(reason.clone());
         }
@@ -3078,8 +3114,19 @@ impl Programs {
         let checked = &self.checked[&exe.root];
         #[cfg(target_os = "linux")]
         if self.direct_llvm_roots.contains(&exe.root) {
-            return self.try_direct_llvm_program(ws, exe, kit, needed, checked, cfg, check);
+            return self.try_direct_llvm_program(
+                ws,
+                exe,
+                kit,
+                needed,
+                checked,
+                handed_world,
+                cfg,
+                check,
+            );
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = handed_world;
         let manifest = crate::build::deps::SetManifest::load(&ws.set());
         let installed: FxHashMap<_, _> = manifest.modules.iter().map(|(n, h)| (n.as_str(), h)).collect();
         let mut files: Vec<(&str, PathBuf, Hash)> = Vec::with_capacity(needed.len());
@@ -3185,21 +3232,33 @@ impl Programs {
         ws: &Workspace,
         plan: &Plan,
         cfg: BuildCfg,
+        uncached_names: &rustc_hash::FxHashSet<&str>,
     ) -> Option<DirectLlvmPipeline> {
         #[cfg(target_os = "linux")]
         {
-            DirectLlvmPipeline::start(self, ws, plan, cfg)
+            DirectLlvmPipeline::start(self, ws, plan, cfg, uncached_names)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (ws, plan, cfg);
+            let _ = (ws, plan, cfg, uncached_names);
             None
         }
     }
 
     pub fn publish(&self, ws: &Workspace, exe: &Exe, cfg: BuildCfg, check: bool) -> bool {
+        self.publish_with_handoff(ws, exe, None, cfg, check)
+    }
+
+    pub(crate) fn publish_with_handoff(
+        &self,
+        ws: &Workspace,
+        exe: &Exe,
+        handed_world: Option<PipelineHandoff>,
+        cfg: BuildCfg,
+        check: bool,
+    ) -> bool {
         let file = ws.exe_path(exe);
-        let ready = self.program(ws, exe, cfg, check);
+        let ready = self.program(ws, exe, handed_world, cfg, check);
         self.publish_ready(ws, exe, &file, ready, cfg, check)
     }
 

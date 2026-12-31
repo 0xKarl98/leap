@@ -1078,7 +1078,7 @@ fn compute_spare_cores(
     if avail < needed {
         return 0;
     }
-    let mem_budget = ((avail - needed) / LLVM_WORKER_MEM) as usize + 1;
+    let mem_budget = ((avail - needed) / LLVM_WORKER_MEM) as usize;
     cpu_spare.min(mem_budget)
 }
 
@@ -2893,13 +2893,17 @@ mod tests {
             1
         );
 
-        // Short of admission margin -> 0 even when cores are idle.
+        // Short of admission margin, or right at it without a full worker's headroom -> 0.
         assert_eq!(
             compute_spare_cores(&adm, now, &[(old, false)], 0, 0, 8, 7, adm.margin - 1, false),
             0
         );
+        assert_eq!(
+            compute_spare_cores(&adm, now, &[(old, false)], 0, 0, 8, 7, adm.margin, false),
+            0
+        );
 
-        // Just above admission margin with 512 MiB extra -> capped by memory budget (2).
+        // Above admission margin with 512 MiB extra -> 1 worker (384 MiB each, no +1 bias).
         assert_eq!(
             compute_spare_cores(
                 &adm,
@@ -2910,6 +2914,22 @@ mod tests {
                 8,
                 7,
                 adm.margin + (512 << 20),
+                false,
+            ),
+            1
+        );
+
+        // With 800 MiB extra -> 2 workers.
+        assert_eq!(
+            compute_spare_cores(
+                &adm,
+                now,
+                &[(old, false)],
+                0,
+                0,
+                8,
+                7,
+                adm.margin + (800 << 20),
                 false,
             ),
             2

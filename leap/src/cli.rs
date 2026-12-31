@@ -5845,11 +5845,8 @@ impl Workspace {
             };
             executable::Programs::prepare(self, plan, &exes, &native_keys, &cached_deps, cfg, false)
         });
-        let mut exe_pipeline = if link_exes {
-            programs.as_ref().and_then(|p| p.start_llvm_pipeline(self, plan, cfg))
-        } else {
-            None
-        };
+        let exe_programs = link_exes.then(|| programs.as_ref()).flatten();
+        let mut exe_handoff: Option<executable::PipelineHandoff> = None;
         let slots = programs.as_ref().map(|p| &p.slots).filter(|s| !s.is_empty());
         // Reclaim abandoned per-invocation build directories and workspace kernel staging files from
         // interrupted runs before starting this build.
@@ -5927,15 +5924,9 @@ impl Workspace {
                 slots,
                 lean_file,
                 dynlibs,
-                exe_pipeline.as_ref(),
+                exe_programs,
+                &mut exe_handoff,
             );
-            if let Some(p) = exe_pipeline.as_mut() {
-                if failed.is_empty() {
-                    p.set_spare_cores(0);
-                } else {
-                    p.cancel();
-                }
-            }
             let full = self.dependency_set(plan, &native_keys, cfg.no_olean, true);
             if full.is_some() && !has_ad_hoc {
                 let dep_mods = plan.dependencies_unordered();
@@ -5984,15 +5975,9 @@ impl Workspace {
                 slots,
                 lean_file,
                 dynlibs,
-                exe_pipeline.as_ref(),
+                exe_programs,
+                &mut exe_handoff,
             );
-            if let Some(p) = exe_pipeline.as_mut() {
-                if own_failed.is_empty() {
-                    p.set_spare_cores(0);
-                } else {
-                    p.cancel();
-                }
-            }
             for m in own_failed {
                 if !failed.contains(&m) {
                     failed.push(m);
@@ -6001,12 +5986,8 @@ impl Workspace {
             base_dir
         };
         let base = base_dir;
-        if let Some(mut p) = exe_pipeline.take() {
-            if failed.is_empty() && link_exes {
-                p.finish();
-            } else {
-                p.cancel();
-            }
+        if !failed.is_empty() || !link_exes {
+            exe_handoff = None;
         }
         let (mut built_raw, mut left_out) = if update_set || cfg.output == OutputMode::LakeThenRun { built_modules(&run_out) } else { Default::default() };
         if !update_set {
@@ -6159,15 +6140,25 @@ impl Workspace {
                     base: self.base.clone(),
                 };
                 let linked_res = std::sync::Mutex::new(Vec::with_capacity(covered_targets.len()));
+                let mut overlap_handoff = exe_handoff.take();
                 leap_sys::process::scope(|s| {
                     s.spawn(|| {
                         let mut out = Vec::with_capacity(covered_targets.len());
                         for &(idx, exe, ref file) in &covered_targets {
+                            let handed = if overlap_handoff
+                                .as_ref()
+                                .is_some_and(|h| h.root == exe.root)
+                            {
+                                overlap_handoff.take()
+                            } else {
+                                None
+                            };
                             let (res, warns) = programs.build_direct_llvm_overlapped(
                                 &link_paths,
                                 exe,
                                 file,
                                 &pre_artifacts,
+                                handed,
                                 cfg,
                             );
                             if let Some(res) = res {
@@ -6231,7 +6222,15 @@ impl Workspace {
                             };
                             programs.publish_ready(self, exe, &file, ready, cfg, false);
                         } else {
-                            programs.publish(self, exe, cfg, false);
+                            let handed = if exe_handoff
+                                .as_ref()
+                                .is_some_and(|h| h.root == exe.root)
+                            {
+                                exe_handoff.take()
+                            } else {
+                                None
+                            };
+                            programs.publish_with_handoff(self, exe, handed, cfg, false);
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
@@ -6425,7 +6424,8 @@ impl Workspace {
         slots: Option<&crate::build::executable::Slots>,
         lean_file: Option<LeanFile<'_>>,
         dynlibs: &[PathBuf],
-        exe_pipeline: Option<&executable::DirectLlvmPipeline>,
+        exe_programs: Option<&executable::Programs>,
+        exe_handoff: &mut Option<executable::PipelineHandoff>,
     ) -> Vec<String> {
         let is_deps = with_dependencies.is_some();
         let scheduled = with_dependencies.as_deref().unwrap_or(requested);
@@ -6675,7 +6675,9 @@ impl Workspace {
             };
             let base_artifacts = base.join("artifacts");
             let user_store_dir = cache.store().to_path_buf();
-            if let Some(pipe) = exe_pipeline {
+            let mut exe_pipeline = exe_programs
+                .and_then(|p| p.start_llvm_pipeline(self, plan, cfg, &uncached_names));
+            if let Some(pipe) = exe_pipeline.as_ref() {
                 for (m, h) in &base_set.modules {
                     if !pipe.needs_module(m) {
                         continue;
@@ -6979,8 +6981,15 @@ impl Workspace {
                 cfg,
                 is_deps,
                 &scope,
-                exe_pipeline,
+                exe_pipeline.as_ref(),
             );
+            if let Some(mut pipe) = exe_pipeline.take() {
+                if own_failed.is_empty() && dep_failed.is_empty() {
+                    *exe_handoff = pipe.stop_for_link();
+                } else {
+                    pipe.cancel();
+                }
+            }
             drop(ws_lease);
             drop(stand_ins_spill);
             if let Some(oleans) = original_oleans {

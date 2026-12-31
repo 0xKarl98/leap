@@ -24,7 +24,7 @@ use lean_native::exe_meta::{ExeName, ExeWorld, ModSet, ModuleWorldDelta};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 
 struct PipeTask {
@@ -68,9 +68,25 @@ struct PipeQueue {
     running_workers: usize,
     emitting: usize,
     coord_done: bool,
+    coord_stop: bool,
+}
+
+struct PipeWorld {
+    world: ExeWorld,
+    applied_art_hashes: Vec<Option<Hash>>,
+}
+
+/// Loaded `ExeWorld` and applied-module mask handed off from `DirectLlvmPipeline` to
+/// `try_direct_llvm_program_inner` so a single build never loads the base world or already-applied
+/// `.o.world` deltas twice.
+pub(crate) struct PipelineHandoff {
+    pub(crate) root: String,
+    pub(crate) world: ExeWorld,
+    pub(crate) applied_art_hashes: Vec<Option<Hash>>,
 }
 
 struct PipeShared {
+    root: String,
     tasks: Vec<PipeTask>,
     needed_names: FxHashSet<String>,
     kit: PathBuf,
@@ -79,8 +95,9 @@ struct PipeShared {
     abi_sha256: String,
     jobs: usize,
     spare_cores: AtomicUsize,
+    coord_stop: AtomicBool,
     cancel: CancelGroup,
-    world: RwLock<Option<ExeWorld>>,
+    world: RwLock<Option<PipeWorld>>,
     compile_inputs: Vec<Mutex<Option<ReadyCompileInput>>>,
     mod_states: Vec<Mutex<Option<PipeModState>>>,
     queue: Mutex<PipeQueue>,
@@ -93,6 +110,7 @@ enum PipeEvent {
         hash: Hash,
         path: PathBuf,
     },
+    Wake,
 }
 
 pub(crate) struct DirectLlvmPipeline {
@@ -105,13 +123,19 @@ pub(crate) struct DirectLlvmPipeline {
 
 impl DirectLlvmPipeline {
     /// Start a background direct-LLVM pipeline for the first eligible pure-Lean executable target
-    /// in `plan.targets` (skipping single-module programs and Lake-linked external native targets).
+    /// in `plan.targets` when elaboration will actually run multiple modules in `lanes::run` and
+    /// at least one uncached module belongs to that executable's closure. Single-module edits run
+    /// in `supervise_worker` without spare-core reporting and go directly to the final link path.
     pub(super) fn start(
         programs: &super::Programs,
         ws: &Workspace,
         plan: &Plan,
         cfg: BuildCfg,
+        uncached_names: &FxHashSet<&str>,
     ) -> Option<Self> {
+        if uncached_names.len() < 2 {
+            return None;
+        }
         let kit = programs.kit.as_ref()?.clone();
         let mut chosen: Option<(&Exe, Vec<String>, Vec<ExeCompileFlags>)> = None;
         for target in &plan.targets {
@@ -126,7 +150,9 @@ impl DirectLlvmPipeline {
             let Some(needed) = programs.closures.get(&exe.root) else {
                 continue;
             };
-            if needed.len() < 2 {
+            if needed.len() < 2
+                || !needed.iter().any(|m| uncached_names.contains(m.as_str()))
+            {
                 continue;
             }
             let Some(link): Option<&ExeLinkSpec> = exe.link.as_ref() else {
@@ -202,6 +228,7 @@ impl DirectLlvmPipeline {
         let n = tasks.len();
         let needed_names: FxHashSet<String> = idx_by_name.keys().cloned().collect();
         let shared = Arc::new(PipeShared {
+            root: exe.root.clone(),
             tasks,
             needed_names,
             kit,
@@ -210,6 +237,7 @@ impl DirectLlvmPipeline {
             abi_sha256: programs.abi_sha256.clone(),
             jobs,
             spare_cores: AtomicUsize::new(0),
+            coord_stop: AtomicBool::new(false),
             cancel: CancelGroup::new(),
             world: RwLock::new(None),
             compile_inputs: (0..n).map(|_| Mutex::new(None)).collect(),
@@ -220,6 +248,7 @@ impl DirectLlvmPipeline {
                 running_workers: 0,
                 emitting: 0,
                 coord_done: false,
+                coord_stop: false,
             }),
             cv: Condvar::new(),
         });
@@ -311,8 +340,14 @@ impl DirectLlvmPipeline {
 
     /// Update the live count of spare cores the elaboration driver can lend to LLVM CGU workers.
     pub(crate) fn set_spare_cores(&self, spare: usize) {
-        let prev = self.shared.spare_cores.swap(spare, Ordering::Relaxed);
+        let prev = self.shared.spare_cores.swap(spare, Ordering::AcqRel);
         if prev != spare {
+            if prev == 0
+                && spare > 0
+                && let Some(tx) = &self.tx
+            {
+                let _ = tx.send(PipeEvent::Wake);
+            }
             let _g = self.shared.queue.lock().unwrap();
             self.shared.cv.notify_all();
         }
@@ -325,10 +360,12 @@ impl DirectLlvmPipeline {
             return;
         }
         self.finished = true;
+        self.shared.coord_stop.store(true, Ordering::Release);
         self.shared.cancel.cancel();
         self.tx.take();
         {
             let mut q = self.shared.queue.lock().unwrap();
+            q.coord_stop = true;
             q.pending_modules.clear();
             q.pending_cgus.clear();
             self.shared.cv.notify_all();
@@ -336,19 +373,32 @@ impl DirectLlvmPipeline {
         self.join_all();
     }
 
-    /// Let the pipeline finish compiling all already-submitted modules at full concurrency and join.
-    pub(crate) fn finish(mut self) {
+    /// Stop queueing new modules, let any already-emitted in-flight CGUs finish at full
+    /// concurrency so their `.o.meta` files land cleanly, join all threads, and hand off the
+    /// loaded `ExeWorld` (if any) to the final link path.
+    pub(crate) fn stop_for_link(mut self) -> Option<PipelineHandoff> {
         if self.finished {
-            return;
+            return None;
         }
         self.finished = true;
-        self.set_spare_cores(self.shared.jobs);
+        self.shared.coord_stop.store(true, Ordering::Release);
         self.tx.take();
         {
-            let _g = self.shared.queue.lock().unwrap();
+            let mut q = self.shared.queue.lock().unwrap();
+            q.coord_stop = true;
+            q.pending_modules.clear();
+            self.shared
+                .spare_cores
+                .store(self.shared.jobs, Ordering::Release);
             self.shared.cv.notify_all();
         }
         self.join_all();
+        let pw = self.shared.world.write().unwrap().take()?;
+        Some(PipelineHandoff {
+            root: self.shared.root.clone(),
+            world: pw.world,
+            applied_art_hashes: pw.applied_art_hashes,
+        })
     }
 
     fn join_all(&mut self) {
@@ -439,7 +489,10 @@ fn run_coordinator(
                 let id = w.intern_module(&t.exe_name);
                 debug_assert_eq!(id, i as u32);
             }
-            *shared.world.write().unwrap() = Some(w);
+            *shared.world.write().unwrap() = Some(PipeWorld {
+                world: w,
+                applied_art_hashes: vec![None; n],
+            });
             *world_loaded = true;
         }
         for &prev_idx in finalized_order {
@@ -450,21 +503,30 @@ fn run_coordinator(
                 let delta = llvm::load_cached_module_delta(&t.world_path, off, &dh).or_else(|| {
                     let (h, p) = arrived_paths[prev_idx].as_ref()?;
                     let guard = shared.world.read().unwrap();
-                    let w = guard.as_ref()?;
-                    llvm::extract_delta_for_world(p, h, &t.name, w, &import_closures[prev_idx]).ok()
+                    let pw = guard.as_ref()?;
+                    llvm::extract_delta_for_world(
+                        p,
+                        h,
+                        &t.name,
+                        &pw.world,
+                        &import_closures[prev_idx],
+                    )
+                    .ok()
                 });
                 let Some(d) = delta else {
                     return false;
                 };
                 let mut guard = shared.world.write().unwrap();
-                if let Some(w) = guard.as_mut() {
-                    w.apply_delta(&d, false);
+                if let Some(pw) = guard.as_mut() {
+                    pw.world.apply_delta(&d, false);
+                    pw.applied_art_hashes[prev_idx] =
+                        arrived_paths[prev_idx].as_ref().map(|(h, _)| *h);
                     applied_to_world[prev_idx] = true;
                 }
             }
             if mod_uses_lean[prev_idx].is_none() {
                 let guard = shared.world.read().unwrap();
-                let w = guard.as_ref().expect("world loaded");
+                let pw = guard.as_ref().expect("world loaded");
                 let ul = direct_imports[prev_idx].iter().any(|imp| {
                     if imp.meta {
                         return false;
@@ -472,7 +534,7 @@ fn run_coordinator(
                     let im = llvm::parse_module_name(&imp.module);
                     im.is_in_namespace("Lean")
                         || idx_by_name.get(imp.module.as_str()).map_or_else(
-                            || w.base_uses_lean(&im),
+                            || pw.world.base_uses_lean(&im),
                             |&dep| mod_uses_lean[dep].unwrap_or(false),
                         )
                 });
@@ -482,35 +544,48 @@ fn run_coordinator(
         true
     };
 
+    struct DirtyPending {
+        idx: usize,
+        art_hash: Hash,
+        art_path: PathBuf,
+        closure: ModSet,
+        o_inputs_hash: Hash,
+        prev_meta: Option<ObjectMeta>,
+    }
+
     let mut arrived_paths: Vec<Option<(Hash, PathBuf)>> = vec![None; n];
+    let mut dirty_waiting: Vec<DirtyPending> = Vec::new();
 
     for ev in rx {
-        if shared.cancel.is_cancelled() {
+        if shared.cancel.is_cancelled() || shared.coord_stop.load(Ordering::Acquire) {
             break;
         }
-        let PipeEvent::Built { module, hash, path } = ev;
-        let Some(&idx) = idx_by_name.get(&module) else {
-            continue;
-        };
-        if finalized[idx] || arrived[idx].is_some() {
-            continue;
+        if let PipeEvent::Built { module, hash, path } = ev
+            && let Some(&idx) = idx_by_name.get(&module)
+            && !finalized[idx]
+            && arrived[idx].is_none()
+        {
+            let t = &shared.tasks[idx];
+            if let Ok(probed) = llvm::probe_module_delta_and_imports(
+                &path,
+                &hash,
+                &shared.compiler_id,
+                &t.world_path,
+            ) {
+                arrived_paths[idx] = Some((hash, path.clone()));
+                arrived[idx] = Some(Arrived { hash, path, probed });
+                waiting.push(idx);
+            }
         }
-        let t = &shared.tasks[idx];
-        let Ok(probed) =
-            llvm::probe_module_delta_and_imports(&path, &hash, &shared.compiler_id, &t.world_path)
-        else {
-            continue;
-        };
-        arrived_paths[idx] = Some((hash, path.clone()));
-        arrived[idx] = Some(Arrived { hash, path, probed });
-        waiting.push(idx);
 
-        // Drain all arrived modules whose non-base direct imports have finalized.
+        // Drain all arrived modules whose non-base direct imports have finalized. Cached
+        // `.o.world` hits advance without loading `ExeWorld`; `.o.world` misses wait until
+        // `spare_cores > 0` so memory-constrained builds never load `ExeWorld` during elaboration.
         loop {
             let mut progressed = false;
             let mut i = 0;
             while i < waiting.len() {
-                if shared.cancel.is_cancelled() {
+                if shared.cancel.is_cancelled() || shared.coord_stop.load(Ordering::Acquire) {
                     break;
                 }
                 let cand = waiting[i];
@@ -526,9 +601,28 @@ fn run_coordinator(
                     i += 1;
                     continue;
                 }
+                let t = &shared.tasks[cand];
+                let Ok(iwh) = compute_import_world_hash(
+                    &base_key,
+                    &t.name,
+                    &arrived[cand].as_ref().expect("arrived").probed.direct,
+                    &mod_world_hash,
+                    &base_modules,
+                ) else {
+                    waiting.swap_remove(i);
+                    arrived[cand] = None;
+                    continue;
+                };
+                let is_world_hit = arrived[cand]
+                    .as_ref()
+                    .and_then(|a| a.probed.cached.as_ref())
+                    .is_some_and(|c| c.import_world_hash == iwh);
+                if !is_world_hit && shared.spare_cores.load(Ordering::Acquire) == 0 {
+                    i += 1;
+                    continue;
+                }
                 waiting.swap_remove(i);
                 let arr = arrived[cand].take().expect("arrived");
-                let t = &shared.tasks[cand];
 
                 let mut closure = ModSet::default();
                 for imp in &arr.probed.direct {
@@ -537,15 +631,6 @@ fn run_coordinator(
                         closure.union_with(&import_closures[dep]);
                     }
                 }
-                let Ok(iwh) = compute_import_world_hash(
-                    &base_key,
-                    &t.name,
-                    &arr.probed.direct,
-                    &mod_world_hash,
-                    &base_modules,
-                ) else {
-                    continue;
-                };
 
                 let (delta_hash, content_hash, fresh_delta): (Hash, Hash, Option<ModuleWorldDelta>) =
                     if let Some(cached) = arr.probed.cached
@@ -568,7 +653,7 @@ fn run_coordinator(
                         }
                         let res = {
                             let guard = shared.world.read().unwrap();
-                            let Some(w) = guard.as_ref() else {
+                            let Some(pw) = guard.as_ref() else {
                                 continue;
                             };
                             llvm::finalize_and_cache_module_delta(
@@ -578,7 +663,7 @@ fn run_coordinator(
                                 &t.name,
                                 &shared.compiler_id,
                                 iwh,
-                                w,
+                                &pw.world,
                                 &closure,
                                 &t.world_path,
                             )
@@ -591,8 +676,9 @@ fn run_coordinator(
 
                 if let Some(delta) = fresh_delta {
                     let mut guard = shared.world.write().unwrap();
-                    if let Some(w) = guard.as_mut() {
-                        w.apply_delta(&delta, false);
+                    if let Some(pw) = guard.as_mut() {
+                        pw.world.apply_delta(&delta, false);
+                        pw.applied_art_hashes[cand] = Some(arr.hash);
                         applied_to_world[cand] = true;
                     }
                 }
@@ -628,39 +714,53 @@ fn run_coordinator(
                     None
                 };
 
-                if !ensure_world_ready(
-                    &mut world_loaded,
-                    &mut applied_to_world,
-                    &mut mod_uses_lean,
-                    &finalized_order,
-                    &direct_imports,
-                    &cached_world_info,
-                    &arrived_paths,
-                    &import_closures,
-                ) {
-                    continue;
-                }
-                let uses_lean = mod_uses_lean[cand].unwrap_or(false);
-
-                let art_sz = std::fs::metadata(&arr.path).map_or(0, |m| m.len());
-                *shared.compile_inputs[cand].lock().unwrap() = Some(ReadyCompileInput {
+                dirty_waiting.push(DirtyPending {
+                    idx: cand,
                     art_hash: arr.hash,
                     art_path: arr.path,
-                    direct: direct_imports[cand].clone(),
                     closure,
-                    uses_lean,
                     o_inputs_hash,
                     prev_meta,
                 });
-                {
-                    let mut q = shared.queue.lock().unwrap();
-                    q.pending_modules.push((art_sz, cand));
-                    q.pending_modules.sort_unstable_by_key(|&(sz, _)| sz);
-                    shared.cv.notify_all();
-                }
             }
             if !progressed {
                 break;
+            }
+        }
+
+        if shared.spare_cores.load(Ordering::Acquire) > 0
+            && !dirty_waiting.is_empty()
+            && !shared.cancel.is_cancelled()
+            && !shared.coord_stop.load(Ordering::Acquire)
+            && ensure_world_ready(
+                &mut world_loaded,
+                &mut applied_to_world,
+                &mut mod_uses_lean,
+                &finalized_order,
+                &direct_imports,
+                &cached_world_info,
+                &arrived_paths,
+                &import_closures,
+            )
+        {
+            for dp in dirty_waiting.drain(..) {
+                let uses_lean = mod_uses_lean[dp.idx].unwrap_or(false);
+                let art_sz = std::fs::metadata(&dp.art_path).map_or(0, |m| m.len());
+                *shared.compile_inputs[dp.idx].lock().unwrap() = Some(ReadyCompileInput {
+                    art_hash: dp.art_hash,
+                    art_path: dp.art_path,
+                    direct: direct_imports[dp.idx].clone(),
+                    closure: dp.closure,
+                    uses_lean,
+                    o_inputs_hash: dp.o_inputs_hash,
+                    prev_meta: dp.prev_meta,
+                });
+                let mut q = shared.queue.lock().unwrap();
+                if !q.coord_stop && !shared.cancel.is_cancelled() {
+                    q.pending_modules.push((art_sz, dp.idx));
+                    q.pending_modules.sort_unstable_by_key(|&(sz, _)| sz);
+                    shared.cv.notify_all();
+                }
             }
         }
     }
@@ -786,21 +886,23 @@ fn run_worker(shared: Arc<PipeShared>) {
                 if shared.cancel.is_cancelled() {
                     break None;
                 }
-                let allowed = shared.spare_cores.load(Ordering::Relaxed).min(shared.jobs);
+                let allowed = shared.spare_cores.load(Ordering::Acquire).min(shared.jobs);
                 if q.running_workers < allowed {
                     if let Some(item) = q.pending_cgus.pop() {
                         q.running_workers += 1;
                         break Some(Err(item));
                     }
-                    if let Some((_, idx)) = q.pending_modules.pop() {
+                    if !q.coord_stop
+                        && let Some((_, idx)) = q.pending_modules.pop()
+                    {
                         q.running_workers += 1;
                         q.emitting += 1;
                         break Some(Ok(idx));
                     }
                 }
-                if q.coord_done
+                if (q.coord_done || q.coord_stop)
                     && q.pending_cgus.is_empty()
-                    && q.pending_modules.is_empty()
+                    && (q.coord_stop || q.pending_modules.is_empty())
                     && q.emitting == 0
                 {
                     break None;
@@ -842,7 +944,7 @@ fn run_worker(shared: Arc<PipeShared>) {
                         CguSplitConfig::for_opt_level(t.flags.opt_level.as_deref());
                     let emit_res = {
                         let guard = shared.world.read().unwrap();
-                        guard.as_ref().map(|w| {
+                        guard.as_ref().map(|pw| {
                             llvm::emit_module_from_artifact(
                                 &art_path,
                                 &art_hash,
@@ -850,7 +952,7 @@ fn run_worker(shared: Arc<PipeShared>) {
                                 &direct,
                                 uses_lean,
                                 &closure,
-                                w,
+                                &pw.world,
                                 &shared.compiler_id,
                                 &shared.abi_sha256,
                                 &t.flags,
