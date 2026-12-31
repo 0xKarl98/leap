@@ -783,12 +783,23 @@ impl Names {
         let pre = self.find_append(a, self.prefix(b))?;
         self.find(pre, self.part(b))
     }
-    /// The prefix of `module`'s private names, when one of them begins as `n` does. Without one, no constant is `n` made
-    /// private in `module`, and neither is a reserved name, which extends a constant's.
+    /// The prefix of `module`'s private names, when the table has one that begins as `n` does. Without one, no constant with
+    /// a name in the table is `n` made private in `module`.
     pub fn private_prefix(&self, module: Name, n: Name) -> Option<Name> {
         let private = self.find_str(Name::ANON, "_private")?;
         let prefix = self.find(self.find_append(private, module)?, Part::Num(0))?;
         self.find(prefix, self.part(self.root(n))).map(|_| prefix)
+    }
+    /// The components of `n` without a private name's prefix (`privateToUserName`).
+    pub fn user_parts(&self, n: Name) -> Vec<Part> {
+        let mut parts = self.parts(n);
+        if self.is_private(n)
+            && let Some(i) = parts.iter().position(|p| matches!(p, Part::Num(_)))
+            && parts[i] == Part::Num(0)
+        {
+            parts.drain(..=i);
+        }
+        parts
     }
     pub fn is_private(&self, n: Name) -> bool {
         let r = self.root(n);

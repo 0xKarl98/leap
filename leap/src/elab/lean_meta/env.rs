@@ -3685,10 +3685,12 @@ impl<'a> Env<'a> {
     /// Whether it is recording dependencies (`Environment.isRecordingDeps`); a kernel environment does not.
     #[inline(always)]
     pub(super) fn is_recording_deps(self) -> bool { self.full() && self.env.scalar_field::<u8>(13, 1) != 0 }
-    /// Whether this environment uses Lean's module system.
-    pub(super) fn is_module(self) -> bool {
-        self.kernel.downcast::<lean::KernelEnvironment>().expect("resolved kernel environment").header().is_module()
+    /// Its header (`Environment.header`).
+    pub(super) fn header(self) -> Ref<'a, lean::EnvironmentHeader> {
+        self.kernel.downcast::<lean::KernelEnvironment>().expect("resolved kernel environment").header()
     }
+    /// Whether this environment uses Lean's module system.
+    pub(super) fn is_module(self) -> bool { self.header().is_module() }
 }
 
 /// The extension states of the checked kernel environment of `env` (borrowed), waiting for it.
@@ -6701,16 +6703,25 @@ lean_rt::prim! {
 }
 
 lean_rt::prim! {
-    /// `resolvePrivateName (env) (opts) (declName)`, whose own code tries `declName` as a private name of each `import all`
-    /// module: only when one of them has a private name that begins so.
+    /// `resolvePrivateName (env) (opts) (declName)`, whose own code tries `declName` as a private name of the module and of each
+    /// `import all` one. There is none when the table of names has no private name of these modules that begins as `declName`
+    /// does, and nothing else can answer: a reserved name, a constant that a proof or Lean's own state holds, another header.
     fn resolve_private_name[C: Core](rt: H<C>, env: Obj, opts: Ref, name: Obj) -> Obj {
         let checked_env = Env::of(env.borrow())?;
-        if checked_env.engine() && !checked_env.exporting() {
+        if checked_env.engine() && !checked_env.exporting() && !has_lean_async(checked_env)
+            && !super::reserved::could_match_builtin_reserved_name(name.borrow().downcast().map_err(Trap)?)
+        {
+            let module = rt.elab().module;
+            let own_header = header(rt, module)?.ref_handle().same(checked_env.header().erase());
             let n = super::syntax::native_name_ref(&mut rt.host, name.borrow());
             let e = rt.elab();
-            let names = &e.m.st_ref().names;
+            let st = e.m.st_ref();
             let modules = if checked_env.is_module() { e.m.import_all_modules() } else { &[] };
-            if std::iter::once(e.module).chain(modules.iter().copied()).all(|m| names.private_prefix(m, n).is_none()) {
+            if own_header && !st.names.is_private(n)
+                && std::iter::once(module).chain(modules.iter().copied()).all(|m| st.names.private_prefix(m, n).is_none())
+                && !e.m.env().proof_may_declare(st, n)
+                && super::reserved::only_builtin_reserved_predicates(rt, env.borrow())?
+            {
                 return Ok(Obj::scalar(0));
             }
         }

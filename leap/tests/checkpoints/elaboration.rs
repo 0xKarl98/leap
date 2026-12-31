@@ -2948,3 +2948,10 @@ fn section_variables_are_elaborated_in_the_visibility_of_the_command() {
     let expected = ["true", "true", "false", "false", "true", "true", "false", "false", "false", "false", "true", "false", "false", "false", "false"];
     assert_eq!(said, [&expected[..], &public_section[..]].concat(), "{messages}");
 }
+
+/// `resolvePrivateName` answers also for a name that no private name in the table begins like: reserved names, constants that
+/// Lean code holds, another module's header.
+#[test]
+fn private_names_without_a_declaration_resolve() {
+    check_project(&[("CompPoly", include_str!("../fixtures/private_names_without_a_declaration.lean"))]);
+}

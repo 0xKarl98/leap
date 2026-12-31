@@ -533,6 +533,8 @@ pub(crate) trait GlobalNames {
     /// `resolvePrivateName`'s modules: the current one, then the effective `import all` ones; none when the scope
     /// does not see private names.
     fn private_modules(&self) -> Vec<Name>;
+    /// Whether `contains` can hold for `n` made private when the table of names has no private name that begins as `n` does.
+    fn unseen_private(&self, n: Name) -> bool;
     /// The `open` declarations, oldest first.
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>>;
 }
@@ -562,6 +564,13 @@ impl<C: Core> GlobalNames for Elab<C> {
             ms.extend(self.m.import_all_modules().iter().copied());
         }
         ms
+    }
+    /// A reserved name can stand for a constant of another module (`List.filter.match_1.splitter`), and a pending proof
+    /// declares names of its own.
+    fn unseen_private(&self, n: Name) -> bool {
+        let st = self.m.st_ref();
+        st.names.last_str(n).is_some_and(|s| super::lean_meta::reserved::could_match_builtin_reserved_suffix(s.as_bytes()))
+            || self.m.env().proof_may_declare(st, n)
     }
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>> {
         self.command.scope.opens.clone()
@@ -605,6 +614,9 @@ impl GlobalNames for EnvNames<'_> {
     fn private_modules(&self) -> Vec<Name> {
         self.private_modules.clone()
     }
+    fn unseen_private(&self, _: Name) -> bool {
+        false
+    }
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>> {
         self.opens.clone()
     }
@@ -612,10 +624,14 @@ impl GlobalNames for EnvNames<'_> {
 
 /// A private name of `n` in `resolvePrivateName`'s modules.
 fn private_name(g: &mut impl GlobalNames, n: Name) -> Option<Name> {
+    let mut unseen = None;
     for module in g.private_modules() {
+        if g.names().private_prefix(module, n).is_none() && !*unseen.get_or_insert_with(|| g.unseen_private(n)) { continue; }
         let names = g.names();
-        let Some(prefix) = names.private_prefix(module, n) else { continue };
-        let r = names.append(prefix, n);
+        let p = names.of("_private");
+        let p = names.append(p, module);
+        let p = names.num(p, 0);
+        let r = names.append(p, n);
         if g.contains(r) {
             return Some(r);
         }
