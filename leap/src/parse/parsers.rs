@@ -3224,11 +3224,11 @@ mod tests {
         fn names_mut(&mut self) -> &mut Names { &mut self.st.names }
         fn ex(&self) -> &Exprs { &self.st.ex }
         fn env(&self) -> &Env { self.env }
-        fn env_get(&self, n: Name) -> Option<&crate::env::Const> { self.env.index_of(n).map(|i| self.env.at(self.st, i)) }
+        fn env_get(&self, n: Name) -> Option<&crate::env::Const> { self.env.unseen_index_of(n).map(|i| self.env.at(self.st, i)) }
         fn env_get_id(&self, n: Name) -> Option<(u32, Name, &crate::env::Const)> {
-            self.env.index_of(n).map(|i| (i as u32, Name::ANON, self.env.at(self.st, i)))
+            self.env.unseen_index_of(n).map(|i| (i as u32, Name::ANON, self.env.at(self.st, i)))
         }
-        fn env_decl_id(&self, n: Name) -> Option<(u32, Name)> { self.env.index_of(n).map(|i| (i as u32, Name::ANON)) }
+        fn env_decl_id(&self, n: Name) -> Option<(u32, Name)> { self.env.unseen_index_of(n).map(|i| (i as u32, Name::ANON)) }
         fn resolve_global(&mut self, n: Name, _: &[Name]) -> Vec<(Name, Vec<Name>)> { vec![(n, Vec::new())] }
         fn runs_lean(&self) -> bool { true }
         fn lean_eval(&mut self, parser: LeanParser, _: &[Pid], _: &mut Graph) -> R<(u32, PInfo)> {
@@ -3251,7 +3251,7 @@ mod tests {
         let names = [st.names.of("good"), st.names.of("bad")];
         let env = Env::new(names.map(|name| crate::env::Const { name, lparams: Vec::new(), ty, kind: crate::env::Kind::Axiom, unsafe_: false }).into());
         let parsers = names.map(|name| {
-            let id = env.index_of(name).unwrap() as u32;
+            let id = env.unseen_index_of(name).unwrap() as u32;
             let info = PInfo::new(super::super::engine::First::Unknown, Vec::new());
             let p = ps.g.add(P::Lean(u32::from(name == names[1]), name, Rc::new(info)));
             ps.g.lean_app_insert((LeanParser::Declaration(name, id), Vec::new()), Name::ANON, p);
