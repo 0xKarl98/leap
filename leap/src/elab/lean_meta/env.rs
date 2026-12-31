@@ -19145,9 +19145,11 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         let msg = format!("attribute {attr}: Lean's code adds {}, which must be the native elaborator's", names.join(", "));
         return super::boundary::meta_error(rt, &msg);
     }
+    let isolated_direct = rt.elab().isolated_realization && rt.elab().in_file && rt.host.realizing.is_empty();
     // Command elaboration publishes constants in its environment. A nested frontend publishes and checks them
     // before saving its environment, so later commands can use them in kernel queries and inductive declarations.
-    if rt.host.command && rt.host.realizing.is_empty() || nested_frontend {
+    if rt.host.command && rt.host.realizing.is_empty() || nested_frontend || isolated_direct {
+        let consts0 = rt.elab().effects.consts.len();
         let async_check = async_check && !nested_frontend;
         let state = call.state;
         let env = state.get_owned().borrow().env().to_owned();
@@ -19238,6 +19240,9 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             }
             rt.elab().m.kernel_refuse(name, text, fallback, replacement);
             added_constants(rt, &[name], state)?;
+            if isolated_direct {
+                flush_isolated_kernel_refusals(rt, state, consts0)?;
+            }
             return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
         }
         let (marker_id, inherited_log) = if async_check {
@@ -19296,6 +19301,9 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             return super::boundary::meta_error(rt, &msg);
         }
         added_constants(rt, &names, state)?;
+        if isolated_direct {
+            flush_isolated_kernel_refusals(rt, state, consts0)?;
+        }
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
     }
     for d in &mut aux {
@@ -19903,6 +19911,12 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
             Vec::new()
         };
         rt.elab().memoize_realization(n, start, snapshot);
+        if is_outermost && rt.elab().isolated_realization && rt.elab().in_file {
+            flush_isolated_kernel_refusals(rt, core_state, start.consts)?;
+            let updated = lean_rt::calls::realization_snapshot(rt, outer.borrow(), core_state.get_owned().borrow())?
+                .borrow().get().map(|t| t.to_owned());
+            rt.elab().command.realized_by.set_snapshot(n, updated);
+        }
         if !ext_replays.is_empty()
             && let Some(env1_consts) = &env1_consts
         {
@@ -19926,8 +19940,26 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
                 }
             }
         }
+    } else if is_outermost && rt.elab().isolated_realization && rt.elab().in_file && rt.elab().effects.consts.len() > start.consts {
+        rt.elab().record_realized_kernel_group(&start);
+        flush_isolated_kernel_refusals(rt, core_state, start.consts)?;
     }
     result
+}
+
+/// Submit and finish kernel checks for declarations added inside `isolated_scope` from
+/// `effects.consts[from..]`, recording refusals and fallbacks on `core_state` before the
+/// temporary elaborator exits and drops its pending kernel list.
+pub(super) fn flush_isolated_kernel_refusals<C: Core>(
+    rt: &mut Rt<H<C>>,
+    core_state: CoreRef<'_>,
+    from: usize,
+) -> R<()> {
+    let saved = super::messages::enter(rt, super::messages::Caller::Core(core_state.to_owned()));
+    let check_res = rt.elab().report_command_kernel_refusals(from);
+    let leave_res = super::messages::leave(rt, saved);
+    check_res.map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+    leave_res
 }
 
 /// The generator of the Core state `state` (borrowed) moved past a child (`wrapAsync`'s `mkChild`).

@@ -659,6 +659,9 @@ pub struct Elab<C: Core> {
     /// Whether commands come from a file being built (`new_file`), rather than a corpus preamble's replay, whose
     /// effects are already in the snapshot.
     pub in_file: bool,
+    /// Whether this elaborator belongs to a temporary `isolated_scope` that exits without an enclosing command's
+    /// kernel-refusal sweep.
+    pub(in crate::elab) isolated_realization: bool,
     /// The short name of the declaration being elaborated (Lean's `shortDeclName`), for recursive calls.
     pub decl_short: Name,
     /// Lean's `auxDeclToFullName`: the locals standing for definitions being defined, with their full names.
@@ -1166,6 +1169,7 @@ impl<C: Core> Elab<C> {
             closed_opening: None,
             new_entries: Default::default(),
             in_file: false,
+            isolated_realization: false,
             decl_short: Name::ANON,
             aux_rec_decls: Default::default(),
             suppress_tactic_hygiene: false,
