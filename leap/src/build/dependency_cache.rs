@@ -157,11 +157,12 @@ pub(crate) struct DerivedRefs {
     pub snapshot: Option<String>,
 }
 
-/// The share, in percent, of a dependency set's modules that the second image of its package has, those that the most of the others need.
-pub(crate) const MOST_USED: usize = 40;
+/// The shares, in percent, of a dependency set's modules that the smaller images of its package have, those that the most of the others need. An
+/// image is as large as its modules' kernel sections, about, and saves their replay: one that fits a project closely is the least to download.
+pub(crate) const MOST_USED: [usize; 3] = [40, 25, 10];
 
 /// What a module that an image lacks costs a workspace that needs it, in bytes of a download: its kernel section and the time to add it.
-const LACKING: u64 = 100 << 10;
+const LACKING: u64 = 60 << 10;
 
 /// Of what a build derived from several sets, that which a workspace of the dependency modules `graph` takes: the first, the whole
 /// package's, when it has no modules yet, else the one whose image, with the modules that it lacks, costs the least.

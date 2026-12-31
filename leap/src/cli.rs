@@ -9607,15 +9607,16 @@ impl Workspace {
                 (false, false) => "",
             };
             manifest.derived.push(whole);
-            // A second image, of the package's modules that the most of the others need, for a project that needs few besides them.
+            // Smaller images, of the package's modules that the most of the others need, for projects that need few besides them.
             let names: Vec<(&str, Vec<&str>)> = closure.iter().map(|m| (m.name.as_str(), m.dependencies().collect())).collect();
-            let mut most_used = crate::build::singles::most_used_first(&names);
-            most_used.truncate(closure.len() * crate::build::dependency_cache::MOST_USED / 100);
-            let own: std::collections::BTreeSet<&str> = most_used.iter().map(|&i| closure[i]).filter(|m| m.package.as_deref() == Some(package)).map(|m| m.name.as_str()).collect();
-            let imported: std::collections::HashSet<&str> = closure.iter().filter(|m| own.contains(m.name.as_str())).flat_map(|m| m.dependencies()).collect();
-            let roots: Vec<String> = own.iter().filter(|m| !imported.contains(*m)).map(|m| m.to_string()).collect();
-            if !roots.is_empty() {
-                let artifact_of: std::collections::HashMap<&str, crate::artifact::Hash> = set.modules[set.toolchain_len()..].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
+            let most_used = crate::build::singles::most_used_first(&names);
+            let artifact_of: std::collections::HashMap<&str, crate::artifact::Hash> = set.modules[set.toolchain_len()..].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
+            for share in crate::build::dependency_cache::MOST_USED {
+                let own: std::collections::BTreeSet<&str> = most_used[..closure.len() * share / 100].iter().map(|&i| closure[i])
+                    .filter(|m| m.package.as_deref() == Some(package)).map(|m| m.name.as_str()).collect();
+                let imported: std::collections::HashSet<&str> = closure.iter().filter(|m| own.contains(m.name.as_str())).flat_map(|m| m.dependencies()).collect();
+                let roots: Vec<String> = own.iter().filter(|m| !imported.contains(*m)).map(|m| m.to_string()).collect();
+                if roots.is_empty() { continue; }
                 let modules: Vec<_> = plan.closure(&roots).expect("the roots, dependency modules").iter().map(|m| (m.name.clone(), artifact_of[m.name.as_str()])).collect();
                 let dir = write_dependency_set(&crate::elab::lean_meta::cache_dir().join("sets"), &load_set(&self.base), &self.base.join("head.jsonl"), cache.store(), &modules);
                 manifest.derived.push(derive(&dir, &load_set(&dir), roots, false));
