@@ -1374,6 +1374,12 @@ fn inference_and_checking_report_the_constant_with_its_universe_arguments() {
     check_project(&[("CompPoly", include_str!("../fixtures/constant_universes.lean"))]);
 }
 
+/// Reducing a `match` fails where its matcher is no constant of the view, as that of a definition whose body isn't exposed.
+#[test]
+fn a_matcher_outside_the_view_is_unknown() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/matcher_out_of_view.lean"))]);
+}
+
 #[test]
 fn exporting_unknown_constant_preserves_exporting_reader() {
     check_project(&[("CompPoly", include_str!("../fixtures/exporting_unknown_constant.lean"))]);

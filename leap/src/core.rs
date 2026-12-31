@@ -164,6 +164,10 @@ pub trait Core: 'static {
     fn is_hidden(&self, n: Name) -> bool;
     /// See `Meta::branch_hides`.
     fn branch_hides(&self, n: Name) -> bool;
+    /// See `Meta::has_branch_view`.
+    fn has_branch_view(&self) -> bool;
+    /// See `Meta::extend_branch_hidden_nested_recursors`.
+    fn extend_branch_hidden_nested_recursors(&self, first: Name, out: &mut Vec<Name>);
     /// The constant `n` of the current environment (`Meta::const_index`).
     fn const_index(&self, n: Name) -> Option<usize>;
     /// The installation selected by the current environment.
@@ -1192,6 +1196,12 @@ impl Core for Meta {
     }
     fn branch_hides(&self, n: Name) -> bool {
         Meta::branch_hides(self, n)
+    }
+    fn has_branch_view(&self) -> bool {
+        Meta::has_branch_view(self)
+    }
+    fn extend_branch_hidden_nested_recursors(&self, first: Name, out: &mut Vec<Name>) {
+        Meta::extend_branch_hidden_nested_recursors(self, first, out)
     }
     fn const_index(&self, n: Name) -> Option<usize> {
         Meta::const_index(self, n)
