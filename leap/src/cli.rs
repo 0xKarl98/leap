@@ -14602,12 +14602,13 @@ fn fetch_sources(
     results
 }
 
-/// Prepare a Lake sysroot in `sysroot`, a workspace's `.lake/leap` (`bin/lean` and `bin/lake` -> leap, `include/lean` headers) atomically and
-/// return the augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`) and hooks (`update`).
+/// Prepare a Lake sysroot in `sysroot`, a workspace's `.lake/leap` (`bin/<cmd>` -> leap for every
+/// non-`leap` command in `release/commands.txt`, `include/lean` headers) atomically and return the
+/// augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`) and hooks (`update`).
 fn lake_sysroot<'a>(sysroot: &'a Path, leap: &Path) -> Result<(&'a Path, String), String> {
     let bin = sysroot.join("bin");
     std::fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
-    for name in ["lean", "lake"] {
+    for name in crate::commands::lake_sysroot() {
         let program = bin.join(name);
         if std::fs::read_link(&program).ok().as_deref() != Some(leap) {
             let tmp_link = bin.join(format!("{name}.tmp-{}", leap_sys::fs::unique_name()));
@@ -22625,5 +22626,25 @@ package dep
         assert!(super::Workspace::should_prewarm_toolchain_pack(true, 4096));
         assert!(super::Workspace::should_prewarm_toolchain_pack(false, 16384));
         assert!(super::Workspace::should_prewarm_toolchain_pack(false, 65536));
+    }
+
+    #[test]
+    fn lake_sysroot_links_every_non_leap_shipped_command() {
+        let dir = super::TempDir::new("leap-lake-sysroot-test");
+        let fake_leap = dir.path().join("fake-leap-elab");
+        std::fs::write(&fake_leap, b"").unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let (out_dir, path_env) = super::lake_sysroot(&sysroot, &fake_leap).unwrap();
+        assert_eq!(out_dir, sysroot);
+        assert!(path_env.starts_with(&format!("{}:", sysroot.join("bin").display())));
+        for cmd in crate::commands::lake_sysroot() {
+            let link = sysroot.join("bin").join(cmd);
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                fake_leap,
+                "lake_sysroot must symlink bin/{cmd} to leap"
+            );
+        }
+        assert!(!sysroot.join("bin/leap").exists(), "lake_sysroot should only link non-leap commands");
     }
 }
