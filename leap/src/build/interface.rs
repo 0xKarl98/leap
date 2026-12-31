@@ -1492,9 +1492,10 @@ impl<'a> ConstHasher<'a> {
 }
 
 /// Bucket classification for canonicalizing public records across `StandIn` (per-extension hash-map iteration) and
-/// `Built` (elaboration order): ordered kinds keep exact relative order within their bucket, `Reducibility` keeps
-/// per-declaration order while sorting distinct declarations canonically, and map/set-backed kinds are sorted
-/// canonically (with set-backed duplicates collapsed).
+/// `Built` (elaboration order): ordered kinds keep exact relative order within their bucket, and within each simp or
+/// `grind` set, whose entries are an extension's of its own, `Reducibility` keeps per-declaration order while sorting
+/// distinct declarations canonically, and map/set-backed kinds are sorted canonically (with set-backed duplicates
+/// collapsed).
 enum RecordBucketKind {
     Ordered(usize),
     Reducibility,
@@ -1551,6 +1552,16 @@ fn classify_record(r: &Record) -> RecordBucketKind {
     }
 }
 
+/// The simp or `grind` set that a record adds to.
+fn record_set(r: &Record) -> Option<Name> {
+    match *r {
+        Record::SimpThm { set, .. } | Record::SimpUnfold { set, .. } | Record::SimpUnfoldThms { set, .. } | Record::Simproc { set, .. }
+        | Record::GrindEmatch { set, .. } | Record::GrindExt { set, .. } | Record::GrindCases { set, .. } | Record::GrindInj { set, .. }
+        | Record::GrindFunCC { set, .. } => Some(set),
+        _ => None,
+    }
+}
+
 fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHashSet<Name>) -> Hash {
     let mut ordered: [Vec<&Record>; ORDERED_BUCKETS] = std::array::from_fn(|_| Vec::new());
     let mut reducibility: Vec<&Record> = Vec::new();
@@ -1573,7 +1584,11 @@ fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHas
     static H: std::sync::LazyLock<blake3::Hasher> =
         std::sync::LazyLock::new(|| blake3::Hasher::new_derive_key("leap interface public records v1"));
     let mut h = H.clone();
-    for bucket in &ordered {
+    for bucket in &mut ordered {
+        bucket.sort_by(|a, b| match (record_set(a), record_set(b)) {
+            (Some(a), Some(b)) => cmp_name(names, a, b),
+            _ => std::cmp::Ordering::Equal,
+        });
         let bytes = crate::record_bin::encode_refs(names, bucket);
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(&bytes);
@@ -2559,7 +2574,12 @@ mod tests {
             inv: false, keys: vec!["k2".into()], priority: 1000, post: true, perm: false, rfl: false, scope: None,
         };
 
+        // A theorem of another simp set, whose entries are another extension's.
+        let mut other_set = simp1.clone();
+        if let Record::SimpThm { set, .. } = &mut other_set { *set = st.names.of("other"); }
+
         let recs_standin = vec![
+            other_set.clone(),
             Record::Tag(Tag::Protected, g_name),
             Record::Tag(Tag::Protected, f_name),
             Record::ExtraModUse { module: dep2, exported: true, meta: false },
@@ -2575,6 +2595,7 @@ mod tests {
             Record::Tag(Tag::Protected, f_name),
             Record::Reducibility { name: f_name, status: "semireducible".into(), scope: None },
             Record::ExtraModUse { module: dep1, exported: true, meta: false },
+            other_set.clone(),
             simp2.clone(),
             Record::Tag(Tag::Protected, g_name),
             Record::Reducibility { name: g_name, status: "reducible".into(), scope: None },
@@ -2627,6 +2648,7 @@ mod tests {
         // 5) Reordering ordered records (`SimpThm`) must invalidate.
         let mut recs_swapped = recs_built.clone();
         recs_swapped.retain(|r| !matches!(r, Record::SimpThm { .. }));
+        recs_swapped.push(other_set);
         recs_swapped.push(simp2);
         recs_swapped.push(simp1);
         assert_ne!(d_built.pub_hash, digest(&cs_built, &recs_swapped));
