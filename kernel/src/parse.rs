@@ -2697,6 +2697,11 @@ impl Input {
         pages::trim_decoded_pages(self);
         Ok(())
     }
+    /// Release what the input keeps to enter equal terms once, but for the terms of the image it was loaded from: later terms equal to one entered
+    /// since are entered again, which changes no verdict.
+    pub fn release_new_hints(&mut self) {
+        self.t.clear_new_hints();
+    }
     /// A pooled checking store, or a new one with the base's native verdicts.
     fn pooled_store(&mut self) -> Store {
         Store::pooled(self.stores.pop(), self.base_verdicts.clone())

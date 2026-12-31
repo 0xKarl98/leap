@@ -522,6 +522,25 @@ mod tests {
         }
         assert!(checked > 12_000);
     }
+    /// Without the hints past its image an input encodes with the image's alone: the terms stay, those of the image are found, and one equal to a
+    /// later term is entered again.
+    #[test]
+    fn an_image_can_go_without_the_hints_of_its_own_terms() {
+        let mut input = image_backed();
+        let hints = encoded(&input).u32s(HINTS).len();
+        let sort = input.node(Node::Sort(0));
+        let own = input.node(Node::Pi(sort, sort));
+        let own = input.node(Node::App(own, sort));
+        assert!(encoded(&input).u32s(HINTS).len() > hints);
+        input.release_new_hints();
+        let image = encoded(&input);
+        assert_eq!(image.u32s(HINTS).len(), hints);
+        let mut loaded = from_image(image, NonZeroUsize::MIN).unwrap();
+        let node = loaded.get_node(own);
+        assert_eq!(loaded.node(Node::Sort(0)), sort);
+        let again = loaded.node(node.clone());
+        assert!(again != own && loaded.get_node(again) == node);
+    }
     #[test]
     fn a_malformed_hint_index_is_a_miss() {
         let input = fixture();

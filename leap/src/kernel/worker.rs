@@ -6848,7 +6848,11 @@ fn write_bootstrap_image_bounded(
     {
         return Ok(None);
     }
-    let save = |kernel: &Kernel, path: &std::path::Path, end| {
+    // An image over another has the index of that one's terms alone, as the images that builds write: that of its own terms, which only saves
+    // a later term from being entered twice, would be more than half of it.
+    let extends = start > 0;
+    let save = |kernel: &mut Kernel, path: &std::path::Path, end| {
+        if extends { kernel.input.release_new_hints(); }
         leap_kernel::snapshot::write_bootstrap(&kernel.input, path, &order[..end], crate::artifact::toolchain())
             .map_err(|e| BootstrapImageError::Write(format!("{}: {e}", path.display())))
     };
@@ -6881,7 +6885,7 @@ fn write_bootstrap_image_bounded(
         if end == sections.len() {
             break;
         }
-        save(&kernel, &prefix, end)?;
+        save(&mut kernel, &prefix, end)?;
         drop(kernel);
         collect_pages();
         let mapped = load(&prefix, &order[..end]);
@@ -6893,7 +6897,7 @@ fn write_bootstrap_image_bounded(
             eprintln!("  kernel.image: checkpointed {end}/{} modules", sections.len());
         }
     }
-    save(&kernel, path, sections.len())?;
+    save(&mut kernel, path, sections.len())?;
     Ok(Some(order))
 }
 

@@ -634,6 +634,11 @@ impl TermHints {
         Self { packed: Some(Arc::new(packed)), ..Self::default() }
     }
 
+    /// Release every hint but the image's.
+    pub(crate) fn clear_new(&mut self) {
+        *self = Self { packed: self.packed.take(), ..Self::default() };
+    }
+
     fn insert(&mut self, tag: u32, id: u32) {
         if id < self.min_id {
             self.min_id = id;
