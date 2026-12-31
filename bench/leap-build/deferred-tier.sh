@@ -300,7 +300,7 @@ leap cache get > "$work/changing-none-get.log" 2>&1 || { cat "$work/changing-non
 for p in "what a build derived from dep's dependency set" dep base; do
   grep -q "^downloaded $p" "$work/changing-none-get.log" || { cat "$work/changing-none-get.log" >&2; fail "changing: the get without an import did not bring $p"; }
 done
-ends_in Dep || fail "changing: the get left no set for the derived files it brought"
+ends_in Dep || { cat "$work/changing-none-get.log" >&2; tail -n 1 "$HOME"/.cache/leap/sets/*/modules.txt >&2; fail "changing: the get left no set for the derived files it brought"; }
 [ "$(startups)" -gt "$before" ] || fail "changing: the get made no startup caches for the derived files it brought"
 # With everything downloaded before, a get makes again what the cache has let go of, for the workspace without an import and with its own.
 for has in none all; do
