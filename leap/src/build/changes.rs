@@ -511,7 +511,8 @@ fn first_difference(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, E
     Some(format!("{path}: {} || {}", show(a), show(b)))
 }
 
-/// Whether two entries differ at most in the macro scopes of hidden binders, which the digests leave out (`hash_exported_entries`).
+/// Whether two entries of one of `interface::TERM_EXTS` differ at most in the macro scopes of hidden binders, which the digests leave out
+/// (`hash_exported_entries`).
 fn same_but_numbers(a: Ref<'static>, b: Ref<'static>) -> bool {
     use lean_rt::name::Comp;
     // A hidden name without its macro scopes.
@@ -647,7 +648,7 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
             if ext == super::interface::PRIVATE_CONST_KINDS_EXT { continue; }
             let entries = [old, new].map(|tables| table(tables, ext).into_iter().flat_map(elements).collect::<Vec<_>>());
             let [old, new] = &entries;
-            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal) && !same_but_numbers(*a, *b)).unwrap_or(old.len().min(new.len()));
+            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal) && !(super::interface::TERM_EXTS.contains(&ext.as_str()) && same_but_numbers(*a, *b))).unwrap_or(old.len().min(new.len()));
             if k < old.len().max(new.len()) { tables.insert(ext.clone(), entries.map(|e| e.get(k).map(|e| entry_text(*e)))); }
         }
     }

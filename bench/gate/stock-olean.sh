@@ -7,6 +7,8 @@
 #   no-olean    then `--no-olean`: every module built by leap, none of the cache's conversions taken
 #   interface   bench/gate/stock-olean/interface: importers see the same of stock's build of each module as of leap's own, so
 #               the first edit of a file that stock built rebuilds no other; `leap-elab artifact-interface` names the rest
+#   interface-entry  then an entry of the project's own extension changes in a hidden name's number alone, which an importer
+#               reads: the importer is rebuilt and refused, over stock's build and over leap's
 #   mix-undefined  a call no import defines, one of a declaration with no compiled code (LEAP_TEST_IR_USE), ones of
 #                  functions stock's build of the import has no compiled code of (LEAP_TEST_STOCK_IR_DROP), and ones
 #                  over a damaged stock .olean of the import: refused
@@ -132,8 +134,17 @@ cp -r "$w/interface" "$w/interface-own"
 build interface "$w/interface" && build interface-own "$w/interface-own" --no-olean || code=1
 LEAP_TOOLCHAIN=$set python3 -B bench/gate/interface.py "$BIN" "$w/interface" "$w/home-interface" "$w/interface-own" "$w/home-interface-own" \
   > "$out/interface.txt" 2>&1; same=$?
-[ $code = 0 ] && [ "$(converted "$w/interface")" = 7 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
-row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 7 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
+[ $code = 0 ] && [ "$(converted "$w/interface")" = 10 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
+row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 10 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
+# The other way round: an entry of the project's own extension that differs in a hidden name's number alone gives an importer another
+# value, whose check then fails, after a first edit as after a later one.
+refused=0
+for p in interface interface-own; do
+  sed -i 's/^store_key 5$/store_key 6/' "$w/$p/Interface/Stored.lean"
+  HOME_NAME=$p build "$p-entry" "$w/$p" || ! grep -q "Interface/Reads.lean" "$out/$p-entry.log" || refused=$((refused + 1))
+done
+[ $refused = 2 ]
+row interface-entry $(( $? == 0 )) "$refused of 2 builds see the other entry"
 rm -rf "$w/interface" "$w/interface-own" "$w/home-interface" "$w/home-interface-own"
 
 # The mixing rule, over an import leap built: bench/gate/stock-olean/mix's Mix.A built by leap alone, then the rest

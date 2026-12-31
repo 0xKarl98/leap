@@ -359,9 +359,14 @@ pub(crate) fn empty_exported_entries_hash() -> Hash {
 /// `pub_hash` by [`compute_self_digests`].
 pub(super) const PRIVATE_CONST_KINDS_EXT: &str = "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt";
 
+/// The extensions whose entries hold the elaborator's terms and are known by their types: the compiler's pure phases (`LCNF.Decl .pure`) and
+/// mono types, and what the equations of recursive functions are made of (`EqnInfo`). The digests leave out the numbers of hidden binders in them.
+pub(super) const TERM_EXTS: &[&str] = &["Lean.Compiler.LCNF.baseExt", "Lean.Compiler.LCNF.monoExt", "Lean.Compiler.LCNF.monoTypeExt",
+    "Lean.Elab.Structural.eqnInfoExt", "Lean.Elab.WF.eqnInfoExt"];
+
 /// The hash of what the region of tables `bytes` exports.
 pub(crate) fn exported_entries_hash(bytes: &[u8]) -> Result<Hash, String> {
-    let hash = lean_rt::region::hash_exported_entries(bytes, PRIVATE_CONST_KINDS_EXT).map_err(|e| format!("meta layer: hashing exported entries: {e}"))?;
+    let hash = lean_rt::region::hash_exported_entries(bytes, PRIVATE_CONST_KINDS_EXT, TERM_EXTS).map_err(|e| format!("meta layer: hashing exported entries: {e}"))?;
     Ok(hash.unwrap_or_else(empty_exported_entries_hash))
 }
 

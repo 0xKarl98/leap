@@ -1575,10 +1575,13 @@ pub mod module_data {
 /// order, and `server`/`private` siblings, since `Compactor` structurally deduplicates all
 /// non-`MPZ`/non-`REF` objects via `SharedMap`).
 ///
-/// The macro scopes of a hidden binder in a term are left out, as in the constants: they are the elaborator's numbers.
+/// In the extensions `term_exts` alone, the macro scopes of a hidden binder in a term are left out, as in the constants: they are the
+/// elaborator's numbers. No type of these extensions' entries but `Expr` has constructors of the layout of `Expr.lam`, `Expr.forallE`
+/// (tags 6 and 7, three objects) or `Expr.letE` (tag 8, four) that begin with a name. The entries of all other extensions count
+/// whole: what looks like a term there can be anything, and an importer can read it.
 ///
 /// Returns `Ok(None)` when the exported slice has no surviving non-empty extensions.
-pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8; 32]>, Error> {
+pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str, term_exts: &[&str]) -> Result<Option<[u8; 32]>, Error> {
     let fail = |msg: &str| Error::Format(msg.to_owned());
     let read_u64 = |off: usize| -> Result<u64, Error> {
         let slice = bytes.get(off..off + 8).ok_or_else(|| fail("truncated compacted region"))?;
@@ -1762,7 +1765,7 @@ pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8;
 
     push_bytes(&mut h, &mut hbuf, &(pairs.len() as u64).to_le_bytes());
 
-    // `Expr.lam`, `Expr.forallE` and `Expr.letE` name their binder first. No other type has constructors of their layout with a name there.
+    // The name of a term's hidden binder without its macro scopes.
     let binder_prefix = |tag: u8, n_fields: usize, name: u64| -> Result<Option<u64>, Error> {
         if name & 1 == 1 || !matches!((tag, n_fields), (6 | 7, 3) | (8, 4)) { return Ok(None); }
         let component = |w: u64| -> Result<Option<(u8, u64, u64)>, Error> {
@@ -1788,7 +1791,7 @@ pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8;
         Ok(None)
     };
     // The objects that `off` refers to, and of a constructor with a hidden binder the name without its macro scopes in the name's place.
-    let children = |off: usize, out: &mut Vec<u64>| -> Result<bool, Error> {
+    let children = |off: usize, has_terms: bool, out: &mut Vec<u64>| -> Result<bool, Error> {
         out.clear();
         let (tag, other) = (bytes[off + 7], bytes[off + 6]);
         let (first, len) = match tag {
@@ -1803,7 +1806,7 @@ pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8;
         };
         if len > bytes.len() / 8 { return Err(fail("more fields than the region holds")); }
         for i in 0..len { out.push(read_u64(first + 8 * i)?); }
-        let hidden = if tag <= MAX_CTOR_TAG && len > 0 { binder_prefix(tag, len, out[0])? } else { None };
+        let hidden = if has_terms && tag <= MAX_CTOR_TAG && len > 0 { binder_prefix(tag, len, out[0])? } else { None };
         if let Some(prefix) = hidden { out[0] = prefix; }
         Ok(hidden.is_some())
     };
@@ -1811,80 +1814,84 @@ pub fn hash_exported_entries(bytes: &[u8], skip_ext: &str) -> Result<Option<[u8;
     // Each object's number plus one, by its place (`0`: not met yet; [`OPEN`]: its fields are being numbered). Zero-initialized pages avoid
     // hash-table probes and untouched pages stay unmapped.
     const OPEN: u32 = u32::MAX;
-    let mut numbers: Vec<u32> = vec![0u32; (bytes.len() >> 3) + 1];
-    // The region has equal objects once, but for big numbers and terms that differ in a hidden binder's macro scopes only: whether an object
-    // has one of these in it, and the numbers of those by their content.
-    let mut may_repeat: Vec<bool> = Vec::new();
-    let mut by_content: rustc_hash::FxHashMap<Box<[u8]>, u32> = Default::default();
-    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(256);
-    let (mut fields, mut content) = (Vec::with_capacity(64), Vec::with_capacity(256));
+    let (with_terms, whole): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|(ext, _)| term_exts.contains(&ext.as_str()));
+    // Each kind with numbers of its own: an object that both kinds have counts whole in the one.
+    for (has_terms, pairs) in [(false, whole), (true, with_terms)] {
+        let mut numbers: Vec<u32> = vec![0u32; (bytes.len() >> 3) + 1];
+        // The region has equal objects once, but for big numbers and terms that differ in a hidden binder's macro scopes only: whether an object
+        // has one of these in it, and the numbers of those by their content.
+        let mut may_repeat: Vec<bool> = Vec::new();
+        let mut by_content: rustc_hash::FxHashMap<Box<[u8]>, u32> = Default::default();
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(256);
+        let (mut fields, mut content) = (Vec::with_capacity(64), Vec::with_capacity(256));
 
-    for (_, pair_word) in pairs {
-        let pair_off = resolve_off(pair_word)?;
-        stack.push((pair_off, false));
-        while let Some((off, is_ready)) = stack.pop() {
-            let is_hidden = children(off, &mut fields)?;
-            if !is_ready {
-                match numbers[off >> 3] {
-                    0 => numbers[off >> 3] = OPEN,
-                    OPEN => return Err(fail("an object within itself")),
-                    _ => continue,
+        for (_, pair_word) in pairs {
+            let pair_off = resolve_off(pair_word)?;
+            stack.push((pair_off, false));
+            while let Some((off, is_ready)) = stack.pop() {
+                let is_hidden = children(off, has_terms, &mut fields)?;
+                if !is_ready {
+                    match numbers[off >> 3] {
+                        0 => numbers[off >> 3] = OPEN,
+                        OPEN => return Err(fail("an object within itself")),
+                        _ => continue,
+                    }
+                    stack.push((off, true));
+                    for &w in fields.iter().rev() {
+                        if w & 1 == 0 {
+                            let child = resolve_off(w)?;
+                            if matches!(numbers[child >> 3], 0 | OPEN) { stack.push((child, false)); }
+                        }
+                    }
+                    continue;
                 }
-                stack.push((off, true));
-                for &w in fields.iter().rev() {
-                    if w & 1 == 0 {
-                        let child = resolve_off(w)?;
-                        if matches!(numbers[child >> 3], 0 | OPEN) { stack.push((child, false)); }
+                let (tag, other) = (bytes[off + 7], bytes[off + 6]);
+                let mut repeats = tag == MPZ || is_hidden;
+                content.clear();
+                content.extend_from_slice(&[tag, other, u8::from(is_hidden)]);
+                let plain = match tag {
+                    _ if tag <= MAX_CTOR_TAG => {
+                        let (from, size) = (8 + 8 * other as usize, read_u16(off + 4)? as usize);
+                        if size < from { return Err(fail("ctor cs_sz smaller than fields")); }
+                        (off + from, size - from)
+                    }
+                    ARRAY | THUNK | TASK | REF => (off, 0),
+                    CLOSURE => (off + 16, 8),
+                    SCALAR_ARRAY => (off + 24, (read_u64(off + 8)? as usize).checked_mul(other as usize).ok_or_else(|| fail("scalar array overflow"))?),
+                    STRING => (off + 32, read_u64(off + 8)? as usize),
+                    MPZ => {
+                        let signed = read_i32(off + 12)?;
+                        content.extend_from_slice(&signed.to_le_bytes());
+                        (off + 24, 8 * signed.unsigned_abs() as usize)
+                    }
+                    _ => return Err(Error::Format(format!("unexpected compacted tag {tag}"))),
+                };
+                let plain = plain.0.checked_add(plain.1).and_then(|end| bytes.get(plain.0..end)).ok_or_else(|| fail("truncated object"))?;
+                content.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+                content.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+                content.extend_from_slice(plain);
+                for &w in &fields {
+                    if w & 1 == 1 {
+                        content.push(0);
+                        content.extend_from_slice(&w.to_le_bytes());
+                    } else {
+                        let number = numbers[resolve_off(w)? >> 3] - 1;
+                        repeats |= may_repeat[number as usize];
+                        content.push(1);
+                        content.extend_from_slice(&number.to_le_bytes());
                     }
                 }
-                continue;
-            }
-            let (tag, other) = (bytes[off + 7], bytes[off + 6]);
-            let mut repeats = tag == MPZ || is_hidden;
-            content.clear();
-            content.extend_from_slice(&[tag, other, u8::from(is_hidden)]);
-            let plain = match tag {
-                _ if tag <= MAX_CTOR_TAG => {
-                    let (from, size) = (8 + 8 * other as usize, read_u16(off + 4)? as usize);
-                    if size < from { return Err(fail("ctor cs_sz smaller than fields")); }
-                    (off + from, size - from)
+                let next = may_repeat.len() as u32;
+                let number = if repeats { *by_content.entry(content.as_slice().into()).or_insert(next) } else { next };
+                if number == next {
+                    may_repeat.push(repeats);
+                    push_bytes(&mut h, &mut hbuf, &content);
                 }
-                ARRAY | THUNK | TASK | REF => (off, 0),
-                CLOSURE => (off + 16, 8),
-                SCALAR_ARRAY => (off + 24, (read_u64(off + 8)? as usize).checked_mul(other as usize).ok_or_else(|| fail("scalar array overflow"))?),
-                STRING => (off + 32, read_u64(off + 8)? as usize),
-                MPZ => {
-                    let signed = read_i32(off + 12)?;
-                    content.extend_from_slice(&signed.to_le_bytes());
-                    (off + 24, 8 * signed.unsigned_abs() as usize)
-                }
-                _ => return Err(Error::Format(format!("unexpected compacted tag {tag}"))),
-            };
-            let plain = plain.0.checked_add(plain.1).and_then(|end| bytes.get(plain.0..end)).ok_or_else(|| fail("truncated object"))?;
-            content.extend_from_slice(&(fields.len() as u64).to_le_bytes());
-            content.extend_from_slice(&(plain.len() as u64).to_le_bytes());
-            content.extend_from_slice(plain);
-            for &w in &fields {
-                if w & 1 == 1 {
-                    content.push(0);
-                    content.extend_from_slice(&w.to_le_bytes());
-                } else {
-                    let number = numbers[resolve_off(w)? >> 3] - 1;
-                    repeats |= may_repeat[number as usize];
-                    content.push(1);
-                    content.extend_from_slice(&number.to_le_bytes());
-                }
+                numbers[off >> 3] = number + 1;
             }
-            let next = may_repeat.len() as u32;
-            let number = if repeats { *by_content.entry(content.as_slice().into()).or_insert(next) } else { next };
-            if number == next {
-                may_repeat.push(repeats);
-                push_bytes(&mut h, &mut hbuf, &content);
-            }
-            numbers[off >> 3] = number + 1;
+            push_bytes(&mut h, &mut hbuf, &[0xff]);
+            push_bytes(&mut h, &mut hbuf, &(numbers[pair_off >> 3] - 1).to_le_bytes());
         }
-        push_bytes(&mut h, &mut hbuf, &[0xff]);
-        push_bytes(&mut h, &mut hbuf, &(numbers[pair_off >> 3] - 1).to_le_bytes());
     }
 
     if !hbuf.is_empty() {
@@ -2256,10 +2263,10 @@ mod tests {
         let ce = compact(r_empty.borrow(), 0x1000_0000_0000, &mut |_| unreachable!()).unwrap();
 
         let skip = "_private.Lean.OriginalConstKind.0.ext";
-        let h1 = hash_exported_entries(&c1.bytes, skip).unwrap().expect("non-empty");
-        let h2 = hash_exported_entries(&c2.bytes, skip).unwrap().expect("non-empty");
-        let h3 = hash_exported_entries(&c3.bytes, skip).unwrap().expect("non-empty");
-        let he = hash_exported_entries(&ce.bytes, skip).unwrap();
+        let h1 = hash_exported_entries(&c1.bytes, skip, &[]).unwrap().expect("non-empty");
+        let h2 = hash_exported_entries(&c2.bytes, skip, &[]).unwrap().expect("non-empty");
+        let h3 = hash_exported_entries(&c3.bytes, skip, &[]).unwrap().expect("non-empty");
+        let he = hash_exported_entries(&ce.bytes, skip, &[]).unwrap();
 
         assert_eq!(h1, h2, "hash must ignore base, extension order, skipped/empty extensions, and server/private siblings");
         assert_ne!(h1, h3, "hash must change when an exported entry changes");
@@ -2269,15 +2276,22 @@ mod tests {
         let hidden = |x: &str, k: usize| Obj::ctor(2, [mk_name(&[x, "_@", "M", "_hyg"]), Obj::scalar(k)], 8);
         let lam = |binder: Obj| Obj::ctor(6, [binder, Obj::string("type"), Obj::string("body")], 9);
         let big = || Obj::ctor(9, [Obj::big_int(num_bigint::BigInt::from(1u128 << 80))], 8);
-        let hash = |vals: Vec<Obj>| {
-            let root = mk_root(vec![mk_pair(mk_name(&["Lean", "extA"]), vals)], Vec::new(), Vec::new());
+        let hash_in = |terms: &[&str], vals: Vec<Obj>| {
+            let root = mk_root(vec![mk_pair(mk_name(&["Lean", "extA"]), vals.clone()), mk_pair(mk_name(&["Lean", "extB"]), vals)], Vec::new(), Vec::new());
             let c = compact(root.borrow(), 0x1000_0000_0000, &mut |_| unreachable!()).unwrap();
-            hash_exported_entries(&c.bytes, skip).unwrap().expect("non-empty")
+            hash_exported_entries(&c.bytes, skip, terms).unwrap().expect("non-empty")
         };
+        let hash = |vals: Vec<Obj>| hash_in(&["Lean.extA", "Lean.extB"], vals);
         assert_eq!(hash(vec![lam(hidden("x", 5)), lam(hidden("x", 7))]), hash(vec![lam(hidden("x", 6)), lam(hidden("x", 6))]));
         assert_ne!(hash(vec![lam(hidden("x", 5))]), hash(vec![lam(hidden("y", 5))]), "the binder's own name counts");
         assert_ne!(hash(vec![lam(hidden("x", 5))]), hash(vec![lam(mk_name(&["x"]))]), "and whether it is hidden");
         assert_ne!(hash(vec![hidden("x", 5)]), hash(vec![hidden("x", 7)]), "a name that is no binder's counts whole");
+        // An extension's own type can have a constructor of the same layout, also beside a term of a known one.
+        let user_entry = |k| Obj::ctor(6, [hidden("x", k), Obj::scalar(1), Obj::scalar(2)], 0);
+        for terms in [&[][..], &["Lean.extA"]] {
+            assert_ne!(hash_in(terms, vec![user_entry(5)]), hash_in(terms, vec![user_entry(6)]), "an unknown extension's entry counts whole");
+            assert_ne!(hash_in(terms, vec![lam(hidden("x", 5))]), hash_in(terms, vec![lam(hidden("x", 6))]), "and so does a term there");
+        }
         let shared = big();
         assert_eq!(hash(vec![big(), big()]), hash(vec![shared.clone(), shared]));
     }
