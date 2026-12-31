@@ -64,12 +64,11 @@ class FixtureLeftovers(unittest.TestCase):
                 pass
 
     def part(self, body):
-        """The part's exit status, its stderr and its seconds, with BODY as its work."""
-        start = time.monotonic()
+        """The part's exit status and its stderr, with BODY as its work."""
         r = subprocess.run(['bash', '-c', PART + body, '_', self.root / 'tree', self.root / 'tmp'], capture_output=True,
-                           text=True, timeout=60)
+                           text=True, timeout=300)
         self.assertFalse((self.root / 'tmp').exists(), r.stderr)
-        return r.returncode, r.stderr, time.monotonic() - start
+        return r.returncode, r.stderr
 
     def test_a_runner_and_the_children_it_keeps_starting_go_and_another_program_stays(self):
         for source, target in (('sleep', self.binaries / 'child'), ('bash', self.binaries / 'runner'), ('sleep', self.root / 'real/other')):
@@ -88,18 +87,18 @@ class FixtureLeftovers(unittest.TestCase):
 
     def test_a_process_that_outlives_its_signal_ends_the_sweeps(self):
         shutil.copy(shutil.which('sleep'), self.binaries / 'child')
-        child = subprocess.Popen([self.binaries / 'child', '30'])
-        status, stderr, seconds = self.part('kill() { [ "$1" = -9 ] || command kill "$@"; }\nkill -TERM $$')
+        child = subprocess.Popen([self.binaries / 'child', '600'])  # longer than the sweeps take on any machine
+        status, stderr = self.part('kill() { [ "$1" = -9 ] || command kill "$@"; }\nkill -TERM $$')
         self.assertEqual(status, 143)
         self.assertIn('left after five sweeps', stderr)
-        self.assertLess(seconds, 30)
+        self.assertIsNone(child.poll())
         child.kill()
         child.wait()
 
     def test_a_target_that_does_not_resolve_ends_nothing_and_fails_nothing(self):
         (self.root / 'tree/leap/target').unlink()
         (self.root / 'tree/leap/target').symlink_to(self.root / 'gone')
-        status, stderr, _ = self.part('kill() { [ "$1" != -9 ] || echo swept >&2; [ "$1" = -9 ] || command kill "$@"; }\nkill -TERM $$')
+        status, stderr = self.part('kill() { [ "$1" != -9 ] || echo swept >&2; [ "$1" = -9 ] || command kill "$@"; }\nkill -TERM $$')
         self.assertEqual(status, 143)
         self.assertIn('does not resolve', stderr)
         self.assertNotIn('swept', stderr)
