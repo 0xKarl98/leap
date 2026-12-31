@@ -11,6 +11,7 @@
 #               importer's elaborator reads (`entry`: a hidden name's number in an entry of the project's own extension; `mark`: a mark on a
 #               definition's value) gives the importer its new value, over stock's build (B `stock`) and over leap's (`own`; a mark isn't in
 #               those)
+#   observed-overlaps  an importer sees an imported matcher's overlaps in the same order in the process that built the import as over its artifact
 #   mix-undefined  a call no import defines, one of a declaration with no compiled code (LEAP_TEST_IR_USE), ones of
 #                  functions stock's build of the import has no compiled code of (LEAP_TEST_STOCK_IR_DROP), and ones
 #                  over a damaged stock .olean of the import: refused
@@ -155,7 +156,12 @@ entry stock Stored s/key_5$/key_6/ (1,1) (0,1)
 entry own Stored s/key_5$/key_6/ (1,0) (0,0)
 mark stock Marked s/=_marked$/=_17/ (1,1) (1,0)
 CASES
-rm -rf "$w/observed"
+# Observed.Overlaps after Observed.Choose in one process, and after an edit over the artifact of Observed.Choose.
+overlaps() { HOME_NAME=observed-overlaps build "$1" "$w/observed" --no-olean --jobs 1 Observed.Overlaps && grep -o 'root [0-9]* of \[0, 1\]' "$out/$1.log"; }
+first=$(overlaps observed-overlaps-before); echo '-- an edit' >> "$w/observed/Observed/Overlaps.lean"; again=$(overlaps observed-overlaps)
+[ -n "$first" ] && [ "$first" = "$again" ]
+row observed-overlaps $(( $? == 0 )) "one process: $first; over the artifact: $again"
+rm -rf "$w/observed" "$w/home-observed-overlaps"
 
 # The mixing rule, over an import leap built: bench/gate/stock-olean/mix's Mix.A built by leap alone, then the rest
 # converted over it with the same cache. Mix.Run is edited, so that leap builds it and runs Mix.Pos's converted code.
