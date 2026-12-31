@@ -19244,7 +19244,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
             rt.elab().m.kernel_refuse(name, text, fallback, replacement);
             added_constants(rt, &[name], state)?;
             if isolated_direct {
-                flush_isolated_kernel_refusals(rt, state, consts0, 0)?;
+                flush_isolated_kernel_refusals(rt, state, consts0)?;
             }
             return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
         }
@@ -19305,7 +19305,7 @@ fn add_decl_active<C: Core>(rt: &mut Rt<H<C>>, call: AddDecl<'_>, opts: Ref<'_, 
         }
         added_constants(rt, &names, state)?;
         if isolated_direct {
-            flush_isolated_kernel_refusals(rt, state, consts0, 0)?;
+            flush_isolated_kernel_refusals(rt, state, consts0)?;
         }
         return Ok(Obj::<lean_rt::view::IoResult<Any>>::ok(Obj::scalar(0)));
     }
@@ -19915,7 +19915,7 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
         };
         rt.elab().memoize_realization(n, start, snapshot);
         if is_outermost && rt.elab().isolated_realization && rt.elab().in_file {
-            flush_isolated_kernel_refusals(rt, core_state, start.consts, start.aux_decls)?;
+            flush_isolated_kernel_refusals(rt, core_state, start.consts)?;
             let updated = lean_rt::calls::realization_snapshot(rt, outer.borrow(), core_state.get_owned().borrow())?
                 .borrow().get().map(|t| t.to_owned());
             rt.elab().command.realized_by.set_snapshot(n, updated);
@@ -19945,35 +19945,53 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
                 }
             }
         }
-    } else if is_outermost && rt.elab().isolated_realization && rt.elab().in_file
-        && (rt.elab().effects.consts.len() > start.consts || rt.elab().aux_decls.len() > start.aux_decls)
-    {
-        let aborted: Vec<Name> = rt.elab().effects.consts.drain(start.consts..).map(|c| c.name).collect();
-        let _ = rt.elab().drain_aux_decls(start.aux_decls);
-        if !aborted.is_empty() {
-            let _ = rt.elab().m.retract_declarations(&aborted);
-            let _ = rt.elab().m.forget_consts(&aborted);
+    } else if rt.elab().isolated_realization && rt.elab().in_file {
+        let mut aborted_consts: Vec<Name> = Vec::new();
+        if rt.elab().effects.consts.len() > start.consts {
+            aborted_consts = rt.elab().effects.consts.drain(start.consts..).map(|c| c.name).collect();
+        }
+        if rt.elab().isolated_flushed_consts > rt.elab().effects.consts.len() {
+            rt.elab().isolated_flushed_consts = rt.elab().effects.consts.len();
+        }
+        if rt.elab().aux_decls.len() > start.aux_decls {
+            let aborted_aux: Vec<Name> = rt.elab().drain_aux_decls(start.aux_decls).into_iter().map(|d| d.name).collect();
+            if !aborted_aux.is_empty() {
+                rt.elab().m.retract_pending_decide(&aborted_aux);
+            }
+        }
+        if start.m_aux < rt.elab().m.aux_len() {
+            rt.elab().m.truncate_aux(start.m_aux);
+        }
+        rt.elab().undo_aux_registrations_since(start.aux_registrations);
+        if !aborted_consts.is_empty() {
+            let _ = rt.elab().m.retract_declarations(&aborted_consts);
+            let _ = rt.elab().m.forget_consts(&aborted_consts);
         }
     }
     result
 }
 
-/// Publish any auxiliary declarations queued since `aux_from`, then submit and finish kernel checks
-/// for declarations added inside `isolated_scope` from `effects.consts[consts_from..]`, recording
-/// refusals and fallbacks on `core_state` before the temporary elaborator exits and drops its queues.
+/// Publish any queued `aux_decls` (from index 0 so earlier dependencies are committed before the
+/// realization's declarations), then submit and finish kernel checks for all unflushed declarations
+/// in this isolated scope, recording refusals and fallbacks on `core_state`.
 pub(super) fn flush_isolated_kernel_refusals<C: Core>(
     rt: &mut Rt<H<C>>,
     core_state: CoreRef<'_>,
     consts_from: usize,
-    aux_from: usize,
 ) -> R<()> {
+    let has_aux = !rt.elab().aux_decls.is_empty();
+    let report_from = rt.elab().isolated_flushed_consts.min(consts_from).min(rt.elab().effects.consts.len());
+    let has_consts = rt.elab().effects.consts.len() > report_from;
+    if !has_aux && !has_consts {
+        return Ok(());
+    }
     rt.elab().stage_isolated_outer_pending();
     let saved = super::messages::enter(rt, super::messages::Caller::Core(core_state.to_owned()));
     let res = (|| -> R<()> {
-        if rt.elab().aux_decls.len() > aux_from {
-            let aux_names: Vec<Name> = rt.elab().aux_decls[aux_from..].iter().map(|d| d.name).collect();
+        if !rt.elab().aux_decls.is_empty() {
+            let aux_names: Vec<Name> = rt.elab().aux_decls.iter().map(|d| d.name).collect();
             let queued = rt.elab().new_entries.len();
-            let committed = rt.elab().commit_aux_since(aux_from);
+            let committed = rt.elab().commit_aux_since(0);
             if let Err(e) = committed {
                 return Err(lean_rt::interp::Trap(super::messages::ex_text(rt, &e)));
             }
@@ -19981,15 +19999,67 @@ pub(super) fn flush_isolated_kernel_refusals<C: Core>(
             rt.elab().publish_entries(recs);
             added_constants(rt, &aux_names, core_state)?;
         }
-        if rt.elab().effects.consts.len() > consts_from {
-            rt.elab().report_command_kernel_refusals(consts_from)
+        let report_from = rt.elab().isolated_flushed_consts.min(consts_from).min(rt.elab().effects.consts.len());
+        if rt.elab().effects.consts.len() > report_from {
+            rt.elab().report_command_kernel_refusals(report_from)
                 .map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+            rt.elab().isolated_flushed_consts = rt.elab().effects.consts.len();
         }
         Ok(())
     })();
     let leave_res = super::messages::leave(rt, saved);
     res?;
     leave_res
+}
+
+/// Commit any remaining queued `aux_decls`, check all unflushed declarations in an isolated scope
+/// with the kernel, apply refusal fallbacks to `m.env` / `effects.consts`, and record any refusals
+/// on `elab.messages.suppressed_kernel_refusals` before freezing or exiting the temporary elaborator.
+pub(super) fn flush_isolated_pending<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
+    if !rt.elab().isolated_realization || !rt.elab().in_file {
+        return Ok(());
+    }
+    let has_aux = !rt.elab().aux_decls.is_empty();
+    let from = rt.elab().isolated_flushed_consts.min(rt.elab().effects.consts.len());
+    let has_consts = rt.elab().effects.consts.len() > from;
+    let has_pending = !rt.elab().m.engine().kernel_pending.is_empty();
+    if !has_aux && !has_consts && !has_pending {
+        return Ok(());
+    }
+    rt.elab().stage_isolated_outer_pending();
+    if has_aux {
+        let queued = rt.elab().new_entries.len();
+        if let Err(e) = rt.elab().commit_aux_since(0) {
+            return Err(lean_rt::interp::Trap(super::messages::ex_text(rt, &e)));
+        }
+        let recs = rt.elab().new_entries.split_off(queued);
+        rt.elab().publish_entries(recs);
+    }
+    let from = rt.elab().isolated_flushed_consts.min(rt.elab().effects.consts.len());
+    let names: Vec<Name> = rt.elab().effects.consts[from..].iter().map(|c| c.name).collect();
+    if !names.is_empty() {
+        let refusals = rt.elab().checked_prefix()
+            .and_then(|k| k.kernel_refusals_of(&names))
+            .map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+        if !refusals.is_empty() {
+            let active = rt.elab().filter_realized_kernel_refusals(refusals);
+            if !active.is_empty() {
+                let mut consts = std::mem::take(&mut rt.elab().effects.consts);
+                rt.elab().apply_refusal_fallbacks(&active, &mut consts);
+                rt.elab().effects.consts = consts;
+                for r in &active {
+                    let name = r.name(rt.elab().m.st());
+                    let reason = format!("{}: (kernel) {}", rt.elab().m.st_ref().names.display(name), r.message);
+                    rt.elab().messages.push_suppressed_kernel_refusal(reason);
+                }
+            }
+        }
+        rt.elab().isolated_flushed_consts = rt.elab().effects.consts.len();
+    } else if !rt.elab().m.engine().kernel_pending.is_empty() {
+        rt.elab().m.submit_pending_kernel_declarations()
+            .map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
+    }
+    Ok(())
 }
 
 /// The generator of the Core state `state` (borrowed) moved past a child (`wrapAsync`'s `mkChild`).

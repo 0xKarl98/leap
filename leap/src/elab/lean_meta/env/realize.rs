@@ -682,6 +682,9 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// A context of the current branch for environment `env` (an `Environment` or a `Kernel.Environment`, borrowed), at
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<Rc<Context>> {
+    if !imported && rt.host.realizing.is_empty() {
+        super::flush_isolated_pending(rt)?;
+    }
     ensure_import_layers(rt);
     let module = rt.elab().module;
     let native = rt.elab().m.realization_environment(imported);
@@ -1020,6 +1023,21 @@ pub(super) fn capture_enclosing_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<supe
     })
 }
 
+/// Unsubmitted kernel declarations from the enclosing elaborator whose exact installation is
+/// visible in `core`, so an isolated scope stages them lazily only if it checks a declaration.
+fn visible_outer_pending<C: Core>(rt: &mut Rt<H<C>>, core: &C, in_file: bool) -> Vec<Name> {
+    if !in_file {
+        return Vec::new();
+    }
+    let engine = rt.elab().m.engine();
+    if engine.kernel_pending.is_empty() {
+        return Vec::new();
+    }
+    engine.kernel_pending.iter().copied()
+        .filter(|&n| core.env().index_of(n).is_some_and(|i| engine.env.index_of(n) == Some(i)))
+        .collect()
+}
+
 #[cold]
 #[inline(never)]
 fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl FnOnce(&mut Rt<H<C>>) -> R<T>) -> R<T> {
@@ -1034,13 +1052,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
     };
     // The fork shares the caller's term store and so its name table.
     let in_file = rt.elab().in_file;
-    let outer_pending: Vec<Name> = if in_file && !rt.elab().m.engine().kernel_pending.is_empty() {
-        rt.elab().m.engine().kernel_pending.iter().copied()
-            .filter(|&n| core.env().index_of(n).is_some())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let outer_pending = visible_outer_pending(rt, &core, in_file);
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = ctx.module;
@@ -1096,22 +1108,8 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
             drop(initial);
             f(rt)
         });
-        if rt.elab().in_file {
-            if !rt.elab().aux_decls.is_empty() {
-                rt.elab().stage_isolated_outer_pending();
-                if let Err(e) = rt.elab().commit_aux_since(0) && result.is_ok() {
-                    result = Err(Trap(super::super::messages::ex_text(rt, &e)));
-                }
-            }
-            if !rt.elab().m.engine().kernel_pending.is_empty() {
-                rt.elab().stage_isolated_outer_pending();
-                let flush = rt.elab().m.submit_pending_kernel_declarations();
-                if result.is_ok()
-                    && let Err(e) = flush
-                {
-                    result = Err(Trap(super::super::messages::ex_text(rt, &e)));
-                }
-            }
+        if let Err(e) = super::flush_isolated_pending(rt) && result.is_ok() {
+            result = Err(e);
         }
         rt.host.realize_scope = prev_realize_scope;
         super::super::messages::freeze(rt);
@@ -1157,9 +1155,10 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         }
         result
     });
-    if !elab.isolated_submitted_outer.is_empty() {
-        let submitted = &elab.isolated_submitted_outer;
-        rt.elab().m.engine().kernel_pending.retain(|n| !submitted.contains(n));
+    if !elab.isolated_staged_outer.is_empty() {
+        let still_pending = &elab.m.engine().kernel_pending;
+        let staged = &elab.isolated_staged_outer;
+        rt.elab().m.engine().kernel_pending.retain(|n| !staged.contains(n) || still_pending.contains(n));
     }
     rt.elab().messages.suppressed_kernel_refusals.append(elab.messages.suppressed_kernel_refusals);
     rt.elab().messages.pending_kernel_markers.extend(elab.messages.pending_kernel_markers);
@@ -1410,11 +1409,14 @@ pub(super) fn run_in_command_scope<C: Core>(
     };
     let command_state = replace_field(command_state.borrow(), 0, retagged_env);
     let in_file = rt.elab().in_file;
+    let outer_pending = visible_outer_pending(rt, &core, in_file);
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = src_ctx.module;
     elab.module_file = src_ctx.module_file;
     elab.in_file = in_file;
+    elab.isolated_realization = in_file;
+    elab.isolated_outer_pending = outer_pending;
     elab.reset_command_aux_names();
     elab.command.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
@@ -1453,13 +1455,17 @@ pub(super) fn run_in_command_scope<C: Core>(
         let core_state = rt.host.replace_core_state(None);
         let realizing = std::mem::take(&mut rt.host.realizing);
         let adds_native = rt.host.adds_native.take();
-        let result = super::super::state::initial(rt, &[]).and_then(|initial| {
+        let mut result = super::super::state::initial(rt, &[]).and_then(|initial| {
             drop(initial);
             let out = f(rt, command_state)?;
+            super::flush_isolated_pending(rt)?;
             super::super::messages::freeze(rt);
             own_command_result_env(rt, out.borrow())?;
             Ok(out)
         });
+        if let Err(e) = super::flush_isolated_pending(rt) && result.is_ok() {
+            result = Err(e);
+        }
         super::super::messages::freeze(rt);
         ensure_import_layers(rt);
         let final_native = rt.elab().m.realization_environment(false);
@@ -1507,6 +1513,13 @@ pub(super) fn run_in_command_scope<C: Core>(
         }
         result
     });
+    if !elab.isolated_staged_outer.is_empty() {
+        let still_pending = &elab.m.engine().kernel_pending;
+        let staged = &elab.isolated_staged_outer;
+        rt.elab().m.engine().kernel_pending.retain(|n| !staged.contains(n) || still_pending.contains(n));
+    }
+    rt.elab().messages.suppressed_kernel_refusals.append(elab.messages.suppressed_kernel_refusals);
+    rt.elab().messages.pending_kernel_markers.extend(elab.messages.pending_kernel_markers);
     rt.elab().m.restore_realization(elab.m);
     if let Some(ctx) = suspended { *ctx.body.borrow_mut() = None; }
     result
@@ -1542,6 +1555,10 @@ pub(super) fn with_core_environment<C: Core, T>(rt: &mut Rt<H<C>>, state: super:
     if id == 0 || rt.host.exts.realizations.active == id { return f(rt); }
     isolated_scope(rt, id, false, |rt| {
         let result = f(rt)?;
+        if rt.elab().in_file {
+            let flushed = rt.elab().isolated_flushed_consts;
+            super::flush_isolated_kernel_refusals(rt, state, flushed)?;
+        }
         let env = state.get_owned().borrow().env().to_owned();
         let branch = freeze(rt, super::Env::of(env.borrow())?, false)?;
         super::update_state_environment(rt, state, |_, _| branch)?;
