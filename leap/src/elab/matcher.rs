@@ -1249,7 +1249,8 @@ impl<C: Core> Elab<C> {
         let size = self.mk_app_m("Array.size", &[a])?;
         let nat = self.mk_const_app("Nat", &[], &[]);
         let name = self.m.n("aSize");
-        let g = self.assert_ext(p.g, name, nat, size)?;
+        let hname = self.m.n("h");
+        let g = self.assert_ext(p.g, name, nat, size, hname)?;
         let (hs, g) = self.intro_n(g, 2, &[], false, false)?;
         let values: Vec<Expr> = sizes.iter().map(|&n| self.m.st().nat_lit(n as u64)).collect();
         let subgoals = self.case_values(g, hs[0], &values, true)?;
