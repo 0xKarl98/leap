@@ -339,7 +339,7 @@ no_cache_failure "$work/changing.log"
 
 # 1c''. The workspace imports a part of dep: a get brings its modules and what a build derived from all of dep, which it takes by the header of
 # the module that is not here, and leaves its own set ready. The build reads that image with no request. A file with other imports brings the module
-# that it needs, without the manifest again. (The files compile no definition, which would read the deferred parts of what it calls.)
+# that it needs. (The files compile no definition, which would read the deferred parts of what it calls.)
 printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > "$work/producer-ws/Root.lean"
 consumer part
 cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
@@ -361,7 +361,8 @@ serve
 : > "$work/requests"
 leap env lean Scratch.lean > "$work/part-more.log" 2>&1 || { cat "$work/part-more.log" >&2; fail "part: lean failed on a file with other imports"; }
 grep -q "Dep.thm : Dep.val + 1 = 42" "$work/part-more.log" || { cat "$work/part-more.log" >&2; fail "part: lean printed something else for a file with other imports"; }
-grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && ! grep -q manifests "$work/requests" || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
+# The manifest too, of which the failed download let go: it may have been what was wrong.
+grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && [ "$(grep -c manifests "$work/requests")" = 1 ] || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
 # Now all that the derived files are of is here: the completion leaves its set ready, over which `lean` checks files with no request and no set
 # of the file's own, and makes it again when the cache has let go of it.
 leap cache complete > "$work/part-complete.log" 2>&1 || { cat "$work/part-complete.log" >&2; fail "part: the completion failed"; }
