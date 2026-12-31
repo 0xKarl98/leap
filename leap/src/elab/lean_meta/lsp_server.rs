@@ -107,6 +107,21 @@ pub(crate) fn empty_environment<C: Core>(rt: &mut Rt<H<C>>) -> Result<Obj, Strin
     call_io(rt, "Lean.mkEmptyEnvironment", vec![Value::Scalar(0)])
 }
 
+/// A message for the info view, and its text, which is that one's without the embedded terms and widgets
+/// (`InteractiveDiagnostic.toDiagnostic`).
+pub(super) fn write_message<C: Core>(
+    rt: &mut Rt<H<C>>,
+    file_map: Ref<'_>,
+    msg: Ref<'_, lean::BaseMessage<lean::MessageData>>,
+    has_widgets: bool,
+) -> Result<(Obj, String), String> {
+    let interactive = msg_to_interactive_diag(rt, file_map, msg, has_widgets)?;
+    let plain = call_pure(rt, "Lean.Widget.InteractiveDiagnostic.toDiagnostic", vec![held(interactive.borrow())])?;
+    // `DiagnosticWith`: range, fullRange?, severity?, isSilent?, code?, source?, message
+    let text = plain.borrow().field(6).str().to_owned();
+    Ok((interactive, text))
+}
+
 pub(crate) fn mk_snap_input<C: Core>(
     rt: &mut Rt<H<C>>,
     stx: Ref<'_, lean::Syntax>,
