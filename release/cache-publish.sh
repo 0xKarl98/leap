@@ -43,7 +43,7 @@ text=$(zstd -dcq "$dir/$manifest") || fail "$manifest does not decompress"
 # The manifest as the client reads it (leap/src/build/dependency_cache.rs's Manifest), one JSON document: its packs, at
 # least one, its index entries, what its build derived (DerivedRefs: each a set's key, its roots, at least one, its modules, and the packs of
 # its kernel image, with that one's size, and its snapshot, each or null), and the single artifacts or null (leap/src/build/singles.rs's Singles:
-# their file, the deferred pack of what follows their first parts or null, the packs' size, and a row for each artifact), nothing else; the sets'
+# their file, the deferred pack of what follows their first parts or null, the packs' size, the dictionary's, and a row for each artifact), nothing else; the sets'
 # keys and the artifacts (BLAKE3) and the file's and pack IDs (SHA-256) are 64 hex digits each, exactly.
 jq -se 'def hex: type == "string" and length == 64 and (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
   def number: type == "number" and . >= 0 and . == floor;
@@ -54,8 +54,8 @@ jq -se 'def hex: type == "string" and length == 64 and (explode | all((. >= 48 a
     and (.set | hex) and (.roots | names and length > 0) and (.modules | names) and (.image_bytes | number)
     and (.image == null or (.image | hex)) and (.snapshot == null or (.snapshot | hex))))
   and (.singles == null or (.singles | type == "object"
-    and (keys == ["artifacts", "deferred", "first_parts", "headers", "id", "kernels", "modules", "packs"])
-    and (.id | hex) and (.deferred == null or (.deferred | hex)) and (.packs | number) and (.artifacts | type == "array" and all(hex)) and (.modules | names)
+    and (keys == ["artifacts", "deferred", "dictionary", "first_parts", "headers", "id", "kernels", "modules", "packs"])
+    and (.id | hex) and (.deferred == null or (.deferred | hex)) and (.packs | number) and (.dictionary | number) and (.artifacts | type == "array" and all(hex)) and (.modules | names)
     and ((.artifacts | length) as $n | [.modules, .first_parts, .kernels, .headers] | all(type == "array" and length == $n))
     and ([.first_parts, .kernels, .headers] | all(all(number))))))' <<< "$text" > /dev/null ||
   fail "$manifest is no manifest of packs, index entries, what its build derived and single artifacts"
@@ -68,7 +68,7 @@ named=()
 sid=$(jq -r '.singles.id // empty' <<< "$text")
 if [ -n "$sid" ]; then
   singles=$(pack_file "$sid.singles") || fail "neither $out nor the server has the single artifacts $sid"
-  [ "$(stat -c %s "$singles")" = "$(jq '.singles | [.first_parts, .kernels, .headers] | map(add // 0) | add' <<< "$text")" ] || fail "the single artifacts $sid are of another size than their table"
+  [ "$(stat -c %s "$singles")" = "$(jq '.singles | [[.dictionary], .first_parts, .kernels, .headers] | map(add // 0) | add' <<< "$text")" ] || fail "the single artifacts $sid are of another size than their table"
   named+=("$sid.singles")
 fi
 for id in $packs $derived; do

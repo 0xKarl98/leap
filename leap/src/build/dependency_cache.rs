@@ -992,8 +992,16 @@ fn chosen<'a>(manifest: &'a Manifest, needed: &Needed) -> Result<Option<SomeOf<'
     let (Some(singles), Needed::Some(modules)) = (&manifest.singles, needed) else { return Ok(None) };
     let (hashes, pieces) = singles.places()?;
     let taken: Vec<usize> = (0..hashes.len()).filter(|&i| modules.contains(&singles.modules[i])).collect();
-    let bytes: u64 = pieces.stretches(taken.iter().map(|&i| singles.piece(super::singles::Part::First, i))).iter().map(|s| s.end - s.start).sum();
-    Ok((bytes < singles.packs).then_some(SomeOf { singles, pieces, hashes, taken }))
+    let some = SomeOf { singles, pieces, hashes, taken };
+    let bytes: u64 = some.pieces.stretches(some.wanted()).iter().map(|s| s.end - s.start).sum();
+    Ok((bytes < singles.packs).then_some(some))
+}
+
+impl SomeOf<'_> {
+    /// The numbers of the pieces that a download takes: the dictionary, which comes first, and the artifacts' first parts.
+    fn wanted(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        std::iter::once(super::singles::Singles::DICTIONARY_PIECE).chain(self.taken.iter().map(|&i| self.singles.piece(super::singles::Part::First, i)))
+    }
 }
 
 /// How much of a download has come, on standard error, a line that goes when the download ends.
@@ -1039,9 +1047,12 @@ fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path, progress: boo
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let unpacked = AtomicU64::new(0);
+    // Here before any first part is unpacked.
+    let dictionary = std::sync::OnceLock::new();
+    if some.singles.dictionary == 0 { let _ = dictionary.set(super::singles::Dictionary::of(&[])); }
     let unpack = |i: usize, piece: &[u8]| -> Result<Vec<PathBuf>, String> {
         let hash = &some.hashes[i];
-        let (first, record) = super::singles::first_part(piece)?;
+        let (first, record) = super::singles::first_part(piece, dictionary.get().ok_or("a first part before the dictionary")?)?;
         if unpacked.fetch_add(first.len() as u64, Ordering::Relaxed) + first.len() as u64 > FIRST_PARTS { return Err(format!("artifacts of more than {FIRST_PARTS} bytes")); }
         let write = |rel: PathBuf, bytes: &[u8]| {
             let to = root.join(&rel);
@@ -1072,11 +1083,16 @@ fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path, progress: boo
             });
         }
         let send = send;
-        let wanted = some.taken.iter().map(|&i| some.singles.piece(super::singles::Part::First, i));
+        let wanted = some.wanted();
         let mut shown = Progress::of(progress, wanted.clone().map(|i| some.pieces.place(i)).map(|(start, end)| end - start).sum());
         super::stretches::fetch(&url, &some.pieces, wanted, &staging.join("curl-singles.err"), |i, piece| {
             if files.lock().expect("the files").is_err() { return Err("a piece that does not unpack".into()); }
             shown.came(piece.len() as u64);
+            if i == super::singles::Singles::DICTIONARY_PIECE {
+                let _ = dictionary.set(super::singles::Dictionary::of(&piece));
+                return Ok(());
+            }
+            let i = i - some.singles.piece(super::singles::Part::First, 0);
             send.send((i, piece)).map_err(|_| "no reader of the pieces".into())
         })
     });

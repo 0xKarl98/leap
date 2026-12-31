@@ -1,5 +1,6 @@
-//! A package's artifacts one by one, for a project that needs some of them: one file on the server that holds, each compressed by itself,
-//! every artifact's first part with its record ([`super::partial`]), then every kernel section, then every header with its directory. The
+//! A package's artifacts one by one, for a project that needs some of them: one file on the server that holds a dictionary, then, each compressed
+//! by itself, every artifact's first part with its record ([`super::partial`]), then every kernel section, then every header with its directory. The
+//! first parts are compressed with the dictionary, which has what many of them have, as each reader takes it with the first of them. The
 //! package's manifest has the lengths ([`Singles`]), so that a request names the stretches of what it takes ([`super::stretches`]).
 //!
 //! What a piece unpacks to is bounded here and checked against the artifact's hash: a header is hashed by it, and names the hash of the
@@ -15,9 +16,16 @@ const COLUMNS: usize = FIRST_PART + (1 << 20);
 const RECORD: usize = 1 << 20;
 const KERNEL: usize = 256 << 20;
 const HEADER: usize = 4 << 20;
+/// The most bytes of the dictionary; how many first parts it is trained on at most, each a sample of this many bytes at most; and how many there
+/// have to be for one.
+const DICTIONARY: usize = 110 << 10;
+const SAMPLES: usize = 1000;
+const SAMPLE: usize = 128 << 10;
+const FEWEST: usize = 200;
 
 /// The file of a package's single artifacts, as the package's manifest names it: its SHA-256, the pack of what follows the first parts,
-/// the artifacts, those most used first, with their modules, and the length of each one's first part, kernel section and header in the file.
+/// the artifacts, those most used first, with their modules, the length of the dictionary, none when it is 0, and of each artifact's first part,
+/// kernel section and header in the file.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
 pub(crate) struct Singles {
     pub id: String,
@@ -27,6 +35,7 @@ pub(crate) struct Singles {
     pub artifacts: Vec<String>,
     /// The module of each, by which a reader chooses: what it is of is checked against the artifact's header.
     pub modules: Vec<String>,
+    pub dictionary: u64,
     first_parts: Vec<u64>,
     kernels: Vec<u64>,
     headers: Vec<u64>,
@@ -43,7 +52,8 @@ impl Singles {
         if self.modules.len() != n || [&self.first_parts, &self.kernels, &self.headers].iter().any(|lens| lens.len() != n) { return Err("tables of other lengths than the artifacts'".into()); }
         let hashes = self.artifacts.iter().map(|a| crate::artifact::of_hex(a)).collect::<Result<Vec<Hash>, _>>().map_err(|_| "an artifact not named by its hash")?;
         if hashes.iter().collect::<std::collections::HashSet<_>>().len() != n { return Err("an artifact twice".into()); }
-        Ok((hashes, Pieces::new(self.first_parts.iter().chain(&self.kernels).chain(&self.headers).copied())?))
+        if self.dictionary > DICTIONARY as u64 { return Err(format!("a dictionary of {} bytes", self.dictionary)); }
+        Ok((hashes, Pieces::new(std::iter::once(&self.dictionary).chain(&self.first_parts).chain(&self.kernels).chain(&self.headers).copied())?))
     }
 
     /// Say in the records `records` of artifacts where their kernel sections are in this file, at `url`.
@@ -59,19 +69,43 @@ impl Singles {
     }
 
     /// The number of the piece that holds `part` of the artifact `i`.
-    pub(crate) fn piece(&self, part: Part, i: usize) -> usize { part as usize * self.artifacts.len() + i }
+    pub(crate) fn piece(&self, part: Part, i: usize) -> usize { 1 + part as usize * self.artifacts.len() + i }
+
+    /// The number of the dictionary's piece.
+    pub(crate) const DICTIONARY_PIECE: usize = 0;
 }
 
-fn pack(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 19).map_err(|e| e.to_string())?;
+/// What the first parts are unpacked with: nothing, or the dictionary of the file that has them.
+pub(crate) struct Dictionary(Option<zstd::dict::DecoderDictionary<'static>>);
+
+impl Dictionary {
+    /// The dictionary that `piece` is, none when it is empty.
+    pub(crate) fn of(piece: &[u8]) -> Self { Dictionary((!piece.is_empty()).then(|| zstd::dict::DecoderDictionary::copy(piece))) }
+}
+
+/// A dictionary for the packed forms `first_parts`: empty when they are too few for one.
+fn train(first_parts: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    if first_parts.len() < FEWEST { return Ok(Vec::new()); }
+    let samples: Vec<&[u8]> = first_parts.iter().step_by(first_parts.len().div_ceil(SAMPLES)).map(|part| &part[..part.len().min(SAMPLE)]).collect();
+    zstd::dict::from_samples(&samples, DICTIONARY).map_err(|e| format!("a dictionary of {} first parts: {e}", samples.len()))
+}
+
+fn pack(bytes: &[u8], dictionary: Option<&zstd::dict::EncoderDictionary<'_>>) -> Result<Vec<u8>, String> {
+    let mut encoder = match dictionary {
+        Some(dictionary) => zstd::stream::write::Encoder::with_prepared_dictionary(Vec::new(), dictionary),
+        None => zstd::stream::write::Encoder::new(Vec::new(), 19),
+    }.map_err(|e| e.to_string())?;
     encoder.window_log(super::dependency_cache::WINDOW_LOG).map_err(|e| e.to_string())?;
     encoder.write_all(bytes).map_err(|e| e.to_string())?;
     encoder.finish().map_err(|e| e.to_string())
 }
 
-/// What the piece `piece` unpacks to, the whole of it: refused past `most` bytes.
-fn unpack(piece: &[u8], most: usize) -> Result<Vec<u8>, String> {
-    let mut decoder = zstd::stream::read::Decoder::new(piece).map_err(|e| e.to_string())?;
+/// What the piece `piece` unpacks to with `dictionary`, the whole of it: refused past `most` bytes.
+fn unpack(piece: &[u8], most: usize, dictionary: &Dictionary) -> Result<Vec<u8>, String> {
+    let mut decoder = match &dictionary.0 {
+        Some(dictionary) => zstd::stream::read::Decoder::with_prepared_dictionary(piece, dictionary),
+        None => zstd::stream::read::Decoder::with_buffer(piece),
+    }.map_err(|e| e.to_string())?;
     decoder.window_log_max(super::dependency_cache::WINDOW_LOG).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     decoder.take(most as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -79,18 +113,18 @@ fn unpack(piece: &[u8], most: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The first part of an artifact with its record, when it has one, as a piece: the record's length, the record and the columns.
-fn pack_first(first: &[u8], record: Option<&Record>) -> Result<Vec<u8>, String> {
+/// The first part of an artifact with its record, when it has one, as a piece has them: the record's length, the record and the columns.
+fn columns_of(first: &[u8], record: Option<&Record>) -> Result<Vec<u8>, String> {
     let record = record.map_or(Vec::new(), |r| serde_json::to_vec(r).expect("a record"));
     let columns = super::columns::encode(&[first]);
     if first.len() > FIRST_PART || columns.len() > COLUMNS || record.len() > RECORD { return Err(format!("a first part of {} bytes", first.len())); }
-    pack(&[&(record.len() as u32).to_le_bytes()[..], &record, &columns].concat())
+    Ok([&(record.len() as u32).to_le_bytes()[..], &record, &columns].concat())
 }
 
-/// The first part and the record that `piece` holds ([`pack_first`]), not checked against the artifact.
-pub(crate) fn first_part(piece: &[u8]) -> Result<(Vec<u8>, Option<Record>), String> {
+/// The first part and the record that `piece` holds ([`columns_of`]), compressed with `dictionary`, not checked against the artifact.
+pub(crate) fn first_part(piece: &[u8], dictionary: &Dictionary) -> Result<(Vec<u8>, Option<Record>), String> {
     let short = || "a first part that ends early".to_string();
-    let bytes = unpack(piece, 4 + RECORD + COLUMNS)?;
+    let bytes = unpack(piece, 4 + RECORD + COLUMNS, dictionary)?;
     let (len, rest) = bytes.split_at_checked(4).ok_or_else(short)?;
     let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
     if len > RECORD { return Err(format!("a record of {len} bytes")); }
@@ -103,14 +137,14 @@ pub(crate) fn first_part(piece: &[u8]) -> Result<(Vec<u8>, Option<Record>), Stri
 
 /// The header with its directory of the artifact `hash` that `piece` holds: hashed by it.
 pub(crate) fn header(piece: &[u8], hash: &Hash) -> Result<Vec<u8>, String> {
-    let bytes = unpack(piece, HEADER)?;
+    let bytes = unpack(piece, HEADER, &Dictionary(None))?;
     if blake3::hash(&bytes).as_bytes() != hash { return Err("the header and directory are not the artifact's".into()); }
     Ok(bytes)
 }
 
 /// The kernel section `hash` that `piece` holds.
 pub(crate) fn kernel(piece: &[u8], hash: &Hash) -> Result<Vec<u8>, String> {
-    let bytes = unpack(piece, KERNEL)?;
+    let bytes = unpack(piece, KERNEL, &Dictionary(None))?;
     if blake3::hash(&bytes).as_bytes() != hash { return Err("the kernel section is not its directory's".into()); }
     Ok(bytes)
 }
@@ -125,22 +159,28 @@ pub(crate) fn write(store: &Path, artifacts: &[Hash], records: &HashMap<Hash, Re
         let a = Artifact::map(&path, hash).map_err(of)?;
         let whole = std::fs::read(&path).map_err(|e| of(e.to_string()))?;
         let record = records.get(hash);
-        let first = pack_first(&whole[..record.map_or(whole.len(), |r| r.cut as usize)], record).map_err(of)?;
-        let kernel = if a.has_section(Section::Kernel) { pack(a.section(Section::Kernel).map_err(of)?).map_err(of)? } else { Vec::new() };
-        Ok((a.header.module.clone(), [first, kernel, pack(a.header_bytes()).map_err(of)?]))
+        let first = columns_of(&whole[..record.map_or(whole.len(), |r| r.cut as usize)], record).map_err(of)?;
+        let kernel = if a.has_section(Section::Kernel) { pack(a.section(Section::Kernel).map_err(of)?, None).map_err(of)? } else { Vec::new() };
+        Ok((a.header.module.clone(), [first, kernel, pack(a.header_bytes(), None).map_err(of)?]))
     }).into_iter().collect::<Result<Vec<_>, String>>()?;
     let (modules, pieces): (Vec<String>, Vec<[Vec<u8>; 3]>) = packed.into_iter().unzip();
+    let (mut first_parts, others): (Vec<Vec<u8>>, Vec<[Vec<u8>; 2]>) = pieces.into_iter().map(|[first, kernel, header]| (first, [kernel, header])).unzip();
+    let dictionary = train(&first_parts)?;
+    let prepared = (!dictionary.is_empty()).then(|| zstd::dict::EncoderDictionary::copy(&dictionary, 19));
+    first_parts = super::par::map(&first_parts, |first| pack(first, prepared.as_ref())).into_iter().collect::<Result<_, String>>()?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(to).map_err(fail)?);
+    file.write_all(&dictionary).map_err(fail)?;
     let mut lens = [const { Vec::new() }; 3];
-    for (part, lens) in lens.iter_mut().enumerate() {
-        for piece in &pieces {
-            file.write_all(&piece[part]).map_err(fail)?;
-            lens.push(piece[part].len() as u64);
+    let columns: [Vec<&Vec<u8>>; 3] = [first_parts.iter().collect(), others.iter().map(|o| &o[0]).collect(), others.iter().map(|o| &o[1]).collect()];
+    for (lens, pieces) in lens.iter_mut().zip(columns) {
+        for piece in pieces {
+            file.write_all(piece).map_err(fail)?;
+            lens.push(piece.len() as u64);
         }
     }
     file.into_inner().map_err(|e| fail(e.into_error()))?.sync_all().map_err(fail)?;
     let [first_parts, kernels, headers] = lens;
-    let singles = Singles { id: String::new(), packs: 0, deferred, artifacts: artifacts.iter().map(|a| crate::artifact::hex(a)).collect(), modules, first_parts, kernels, headers };
+    let singles = Singles { id: String::new(), packs: 0, deferred, artifacts: artifacts.iter().map(|a| crate::artifact::hex(a)).collect(), modules, dictionary: dictionary.len() as u64, first_parts, kernels, headers };
     // As a reader takes the tables.
     singles.places()?;
     Ok(singles)
@@ -216,7 +256,7 @@ mod tests {
         for (i, hash) in hashes.iter().enumerate() {
             let piece = |part| { let (start, end) = pieces.place(singles.piece(part, i)); &file[start as usize..end as usize] };
             let whole = std::fs::read(crate::artifact::path(&store, hash)).unwrap();
-            let (first, record) = first_part(piece(Part::First)).unwrap();
+            let (first, record) = first_part(piece(Part::First), &Dictionary::of(&[])).unwrap();
             let record = record.unwrap();
             assert_eq!(first, whole[..record.cut as usize]);
             partial::check_prefix(&first, hash, &record).unwrap();
@@ -235,7 +275,7 @@ mod tests {
         let root = temp("tables");
         let (_, good, _, _) = fixture(&root);
         type Change = fn(&mut Singles);
-        let changes: [(&str, Change); 6] = [("a module less", |s| { s.modules.pop(); }), ("a length less", |s| { s.kernels.pop(); }), ("a length more", |s| s.headers.push(1)), ("an artifact twice", |s| s.artifacts[1] = s.artifacts[0].clone()),
+        let changes: [(&str, Change); 7] = [("a long dictionary", |s| s.dictionary = DICTIONARY as u64 + 1), ("a module less", |s| { s.modules.pop(); }), ("a length less", |s| { s.kernels.pop(); }), ("a length more", |s| s.headers.push(1)), ("an artifact twice", |s| s.artifacts[1] = s.artifacts[0].clone()),
             ("no hash", |s| s.artifacts[0] = "../x".into()), ("a long piece", |s| s.first_parts[0] = u64::MAX)];
         for (what, change) in changes {
             let mut bad = good.clone();
@@ -247,17 +287,41 @@ mod tests {
 
     #[test]
     fn a_damaged_piece_is_refused() {
-        let zeros = pack(&vec![0; HEADER + 1]).unwrap();
-        assert!(zeros.len() < 10_000 && unpack(&zeros, HEADER).is_err() && unpack(&zeros, HEADER + 1).is_ok());
+        let zeros = pack(&vec![0; HEADER + 1], None).unwrap();
+        assert!(zeros.len() < 10_000 && unpack(&zeros, HEADER, &Dictionary(None)).is_err() && unpack(&zeros, HEADER + 1, &Dictionary(None)).is_ok());
         let columns = super::super::columns::encode(&[b"file"]);
         let two = super::super::columns::encode(&[b"file", b"file"]);
-        let piece = |len: u32, record: &[u8], columns: &[u8]| pack(&[&len.to_le_bytes()[..], record, columns].concat()).unwrap();
-        assert_eq!(first_part(&piece(0, b"", &columns)).unwrap().0, b"file");
-        for (what, bad) in [("no length", pack(b"abc").unwrap()), ("a record past the end", piece(9, b"{}", b"")), ("a long record", piece(u32::MAX, b"{}", &columns)),
+        let piece = |len: u32, record: &[u8], columns: &[u8]| pack(&[&len.to_le_bytes()[..], record, columns].concat(), None).unwrap();
+        assert_eq!(first_part(&piece(0, b"", &columns), &Dictionary(None)).unwrap().0, b"file");
+        for (what, bad) in [("no length", pack(b"abc", None).unwrap()), ("a record past the end", piece(9, b"{}", b"")), ("a long record", piece(u32::MAX, b"{}", &columns)),
             ("no record", piece(2, b"{}", &columns)), ("two files", piece(0, b"", &two)), ("no file", piece(0, b"", b"")), ("more after it", piece(0, b"", &[&columns[..], b"x"].concat())),
             ("no frame", b"abc".to_vec()), ("a frame that ends early", { let p = piece(0, b"", &columns); p[..p.len() - 1].to_vec() })]
         {
-            assert!(first_part(&bad).is_err(), "{what}");
+            assert!(first_part(&bad, &Dictionary(None)).is_err(), "{what}");
         }
+    }
+
+    /// First parts that have much in common get a dictionary, with which they are smaller and without which they do not unpack.
+    #[test]
+    fn many_first_parts_have_a_dictionary() {
+        let mut dice = crate::build::columns::tests::Dice(3);
+        let words: Vec<String> = (0..400).map(|i| format!("Common.word.number.{i}.{} ", dice.below(1 << 30))).collect();
+        let parts: Vec<Vec<u8>> = (0..FEWEST).map(|i| {
+            let text: String = (0..200).map(|_| words[dice.below(words.len())].as_str()).collect();
+            columns_of(format!("{i} {text}").as_bytes(), None).unwrap()
+        }).collect();
+        assert!(train(&parts[1..]).unwrap().is_empty());
+        let dictionary = train(&parts).unwrap();
+        assert!(!dictionary.is_empty() && dictionary.len() <= DICTIONARY && train(&parts).unwrap() == dictionary);
+        let prepared = zstd::dict::EncoderDictionary::copy(&dictionary, 19);
+        let (mut with, mut without) = (0, 0);
+        for part in &parts {
+            let piece = pack(part, Some(&prepared)).unwrap();
+            assert_eq!(first_part(&piece, &Dictionary::of(&dictionary)).unwrap().0, first_part(&pack(part, None).unwrap(), &Dictionary(None)).unwrap().0);
+            assert!(first_part(&piece, &Dictionary(None)).is_err());
+            with += piece.len();
+            without += pack(part, None).unwrap().len();
+        }
+        assert!(with * 10 < without * 9, "{with} bytes with it, {without} without");
     }
 }
