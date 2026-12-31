@@ -369,7 +369,7 @@ mod tests {
             assert!(Pieces::at(places.iter().copied(), total).is_err(), "{places:?} of {total}");
         }
         assert!(Pieces::new([LONGEST_PIECE]).is_ok() && Pieces::new([LONGEST_PIECE + 1]).is_err() && Pieces::new([u64::MAX, u64::MAX]).is_err());
-        assert!(Pieces::new((0..128).map(|_| LONGEST_PIECE)).is_ok() && Pieces::new((0..129).map(|_| LONGEST_PIECE)).is_err());
+        assert!(Pieces::new((0..MOST_BYTES / LONGEST_PIECE).map(|_| LONGEST_PIECE)).is_ok() && Pieces::new((0..MOST_BYTES / LONGEST_PIECE + 1).map(|_| LONGEST_PIECE)).is_err());
         assert!(Pieces::new((0..=MOST_PIECES).map(|_| 0)).is_err());
     }
 
