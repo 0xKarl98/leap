@@ -478,11 +478,11 @@ pub fn compile_ll_str_to_obj(ll_src: &str, obj: &Path, flags: &ExeCompileFlags) 
 }
 
 /// Strip clang-emitted `"target-cpu"`, `"tune-cpu"`, and `"target-features"` attributes from
-/// `attributes #N = { ... }` lines after `llvm-link -S` so `opt` assigns identical target
-/// attributes to both Lean functions and `@[extern c inline]` shims. Without this, clang's
-/// expanded feature set (e.g. `+outline-atomics` on Linux aarch64, `+avx,+sse4.2,...` under
-/// `-mavx2` on x86-64, or Apple silicon features on macOS) mismatches the Lean callers' attributes
-/// and causes LLVM's `TTI::areInlineCompatible` to refuse inlining the shims.
+/// `attributes #N = { ... }` lines of an inline-C shim's IR (`llvm-link -S <shim.bc> -o -`)
+/// before linking it with the Lean module IR into bitcode. Without this, clang's expanded feature
+/// set (e.g. `+outline-atomics` on Linux aarch64, `+avx,+sse4.2,...` under `-mavx2` on x86-64, or
+/// Apple silicon features on macOS) mismatches the Lean callers' attributes and causes LLVM's
+/// `TTI::areInlineCompatible` to refuse inlining the shims.
 fn strip_ir_target_cpu_features(ir: &str) -> String {
     let mut out = String::with_capacity(ir.len());
     for line in ir.split_inclusive('\n') {
@@ -574,27 +574,57 @@ pub fn compile_ll_str_with_bc_to_obj(
         drop(ll_src);
     }
     let linked = if let Some(shim_bc) = extra_bc {
-        let mut cmd = Command::new(bin.join("llvm-link"));
-        cmd.arg("-S").arg(&ll).arg(shim_bc).args(["-o", "-"]);
-        let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"));
-        let _ = std::fs::remove_file(&ll);
-        let out = out?;
+        // Normalize only the small inline-C shim bitcode (never the full Lean module) so large
+        // modules stay binary bitcode through `llvm-link` and `opt` with no extra memory overhead.
+        let mut norm_cmd = Command::new(bin.join("llvm-link"));
+        norm_cmd.arg("-S").arg(shim_bc).args(["-o", "-"]);
+        let out = norm_cmd.output().map_err(|e| format!("{norm_cmd:?}: {e}"));
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = std::fs::remove_file(&ll);
+                return Err(e);
+            }
+        };
         if !out.status.success() {
+            let _ = std::fs::remove_file(&ll);
             return Err(format!(
-                "{cmd:?} failed:\n{}",
+                "{norm_cmd:?} failed:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        let linked_text = String::from_utf8(out.stdout)
-            .map_err(|e| format!("llvm-link output was not valid UTF-8: {e}"))?;
-        let normalized = strip_ir_target_cpu_features(&linked_text);
-        drop(linked_text);
-        let linked_ll = obj.with_extension(format!("linked.{}.ll", leap_sys::fs::unique_name()));
-        if let Err(e) = std::fs::write(&linked_ll, &normalized) {
-            let _ = std::fs::remove_file(&linked_ll);
-            return Err(format!("{}: {e}", linked_ll.display()));
+        let shim_text = match String::from_utf8(out.stdout) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&ll);
+                return Err(format!("llvm-link output was not valid UTF-8: {e}"));
+            }
+        };
+        let normalized_shim = strip_ir_target_cpu_features(&shim_text);
+        drop(shim_text);
+        let shim_ll = obj.with_extension(format!("shim.{}.ll", leap_sys::fs::unique_name()));
+        if let Err(e) = std::fs::write(&shim_ll, &normalized_shim) {
+            let _ = std::fs::remove_file(&ll);
+            let _ = std::fs::remove_file(&shim_ll);
+            return Err(format!("{}: {e}", shim_ll.display()));
         }
-        linked_ll
+        drop(normalized_shim);
+
+        let linked_bc = obj.with_extension(format!("linked.{}.bc", leap_sys::fs::unique_name()));
+        let link_res = crate::run(
+            Command::new(bin.join("llvm-link"))
+                .arg(&ll)
+                .arg(&shim_ll)
+                .arg("-o")
+                .arg(&linked_bc),
+        );
+        let _ = std::fs::remove_file(&ll);
+        let _ = std::fs::remove_file(&shim_ll);
+        if let Err(e) = link_res {
+            let _ = std::fs::remove_file(&linked_bc);
+            return Err(e);
+        }
+        linked_bc
     } else {
         ll
     };
@@ -928,7 +958,9 @@ mod tests {
 
         for &(label, shim_triple, shim_attrs, opt_args) in cases {
             let shim = dir.join(format!("shim-{label}.ll"));
-            let linked = dir.join(format!("linked-{label}.ll"));
+            let shim_norm = dir.join(format!("shim-norm-{label}.ll"));
+            let raw_bc = dir.join(format!("raw-{label}.bc"));
+            let norm_bc = dir.join(format!("norm-{label}.bc"));
             std::fs::write(
                 &shim,
                 format!(
@@ -943,20 +975,62 @@ mod tests {
                 ),
             )
             .unwrap();
+
+            // Control: without stripping the shim's target attributes, `opt` refuses to inline.
+            crate::run(
+                Command::new(bin.join("llvm-link"))
+                    .arg(&caller)
+                    .arg(&shim)
+                    .arg("-o")
+                    .arg(&raw_bc),
+            )
+            .unwrap();
+            let raw_opt = Command::new(bin.join("opt"))
+                .args(opt_args)
+                .arg("-S")
+                .arg(&raw_bc)
+                .output()
+                .unwrap();
+            assert!(
+                raw_opt.status.success(),
+                "{label} control: {}",
+                String::from_utf8_lossy(&raw_opt.stderr)
+            );
+            let raw_ir = String::from_utf8_lossy(&raw_opt.stdout);
+            let raw_body = raw_ir
+                .split("define hidden i64 @caller_fn")
+                .nth(1)
+                .unwrap()
+                .split('}')
+                .next()
+                .unwrap();
+            assert!(
+                raw_body.contains("@inline_mix"),
+                "{label}: control unexpectedly inlined without stripping:\n{raw_ir}"
+            );
+
+            // Stripping only the shim before `llvm-link` to bitcode lets `opt` inline it cleanly.
             let out = Command::new(bin.join("llvm-link"))
                 .args(["-S"])
-                .arg(&caller)
                 .arg(&shim)
                 .args(["-o", "-"])
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
             let normalized = strip_ir_target_cpu_features(&String::from_utf8(out.stdout).unwrap());
-            std::fs::write(&linked, &normalized).unwrap();
+            std::fs::write(&shim_norm, &normalized).unwrap();
+            crate::run(
+                Command::new(bin.join("llvm-link"))
+                    .arg(&caller)
+                    .arg(&shim_norm)
+                    .arg("-o")
+                    .arg(&norm_bc),
+            )
+            .unwrap();
             let opt = Command::new(bin.join("opt"))
                 .args(opt_args)
                 .arg("-S")
-                .arg(&linked)
+                .arg(&norm_bc)
                 .output()
                 .unwrap();
             assert!(opt.status.success(), "{label}: {}", String::from_utf8_lossy(&opt.stderr));
