@@ -2227,12 +2227,25 @@ pub(crate) fn stand_in(cache: &UserCache, entry: &Entry) -> bool {
 }
 
 fn leap_built_artifact(cache: &UserCache, artifact: &Hash) -> bool {
+    use crate::artifact::Artifact;
     let path = crate::artifact::path(cache.store(), artifact);
-    crate::artifact::Artifact::map(&path, artifact).and_then(|a| is_leap_built(&a)).unwrap_or(false)
+    // One that is not here, from its header.
+    if let Some(headers) = cache.headers.as_ref().filter(|_| regular_file(&path).is_none()) {
+        return std::fs::read(headers.join(crate::artifact::hex(artifact))).map_err(|e| e.to_string()).and_then(|bytes| {
+            let (header, directory) = Artifact::header_alone(&bytes, artifact)?;
+            Ok(is_without_stand_ins(&header, &directory.imports(&bytes)?))
+        }).unwrap_or(false);
+    }
+    Artifact::map(&path, artifact).and_then(|a| is_leap_built(&a)).unwrap_or(false)
 }
 
 fn is_leap_built(artifact: &crate::artifact::Artifact) -> Result<bool, String> {
-    Ok(artifact.header.origin != crate::artifact::Origin::StandIn && !artifact.imports()?.stand_ins())
+    Ok(is_without_stand_ins(&artifact.header, &artifact.imports()?))
+}
+
+/// Whether neither the artifact of the header `header` nor any that it is over, by `imports`, is a stand-in.
+fn is_without_stand_ins(header: &crate::artifact::Header, imports: &crate::artifact::Imports) -> bool {
+    header.origin != crate::artifact::Origin::StandIn && !imports.stand_ins()
 }
 
 /// Whether the artifact of `entry` is leap's own build over leap's own builds: not a stand-in of stock's build of the
