@@ -200,6 +200,21 @@ derived_recorded() { grep -qs '"set"' "$HOME"/.cache/leap/downloads/*/*.derived;
 # cache_writable MODE: the directories of the home cache made read-only (a-w) or writable again (u+w): not its files, some of which are links of
 # the toolchain's.
 cache_writable() { find "$HOME/.cache/leap" -type d -exec chmod "$1" {} +; }
+# derived_set: the dependency set dep's served manifest names what its build derived from.
+derived_set() {
+  python3 - "$work/served" <<'PY'
+import json, os, subprocess, sys
+served = sys.argv[1]
+for d, _, fs in os.walk(served):
+    for f in fs:
+        if d.endswith('manifests') and f.endswith('.json.zst'):
+            m = json.loads(subprocess.run(['zstd', '-dcq', os.path.join(d, f)], check=True, capture_output=True).stdout)
+            if m['derived']:
+                print(m['derived'][0]['set'])
+                sys.exit()
+sys.exit('no manifest names what a build derived')
+PY
+}
 # images: how many kernel images of dependency sets the cache has.
 images() { ls -d "$HOME"/.cache/leap/snapshots/*-image-*/ | wc -l; }
 # no_cache_failure LOG: LOG reports no cache failure.
@@ -299,19 +314,34 @@ stop
 leap build Root > "$work/changing.log" 2>&1 || { cat "$work/changing.log" >&2; fail "changing: the build failed with the server down"; }
 no_cache_failure "$work/changing.log"
 
-# 1c''. The workspace imports a part of dep: a get leaves its own set ready, and the completion after its first build that of the
-# derived files. `lean` checks a file with other imports over the latter, with no request and no set of the file's own, and makes it again when the cache has let go of it. (The files
-# compile no definition, which would read the deferred parts of what it calls.)
+# 1c''. The workspace imports a part of dep: a get brings its modules and what a build derived from all of dep, which it takes by the header of
+# the module that is not here, and leaves its own set ready. The build reads that image with no request. A file with other imports brings the module
+# that it needs, without the manifest again. (The files compile no definition, which would read the deferred parts of what it calls.)
 printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > "$work/producer-ws/Root.lean"
 consumer part
 cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+grep -q "^downloaded dep (1 modules" "$work/part-get.log" || { cat "$work/part-get.log" >&2; fail "part: the get did not bring one module of dep"; }
+grep -q "^downloaded what a build derived from dep's dependency set" "$work/part-get.log" && ls -d "$HOME"/.cache/leap/snapshots/"$(derived_set)"-image-*/ > /dev/null \
+  || { cat "$work/part-get.log" >&2; fail "part: the get did not take the image of all of dep"; }
 ends_in Dep.Basic || fail "part: the get left no set of what the workspace imports"
-! ends_in Dep || fail "part: the get made the set of the derived files, which the first build does not read"
-leap build Root > "$work/part.log" 2>&1 || { cat "$work/part.log" >&2; fail "part: the build failed"; }
-settle
-ends_in Dep || { cat .lake/leap/completion.log >&2; fail "part: the completion left no set for the derived files"; }
+! ends_in Dep || fail "part: the get made a set of a module that is not here"
 stop
+n=$(images)
+leap build Root > "$work/part.log" 2>&1 || { cat "$work/part.log" >&2; fail "part: the build failed with the server down"; }
+no_cache_failure "$work/part.log"
+settle
+[ "$(images)" = "$n" ] || fail "part: the build made an image beside the downloaded one"
+serve
+: > "$work/requests"
 printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
+leap env lean Scratch.lean > "$work/part-more.log" 2>&1 || { cat "$work/part-more.log" >&2; fail "part: lean failed on a file with other imports"; }
+grep -q "Dep.thm : Dep.val + 1 = 42" "$work/part-more.log" || { cat "$work/part-more.log" >&2; fail "part: lean printed something else for a file with other imports"; }
+grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && ! grep -q manifests "$work/requests" || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
+# Now all that the derived files are of is here: the completion leaves its set ready, over which `lean` checks files with no request and no set
+# of the file's own, and makes it again when the cache has let go of it.
+leap cache complete > "$work/part-complete.log" 2>&1 || { cat "$work/part-complete.log" >&2; fail "part: the completion failed"; }
+ends_in Dep || { cat "$work/part-complete.log" >&2; fail "part: the completion left no set for the derived files"; }
+stop
 for has in both none; do
   [ $has = both ] || rm -rf "$HOME/.cache/leap/sets"/* "$HOME/.cache/leap/startup"/*
   before=$(ls "$HOME/.cache/leap/sets")
@@ -405,21 +435,6 @@ open(os.path.join(packs, pack_id + '.tar.zst'), 'wb').write(packed)
 m['derived'][0]['snapshot'] = pack_id
 compressed = subprocess.run(['zstd', '-q', '-c'], input=json.dumps(m).encode(), check=True, capture_output=True).stdout
 open(path, 'wb').write(compressed)
-PY
-}
-# derived_set: the dependency set dep's served manifest names what its build derived from.
-derived_set() {
-  python3 - "$work/served" <<'PY'
-import json, os, subprocess, sys
-served = sys.argv[1]
-for d, _, fs in os.walk(served):
-    for f in fs:
-        if d.endswith('manifests') and f.endswith('.json.zst'):
-            m = json.loads(subprocess.run(['zstd', '-dcq', os.path.join(d, f)], check=True, capture_output=True).stdout)
-            if m['derived']:
-                print(m['derived'][0]['set'])
-                sys.exit()
-sys.exit('no manifest names what a build derived')
 PY
 }
 # untamper: dep's manifest as packed.
