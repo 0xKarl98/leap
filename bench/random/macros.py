@@ -162,7 +162,7 @@ def declarations(r: Random, n: int) -> tuple[str, list[str]]:
                 lambda: f'{t("List Nat")} ⊆ {t("List Nat")}', lambda: f'{t("Bool")}'],
             'String': [lambda: string(d, vs), lambda: string(d, vs), lambda: f'{t("String")} ++ {t("String")}', lambda: f'toString {t("Nat")}', lambda: f'(toString {string(d, vs, "f!")})'],
             'List Nat': [lambda: f'[{many("Nat", d, vs)}]', lambda: f'[{many("Nat", d, vs, 1)},]', lambda: f'{t("Nat")} :: {t("List Nat")}', lambda: f'{t("List Nat")} ++ {t("List Nat")}',
-                         lambda: f'{function("Nat", "Nat", d, vs)} <$> {t("List Nat")}', 
+                         lambda: f'{function("Nat", "Nat", d, vs)} <$> {t("List Nat")}',
                          lambda: f'{t("List Nat")}.map {function("Nat", "Nat", d, vs)}'],
             'Option Nat': [lambda: f'some {t("Nat")}', lambda: f'{t("Option Nat")} <|> {t("Option Nat")}', lambda: f'{t("Option Nat")} >>= {function("Nat", "Option Nat", d, vs)}',
                            lambda: f'{function("Nat", "Nat", d, vs)} <$> {t("Option Nat")}', lambda: f'(· + ·) <$> {t("Option Nat")} <*> {t("Option Nat")}',

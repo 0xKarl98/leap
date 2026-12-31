@@ -35,7 +35,7 @@ private instance privInst : Cls String := ⟨fun _ => 2⟩
 inductive Ind | a (n : Nat) | b (i : Ind)
 private inductive PrivInd | a (n : Nat) | b (i : PrivInd)
 theorem hiddenThm : hiddenDef 1 = 2 := by unfold hiddenDef; rfl
-opaque hiddenOpaque : Nat
+opaque hiddenOpaque : Bool
 def hiddenPair : Nat × Nat := (1, 2)
 @[irreducible, expose] def irred (n : Nat) : Nat := n + 1
 def privMkVal : PrivMk := ⟨3, rfl⟩
@@ -74,7 +74,8 @@ meta def subjects : MetaM (Array (String × Expr)) := withoutExporting do
   out := out.push ("unknown", mkApp (c `nowhere) one)
   return out
 meta def shown (x : MetaM MessageData) : MetaM MessageData := do
-  try addMessageContext (← withTheReader Core.Context (fun c => { c with maxRecDepth := 200 }) x) catch e => return m!"! {e.toMessageData}"
+  -- The message keeps the context that has its metavariables.
+  try withTheReader Core.Context (fun c => { c with maxRecDepth := 200 }) <| withNewMCtxDepth do addMessageContext (← x) catch e => return m!"! {e.toMessageData}"
 meta def ofExpr (x : MetaM Expr) : MetaM MessageData := return m!"{← x}"
 meta def ofOpt (x : MetaM (Option Expr)) : MetaM MessageData := return m!"{← x}"
 meta def ops : List (String × (Expr → MetaM MessageData)) := [
@@ -101,19 +102,26 @@ meta def ops : List (String × (Expr → MetaM MessageData)) := [
     return m!"{(← splitTarget? goal.mvarId!).map (·.map MessageData.ofGoal)}"),
   ("cases", fun e => do
     let goal ← mkFreshExprSyntheticOpaqueMVar (← mkEq e e)
-    let (x, goal) ← (← goal.mvarId!.generalize #[{ expr := e }]).2.intro1 <|> pure (⟨`none⟩, goal.mvarId!)
-    return m!"{(← goal.cases x).map (MessageData.ofGoal ·.mvarId)}"),
+    let (xs, goal) ← goal.mvarId!.generalize #[{ expr := e }]
+    return m!"{(← goal.cases xs[0]!).map (MessageData.ofGoal ·.mvarId)}"),
   ("rfl", fun e => do let goal ← mkFreshExprSyntheticOpaqueMVar (← mkEq e (← whnf e)); goal.mvarId!.refl; return m!"{← instantiateMVars goal}"),
   ("getUnfoldableConst?", fun e => return m!"{(← getUnfoldableConst? (e.getAppFn.constName?.getD `none)).map (·.name)}"),
   ("getMatcherInfo?", fun e => return m!"{(← getMatcherInfo? (e.getAppFn.constName?.getD `none)).map (·.numAlts)}")]
 /-- The operations on the subjects, each in the exported view or the module's own, in one run, so that what an earlier one leaves is there for the next. -/
-meta def ask (steps : List (Nat × Nat × Bool)) : MetaM Unit := do
+meta def answers (steps : List (Nat × Nat × Bool)) : MetaM MessageData := do
   let mut m := m!""
   for (i, j, exported) in steps do
     let (n, e) := (← subjects)[i]!
     let (o, f) := ops[j]!
-    m := m ++ m!"{n}, {o}{if exported then ", exported" else ""}: {← shown (withExporting (isExporting := exported) (withNewMCtxDepth (f e)))}\\n"
-  logInfo m'''
+    m := m ++ m!"{n}, {o}{if exported then ", exported" else ""}: {← shown (withExporting (isExporting := exported) (f e))}\\n"
+  return m
+meta def ask (steps : List (Nat × Nat × Bool)) : MetaM Unit := do logInfo (← answers steps)
+/-! Some answers that say the operations do what they are for, in a view that has the constant and in one that doesn't. -/
+run_meta
+  for (step, part) in [((0, 35, false), "case succ"), ((0, 35, true), "case succ"), ((29, 34, false), "case h_2"), ((29, 1, false), "check: ok"),
+      ((29, 1, true), "Unknown constant"), ((29, 10, false), "stuck Bool.rec"), ((29, 10, true), "Unknown constant"), ((43, 2, true), "whnf, exported: 1")] do
+    let said ← (← answers [step]).toString
+    unless (said.splitOn part).length > 1 do logError m!"expected {part} in {said}"'''
 SUBJECTS, OPERATIONS = 49, 39
 
 

@@ -1,8 +1,7 @@
 [
   {
     "component": "exported view",
-    "stock": ".*, getFunInfo, exported: \\d+",
-    "leap": "(?s).*, getFunInfo, exported: ! Unknown constant .*",
-    "reason": "Lean keeps a function's parameter information for the rest of the run, whichever view it was asked in, so a constant asked about in the module's own view has an answer in the exported one. leap keeps no answer from one view for the other."
+    "lines": "(?P<what>(?P<c>privDef|Priv\\.a|PrivField\\.b|PrivInd\\.casesOn)(?: alone)?), getFunInfo, exported: \\d+\n=>\n(?P=what), getFunInfo, exported: ! Unknown constant `_private\\.(?P=c)`(?:\n\nNote: A private declaration `(?P=c)` \\(from the current module\\) exists but would need to be public to access here\\.)?",
+    "reason": "Lean keeps a function's parameter information for the rest of the run, whichever view it was asked in, so a private constant asked about in the module's own view has an answer in the exported one. leap keeps no answer from one view for the other."
   }
 ]

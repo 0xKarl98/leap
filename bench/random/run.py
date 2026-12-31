@@ -6,18 +6,22 @@ same seed, its `COMPONENT` names the part of leap they are about, and its docstr
 seed N. The files are elaborated by leap's release build of this checkout (leap/target/release, with its native library) on its published toolchain set
 (bench/leap-toolchain.sh), and by elan's Lean of the version that leap is built for (leap/lean-meta/lean-toolchain).
 
-What is compared is all that each prints on stdout and its exit status, without what the two may count apart: the numbers of metavariables, and the module's name within private names
-and macro scopes.
-accepted.json lists the differences that stay, each with its reason: a component, and regular expressions for the lines that stock and leap print in each
-other's place. A difference that matches one is none.
+What is compared are the messages (`--json`): position, severity and text, line by line, and beside them the exit status. In the text metavariables and unnamed
+variables are numbered by their first place in the message, and the module's own name within private names and macro scopes is left out, as the two count and name these
+apart. What leap says on stderr about a slow file before it is done is no part of it.
+
+accepted.json lists the differences that stay, each with its reason: a component, and a regular expression for stock's lines, a line `=>`, and leap's lines
+in their place, so that a group can bind the one to the other. Lines beside such a difference count as ever, and an exit status is never accepted.
 
 A file with a difference is cut down to declarations that still make one, as it can depend on what was elaborated before, and written to
 OUT/GENERATOR-I.lean. OUT/differences.jsonl has a line for each: `component`, `seed`, `file`, `declaration` (what is left of the file after the prelude),
 and `stock` and `leap`, the lines that each prints in the other's place. The exit status is 0 with differences too, and another one when the comparison
-itself did not work: a program that is missing, a prelude stock refuses, a leap that
-does not start, stock not done in time."""
+itself did not work: a program that is missing or doesn't answer `#check Nat`, a prelude that stock says something about, a stock that crashes, isn't done
+in time, or fails without an error message."""
 import argparse
+from collections import defaultdict
 import concurrent.futures
+import dataclasses
 import difflib
 import importlib
 import json
@@ -35,8 +39,7 @@ GENERATORS = ['instances', 'universes', 'matches', 'macros', 'views']
 DECLARATIONS = 100
 TIMEOUT = 300
 JOBS = 4
-NOISE = [(re.compile(r'\?([um])\.\d+'), r'?\1'), (re.compile(r'_private(\.[A-Za-z_][A-Za-z_0-9]*)+\.0'), '_private'),
-         (re.compile(r'_@(\.[A-Za-z_][A-Za-z_0-9]*)+\.\d+\._hygCtx'), '_@._hygCtx')]
+COUNTED = re.compile(r'(\?u|\?m|\b_fvar|\b_uniq)\.(\d+)')
 
 
 class NoComparison(Exception):
@@ -60,26 +63,58 @@ def sides(work: Path) -> tuple[Side, Side]:
     installed = work / 'home/.cache/leap/toolchains'
     installed.mkdir(parents=True)
     (installed / name).symlink_to(published)
-    # leap does what the name it is started by says.
-    (work / 'leap').symlink_to(REPO / 'leap/target/release/leap-elab')
+    # Started as `lean`, leap takes Lean's options.
+    (work / 'lean').symlink_to(REPO / 'leap/target/release/leap-elab')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('LEAP_', 'LEAN_'))}
-    return (Side([str(elan / 'toolchains' / name / 'bin/lean')], env),
-            Side([str(work.resolve() / 'leap'), 'lean'], env | {'HOME': str(work.resolve() / 'home'), 'ELAN_HOME': str(elan), 'LEAP_NO_UPDATE_CHECK': '1'}))
+    return (Side([str(elan / 'toolchains' / name / 'bin/lean'), '--json'], env),
+            Side([str(work.resolve() / 'lean'), '--json'], env | {'HOME': str(work.resolve() / 'home'), 'ELAN_HOME': str(elan), 'LEAP_NO_UPDATE_CHECK': '1'}))
 
 
-def output(side: Side, file: Path, stderr: bool = False) -> str:
-    """What SIDE prints for FILE, in its directory, and its exit status if it isn't 0, without the file's name and what the two count apart. STDERR, where
-    leap tells of errors before a slow file is done, is left out unless asked for."""
+@dataclasses.dataclass
+class Result:
+    """What a side made of a file: the lines of its messages, whether one is an error, how it ended, and what it said on stderr."""
+    lines: list[str]
+    error: bool
+    ended: str
+    stderr: str
+
+    def failed(self) -> bool:
+        """Whether it didn't end as Lean does: with 0, or with 1 after an error message."""
+        return self.ended != ('exit status 1' if self.error else 'exit status 0')
+
+
+def shown(text: str, module: str) -> str:
+    """A message's text without what the two count and name apart: variables by their first place, and MODULE's name."""
+    seen: dict[str, dict[str, int]] = defaultdict(dict)
+
+    def number(found: re.Match[str]) -> str:
+        kind, n = found.groups()
+        return f'{kind}.{seen[kind].setdefault(n, len(seen[kind]) + 1)}'
+    own = rf'(?:{re.escape(module)}|_stdin|_unknown)'
+    text = re.sub(rf'\b_private\.{own}\.0\b', '_private', COUNTED.sub(number, text))
+    return re.sub(rf'_@\.{own}\.\d+\._hygCtx', '_@._hygCtx', text)
+
+
+def elaborate(side: Side, file: Path) -> Result:
     try:
-        run = subprocess.run([*side.command, file.name], cwd=file.parent, env=side.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=TIMEOUT)
-        ended = f'ended by signal {-run.returncode}\n' if run.returncode < 0 else f'exit status {run.returncode}\n' if run.returncode else ''
-        text = (run.stderr if stderr else '') + run.stdout + ended
+        run = subprocess.run([*side.command, file.name], cwd=file.parent, env=side.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace',
+                             timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
-        text = f'not done after {TIMEOUT} s\n'
-    text = re.sub(rf'^\S*{re.escape(file.name)}:', 'FILE:', text, flags=re.M)
-    for pattern, by in NOISE:
-        text = pattern.sub(by, text)
-    return text
+        return Result([], False, f'not done after {TIMEOUT} s', '')
+    lines, error = [], False
+    for row in run.stdout.splitlines():
+        try:
+            message = json.loads(row)
+            head = f'{message["pos"]["line"]}:{message["pos"]["column"]}: {message["severity"]}:'
+            text = message['caption'] + message['data']
+        except (ValueError, KeyError, TypeError):
+            # Not a message: what a program of the file printed itself.
+            lines.append(row)
+            continue
+        error = error or message['severity'] == 'error'
+        lines += [head, *shown(text, file.stem).split('\n')]
+    ended = f'exit status {run.returncode}' if run.returncode >= 0 else f'ended by signal {-run.returncode}'
+    return Result(lines, error, ended, run.stderr)
 
 
 Change = tuple[str, str]
@@ -98,18 +133,26 @@ class Case:
         # leap answers a file it has seen from its cache.
         file.write_text('\n'.join([self.prelude, *declarations, f'-- {os.getpid()} {self.runs}', '']))
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            stock, leap = (text.splitlines() for text in pool.map(lambda side: output(side, file), self.both))
+            stock, leap = pool.map(lambda side: elaborate(side, file), self.both)
         file.unlink()
-        if stock and re.match(r'(ended by signal|not done after) ', stock[-1]):
-            raise NoComparison(f'{file.name}: stock: {stock[-1]}')
-        blocks = [block for block in difflib.SequenceMatcher(None, stock, leap, autojunk=False).get_opcodes() if block[0] != 'equal']
-        return [('\n'.join(stock[a:b]), '\n'.join(leap[c:d])) for _, a, b, c, d in blocks if not self.is_accepted(stock[a:b], leap[c:d])]
+        if stock.failed():
+            raise NoComparison(f'{file.name}: stock: {stock.ended}: {stock.stderr[-300:]}')
+        blocks = difflib.SequenceMatcher(None, stock.lines, leap.lines, autojunk=False).get_opcodes()
+        rests = [self.without_accepted(stock.lines[a:b], leap.lines[c:d]) for kind, a, b, c, d in blocks if kind != 'equal']
+        changes = [('\n'.join(s), '\n'.join(l)) for s, l in rests if s or l]
+        if leap.ended != stock.ended or leap.failed():
+            changes.append((stock.ended, '\n'.join([leap.ended, *leap.stderr[-1000:].splitlines()])))
+        return changes
 
-    def is_accepted(self, stock: list[str], leap: list[str]) -> bool:
-        """Whether these lines in each other's place are an accepted difference, or one in each line."""
-        def one(s: str, l: str) -> bool:
-            return any(re.fullmatch(x['stock'], s) and re.fullmatch(x['leap'], l) for x in self.accepted)
-        return one('\n'.join(stock), '\n'.join(leap)) or len(stock) == len(leap) and all(map(one, stock, leap))
+    def without_accepted(self, stock: list[str], leap: list[str]) -> tuple[list[str], list[str]]:
+        """The lines without the accepted differences that they begin with."""
+        while stock and leap:
+            found = next(((i, j) for i in range(1, len(stock) + 1) for j in range(len(leap), 0, -1)
+                          if any(re.fullmatch(x['lines'], '\n'.join([*stock[:i], '=>', *leap[:j]])) for x in self.accepted)), None)
+            if found is None:
+                break
+            stock, leap = stock[found[0]:], leap[found[1]:]
+        return stock, leap
 
     def reduced(self) -> list[str]:
         """The declarations without those that a difference doesn't need, taken out in ever smaller parts."""
@@ -147,25 +190,26 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('out', type=Path)
     parser.add_argument('--seed', type=int, required=True)
-    parser.add_argument('--files', type=int, default=40)
+    parser.add_argument('--files', type=int, default=40, choices=range(1, 100000), metavar='K')
     parser.add_argument('--generator', choices=GENERATORS, action='append')
     args = parser.parse_args()
     sys.path.insert(0, str(HERE))
-    generators = args.generator or GENERATORS
+    generators = list(dict.fromkeys(args.generator or GENERATORS))
     accepted = json.loads((HERE / 'accepted.json').read_text())
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out, prefix='work-') as directory, concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         work = Path(directory)
         both = sides(work)
+        probe = work / 'probe.lean'
+        probe.write_text('#check Nat\n')
+        for name, side in zip(('stock', 'leap'), both):
+            if (r := elaborate(side, probe)).lines != ['1:0: information:', 'Nat : Type'] or r.failed():
+                raise NoComparison(f'{name} does not answer: {r.ended}: {r.lines[:3]} {r.stderr[-300:]}')
         for generator in generators:
             file = work / f'{generator}.lean'
             file.write_text(importlib.import_module(generator).declarations(random.Random(0), 0)[0] + '\n')
-            if printed := output(both[0], file, stderr=True):
-                raise NoComparison(f'{generator}: stock prints for the prelude: {printed[:300]}')
-        # Whatever leap prints for this is about its installation, not a difference in every file.
-        (work / 'starts.lean').write_text('def x := 1\n')
-        if printed := output(both[1], work / 'starts.lean', stderr=True):
-            raise NoComparison(f'leap does not start: {printed[:300]}')
+            if (r := elaborate(both[0], file)).lines or r.failed():
+                raise NoComparison(f'{generator}: stock on the prelude: {r.ended}: {r.lines[:6]} {r.stderr[-300:]}')
         runs = [(generator, i) for generator in generators for i in range(args.files)]
         found = [d for d in pool.map(lambda run: check(*run, args.seed, accepted, args.out, work, both), runs) if d]
     (args.out / 'differences.jsonl').write_text(''.join(json.dumps(d, ensure_ascii=False) + '\n' for d in found))
