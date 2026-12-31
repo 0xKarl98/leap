@@ -1,0 +1,291 @@
+//! Pieces of one large file on the server, a few of which a download takes: where each lies, the stretches of the file that a request names
+//! for those it takes, and the server's answer to it, taken apart by the lengths that were asked for.
+//!
+//! The table of the lengths and the answers come from the server and are not trusted: every number is bounded before anything of its size is
+//! read or asked for. What a piece holds is checked by who takes it.
+use std::io::Read;
+
+/// The most pieces of a file, the longest and the most bytes of all.
+const MOST_PIECES: usize = 1 << 18;
+const LONGEST_PIECE: u64 = 64 << 20;
+const MOST_BYTES: u64 = 8 << 30;
+/// Pieces with fewer bytes than this between them are asked for as one stretch, whose bytes between them are dropped.
+const BRIDGED: u64 = 64 << 10;
+/// The most stretches that one request names: with two numbers of ten digits each their line stays below the 8 KiB that servers take.
+const NAMED: usize = 350;
+/// The longest line of a part's head, the most lines of one, and the longest head.
+const LINE: usize = 1 << 10;
+const LINES: usize = 16;
+const HEAD: usize = 4 << 10;
+
+/// Where pieces lie that follow each other in a file, by their lengths: the end of each, after that of the one before.
+pub(crate) struct Pieces(Vec<u64>);
+
+impl Pieces {
+    /// Refused when they are more, longer or more bytes than a file's.
+    pub(crate) fn new(lens: impl IntoIterator<Item = u64>) -> Result<Self, String> {
+        let mut ends = Vec::new();
+        let mut end = 0u64;
+        for len in lens {
+            if ends.len() == MOST_PIECES { return Err(format!("more than {MOST_PIECES} pieces")); }
+            if len > LONGEST_PIECE { return Err(format!("a piece of {len} bytes")); }
+            end += len;
+            if end > MOST_BYTES { return Err(format!("more than {MOST_BYTES} bytes")); }
+            ends.push(end);
+        }
+        Ok(Pieces(ends))
+    }
+
+    /// The first byte of the piece `i` and the one after its last.
+    pub(crate) fn place(&self, i: usize) -> (u64, u64) { (if i == 0 { 0 } else { self.0[i - 1] }, self.0[i]) }
+
+    /// The bytes of all.
+    pub(crate) fn total(&self) -> u64 { self.0.last().copied().unwrap_or(0) }
+
+    /// The stretches that hold the pieces `wanted`, which ascend, in order, each with the pieces it holds: an empty piece is in none.
+    pub(crate) fn stretches(&self, wanted: impl IntoIterator<Item = usize>) -> Vec<Stretch> {
+        let mut stretches: Vec<Stretch> = Vec::new();
+        for i in wanted {
+            let (start, end) = self.place(i);
+            if start == end { continue; }
+            match stretches.last_mut() {
+                Some(last) if start - last.end <= BRIDGED => {
+                    last.end = end;
+                    last.pieces.push(i);
+                }
+                _ => stretches.push(Stretch { start, end, pieces: vec![i] }),
+            }
+        }
+        stretches
+    }
+}
+
+/// The bytes from `start` to before `end` of a file, with the numbers of the pieces wanted of them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Stretch {
+    pub start: u64,
+    pub end: u64,
+    pub pieces: Vec<usize>,
+}
+
+/// The stretches of each request that asks for `stretches`.
+pub(crate) fn requests(stretches: &[Stretch]) -> impl Iterator<Item = &[Stretch]> { stretches.chunks(NAMED) }
+
+/// The value of the `Range` header that names `stretches`.
+pub(crate) fn range_header(stretches: &[Stretch]) -> String {
+    let ranges: Vec<String> = stretches.iter().map(|s| format!("{}-{}", s.start, s.end - 1)).collect();
+    format!("bytes={}", ranges.join(","))
+}
+
+/// The most bytes an answer to a request for `stretches` can have.
+pub(crate) fn most_answered(stretches: &[Stretch]) -> u64 {
+    stretches.iter().map(|s| s.end - s.start + (HEAD + LINE) as u64).sum::<u64>() + LINE as u64
+}
+
+/// Take the pieces of `stretches` of a file of `total` bytes from the server's answer `body`, a partial one (206), of the content type
+/// `content_type` and, when that is of a single part, the content range `content_range`: each in order, whole, given to `take` with its number.
+/// Refused unless the answer has exactly these stretches, each once and in this order.
+pub(crate) fn take_answer(body: impl Read, content_type: &str, content_range: Option<&str>, pieces: &Pieces, stretches: &[Stretch],
+    mut take: impl FnMut(usize, Vec<u8>) -> Result<(), String>) -> Result<(), String>
+{
+    let mut body = std::io::BufReader::new(body);
+    let total = pieces.total();
+    let mut stretch = |body: &mut std::io::BufReader<_>, s: &Stretch| -> Result<(), String> {
+        let mut at = s.start;
+        for &i in &s.pieces {
+            let (start, end) = pieces.place(i);
+            skip(body, start - at)?;
+            let mut bytes = Vec::new();
+            body.by_ref().take(end - start).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 != end - start { return Err("an answer that ends early".into()); }
+            take(i, bytes)?;
+            at = end;
+        }
+        Ok(())
+    };
+    let Some(boundary) = boundary(content_type)? else {
+        // A single stretch comes as it is.
+        let [only] = stretches else { return Err(format!("one part for {} stretches", stretches.len())); };
+        is_range(content_range.ok_or("a part without its range")?, only, total)?;
+        stretch(&mut body, only)?;
+        return ends(&mut body);
+    };
+    // The line before the first separator may be missing.
+    let mut head = 0;
+    let mut first = line(&mut body, &mut head)?;
+    if first.is_empty() { first = line(&mut body, &mut head)?; }
+    if first != format!("--{boundary}").as_bytes() { return Err("an answer that begins with no part".into()); }
+    for (n, s) in stretches.iter().enumerate() {
+        let mut range = None;
+        let mut head = 0;
+        for lines in 0.. {
+            let line = line(&mut body, &mut head)?;
+            if line.is_empty() { break; }
+            if lines == LINES { return Err(format!("a part's head of more than {LINES} lines")); }
+            let line = std::str::from_utf8(&line).map_err(|_| "a part's head that is no text")?;
+            let (name, value) = line.split_once(':').ok_or("a line of a part's head without a name")?;
+            if name.eq_ignore_ascii_case("content-range") && range.replace(value.trim().to_owned()).is_some() { return Err("a part with two ranges".into()); }
+        }
+        is_range(&range.ok_or("a part without its range")?, s, total)?;
+        stretch(&mut body, s)?;
+        // By the length alone: the bytes of a part can hold the separator.
+        let mut head = 0;
+        if !line(&mut body, &mut head)?.is_empty() { return Err("a part longer than its range".into()); }
+        let last = n + 1 == stretches.len();
+        if line(&mut body, &mut head)? != format!("--{boundary}{}", if last { "--" } else { "" }).as_bytes() { return Err(format!("another separator than expected after part {n}")); }
+    }
+    ends(&mut body)
+}
+
+/// The separator of a content type of several parts; none for another type.
+fn boundary(content_type: &str) -> Result<Option<String>, String> {
+    let mut fields = content_type.split(';');
+    if !fields.next().unwrap_or("").trim().eq_ignore_ascii_case("multipart/byteranges") { return Ok(None); }
+    let mut found = None;
+    for field in fields {
+        let Some((name, value)) = field.split_once('=') else { continue };
+        if !name.trim().eq_ignore_ascii_case("boundary") { continue; }
+        let value = value.trim();
+        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+        if value.is_empty() || value.len() > 70 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b)) { return Err("a separator of other signs than one has".into()); }
+        if found.replace(value.to_owned()).is_some() { return Err("two separators".into()); }
+    }
+    found.map(Some).ok_or_else(|| "several parts without a separator".into())
+}
+
+/// Whether the content range `range` is that of `stretch` in a file of `total` bytes.
+fn is_range(range: &str, stretch: &Stretch, total: u64) -> Result<(), String> {
+    let expected = format!("bytes {}-{}/{total}", stretch.start, stretch.end - 1);
+    if range.trim() == expected { Ok(()) } else { Err(format!("another range than {expected}")) }
+}
+
+/// The next line of `body` without its end; `head` counts the bytes of the lines of a head.
+fn line(body: &mut impl std::io::BufRead, head: &mut usize) -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
+    std::io::BufRead::read_until(&mut body.by_ref().take(LINE as u64), b'\n', &mut line).map_err(|e| e.to_string())?;
+    *head += line.len();
+    if *head > HEAD { return Err(format!("a part's head of more than {HEAD} bytes")); }
+    let end = line.strip_suffix(b"\r\n").ok_or("a line that doesn't end")?.len();
+    line.truncate(end);
+    Ok(line)
+}
+
+fn skip(body: &mut impl Read, bytes: u64) -> Result<(), String> {
+    let skipped = std::io::copy(&mut body.by_ref().take(bytes), &mut std::io::sink()).map_err(|e| e.to_string())?;
+    if skipped == bytes { Ok(()) } else { Err("an answer that ends early".into()) }
+}
+
+/// Nothing follows but a few bytes that say nothing.
+fn ends(body: &mut impl Read) -> Result<(), String> {
+    let mut rest = Vec::new();
+    body.by_ref().take(257).read_to_end(&mut rest).map_err(|e| e.to_string())?;
+    if rest.len() <= 256 { Ok(()) } else { Err("an answer longer than was asked for".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of pieces of these lengths, each byte told by its place.
+    fn file(lens: &[u64]) -> (Pieces, Vec<u8>) {
+        let pieces = Pieces::new(lens.iter().copied()).unwrap();
+        let bytes = (0..pieces.total()).map(|i| (i % 251) as u8).collect();
+        (pieces, bytes)
+    }
+
+    /// The answer of a server that has `bytes`, as nginx writes it.
+    fn answer(bytes: &[u8], stretches: &[Stretch]) -> (String, Option<String>, Vec<u8>) {
+        let range = |s: &Stretch| format!("bytes {}-{}/{}", s.start, s.end - 1, bytes.len());
+        let of = |s: &Stretch| &bytes[s.start as usize..s.end as usize];
+        if let [only] = stretches { return ("application/octet-stream".into(), Some(range(only)), of(only).to_vec()); }
+        let mut body = Vec::new();
+        for s in stretches { body.extend([format!("\r\n--00012\r\nContent-Type: application/octet-stream\r\nContent-Range: {}\r\n\r\n", range(s)).as_bytes(), of(s)].concat()); }
+        body.extend(b"\r\n--00012--\r\n");
+        ("multipart/byteranges; boundary=00012".into(), None, body)
+    }
+
+    fn taken(pieces: &Pieces, stretches: &[Stretch], (kind, range, body): &(String, Option<String>, Vec<u8>)) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        let mut taken = Vec::new();
+        take_answer(&body[..], kind, range.as_deref(), pieces, stretches, |i, bytes| { taken.push((i, bytes)); Ok(()) })?;
+        Ok(taken)
+    }
+
+    #[test]
+    fn pieces_near_each_other_are_one_stretch_and_come_whole() {
+        let (pieces, bytes) = file(&[10, 0, 100_000, 5, 60_000, 7, 70_000, 9]);
+        let of = |i: usize| { let (a, b) = pieces.place(i); (i, bytes[a as usize..b as usize].to_vec()) };
+        for (wanted, ends) in [(vec![0, 3], vec![(0, 10), (100_010, 100_015)]), (vec![3, 5, 7], vec![(100_010, 160_022), (230_022, 230_031)]),
+            (vec![2], vec![(10, 100_010)]), (vec![0, 1, 2, 3, 4, 5, 6, 7], vec![(0, 230_031)])]
+        {
+            let stretches = pieces.stretches(wanted.iter().copied());
+            assert_eq!(stretches.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), ends);
+            let answer = answer(&bytes, &stretches);
+            assert!(answer.2.len() as u64 <= most_answered(&stretches));
+            assert_eq!(taken(&pieces, &stretches, &answer), Ok(wanted.into_iter().filter(|&i| i != 1).map(of).collect()));
+        }
+        assert_eq!(range_header(&pieces.stretches([0, 3])), "bytes=0-9,100010-100014");
+        assert!(pieces.stretches([1]).is_empty());
+    }
+
+    #[test]
+    fn a_request_names_no_more_than_a_server_takes() {
+        let pieces = Pieces::new((0..2000).map(|_| BRIDGED + 1)).unwrap();
+        let stretches = pieces.stretches((0..1000).map(|i| 2 * i));
+        assert_eq!(stretches.len(), 1000);
+        assert_eq!(requests(&stretches).map(<[_]>::len).collect::<Vec<_>>(), [350, 350, 300]);
+        let far = [Stretch { start: MOST_BYTES - 2, end: MOST_BYTES, pieces: vec![] }];
+        assert!(NAMED * (range_header(&far).len() - "bytes=".len() + 1) < 8000);
+    }
+
+    /// A part can hold what separates the parts.
+    #[test]
+    fn a_separator_in_a_part_is_a_part_s() {
+        let (pieces, mut bytes) = file(&[100, 100_000, 100]);
+        bytes[20..33].copy_from_slice(b"\r\n--00012--\r\n");
+        let stretches = pieces.stretches([0, 2]);
+        assert_eq!(taken(&pieces, &stretches, &answer(&bytes, &stretches)).unwrap()[0].1, bytes[..100]);
+    }
+
+    #[test]
+    fn a_table_of_too_much_is_refused() {
+        assert!(Pieces::new([LONGEST_PIECE]).is_ok() && Pieces::new([LONGEST_PIECE + 1]).is_err() && Pieces::new([u64::MAX, u64::MAX]).is_err());
+        assert!(Pieces::new((0..128).map(|_| LONGEST_PIECE)).is_ok() && Pieces::new((0..129).map(|_| LONGEST_PIECE)).is_err());
+        assert!(Pieces::new((0..=MOST_PIECES).map(|_| 0)).is_err());
+    }
+
+    #[test]
+    fn an_answer_other_than_asked_is_refused() {
+        let (pieces, bytes) = file(&[10, 100_000, 10, 100_000, 10]);
+        let stretches = pieces.stretches([0, 2, 4]);
+        let good = answer(&bytes, &stretches);
+        assert_eq!(taken(&pieces, &stretches, &good).unwrap().len(), 3);
+        let text = |s: &str| s.replace("\n", "\r\n").into_bytes();
+        let with = |from: &str, to: &str| {
+            let (from, to) = (text(from), text(to));
+            let at = good.2.windows(from.len()).position(|w| w == from).expect("what to replace");
+            (good.0.clone(), None, [&good.2[..at], &to[..], &good.2[at + from.len()..]].concat())
+        };
+        for (what, answer) in [
+            ("another range", with("bytes 0-9/", "bytes 1-10/")), ("another length", with("bytes 0-9/", "bytes 0-8/")), ("another total", with("/200030", "/200031")),
+            ("a range twice", with("Content-Range: bytes 0-9/200030\n", "Content-Range: bytes 0-9/200030\nContent-Range: bytes 0-9/200030\n")),
+            ("no range", with("Content-Range: bytes 0-9/200030\n", "")), ("an open range", with("bytes 0-9/200030", "bytes 0-9/*")),
+            ("a long line", with("Content-Type", &"x".repeat(LINE))), ("many lines", with("Content-Type", &format!("{}Content-Type", "a: b\n".repeat(LINES)))),
+            ("another separator", with("--00012--", "--00013--")), ("a part more", with("--00012--", "--00012")), ("no name", with("Content-Type:", "Content-Type")),
+            ("the parts in another order", answer(&bytes, &pieces.stretches([0]).into_iter().chain(pieces.stretches([4])).chain(pieces.stretches([2])).collect::<Vec<_>>())),
+            ("a part twice", answer(&bytes, &[pieces.stretches([0]), pieces.stretches([0]), pieces.stretches([2])].into_iter().flatten().collect::<Vec<_>>())),
+            ("a part less", answer(&bytes, &pieces.stretches([0, 2]))), ("one part", answer(&bytes, &pieces.stretches([0]))),
+            ("much after the end", (good.0.clone(), None, [&good.2[..], &[b'x'; 300]].concat())),
+            ("no separator", ("multipart/byteranges".into(), None, good.2.clone())), ("two separators", (format!("{}; boundary=1", good.0), None, good.2.clone())),
+            ("a separator of other signs", ("multipart/byteranges; boundary=\"0\r\n1\"".into(), None, good.2.clone())),
+        ] {
+            assert!(taken(&pieces, &stretches, &answer).is_err(), "{what}");
+        }
+        for len in 0..good.2.len() - 2 { assert!(taken(&pieces, &stretches, &(good.0.clone(), None, good.2[..len].to_vec())).is_err(), "{len} bytes"); }
+        // The whole file, as a server without ranges sends it, and a single stretch that is another.
+        let one = pieces.stretches([2]);
+        assert!(taken(&pieces, &one, &("application/octet-stream".into(), None, bytes.clone())).is_err());
+        assert!(taken(&pieces, &one, &answer(&bytes, &pieces.stretches([4]))).is_err());
+        // What takes a piece can refuse it.
+        assert_eq!(take_answer(&good.2[..], &good.0, None, &pieces, &stretches, |i, _| if i == 2 { Err("no".into()) } else { Ok(()) }), Err("no".into()));
+    }
+}
