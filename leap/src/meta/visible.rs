@@ -1050,7 +1050,7 @@ impl Meta {
     /// Their positions in the environment.
     pub(crate) fn imported_positions(&self, m: u32, n: Name) -> Vec<usize> {
         let modules = self.modules.as_ref().expect("the build's modules");
-        let Some(i) = self.env.index_of(n) else { return Vec::new() };
+        let Some(i) = self.env.unseen_index_of(n) else { return Vec::new() };
         let loaded = modules.loaded(m);
         let one = [i as u32];
         self.env.copies(n).unwrap_or(&one).iter().map(|&i| i as usize)
