@@ -8341,13 +8341,19 @@ impl Workspace {
         closure
     }
 
-    /// Leave ready what the first file or build over the dependencies reads: the workspace's dependency set, if it imports any, and the one that
-    /// the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a file with other imports.
+    /// Leave ready what the first build over the dependencies reads: the workspace's dependency set, or while it imports none, the one that
+    /// the derived files are of which a get took ([`Workspace::ready_derived`]).
     fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) {
-        let own = if plan.dependencies_unordered().is_empty() { None } else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
+        if plan.dependencies_unordered().is_empty() { return self.ready_derived(plan, native_keys, cfg); }
+        if let Some(own) = self.dependency_set(plan, native_keys, cfg.no_olean, true) { self.make_ready(plan, &own.dir, cfg); }
+    }
+
+    /// Leave ready the dependency set that the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a
+    /// file whose imports the workspace's own set lacks.
+    fn ready_derived(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) {
         let base = load_set(&self.base);
-        let derived = self.derived_sets(plan, native_keys, &base, cfg).next().filter(|dir| own.as_ref() != Some(dir));
-        for dir in own.iter().chain(&derived) { self.make_ready(plan, dir, cfg); }
+        let derived = self.derived_sets(plan, native_keys, &base, cfg).next();
+        if let Some(derived) = derived { self.make_ready(plan, &derived, cfg); }
     }
 
     /// Admit the downloaded archives `downloads` ([`download_archives`]), a package's after those it depends on, each
@@ -9269,14 +9275,20 @@ impl Workspace {
     }
 
     /// `leap cache complete`, which a build starts ([`Workspace::complete_in_background`]): the workspace's dependencies'
-    /// partial artifacts completed, at the lowest priority, by one such process at a time; the exit status. Once they
-    /// are, no build starts it again until an archive brings more.
+    /// partial artifacts completed, and the set of the derived files that came with them made ready ([`Workspace::ready_derived`]), at the
+    /// lowest priority, by one such process at a time; the exit status. Once they are, no build starts it again until an archive brings more.
     fn cache_complete(&self, cfg: BuildCfg) -> i32 {
         let _ = leap_sys::uv::setpriority(0, 19);
         let lock = self.state.join("completion.lock");
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else { return 1 };
         if file.try_lock().is_err() { return 0; }
-        self.complete_dependencies(cfg)
+        let status = self.complete_dependencies(cfg);
+        if status == 0 && let Ok(_lock) = lock_file(&self.state.join("ready.lock"), true) {
+            let plan = self.plan(&[], cfg);
+            let (rows, verified) = self.available_natives(&plan);
+            self.ready_derived(&plan, &plan.native_fingerprints(&rows, &verified), cfg);
+        }
+        status
     }
 
     /// The partial artifacts of the workspace's dependencies completed, and the completion pending when it started no
