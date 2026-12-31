@@ -46,7 +46,7 @@ UNITS = [*PROJECTS, *MATHLIB]
 UNSAMPLED = 'its memory was not sampled'
 # What measures stock's builds.
 SCRIPTS = ['bench/qualified/build.py', 'bench/stock-wall.py', 'bench/stock-deps.sh', 'bench/window.py',
-           'bench/memory-milestone/run.sh', 'bench/sampled.sh', 'bench/cgroup-anon-peak.py']
+           'bench/memory-milestone/run.sh', 'bench/sampled.sh', 'bench/caller_slice.py', 'bench/cgroup-anon-peak.py']
 # Machine settings that move a build's speed; an absent one reads null.
 SETTINGS = ['/sys/devices/system/cpu/smt/control', '/sys/devices/system/cpu/cpufreq/boost',
             '/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor', '/sys/kernel/mm/transparent_hugepage/enabled',
