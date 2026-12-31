@@ -75,7 +75,7 @@ pub struct ElabSaved<C: Core> {
     synth_refs: super::SynthRefs,
     stuck_tc_mvars: super::StuckTCMVars,
     mvar_errors: super::mvar_errors::MVarErrors,
-    level_names: usize,
+    level_names: super::level_names::LevelNames,
     next_param_idx: u32,
     let_recs: usize,
     info_assignment: super::info_tree::InfoAssignment,
@@ -122,7 +122,7 @@ pub(super) struct ElabBranch<S> {
     synth: super::Synth,
     synth_refs: super::SynthRefs,
     stuck_tc_mvars: super::StuckTCMVars,
-    level_names: Vec<Name>,
+    level_names: super::level_names::LevelNames,
     let_recs: Vec<Vec<super::let_rec::LetRecToLift>>,
     next_param_idx: u32,
     messages: super::log::MessageLog,
@@ -289,7 +289,7 @@ impl<C: Core> Elab<C> {
             synth_refs: self.synth_refs.clone(),
             stuck_tc_mvars: self.stuck_tc_mvars.clone(),
             mvar_errors: self.mvar_errors.clone(),
-            level_names: self.level_names.len(),
+            level_names: self.level_names.clone(),
             next_param_idx: self.next_param_idx,
             let_recs: self.let_recs_to_lift.len(),
             info_assignment: self.info.assignment.clone(),
@@ -318,7 +318,7 @@ impl<C: Core> Elab<C> {
         self.synth_refs = s.synth_refs.clone();
         self.stuck_tc_mvars = s.stuck_tc_mvars.clone();
         self.mvar_errors = s.mvar_errors.clone();
-        self.level_names.rewind(s.level_names);
+        self.level_names = s.level_names.clone();
         self.next_param_idx = s.next_param_idx;
         self.let_recs_to_lift.truncate(s.let_recs);
     }
@@ -330,7 +330,6 @@ impl<C: Core> Elab<C> {
         let meta = self.m.snapshot(&base.meta);
         let lctx = self.m.lctx();
         let env = self.env_forward(&base.env);
-        let levels = self.level_names.split_off(base.level_names);
         let recs = self.let_recs_to_lift.split_off(base.let_recs);
         self.restore_elab(base);
         let result = f(self);
@@ -339,7 +338,6 @@ impl<C: Core> Elab<C> {
         self.m.set_lctx(lctx);
         self.replay_env(&env);
         self.restore_term_state(&current);
-        self.level_names.replay(levels);
         self.let_recs_to_lift.extend(recs);
         result
     }
@@ -909,7 +907,7 @@ impl<C: Core> Elab<C> {
             synth: self.synth.clone(),
             synth_refs: self.synth_refs.clone(),
             stuck_tc_mvars: self.stuck_tc_mvars.clone(),
-            level_names: self.level_names.fork(),
+            level_names: self.level_names.clone(),
             let_recs: self.let_recs_to_lift.clone(),
             next_param_idx: self.next_param_idx,
             mvar_errors: self.mvar_errors.clone(),
@@ -1034,7 +1032,7 @@ impl<C: Core> Elab<C> {
             synth: self.synth.clone(),
             synth_refs: self.synth_refs.clone(),
             stuck_tc_mvars: self.stuck_tc_mvars.clone(),
-            level_names: self.level_names.to_vec(),
+            level_names: self.level_names.clone(),
             let_recs: self.let_recs_to_lift[base.let_recs..].to_vec(),
             next_param_idx: self.next_param_idx,
             messages: self.messages.clone(),
@@ -1052,7 +1050,7 @@ impl<C: Core> Elab<C> {
         self.synth = s.synth.clone();
         self.synth_refs = s.synth_refs.clone();
         self.stuck_tc_mvars = s.stuck_tc_mvars.clone();
-        self.level_names.continue_with(s.level_names.clone());
+        self.level_names = s.level_names.clone();
         self.let_recs_to_lift.truncate(base.let_recs);
         self.let_recs_to_lift.extend_from_slice(&s.let_recs);
         self.next_param_idx = s.next_param_idx;

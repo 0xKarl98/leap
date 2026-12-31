@@ -118,7 +118,7 @@ pub(super) struct ProofBody {
     section: Vec<(Name, u32)>,
     aux: Vec<(u32, Name)>,
     short: Name,
-    levels: Vec<Name>,
+    levels: super::level_names::LevelNames,
 }
 
 impl ProofBody {
@@ -133,7 +133,7 @@ impl ProofBody {
             inputs, commit, context,
             matchers: e.module_matchers.clone(), lemmas: e.module_aux_lemmas.clone(),
             section, aux: (*e.aux_rec_decls).clone(), short: e.decl_short,
-            levels: e.level_names.to_vec(),
+            levels: e.level_names.clone(),
         }
     }
 
@@ -149,7 +149,7 @@ impl ProofBody {
         e.decl_short = self.short;
         e.module_matchers.install(self.matchers.clone());
         e.module_aux_lemmas.install(self.lemmas.clone());
-        e.level_names.continue_with(self.levels.clone());
+        e.level_names = self.levels.clone();
         e.aux_rec_decls = std::rc::Rc::new(self.aux.clone());
         e.section_fvars = self.section.iter().map(|&(n, id)| (n, e.m.st.fvar(id))).collect();
         e.info.enabled = commit.info_enabled;
@@ -2106,9 +2106,9 @@ impl<C: Core> Elab<C> {
         } else {
             None
         };
-        let names = self.level_names.to_vec();
+        let scope_univs = self.level_names.clone();
         let decl_name = self.decl_name;
-        let (univs, binder_ids, bound, header, is_prop) = self.with_level_names(&names, |me| -> R<_> {
+        let (univs, binder_ids, bound, header, is_prop) = self.with_level_names(scope_univs.clone(), |me| -> R<_> {
             // `expandDeclId` inside `runTermElabM`: the declaration's own universes after the scope's and those the section
             // variables bound.
             me.add_decl_univs(decl_id)?;
@@ -2146,7 +2146,7 @@ impl<C: Core> Elab<C> {
                 });
             }
             me.instance_header_reducibility(kind, decl_name, header, &modifiers.attrs)?;
-            Ok((me.header_level_names(names.len()), binder_ids, bound, header, is_prop))
+            Ok((me.header_level_names(&scope_univs), binder_ids, bound, header, is_prop))
         })?;
         // Section variables of the declaration.
         let var_ids: Vec<u32> = var_fvars.iter().map(|&x| self.m.fvar_id(x)).collect();
@@ -2179,7 +2179,7 @@ impl<C: Core> Elab<C> {
                 let included = used_for_thm.as_ref().expect("an async theorem has header section variables");
                 let vars: Vec<u32> = var_ids.iter().copied().filter(|x| included.contains(x)).collect();
                 let mut ty = self.m.mk_binding(false, &vars, header, false)?;
-                self.type_level_mvars_to_params(univs.all(), [&mut ty]);
+                self.type_level_mvars_to_params(&univs.all, [&mut ty]);
                 let lparams = self.sort_level_params(&univs, &[ty])?;
                 // Lean commits the closed, cleaned signature on the command before starting the proof snapshot.
                 let ty = if self.m.opts().cleanup_let_to_have {
@@ -2470,7 +2470,7 @@ impl<C: Core> Elab<C> {
                 me.m.begin_heartbeats();
             }
             let r = me.with_reuse_context(&val, |me| me.with_deprecation_attrs(&modifiers.attrs, |me| {
-                me.with_level_names(univs.all(), |me| me.elab_fun_value(kind, &val, header, ty))
+                me.with_level_names(univs.all.clone(), |me| me.elab_fun_value(kind, &val, header, ty))
             }));
             let r = r.and_then(|value| {
                 if ty_stx.is_none() {
@@ -2528,7 +2528,7 @@ impl<C: Core> Elab<C> {
         let mut fty = self.m.mk_binding(false, &used_ordered, header, false)?;
         self.check_theorem_type(kind, self.decl_name, fty, &decl)?;
         let fval = self.m.mk_binding(true, &used_ordered, value, false)?;
-        self.type_level_mvars_to_params(univs.all(), [&mut fty]);
+        self.type_level_mvars_to_params(&univs.all, [&mut fty]);
         let fty = self.m.instantiate_mvars(fty);
         let fval = self.m.instantiate_mvars(fval);
         let lparams = self.sort_level_params(&univs, &[fty, fval])?;
@@ -3299,7 +3299,7 @@ impl<C: Core> Elab<C> {
     /// `sortDeclLevelParams`: the universes of the header that `es` use in order, then the others by `Name.lt`; an
     /// error for the last declared of the header that `es` do not use and that is not one of the scope's.
     pub(super) fn sort_level_params(&mut self, univs: &super::level_names::HeaderLevelNames, es: &[Expr]) -> R<Vec<Name>> {
-        let (scope, user) = (univs.scope(), univs.all());
+        let (scope, user) = (&univs.scope, &univs.all);
         let mut used: Vec<Name> = Vec::new();
         let mut seen = VisitedExprs::default();
         for &e in es {

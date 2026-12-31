@@ -409,7 +409,7 @@ pub struct SavedTermContext {
     reader: lean_meta::TermReader,
     options: crate::meta::Opts,
     decl_name: Name,
-    level_names: Vec<Name>,
+    level_names: level_names::LevelNames,
     check_deprecated: DeprecationCheck,
 }
 
@@ -1692,7 +1692,7 @@ impl<C: Core> Elab<C> {
         self.synth.clear();
         self.synth_refs.clear();
         self.stuck_tc_mvars.clear();
-        self.level_names.rewind(0);
+        self.level_names = Default::default();
         self.next_param_idx = 1;
         self.mvar_errors = Default::default();
         self.may_postpone = true;
@@ -2827,7 +2827,7 @@ impl<C: Core> Elab<C> {
             reader: self.term_reader.clone(),
             options: *self.m.opts(),
             decl_name: self.decl_name,
-            level_names: self.level_names.to_vec(),
+            level_names: self.level_names.clone(),
             check_deprecated: self.check_deprecated,
         }
     }
@@ -2844,7 +2844,7 @@ impl<C: Core> Elab<C> {
         let recover = std::mem::replace(&mut self.err_to_sorry, context.err_to_sorry);
         let reader = std::mem::replace(&mut self.term_reader, context.reader.clone());
         let check = std::mem::replace(&mut self.check_deprecated, context.check_deprecated);
-        let r = context.inherited_options.with(|| self.with_level_names(&context.level_names, f));
+        let r = context.inherited_options.with(|| self.with_level_names(context.level_names.clone(), f));
         self.check_deprecated = check;
         self.term_reader = reader;
         self.err_to_sorry = recover;
@@ -3438,8 +3438,8 @@ impl<C: Core> Elab<C> {
     /// Lean's `withLevelNames allUserLevelNames <| levelMVarToParamTypesPreDecls`: [`Self::level_mvar_to_param`] of the types of
     /// definitions whose headers have the universe names `header`. A name that a body made is free again, as `u_1` of a
     /// `Type*` in it: a universe that the header left open can get it, and is the same then.
-    pub(in crate::elab) fn type_level_mvars_to_params<'a>(&mut self, header: &[Name], types: impl IntoIterator<Item = &'a mut Expr>) {
-        self.with_level_names(header, |me| for ty in types { *ty = me.level_mvar_to_param(*ty); });
+    pub(in crate::elab) fn type_level_mvars_to_params<'a>(&mut self, header: &level_names::LevelNames, types: impl IntoIterator<Item = &'a mut Expr>) {
+        self.with_level_names(header.clone(), |me| for ty in types { *ty = me.level_mvar_to_param(*ty); });
     }
 
     fn l2p_main(&mut self, e: Expr, taken: &mut Vec<Name>, cache: &mut rustc_hash::FxHashMap<Expr, Expr>) -> Expr {

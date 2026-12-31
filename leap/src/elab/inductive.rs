@@ -278,12 +278,12 @@ impl<C: Core> Elab<C> {
         &mut self, views: &[IndView], vars: &[Var], var_fvars: Vec<Expr>, unsafe_: bool,
     ) -> R<InductiveBlock> {
         let section_lctx = self.m.lctx();
-        let scope_level_count = self.level_names.len();
+        let scope_level_names = self.level_names.clone();
         let mut member_levels = Vec::with_capacity(views.len());
         for view in views {
-            self.level_names.rewind(scope_level_count);
+            self.level_names = scope_level_names.clone();
             self.add_decl_univs(&view.d.arg(1))?;
-            let levels = self.level_names.to_vec();
+            let levels = self.level_names.clone();
             if self.m.opts().trace_structure && matches!(view.ctors, Ctors::Structure { .. }) {
                 self.with_ref(&view.d, |me| me.structure_trace(&[TracePart::Text("view.levelNames: "), TracePart::Names(&levels)]))?;
             }
@@ -312,7 +312,7 @@ impl<C: Core> Elab<C> {
                 }
             }
         }
-        let univs = self.header_level_names(scope_level_count);
+        let univs = self.header_level_names(&scope_level_names);
         let (params, _) = self.forall_bounded(checked[0].ty, checked[0].params.len())?;
         let mut inds = Vec::with_capacity(views.len());
         let mut headers = Vec::with_capacity(views.len());

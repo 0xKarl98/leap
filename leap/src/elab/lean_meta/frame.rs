@@ -308,7 +308,7 @@ const PROOF_RUN_LIMIT: usize = 1 << 30;
 /// constants epoch `epoch0`: the next macro scope, the constants the run dropped, what the run's Lean code changed in the
 /// environment's extensions (in a file build, as a command's are taken up: Lean code shares one environment with the code
 /// it calls), the metavariable context, the info trees, and the value (borrowed from `Ran.out`) or the exception
-/// (`exception`).
+/// (`exception`). The universe names (oldest first) are the run's, also after an exception: Lean's `throw` keeps the state.
 pub(super) fn finish<C: Core, T>(
     rt: &mut Rt<H<C>>, env0: &super::env::State,
     r: Obj<EstOut<Any, Any, FrameOut<T>>>, epoch0: usize,
@@ -329,6 +329,8 @@ pub(super) fn finish<C: Core, T>(
     state::sync(rt, out_ref.mctx())?;
     let levels = super::postponed::decode(rt, out_ref.postponed())?;
     rt.elab().m.replace_postponed_levels(levels);
+    let names = decode_levels(rt, out_ref.level_names());
+    rt.elab().level_names.set_by_lean(names);
     super::diagnostics::collect(rt, out_ref.diagnostics())?;
     // The info trees the run recorded, the native elaborator's where it ran the code.
     let trees = super::info::lean_trees(out_ref.info_trees());

@@ -55,3 +55,108 @@ theorem fin₂ : ∃ n : Nat, n = 0 := ⟨0, ?_⟩
 where finally
   have : ∀ γ : Type u, Nonempty (γ → γ) := fun _ => ⟨id⟩
   rfl
+/-! Lean code can drop and replace the names (`setLevelNames`). What comes after it sees that, a branch that is taken back doesn't, and
+which names are the scope's is what it was. -/
+elab "ResetSort" : term => do setLevelNames []; return mkSort .one
+elab "OnlyW" : term => do setLevelNames [`w]; return mkSort .one
+elab "forgetTerm" : term => do setLevelNames []; return mkNatLit 0
+elab "forgetLevels" : tactic => do setLevelNames []
+elab "forgetThenFail" : tactic => do setLevelNames []; throwError "no"
+def head₁ (x : ResetSort) := x
+/-- info: def head₁ : Type → Type -/
+#guard_msgs in
+#print sig head₁
+/-- error: unused universe parameter 'w' -/
+#guard_msgs in
+def head₂ (x : OnlyW) := x
+/-- error: unused universe parameter 'w' -/
+#guard_msgs in
+theorem head₃ (x : OnlyW) : x = x := rfl
+axiom head₄ (x : ResetSort) : x = x
+/-- info: axiom head₄ : ∀ (x : Type), x = x -/
+#guard_msgs in
+#print sig head₄
+axiom head₅ (x : OnlyW) : x = x
+inductive head₆ (x : ResetSort) | mk
+/-- info: inductive head₆ : Type → Type
+number of parameters: 1
+constructors:
+head₆.mk : {x : Type} → head₆ x -/
+#guard_msgs in
+#print sig head₆
+/-- error: unused universe parameter 'w' -/
+#guard_msgs in
+inductive head₇ (x : OnlyW) | mk
+/-- error: unused universe parameter 'w' -/
+#guard_msgs in
+structure head₈ (x : OnlyW) where y : Nat
+mutual
+def head₉ (x : ResetSort) := x
+def head₁₀ (x : ResetSort) := x
+end
+example (α : Type u) (x : α) : α := by
+  first
+  | exact forgetTerm
+  | exact @id.{u+1} α x
+example (α : Type u) (x : α) : α := by
+  first
+  | forgetThenFail
+  | exact @id.{u+1} α x
+example (α : Type u) (x : α) : α := by
+  try forgetThenFail
+  exact @id.{u+1} α x
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by
+  forgetLevels
+  exact @id.{u+1} α x
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by
+  (forgetLevels; skip)
+  exact @id.{u+1} α x
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by
+  have := forgetTerm
+  exact @id.{u+1} α x
+example (α : Type u) (x : α) : α := by
+  first
+  | (forgetLevels; fail)
+  | exact @id.{u+1} α x
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α :=
+  have _y := forgetTerm
+  @id.{u+1} α x
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α × α := by
+  constructor
+  · forgetLevels
+    exact x
+  · exact @id.{u+1} α x
+/-- error: unsolved goals
+α : Type u
+x : α
+⊢ α -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by
+  all_goals forgetLevels
+  conv => skip
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by solve_by_elim only [@id.{u+1} α x]
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by apply_assumption only [@id.{u+1} α x]
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by apply_rules only [@id.{u+1} α x]
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := by solve_by_elim [@id.{u+1} α x]
+/-- error: Invalid simp theorem: Expected a proposition, but found
+  α -/
+#guard_msgs in
+example (α : Type u) (x : α) (f : α → α) : f x = f x := by simp only [@id.{u+1} α x]

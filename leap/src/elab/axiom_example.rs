@@ -72,9 +72,9 @@ impl<C: Core> Elab<C> {
         let var_fvars = self.add_auto_bound_inferring_names(var_autos, var_fvars, &mut [])?;
         self.decl_doc_lctx = Some((self.m.lctx(), self.reset_generation));
         // `scopeLevelNames`: those of the scope and the section variables; then the axiom's own.
-        let scope = self.level_names.len();
+        let scope = self.level_names.clone();
         self.add_decl_univs(decl_id)?;
-        let univs = self.header_level_names(scope);
+        let univs = self.header_level_names(&scope);
         let binders: Vec<Syntax> = sig.arg(0).args().to_vec();
         let ty_stx = sig.arg(1).arg(1);
         let decl_name = self.decl_name;

@@ -11,7 +11,7 @@ pub(super) struct Header {
     pub ty: Expr,
     pub params: Vec<Expr>,
     pub nindices: u32,
-    level_names: Vec<Name>,
+    level_names: super::super::level_names::LevelNames,
 }
 
 impl<C: Core> Elab<C> {
@@ -113,7 +113,7 @@ impl<C: Core> Elab<C> {
             }
         })?;
         let ty = self.m.mk_forall(&params, ty)?;
-        Ok(Header { ty, params, nindices, level_names: self.level_names.to_vec() })
+        Ok(Header { ty, params, nindices, level_names: self.level_names.clone() })
     }
 
     pub(super) fn inductive_header_sort(&mut self, t: Expr) -> R<(u32, Level)> {

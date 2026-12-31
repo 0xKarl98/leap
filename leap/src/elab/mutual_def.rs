@@ -220,7 +220,7 @@ impl<C: Core> Elab<C> {
         // Each header's binders, which its parameters' info nodes are recorded at (`binderIds`).
         let mut binder_ids: Vec<Vec<Syntax>> = Vec::new();
         let mut infer_types = Vec::with_capacity(views.len());
-        let scope_univs = self.level_names.to_vec();
+        let scope_univs = self.level_names.clone();
         let mut first: Option<super::decl::HeaderCheck> = None;
         // Each view's header and body as an example's or a definition's (`DefView.kind`).
         let block_example = self.in_example;
@@ -228,7 +228,7 @@ impl<C: Core> Elab<C> {
         let shorts: Vec<Name> = views.iter().map(|v| v.short).collect();
         for v in views.iter() {
             self.in_example = v.example;
-            self.with_level_names(&scope_univs, |me| {
+            self.with_level_names(scope_univs.clone(), |me| {
                 me.add_decl_univs(&v.decl_id)?;
                 let saved = me.m.lctx();
                 let binders: Vec<Syntax> = v.sig.arg(0).args().to_vec();
@@ -262,7 +262,7 @@ impl<C: Core> Elab<C> {
                 let checked = super::decl::HeaderCheck::new(v.kind, &v.modifiers, me.level_names.to_vec(), v.example);
                 me.check_def_header(&v.header_ref, &checked, first.as_ref())?;
                 first.get_or_insert(checked);
-                header_univs.push(me.header_level_names(scope_univs.len()));
+                header_univs.push(me.header_level_names(&scope_univs));
                 headers.push((header, bound.len()));
                 me.m.set_lctx(saved);
                 R::Ok(())
@@ -270,7 +270,7 @@ impl<C: Core> Elab<C> {
         }
         for (i, (header, _)) in headers.iter_mut().enumerate() {
             if views[i].kind == DeclKind::Theorem || self.m.is_prop(*header)? {
-                (*header, header_univs[i]) = self.with_level_names(header_univs[i].all(), |me| (me.level_mvar_to_param(*header), me.header_level_names(scope_univs.len())));
+                (*header, header_univs[i]) = self.with_level_names(header_univs[i].all.clone(), |me| (me.level_mvar_to_param(*header), me.header_level_names(&scope_univs)));
             }
             *header = self.m.instantiate_mvars(*header);
         }
@@ -345,7 +345,7 @@ impl<C: Core> Elab<C> {
                 let ty = me.m.st().instantiate_rev(rest, &xs);
                 let (kind, val) = (v.kind, v.val.clone());
                 let body = me.with_reuse_context(&val, |me| me.with_deprecation_attrs(&v.modifiers.attrs, |me| me.with_aux_name_base(v.name, |me| me.with_fresh_aux_names(Vec::new(), |me| {
-                    me.with_level_names(header_univs[i].all(), |me| me.elab_fun_value(kind, &val, header, ty))
+                    me.with_level_names(header_univs[i].all.clone(), |me| me.elab_fun_value(kind, &val, header, ty))
                 }))))?;
                 let value = me.m.mk_lambda(&xs, body)?;
                 if infer_types[i] {
@@ -471,7 +471,7 @@ impl<C: Core> Elab<C> {
         }
         self.m.set_lctx(saved);
         // `levelMVarToParamTypesPreDecls` and `fixLevelParams`: the level parameters of all the definitions.
-        self.type_level_mvars_to_params(univs.all(), preds.iter_mut().map(|p| &mut p.ty));
+        self.type_level_mvars_to_params(&univs.all, preds.iter_mut().map(|p| &mut p.ty));
         for p in preds.iter_mut() {
             p.ty = self.m.instantiate_mvars(p.ty);
             p.value = self.m.instantiate_mvars(p.value);
