@@ -1528,8 +1528,100 @@ fn value_fingerprints_are_forgotten_on_rollback() {
 }
 
 #[test]
-fn typed_theorems_redeclare_by_value_fingerprint() {
+fn append_node_checks_every_handle_before_extending_the_store() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     let mut i = input();
+    let sort = i.node(Node::Sort(0));
+    let before = i.term_counts();
+    let next = before.0 as u32;
+    let missing = i.name_count() as u32;
+    for node in [
+        Node::Const(missing, universe_args(&[])),
+        Node::Proj(missing, 0, sort),
+        Node::Sort(before.1 as u32),
+        Node::Const(0, universe_args(&[0, before.1 as u32])),
+        Node::App(next, sort),
+        Node::Lam(sort, next),
+        Node::Pi(next, sort),
+        Node::Let(sort, next, sort),
+        Node::Proj(0, 0, next),
+    ] {
+        assert!(catch_unwind(AssertUnwindSafe(|| i.append_node(node))).is_err());
+        assert_eq!(i.term_counts(), before);
+    }
+    let free = i.node(Node::Free(7));
+    assert_eq!(i.append_node(Node::Free(7)), free);
+}
+
+#[test]
+fn mixed_node_builders_report_the_same_refusal_and_retry_after_rollback() {
+    fn replay(threads: NonZeroUsize, build: fn(&mut Input, Node) -> Expr) -> (i32, String) {
+        let mut i = Input::new(threads);
+        let name = i.str_name(0, "identity");
+        let prop = i.node(Node::Sort(0));
+        let b0 = i.node(Node::Bound(0));
+        let b1 = build(&mut i, Node::Bound(1));
+        let imp = build(&mut i, Node::Pi(b0, b1));
+        let ty = i.node(Node::Pi(prop, imp));
+        let theorem = |value| Declaration::Theorem { signature: Signature { name, params: vec![], ty }, value };
+
+        let cp = i.checkpoint().unwrap();
+        let bad = build(&mut i, Node::Lam(b0, b1));
+        let ty_copy = build(&mut i, Node::Sort(0));
+        let proof = i.node(Node::Lam(ty_copy, bad));
+        let declaration = i.declare(theorem(proof));
+        let refusal = verdict(&mut i, declaration);
+        assert_ne!(refusal.0, 0);
+        i.rollback(cp).unwrap();
+
+        let id = i.node(Node::Lam(b0, b0));
+        assert_eq!(id, bad);
+        let proof = build(&mut i, Node::Lam(prop, id));
+        i.declare(theorem(proof)).unwrap();
+        i.flush().unwrap();
+        refusal
+    }
+
+    for threads in [NonZeroUsize::MIN, NonZeroUsize::new(8).unwrap()] {
+        assert_eq!(replay(threads, Input::node), replay(threads, Input::append_node));
+    }
+}
+
+#[test]
+fn public_reduction_keeps_uninterpreted_constants_with_distinct_handles_inert() {
+    for variant in [2, 3] {
+        let mut i = input();
+        i.read(PREFIX.as_bytes(), None).unwrap();
+        let (declaration, _) = uninterpreted(&i, variant, 0, 8);
+        i.declare(declaration).unwrap();
+        let constant = expr(&i, 8);
+        let node = i.get_node(constant);
+        let copy = i.append_node(node.clone());
+        assert_ne!(copy, constant);
+        for term in [constant, copy] {
+            let answer = i.whnf_under(vec![], term, 0).unwrap();
+            assert_eq!(i.get_node(answer), node);
+        }
+    }
+}
+
+#[test]
+fn typed_theorems_redeclare_by_body_outside_modules() {
+    check_theorem_redeclaration(&mut input());
+}
+
+#[test]
+fn typed_theorems_redeclare_by_fingerprint_in_modules() {
+    let mut i = input();
+    i.name_native_module(0, "M").unwrap();
+    let _module = i.checkpoint().unwrap();
+    i.enter_module(0, "M", &[]).unwrap();
+    check_theorem_redeclaration(&mut i);
+}
+
+fn check_theorem_redeclaration(i: &mut Input) {
+    use crate::env::Identity;
+
     let prop = i.t.node(Node::Sort(0));
     let (b0, b1) = (i.t.node(Node::Bound(0)), i.t.node(Node::Bound(1)));
     let implication = i.t.node(Node::Pi(b0, b1));
@@ -1543,8 +1635,17 @@ fn typed_theorems_redeclare_by_value_fingerprint() {
     let theorem = |value| Declaration::Theorem { signature: Signature { name, params: vec![], ty }, value };
     i.declare(theorem(value)).unwrap();
     i.flush().unwrap();
+    let identity = i.env.get(name).unwrap().identity.as_deref();
+    if i.in_module() {
+        assert!(matches!(identity, Some(Identity::Theorem { .. })));
+    } else {
+        assert!(matches!(identity, Some(Identity::Body { value: v, theorem: true }) if *v == value));
+    }
     let count = i.count;
     i.declare(theorem(value)).unwrap();
+    let copy = i.append_node(Node::Lam(prop, id));
+    assert_ne!(copy, value);
+    i.declare(theorem(copy)).unwrap();
     assert_eq!(i.count, count, "an identical proof is a no-op");
     let error = i.declare(theorem(other)).unwrap_err();
     assert!(error.to_string().contains("conflicting duplicate"), "{error}");

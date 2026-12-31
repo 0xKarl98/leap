@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 pub mod aux;
 mod ex;
-pub use ex::{catch, none_on_error, raise_pending, swap_pending, take_deferred, take_pending, take_swallowed, has_pending, Pending, Caught, Ex, Runtime, RuntimeLimit, RuntimeParts, R};
+pub use ex::{catch, none_on_error, raise_pending, swap_pending, take_deferred, take_pending, take_swallowed, forget_pending, has_pending, Pending, Caught, Ex, Runtime, RuntimeLimit, RuntimeParts, R};
 pub mod binding;
 pub(crate) mod branch;
 pub mod realize;
@@ -244,8 +244,7 @@ pub enum Msg {
     /// `CollectPatternVars`'s `throwInvalidNamedArgs`: the named arguments `refs`, named `names`, of the pattern
     /// function `fun_id` with parameters `params`, `used` of them given.
     PatternNamedArgs { fun_id: crate::syntax::Syntax, refs: Vec<crate::syntax::Syntax>, names: Vec<Name>, params: Vec<Name>, used: Vec<Name> },
-    /// The exception Lean's function `lean` throws on the terms `args` (its explicit arguments, in order;
-    /// metavariables instantiated).
+    /// The exception Lean's function `lean` throws on the terms `args` (its explicit arguments, in order).
     Throw { lean: LeanThrow, args: Vec<crate::expr::Expr> },
     /// `throwError data`, with the terms `data` mentions and the metavariables `context` (whose declarations Lean's
     /// metavariable context must have, as `withContext` of a metavariable gives a message about it).
@@ -2044,6 +2043,13 @@ pub struct Meta {
     /// The constants the current module added that the kernel has not declared yet (it checks them at the module's
     /// end, or before the module's next inductive block).
     pub kernel_pending: crate::shared::Shared<Vec<Name>>,
+    /// Unsubmitted declarations from an enclosing elaborator whose exact installation is visible in this
+    /// isolated scope, staged onto `kernel_pending` lazily before any kernel submission or query. Kept outside
+    /// `Checkpoint::pending` so `Meta::restore` never resurrects submitted names or loses unsubmitted ones.
+    pub(crate) isolated_outer_pending: Vec<Name>,
+    /// Subset of `isolated_outer_pending` actually submitted and cleared from `kernel_pending` in this scope,
+    /// propagated back to the enclosing scope on exit.
+    pub(crate) isolated_submitted_outer: Vec<Name>,
     /// Sections queued to the zygote's current base kernel worker since its image was loaded (in replay order),
     /// with whether each came from the user cache store. Keep only the module index alongside the section:
     /// the artifact table supplies its name, direct import hashes and visible partial axioms on replay.
@@ -2360,6 +2366,8 @@ impl Meta {
             refusal_source: None,
             root_kernels: Default::default(),
             kernel_pending: Default::default(),
+            isolated_outer_pending: Vec::new(),
+            isolated_submitted_outer: Vec::new(),
             kernel_replayed: Vec::new(),
             kernel_lane_extra: Vec::new(),
             kernel_deferred: std::collections::VecDeque::new(),
@@ -2783,7 +2791,7 @@ impl Meta {
     /// imported module, neither hidden nor shadowed by an auxiliary declaration.
     pub fn finds_imported(&self, n: Name) -> bool {
         self.aux.entry(n).is_none() && !self.is_hidden(n)
-            && self.modules.as_ref().zip(self.env.index_of(n)).is_some_and(|(ms, i)| Some(ms.of_const(i)) != ms.current)
+            && self.modules.as_ref().zip(self.env.unseen_index_of(n)).is_some_and(|(ms, i)| Some(ms.of_const(i)) != ms.current)
     }
     /// What [`Meta::find`] of a constant [`Meta::finds_imported`] depends on besides it: the declaration's record of
     /// the constants it looked up, which `find` extends, and [`FindRevision`].
@@ -2815,7 +2823,7 @@ impl Meta {
     pub(crate) fn branch_installation(&self, n: Name) -> Option<u32> {
         match self.branch_view.get(&n) {
             Some(&view) if self.branch_viewing => view,
-            _ => self.env.index_of(n).map(|i| i as u32),
+            _ => self.env.unseen_index_of(n).map(|i| i as u32),
         }
     }
     /// Lookups as the constant index has them until `resume_branch_view`, for a Lean environment's own lookups: whether
@@ -2826,12 +2834,9 @@ impl Meta {
     pub fn resume_branch_view(&mut self, viewing: bool) {
         self.branch_viewing = viewing;
     }
-    /// `sees_name` in the view of the Lean code the engine works for (`branch_view`).
+    /// Whether the current environment has a constant `n` ([`Meta::const_index`]), so that no other can be declared.
     pub fn sees_name_in_view(&self, n: Name) -> bool {
-        match self.branch_view.get(&n) {
-            Some(seen) if self.branch_viewing => seen.is_some(),
-            _ => self.sees_name(n),
-        }
+        self.const_index(n).is_some()
     }
     /// Work for Lean code with view `view` from now on; the view before. What the engine found and cached under
     /// another view is stale.
@@ -2884,7 +2889,46 @@ impl Meta {
         }
     }
 
+    /// Prepend any unsubmitted declarations inherited from an enclosing scope onto `kernel_pending`
+    /// before talking to the kernel. Does not clear `isolated_outer_pending` until a kernel submission
+    /// actually clears `kernel_pending` (`clear_kernel_pending`), so a failed submit or `Meta::restore`
+    /// never drops an unsubmitted outer declaration.
+    #[inline(always)]
+    pub(crate) fn stage_isolated_outer_pending(&mut self) {
+        if !self.isolated_outer_pending.is_empty() {
+            self.stage_isolated_outer_pending_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stage_isolated_outer_pending_cold(&mut self) {
+        let mut next = Vec::with_capacity(self.isolated_outer_pending.len() + self.kernel_pending.len());
+        for &n in &self.isolated_outer_pending {
+            if !next.contains(&n) {
+                next.push(n);
+            }
+        }
+        for &n in self.kernel_pending.iter() {
+            if !next.contains(&n) {
+                next.push(n);
+            }
+        }
+        *self.kernel_pending = next;
+    }
+
+    /// Clear `kernel_pending` after a successful kernel submission and record any staged
+    /// `isolated_outer_pending` entries as submitted so the enclosing scope can drop them on exit.
+    #[inline(always)]
+    pub(crate) fn clear_kernel_pending(&mut self) {
+        self.kernel_pending.clear();
+        if !self.isolated_outer_pending.is_empty() {
+            self.isolated_submitted_outer.append(&mut self.isolated_outer_pending);
+        }
+    }
+
     pub(crate) fn select_kernel_branch(&mut self) {
+        self.stage_isolated_outer_pending();
         if let Some(kernel) = &mut self.kernel {
             kernel.select_branch(&self.st, &self.env, self.branch_viewing.then_some(&self.branch_view));
         }
@@ -3991,6 +4035,12 @@ impl Meta {
     /// Replace an assignment by an equivalent one (path compression), preserving delayed write-back state.
     pub fn reassign_pub(&mut self, m: u32, v: Expr) {
         self.reassign_with_wb(m, v, false, false);
+    }
+    /// Replace an assignment by an equivalent one from Lean code or a snapshot, which pass 1 may not have normalized:
+    /// the results it remembers with delayed assignments rely on normalized pending goals.
+    pub fn reassign_given(&mut self, m: u32, v: Expr) {
+        self.imv_memo.forget_nested();
+        self.reassign_pub(m, v);
     }
     /// Whether any expression metavariable has an active `Undo::Reassign` entry on the trail.
     pub fn has_reassigned_mvars(&self) -> bool {
@@ -5142,8 +5192,10 @@ impl Meta {
             SnapEntry::Reassign(m, v, wb, cf) => {
                 if *wb {
                     self.reassign_delayed_wb(*m, *v);
+                } else if *cf {
+                    self.reassign_compressed(*m, *v);
                 } else {
-                    self.reassign_with_wb(*m, *v, false, *cf);
+                    self.reassign_given(*m, *v);
                 }
             }
             SnapEntry::Redeclare(m, d) => self.redeclare_mvar_decl(*m, (**d).clone()),

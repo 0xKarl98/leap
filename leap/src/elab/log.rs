@@ -42,6 +42,9 @@ pub(crate) struct Message {
     pub flags: MessageFlags,
     /// The text: a Lean message's is formatted when the message is first read (`Elab::render_message_texts`).
     pub text: std::cell::OnceCell<String>,
+    /// The message as the editor's info view has it (`Lean.Widget.InteractiveDiagnostic`), which its text is then made of
+    /// (`Elab::message_form`).
+    pub interactive: std::cell::OnceCell<lean_rt::obj::Obj>,
     pub lean: Option<LeanMessage>,
     /// Whether Lean's log has it among its reported messages (`MessageLog.reported`): another log reported it already
     /// (a snapshot task's, which `markAllReported` gave the messages before it), so the module does not report it again.
@@ -51,6 +54,19 @@ pub(crate) struct Message {
 impl Message {
     pub fn text(&self) -> &str {
         self.text.get().expect("a message's text is rendered before it is read")
+    }
+
+    /// The message as a module's list has it: `line:column[-line:column]: severity[(name)]: text`.
+    pub(crate) fn shown_line(&self) -> String {
+        let end = self.end.map_or(String::new(), |(l, c)| format!("-{l}:{c}"));
+        let name = self.name.as_ref().map_or(String::new(), |n| format!("({n})"));
+        format!("{}:{}{end}: {}{name}: {}", self.line, self.column, self.severity.label(), self.text())
+    }
+
+    /// Whether the user sees the same message, both rendered.
+    pub(crate) fn shows_as(&self, other: &Self) -> bool {
+        let shown = |m: &Self| (m.severity, m.line, m.column, m.end, m.silent, m.flags);
+        shown(self) == shown(other) && (&self.name, &self.kind, &self.caption, self.text()) == (&other.name, &other.kind, &other.caption, other.text())
     }
 }
 
@@ -343,6 +359,14 @@ impl MessageLog {
         log.items.push_back(message);
     }
 
+    /// Back to the messages of `saved` (`Core.resetMessageLog`). Only the messages go: what was logged since as a snapshot
+    /// task, or recorded of a refusal by the kernel, stays.
+    pub(super) fn reset_messages(&mut self, saved: MessageLog) {
+        self.entries = saved.entries;
+        self.lean = saved.lean;
+        self.reported_errors = saved.reported_errors;
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Rc<Message>> { self.entries.iter().flat_map(|log| &log.items) }
 
     /// Keep the first `n` messages.
@@ -625,6 +649,31 @@ impl<C: Core> Elab<C> {
         self.command_messages_from(messages, extra_errors, &reference)
     }
 
+    /// The rendered messages that a command has when its elaboration ends, before its kernel checks and linters: its own,
+    /// and those of its snapshot tasks that are done by now. `messages` and `task_logs` stay as they are.
+    pub(in crate::elab) fn messages_so_far(&mut self, messages: &MessageLog, task_logs: &[super::TaskLog]) -> R<[Vec<Rc<Message>>; 2]> {
+        let mut log = messages.clone();
+        let tasks = log.snapshot_tasks.take();
+        let own = log.iter().filter(|m| !m.reported).count();
+        let saved = std::mem::replace(&mut self.messages, log);
+        let joined = (|| {
+            for task in task_logs {
+                let mut log = task.log.clone();
+                let children = log.snapshot_tasks.take();
+                self.append_task_messages(log)?;
+                if let Some(children) = children { self.append_finished_tasks(&children)?; }
+            }
+            if let Some(tasks) = tasks { self.append_finished_tasks(&tasks)?; }
+            self.render_message_texts();
+            Ok(())
+        })();
+        let log = std::mem::replace(&mut self.messages, saved);
+        joined?;
+        let mut own_messages: Vec<Rc<Message>> = log.iter().filter(|m| !m.reported).cloned().collect();
+        let of_tasks = own_messages.split_off(own);
+        Ok([own_messages, of_tasks])
+    }
+
     /// Construct a plain-text error message at `reference` without going through the Lean meta layer.
     fn plain_error_message(&self, reference: &Syntax, text: String) -> Message {
         let src = self.parser_view.as_ref().map_or("", |v| &v.src);
@@ -650,6 +699,7 @@ impl<C: Core> Elab<C> {
             silent: false,
             flags: Default::default(),
             text: text.into(),
+            interactive: Default::default(),
             lean: None,
             reported: false,
         }
@@ -736,6 +786,13 @@ impl<C: Core> Elab<C> {
         log.errors
     }
 
+    pub(crate) fn module_error_count(&self) -> usize { self.module_messages.error_entries }
+
+    /// The lines of the module's first `count` errors by now.
+    pub(crate) fn first_errors(&self, count: usize) -> Vec<String> {
+        self.module_messages.entries.iter().filter(|e| e.error.is_some()).filter_map(|e| e.line.clone()).take(count).collect()
+    }
+
     pub(crate) fn reserve_deferred_messages(&mut self) {
         self.module_messages.reserve();
     }
@@ -769,10 +826,7 @@ impl<C: Core> Elab<C> {
             if m.silent {
                 return error.map(|error| ModuleEntry { line: None, serial: None, error: Some(error), continues_open: false });
             }
-            let end = m.end.map_or(String::new(), |(l, c)| format!("-{l}:{c}"));
-            let name = m.name.as_ref().map_or(String::new(), |n| format!("({n})"));
-            let text = m.text();
-            let line = format!("{}:{}{end}: {}{name}: {text}", m.line, m.column, m.severity.label());
+            let (line, text) = (m.shown_line(), m.text());
             let kind = m.kind.clone().or_else(|| m.name.as_ref().map(|n| format!("{n}._namedError")));
             let serial = Some(Box::new(SerialEntry {
                 severity: m.severity,
@@ -1030,7 +1084,7 @@ impl<C: Core> Elab<C> {
     /// Omit every constant of a kernel-rejected outermost `realizeConst` group from the kernel environment
     /// and module constants list (matching Lean 4.37's `Environment.realizeConst`, which leaves `env.checked`
     /// at the pre-realization kernel environment without adding axioms).
-    fn omit_realized_kernel_group(&mut self, group: &[crate::name::Name], consts: &mut Vec<crate::env::Const>) {
+    pub(crate) fn omit_realized_kernel_group(&mut self, group: &[crate::name::Name], consts: &mut Vec<crate::env::Const>) {
         let _ = self.m.retract_declarations(group);
         for &c in group {
             if self.m.env_get(c).is_some() {

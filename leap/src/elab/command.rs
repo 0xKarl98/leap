@@ -48,25 +48,25 @@ impl ParserEffect {
 }
 
 /// The elaborator can keep a preliminary declaration even when the
-/// kernel must use a replacement. Prepare its diagnostic in the context
-/// of the author and apply it at the declaration's position in the file.
+/// kernel must use a replacement. Apply its diagnostic at the declaration's
+/// position in the file.
 pub(super) enum Refusal<A, V> {
     Checked { axiom: A, preliminary: Option<V> },
-    Malformed { message: String, preliminary: V, fallback: crate::kernel::worker::Fallback, replacement: Option<A> },
+    Malformed { open: super::lean_meta::OpenTerm, preliminary: V, fallback: crate::kernel::worker::Fallback, replacement: Option<A> },
 }
 
 impl<A, V> Refusal<A, V> {
     pub(super) fn map<B, W>(self, axiom: impl FnOnce(A) -> B, value: impl FnOnce(V) -> W) -> Refusal<B, W> {
         match self {
             Self::Checked { axiom: a, preliminary } => Refusal::Checked { axiom: axiom(a), preliminary: preliminary.map(value) },
-            Self::Malformed { message, preliminary, fallback, replacement } => Refusal::Malformed {
-                message, preliminary: value(preliminary), fallback, replacement: replacement.map(axiom),
+            Self::Malformed { open, preliminary, fallback, replacement } => Refusal::Malformed {
+                open, preliminary: value(preliminary), fallback, replacement: replacement.map(axiom),
             },
         }
     }
 }
 
-type LocalRefusal = Refusal<crate::env::Const, super::lean_meta::PreliminaryConstant>;
+pub(super) type LocalRefusal = Refusal<crate::env::Const, super::lean_meta::PreliminaryConstant>;
 
 /// What a command added: constants (auxiliary ones included, in Lean's order), elaboration data records (as
 /// `TermElab.lean meta` writes them) and parser state changes.
@@ -500,8 +500,8 @@ impl<C: Core> Elab<C> {
         // A command of the file sees no auxiliary declaration of an earlier command's overlay, as a declaration starts
         // without one (`Meta::reset`): those the module keeps are its constants, the others left with the Lean
         // environments that had them (`#eval`'s matchers). A command Lean code runs keeps its caller's, which the
-        // caller's messages may still show.
-        if !super::lean_meta::in_forwarded_command::<C>() {
+        // caller's messages may still show, and those of a suspended task's native calls stay with their terms.
+        if !super::lean_meta::keeps_terms::<C>() {
             self.m.truncate_aux(0);
         }
         // The section variables' locals are the declaration's (`runTermElabM`'s `sectionFVars`).
@@ -1117,7 +1117,7 @@ impl<C: Core> Elab<C> {
         self.new_entries.clear();
         self.module_matchers.clear();
         self.task_made.clear();
-        self.command_aux_name_idx = 1;
+        self.reset_command_aux_names();
         self.module_aux_lemmas.clear();
         self.in_imported_realization = false;
         self.realization_local_consts.clear();
@@ -1240,7 +1240,7 @@ impl<C: Core> Elab<C> {
     /// Hide preloaded declarations while replaying a command. In a source build, earlier declarations
     /// under the new name's namespace are already in scope, including their generated auxiliaries.
     pub(super) fn hide_existing_file_targets(&mut self, names: &[Name]) {
-        let existing: Vec<_> = names.iter().copied().filter(|&n| self.m.env().index_of(n).is_some()).collect();
+        let existing: Vec<_> = names.iter().copied().filter(|&n| self.m.env().unseen_index_of(n).is_some()).collect();
         self.note_code_left(&existing);
         self.m.set_hidden(&existing);
     }
@@ -1930,6 +1930,8 @@ impl<C: Core> Elab<C> {
                 return err("Invalid modifier: Inductive declarations cannot be marked as `partial`");
             }
         }
+        // `elabInductives` makes the views in a `runTermElabM` of their own.
+        self.elab_section_vars_ahead(command_view)?;
         let users = names.clone();
         if coinductive {
             let mut hidden = users.clone();
@@ -1998,7 +2000,7 @@ impl<C: Core> Elab<C> {
             if !coinductive && let Some(mono) = ds.iter().find_map(|d| (d.arg(7).nargs() > 0).then(|| d.arg(7).arg(0))) {
                 return self.with_ref(&mono, |_| err("`monotonicity_by` is only allowed on `coinductive` predicates, or on `inductive` predicates in a `mutual` block together with a `coinductive` predicate"));
             }
-            self.elab_inductives(&views, &vars, unsafe_ && !coinductive)
+            self.elab_inductives(&views, &vars, unsafe_ && !coinductive, command_view)
         })();
         r.and_then(|block| self.declare_inductive_block(cmds, &ds, users, names, attrs, block, &views[0].d, private, coinductive, command_view, inherit_meta, command_lctx, before_aux))
     }
@@ -2236,7 +2238,10 @@ impl<C: Core> Elab<C> {
     /// the extended environment, then runs the after-compilation attributes.
     fn postprocess_inductives(&mut self, cmds: &[Syntax], names: Vec<Name>, attrs: Vec<Vec<Syntax>>) -> R<()> {
         let result = (|| {
-            self.derive_block(cmds, &names)?;
+            // Lean's `elabInductiveViewsFinalize` runs `applyDerivingHandlers` at command scope (on the module's
+            // `_private.M.0` declaration name generator), before entering `Term.withDeclName view0.declName` for
+            // docstrings and `.afterCompilation` attributes.
+            self.with_command_aux_names(|me| me.derive_block(cmds, &names))?;
             let mut docs = Vec::new();
             let mut binders = Vec::new();
             for (cmd, &name) in cmds.iter().zip(&names) {
@@ -2293,28 +2298,35 @@ impl<C: Core> Elab<C> {
     }
 
     fn finish_inductive(&mut self, docs: &[Syntax], attrs: &[(Name, Vec<Syntax>)], binders: &[InductiveBinder]) -> R<()> {
-        if !docs.is_empty() {
-            let block = Syntax::node(self.k.null, vec![Syntax::ident(attrs[0].0), Syntax::node(self.k.null, docs.to_vec())]);
-            self.lean_builtin_command("Leap.inductiveDocs", "inductive documentation", false, &block.to_stx())?;
-        }
-        for (n, a) in attrs {
-            self.decl_attrs = true;
-            let applied = self.apply_decl_attrs_at(*n, a, true);
-            self.decl_attrs = false;
-            applied?;
-        }
-        self.with_save_info_context(|me| {
-            let mut constructors = Vec::new();
-            for binder in binders {
-                if me.info.enabled {
-                    me.add_decl_binder_info(&binder.id, binder.name, false)?;
-                }
-                if binder.constructor {
-                    constructors.push(binder.name);
-                }
+        let run = |me: &mut Self| {
+            if !docs.is_empty() {
+                let block = Syntax::node(me.k.null, vec![Syntax::ident(attrs[0].0), Syntax::node(me.k.null, docs.to_vec())]);
+                me.lean_builtin_command("Leap.inductiveDocs", "inductive documentation", false, &block.to_stx())?;
             }
-            me.enable_inductive_realizations(constructors.into_iter())
-        })
+            for (n, a) in attrs {
+                me.decl_attrs = true;
+                let applied = me.apply_decl_attrs_at(*n, a, true);
+                me.decl_attrs = false;
+                applied?;
+            }
+            me.with_save_info_context(|me| {
+                let mut constructors = Vec::new();
+                for binder in binders {
+                    if me.info.enabled {
+                        me.add_decl_binder_info(&binder.id, binder.name, false)?;
+                    }
+                    if binder.constructor {
+                        constructors.push(binder.name);
+                    }
+                }
+                me.enable_inductive_realizations(constructors.into_iter())
+            })
+        };
+        if let Some(&(first, _)) = attrs.first() {
+            self.with_aux_name_base(first, run)
+        } else {
+            run(self)
+        }
     }
 
     fn enable_inductive_realizations(&mut self, names: impl Iterator<Item = Name>) -> R<()> {
@@ -2407,10 +2419,7 @@ impl<C: Core> Elab<C> {
         } else {
             exported
         };
-        self.install_const(c, exported)?;
-        self.register_name_prefixes(n)?;
-        let added = self.m.env_get(n).cloned().expect("a constant add_const added");
-        self.effects.consts.push(added);
+        self.publish_decl(c, exported, None, None)?;
         self.tag_construction(n, tags);
         Ok(())
     }
@@ -2668,6 +2677,11 @@ impl<C: Core> Elab<C> {
                 let name = me.m.st().names.str_scoped(proj, if default.inherited { "_inherited_default" } else { "_default" });
                 use super::lean_meta::traces::Part;
                 me.structure_trace(&[Part::Text("default value after abstraction:"), Part::Indent(value)])?;
+                if me.m.st_ref().has_fvar(value) {
+                    let open = me.msg(crate::md!["Internal error: Default value contains fvars", crate::meta::msg_data::MsgData::indent_expr(value)]);
+                    let reference = me.get_ref().clone();
+                    me.log_at(&reference, super::log::Severity::Error, open)?;
+                }
                 let ty = me.m.infer(value)?;
                 let ty = me.m.instantiate_mvars(ty);
                 let unsafe_ = me.mentions_unsafe(ty) || me.mentions_unsafe(value);
@@ -2911,6 +2925,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn install_const_with_limit(
         &mut self, c: crate::env::Const, exported: crate::modules::Exported, limits: crate::kernel::worker::CheckLimit,
     ) -> R<()> {
+        self.ensure_free(c.name)?;
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
         // A deferred kernel check belongs to this declaration's scope, even after a
@@ -2921,10 +2936,17 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
+    /// The kernel's error when the environment has a constant `n` already.
+    fn ensure_free(&self, n: Name) -> R<()> {
+        if !self.m.sees_name_in_view(n) { return Ok(()); }
+        err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(n)))
+    }
+
     pub(super) fn install_const_held_with_limit(
         &mut self, c: crate::env::Const, exported: crate::modules::Exported,
         limits: crate::kernel::worker::CheckLimit, replacement: crate::env::Const,
     ) -> R<()> {
+        self.ensure_free(c.name)?;
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
         let name = c.name;
@@ -2945,9 +2967,17 @@ impl<C: Core> Elab<C> {
         &mut self, c: crate::env::Const, exported: crate::modules::Exported,
         replacement: Option<crate::env::Const>, limit: Option<crate::kernel::worker::CheckLimit>,
     ) -> R<()> {
+        let (c, refusal) = self.prepare_publication(c, replacement)?;
+        self.publish_prepared(c, exported, refusal, limit)
+    }
+
+    /// [`Self::publish_decl`] of a declaration that `prepare_publication` prepared.
+    pub(super) fn publish_prepared(
+        &mut self, c: crate::env::Const, exported: crate::modules::Exported,
+        refusal: Option<LocalRefusal>, limit: Option<crate::kernel::worker::CheckLimit>,
+    ) -> R<()> {
         let name = c.name;
         let branch = self.branch_decls.remove(&name);
-        let (c, refusal) = self.prepare_publication(c, replacement)?;
         if self.branch_realized.contains(&name) {
             self.publish_realized_const(c, exported)?;
             self.apply_aux_limit(name, limit);
@@ -2981,9 +3011,10 @@ impl<C: Core> Elab<C> {
             } else { None };
             return Ok((c, Some(Refusal::Checked { axiom, preliminary })));
         }
-        if let Some((message, preliminary)) = self.native_decl_term_refusal(&c)? {
+        if let Some(open) = self.decl_open_term(&c) {
+            let preliminary = self.preliminary_decl_info(&c)?;
             let (c, fallback, replacement) = self.provisional_malformed_const(&c);
-            return Ok((c, Some(Refusal::Malformed { message, preliminary, fallback, replacement })));
+            return Ok((c, Some(Refusal::Malformed { open, preliminary, fallback, replacement })));
         }
         Ok((c, None))
     }
@@ -3003,7 +3034,8 @@ impl<C: Core> Elab<C> {
                 }
                 Ok(Some(axiom))
             }
-            Refusal::Malformed { message, preliminary, fallback, replacement } => {
+            Refusal::Malformed { open, preliminary, fallback, replacement } => {
+                let message = self.open_term_refusal(name, open, &preliminary)?;
                 self.retain_preliminary_decl(name, preliminary, exported)?;
                 if !self.in_example {
                     self.m.kernel_refuse(name, message, fallback, replacement);
@@ -4186,6 +4218,54 @@ mod tests {
             assert!(e.command.scopes.is_empty());
             assert_eq!(e.command.scope.ns, Name::ANON);
         }
+    }
+
+    #[test]
+    fn new_file_and_command_snapshot_scope_aux_decl_names_under_module_private_prefix() {
+        let mut e = Elab::new(Meta::new(Store::empty(), Env::new(Vec::new()), Default::default()));
+        let mod_a = e.m.n("Pkg.ModA");
+        e.new_file(mod_a, true);
+        e.set_exporting(true);
+
+        // In a `module` file's exporting section, command-scope auxiliary declarations must still be
+        // scoped under `_private.<Module>.0` rather than emitted as unscoped top-level `_proof_N`.
+        let n1 = e.mk_aux_decl_name("_proof");
+        assert_eq!(e.m.st_ref().names.display(n1), "_private.Pkg.ModA.0._proof_1");
+        e.aux_name_idx += 1;
+
+        // Entering a declaration's own aux base and returning preserves the command-level prefix and index.
+        let decl = e.m.n("Pkg.ModA.Value");
+        let inner = e.with_aux_name_base(decl, |me| {
+            let d = me.mk_aux_decl_name("_proof");
+            let from_cmd = me.with_command_aux_names(|me| {
+                let c = me.mk_aux_decl_name("_proof");
+                me.aux_name_idx += 1;
+                c
+            });
+            (d, from_cmd)
+        });
+        assert_eq!(e.m.st_ref().names.display(inner.0), "Pkg.ModA.Value._proof_1");
+        assert_eq!(e.m.st_ref().names.display(inner.1), "_private.Pkg.ModA.0._proof_2");
+
+        // Command snapshot save/restore keeps the live command-level prefix and index, and a private declaration
+        // whose own name ends in `.0` is not mistaken for the command prefix.
+        assert!(e.is_at_command_aux_names());
+        let foo = e.m.n("foo");
+        let foo_zero = e.m.st().names.num(foo, 0);
+        let priv_zero = e.mk_private_name(foo_zero);
+        e.with_aux_name_base(priv_zero, |me| assert!(!me.is_at_command_aux_names()));
+        let snap = e.save_command_snapshot();
+        e.aux_name_idx += 5;
+        e.restore_command_snapshot(&snap);
+        let n3 = e.mk_aux_decl_name("_proof");
+        assert_eq!(e.m.st_ref().names.display(n3), "_private.Pkg.ModA.0._proof_3");
+
+        // A second module gets its own `_private.<Module>.0` prefix, avoiding cross-module collisions.
+        let mod_b = e.m.n("Pkg.ModB");
+        e.new_file(mod_b, true);
+        e.set_exporting(true);
+        let nb = e.mk_aux_decl_name("_proof");
+        assert_eq!(e.m.st_ref().names.display(nb), "_private.Pkg.ModB.0._proof_1");
     }
 }
 

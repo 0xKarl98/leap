@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 mod kit;
 #[cfg(target_os = "linux")]
-mod llvm;
+pub(super) mod llvm;
 
 use super::{BuildCfg, Plan, Workspace, fail, load_manifest, lock_file, linked_modules, log_warn};
 use crate::artifact::{Hash, hex};
@@ -439,7 +439,46 @@ fn is_executable_file(path: &Path) -> bool {
 struct ObjectMeta {
     inputs_hash: Hash,
     o_stamp: FileStamp,
+    #[serde(default)]
+    cgu_stamps: Vec<FileStamp>,
     refused: Option<String>,
+    ll_hash: Option<Hash>,
+}
+
+#[cfg(target_os = "linux")]
+fn module_cgu_o_path(o_path: &Path, idx: usize) -> PathBuf {
+    let fname = o_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module.llvm.o");
+    let stem = fname.strip_suffix(".llvm.o").unwrap_or(fname);
+    o_path.with_file_name(format!("{stem}.cgu{idx}.llvm.o"))
+}
+
+#[cfg(target_os = "linux")]
+fn meta_objects_match(o_path: &Path, meta: &ObjectMeta) -> bool {
+    if meta.cgu_stamps.is_empty() {
+        file_stamp(o_path) == Some(meta.o_stamp)
+    } else {
+        meta.cgu_stamps
+            .iter()
+            .enumerate()
+            .all(|(k, &st)| file_stamp(&module_cgu_o_path(o_path, k)) == Some(st))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_stale_module_objects(o_path: &Path, prev_cgu_count: usize, new_cgu_count: usize) {
+    if new_cgu_count == 0 {
+        for k in 0..prev_cgu_count {
+            let _ = std::fs::remove_file(module_cgu_o_path(o_path, k));
+        }
+    } else {
+        let _ = std::fs::remove_file(o_path);
+        for k in new_cgu_count..prev_cgu_count {
+            let _ = std::fs::remove_file(module_cgu_o_path(o_path, k));
+        }
+    }
 }
 
 enum ProgramReady {
@@ -482,6 +521,7 @@ struct ExeStamp {
     inputs_hash: Hash,
     program_stamp: FileStamp,
     published_stamp: Option<FileStamp>,
+    link_hash: Option<Hash>,
 }
 
 fn split_flags(s: &str) -> impl Iterator<Item = &str> {
@@ -592,71 +632,7 @@ fn module_rel_path_with_ext(name: &str, ext: &str) -> PathBuf {
     path
 }
 
-#[cfg(target_os = "linux")]
-fn is_standard_leanc_arg(arg: &str) -> bool {
-    matches!(arg, "-O3" | "-DNDEBUG" | "-fPIC" | "-fPIE")
-}
-
-/// Whether an executable root on Linux can be built via the direct `Lean.IR -> LLVM IR -> .o`
-/// path directly from checked `.oleap` artifacts, without emitting C during elaboration.
-///
-/// Only release-mode modules compiled with `-DNDEBUG` and standard flags (`-O3`, `-DNDEBUG`,
-/// `-fPIC`, `-fPIE`) use this path; modules with `-O1`/`-O2`/`-O0`/`-g`, without `-DNDEBUG`
-/// (where stock keeps `lean.h` assertions), or with custom C flags stay on the C route.
-#[cfg(target_os = "linux")]
-fn root_can_use_direct_llvm(plan: &Plan, exes: &[&Exe], root: &str, needed: &rustc_hash::FxHashSet<&str>) -> bool {
-    if std::env::var_os("LEAN_CC").is_some() {
-        return false;
-    }
-    let mut found_exe = false;
-    let mod_specs: FxHashMap<&str, Option<&NativeCompileSpec>> = plan
-        .modules
-        .iter()
-        .map(|m| (m.name.as_str(), m.native.as_ref()))
-        .collect();
-    for exe in exes {
-        if exe.root != root {
-            continue;
-        }
-        found_exe = true;
-        let Some(link) = exe.link.as_ref() else { return false };
-        if link.support_interpreter || link.shared_lean || link.has_extern_libs {
-            return false;
-        }
-        for &name in needed {
-            let spec = if name == root {
-                &link.root_native
-            } else {
-                let Some(Some(s)) = mod_specs.get(name) else {
-                    return false;
-                };
-                *s
-            };
-            let mut has_ndebug = false;
-            let all_standard = spec
-                .weak_leanc_args
-                .iter()
-                .chain(&spec.leanc_args)
-                .all(|a| {
-                    if a == "-DNDEBUG" {
-                        has_ndebug = true;
-                    }
-                    is_standard_leanc_arg(a)
-                });
-            if spec.backend_llvm
-                || spec.custom_native_facet.is_some()
-                || spec.has_link_inputs
-                || spec.pkg_bootstrap
-                || !all_standard
-                || !has_ndebug
-            {
-                return false;
-            }
-        }
-    }
-    found_exe
-}
-
+/// On Linux, all Lean modules for native executables compile via the direct
 /// Hash the transitive world state visible to `module_name` from `direct`. Every direct import
 /// must either already appear in `mod_world_hash` (in topological order) or belong to the base
 /// toolchain set (`base_modules`, covered by `base_key`); an unknown or out-of-order import fails
@@ -689,11 +665,6 @@ fn compute_import_world_hash(
         }
     }
     Ok(ih.finalize().into())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn root_can_use_direct_llvm(_plan: &Plan, _exes: &[&Exe], _root: &str, _needed: &rustc_hash::FxHashSet<&str>) -> bool {
-    false
 }
 
 fn toolchain_cc(kit: &Path) -> (PathBuf, bool) {
@@ -916,7 +887,9 @@ impl Programs {
                 this.refused.insert(root, "no current native build plan".into());
                 continue;
             }
-            let is_llvm = root_can_use_direct_llvm(plan, exes, &root, &needed);
+            // On Linux, all executables compile Lean modules via the direct LLVM route without
+            // emitting C during elaboration.
+            let is_llvm = cfg!(target_os = "linux");
             if !is_llvm && !cached_deps.is_empty() {
                 let mut missing: Vec<&str> = Vec::new();
                 let mut postponed: Option<&str> = None;
@@ -1428,7 +1401,9 @@ impl Programs {
                             && let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
                                 inputs_hash: *o_inputs_hash,
                                 o_stamp,
+                                cgu_stamps: Vec::new(),
                                 refused: refused.clone(),
+                                ll_hash: None,
                             })
                         {
                             let _ = super::write_atomic(meta_path, &meta_bytes);
@@ -1487,6 +1462,7 @@ impl Programs {
             &program,
             &stamp_path,
             inputs_hash,
+            None,
             core_mask,
             needed,
             &object_paths,
@@ -1510,6 +1486,7 @@ impl Programs {
         program: &Path,
         stamp_path: &Path,
         inputs_hash: Hash,
+        link_hash: Option<Hash>,
         core_mask: u8,
         needed: &[String],
         object_paths: &[&Path],
@@ -1572,6 +1549,7 @@ impl Programs {
                 inputs_hash,
                 program_stamp,
                 published_stamp: None,
+                link_hash,
             })
         {
             let _ = super::write_atomic(stamp_path, &bytes);
@@ -1579,7 +1557,10 @@ impl Programs {
     }
 
     /// Direct `Lean.IR -> LLVM IR -> .o` compile + link + stamp path on Linux, reading checked
-    /// `.oleap` artifacts directly without emitting C during elaboration or invoking `clang -c`.
+    /// `.oleap` artifacts directly without emitting C during elaboration or invoking `clang -c`
+    /// on Lean modules. When the executable depends on external native targets (`extern_lib`,
+    /// `moreLinkObjs`, `moreLinkLibs`, `pkg_bootstrap`), Lake handles those targets and links the
+    /// prebuilt direct-LLVM `.o` files via `LakeOptions.executable`.
     #[cfg(target_os = "linux")]
     fn try_direct_llvm_program(
         &self,
@@ -1592,6 +1573,60 @@ impl Programs {
         check: bool,
     ) -> Result<ProgramReady, String> {
         let link: &ExeLinkSpec = exe.link.as_ref().ok_or("no native link plan")?;
+        if link.support_interpreter {
+            return Err("the target requests interpreter support".into());
+        }
+        if link.shared_lean {
+            return Err("the target requires shared Lean libraries".into());
+        }
+        let mut needs_lake = link.has_extern_libs;
+        let mut mod_flags: Vec<lean_native::exe_build::ExeCompileFlags> = Vec::with_capacity(needed.len());
+        for name in needed {
+            let spec = if name == &exe.root {
+                &link.root_native
+            } else {
+                self.native_specs
+                    .get(name)
+                    .and_then(|s| s.as_ref())
+                    .ok_or_else(|| format!("cannot resolve the native target for {name}"))?
+            };
+            if spec.backend_llvm {
+                return Err(format!("{name} uses the LLVM backend"));
+            }
+            if let Some(facet) = &spec.custom_native_facet {
+                return Err(format!("{name} uses the custom native facet {facet}"));
+            }
+            if spec.has_link_inputs || spec.pkg_bootstrap {
+                needs_lake = true;
+            }
+            mod_flags.push(lean_native::exe_build::ExeCompileFlags::from_leanc_args(
+                spec.weak_leanc_args
+                    .iter()
+                    .chain(&spec.leanc_args)
+                    .map(String::as_str),
+            ));
+        }
+        if !check {
+            let mut unapplied: Vec<&str> = Vec::new();
+            for flags in &mod_flags {
+                for flag in &flags.unapplied_flags {
+                    if !unapplied.contains(&flag.as_str()) {
+                        unapplied.push(flag.as_str());
+                    }
+                }
+            }
+            if !unapplied.is_empty() {
+                log_warn(
+                    cfg,
+                    &format!(
+                        "warning: {}: ignoring unapplied C compiler flag(s) for Lean modules: {}",
+                        exe.root,
+                        unapplied.join(" ")
+                    ),
+                );
+            }
+        }
+
         let mut user_link_args = Vec::with_capacity(
             link.exe_only_link_args.len() + link.weak_link_args.len() + link.link_args.len(),
         );
@@ -1599,7 +1634,11 @@ impl Programs {
         user_link_args.extend(link.weak_link_args.iter().cloned());
         user_link_args.extend(link.link_args.iter().cloned());
 
-        let raw_objects = check_link_args(&user_link_args, Some(&ws.dir))?;
+        let raw_objects = if needs_lake {
+            Vec::new()
+        } else {
+            check_link_args(&user_link_args, Some(&ws.dir))?
+        };
 
         let set_dir = ws.set();
         let manifest = crate::build::deps::SetManifest::load(&set_dir);
@@ -1626,7 +1665,7 @@ impl Programs {
         let core_mask = self.core_masks.get(&exe.root).copied().unwrap_or(0);
 
         let mut h = blake3::Hasher::new();
-        h.update(b"direct-llvm-v1\0");
+        h.update(b"direct-llvm-v2\0");
         h.update(env!("LEAP_BUILD_ID").as_bytes()).update(b"\0");
         h.update(&compiler_id);
         h.update(&self.base_key);
@@ -1646,15 +1685,18 @@ impl Programs {
             h.update(raw.as_os_str().as_encoded_bytes()).update(b"\0");
             h.update(blake3::hash(&bytes).as_bytes());
         }
+        let link_base_hash: Hash = h.clone().finalize().into();
         h.update(&(mod_artifacts.len() as u64).to_le_bytes());
-        for (name, art_hash, _) in &mod_artifacts {
+        for ((name, art_hash, _), flags) in mod_artifacts.iter().zip(&mod_flags) {
             h.update(&(name.len() as u64).to_le_bytes()).update(name.as_bytes());
             h.update(&[u8::from(checked.contains(*name))]);
             h.update(art_hash);
+            flags.hash_into(&mut h);
         }
         let inputs_hash: Hash = h.finalize().into();
 
-        if let Ok(bytes) = std::fs::read(&stamp_path)
+        if !needs_lake
+            && let Ok(bytes) = std::fs::read(&stamp_path)
             && let Ok(stamp) = serde_json::from_slice::<ExeStamp>(&bytes)
             && stamp.inputs_hash == inputs_hash
             && file_stamp(&program) == Some(stamp.program_stamp)
@@ -1671,7 +1713,7 @@ impl Programs {
             });
         }
 
-        if check {
+        if check && (!needs_lake || !program.is_file() || !file.is_file()) {
             return Err("native inputs changed".into());
         }
 
@@ -1691,16 +1733,20 @@ impl Programs {
             name: &'a str,
             is_checked: bool,
             art_hash: Hash,
+            content_hash: Option<Hash>,
             art_path: PathBuf,
             o_path: PathBuf,
             meta_path: PathBuf,
             world_path: PathBuf,
+            flags: lean_native::exe_build::ExeCompileFlags,
             o_inputs_hash: Hash,
+            cgu_count: usize,
             cached_refused: Option<Option<String>>,
+            prev_meta: Option<ObjectMeta>,
         }
 
         let mut tasks: Vec<LlvmTask<'_>> = Vec::with_capacity(mod_artifacts.len());
-        for (name, art_hash, art_path) in mod_artifacts {
+        for ((name, art_hash, art_path), flags) in mod_artifacts.into_iter().zip(mod_flags) {
             let o_path = module_llvm_o_path(&ir_dir, &obj_dir, &exe.root, name);
             let meta_path = o_path.with_extension("o.meta");
             let world_path = o_path.with_extension("o.world");
@@ -1708,24 +1754,23 @@ impl Programs {
                 name,
                 is_checked: checked.contains(name),
                 art_hash,
+                content_hash: None,
                 art_path,
                 o_path,
                 meta_path,
                 world_path,
+                flags,
                 o_inputs_hash: [0; 32],
+                cgu_count: 0,
                 cached_refused: None,
+                prev_meta: None,
             });
         }
 
-        // Load or extract each module's `ModuleWorldDelta` in parallel so we can fold transitive
-        // import world hashes into each object's cache key (`o_inputs_hash`).
-        type LoadedDelta = (
-            lean_native::exe_meta::ModuleWorldDelta,
-            Vec<crate::artifact::DirectImport>,
-            Hash,
-        );
+        // Phase 1: probe cached `.o.world` headers (or tiny `.oleap` headers) in parallel without
+        // deserializing `ModuleWorldDelta` payloads unless `ExeWorld` is actually needed.
         let next_delta = AtomicUsize::new(0);
-        let mut loaded_deltas: Vec<Option<Result<LoadedDelta, String>>> =
+        let mut probed: Vec<Option<Result<llvm::ProbedModule, String>>> =
             (0..tasks.len()).map(|_| None).collect();
         std::thread::scope(|s| {
             let worker_count = jobs.min(tasks.len()).max(1);
@@ -1739,10 +1784,10 @@ impl Programs {
                             break;
                         }
                         let t = &tasks[idx];
-                        let res = llvm::load_or_extract_module_delta(
+                        let res = llvm::probe_module_delta_and_imports(
                             &t.art_path,
                             &t.art_hash,
-                            t.name,
+                            &compiler_id,
                             &t.world_path,
                         );
                         local.push((idx, res));
@@ -1751,8 +1796,8 @@ impl Programs {
                 }));
             }
             for h in handles {
-                for (idx, res) in h.join().expect("world delta worker panicked") {
-                    loaded_deltas[idx] = Some(res);
+                for (idx, res) in h.join().expect("world delta probe worker panicked") {
+                    probed[idx] = Some(res);
                 }
             }
         });
@@ -1764,60 +1809,304 @@ impl Programs {
             .map(|(n, _)| n.as_str())
             .collect();
 
-        // Topological order: dependencies (`needed[1..]`) before root (`needed[0]`).
+        // Phase 2: wave-parallel topological finalization (dependencies `needed[1..]` before root
+        // `needed[0]`). Assigns each task a dense module ID (`0..tasks.len()`) so transitive import
+        // closures are compact `ModSet` bitsets, groups modules into topological waves so cold
+        // `.o.world` misses finalize in parallel across `jobs` threads, and lazily loads
+        // `FlatBaseWorld` only on a `.o.world` miss or dirty `.o`.
         let mut topo_indices: Vec<usize> = (1..tasks.len()).collect();
         if !tasks.is_empty() {
             topo_indices.push(0);
         }
-        let mut deltas: Vec<Option<lean_native::exe_meta::ModuleWorldDelta>> =
+        let mut task_idx_by_name: FxHashMap<&str, usize> = FxHashMap::default();
+        task_idx_by_name.reserve(tasks.len());
+        let mut task_exe_names: Vec<lean_native::exe_meta::ExeName> =
+            Vec::with_capacity(tasks.len());
+        for (i, t) in tasks.iter().enumerate() {
+            task_idx_by_name.insert(t.name, i);
+            task_exe_names.push(llvm::parse_module_name(t.name));
+        }
+
+        let mut cached_headers: Vec<Option<(llvm::CachedModuleHeader, u64)>> =
             (0..tasks.len()).map(|_| None).collect();
         let mut direct_imports: Vec<Vec<crate::artifact::DirectImport>> =
             (0..tasks.len()).map(|_| Vec::new()).collect();
-        let mut mod_world_hash: FxHashMap<&str, Hash> = FxHashMap::default();
-        let mut dirty_indices: Vec<usize> = Vec::new();
+        let mut import_closures: Vec<lean_native::exe_meta::ModSet> =
+            vec![lean_native::exe_meta::ModSet::default(); tasks.len()];
+        let mut levels: Vec<usize> = vec![0; tasks.len()];
+        let mut max_level = 0usize;
 
         for &idx in &topo_indices {
-            let (delta, direct, delta_hash) = loaded_deltas[idx]
+            let p = probed[idx]
                 .take()
-                .expect("delta computed")
+                .expect("probed")
                 .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
-            let import_world_hash = compute_import_world_hash(
-                &self.base_key,
-                tasks[idx].name,
-                &direct,
-                &mod_world_hash,
-                &base_modules,
-            )
-            .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+            tasks[idx].content_hash = p.content_hash;
+            let mut closure = lean_native::exe_meta::ModSet::default();
+            let mut lvl = 0usize;
+            for imp in &p.direct {
+                if let Some(&dep) = task_idx_by_name.get(imp.module.as_str()) {
+                    closure.insert(dep as u32);
+                    closure.union_with(&import_closures[dep]);
+                    lvl = lvl.max(levels[dep] + 1);
+                }
+            }
+            cached_headers[idx] = p.cached.map(|h| (h, p.delta_offset));
+            direct_imports[idx] = p.direct;
+            import_closures[idx] = closure;
+            levels[idx] = lvl;
+            max_level = max_level.max(lvl);
+        }
 
-            let mut mh = blake3::Hasher::new();
-            mh.update(&delta_hash);
-            mh.update(&import_world_hash);
-            mod_world_hash.insert(tasks[idx].name, mh.finalize().into());
+        let mut waves: Vec<Vec<usize>> = vec![Vec::new(); max_level + 1];
+        for &idx in &topo_indices {
+            waves[levels[idx]].push(idx);
+        }
 
-            let t = &mut tasks[idx];
-            let mut oh = blake3::Hasher::new();
-            oh.update(b"direct-llvm-obj-v1\0");
-            oh.update(env!("LEAP_BUILD_ID").as_bytes()).update(b"\0");
-            oh.update(&compiler_id);
-            oh.update(&self.base_key);
-            oh.update(self.abi_sha256.as_bytes()).update(b"\0");
-            oh.update(&t.art_hash);
-            oh.update(&import_world_hash);
-            t.o_inputs_hash = oh.finalize().into();
+        let mut deltas: Vec<Option<lean_native::exe_meta::ModuleWorldDelta>> =
+            (0..tasks.len()).map(|_| None).collect();
+        let mut cached_world_info: Vec<Option<(u64, Hash)>> = vec![None; tasks.len()];
+        let mut mod_world_hash: FxHashMap<&str, Hash> = FxHashMap::default();
+        let mut dirty_indices: Vec<usize> = Vec::new();
+        let mut lazy_world: Option<lean_native::exe_meta::ExeWorld> = None;
+        let mut applied_to_world: Vec<bool> = vec![false; tasks.len()];
 
-            if let Ok(bytes) = std::fs::read(&t.meta_path)
-                && let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&bytes)
-                && meta.inputs_hash == t.o_inputs_hash
-                && file_stamp(&t.o_path) == Some(meta.o_stamp)
-            {
-                t.cached_refused = Some(meta.refused);
-            } else {
-                dirty_indices.push(idx);
+        let ensure_world = |lazy_world: &mut Option<lean_native::exe_meta::ExeWorld>,
+                            deltas: &mut [Option<lean_native::exe_meta::ModuleWorldDelta>],
+                            applied_to_world: &mut [bool],
+                            cached_world_info: &[Option<(u64, Hash)>],
+                            tasks: &[LlvmTask<'_>]| {
+            let to_load: Vec<usize> = topo_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    !applied_to_world[idx]
+                        && deltas[idx].is_none()
+                        && cached_world_info[idx].is_some()
+                })
+                .collect();
+            if !to_load.is_empty() {
+                let next = AtomicUsize::new(0);
+                let worker_count = jobs.min(to_load.len()).max(1);
+                let results = std::sync::Mutex::new(Vec::with_capacity(to_load.len()));
+                leap_sys::process::scope(|s| {
+                    for _ in 0..worker_count {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let p = next.fetch_add(1, Ordering::Relaxed);
+                                if p >= to_load.len() {
+                                    break;
+                                }
+                                let idx = to_load[p];
+                                let (off, dh) = cached_world_info[idx].expect("cached");
+                                let d = llvm::load_cached_module_delta(
+                                    &tasks[idx].world_path,
+                                    off,
+                                    &dh,
+                                );
+                                local.push((idx, d));
+                            }
+                            results
+                                .lock()
+                                .expect("delta load results lock")
+                                .extend(local);
+                        });
+                    }
+                });
+                for (idx, d) in results.into_inner().expect("delta load results") {
+                    deltas[idx] = d;
+                }
+            }
+            let world = lazy_world.get_or_insert_with(|| {
+                let mut w = llvm::load_base_world(&ws.base, &self.base_key, jobs)
+                    .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+                // Pre-intern every workspace task in `0..tasks.len()` order so `idx as u32`
+                // matches `world.module_id(&task_exe_names[idx])` identically.
+                for (i, name) in task_exe_names.iter().enumerate() {
+                    let id = w.intern_module(name);
+                    debug_assert_eq!(id, i as u32);
+                }
+                w
+            });
+            for &prev_idx in &topo_indices {
+                if !applied_to_world[prev_idx] {
+                    if let Some(prev_delta) = deltas[prev_idx].take() {
+                        world.apply_delta(&prev_delta, false);
+                        applied_to_world[prev_idx] = true;
+                    } else if cached_world_info[prev_idx].is_some() {
+                        let t = &tasks[prev_idx];
+                        let d = llvm::extract_delta_for_world(
+                            &t.art_path,
+                            &t.art_hash,
+                            t.name,
+                            world,
+                            &import_closures[prev_idx],
+                        )
+                        .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+                        world.apply_delta(&d, false);
+                        applied_to_world[prev_idx] = true;
+                    }
+                }
+            }
+        };
+
+        for wave in &waves {
+            if wave.is_empty() {
+                continue;
+            }
+            let mut wave_iwh: Vec<Hash> = Vec::with_capacity(wave.len());
+            let mut miss_positions: Vec<usize> = Vec::new();
+            enum WaveDelta {
+                Cached {
+                    delta_offset: u64,
+                    delta_hash: Hash,
+                    content_hash: Hash,
+                },
+                Fresh {
+                    delta: lean_native::exe_meta::ModuleWorldDelta,
+                    delta_hash: Hash,
+                    content_hash: Hash,
+                },
+            }
+            let mut wave_results: Vec<Option<WaveDelta>> =
+                (0..wave.len()).map(|_| None).collect();
+
+            for (pos, &idx) in wave.iter().enumerate() {
+                let iwh = compute_import_world_hash(
+                    &self.base_key,
+                    tasks[idx].name,
+                    &direct_imports[idx],
+                    &mod_world_hash,
+                    &base_modules,
+                )
+                .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+                wave_iwh.push(iwh);
+                if let Some((cached, delta_offset)) = cached_headers[idx].take()
+                    && cached.import_world_hash == iwh
+                {
+                    wave_results[pos] = Some(WaveDelta::Cached {
+                        delta_offset,
+                        delta_hash: cached.delta_hash,
+                        content_hash: cached.content_hash,
+                    });
+                } else {
+                    miss_positions.push(pos);
+                }
             }
 
-            deltas[idx] = Some(delta);
-            direct_imports[idx] = direct;
+            if !miss_positions.is_empty() {
+                ensure_world(
+                    &mut lazy_world,
+                    &mut deltas,
+                    &mut applied_to_world,
+                    &cached_world_info,
+                    &tasks,
+                );
+                let world_ref = lazy_world.as_ref().expect("world initialized");
+                let next_miss = AtomicUsize::new(0);
+                let w_workers = jobs.min(miss_positions.len()).max(1);
+                let tasks_ref = &tasks;
+                let closures_ref = &import_closures;
+                let iwh_ref = &wave_iwh;
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(w_workers);
+                    for _ in 0..w_workers {
+                        handles.push(s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let mp = next_miss.fetch_add(1, Ordering::Relaxed);
+                                if mp >= miss_positions.len() {
+                                    break;
+                                }
+                                let pos = miss_positions[mp];
+                                let idx = wave[pos];
+                                let t = &tasks_ref[idx];
+                                let res = llvm::finalize_and_cache_module_delta(
+                                    &t.art_path,
+                                    &t.art_hash,
+                                    t.content_hash,
+                                    t.name,
+                                    &compiler_id,
+                                    iwh_ref[pos],
+                                    world_ref,
+                                    &closures_ref[idx],
+                                    &t.world_path,
+                                );
+                                local.push((pos, res));
+                            }
+                            local
+                        }));
+                    }
+                    for h in handles {
+                        for (pos, res) in h.join().expect("delta finalize worker panicked") {
+                            let (delta, delta_hash, content_hash) = res
+                                .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+                            wave_results[pos] = Some(WaveDelta::Fresh {
+                                delta,
+                                delta_hash,
+                                content_hash,
+                            });
+                        }
+                    }
+                });
+            }
+
+            for (pos, &idx) in wave.iter().enumerate() {
+                let (delta_hash, content_hash) = match wave_results[pos].take().expect("wave delta") {
+                    WaveDelta::Cached {
+                        delta_offset,
+                        delta_hash,
+                        content_hash,
+                    } => {
+                        cached_world_info[idx] = Some((delta_offset, delta_hash));
+                        (delta_hash, content_hash)
+                    }
+                    WaveDelta::Fresh {
+                        delta,
+                        delta_hash,
+                        content_hash,
+                    } => {
+                        deltas[idx] = Some(delta);
+                        (delta_hash, content_hash)
+                    }
+                };
+                let import_world_hash = wave_iwh[pos];
+
+                let mut mh = blake3::Hasher::new();
+                mh.update(&delta_hash);
+                mh.update(&import_world_hash);
+                mod_world_hash.insert(tasks[idx].name, mh.finalize().into());
+
+                let t = &mut tasks[idx];
+                t.content_hash = Some(content_hash);
+                let mut oh = blake3::Hasher::new();
+                oh.update(b"direct-llvm-obj-v3\0");
+                oh.update(env!("LEAP_BUILD_ID").as_bytes()).update(b"\0");
+                oh.update(&compiler_id);
+                oh.update(&self.base_key);
+                oh.update(self.abi_sha256.as_bytes()).update(b"\0");
+                oh.update(&content_hash);
+                oh.update(&import_world_hash);
+                oh.update(&[u8::from(needs_lake)]);
+                t.flags.hash_into(&mut oh);
+                t.o_inputs_hash = oh.finalize().into();
+
+                if let Ok(bytes) = std::fs::read(&t.meta_path)
+                    && let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&bytes)
+                    && meta_objects_match(&t.o_path, &meta)
+                {
+                    if meta.inputs_hash == t.o_inputs_hash {
+                        t.cgu_count = meta.cgu_stamps.len();
+                        t.cached_refused = Some(meta.refused);
+                    } else {
+                        t.prev_meta = Some(meta);
+                        dirty_indices.push(idx);
+                    }
+                } else {
+                    dirty_indices.push(idx);
+                }
+            }
         }
 
         for t in &tasks {
@@ -1829,14 +2118,46 @@ impl Programs {
         }
 
         if !dirty_indices.is_empty() {
-            let mut world = llvm::load_base_world(&ws.base, &self.base_key, jobs)
-                .unwrap_or_else(|e| fail(&format!("building {}: {e}", file.display())));
+            if check && needs_lake {
+                return Err("native inputs changed".into());
+            }
+            ensure_world(
+                &mut lazy_world,
+                &mut deltas,
+                &mut applied_to_world,
+                &cached_world_info,
+                &tasks,
+            );
+            // Release Phase 1/2 scratch structures before parallel emission and `opt`/`llc`.
+            drop(deltas);
+            drop(cached_world_info);
+            drop(cached_headers);
+            drop(mod_world_hash);
+            drop(waves);
+            drop(levels);
+            drop(task_idx_by_name);
+
+            // Schedule largest artifacts first (LPT) so heavy modules start immediately instead of
+            // forming a serial tail at the end of parallel compilation.
+            if dirty_indices.len() > 1 {
+                let mut sized: Vec<(u64, usize)> = dirty_indices
+                    .iter()
+                    .map(|&idx| {
+                        let sz = std::fs::metadata(&tasks[idx].art_path)
+                            .map_or(0, |m| m.len());
+                        (sz, idx)
+                    })
+                    .collect();
+                sized.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                dirty_indices = sized.into_iter().map(|(_, idx)| idx).collect();
+            }
+
+            let world = lazy_world.as_ref().expect("world initialized");
             let mut uses_lean: FxHashMap<lean_native::exe_meta::ExeName, bool> = FxHashMap::default();
 
             let mut mod_uses_lean: Vec<bool> = vec![false; tasks.len()];
             for &idx in &topo_indices {
-                let delta = deltas[idx].take().expect("delta stored");
-                let mname = delta.module_name.clone();
+                let mname = task_exe_names[idx].clone();
                 let ul = direct_imports[idx].iter().any(|imp| {
                     if imp.meta {
                         return false;
@@ -1850,115 +2171,492 @@ impl Programs {
                 });
                 uses_lean.insert(mname, ul);
                 mod_uses_lean[idx] = ul;
-                world.apply_delta(&delta, false);
             }
+            let world_ref: &lean_native::exe_meta::ExeWorld = world;
 
             enum LlvmOutcome {
-                Ok,
+                Ok(usize),
                 Refused(String),
                 Failed(String),
             }
 
-            let next_dirty = AtomicUsize::new(0);
+            let dirty_count = dirty_indices.len();
+
+            struct CguWorkItem {
+                pos: usize,
+                cgu_idx: usize,
+                ll_ir: String,
+                is_cold: bool,
+                c_src: Option<String>,
+            }
+            struct Phase3Queue {
+                pending_modules: std::collections::VecDeque<usize>,
+                pending_cgus: Vec<CguWorkItem>,
+                emitting: usize,
+            }
+            struct ModCompileState {
+                total_cgus: usize,
+                completed_cgus: usize,
+                ll_hash: Hash,
+                refused: Option<String>,
+                error: Option<String>,
+                cgu_stamps: Vec<Option<FileStamp>>,
+                cgu_tmps: Vec<Option<PathBuf>>,
+                outcome: Option<LlvmOutcome>,
+            }
+
+            let queue = std::sync::Mutex::new(Phase3Queue {
+                pending_modules: (0..dirty_count).collect(),
+                pending_cgus: Vec::new(),
+                emitting: 0,
+            });
+            let cv = std::sync::Condvar::new();
+            let mod_states: Vec<std::sync::Mutex<ModCompileState>> = (0..dirty_count)
+                .map(|_| {
+                    std::sync::Mutex::new(ModCompileState {
+                        total_cgus: 0,
+                        completed_cgus: 0,
+                        ll_hash: [0; 32],
+                        refused: None,
+                        error: None,
+                        cgu_stamps: Vec::new(),
+                        cgu_tmps: Vec::new(),
+                        outcome: None,
+                    })
+                })
+                .collect();
+
+            let ws_dir: &Path = &ws.dir;
             let symbols = &self.symbols;
-            let world_ref = &world;
-            let outcomes: Vec<Option<LlvmOutcome>> = std::thread::scope(|s| {
-                let worker_count = jobs.min(dirty_indices.len()).max(1);
-                let mut handles = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    handles.push(s.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let pos = next_dirty.fetch_add(1, Ordering::Relaxed);
-                            if pos >= dirty_indices.len() {
-                                break;
+            let tasks_ref = &tasks;
+            let dirty_ref = &dirty_indices;
+            let direct_ref = &direct_imports;
+            let closures_ref = &import_closures;
+            let uses_lean_ref = &mod_uses_lean;
+            let compiler_id_ref = &compiler_id;
+            let abi_sha = self.abi_sha256.as_str();
+
+            let compile_cgu_item = |item: CguWorkItem| {
+                let idx = dirty_ref[item.pos];
+                let t = &tasks_ref[idx];
+                let total_cgus = mod_states[item.pos].lock().unwrap().total_cgus;
+                let single_target = total_cgus == 1;
+                let multi_direct = !single_target && !needs_lake;
+                let final_path = if multi_direct {
+                    module_cgu_o_path(&t.o_path, item.cgu_idx)
+                } else {
+                    t.o_path.clone()
+                };
+                let o_tmp = final_path.with_extension(format!(
+                    "cgu{}.o.tmp.{}",
+                    item.cgu_idx,
+                    leap_sys::fs::unique_name()
+                ));
+
+                let compile_res = if let Some(c_src) = item.c_src {
+                    let shim_bc = o_tmp.with_file_name(format!(
+                        "{}.llvm.shim.bc.tmp.{}",
+                        t.name,
+                        leap_sys::fs::unique_name()
+                    ));
+                    let mut shim_c = shim_bc.as_os_str().to_os_string();
+                    shim_c.push(".c");
+                    let shim_c = PathBuf::from(shim_c);
+                    let shim_res = std::fs::write(&shim_c, &c_src)
+                        .map_err(|e| format!("writing {}: {e}", shim_c.display()))
+                        .and_then(|()| {
+                            let shim_cc = kit.join("bin/clang");
+                            let kit_str = kit.to_string_lossy();
+                            let out = Command::new(&shim_cc)
+                                .current_dir(ws_dir)
+                                .arg("-I")
+                                .arg(kit.join("include"))
+                                .args(split_flags(lean_rt::prims::sys::LEANC_EXTRA_FLAGS))
+                                .arg("-Wno-unused-command-line-argument")
+                                .arg("-Wno-unused-parameter")
+                                .args(
+                                    split_flags(lean_rt::prims::sys::LEANC_INTERNAL_FLAGS)
+                                        .map(|tok| tok.replace("ROOT", &kit_str)),
+                                )
+                                .args(t.flags.shim_clang_args())
+                                .arg("-DLEAN_EXPORTING")
+                                .arg("-x")
+                                .arg("c")
+                                .arg("-emit-llvm")
+                                .arg("-c")
+                                .arg("-o")
+                                .arg(&shim_bc)
+                                .arg(&shim_c)
+                                .output();
+                            let _ = std::fs::remove_file(&shim_c);
+                            match out {
+                                Ok(o) if o.status.success() => Ok(()),
+                                Ok(o) => {
+                                    let diag = format!(
+                                        "{}{}",
+                                        String::from_utf8_lossy(&o.stdout),
+                                        String::from_utf8_lossy(&o.stderr)
+                                    );
+                                    Err(format!("compiling inline C shim: {}", diag.trim()))
+                                }
+                                Err(e) => Err(format!("running {}: {e}", shim_cc.display())),
                             }
-                            let idx = dirty_indices[pos];
-                            let t = &tasks[idx];
-                            if let Some(parent) = t.o_path.parent()
-                                && let Err(e) = std::fs::create_dir_all(parent)
-                            {
-                                local.push((pos, LlvmOutcome::Failed(format!("{}: {e}", parent.display()))));
-                                continue;
-                            }
-                            let o_tmp = t.o_path.with_extension(format!("o.tmp.{}", leap_sys::fs::unique_name()));
-                            let ir_refs = match llvm::compile_module_from_artifact(
-                                &t.art_path,
-                                &t.art_hash,
-                                t.name,
-                                &direct_imports[idx],
-                                mod_uses_lean[idx],
-                                world_ref,
+                        })
+                        .and_then(|()| {
+                            lean_native::exe_build::compile_ll_str_with_bc_to_obj(
+                                item.ll_ir,
+                                Some(&shim_bc),
                                 &o_tmp,
-                            ) {
-                                Ok(llvm::CompileArtifact::Compiled(refs)) => refs,
-                                Ok(llvm::CompileArtifact::Refused(reason)) => {
-                                    let _ = std::fs::remove_file(&o_tmp);
-                                    local.push((pos, LlvmOutcome::Refused(reason)));
-                                    continue;
-                                }
-                                Err(e) => {
-                                    let _ = std::fs::remove_file(&o_tmp);
-                                    local.push((pos, LlvmOutcome::Failed(format!("compiling {}: {e}", t.name))));
-                                    continue;
-                                }
-                            };
-                            let mut refused = ir_refs
-                                .iter()
-                                .find_map(|sym| symbols.get(sym).map(|r| format!("{} references {r}", t.name)));
-                            if refused.is_none() {
-                                refused = match inspect_object_file(kit, &o_tmp, symbols) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        let _ = std::fs::remove_file(&o_tmp);
-                                        local.push((pos, LlvmOutcome::Failed(e)));
-                                        continue;
-                                    }
-                                };
-                            }
-                            if let Err(e) = std::fs::rename(&o_tmp, &t.o_path) {
-                                let _ = std::fs::remove_file(&o_tmp);
-                                local.push((pos, LlvmOutcome::Failed(format!("writing {}: {e}", t.o_path.display()))));
-                                continue;
-                            }
-                            if let Some(o_stamp) = file_stamp(&t.o_path)
-                                && let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
-                                    inputs_hash: t.o_inputs_hash,
-                                    o_stamp,
-                                    refused: refused.clone(),
-                                })
-                            {
-                                let _ = super::write_atomic(&t.meta_path, &meta_bytes);
-                            }
-                            local.push((
-                                pos,
-                                match refused.filter(|_| t.is_checked) {
-                                    Some(reason) => LlvmOutcome::Refused(reason),
-                                    None => LlvmOutcome::Ok,
-                                },
-                            ));
-                        }
-                        local
-                    }));
-                }
-                let mut ordered: Vec<Option<LlvmOutcome>> = (0..dirty_indices.len()).map(|_| None).collect();
-                for h in handles {
-                    for (pos, outcome) in h.join().expect("llvm compile worker panicked") {
-                        ordered[pos] = Some(outcome);
+                                &t.flags,
+                            )
+                        });
+                    let _ = std::fs::remove_file(&shim_bc);
+                    shim_res
+                } else {
+                    lean_native::exe_build::compile_cgu_ll_to_obj(
+                        item.ll_ir,
+                        item.is_cold,
+                        &o_tmp,
+                        &t.flags,
+                    )
+                };
+
+                let mut cgu_err: Option<String> = None;
+                let mut cgu_refused: Option<String> = None;
+                let mut cgu_stamp: Option<FileStamp> = None;
+                let mut kept_tmp: Option<PathBuf> = None;
+                match compile_res {
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&o_tmp);
+                        cgu_err = Some(format!("compiling {}: {e}", t.name));
                     }
+                    Ok(()) => match inspect_object_file(kit, &o_tmp, symbols) {
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&o_tmp);
+                            cgu_err = Some(e);
+                        }
+                        Ok(r) => {
+                            cgu_refused = r;
+                            if single_target || multi_direct {
+                                if let Err(e) = std::fs::rename(&o_tmp, &final_path) {
+                                    let _ = std::fs::remove_file(&o_tmp);
+                                    cgu_err = Some(format!("writing {}: {e}", final_path.display()));
+                                } else {
+                                    cgu_stamp = file_stamp(&final_path);
+                                }
+                            } else {
+                                kept_tmp = Some(o_tmp);
+                            }
+                        }
+                    },
                 }
-                ordered
+
+                let mut st = mod_states[item.pos].lock().unwrap();
+                if st.error.is_none() && cgu_err.is_some() {
+                    st.error = cgu_err;
+                }
+                if st.refused.is_none() && cgu_refused.is_some() {
+                    st.refused = cgu_refused;
+                }
+                if let Some(stamp) = cgu_stamp {
+                    st.cgu_stamps[item.cgu_idx] = Some(stamp);
+                }
+                if let Some(tmp) = kept_tmp {
+                    st.cgu_tmps[item.cgu_idx] = Some(tmp);
+                }
+                st.completed_cgus += 1;
+                if st.completed_cgus < st.total_cgus {
+                    return;
+                }
+
+                // Final CGU of this module completed: merge if `needs_lake && total_cgus > 1`,
+                // clean stale objects, and persist `.o.meta`.
+                let prev_cgu_count = t.prev_meta.as_ref().map_or(0, |m| m.cgu_stamps.len());
+                if let Some(err) = st.error.take() {
+                    for tmp in st.cgu_tmps.iter().flatten() {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    st.outcome = Some(LlvmOutcome::Failed(err));
+                    return;
+                }
+                if !single_target && needs_lake {
+                    let tmps: Vec<PathBuf> = st.cgu_tmps.iter().filter_map(|p| p.clone()).collect();
+                    let merge_res = lean_native::exe_build::merge_relocatable_objects(&tmps, &t.o_path);
+                    for tmp in &tmps {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    if let Err(e) = merge_res {
+                        st.outcome = Some(LlvmOutcome::Failed(format!(
+                            "merging CGUs for {}: {e}",
+                            t.name
+                        )));
+                        return;
+                    }
+                    remove_stale_module_objects(&t.o_path, prev_cgu_count, 0);
+                    if let Some(o_stamp) = file_stamp(&t.o_path)
+                        && let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
+                            inputs_hash: t.o_inputs_hash,
+                            o_stamp,
+                            cgu_stamps: Vec::new(),
+                            refused: st.refused.clone(),
+                            ll_hash: Some(st.ll_hash),
+                        })
+                    {
+                        let _ = super::write_atomic(&t.meta_path, &meta_bytes);
+                    }
+                    st.outcome = Some(match st.refused.clone().filter(|_| t.is_checked) {
+                        Some(reason) => LlvmOutcome::Refused(reason),
+                        None => LlvmOutcome::Ok(0),
+                    });
+                } else if single_target {
+                    remove_stale_module_objects(&t.o_path, prev_cgu_count, 0);
+                    if let Some(o_stamp) = st.cgu_stamps[0]
+                        && let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
+                            inputs_hash: t.o_inputs_hash,
+                            o_stamp,
+                            cgu_stamps: Vec::new(),
+                            refused: st.refused.clone(),
+                            ll_hash: Some(st.ll_hash),
+                        })
+                    {
+                        let _ = super::write_atomic(&t.meta_path, &meta_bytes);
+                    }
+                    st.outcome = Some(match st.refused.clone().filter(|_| t.is_checked) {
+                        Some(reason) => LlvmOutcome::Refused(reason),
+                        None => LlvmOutcome::Ok(0),
+                    });
+                } else {
+                    let new_count = st.total_cgus;
+                    remove_stale_module_objects(&t.o_path, prev_cgu_count, new_count);
+                    if st.cgu_stamps.iter().all(Option::is_some) {
+                        let stamps: Vec<FileStamp> = st.cgu_stamps.iter().map(|s| s.unwrap()).collect();
+                        if let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
+                            inputs_hash: t.o_inputs_hash,
+                            o_stamp: stamps[0],
+                            cgu_stamps: stamps,
+                            refused: st.refused.clone(),
+                            ll_hash: Some(st.ll_hash),
+                        }) {
+                            let _ = super::write_atomic(&t.meta_path, &meta_bytes);
+                        }
+                    }
+                    st.outcome = Some(match st.refused.clone().filter(|_| t.is_checked) {
+                        Some(reason) => LlvmOutcome::Refused(reason),
+                        None => LlvmOutcome::Ok(new_count),
+                    });
+                }
+            };
+
+            let worker_count = jobs.max(1);
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| loop {
+                        let next_work = {
+                            let mut q = queue.lock().unwrap();
+                            loop {
+                                if let Some(item) = q.pending_cgus.pop() {
+                                    break Some(Err(item));
+                                }
+                                if let Some(pos) = q.pending_modules.pop_front() {
+                                    q.emitting += 1;
+                                    break Some(Ok(pos));
+                                }
+                                if q.emitting == 0 {
+                                    break None;
+                                }
+                                q = cv.wait(q).unwrap();
+                            }
+                        };
+                        match next_work {
+                            None => break,
+                            Some(Err(item)) => compile_cgu_item(item),
+                            Some(Ok(pos)) => {
+                                let idx = dirty_ref[pos];
+                                let t = &tasks_ref[idx];
+                                let mut first_item: Option<CguWorkItem> = None;
+                                let mut rest_items: Vec<CguWorkItem> = Vec::new();
+                                if let Some(parent) = t.o_path.parent()
+                                    && let Err(e) = std::fs::create_dir_all(parent)
+                                {
+                                    mod_states[pos].lock().unwrap().outcome =
+                                        Some(LlvmOutcome::Failed(format!("{}: {e}", parent.display())));
+                                } else {
+                                    let prev_ll_hash = t.prev_meta.as_ref().and_then(|m| m.ll_hash);
+                                    let split_cfg = lean_native::exe::CguSplitConfig::for_opt_level(
+                                        t.flags.opt_level.as_deref(),
+                                    );
+                                    match llvm::emit_module_from_artifact(
+                                        &t.art_path,
+                                        &t.art_hash,
+                                        t.name,
+                                        &direct_ref[idx],
+                                        uses_lean_ref[idx],
+                                        &closures_ref[idx],
+                                        world_ref,
+                                        compiler_id_ref,
+                                        abi_sha,
+                                        &t.flags,
+                                        split_cfg,
+                                        prev_ll_hash,
+                                    ) {
+                                        Ok(llvm::EmitArtifact::Ready {
+                                            cgus,
+                                            c_src,
+                                            ir_refs,
+                                            ll_hash,
+                                        }) => {
+                                            let ir_refused = ir_refs.iter().find_map(|sym| {
+                                                symbols
+                                                    .get(sym)
+                                                    .map(|r| format!("{} references {r}", t.name))
+                                            });
+                                            let n = cgus.len();
+                                            {
+                                                let mut st = mod_states[pos].lock().unwrap();
+                                                st.total_cgus = n;
+                                                st.ll_hash = ll_hash;
+                                                st.refused = ir_refused;
+                                                st.cgu_stamps = vec![None; n];
+                                                st.cgu_tmps = vec![None; n];
+                                            }
+                                            let mut items: Vec<CguWorkItem> = cgus
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(cgu_idx, cgu)| CguWorkItem {
+                                                    pos,
+                                                    cgu_idx,
+                                                    ll_ir: cgu.ll_ir,
+                                                    is_cold: cgu.is_cold,
+                                                    c_src: if cgu_idx == 0 { c_src.clone() } else { None },
+                                                })
+                                                .collect();
+                                            // Compile largest CGU first (LPT): keep largest on this thread.
+                                            items.sort_by_key(|it| it.ll_ir.len());
+                                            first_item = items.pop();
+                                            rest_items = items;
+                                        }
+                                        Ok(llvm::EmitArtifact::Reused(ll_hash)) => {
+                                            let prev = t.prev_meta.as_ref().expect("Reused requires prev_meta");
+                                            if let Ok(meta_bytes) = serde_json::to_vec(&ObjectMeta {
+                                                inputs_hash: t.o_inputs_hash,
+                                                o_stamp: prev.o_stamp,
+                                                cgu_stamps: prev.cgu_stamps.clone(),
+                                                refused: prev.refused.clone(),
+                                                ll_hash: Some(ll_hash),
+                                            }) {
+                                                let _ = super::write_atomic(&t.meta_path, &meta_bytes);
+                                            }
+                                            mod_states[pos].lock().unwrap().outcome = Some(
+                                                match prev.refused.clone().filter(|_| t.is_checked) {
+                                                    Some(reason) => LlvmOutcome::Refused(reason),
+                                                    None => LlvmOutcome::Ok(prev.cgu_stamps.len()),
+                                                },
+                                            );
+                                        }
+                                        Ok(llvm::EmitArtifact::Refused(reason)) => {
+                                            mod_states[pos].lock().unwrap().outcome =
+                                                Some(LlvmOutcome::Refused(reason));
+                                        }
+                                        Err(e) => {
+                                            mod_states[pos].lock().unwrap().outcome = Some(
+                                                LlvmOutcome::Failed(format!("compiling {}: {e}", t.name)),
+                                            );
+                                        }
+                                    }
+                                }
+                                {
+                                    let mut q = queue.lock().unwrap();
+                                    q.emitting -= 1;
+                                    if !rest_items.is_empty() {
+                                        q.pending_cgus.extend(rest_items);
+                                        q.pending_cgus.sort_by_key(|it| it.ll_ir.len());
+                                    }
+                                    cv.notify_all();
+                                }
+                                if let Some(item) = first_item {
+                                    compile_cgu_item(item);
+                                }
+                            }
+                        }
+                    });
+                }
             });
 
-            for outcome in outcomes.into_iter().flatten() {
-                match outcome {
-                    LlvmOutcome::Ok => {}
+            for (pos, ms) in mod_states.into_iter().enumerate() {
+                match ms.into_inner().unwrap().outcome.expect("llvm outcome present") {
+                    LlvmOutcome::Ok(cgu_count) => {
+                        tasks[dirty_indices[pos]].cgu_count = cgu_count;
+                    }
                     LlvmOutcome::Refused(reason) => return Err(reason),
                     LlvmOutcome::Failed(msg) => fail(&format!("building {}: {msg}", file.display())),
                 }
             }
         }
+        drop(lazy_world);
+        drop(import_closures);
+        drop(direct_imports);
+        drop(task_exe_names);
+        drop(topo_indices);
+        drop(base_modules);
+        drop(applied_to_world);
         drop(manifest);
+
+        if needs_lake {
+            let req_objects: Vec<(&str, &Path)> = tasks.iter().map(|t| (t.name, t.o_path.as_path())).collect();
+            let req_checked: Vec<&str> = tasks
+                .iter()
+                .filter_map(|t| t.is_checked.then_some(t.name))
+                .collect();
+            let input = dir.join("request.json");
+            let output = dir.join("result.json");
+            let _ = std::fs::remove_file(&stamp_path);
+            let me = leap_sys::process::current_exe().expect("this executable");
+            let request = serde_json::json!({
+                "root": exe.root,
+                "file": file,
+                "dir": dir,
+                "sources": [],
+                "objects": req_objects,
+                "checked": req_checked,
+                "jobs": jobs,
+                "checkOnly": check,
+                "checker": me,
+            });
+            super::write_output(&input, request.to_string());
+            let _ = std::fs::remove_file(&output);
+            let resolver = super::resolver(&ws.base);
+            let args = [
+                "executable".to_owned(),
+                input.display().to_string(),
+                output.display().to_string(),
+                ws.prefix.display().to_string(),
+                kit.display().to_string(),
+            ];
+            let env = super::resolver_given(&resolver, &ws.base);
+            let (status, _, log) = super::run_resolver(&resolver, &args, &me, &ws.dir, &env);
+            if status != 0 {
+                if check {
+                    return Err("native inputs need rebuilding".into());
+                }
+                fail(&format!(
+                    "building {}: {}",
+                    file.display(),
+                    String::from_utf8_lossy(&log)
+                ));
+            }
+            let result: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&output).unwrap_or_else(|e| fail(&format!("{}: {e}", output.display()))),
+            )
+            .unwrap_or_else(|e| fail(&e.to_string()));
+            if let Some(reason) = result["reason"].as_str() {
+                return Err(reason.to_owned());
+            }
+            let Some(built) = result["program"].as_str() else {
+                fail(&format!("{}: missing program path", output.display()));
+            };
+            self.verify_sources_unchanged(needed);
+            return Ok(ProgramReady::Helper(PathBuf::from(built)));
+        }
 
         if !raw_objects.is_empty() {
             match inspect_files_with_llvm_nm(kit, raw_objects.clone(), &self.symbols) {
@@ -1968,7 +2666,73 @@ impl Programs {
             }
         }
 
-        let object_paths: Vec<&Path> = tasks.iter().map(|t| t.o_path.as_path()).collect();
+        let mut owned_object_paths: Vec<PathBuf> = Vec::with_capacity(tasks.len());
+        let link_hash: Option<Hash> = {
+            let mut lh = blake3::Hasher::new();
+            lh.update(b"direct-llvm-link-v2\0");
+            lh.update(&link_base_hash);
+            let mut all_stamped = true;
+            for t in &tasks {
+                lh.update(&(t.name.len() as u64).to_le_bytes()).update(t.name.as_bytes());
+                lh.update(&(t.cgu_count as u64).to_le_bytes());
+                if t.cgu_count == 0 {
+                    owned_object_paths.push(t.o_path.clone());
+                    let Some(st) = file_stamp(&t.o_path) else {
+                        all_stamped = false;
+                        break;
+                    };
+                    lh.update(&st.len.to_le_bytes());
+                    lh.update(&st.mtime_sec.to_le_bytes());
+                    lh.update(&st.mtime_nsec.to_le_bytes());
+                    lh.update(&st.ino.to_le_bytes());
+                } else {
+                    for k in 0..t.cgu_count {
+                        let p = module_cgu_o_path(&t.o_path, k);
+                        let Some(st) = file_stamp(&p) else {
+                            all_stamped = false;
+                            break;
+                        };
+                        lh.update(&st.len.to_le_bytes());
+                        lh.update(&st.mtime_sec.to_le_bytes());
+                        lh.update(&st.mtime_nsec.to_le_bytes());
+                        lh.update(&st.ino.to_le_bytes());
+                        owned_object_paths.push(p);
+                    }
+                    if !all_stamped {
+                        break;
+                    }
+                }
+            }
+            all_stamped.then(|| lh.finalize().into())
+        };
+
+        if link_hash.is_some()
+            && let Ok(bytes) = std::fs::read(&stamp_path)
+            && let Ok(stamp) = serde_json::from_slice::<ExeStamp>(&bytes)
+            && stamp.link_hash == link_hash
+            && file_stamp(&program) == Some(stamp.program_stamp)
+            && is_executable_file(&program)
+        {
+            self.verify_sources_unchanged(needed);
+            let already_published = stamp.published_stamp.is_some()
+                && file_stamp(&file) == stamp.published_stamp
+                && is_executable_file(&file);
+            if let Ok(updated) = serde_json::to_vec(&ExeStamp {
+                inputs_hash,
+                program_stamp: stamp.program_stamp,
+                published_stamp: stamp.published_stamp,
+                link_hash,
+            }) {
+                let _ = super::write_atomic(&stamp_path, &updated);
+            }
+            return Ok(if already_published {
+                ProgramReady::UpToDate
+            } else {
+                ProgramReady::Direct(program)
+            });
+        }
+
+        let object_paths: Vec<&Path> = owned_object_paths.iter().map(PathBuf::as_path).collect();
         self.link_direct_program(
             ws,
             kit,
@@ -1980,6 +2744,7 @@ impl Programs {
             &program,
             &stamp_path,
             inputs_hash,
+            link_hash,
             core_mask,
             needed,
             &object_paths,
@@ -2061,7 +2826,7 @@ impl Programs {
             .filter_map(|(n, _, _)| checked.contains(*n).then_some(*n))
             .collect();
         let mut request = serde_json::json!({"root":exe.root,"file":file,"dir":dir,"sources":req_files,
-            "checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
+            "objects":[],"checked":req_checked,"jobs":jobs,"checkOnly":check,"checker":me});
         if let Some(sdk_lib) = sdk_lib {
             request["sdkLibDir"] = serde_json::json!(sdk_lib);
         }
@@ -2408,7 +3173,7 @@ mod tests {
             untraced_olean: false,
             cli_defines: Vec::new(),
             raw_lean: false,
-            by_src_owner: false,
+            by_src_owner: false, given_imports: false, given_module: false,
             plugins: Vec::new(),
             native: None,
         };
@@ -2430,6 +3195,7 @@ mod tests {
             olean_only: false,
             custom_targets: Vec::new(),
             elab_only_targets: Vec::new(),
+            needs: Vec::new(),
             native_files: None,
             root_lean_options: None,
             root_lean_args: Vec::new(),
@@ -2482,89 +3248,5 @@ mod tests {
         let err = compute_import_world_hash(&base_key, "Main", &[imp("OutOfOrder")], &mod_hashes, &base_modules)
             .expect_err("unknown or out-of-order import must fail");
         assert!(err.contains("OutOfOrder"), "unexpected error: {err}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn root_can_use_direct_llvm_checks_flags_and_ndebug() {
-        let mk_plan_and_exe = |leanc_args: &[&str]| {
-            let spec = NativeCompileSpec {
-                weak_leanc_args: Vec::new(),
-                leanc_args: leanc_args.iter().map(|s| (*s).to_owned()).collect(),
-                backend_llvm: false,
-                custom_native_facet: None,
-                has_link_inputs: false,
-                pkg_bootstrap: false,
-            };
-            let exe = Exe {
-                root: "Main".into(),
-                file: PathBuf::from(".lake/build/bin/app"),
-                link: Some(ExeLinkSpec {
-                    support_interpreter: false,
-                    shared_lean: false,
-                    exe_only_link_args: Vec::new(),
-                    weak_link_args: Vec::new(),
-                    link_args: Vec::new(),
-                    has_extern_libs: false,
-                    root_native: spec.clone(),
-                }),
-            };
-            let plan = Plan {
-                package_of: Default::default(),
-                root: Some("app".into()),
-                targets: Vec::new(),
-                modules: vec![crate::build::plan::Module {
-                    name: "Main".into(),
-                    file: PathBuf::from("Main.lean"),
-                    package: Some("app".into()),
-                    module: false,
-                    imports: Vec::new(),
-                    settings: serde_json::value::RawValue::from_string("[]".into()).unwrap(),
-                    precompile: false,
-                    warnings: Vec::new(),
-                    olean: None,
-                    lean_args: Vec::new(),
-                    weak_lean_args: Vec::new(),
-                    server_options: None,
-                    skip_stock_olean: false,
-                    olean_as_is: None,
-                    untraced_olean: false,
-                    cli_defines: Vec::new(),
-                    raw_lean: false,
-                    by_src_owner: false,
-                    plugins: Vec::new(),
-                    native: Some(spec),
-                }],
-                env: Vec::new(),
-                natives: Vec::new(),
-                leap_only: false,
-                olean_only: false,
-                custom_targets: Vec::new(),
-                elab_only_targets: Vec::new(),
-                native_files: None,
-                root_lean_options: None,
-                root_lean_args: Vec::new(),
-                more_global_server_args: Vec::new(),
-                root_server_options: None,
-                git_checkouts: Vec::new(),
-                lean_version: "4.37.0".into(),
-                workspace: Default::default(),
-                source_hash: None,
-            };
-            (plan, exe)
-        };
-        let needed: rustc_hash::FxHashSet<&str> = ["Main"].into_iter().collect();
-
-        let (p, e) = mk_plan_and_exe(&["-O3", "-DNDEBUG"]);
-        assert!(root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
-
-        let (p, e) = mk_plan_and_exe(&["-O2", "-DNDEBUG"]);
-        assert!(!root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
-
-        let (p, e) = mk_plan_and_exe(&["-O1", "-DNDEBUG"]);
-        assert!(!root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
-
-        let (p, e) = mk_plan_and_exe(&["-O3"]);
-        assert!(!root_can_use_direct_llvm(&p, &[&e], "Main", &needed));
     }
 }

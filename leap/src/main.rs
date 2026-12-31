@@ -35,6 +35,7 @@ mod units;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    leap_sys::process::raise_open_file_limit();
     cli::configure_release_env();
     kernel::configure_rules();
     // Isolated decoder child process spawned by `leanchecker` / `leap check`: dispatch before
@@ -62,13 +63,13 @@ fn fast_exit(code: i32) -> ! {
 fn command() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--leap-check-resolve") {
-        let Some(dir) = args.get(2) else { std::process::exit(2) };
-        std::process::exit(cli::run_check_resolve(std::path::Path::new(dir)));
+        let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { std::process::exit(2) };
+        std::process::exit(cli::run_check_resolve(std::path::Path::new(dir), std::path::Path::new(out)));
     }
     if args.get(1).map(String::as_str) == Some("--leap-check-build") {
-        let (Some(dir), Some(out)) = (args.get(2), args.get(3)) else { std::process::exit(2) };
+        let Some(dir) = args.get(2) else { std::process::exit(2) };
         leap_sys::allocator::configure_build_allocator();
-        fast_exit(cli::run_check_build(std::path::Path::new(dir), std::path::Path::new(out)));
+        fast_exit(cli::run_check_build(std::path::Path::new(dir)));
     }
     // Run as `leap`, the command line that replaces Lake's.
     if std::path::Path::new(&args[0]).file_name().is_some_and(|name| name == "leap") {
@@ -122,7 +123,7 @@ fn command() {
             };
             tactic_dump::init(&build::layout::source(p(2), &args[8]), p(7), args[9].parse().expect("START"), args[10].parse().expect("END"), traces);
             let targets = build::Targets { only: args[8..9].to_vec(), parser_bootstrap: bootstrap, lake_workspace: None, toolchain: false,
-                header_references: false, startup_only: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, emit_c_path: None, emit_ilean_path: None, lean_env: Vec::new(), no_user_cache: false, dynlibs: Vec::new(), check_only: false };
+                header_references: false, startup_only: false, exact_image: false, run_main: None, app_path: None, lean_file: None, file_name: None, json_messages: None, emit_c_path: None, emit_ilean_path: None, lean_env: Vec::new(), no_user_cache: false, dynlibs: Vec::new(), check_only: false };
             let (inputs, _) = build::Inputs::parse(&args[2..]);
             build::driver::build(&inputs, p(7), &targets);
         }

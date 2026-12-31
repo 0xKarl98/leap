@@ -59,6 +59,10 @@ derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.Input.level
 
 derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.Input.node
 
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.scope_backend.Storage.import
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.term.Terms.import_node_with_hints
+derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.Input.append_node
+
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.declaration.Input.declare.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut
 derive_pages_rel_body Leap.Host.Twin.Body.StdModel.any.i703758602.LeapRefinement.Host.Twin.Bodies.L046_0
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i3610991352.LeapRefinement.Host.Twin.Bodies.L000_9
@@ -952,6 +956,9 @@ derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.Map.insert.i3505436252.
 derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.views.Input.name_native_module
 
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.parse.views.ModuleViews.resolve_owner_decl
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i605055842.LeapRefinement.Host.Twin.Bodies.L001_4
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.Map.get_uncached_loop.i1992331412.LeapRefinement.Host.Twin.Bodies.L001_4
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.Map.get_uncached.i1270815559.LeapRefinement.Host.Twin.Bodies.L001_4
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.parse.views.Input.resolve_unexposed_loop
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.parse.views.Input.resolve_unexposed
 derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.views.Input.register_unexposed_defs
@@ -1126,7 +1133,6 @@ derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncac
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Arena.get_uncached.i1736192178.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.encode.write_names_loop.i3259988360.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.encode.write_names.i3401450056.LeapRefinement.Host.Twin.Bodies.L006_5
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Base.get_uncached.i605055842.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Map.sorted_sources_uncached_loop0.i2319118722.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Map.sorted_sources_uncached.i3050075409.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.storage.producer.Map.get_sorted_value_uncached.i4048495468.LeapRefinement.Host.Twin.Bodies.L006_5
@@ -1180,21 +1186,21 @@ derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.Staged.rename
 derive_pages_rel Leap.Host.Twin.Body.Kernel.snapshot.write_bootstrap
 
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.flat.Image.load
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i2320189867.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i737426373.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i1775435334.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i2177402146.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3064813227.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3464820253.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i4230875002.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3823517280.LeapRefinement.Host.Twin.Bodies.L006_4
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i2320189867.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i737426373.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i1775435334.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i2177402146.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3064813227.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3464820253.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i4230875002.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3823517280.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.scope_backend.Storage.from_image_parts_loop1
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.scope_backend.Storage.from_image_parts
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3652997580.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3336110650.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i2617647199.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i1560864556.LeapRefinement.Host.Twin.Bodies.L006_4
-derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i890055022.LeapRefinement.Host.Twin.Bodies.L006_4
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3652997580.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i3336110650.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i2617647199.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i1560864556.LeapRefinement.Host.Twin.Bodies.L006_5
+derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.base.i890055022.LeapRefinement.Host.Twin.Bodies.L006_5
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.snapshot.thaw.from_image
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.parse.views.bootstrap.Input.finish_bootstrap_declarations
 derive_pages_rel_body Leap.Host.Twin.Body.Kernel.parse.views.bootstrap.Input.bootstrap_layout_matches
@@ -1324,7 +1330,7 @@ derive_pages_rel_body Leap.Host.Twin.Body.Kernel.parse.Input.thaw_views
 derive_pages_rel Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw'
 
 derive_pages_rel Leap.Host.Twin.Body.Kernel.parse.checkers.pool
-check_pages_rel_roots Leap.Host.Twin.Body.Kernel.parse.Input.new Leap.Host.Twin.Body.Kernel.parse.Input.str_name Leap.Host.Twin.Body.Kernel.parse.Input.num_name Leap.Host.Twin.Body.Kernel.parse.Input.level Leap.Host.Twin.Body.Kernel.parse.Input.node Leap.Host.Twin.Body.Kernel.declaration.Input.declare Leap.Host.Twin.Body.Kernel.parse.Input.flush Leap.Host.Twin.Body.Kernel.parse.transaction.Input.checkpoint Leap.Host.Twin.Body.Kernel.parse.transaction.Input.commit_checkpoint Leap.Host.Twin.Body.Kernel.parse.transaction.Input.rollback Leap.Host.Twin.Body.Kernel.parse.query.Input.whnf_under Leap.Host.Twin.Body.Kernel.parse.query.Input.infer_under Leap.Host.Twin.Body.Kernel.parse.query.Input.is_def_eq_under Leap.Host.Twin.Body.Kernel.parse.Input.get_decl Leap.Host.Twin.Body.Kernel.parse.Input.name_key Leap.Host.Twin.Body.Kernel.parse.Input.name_text Leap.Host.Twin.Body.Kernel.parse.Input.get_level Leap.Host.Twin.Body.Kernel.parse.Input.get_node Leap.Host.Twin.Body.Kernel.parse.views.Input.visible_constant Leap.Host.Twin.Body.Kernel.parse.views.Input.declared Leap.Host.Twin.Body.Kernel.parse.views.Input.repeated Leap.Host.Twin.Body.Kernel.parse.views.Input.declaration_name Leap.Host.Twin.Body.Kernel.parse.views.Input.display_name Leap.Host.Twin.Body.Kernel.parse.Input.release_checking_memory Leap.Host.Twin.Body.Kernel.parse.Input.new_root Leap.Host.Twin.Body.Kernel.parse.views.Input.name_native_module Leap.Host.Twin.Body.Kernel.parse.views.Input.register_unexposed_defs Leap.Host.Twin.Body.Kernel.parse.views.Input.enter_root_view Leap.Host.Twin.Body.Kernel.parse.artifact.Input.begin_module_artifact Leap.Host.Twin.Body.Kernel.parse.artifact.io.Input.commit_module_artifact Leap.Host.Twin.Body.Kernel.parse.artifact.Input.rollback_module_artifact Leap.Host.Twin.Body.Kernel.parse.artifact.io.Input.import_module_artifact Leap.Host.Twin.Body.Kernel.snapshot.write_bootstrap Leap.Host.Twin.Body.Kernel.snapshot.load_bootstrap_mapped Leap.Host.Twin.Body.Kernel.snapshot.load_bootstrap_mapped_root Leap.Host.Twin.Body.Kernel.snapshot.thaw.freeze Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw' Leap.Host.Twin.Body.Kernel.parse.checkers.pool
+check_pages_rel_roots Leap.Host.Twin.Body.Kernel.parse.Input.new Leap.Host.Twin.Body.Kernel.parse.Input.str_name Leap.Host.Twin.Body.Kernel.parse.Input.num_name Leap.Host.Twin.Body.Kernel.parse.Input.level Leap.Host.Twin.Body.Kernel.parse.Input.node Leap.Host.Twin.Body.Kernel.parse.Input.append_node Leap.Host.Twin.Body.Kernel.declaration.Input.declare Leap.Host.Twin.Body.Kernel.parse.Input.flush Leap.Host.Twin.Body.Kernel.parse.transaction.Input.checkpoint Leap.Host.Twin.Body.Kernel.parse.transaction.Input.commit_checkpoint Leap.Host.Twin.Body.Kernel.parse.transaction.Input.rollback Leap.Host.Twin.Body.Kernel.parse.query.Input.whnf_under Leap.Host.Twin.Body.Kernel.parse.query.Input.infer_under Leap.Host.Twin.Body.Kernel.parse.query.Input.is_def_eq_under Leap.Host.Twin.Body.Kernel.parse.Input.get_decl Leap.Host.Twin.Body.Kernel.parse.Input.name_key Leap.Host.Twin.Body.Kernel.parse.Input.name_text Leap.Host.Twin.Body.Kernel.parse.Input.get_level Leap.Host.Twin.Body.Kernel.parse.Input.get_node Leap.Host.Twin.Body.Kernel.parse.views.Input.visible_constant Leap.Host.Twin.Body.Kernel.parse.views.Input.declared Leap.Host.Twin.Body.Kernel.parse.views.Input.repeated Leap.Host.Twin.Body.Kernel.parse.views.Input.declaration_name Leap.Host.Twin.Body.Kernel.parse.views.Input.display_name Leap.Host.Twin.Body.Kernel.parse.Input.release_checking_memory Leap.Host.Twin.Body.Kernel.parse.Input.new_root Leap.Host.Twin.Body.Kernel.parse.views.Input.name_native_module Leap.Host.Twin.Body.Kernel.parse.views.Input.register_unexposed_defs Leap.Host.Twin.Body.Kernel.parse.views.Input.enter_root_view Leap.Host.Twin.Body.Kernel.parse.artifact.Input.begin_module_artifact Leap.Host.Twin.Body.Kernel.parse.artifact.io.Input.commit_module_artifact Leap.Host.Twin.Body.Kernel.parse.artifact.Input.rollback_module_artifact Leap.Host.Twin.Body.Kernel.parse.artifact.io.Input.import_module_artifact Leap.Host.Twin.Body.Kernel.snapshot.write_bootstrap Leap.Host.Twin.Body.Kernel.snapshot.load_bootstrap_mapped Leap.Host.Twin.Body.Kernel.snapshot.load_bootstrap_mapped_root Leap.Host.Twin.Body.Kernel.snapshot.thaw.freeze Leap.Host.Twin.Body.Kernel.snapshot.thaw.thaw' Leap.Host.Twin.Body.Kernel.parse.checkers.pool
 
 -- END GENERATED PAGES REL COMMANDS
 

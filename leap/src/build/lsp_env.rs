@@ -12,7 +12,7 @@ use super::deps::{DependencySet, SetText};
 use super::driver::{
     self, CommandParser, Cx, Lent, SET_DATA, SET_PARTIAL_AXIOMS, SET_UNEXPOSED_DEFS, Stages, apply_parser_effects,
     deps_snapshot_with_progress, enter_module, install_dependencies, lean_exception, message,
-    prepare_dependencies, submit_declarations, visible_renames,
+    prepare_dependencies, replay_projected_modules, submit_declarations, visible_renames,
 };
 use super::layout::Layout;
 use super::plan;
@@ -89,9 +89,9 @@ pub(crate) enum CooperativeAction {
 /// Result of one resumable step of background `$/leap/moduleRefs` collection.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ModuleRefsStep {
-    /// Collected references for one snapshot; more snapshots or final encoding remain.
+    /// Encoded the references of one snapshot; more snapshots or the message remain.
     Pending,
-    /// All snapshots collected and encoded into the `$/leap/moduleRefs` JSON payload.
+    /// The `$/leap/moduleRefs` JSON payload of all snapshots.
     Ready(String),
 }
 
@@ -153,6 +153,8 @@ struct CommandSnapshot {
     raw_end: usize,
     /// Byte offset where the command's last token ended (`stx.tail_pos()`), or `raw_end` for post-header.
     token_end: usize,
+    /// How the command was parsed; none for the header, which every edit parses again.
+    parsed: Option<crate::parse::module::Parsed>,
     elab: CommandElabSnapshot,
     linters: FrontendLinterCheckpoint,
     kernel: Option<crate::kernel::worker::KernelCommandCheckpoint>,
@@ -170,8 +172,9 @@ struct CommandSnapshot {
     snap_input: Option<lean_meta::EditorInput>,
     /// Prebuilt `LeapServer.PreparedCmdSnap` cached across incremental `ensure_document` calls.
     prepared_snap: Option<lean_rt::obj::Obj>,
-    /// Cached `(Lsp.ModuleRefs × Server.Decls)` extracted from `snap_input` for incremental `step_module_refs`.
-    cached_refs: Option<lean_rt::obj::Obj>,
+    /// The command's entry of the `parts` of `$/leap/moduleRefs`, encoded once: the message for a long file is then only
+    /// put together after an edit, and the next edit doesn't wait for it.
+    cached_refs: Option<String>,
     /// Cached raw semantic tokens (`LeanSemanticToken`s) extracted from `snap_input` for
     /// incremental `semanticTokens/full` and `semanticTokens/range`; cleared wherever the
     /// snapshot's syntax or info trees change (same sites as `cached_refs`).
@@ -236,6 +239,9 @@ pub(crate) struct LspSession {
     lean_file_map: Option<lean_rt::obj::Obj>,
     sticky_messages: Vec<String>,
     cached_doc: Option<lean_rt::obj::Obj>,
+    /// The error of `doc_version`'s header when it doesn't parse: requests then see a document of this error alone, not
+    /// the last pass's.
+    broken_header: Option<BrokenHeader>,
     /// Whether elaboration of `doc_version` has completed through EOF and drained pending kernel/lint work.
     doc_complete: bool,
     /// Persistent `Lean.Server.FileWorker.InlayHintState` carried across requests and edits.
@@ -326,7 +332,6 @@ fn partition_dependency_set(
         Some(layers) => layer_split(layers, all_index.get(target_module).copied()),
         None => all_index.get(target_module).copied().unwrap_or(set.modules.len()),
     };
-    let prefix_hashes: FxHashMap<&str, Hash> = set.modules[..prefix_len].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
     let suffix = &set.modules[prefix_len..];
 
     // Collect the strict transitive import closure of `direct_imports` and `plugins` that lives in `suffix`.
@@ -352,10 +357,10 @@ fn partition_dependency_set(
         }
     }
 
-    // If every needed module in `suffix` was built over the prefix (`deps::Module::built_over`), the session restores
+    // If every needed module in `suffix` was built over the set (`DependencySet::built_over_itself`), the session restores
     // them over the prefix, which every file of the workspace shares. Otherwise (e.g. multi-batch `.lake/leap/set`),
     // the base is all of the set but `target_module` and the modules that transitively import it.
-    let compatible = suffix.iter().enumerate().all(|(i, m)| !needed[i] || m.built_over(&prefix_hashes));
+    let compatible = set.built_over_itself(&(prefix_len..set.modules.len()).filter(|i| needed[i - prefix_len]).collect::<Vec<_>>());
     let of = if compatible {
         BaseOf::Layer(prefix_len)
     } else {
@@ -686,6 +691,8 @@ pub(crate) struct LspBase {
     work_dir: WorkDir,
     deps_lease: super::cache::Lease,
     kernel_lease: Option<driver::DependencyImage>,
+    /// The modules that the kernel's image has and the base does not.
+    unused_in_image: FxHashSet<String>,
 }
 
 /// What a file's session opens over ([`LspSession::opening`]): its dependency set as one read found it. A build that
@@ -720,7 +727,7 @@ impl LspBase {
     /// Load the base `spec` specifies of the set `set`.
     pub(crate) fn load(spec: BaseSpec, set: SetText, on_progress: &mut dyn FnMut(&str)) -> Result<Self, (usize, String)> {
         let BaseSpec { set_dir, base: of, base_key, mut roots, build_modules, natives, precompiled } = spec;
-        let (base, _) = base_set(DependencySet::load_as(&set_dir, set), &of);
+        let (base, own) = base_set(DependencySet::load_as(&set_dir, set), &of);
         assert_eq!(base.key(), base_key, "{}: another base than the one specified", set_dir.display());
         let work_dir = leap_sys::fs::create_private_dir(&std::env::temp_dir(), &format!("leap-lsp-base-{}", std::process::id()))
             .map_err(|e| (0, format!("create worker dir: {e}")))?;
@@ -868,6 +875,8 @@ impl LspBase {
             ps: Lent::new(ps),
             parser_boot: None,
             export: pexport,
+            source_read: None,
+            given_headers: Default::default(),
             unloaded: None,
             supervised: false,
             reference: None,
@@ -895,22 +904,18 @@ impl LspBase {
         }
 
         lsp_phase("open: elab setup");
-        let mut kernel_lease = kernel_worker
-            .is_ok()
-            .then(|| prepare_dependencies(&mut cx, &base, &cache_source))
-            .transpose().map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
-        cx.unloaded = match kernel_worker {
+        let (kernel_lease, unused_in_image) = match kernel_worker {
             Ok(kernel) => {
-                cx.e.m.kernel = Some(kernel);
-                None
+                cx.unloaded = None;
+                install_kernel(&mut cx, kernel, &base, own.iter().map(|m| m.header.module.clone()), &cache_source)?
             }
-            Err(reason) => Some(reason),
+            Err(reason) => {
+                cx.unloaded = Some(reason);
+                Default::default()
+            }
         };
-        if cx.e.m.kernel.is_some() {
-            kernel_lease = install_dependencies(&mut cx, kernel_lease.take().expect("kernel image"));
-        }
         lsp_phase("open: kernel dependencies");
-        Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease })
+        Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease, unused_in_image })
     }
 }
 
@@ -1059,6 +1064,21 @@ impl Drop for WorkDir {
     }
 }
 
+/// `kernel` with an image of the base `base` as the kernel of `cx`: the image's lease, and the modules that it has and the base does not. None
+/// of these is named as one of `own`, modules that the sessions take over the base and the kernel knows by their names.
+fn install_kernel(cx: &mut Cx, kernel: crate::kernel::worker::BuildKernel, base: &DependencySet, own: impl Iterator<Item = String>, cache_source: &std::path::Path)
+    -> Result<(Option<driver::DependencyImage>, FxHashSet<String>), (usize, String)>
+{
+    let mut layout = base_layout(base);
+    layout.names.extend(own);
+    let (image, replay, unused) = prepare_dependencies(cx, base, &layout, cache_source).map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
+    cx.e.m.kernel = Some(kernel);
+    let lease = install_dependencies(cx, image);
+    if cx.e.m.root_kernels.sources.image_slots.is_none() { return Ok((lease, Default::default())); }
+    replay_projected_modules(cx, replay);
+    Ok((lease, unused.into_iter().collect()))
+}
+
 /// The layout of the base layer `base` alone, its modules all dependencies.
 fn base_layout(base: &DependencySet) -> Layout {
     let names: Vec<String> = base.names().map(String::from).collect();
@@ -1157,9 +1177,28 @@ impl LspSession {
         let set_reader_lease = super::deps::acquire_reader_lease(&config.set_dir);
         let extra = super::deps::modules_of(&config.set_dir, modules);
         let learned_dir = base.learned_dir();
-        let dep_sections = base.cx.e.m.root_kernels.sources.image.as_ref().map(|(_, sections)| sections.clone());
-        let LspBase { mut cx, set: base_deps, base_key, work_dir, deps_lease, kernel_lease } = base;
+        let LspBase { mut cx, set: base_deps, base_key, work_dir, deps_lease, kernel_lease, mut unused_in_image } = base;
         std::mem::forget((work_dir, deps_lease, kernel_lease));
+        if cx.e.m.kernel.is_some() && extra.iter().any(|m| unused_in_image.contains(&m.header.module)) {
+            // A module that the workspace has since the template loaded: its kernel section has the name that one of the image's has.
+            // The kernel that the sessions share keeps its image, and this one takes a process of its own.
+            // The base's import graph, which the template let go of ([`Artifacts::trim_for_template`]).
+            let whole = cx.artifacts.extended(&base_deps, &base_layout(&base_deps));
+            std::mem::forget(std::mem::replace(&mut cx.artifacts, whole));
+            let sources = &mut cx.e.m.root_kernels.sources;
+            sources.image_slots = None;
+            sources.registered.clear();
+            sources.imported.clear();
+            cx.e.m.kernel_replayed.clear();
+            let own = extra.iter().map(|m| m.header.module.clone());
+            let kernel = crate::kernel::worker::BuildKernel::start_with_trusted_store(&config.set_dir.join("artifacts"))
+                .map_err(|e| (0, format!("start a kernel for the file: {e}")))?;
+            let (lease, unused) = install_kernel(&mut cx, kernel, &base_deps, own, &crate::elab::lean_meta::cache_dir())?;
+            std::mem::forget(lease);
+            unused_in_image = unused;
+            lsp_phase("open: kernel of its own");
+        }
+        let dep_sections = cx.e.m.root_kernels.sources.image.as_ref().map(|(_, sections)| sections.clone());
         lean_meta::add_build_module(&config.module_name);
         lsp_phase("open: session module headers");
         // Read only `is_module` in parallel, dropping each `Artifact` immediately so we never hold
@@ -1195,12 +1234,14 @@ impl LspSession {
             .map(|idx| (layout.deps + idx, idx))
             .collect();
         let mut target_k = old_target_k;
-        let mut target_kernel_name: Option<String> = None;
+        let live_kernel_name = || format!("__leap_lsp_live__{}", config.module_name);
+        let mut target_kernel_name = unused_in_image.contains(&config.module_name).then(live_kernel_name);
         let mut ws_kernel_sections: Option<Vec<(u32, crate::artifact::Hash)>> = None;
         let mut ws_kernel_dep_len = 0usize;
 
         if !extra.is_empty()
             && cx.e.m.kernel.is_some()
+            && cx.e.m.root_kernels.sources.image_slots.is_none()
             && let Some(dep_sections) = dep_sections.as_deref()
         {
             let cache_source = crate::elab::lean_meta::cache_dir();
@@ -1211,7 +1252,7 @@ impl LspSession {
                 &extra,
             ) {
                 let target_in_image = pre.manifest.modules.iter().any(|m| m.name == config.module_name);
-                let live_kernel_name = target_in_image.then(|| format!("__leap_lsp_live__{}", config.module_name));
+                let live_kernel_name = target_in_image.then(live_kernel_name);
                 let mut aligned_layout = layout.clone();
                 if let Some(ref live_name) = live_kernel_name {
                     aligned_layout.names[old_target_k] = live_name.clone();
@@ -1294,6 +1335,7 @@ impl LspSession {
         lean_meta::plan_imports(&cx.e, std::iter::once(target_k as u32));
 
         if let Some(kernel) = &mut cx.e.m.kernel {
+            let sources = &mut cx.e.m.root_kernels.sources;
             let mods: Vec<(u32, String)> = (layout.deps..layout.names.len())
                 .filter(|&k| selected[k] && !in_ws_image.contains(&(k as u32)))
                 .map(|k| {
@@ -1302,14 +1344,14 @@ impl LspSession {
                     } else {
                         layout.names[k].clone()
                     };
-                    (k as u32, name)
+                    (sources.image_index(k as u32), name)
                 })
                 .collect();
             if !mods.is_empty() {
                 kernel
                     .register_modules(&mods)
                     .map_err(|e| (0, format!("register modules: {e}")))?;
-                cx.e.m.root_kernels.sources.registered.extend(mods);
+                sources.registered.extend(mods);
             }
         }
 
@@ -1463,9 +1505,8 @@ impl LspSession {
         }
         lsp_phase("open: enter target module");
 
-        let mut native_module = cx
-            .artifacts
-            .native(target_k, cx.e.m.modules.as_ref().expect("session modules"));
+        let native = cx.artifacts.native(target_k, cx.e.m.modules.as_ref().expect("session modules"));
+        let mut native_module = cx.e.m.root_kernels.sources.image_module(native);
         if let Some(live_name) = target_kernel_name {
             native_module.name = live_name;
         }
@@ -1505,6 +1546,7 @@ impl LspSession {
         lsp_phase("open: begin module and header");
         let init_params_obj = cx.e.lean_meta_lsp_parse_init_params(&config.init_params_json).ok();
         let lean_file_map = cx.e.lean_meta_lsp_mk_file_map(text).ok();
+        cx.e.message_form = lean_file_map.clone().map(|fm| (fm, config.has_widgets));
         let header = header_info(&mut cx.e, &mut fe, &header.to_syntax(), file_map, lean_file_map.as_ref(),
             config.silent_diagnostic_support, config.has_widgets);
         lsp_phase("open: header snapshot");
@@ -1512,6 +1554,7 @@ impl LspSession {
         let snap0 = CommandSnapshot {
             terminal: false,
             raw_end: header_end,
+            parsed: None,
             token_end: header_end,
             elab: cx.e.save_command_snapshot(),
             linters: lean_meta::save_frontend_linters(&mut cx.e),
@@ -1556,6 +1599,7 @@ impl LspSession {
             lean_file_map,
             sticky_messages: Vec::new(),
             cached_doc: None,
+            broken_header: None,
             doc_complete: false,
             inlay_hint_state: None,
             inlay_hint_pending_first_after_edit: false,
@@ -1652,6 +1696,55 @@ impl LspSession {
         Ok((keep, resubmitted))
     }
 
+    /// The commands that an edit whose first change is at `diff_pos` leaves as they are: up to the first number, those whose
+    /// own text, trailing whitespace included, ends before it. Up to the second, also what the parser read behind them does.
+    /// What a parser function in Lean read isn't known: as stock's server, take it to be no more than the next two commands.
+    fn commands_before(&self, diff_pos: usize) -> (usize, usize) {
+        // Nothing goes on after a command that ends the file.
+        let own = self.snapshots[1..].iter().take_while(|s| !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos);
+        let own: Vec<_> = own.enumerate().map(|(i, s)| s.parsed.as_ref().is_some_and(|p| {
+            p.looked_to <= diff_pos && (!p.opaque || self.snapshots.get(i + 3).is_some_and(|after| after.raw_end < diff_pos))
+        })).collect();
+        (own.len(), own.iter().take_while(|&&sure| sure).count())
+    }
+
+    /// The first command after `sure`, up to `keep`, that the edited text has otherwise: a word after a command can go on
+    /// with it (`dsimp o`, completed to `dsimp only`). The session is at `keep`, where a command that changed the parser
+    /// since can't be parsed again, so that it counts as changed.
+    fn first_parsed_anew(&mut self, sure: usize, keep: usize) -> Option<usize> {
+        let mut anew = None;
+        for i in sure + 1..=keep {
+            let (before, end, snap) = (&self.snapshots[i - 1], &self.snapshots[keep], &self.snapshots[i]);
+            let parsed = snap.parsed.expect("a command's parse");
+            let same_parser = before.parser_entries_len == end.parser_entries_len
+                && before.registered_parser_decls_len == end.registered_parser_decls_len && before.fe_saved.same(&end.fe_saved);
+            let mut src = Src::new(&mut self.cx.e, None);
+            let again = if same_parser { self.fe.parses_again(&mut self.cx.ps, &mut src, before.file_mark, snap.file_mark, &parsed) } else { None };
+            let Some(again) = again else {
+                anew = Some(i);
+                break;
+            };
+            self.snapshots[i].parsed = Some(again);
+        }
+        self.fe.file.rewind(self.snapshots[keep].file_mark);
+        self.fe.file.errors.clear();
+        self.fe.file.unsupported.clear();
+        anew
+    }
+
+    /// End a pass that a newer edit has cancelled, at the snapshot `keep`: nothing the pass did after it is left.
+    fn cancelled(
+        &mut self, keep: usize, new_text: &str,
+        interrupted_request: Option<(crate::lsp::jsonrpc::RequestId, String, String)>,
+    ) -> ElaborateOutcome {
+        crate::meta::forget_pending();
+        self.cx.e.suppress_elab_errors = false;
+        let keep = self.rollback_to(keep, new_text, true).map_or(0, |(k, _)| k);
+        let valid_end = self.snapshots[keep].raw_end.min(new_text.len());
+        self.last_text = new_text[..valid_end].to_owned();
+        ElaborateOutcome::Cancelled { valid_end, interrupted_request }
+    }
+
     /// Keep a command's snapshot, and free some of those an edit took back. A snapshot is taken back at most once for each
     /// time it is kept, so freeing more than one here bounds them, however the elaboration ends.
     fn push_snapshot(&mut self, snap: CommandSnapshot) {
@@ -1678,19 +1771,25 @@ impl LspSession {
         mut poll_action: impl FnMut(usize) -> Option<CooperativeAction>,
         mut send_response: impl FnMut(crate::lsp::jsonrpc::RequestId, Result<String, String>),
     ) -> ElaborateOutcome {
+        crate::lsp::start_pass(version);
+        // What cancelling swallowed since the last pass would end this pass's first command.
+        crate::meta::forget_pending();
         let new_text = file_map.text();
         self.doc_version = version;
         self.doc_file_map = file_map.clone();
         self.snapshots_valid_for_version = false;
         if !is_initial || self.lean_file_map.is_none() {
             self.lean_file_map = self.cx.e.lean_meta_lsp_mk_file_map(new_text).ok();
+            self.cx.e.message_form = self.lean_file_map.clone().map(|fm| (fm, self.has_widgets));
         }
         self.doc_complete = false;
         self.cached_doc = None;
+        self.broken_header = None;
 
         // 1. Check header for changes or parse errors.
         match plan::parse_imports(new_text) {
             Err((pos, err_msg)) => {
+                self.broken_header = Some(BrokenHeader { at: plan::line_col(new_text, pos), error: err_msg.clone() });
                 let diag = fatal_header_diagnostic(file_map, pos, err_msg);
                 emit(ElaborateEvent::Fatal { diagnostics: vec![diag] });
                 return ElaborateOutcome::Fatal;
@@ -1743,20 +1842,11 @@ impl LspSession {
                 snap.cached_semantic_tokens = None;
                 0
             } else {
-                // Keep all commands whose trailing whitespace ended strictly before `diff_pos`
-                // (so appending comments/whitespace right at `raw_end` reparses that command's
-                // trailing trivia cleanly instead of seeing raw comment text at `has_leading`).
-                let mut keep = 0usize;
-                for i in 1..self.snapshots.len() {
-                    let s = &self.snapshots[i];
-                    // Nothing goes on after a command that ends the file.
-                    if !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
-                        keep = i;
-                    } else {
-                        break;
-                    }
-                }
-                match self.rollback_to(keep, new_text, false) {
+                let (keep, sure) = self.commands_before(diff_pos);
+                match self.rollback_to(keep, new_text, false).and_then(|(keep, n)| match self.first_parsed_anew(sure, keep) {
+                    None => Ok((keep, n)),
+                    Some(anew) => self.rollback_to(anew - 1, new_text, false).map(|(keep, more)| (keep, n + more)),
+                }) {
                     Ok((actual_keep, n)) => {
                         kernel_resubmitted = n;
                         actual_keep
@@ -1795,6 +1885,18 @@ impl LspSession {
             env_len: usize,
             extra_names: Vec<crate::name::Name>,
             lint: Option<crate::elab::lean_meta::PendingCommandLint>,
+            shown: Option<Shown>,
+        }
+        /// What was published of a command when its elaboration ended, before its kernel checks and linters. Its finished
+        /// messages take the place of these.
+        struct Shown {
+            /// The command's own messages and those of its report.
+            messages: [Vec<Rc<LogMessage>>; 2],
+            /// How many of each are final.
+            known: [usize; 2],
+            /// How many the snapshot has of them.
+            diagnostics: usize,
+            interactive: usize,
         }
         // Kernel positions are captured with the editor snapshot. Releasing a command
         // advances diagnostics and the stateful linters only through the next boundary.
@@ -1803,6 +1905,10 @@ impl LspSession {
         // imports at startup. Flushed in command order as soon as imports finish, the bound is reached,
         // or a non-overlap-safe command arrives.
         let mut pending_import_lints: std::collections::VecDeque<PendingKernel> = std::collections::VecDeque::new();
+
+        // Whether the engine can have been stopped in this pass, which it reports as a limit reached: what was made
+        // since the last time this was false isn't kept.
+        let stopped = || is_cancelled() || crate::lsp::is_cancelled();
 
         // The worker discards this session on a host failure, or hands the taken request back to
         // its queue if cancellation interrupts the pending-lint drain before `send_response`.
@@ -1822,18 +1928,11 @@ impl LspSession {
 
         macro_rules! finish_pending_entry {
             ($pk:expr, $finish_ok:expr, $take_cp:expr, $linters_end:expr) => {{
-                let PendingKernel { snap_idx, cmd_start: prev_cmd_start, env_len: prev_env_len, extra_names, lint } = $pk;
+                let PendingKernel { snap_idx, cmd_start: prev_cmd_start, env_len: prev_env_len, extra_names, lint, shown } = $pk;
                 if is_cancelled() {
                     pending_import_lints.clear();
-                    self.cx.e.suppress_elab_errors = false;
                     let last_idx = snap_idx.saturating_sub(1);
-                    let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                    let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                    self.last_text = new_text[..valid_end].to_owned();
-                    return ElaborateOutcome::Cancelled {
-                        valid_end,
-                        interrupted_request: active_request.take(),
-                    };
+                    return self.cancelled(last_idx, new_text, active_request.take());
                 }
                 let finish_ok: bool = $finish_ok;
                 let mut sync_msgs: Vec<Rc<LogMessage>> = Vec::new();
@@ -1859,8 +1958,38 @@ impl LspSession {
                         Ok((msgs, extra_errors, linted_trees, sync_msg_count)) => {
                             let (rendered, _) = self.cx.e.command_messages_from(msgs, extra_errors, &top_ref);
                             let split = sync_msg_count.min(rendered.len());
-                            sync_msgs.extend(rendered[..split].iter().cloned());
-                            refusal_msgs.extend(rendered[split..].iter().cloned());
+                            let finished = [&rendered[..split], &rendered[split..]];
+                            let same = |a: &[Rc<LogMessage>], b: &[Rc<LogMessage>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.shows_as(b));
+                            match shown {
+                                Some(shown) => {
+                                    let early = [0, 1].map(|i| &shown.messages[i][shown.known[i]..]);
+                                    if same(early[0], finished[0]) && finished[1].get(..early[1].len()).is_some_and(|f| same(early[1], f)) {
+                                        refusal_msgs.extend(finished[1][early[1].len()..].iter().cloned());
+                                    } else {
+                                        let now = [0, 1].map(|i| [&shown.messages[i][..shown.known[i]], finished[i]].concat());
+                                        let all = now.concat();
+                                        let snap = &mut self.snapshots[snap_idx];
+                                        snap.diagnostics.splice(..shown.diagnostics, messages_to_diagnostics(&all, file_map, self.silent_diagnostic_support));
+                                        if let Some(si) = snap.snap_input.as_mut() {
+                                            si.replace_messages([0, 1].map(|i| extract_lean_messages(&shown.messages[i]).len()), [0, 1].map(|i| extract_lean_messages(&now[i])));
+                                        }
+                                        snap.prepared_snap = None;
+                                        if let Some(fm) = self.lean_file_map.as_ref() {
+                                            let interactive = messages_to_interactive_diags(&mut self.cx.e, fm.borrow(), &all, file_map, self.has_widgets);
+                                            self.snapshots[snap_idx].interactive_diags.splice(..shown.interactive, interactive);
+                                        }
+                                        self.cached_doc = None;
+                                        emit(ElaborateEvent::Diagnostics {
+                                            diagnostics: self.snapshots.iter().flat_map(|s| s.diagnostics.iter().cloned()).collect(),
+                                            is_incremental: false,
+                                        });
+                                    }
+                                }
+                                None => {
+                                    sync_msgs.extend(finished[0].iter().cloned());
+                                    refusal_msgs.extend(finished[1].iter().cloned());
+                                }
+                            }
                             if !linted_trees.is_empty() {
                                 if let Some(si) = self.snapshots[snap_idx].snap_input.as_mut() {
                                     si.replace_trees(linted_trees);
@@ -1876,17 +2005,10 @@ impl LspSession {
                         }
                     }
                 }
-                if is_cancelled() {
+                if stopped() {
                     pending_import_lints.clear();
-                    self.cx.e.suppress_elab_errors = false;
                     let last_idx = snap_idx.saturating_sub(1);
-                    let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                    let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                    self.last_text = new_text[..valid_end].to_owned();
-                    return ElaborateOutcome::Cancelled {
-                        valid_end,
-                        interrupted_request: active_request.take(),
-                    };
+                    return self.cancelled(last_idx, new_text, active_request.take());
                 }
                 check_internal_failure!();
                 if !extra_names.is_empty() {
@@ -1963,6 +2085,11 @@ impl LspSession {
                         }
                     }
                     self.cached_doc = None;
+                }
+                if stopped() {
+                    pending_import_lints.clear();
+                    let last_idx = snap_idx.saturating_sub(1);
+                    return self.cancelled(last_idx, new_text, active_request.take());
                 }
                 if let Some(cp) = cp {
                     for s in &mut self.snapshots[snap_idx..end] {
@@ -2096,6 +2223,7 @@ impl LspSession {
                             env_len: self.cx.e.m.env.len(),
                             extra_names,
                             lint: None,
+                            shown: None,
                         });
                     }
                     if let Some(t0) = t_k0 {
@@ -2173,13 +2301,7 @@ impl LspSession {
                                 check_internal_failure!();
                                 if is_cancelled() {
                                     let last_idx = earliest_unlinted_snap!();
-                                    let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                                    let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                                    self.last_text = new_text[..valid_end].to_owned();
-                                    return ElaborateOutcome::Cancelled {
-                                        valid_end,
-                                        interrupted_request: active_request.take(),
-                                    };
+                                    return self.cancelled(last_idx, new_text, active_request.take());
                                 }
                                 let res = {
                                     let (id, m, p) = active_request.as_ref().unwrap();
@@ -2208,13 +2330,7 @@ impl LspSession {
         loop {
             if is_cancelled() {
                 let last_idx = earliest_unlinted_snap!();
-                let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                self.last_text = new_text[..valid_end].to_owned();
-                return ElaborateOutcome::Cancelled {
-                    valid_end,
-                    interrupted_request: None,
-                };
+                return self.cancelled(last_idx, new_text, None);
             }
             let heap_start = lean_rt::obj::small_object_reserved();
             let cmd_start = self.fe.file.pos as usize;
@@ -2231,6 +2347,7 @@ impl LspSession {
                 self.fe.next_command(&mut self.cx.ps, &mut src)
             };
             let cmd_raw_end = self.fe.file.pos as usize;
+            let cmd_parsed = self.fe.file.parsed(&stx);
             let cmd_token_end = stx
                 .tail_info()
                 .and_then(crate::parse::stx::Info::end)
@@ -2242,13 +2359,7 @@ impl LspSession {
                 on_command_parsed(cmd_start, cmd_token_end, cmd_raw_end);
                 if is_cancelled() {
                     let last_idx = earliest_unlinted_snap!();
-                    let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                    let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                    self.last_text = new_text[..valid_end].to_owned();
-                    return ElaborateOutcome::Cancelled {
-                        valid_end,
-                        interrupted_request: None,
-                    };
+                    return self.cancelled(last_idx, new_text, None);
                 }
             }
 
@@ -2281,13 +2392,7 @@ impl LspSession {
                 service_coop!(eof);
                 if is_cancelled() {
                     let last_idx = earliest_unlinted_snap!();
-                    let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                    let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                    self.last_text = new_text[..valid_end].to_owned();
-                    return ElaborateOutcome::Cancelled {
-                        valid_end,
-                        interrupted_request: None,
-                    };
+                    return self.cancelled(last_idx, new_text, None);
                 }
                 flush_import_lints!(true);
                 drain_pending_kernel!();
@@ -2302,13 +2407,7 @@ impl LspSession {
                 cmd_msgs.extend(eoi_msgs);
                 if is_cancelled() {
                     let last_idx = earliest_unlinted_snap!();
-                    let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                    let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                    self.last_text = new_text[..valid_end].to_owned();
-                    return ElaborateOutcome::Cancelled {
-                        valid_end,
-                        interrupted_request: None,
-                    };
+                    return self.cancelled(last_idx, new_text, None);
                 }
                 let (kernel_msgs, kernel_diags) = finish_kernel!(cmd_start, heap_start);
                 cmd_msgs.extend(kernel_msgs);
@@ -2341,6 +2440,7 @@ impl LspSession {
             let top_ref = stx.to_syntax();
             let mut cmd_const_names: Vec<crate::name::Name> = Vec::new();
             let mut captured_lint: Option<crate::elab::lean_meta::PendingCommandLint> = None;
+            let mut shown: Option<Shown> = None;
             self.cx.e.enter_top_level_command(&stx, &self.fe.file.src);
             self.cx.e.end_of_input = is_eoi;
             self.cx.e.suppress_elab_errors = stx.has_missing()
@@ -2357,6 +2457,7 @@ impl LspSession {
                 self.fe.file.src.clone(),
                 None::<crate::elab::command::HandlerScope>,
             )]);
+            let mut broken_off = false;
             while let Some((cmd, text_rc, hscope)) = todo.pop_front() {
                 self.cx.e.set_parser_view(crate::elab::syntax_cmds::elab_host::ParserView {
                     scope: self.fe.scope().clone(),
@@ -2383,6 +2484,8 @@ impl LspSession {
                 self.cx.ps.put(ps_back);
                 self.parser_entries = entries_back;
                 if is_cancelled() {
+                    r.unwrap_or_else(crate::meta::Ex::forget);
+                    broken_off = true;
                     break;
                 }
                 let r = r.or_else(|x| match x.into_caught() {
@@ -2423,7 +2526,7 @@ impl LspSession {
                 }
                 let last_handler = todo.is_empty() && self.cx.e.effects.commands.is_empty();
                 // The command's task logs around its linters, as the file frontend reports them.
-                if !last_handler && let Err(x) = self.cx.e.report_task_logs(0) {
+                if !last_handler && let Err(x) = self.cx.e.report_task_logs_so_far() {
                     let _ = self.cx.e.with_ref(&top_ref, |e| e.log_command_exception(x));
                 }
                 if last_handler {
@@ -2440,8 +2543,17 @@ impl LspSession {
                             info.map(|info| self.cx.e.capture_pending_lint(&top_ref, all.clone(), info)).transpose()
                         });
                         match pending {
-                            Ok(Some(lint)) => {
+                            Ok(Some(mut lint)) => {
                                 cmd_info = Some(lint.info.clone());
+                                // The next command can take long, and this one's kernel checks and linters end only after it began.
+                                // Without them, they come with the linters'.
+                                if let Ok(early) = self.cx.e.pending_messages(&mut lint) && early.iter().any(|m| !m.is_empty()) {
+                                    let known = [cmd_msgs.len(), report_msgs.len()];
+                                    let [own, of_tasks] = early;
+                                    cmd_msgs.extend(own);
+                                    report_msgs.extend(of_tasks);
+                                    shown = Some(Shown { messages: [cmd_msgs.clone(), report_msgs.clone()], known, diagnostics: 0, interactive: 0 });
+                                }
                                 captured_lint = Some(lint);
                                 deferred = true;
                             }
@@ -2546,17 +2658,11 @@ impl LspSession {
                 }
             }
 
-            if is_cancelled() {
+            if broken_off || stopped() {
                 drop(captured_lint);
                 let _ = self.cx.e.take_command_messages();
                 let last_idx = earliest_unlinted_snap!();
-                let actual_keep = self.rollback_to(last_idx, new_text, true).map_or(0, |(k, _)| k);
-                let valid_end = self.snapshots[actual_keep].raw_end.min(new_text.len());
-                self.last_text = new_text[..valid_end].to_owned();
-                return ElaborateOutcome::Cancelled {
-                    valid_end,
-                    interrupted_request: None,
-                };
+                return self.cancelled(last_idx, new_text, None);
             }
 
             self.cx.e.suppress_elab_errors = false;
@@ -2624,6 +2730,7 @@ impl LspSession {
             all_cmd_msgs.extend(report_msgs.iter().cloned());
             let mut cmd_diags =
                 messages_to_diagnostics(&all_cmd_msgs, file_map, self.silent_diagnostic_support);
+            if let Some(shown) = &mut shown { shown.diagnostics = cmd_diags.len(); }
             cmd_diags.extend(extra_diags);
             if !cmd_diags.is_empty() {
                 emit(ElaborateEvent::Diagnostics {
@@ -2654,6 +2761,7 @@ impl LspSession {
                     )
                 })
                 .unwrap_or_default();
+            if let Some(shown) = &mut shown { shown.interactive = interactive_diags.len(); }
 
             if let Some(t0) = t_cmd_snap0 {
                 t_snap_input_ns += t0.elapsed().as_nanos();
@@ -2674,6 +2782,7 @@ impl LspSession {
             let snap = CommandSnapshot {
                 terminal,
                 raw_end: cmd_raw_end,
+                parsed: Some(cmd_parsed),
                 token_end: cmd_token_end,
                 elab: self.cx.e.save_command_snapshot(),
                 linters: lean_meta::save_frontend_linters(&mut self.cx.e),
@@ -2697,6 +2806,12 @@ impl LspSession {
             if let Some(t0) = t_cmd_save0 {
                 t_save_snap_ns += t0.elapsed().as_nanos();
             }
+            // Its messages and info were prepared after its elaboration.
+            if stopped() {
+                drop(captured_lint);
+                let last_idx = earliest_unlinted_snap!();
+                return self.cancelled(last_idx, new_text, None);
+            }
             let new_snap_idx = self.snapshots.len();
             self.push_snapshot(snap);
             if imports_in_flight {
@@ -2708,6 +2823,7 @@ impl LspSession {
                         env_len,
                         extra_names: import_extra,
                         lint: captured_lint,
+                        shown,
                     });
                     if pending_import_lints.len() >= MAX_PENDING_IMPORT_LINTS {
                         flush_import_lints!(true);
@@ -2715,7 +2831,7 @@ impl LspSession {
                 }
             } else if captured_lint.is_some() || !extra_names.is_empty() {
                 let entry = PendingKernel {
-                    snap_idx: new_snap_idx, cmd_start, env_len, extra_names, lint: captured_lint,
+                    snap_idx: new_snap_idx, cmd_start, env_len, extra_names, lint: captured_lint, shown,
                 };
                 if submission_failed {
                     // There is no receipt for the failed submission. The command
@@ -2781,13 +2897,21 @@ impl LspSession {
             return Ok((doc.clone(), init));
         }
         let fm = self.lean_file_map.clone().ok_or_else(|| "fileMap unavailable".to_owned())?;
-        let header = self
-            .snapshots
-            .first_mut()
-            .and_then(|s| s.input(&mut self.cx.e))
-            .ok_or_else(|| "header snapshot unavailable".to_owned())?;
-        let mut prepared: Vec<lean_rt::obj::Obj> = Vec::with_capacity(self.snapshots.len().saturating_sub(1));
-        for s in self.snapshots.iter_mut().skip(1) {
+        let (header, commands, diags) = match &self.broken_header {
+            Some(BrokenHeader { at, error }) => {
+                let input = self.cx.e.failed_header_input(self.doc_file_map.text().len())?.read(&mut self.cx.e)?;
+                let diag = self.cx.e.lean_meta_lsp_error_to_interactive_diag(fm.borrow(), *at, error, self.has_widgets)?;
+                (Some(input), &mut [][..], vec![diag])
+            }
+            None => {
+                let diags = self.snapshots.iter().flat_map(|s| s.interactive_diags.iter().cloned()).collect();
+                let (header, commands) = self.snapshots.split_first_mut().ok_or_else(|| "header snapshot unavailable".to_owned())?;
+                (header.input(&mut self.cx.e), commands, diags)
+            }
+        };
+        let header = header.ok_or_else(|| "header snapshot unavailable".to_owned())?;
+        let mut prepared: Vec<lean_rt::obj::Obj> = Vec::with_capacity(commands.len());
+        for s in commands {
             if s.prepared_snap.is_none()
                 && let Some(input) = s.input(&mut self.cx.e)
             {
@@ -2798,7 +2922,6 @@ impl LspSession {
                 prepared.push(prep.clone());
             }
         }
-        let diags: Vec<lean_rt::obj::Obj> = self.snapshots.iter().flat_map(|s| s.interactive_diags.iter().cloned()).collect();
         let sticky: Vec<lean_rt::obj::Obj> = self
             .sticky_messages
             .iter()
@@ -2814,7 +2937,7 @@ impl LspSession {
             &refs(&prepared),
             &refs(&diags),
             &refs(&sticky),
-            self.doc_complete,
+            self.doc_complete || self.broken_header.is_some(),
         )?;
         self.cached_doc = Some(doc.clone());
         Ok((doc, init))
@@ -2954,15 +3077,8 @@ impl LspSession {
         if diff_pos <= self.header_end {
             return Ok(lean_meta::encode_semantic_tokens_envelope(&[], Some(false)));
         }
-        let mut keep = 0usize;
-        for i in 1..self.snapshots.len() {
-            let s = &self.snapshots[i];
-            if s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
-                keep = i;
-            } else {
-                break;
-            }
-        }
+        // Of the later ones, the edited text may have other commands.
+        let (_, keep) = self.commands_before(diff_pos);
         let data = self.collect_semantic_tokens_up_to(pre_edit_file_map, keep + 1, 0, None)?;
         Ok(lean_meta::encode_semantic_tokens_envelope(&data, Some(false)))
     }
@@ -3118,16 +3234,23 @@ impl LspSession {
         self.code_action_docs.remove(id);
     }
 
+    /// `version` has the text of the last pass, which got to its end.
+    pub(crate) fn adopt_version(&mut self, version: i64) {
+        crate::lsp::start_pass(version);
+        self.doc_version = version;
+        self.cached_doc = None;
+    }
+
     /// Advance background `$/leap/moduleRefs` collection by at most one uncached snapshot so
     /// interactive requests and edits can preempt between snapshots; once every snapshot is cached,
-    /// encode and return the notification JSON for `version`.
+    /// put together and return the notification JSON for `version`.
     pub(crate) fn step_module_refs(&mut self, version: i64) -> Result<ModuleRefsStep, String> {
         let fm = self.lean_file_map.clone().ok_or_else(|| "fileMap unavailable".to_owned())?;
         for i in 0..self.snapshots.len() {
             if self.snapshots[i].cached_refs.is_none()
                 && let Some(snap) = self.snapshots[i].input(&mut self.cx.e)
             {
-                let refs = self.cx.e.lean_meta_lsp_collect_snap_refs(fm.borrow(), snap.borrow())?;
+                let refs = self.cx.e.lean_meta_lsp_encode_snap_refs(fm.borrow(), snap.borrow())?;
                 self.snapshots[i].cached_refs = Some(refs);
                 return Ok(ModuleRefsStep::Pending);
             }
@@ -3137,16 +3260,13 @@ impl LspSession {
             .first_mut()
             .and_then(|s| s.input(&mut self.cx.e))
             .ok_or_else(|| "header snapshot unavailable".to_owned())?;
-        let cached: Vec<lean_rt::obj::Obj> = self
-            .snapshots
-            .iter()
-            .filter_map(|s| s.cached_refs.clone())
-            .collect();
-        let part_refs: Vec<lean_rt::obj::Ref<'_>> = cached.iter().map(|o| o.borrow()).collect();
-        self.cx
-            .e
-            .lean_meta_lsp_encode_module_refs(version, &self.module_name, header.borrow(), &part_refs)
-            .map(ModuleRefsStep::Ready)
+        let imports = self.cx.e.lean_meta_lsp_encode_direct_imports(header.borrow())?;
+        let module = serde_json::Value::from(self.module_name.as_str());
+        let parts: Vec<&str> = self.snapshots.iter().filter_map(|s| s.cached_refs.as_deref()).collect();
+        Ok(ModuleRefsStep::Ready(format!(
+            r#"{{"version":{version},"module":{module},"isSetupFailure":false,"directImports":{imports},"parts":[{}]}}"#,
+            parts.join(",")
+        )))
     }
 
     pub(crate) fn dispatch_request(
@@ -3194,6 +3314,12 @@ fn collect_import_nodes(
     for child in stx.args() {
         collect_import_nodes(child, import_kind, out);
     }
+}
+
+/// The error of a header that doesn't parse, at a line and column as Lean counts them.
+struct BrokenHeader {
+    at: (usize, usize),
+    error: String,
 }
 
 struct HeaderInfo {
@@ -3284,6 +3410,10 @@ fn messages_to_interactive_diags(
         if m.reported {
             continue;
         }
+        if let Some(written) = m.interactive.get() {
+            out.push(written.clone());
+            continue;
+        }
         let start_byte = file_map.lsp_to_utf8(file_map.lean_pos_to_lsp(m.line, m.column));
         let end_byte = m
             .end
@@ -3327,7 +3457,7 @@ fn resubmit_retained_prefix(
     let mut saved_holds: Vec<Option<crate::env::Const>> = Vec::with_capacity(own_refs.len());
     let mut saved_limits = Vec::new();
     for &c in own_refs {
-        if let Some(idx) = env.index_of(c.name) {
+        if let Some(idx) = env.unseen_index_of(c.name) {
             saved_holds.push(kernel.held_replacement_of(idx));
             if let Some(lim) = kernel.check_limit_of(idx) {
                 saved_limits.push((idx, lim));
@@ -3373,7 +3503,7 @@ fn resubmit_retained_prefix(
 
 /// Generate a non-zero, non-repeating 64-bit RPC session ID using OS entropy so session IDs
 /// never collide across open files, Restart File, or Server Restart (matching stock
-/// `RpcSession.new`, without altering `IO.getRandomBytes`'s determinism for file builds).
+/// `RpcSession.new`).
 fn fresh_rpc_session_id() -> u64 {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3592,7 +3722,7 @@ mod tests {
             unsafe_: false,
         };
         let env = Env::new(vec![c_nat.clone(), c_zero.clone(), c_succ.clone(), c_deep.clone(), c_bad.clone()]);
-        let deep_idx = env.index_of(deep_n).unwrap();
+        let deep_idx = env.unseen_index_of(deep_n).unwrap();
         let native = NativeModule {
             index: 0,
             name: "Test".into(),
@@ -3664,15 +3794,10 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Cancelling while `service_coop!` drains deferred linters (`finish_pending_entry!`) must roll
-    /// back the unlinted snapshot and return the taken request instead of marking an interrupted
-    /// lint snapshot `kernel_checked`; the next document version must then produce the exact same
-    /// diagnostics as a clean run.
-    #[test]
-    fn cancelled_coop_drain_rolls_back_and_matches_clean_diagnostics() {
-        const CHILD: &str = "LEAP_TEST_COOP_DRAIN_CANCEL_CHILD";
-        const DIAGS_MARKER: &str = "COOP_DRAIN_DIAGS=";
-        let find_toolchain_set = || -> Option<std::path::PathBuf> {
+    /// How the test `test` runs itself in a process of its own for a mode, given in the variable `child`, and gets back what
+    /// that printed after `marker`. None where there is no toolchain set or no `leap-elab` to run a session with.
+    fn session_child(test: &'static str, child: &'static str, marker: &'static str) -> Option<impl Fn(&str) -> String> {
+        let set = || -> Option<std::path::PathBuf> {
             if let Some(dir) = std::env::var_os("LEAP_TOOLCHAIN").map(std::path::PathBuf::from)
                 && dir.join("modules.txt").is_file()
             {
@@ -3691,46 +3816,516 @@ mod tests {
             let dir = std::path::PathBuf::from(std::env::var_os("HOME")?).join("code/leap-scratch/deps/leap").join(key);
             dir.join("modules.txt").is_file().then_some(dir)
         };
+        let Some(set_dir) = set() else {
+            eprintln!("{test}: skipped (no toolchain set)");
+            return None;
+        };
+        let exe = std::env::current_exe().expect("test binary");
+        if !exe.ancestors().skip(1).any(|d| d.join("leap-elab").is_file()) {
+            eprintln!("{test}: skipped (no sibling leap-elab)");
+            return None;
+        }
+        Some(move |mode: &str| {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", &format!("build::lsp_env::tests::{test}"), "--nocapture"])
+                .env(child, mode)
+                .env("LEAP_TOOLCHAIN", &set_dir)
+                .env("LEAP_NATIVE", "off")
+                .env("LEAP_NO_INSTR", "1")
+                .output()
+                .expect("run child session test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "mode={mode} failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            stdout
+                .lines()
+                .find_map(|l| l.strip_prefix(marker))
+                .unwrap_or_else(|| panic!("mode={mode} missing {marker} in:\n{stdout}"))
+                .to_owned()
+        })
+    }
 
-        if std::env::var_os(CHILD).is_none() {
-            let Some(set_dir) = find_toolchain_set() else {
-                eprintln!(
-                    "cancelled_coop_drain_rolls_back_and_matches_clean_diagnostics: skipped (no toolchain set)"
-                );
-                return;
-            };
-            let exe = std::env::current_exe().expect("test binary");
-            if !exe.ancestors().skip(1).any(|d| d.join("leap-elab").is_file()) {
-                eprintln!(
-                    "cancelled_coop_drain_rolls_back_and_matches_clean_diagnostics: skipped (no sibling leap-elab)"
-                );
-                return;
+    /// A session on `text` as `Test.lean` in `dir`, which is made anew.
+    fn open_session(dir: &std::path::Path, text: &str) -> super::LspSession {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let file_path = dir.join("Test.lean");
+        let cfg = super::SessionConfig {
+            set_dir: std::env::var_os("LEAP_TOOLCHAIN").expect("LEAP_TOOLCHAIN").into(),
+            uri: crate::lsp::protocol::path_to_uri(&file_path),
+            file_path,
+            module_name: "Test".into(),
+            settings: None,
+            natives: Default::default(),
+            precompiled: Vec::new(),
+            plugins: Vec::new(),
+            olean_search_path: Vec::new(),
+            workspace_roots: None,
+            silent_diagnostic_support: false,
+            init_params_json: "{}".into(),
+            has_widgets: false,
+        };
+        let opening = super::LspSession::opening(&cfg, text).expect("opening");
+        let base = super::LspBase::load(opening.base, opening.set, &mut |_| {}).expect("LspBase::load");
+        super::LspSession::enter(base, cfg, &opening.modules, &super::FileMap::new(text)).expect("LspSession::enter")
+    }
+
+    type Diags = Vec<(u32, u32, Option<u8>, String)>;
+
+    fn collect_diags(ev: super::ElaborateEvent, acc: &mut Diags) {
+        if let super::ElaborateEvent::Diagnostics { diagnostics, is_incremental } = ev {
+            if !is_incremental {
+                acc.clear();
             }
-            let run_child = |mode: &str| -> String {
-                let out = std::process::Command::new(&exe)
-                    .args([
-                        "--exact",
-                        "build::lsp_env::tests::cancelled_coop_drain_rolls_back_and_matches_clean_diagnostics",
-                        "--nocapture",
-                    ])
-                    .env(CHILD, mode)
-                    .env("LEAP_TOOLCHAIN", &set_dir)
-                    .env("LEAP_NATIVE", "off")
-                    .env("LEAP_NO_INSTR", "1")
-                    .output()
-                    .expect("run child session test");
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                assert!(
-                    out.status.success(),
-                    "mode={mode} failed:\nstdout:\n{stdout}\nstderr:\n{}",
-                    String::from_utf8_lossy(&out.stderr)
+            for d in diagnostics {
+                acc.push((d.range.start.line, d.range.start.character, d.severity, d.message));
+            }
+        }
+    }
+
+    /// A pass can be cancelled at any moment, in the middle of a tactic or while its messages are made. The next one, after
+    /// an edit further down that keeps what the cancelled one finished, has the messages of a clean run.
+    #[test]
+    fn a_cancelled_pass_leaves_nothing_behind() {
+        const CHILD: &str = "LEAP_TEST_CANCELLED_PASS_CHILD";
+        const MARKER: &str = "CANCELLED_PASS_WRONG=";
+        const ROUNDS: u32 = 24;
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_cancelled_pass_leaves_nothing_behind", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "[]");
+            return;
+        }
+        // Definitions that take a moment each: theirs is the exception that ends the command. Both edits stay on their lines.
+        let text = |top: u32, broken: bool| {
+            let mut t = format!("import Init\ndef step0 (n : Nat) : Nat := n + 1 -- {top}\n");
+            for i in 1..16 {
+                let sum: Vec<String> = (0..24).map(|k| format!("(n + {k}) * step{} (n + {k})", i - 1)).collect();
+                t += &format!("def step{i} (n : Nat) : Nat := {}\n", sum.join(" + "));
+            }
+            t + "theorem uses (n : Nat) : step15 n = step15 n := rfl\n"
+                + &format!("theorem last (n : Nat) : n ≤ n + 1 := by {}\n", if broken { "exact nope" } else { "omega" })
+        };
+        let dir = std::env::temp_dir().join(format!("leap-cancelled-pass-{}", std::process::id()));
+        let mut sess = open_session(&dir, &text(0, true));
+        let mut pass = |version: i64, text: &str, is_cancelled: &dyn Fn() -> bool| {
+            let mut diags = Diags::new();
+            let outcome = sess.elaborate(
+                &super::FileMap::new(text), version, version == 1, is_cancelled, |ev| collect_diags(ev, &mut diags),
+                |_, _, _| {}, |_| None, |_, _| {},
+            );
+            (outcome, diags)
+        };
+        let (outcome, clean) = pass(1, &text(0, true), &|| false);
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        assert!(matches!(&clean[..], [(_, _, Some(1), m)] if m.contains("nope")), "{clean:?}");
+        let began = std::time::Instant::now();
+        pass(2, &text(1, true), &|| false);
+        let whole = began.elapsed();
+        let (mut wrong, mut cancelled) = (Vec::new(), 0);
+        for round in 0..ROUNDS {
+            let version = 3 + 2 * i64::from(round);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(whole * round / ROUNDS);
+                    // In the order of the server's reader.
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    crate::lsp::cancel_before(version + 1);
+                });
+                let (outcome, _) = pass(version, &text(round % 2, false), &|| stop.load(std::sync::atomic::Ordering::Acquire));
+                cancelled += u32::from(matches!(outcome, super::ElaborateOutcome::Cancelled { .. }));
+            });
+            let (outcome, diags) = pass(version + 1, &text(round % 2, true), &|| false);
+            assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+            if diags != clean {
+                wrong.push((round, diags));
+            }
+        }
+        assert!(cancelled > ROUNDS / 2, "only {cancelled} passes were cancelled");
+        println!("{MARKER}{}", serde_json::to_string(&wrong).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The editor's text of a message and its form for the info view are made together: writing a goal with its context can
+    /// take longer than the proof.
+    #[test]
+    fn a_message_is_written_once() {
+        const CHILD: &str = "LEAP_TEST_MESSAGE_ONCE_CHILD";
+        const MARKER: &str = "MESSAGE_ONCE=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_message_is_written_once", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "[\"x\",[[3,0,1,\"written\"]]]");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-message-once-{}", std::process::id()));
+        let written = dir.join("written");
+        // The message adds an `x` to the file each time it is written.
+        let text = format!("import Lean\nopen Lean Elab Command\n\nrun_cmd logError (.lazy fun _ => do\n  \
+            discard <| (IO.FS.withFile {written:?} .append (·.putStr \"x\")).toBaseIO\n  return m!\"written\")\n");
+        let mut session = open_session(&dir, &text);
+        let mut diags = Diags::new();
+        let outcome = session.elaborate(
+            &super::FileMap::new(&text), 1, true, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+        );
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        let written = std::fs::read_to_string(&written).unwrap_or_default();
+        println!("{MARKER}{}", serde_json::to_string(&(written, diags)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text typed one character after the other, and deleted again, has the messages of the same text elaborated from the
+    /// start after each of them. What is typed goes on with the command above it, ends it, or begins one of its own, and
+    /// which of these can change with every character (`dsimp o`, `dsimp only`).
+    #[test]
+    fn typed_text_has_the_messages_of_a_fresh_elaboration() {
+        const CHILD: &str = "LEAP_TEST_TYPED_TEXT_CHILD";
+        const MARKER: &str = "TYPED_TEXT_MESSAGES=";
+        type Messages = Vec<(String, Diags)>;
+        let Ok(mode) = std::env::var(CHILD) else {
+            let Some(run_child) = session_child("typed_text_has_the_messages_of_a_fresh_elaboration", CHILD, MARKER) else { return };
+            let [typed, fresh] = std::thread::scope(|scope| {
+                ["typed", "fresh"].map(|mode| scope.spawn(|| serde_json::from_str::<Messages>(&run_child(mode)).unwrap())).map(|t| t.join().unwrap())
+            });
+            assert_eq!(typed.len(), fresh.len());
+            for (typed, fresh) in typed.iter().zip(&fresh) { assert_eq!(typed, fresh, "typed, and elaborated from the start"); }
+            return;
+        };
+        let proof = "theorem below (a b : Nat) (h : (fun x => x + 0) a = b) : a = b ∧ True := by\n  have k := h\n";
+        // A command whose parser, written in Lean, fails when a `!` comes anywhere after it.
+        let reads_ahead = "open Lean Parser Elab Command\n\
+            def quiet : Parser := { fn := fun c s => if (c.extract s.pos c.endPos).contains '!' then s.mkError \"quiet\" else s }\n\
+            @[combinator_formatter quiet] def quiet.formatter : PrettyPrinter.Formatter := pure ()\n\
+            @[combinator_parenthesizer quiet] def quiet.parenthesizer : PrettyPrinter.Parenthesizer := pure ()\n\
+            @[command_parser] def ahead := leading_parser \"#ahead\" >> quiet\n\
+            @[command_elab ahead] def elabAhead : CommandElab := fun _ => logInfo \"quiet\"\n\
+            #ahead\n";
+        // The text above, the typed text and the text below.
+        let documents = [
+            (proof, "  dsimp only at h", "\n  exact ⟨h, trivial⟩\n"),
+            (proof, "  simp only [Nat.add_zero] at h ⊢", "\n  exact ⟨h, trivial⟩\n"),
+            (proof, "  obtain rfl | hn := Nat.eq_zero_or_pos a <;> simp_all", "\n\nexample : 1 = 1 := rfl\n"),
+            (proof, "  refine ⟨?_, trivial⟩; exact h", ""),
+            (proof, "  constructor\n  · exact h\n  · trivial", "\n\ntheorem last : True := trivial\n"),
+            (proof, "  exact ⟨by rw [← h], trivial⟩ -- done", "\n\ndef last := 1\n"),
+            ("structure S where\n  x : Nat\n", "  y : Nat := x\n  deriving Repr", "\n\n#check S.y\n"),
+            ("inductive T where\n  | a\n", "  | b (n : Nat) : T", "\n\n#check T.b\n"),
+            ("def f : Nat → Nat\n  | 0 => 0\n", "  | n + 1 => f n\ntermination_by n => n", "\n\n#eval f 3\n"),
+            ("def g (n : Nat) : Nat := go n\n", "where go (n : Nat) : Nat := n + 1", "\n\n#eval g 3\n"),
+            ("def v := 1\n\n", "@[simp] theorem v_eq : v = 1 := rfl", ""),
+            ("structure P where\n  x : Nat\n\n", "/-- A note. -/ @[simp] ", "theorem v_eq : 1 = 1 := rfl\n"),
+            ("def w := 1\n", "open Nat in\nset_option maxRecDepth 100 in", "\ntheorem w_eq : w = 1 := rfl\n"),
+            ("#check Nat.succ 1", " /- open -/", "\n"),
+            ("axiom a : List Nat", " /- open -/", "\n\n#check a\n"),
+            ("def s := \"a\"", " ++ \"b\" ++ s!\"{1}\"", "\n\n#eval s\n"),
+            (reads_ahead, "def x := 1\n-- !", "\n"),
+            ("notation \"⟪\" a \"⟫\" => a + 1\n", "example : ⟪1⟫ = 2 := rfl", "\n"),
+        ];
+        let dir = std::env::temp_dir().join(format!("leap-typed-text-{}", std::process::id()));
+        // A change in the header takes every command back.
+        let text = |header: usize, (above, typed, below): (&str, &str, &str)| format!("import Lean -- {header}\ntheorem first : 1 + 1 = 2 := by\n  decide\n\n{above}{typed}{below}");
+        let header = |version: usize| if mode == "fresh" { version } else { 0 };
+        let mut session = open_session(&dir, &text(header(1), (documents[0].0, "", documents[0].2)));
+        let mut messages = Messages::new();
+        for document in documents {
+            let ends: Vec<usize> = document.1.char_indices().map(|(i, _)| i).chain([document.1.len()]).collect();
+            for &end in ends.iter().chain(ends.iter().rev()) {
+                let version = messages.len() + 1;
+                let typed = &document.1[..end];
+                let text = text(header(version), (document.0, typed, document.2));
+                let mut diags = Diags::new();
+                let outcome = session.elaborate(
+                    &super::FileMap::new(&text), version as i64, version == 1, &|| false, |ev| collect_diags(ev, &mut diags),
+                    |_, _, _| {}, |_| None, |_, _| {},
                 );
-                stdout
-                    .lines()
-                    .find_map(|l| l.strip_prefix(DIAGS_MARKER))
-                    .unwrap_or_else(|| panic!("mode={mode} missing {DIAGS_MARKER} in:\n{stdout}"))
-                    .to_owned()
+                assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+                messages.push((typed.to_owned(), diags));
+            }
+        }
+        println!("{MARKER}{}", serde_json::to_string(&messages).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command's messages come before the next command begins, also those of its proof: its kernel check and its linters,
+    /// which end later, add only their own.
+    #[test]
+    fn a_command_shows_its_messages_before_the_next_begins() {
+        const CHILD: &str = "LEAP_TEST_MESSAGES_BEFORE_NEXT_CHILD";
+        const MARKER: &str = "MESSAGES_BEFORE_NEXT=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_command_shows_its_messages_before_the_next_begins", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "ok");
+            return;
+        }
+        let text = |top: u32| {
+            let mut t = format!("import Init\ndef top : Nat := {top}\n");
+            for i in 0..8 {
+                t += &format!("def wrong{i} : Nat := \"a\"\ntheorem open{i} (n : Nat) : n + top = top + n := by\n  skip\ndef linted{i} (unused{i} : Nat) : Nat := top\n");
+            }
+            t
+        };
+        let dir = std::env::temp_dir().join(format!("leap-messages-before-next-{}", std::process::id()));
+        let mut sess = open_session(&dir, &text(0));
+        for version in 1..4 {
+            let text = text(version as u32);
+            let shown = std::cell::RefCell::new(Diags::new());
+            let outcome = sess.elaborate(
+                &super::FileMap::new(&text), version, version == 1, &|| false, |ev| collect_diags(ev, &mut shown.borrow_mut()),
+                |start, _, _| {
+                    let errors = shown.borrow().iter().filter(|d| d.2 == Some(1)).count();
+                    assert_eq!(errors, text[..start].matches("wrong").count() + text[..start].matches("open").count(), "version {version}, at byte {start}");
+                },
+                |_| None, |_, _| {},
+            );
+            assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+            let shown = shown.into_inner();
+            let mut once = shown.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), shown.len(), "a message came twice: {shown:?}");
+            assert_eq!(shown.iter().filter(|d| d.2 == Some(1)).count(), 16, "{shown:?}");
+            assert_eq!(shown.iter().filter(|d| d.3.contains("unused")).count(), 8, "a linter's warning is missing: {shown:?}");
+        }
+        println!("{MARKER}ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a finished command has takes the place of what was shown of it before. A message whose text is made anew each time
+    /// it is formatted comes once, and one of a task that ends late comes at its place, also after an edit further down.
+    /// The kernel checks `slow` so long that, once the Lean code is loaded, its linters run when the tasks of `late` are
+    /// queued, and end before these do.
+    #[test]
+    fn a_finished_command_has_its_messages_once_and_in_order() {
+        const CHILD: &str = "LEAP_TEST_FINISHED_MESSAGES_CHILD";
+        const MARKER: &str = "FINISHED_MESSAGES=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_finished_command_has_its_messages_once_and_in_order", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "ok");
+            return;
+        }
+        let text = |slow: u32, last: u32| format!("{}theorem slow : leaves 13 {slow} < 1000003 := by kernel_decide\n{}def last : Nat := {last}\n", r#"import Lean
+open Lean Elab Tactic Language
+elab "log_task " ms:num text:str : tactic => do
+  let log := MessageLog.empty.add { fileName := "", pos := ⟨1, 0⟩, data := m!"{text.getString}" }
+  let tree := SnapshotTree.mk { diagnostics := (← Snapshot.Diagnostics.ofMessageLog log) } #[]
+  let task ← BaseIO.asTask (do IO.sleep ms.getNat.toUInt32; return tree)
+  Core.logSnapshotTask { stx? := none, cancelTk? := none, task }
+elab "kernel_decide" : tactic => do
+  let g ← getMainGoal
+  let p ← g.getType
+  let inst ← Meta.synthInstance (mkApp (mkConst ``Decidable) p)
+  g.assign (mkApp3 (mkConst ``of_decide_eq_true) p inst (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``true)))
+def leaves : Nat → Nat → Nat
+  | 0, a => a % 1000003
+  | n + 1, a => (leaves n (2 * a) + leaves n (2 * a + 1)) % 1000003
+theorem lazy : True := by
+  run_tac logInfo (MessageData.lazy fun _ => do return m!"made at {← IO.monoNanosNow}")
+  trivial
+"#, r#"theorem late : True := by
+  log_task 400 "first"
+  log_task 0 "second"
+  trivial
+"#);
+        let dir = std::env::temp_dir().join(format!("leap-finished-messages-{}", std::process::id()));
+        let mut sess = open_session(&dir, &text(1, 0));
+        let mut before: Option<Vec<String>> = None;
+        for version in 1..6 {
+            // The last two passes elaborate `slow` and `late` again, now that the Lean code they run is loaded.
+            let text = if version < 4 { text(1, version as u32) } else { text(version as u32, 3) };
+            let (mut shown, mut made) = (Diags::new(), std::collections::BTreeSet::new());
+            let outcome = sess.elaborate(
+                &super::FileMap::new(&text), version, version == 1, &|| false,
+                |ev| {
+                    collect_diags(ev, &mut shown);
+                    made.extend(shown.iter().filter(|d| d.3.starts_with("made at")).map(|d| d.3.clone()));
+                },
+                |_, _, _| {}, |_| None, |_, _| {},
+            );
+            assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+            let shown: Vec<String> = shown.into_iter().map(|d| d.3).collect();
+            assert!(matches!(&shown[..], [made, first, second] if made.starts_with("made at") && first == "first" && second == "second"), "version {version}: {shown:?}");
+            assert_eq!(made.len(), 1, "formatted more than once: {made:?}");
+            // With the three theorems' silent `Goals accomplished!`.
+            assert_eq!(sess.snapshots.iter().map(|s| s.interactive_diags.len()).sum::<usize>(), 3 + 3);
+            if version < 4 && let Some(before) = &before { assert_eq!(*before, shown, "a kept command's messages changed"); }
+            before = Some(shown);
+        }
+        println!("{MARKER}ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finished proofs are marked where stock marks them: a theorem or a proposition's `example` that the file has itself,
+    /// that a macro expands to, or that stands after `… in`, but none that a command written in Lean elaborates.
+    #[test]
+    fn finished_proofs_of_the_file_are_marked() {
+        const CHILD: &str = "LEAP_TEST_FINISHED_PROOFS_CHILD";
+        const MARKER: &str = "FINISHED_PROOFS=";
+        // Lean 4.37's server has the message at the lines that say so.
+        let text = "import Lean\nopen Lean Elab Command\n\
+            elab \"elab_thm \" x:ident : command => do elabCommand (← `(theorem $x : 1 = 1 := by simp))\n\
+            elab \"elab_example\" : command => do elabCommand (← `(example : 1 = 1 := by simp))\n\
+            elab \"same \" c:command : command => elabCommand c\n\
+            macro \"macro_thm \" x:ident : command => `(theorem $x : 1 = 1 := by simp)\n\
+            macro \"macro_elab \" x:ident : command => `(elab_thm $x)\n\
+            elab_thm t1\n\
+            elab_example\n\
+            same theorem t2 : 1 = 1 := by simp\n\
+            macro_elab t3\n\
+            run_cmd elabCommand (← `(theorem $(mkIdent `t4) : 1 = 1 := by simp))\n\
+            open Nat in elab_thm t5\n\
+            macro_thm t6 -- marked\n\
+            open Nat in theorem t7 : 1 = 1 := by simp -- marked\n\
+            theorem t8 : 1 = 1 := by simp -- marked\n\
+            example : 1 = 1 := by simp -- marked\n\
+            example : Nat := 3\n";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("finished_proofs_of_the_file_are_marked", CHILD, MARKER) else { return };
+            let marked: Vec<usize> = serde_json::from_str(&run_child("run")).unwrap();
+            let expected: Vec<usize> = text.lines().enumerate().filter(|(_, line)| line.ends_with("-- marked")).map(|(i, _)| i).collect();
+            assert_eq!(marked, expected);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-finished-proofs-{}", std::process::id()));
+        let mut sess = open_session(&dir, text);
+        sess.silent_diagnostic_support = true;
+        let mut diags = Diags::new();
+        let outcome = sess.elaborate(
+            &super::FileMap::new(text), 1, true, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+        );
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        assert!(diags.iter().all(|d| d.3 == "Goals accomplished!"), "{diags:?}");
+        println!("{MARKER}{}", serde_json::to_string(&diags.iter().map(|d| d.0).collect::<Vec<_>>()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the header doesn't parse, requests see a document that has nothing but the header's error, not the text of the
+    /// last pass. Once it parses again, they see the text.
+    #[test]
+    fn a_broken_header_has_no_document_of_the_text_before() {
+        const CHILD: &str = "LEAP_TEST_BROKEN_HEADER_CHILD";
+        const MARKER: &str = "BROKEN_HEADER=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_broken_header_has_no_document_of_the_text_before", CHILD, MARKER) else { return };
+            run_child("run");
+            return;
+        }
+        let good = "import Lean\n/-! Some text about the module. -/\ndef foo : Nat := 3\ntheorem bar : foo = 3 := by\n  rfl\n\
+            @[server_rpc_method]\ndef myRpc (n : Nat) : Lean.Server.RequestM (Lean.Server.RequestTask Nat) :=\n  return .pure (n + 10)\n";
+        let dir = std::env::temp_dir().join(format!("leap-broken-header-{}", std::process::id()));
+        let mut sess = open_session(&dir, good);
+        let mut version = 0;
+        let mut pass = |sess: &mut super::LspSession, text: &str| {
+            version += 1;
+            sess.elaborate(&super::FileMap::new(text), version, version == 1, &|| false, |_| {}, |_, _, _| {}, |_| None, |_, _| {})
+        };
+        let uri = sess.uri.clone();
+        let send = |sess: &mut super::LspSession, method: &str, params: serde_json::Value| {
+            let out = sess.dispatch_request(&crate::lsp::jsonrpc::RequestId::Int(1), method, &params.to_string()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
+        };
+        let request = |sess: &mut super::LspSession, method: &str, line: u32, character: u32| {
+            send(sess, method, serde_json::json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }))["ok"].clone()
+        };
+        // What the infoview or a widget calls, on a connection of its own.
+        let call = |sess: &mut super::LspSession, line: u32, method: &str, params: serde_json::Value| {
+            let connected = send(sess, "$/lean/rpc/connect", serde_json::json!({ "uri": uri }));
+            send(sess, "$/lean/rpc/call", serde_json::json!({
+                "textDocument": { "uri": uri }, "position": { "line": line, "character": 0 },
+                "sessionId": connected["ok"]["sessionId"], "method": method, "params": params,
+            }))
+        };
+        let typed = ("\n\nimport\n", 3);
+        for versions in [&[typed, typed][..], &[("-- foo\nimport\n", 2)], &[]] {
+            assert!(matches!(pass(&mut sess, good), super::ElaborateOutcome::Done { .. }));
+            assert!(request(&mut sess, "textDocument/hover", 2, 5).to_string().contains("foo : Nat"));
+            assert!(request(&mut sess, "$/lean/plainGoal", 4, 2).to_string().contains("foo = 3"));
+            assert_ne!(request(&mut sess, "textDocument/documentSymbol", 0, 0), serde_json::json!([]));
+            assert_eq!(call(&mut sess, 8, "myRpc", 7.into())["ok"], 17);
+            for &(broken, last_line) in versions {
+                assert!(matches!(pass(&mut sess, broken), super::ElaborateOutcome::Fatal));
+                for (line, character) in [(0, 2), (1, 5)] {
+                    for method in ["textDocument/hover", "$/lean/plainGoal", "$/lean/plainTermGoal"] {
+                        assert_eq!(request(&mut sess, method, line, character), serde_json::Value::Null, "{method} {line}:{character}");
+                    }
+                }
+                for method in ["textDocument/documentSymbol", "textDocument/foldingRange"] {
+                    assert_eq!(request(&mut sess, method, 0, 0), serde_json::json!([]), "{method}");
+                }
+                // The module's own procedures are gone with its commands.
+                assert_eq!(call(&mut sess, last_line, "myRpc", 7.into())["error"]["code"], -32601);
+                let shown = call(&mut sess, last_line, "Lean.Widget.getInteractiveDiagnostics", serde_json::json!({}))["ok"].clone();
+                let shown: Vec<_> = shown.as_array().unwrap().iter().map(|d| (d["range"]["start"]["line"].clone(), d["message"]["text"].clone())).collect();
+                assert_eq!(shown, [(last_line.into(), "unexpected end of input; expected identifier".into())]);
+            }
+        }
+        println!("{MARKER}ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command that an edit elaborates again takes the quotation context it had in the first pass, also among commands of
+    /// the same source, whose contexts have the same hint: after an edit, its undoing, a deletion to the end of the file,
+    /// and a pass that was cancelled anywhere.
+    #[test]
+    fn a_command_keeps_its_quotation_context() {
+        const CHILD: &str = "LEAP_TEST_QUOTATION_CONTEXT_CHILD";
+        const MARKER: &str = "QUOTATION_CONTEXT_DONE=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_command_keeps_its_quotation_context", CHILD, MARKER) else { return };
+            run_child("run");
+            return;
+        }
+        let head = "import Lean\nopen Lean Elab Command\n";
+        let show = "run_cmd logInfo m!\"{(← read).quotContext?}\"\n";
+        let text = |n: u32| format!("{head}{show}{show}def middle : Nat := {n}\n{show}{show}");
+        let dir = std::env::temp_dir().join(format!("leap-quotation-context-{}", std::process::id()));
+        let mut sess = open_session(&dir, &text(0));
+        let mut version = 0;
+        let mut pass = |text: &str, polls: usize| {
+            version += 1;
+            let mut diags = Diags::new();
+            let left = std::cell::Cell::new(polls);
+            let is_cancelled = || {
+                left.set(left.get().saturating_sub(1));
+                left.get() == 0
             };
+            let outcome = sess.elaborate(
+                &super::FileMap::new(text), version, version == 1, &is_cancelled, |ev| collect_diags(ev, &mut diags),
+                |_, _, _| {}, |_| None, |_, _| {},
+            );
+            (matches!(outcome, super::ElaborateOutcome::Done { .. }), diags)
+        };
+        let (done, first) = pass(&text(0), usize::MAX);
+        assert!(done);
+        let contexts: std::collections::BTreeSet<&String> = first.iter().map(|d| &d.3).collect();
+        assert!(first.len() == 4 && contexts.len() == 4 && contexts.iter().all(|c| c.contains("_hygCtx")), "{first:?}");
+        for n in [1, 0] {
+            assert_eq!(pass(&text(n), usize::MAX), (true, first.clone()));
+        }
+        let (kept, _) = first.split_at(2);
+        assert_eq!(pass(&format!("{head}{show}{show}"), usize::MAX), (true, kept.to_vec()));
+        assert_eq!(pass(&text(0), usize::MAX), (true, first.clone()));
+        let mut cancelled = 0;
+        while !pass(&text(1 + cancelled), 1 + cancelled as usize).0 {
+            assert_eq!(pass(&text(0), usize::MAX), (true, first.clone()), "after a pass cancelled at poll {cancelled}");
+            cancelled += 1;
+        }
+        assert!(cancelled > 4, "only {cancelled} passes were cancelled");
+        println!("{MARKER}{cancelled}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancelling while `service_coop!` drains deferred linters (`finish_pending_entry!`) must roll
+    /// back the unlinted snapshot and return the taken request instead of marking an interrupted
+    /// lint snapshot `kernel_checked`; the next document version must then produce the exact same
+    /// diagnostics as a clean run.
+    #[test]
+    fn cancelled_coop_drain_rolls_back_and_matches_clean_diagnostics() {
+        const CHILD: &str = "LEAP_TEST_COOP_DRAIN_CANCEL_CHILD";
+        const DIAGS_MARKER: &str = "COOP_DRAIN_DIAGS=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("cancelled_coop_drain_rolls_back_and_matches_clean_diagnostics", CHILD, DIAGS_MARKER) else { return };
             let clean = run_child("clean");
             for mode in ["before_lint", "after_lint"] {
                 let got = run_child(mode);
@@ -3743,50 +4338,16 @@ mod tests {
         }
 
         let mode = std::env::var(CHILD).unwrap();
-        let set_dir = std::path::PathBuf::from(std::env::var_os("LEAP_TOOLCHAIN").expect("LEAP_TOOLCHAIN"));
-        let tmp = std::env::temp_dir().join(format!("leap-coop-drain-cancel-{mode}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let file_path = tmp.join("Test.lean");
-        let uri = crate::lsp::protocol::path_to_uri(&file_path);
-
         let v1_text = "import Init\ndef linted (unusedVar : Nat) : Nat := 2\ndef tail : Nat := 3\n";
         let v2_text = "import Init\ndef linted (unusedVar : Nat) : Nat := 2\ndef tail : Nat := 4\n";
         let linted_start = v1_text.find("def linted").unwrap();
         let tail_start = v1_text.find("def tail").unwrap();
 
-        let cfg = super::SessionConfig {
-            set_dir: set_dir.clone(),
-            uri: uri.clone(),
-            file_path: file_path.clone(),
-            module_name: "Test".into(),
-            settings: None,
-            natives: Default::default(),
-            precompiled: Vec::new(),
-            plugins: Vec::new(),
-            olean_search_path: Vec::new(),
-            workspace_roots: None,
-            silent_diagnostic_support: false,
-            init_params_json: "{}".into(),
-            has_widgets: false,
-        };
-
-        let collect_diags = |ev: super::ElaborateEvent, acc: &mut Vec<(u32, u32, Option<u8>, String)>| {
-            if let super::ElaborateEvent::Diagnostics { diagnostics, is_incremental } = ev {
-                if !is_incremental {
-                    acc.clear();
-                }
-                for d in diagnostics {
-                    acc.push((d.range.start.line, d.range.start.character, d.severity, d.message));
-                }
-            }
-        };
+        let tmp = std::env::temp_dir().join(format!("leap-coop-drain-cancel-{mode}-{}", std::process::id()));
 
         if mode == "clean" {
             let fm2 = super::FileMap::new(v2_text);
-            let opening = super::LspSession::opening(&cfg, v2_text).expect("clean opening");
-            let base = super::LspBase::load(opening.base, opening.set, &mut |_| {}).expect("clean LspBase::load");
-            let mut sess = super::LspSession::enter(base, cfg, &opening.modules, &fm2).expect("clean enter");
+            let mut sess = open_session(&tmp, v2_text);
             let mut clean_diags = Vec::new();
             let outcome = sess.elaborate(
                 &fm2,
@@ -3810,14 +4371,13 @@ mod tests {
 
         let fm1 = super::FileMap::new(v1_text);
         let fm2 = super::FileMap::new(v2_text);
-        let opening = super::LspSession::opening(&cfg, v1_text).expect("opening");
-        let base = super::LspBase::load(opening.base, opening.set, &mut |_| {}).expect("LspBase::load");
-        let mut sess = super::LspSession::enter(base, cfg, &opening.modules, &fm1).expect("LspSession::enter");
+        let mut sess = open_session(&tmp, v1_text);
 
         // Trigger a cooperative `textDocument/codeAction` right after `def linted` finishes (while
         // its deferred `unusedVariables` linter is pending), and flip the cancel flag during the
         // drain — either before `run_deferred_lint` (`before_lint`) or right after the first check
         // so `run_deferred_lint` executes under a set cancel flag (`after_lint`).
+        let running = std::cell::Cell::new(0);
         let cancel_armed = std::cell::Cell::new(false);
         let cancel_active = std::cell::Cell::new(false);
         let fired = std::cell::Cell::new(false);
@@ -3833,21 +4393,21 @@ mod tests {
                 // post-lint `is_cancelled()` returns true and rolls back the snapshot.
                 cancel_armed.set(false);
                 cancel_active.set(true);
-                crate::lsp::set_cancelled(true);
+                crate::lsp::cancel_before(running.get() + 1);
                 return false;
             }
             false
         };
         // Again and again at the same place: the snapshots taken back don't pile up.
-        for round in 0..6 {
+        for version in 1..=6 {
+            running.set(version);
             cancel_armed.set(false);
             cancel_active.set(false);
             fired.set(false);
-            crate::lsp::set_cancelled(false);
             let outcome = sess.elaborate(
                 &fm1,
-                1,
-                round == 0,
+                version,
+                version == 1,
                 &is_cancelled,
                 |_| {},
                 |_, _, _| {},
@@ -3856,7 +4416,7 @@ mod tests {
                         fired.set(true);
                         if mode == "before_lint" {
                             cancel_active.set(true);
-                            crate::lsp::set_cancelled(true);
+                            crate::lsp::cancel_before(version + 1);
                         } else {
                             cancel_armed.set(true);
                         }
@@ -3885,15 +4445,14 @@ mod tests {
                 }
                 other => panic!("mode={mode}: expected Cancelled, got {other:?}"),
             }
-            assert!(sess.discarded.len() <= 1, "mode={mode}, round {round}: {} discarded snapshots", sess.discarded.len());
+            assert!(sess.discarded.len() <= 1, "mode={mode}, version {version}: {} discarded snapshots", sess.discarded.len());
         }
 
         // Now elaborate v2 cleanly on the same session and report its diagnostics to the parent.
-        crate::lsp::set_cancelled(false);
         let mut v2_diags = Vec::new();
         let outcome2 = sess.elaborate(
             &fm2,
-            2,
+            7,
             false,
             &|| false,
             |ev| collect_diags(ev, &mut v2_diags),

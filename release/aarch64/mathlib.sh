@@ -6,7 +6,7 @@
 # module of Mathlib's sources is not built or one differs. Runs packages' code: as unprivileged.sh runs it.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-tag=$1 out=$(realpath -m "$2")
+tag=$1 out=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$2")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 [ ! -e "$HOME/.elan" ] || { echo "release/aarch64/mathlib.sh: $HOME has stock Lean already" >&2; exit 1; }
@@ -58,6 +58,7 @@ print(f"{len(rows)} modules built, {len(planned & tracked)} of Mathlib's {len(tr
 if bad or {m["name"] for m in plan["modules"]} != rows.keys() or not tracked or tracked - planned:
     sys.exit(f"not built from source: {bad[:20]}; Mathlib's sources left out: {sorted(tracked - planned)[:20]}")
 (build / "status.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows.values()))
+(build / "plugins.jsonl").write_text("")  # Mathlib's libraries have no plugins
 (build / "plan.json").write_text(json.dumps(plan))
 (build / "artifact-set.txt").write_text(f"{state / 'set'}\n")
 PY
