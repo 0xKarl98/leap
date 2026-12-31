@@ -1541,7 +1541,7 @@ impl LspSession {
         for (key, value) in &cx.e.project_options {
             cx.e.m.project_opts.set(key, value);
         }
-        cx.e.m.opts = cx.e.m.project_opts;
+        cx.e.m.set_opts(cx.e.m.project_opts);
 
         lsp_phase("open: begin module and header");
         let init_params_obj = cx.e.lean_meta_lsp_parse_init_params(&config.init_params_json).ok();

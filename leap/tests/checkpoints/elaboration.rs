@@ -1368,6 +1368,12 @@ fn inference_and_checking_report_the_constant_with_its_universe_arguments() {
     check_project(&[("CompPoly", include_str!("../fixtures/constant_universes.lean"))]);
 }
 
+/// `set_option smartUnfolding false` holds for what the elaborator itself compares and reduces.
+#[test]
+fn declarations_elaborate_with_their_smart_unfolding() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/smart_unfolding_option.lean"))]);
+}
+
 #[test]
 fn exporting_unknown_constant_preserves_exporting_reader() {
     check_project(&[("CompPoly", include_str!("../fixtures/exporting_unknown_constant.lean"))]);
