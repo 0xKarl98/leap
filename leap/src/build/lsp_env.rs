@@ -3457,7 +3457,7 @@ fn resubmit_retained_prefix(
     let mut saved_holds: Vec<Option<crate::env::Const>> = Vec::with_capacity(own_refs.len());
     let mut saved_limits = Vec::new();
     for &c in own_refs {
-        if let Some(idx) = env.index_of(c.name) {
+        if let Some(idx) = env.unseen_index_of(c.name) {
             saved_holds.push(kernel.held_replacement_of(idx));
             if let Some(lim) = kernel.check_limit_of(idx) {
                 saved_limits.push((idx, lim));
@@ -3722,7 +3722,7 @@ mod tests {
             unsafe_: false,
         };
         let env = Env::new(vec![c_nat.clone(), c_zero.clone(), c_succ.clone(), c_deep.clone(), c_bad.clone()]);
-        let deep_idx = env.index_of(deep_n).unwrap();
+        let deep_idx = env.unseen_index_of(deep_n).unwrap();
         let native = NativeModule {
             index: 0,
             name: "Test".into(),

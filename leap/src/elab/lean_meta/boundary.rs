@@ -1025,7 +1025,7 @@ fn whnf_unchanged<C: Core>(rt: &mut Rt<H<C>>, term: Ref<'_, lean::Expr>, m: Meta
                     } else {
                         let native = native_hint.unwrap_or_else(|| super::syntax::native_name_ref(&mut rt.host, name));
                         let meta = &rt.elab().m;
-                        let imported = meta.env().index_of(native).is_some_and(|i| i < meta.env().imported_len());
+                        let imported = meta.const_index(native).is_some_and(|i| i < meta.env().imported_len());
                         if !imported || meta.is_hidden(native) || meta.info().matchers.contains_key(&native) || meta.info().aux_recursors.contains(&native) {
                             false
                         } else if mode == 4 {
@@ -1326,7 +1326,7 @@ fn whnf_core_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>, m: Me
                 V::DefnInfo(_) => {
                     let native = super::syntax::native_name_ref(&mut rt.host, name.borrow());
                     let meta = &rt.elab().m;
-                    let imported = meta.env().index_of(native).is_some_and(|i| i < meta.env().imported_len());
+                    let imported = meta.const_index(native).is_some_and(|i| i < meta.env().imported_len());
                     Ok(imported && !meta.info().matchers.contains_key(&native) && !meta.info().aux_recursors.contains(&native))
                 }
                 V::RecInfo(_) | V::QuotInfo(_) => Ok(false),
@@ -1365,7 +1365,7 @@ pub(super) fn discr_step_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::
                     }
                     let native = super::syntax::native_name_ref(&mut rt.host, name.borrow());
                     let meta = &rt.elab().m;
-                    let imported = meta.env().index_of(native).is_some_and(|i| i < meta.env().imported_len());
+                    let imported = meta.const_index(native).is_some_and(|i| i < meta.env().imported_len());
                     if !imported || meta.is_hidden(native) || meta.info().matchers.contains_key(&native) || meta.info().aux_recursors.contains(&native) {
                         return Ok(false);
                     }

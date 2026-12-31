@@ -3715,7 +3715,7 @@ impl<C: Core> Meta<C> {
         let Some(es) = table.get(&kind) else { return fs };
         let e = self.rt.elab();
         let active: Vec<String> = e.command.scope.active.iter().map(|n| e.m.st_ref().names.display(*n)).collect();
-        let visible = &self.rt.host.exts.visible;
+        let visible = &self.rt.host.exts.states.visible;
         let build_entries = fs.len();
         let mut imported: smallvec::SmallVec<[(u32, usize); 8]> = smallvec::SmallVec::new();
         let mut first_mod: Option<usize> = None;
@@ -4117,7 +4117,7 @@ impl<C: Core> Meta<C> {
         let parser_before = rt.elab().effects.parser.len();
         let applied_before = rt.host.applied_parser_effects.len();
         let aux = std::mem::replace(&mut rt.host.command_aux, queued);
-        let frames0 = std::mem::take(&mut rt.host.exts.frames_epoch);
+        let frames0 = std::mem::take(&mut rt.host.exts.constants.frames_epoch);
         let parent_scope_frame = rt.host.scope_frame.replace(scopes::CommandFrame::default());
         rt.host.lean_commands += 1;
         let r = run(rt, spec);
@@ -4126,7 +4126,7 @@ impl<C: Core> Meta<C> {
         rt.host.parsing.parsed_header = None;
         let mut scope_frame = std::mem::replace(&mut rt.host.scope_frame, parent_scope_frame).unwrap();
         scope_frame.end_state();
-        rt.host.exts.frames_epoch = frames0;
+        rt.host.exts.constants.frames_epoch = frames0;
         rt.host.command_aux = aux;
         rt.host.command = command;
         rt.elab().command_aux_commits.truncate(commits_before);
@@ -4948,7 +4948,7 @@ pub(super) fn leave_caller<C: Core>(rt: &mut Rt<MetaHost<C>>, outer: crate::meta
 /// ones back and does not check them, as Lean code that retries a declaration the kernel refused has it
 /// (`Core::supersede_consts`).
 pub(super) fn supersede_hidden<C: Core>(rt: &mut Rt<MetaHost<C>>, names: &[Name]) -> Result<(), String> {
-    let hidden: Vec<Name> = names.iter().copied().filter(|&n| rt.elab().m.branch_hides(n) && rt.elab().m.env().index_of(n).is_some()).collect();
+    let hidden: Vec<Name> = names.iter().copied().filter(|&n| rt.elab().m.branch_hides(n) && rt.elab().m.env().unseen_index_of(n).is_some()).collect();
     if hidden.is_empty() {
         return Ok(());
     }
@@ -8445,7 +8445,7 @@ impl<C: Core> Meta<C> {
     }
 
     fn run_attribute(&mut self, decl: crate::name::Name, n: crate::name::Name, inst: &Stx) -> Result<Option<Vec<LeanRecord>>, String> {
-        if let Some(e) = &self.rt.host.exts.module_error {
+        if let Some(e) = &self.rt.host.exts.states.module_error {
             return Err(e.clone());
         }
         let rt = &mut self.rt;
@@ -9777,7 +9777,7 @@ impl<C: Core> Elab<C> {
         if es.is_empty() {
             return Ok(CommandStep::Missing);
         }
-        if let Some(e) = &meta.rt.host.exts.module_error {
+        if let Some(e) = &meta.rt.host.exts.states.module_error {
             return err(e.clone());
         }
         let kind = meta.rt.elab().m.st_ref().names.display(k);
@@ -10683,7 +10683,7 @@ impl<C: Core> Elab<C> {
     /// `LeapMeta.runEraseAttribute`.
     pub(super) fn lean_meta_erase_attribute(&mut self, decl: crate::name::Name, attr: crate::name::Name, stx: &Stx) -> R<()> {
         let Some(mut meta) = Meta::enter(self) else { return err("attribute erasure needs the meta layer") };
-        if let Some(e) = &meta.rt.host.exts.module_error {
+        if let Some(e) = &meta.rt.host.exts.states.module_error {
             return err(e.clone());
         }
         let rt = &mut meta.rt;
@@ -11023,11 +11023,6 @@ impl<C: Core> Elab<C> {
         limit: crate::kernel::worker::CheckLimit, replacement: Option<crate::env::Const>,
     ) -> R<()> {
         let name = c.name;
-        // The kernel's `alreadyDeclared`: a constant of the name this module sees, as the caller's environment has
-        // the module's constants.
-        if self.m.sees_name_in_view(name) {
-            return err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(name)));
-        }
         match replacement {
             Some(axiom) => self.install_const_held_with_limit(c, export, limit, axiom)?,
             None => self.install_const_with_limit(c, export, limit)?,
@@ -11834,7 +11829,7 @@ impl<C: Core> Elab<C> {
     /// The expansion by the imported macros run by the meta layer.
     fn lean_meta_expand_interpreted_macro(&mut self, stx: &Stx) -> Option<crate::meta::R<Stx>> {
         let mut meta = Meta::enter(self)?;
-        if let Some(e) = &meta.rt.host.exts.module_error {
+        if let Some(e) = &meta.rt.host.exts.states.module_error {
             return Some(crate::meta::err(e.clone()));
         }
         // Only a kind some macro is declared for is converted and expanded.
@@ -12047,7 +12042,7 @@ impl<C: Core> Elab<C> {
         };
         let out = if fs.is_empty() {
             None
-        } else if let Some(e) = &meta.rt.host.exts.module_error {
+        } else if let Some(e) = &meta.rt.host.exts.states.module_error {
             Some(err(e.clone()))
         } else {
             let prev_file_obs = is_builtin_include_str.then(|| meta.rt.file_name_observed());
@@ -12112,7 +12107,7 @@ impl<C: Core> Elab<C> {
         if fs.is_empty() {
             return Ok(None);
         }
-        if let Some(e) = &meta.rt.host.exts.module_error {
+        if let Some(e) = &meta.rt.host.exts.states.module_error {
             return err(e.clone());
         }
         let table = take_keyed_table(&mut meta.rt, Table::Terms);
@@ -12134,7 +12129,7 @@ impl<C: Core> Elab<C> {
 
     pub(super) fn lean_meta_tactic(&mut self, stx: &Stx, goals: &mut Goals) -> Option<R<()>> {
         let meta = Meta::enter(self)?;
-        if let Some(e) = &meta.rt.host.exts.module_error {
+        if let Some(e) = &meta.rt.host.exts.states.module_error {
             return Some(err(e.clone()));
         }
         drop(meta);

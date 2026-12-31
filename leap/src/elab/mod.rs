@@ -3844,7 +3844,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn note_realization_owner(&mut self, n: Name, owner: Name) {
         if n == owner { return; }
         let owner = RealizationOwner { name: owner, installation: self.m.engine().branch_installation(owner) };
-        let installation = self.m.env().index_of(n).filter(|_| !self.m.branch_hides(n));
+        let installation = self.m.env().unseen_index_of(n).filter(|_| !self.m.branch_hides(n));
         let owners = self.command.realized_for.entry(n).or_default();
         if let Some((_, previous)) = owners.iter_mut().find(|entry| entry.0 == installation) {
             if previous.name != owner.name || *previous == owner { return; }
@@ -3967,7 +3967,7 @@ impl<C: Core> Elab<C> {
                 if self.async_proof.is_some()
                     && !was_async
                     && let Some(c) = held.consts.first()
-                    && let Some(owner) = self.realization_owner(n, self.m.env().index_of(n))
+                    && let Some(owner) = self.realization_owner(n, self.m.env().unseen_index_of(n))
                     && self.reserved_name(n).is_some()
                 {
                     let export = self.realized_export(owner.name, c, false);
