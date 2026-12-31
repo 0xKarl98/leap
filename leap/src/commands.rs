@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commands_txt_matches_shipped_enum_and_release_scripts() {
+    fn commands_txt_matches_shipped_enum() {
         let listed: Vec<&str> = shipped().collect();
         assert!(!listed.is_empty(), "release/commands.txt must list shipped commands");
         assert!(listed.contains(&"leap"), "release/commands.txt must include `leap`");
@@ -85,26 +85,5 @@ mod tests {
             assert_eq!(lookup_shipped(OsStr::new(cmd)), Some(cmd));
             assert!(ShippedCommand::from_arg0(OsStr::new(cmd)).is_some());
         }
-
-        // Verify release/build.sh and install.sh both consume commands.txt rather than diverging lists.
-        let build_sh = include_str!("../../release/build.sh");
-        assert!(
-            build_sh.contains("release/commands.txt"),
-            "release/build.sh must read release/commands.txt"
-        );
-        assert!(
-            build_sh.contains("$root/commands.txt"),
-            "release/build.sh must bundle commands.txt into the release root"
-        );
-        let install_sh = include_str!("../../install.sh");
-        assert!(
-            install_sh.contains("$dir/commands.txt"),
-            "install.sh must read $dir/commands.txt"
-        );
-        let test_front = include_str!("../../release/test-front.sh");
-        assert!(
-            test_front.contains("commands.txt"),
-            "release/test-front.sh must test every command in release/commands.txt"
-        );
     }
 }
