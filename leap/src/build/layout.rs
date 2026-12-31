@@ -209,12 +209,28 @@ impl Layout {
             panic!("{why}");
         }
         let mut take: Vec<bool> = (0..self.names.len()).map(|k| k >= self.deps && only.is_empty()).collect();
-        let mut todo: Vec<usize> = (only.iter())
-            .map(|m| (self.deps..self.names.len()).find(|&k| self.names[k] == *m).unwrap_or_else(|| match self.unbuildable.get(m) {
+        // Index only after several full scans' worth of comparisons and with enough targets left to pay for it.
+        const SCAN_LIMIT: usize = 16;
+        let project = self.deps..self.names.len();
+        let mut scanned = 0;
+        let mut index = rustc_hash::FxHashMap::default();
+        let mut todo: Vec<usize> = only.iter().enumerate().map(move |(i, m)| {
+            if index.is_empty() && scanned >= SCAN_LIMIT * project.len() && only.len() - i > SCAN_LIMIT {
+                index.reserve(project.len());
+                for k in project.clone() {
+                    index.entry(self.names[k].as_str()).or_insert(k);
+                }
+            }
+            let target = if index.is_empty() {
+                project.clone().find(|&k| self.names[k] == *m).inspect(|&k| scanned += k + 1 - self.deps)
+            } else {
+                index.get(m.as_str()).copied()
+            };
+            target.unwrap_or_else(|| match self.unbuildable.get(m) {
                 Some(why) => panic!("{why}"),
                 None => panic!("{m} is not a module of the project"),
-            }))
-            .collect();
+            })
+        }).collect();
         while let Some(k) = todo.pop() {
             if !take[k] {
                 take[k] = true;
@@ -560,6 +576,15 @@ mod tests {
             sourceless: vec![false; n],
             oleans: vec![None; n],
         }
+    }
+
+    #[test]
+    fn closure_keeps_the_first_project_match_after_repeated_lookups() {
+        let mut layout = test_layout(1, &[("Base", &[0]), ("Plugin", &[1]), ("A", &[]), ("A", &[]), ("B", &[])]);
+        layout.plugins.insert(3, vec![2]);
+        let mut targets = vec!["B".to_owned(); 64];
+        targets.push("A".to_owned());
+        assert_eq!(layout.closure(&targets), [false, true, true, true, false, true]);
     }
 
     #[test]
