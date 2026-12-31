@@ -671,6 +671,11 @@ pub struct Elab<C: Core> {
     /// Whether commands come from a file being built (`new_file`), rather than a corpus preamble's replay, whose
     /// effects are already in the snapshot.
     pub in_file: bool,
+    /// Whether this elaborator belongs to a temporary scope (`isolated_scope` or `run_in_command_scope`)
+    /// that exits without an enclosing command's kernel-refusal sweep.
+    pub(in crate::elab) isolated_realization: bool,
+    /// Prefix of `effects.consts` already kernel-checked and refusal-flushed in this isolated scope.
+    pub(in crate::elab) isolated_flushed_consts: usize,
     /// The short name of the declaration being elaborated (Lean's `shortDeclName`), for recursive calls.
     pub decl_short: Name,
     /// Lean's `auxDeclToFullName`: the locals standing for definitions being defined, with their full names.
@@ -1179,6 +1184,8 @@ impl<C: Core> Elab<C> {
             closed_opening: None,
             new_entries: Default::default(),
             in_file: false,
+            isolated_realization: false,
+            isolated_flushed_consts: 0,
             decl_short: Name::ANON,
             aux_rec_decls: Default::default(),
             suppress_tactic_hygiene: false,
@@ -1646,17 +1653,28 @@ impl<C: Core> Elab<C> {
 
     fn undo_aux(&mut self, mut r: decl::AuxRestore) { self.exchange_aux(&mut r); }
 
+    /// Unwind auxiliary matcher/reducibility registrations recorded from `from` onwards.
+    pub(in crate::elab) fn undo_aux_registrations_since(&mut self, from: usize) {
+        while self.aux_restore.len() > from {
+            let entry = self.aux_restore.pop().expect("aux_restore length checked");
+            if entry.suspended.is_none() {
+                self.undo_aux(entry.restore);
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         let large_scratch = self.in_file && (self.m.st_ref().ex.local_len() >= 1 << 18 || self.m.has_large_scratch());
         // The info trees recorded so far outlive the declaration's terms as Lean's.
         self.freeze_info_trees();
-        let forwarded = lean_meta::in_forwarded_command::<C>();
-        if !forwarded { self.freeze_diagnostics(); }
+        let kept = lean_meta::keeps_terms::<C>();
+        if !kept { self.freeze_diagnostics(); }
         for entry in self.take_aux_registrations().into_iter().rev() {
             self.undo_aux(entry.restore);
         }
-        // A command Lean code has the engine elaborate keeps the engine's terms: the Lean code holds some.
-        if forwarded {
+        // A command Lean code has the engine elaborate keeps the engine's terms: the Lean code holds some. So does a
+        // suspended task that is in a native call.
+        if kept {
             self.m.reset_settings();
             lean_meta::reset_forwarded_indices(self);
         } else {
@@ -1711,9 +1729,9 @@ impl<C: Core> Elab<C> {
         // Sweep after the command's projections and info trees have both been dropped.
         // Sweeping while either still holds them advances the geometric scan interval
         // past the point where these chunks become free.
-        let released_objects = self.in_file && self.info_readers == 0 && !forwarded
+        let released_objects = self.in_file && self.info_readers == 0 && !kept
             && lean_rt::obj::release_unused_small_objects() != 0;
-        if self.in_file && !forwarded {
+        if self.in_file && !kept {
             self.m.st().ex.release_unused_pages();
         }
         if large_scratch || released_objects {
@@ -3738,6 +3756,7 @@ enum RealizationRecord {
 pub(in crate::elab) struct RealizationStart {
     consts: usize,
     aux_decls: usize,
+    m_aux: usize,
     records: usize,
     pending: usize,
     aux_registrations: usize,
@@ -3767,8 +3786,8 @@ fn take_named<T>(list: &mut Vec<T>, n: Name, name: impl Fn(&T) -> Name) -> Vec<T
 impl<C: Core> Elab<C> {
     /// The start of a realization, for `memoize_realization`.
     pub(in crate::elab) fn realization_start(&self) -> RealizationStart {
-        RealizationStart { consts: self.effects.consts.len(), aux_decls: self.aux_decls.len(), records: self.effects.entries.len(),
-            pending: self.new_entries.len(), aux_registrations: self.aux_restore.len(),
+        RealizationStart { consts: self.effects.consts.len(), aux_decls: self.aux_decls.len(), m_aux: self.m.aux_len(),
+            records: self.effects.entries.len(), pending: self.new_entries.len(), aux_registrations: self.aux_restore.len(),
             replayed: self.replayed.len() }
     }
 
@@ -3843,7 +3862,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn note_realization_owner(&mut self, n: Name, owner: Name) {
         if n == owner { return; }
         let owner = RealizationOwner { name: owner, installation: self.m.engine().branch_installation(owner) };
-        let installation = self.m.env().index_of(n).filter(|_| !self.m.branch_hides(n));
+        let installation = self.m.env().unseen_index_of(n).filter(|_| !self.m.branch_hides(n));
         let owners = self.command.realized_for.entry(n).or_default();
         if let Some((_, previous)) = owners.iter_mut().find(|entry| entry.0 == installation) {
             if previous.name != owner.name || *previous == owner { return; }
@@ -3966,7 +3985,7 @@ impl<C: Core> Elab<C> {
                 if self.async_proof.is_some()
                     && !was_async
                     && let Some(c) = held.consts.first()
-                    && let Some(owner) = self.realization_owner(n, self.m.env().index_of(n))
+                    && let Some(owner) = self.realization_owner(n, self.m.env().unseen_index_of(n))
                     && self.reserved_name(n).is_some()
                 {
                     let export = self.realized_export(owner.name, c, false);
