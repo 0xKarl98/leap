@@ -3002,3 +3002,10 @@ fn a_macro_that_declines_is_asked_once() {
         ("AeneasMeta", include_str!("../fixtures/declining_macro.lean")),
     ]);
 }
+
+/// The tactics that Lean defines as macros, and `match`, `intro` and others that elaborate a quotation, leave Lean's
+/// goals and report their errors where Lean does.
+#[test]
+fn tactic_macros_expand_with_their_positions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/tactic_macro_positions.lean"))]);
+}
