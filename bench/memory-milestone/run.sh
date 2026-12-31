@@ -36,11 +36,10 @@ mathlib=$(git -C "$shared/ml-check" rev-parse HEAD)
 rm -rf "$out"
 mkdir -p "$out" "$HOME/scratch"
 work=$(mktemp -d "$HOME/scratch/memory-milestone.XXXXXX")
-# The systemd scope the measured build runs in, and its end with every process in it: a build of leap's over downloaded
-# archives leaves `leap cache complete` running, which writes to the run's home.
+# The systemd scope the measured build runs in. It ends with the run, before the run's home goes: a build of leap's leaves processes in it
+# that go on there (`leap cache complete`, `leap cache ready`).
 scope=$(basename "$work").scope
-end_scope() { XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop "$scope" 2> /dev/null || true; }
-trap 'end_scope; rm -rf -- "$work"' EXIT
+trap 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop "$scope" 2> /dev/null || true; rm -rf -- "$work"' EXIT
 
 # Mathlib's checkout at the pin: the workspace (root), or the project's package (user), whose other packages are Mathlib's
 # own at their pinned revisions (fetched from the shared checkouts), with the native inputs the build cannot fetch.
@@ -243,8 +242,6 @@ TIMED=$timed XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json
     wait "$build"; status=$?
     kill "$sampler"; wait "$sampler" "$pss" || true
     exit "$status"' _ "${build[@]}" || status=$?
-# Before the machine's speed is measured again and the rebuilds start.
-end_scope
 wall=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["wallSeconds"])' "$out/window.json")
 python3 -B "$here/bench/startup-lists.py" snapshot "$work/home/.cache/leap/startup-files" > "$work/lists-after"
 startup_list=$(python3 -B "$here/bench/startup-lists.py" use "$work/lists-before" "$work/lists-after")
