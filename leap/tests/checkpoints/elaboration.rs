@@ -452,6 +452,12 @@ fn a_body_and_its_header_can_share_a_universe_name() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/body_universe_names.lean"))]);
 }
 
+/// Each part of a declaration knows the universe names of its own scope, no more and no fewer.
+#[test]
+fn universe_names_end_with_their_scope() {
+    check_project(&[("CompPoly", include_str!("../fixtures/universe_names_scope.lean"))]);
+}
+
 /// `instantiateMVars` of a metavariable Lean code assigned is the value it assigned, the same object wherever the
 /// metavariable occurs; a term's own subterms and the values the unifier assigned stay the objects Lean holds, in
 /// `instantiateMVars` and in the body `mkLambdaFVars` closes (grind's pointer-keyed tables rely on it).
