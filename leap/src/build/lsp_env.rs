@@ -239,6 +239,9 @@ pub(crate) struct LspSession {
     lean_file_map: Option<lean_rt::obj::Obj>,
     sticky_messages: Vec<String>,
     cached_doc: Option<lean_rt::obj::Obj>,
+    /// The header of `doc_version` when it doesn't parse: requests then see a document of the header's error alone,
+    /// not the last pass's.
+    broken_header: Option<HeaderInfo>,
     /// Whether elaboration of `doc_version` has completed through EOF and drained pending kernel/lint work.
     doc_complete: bool,
     /// Persistent `Lean.Server.FileWorker.InlayHintState` carried across requests and edits.
@@ -1562,6 +1565,7 @@ impl LspSession {
             lean_file_map,
             sticky_messages: Vec::new(),
             cached_doc: None,
+            broken_header: None,
             doc_complete: false,
             inlay_hint_state: None,
             inlay_hint_pending_first_after_edit: false,
@@ -1745,10 +1749,15 @@ impl LspSession {
         }
         self.doc_complete = false;
         self.cached_doc = None;
+        self.broken_header = None;
 
         // 1. Check header for changes or parse errors.
         match plan::parse_imports(new_text) {
             Err((pos, err_msg)) => {
+                let _ = lean_meta::diagnostic_file(&mut self.cx.e, &self.file_path_str, new_text);
+                let _ = self.cx.e.log_parse_error(pos as u32, None, err_msg.clone());
+                self.broken_header = Some(logged_header_info(&mut self.cx.e, &crate::syntax::Syntax::missing(), new_text.len(),
+                    file_map, self.lean_file_map.as_ref(), self.silent_diagnostic_support, self.has_widgets));
                 let diag = fatal_header_diagnostic(file_map, pos, err_msg);
                 emit(ElaborateEvent::Fatal { diagnostics: vec![diag] });
                 return ElaborateOutcome::Fatal;
@@ -2856,13 +2865,20 @@ impl LspSession {
             return Ok((doc.clone(), init));
         }
         let fm = self.lean_file_map.clone().ok_or_else(|| "fileMap unavailable".to_owned())?;
-        let header = self
-            .snapshots
-            .first_mut()
-            .and_then(|s| s.input(&mut self.cx.e))
-            .ok_or_else(|| "header snapshot unavailable".to_owned())?;
-        let mut prepared: Vec<lean_rt::obj::Obj> = Vec::with_capacity(self.snapshots.len().saturating_sub(1));
-        for s in self.snapshots.iter_mut().skip(1) {
+        let (header, commands, diags) = match &mut self.broken_header {
+            Some(broken) => {
+                let input = broken.input.as_mut().and_then(|input| input.read(&mut self.cx.e).ok());
+                (input, &mut [][..], broken.interactive.clone())
+            }
+            None => {
+                let diags = self.snapshots.iter().flat_map(|s| s.interactive_diags.iter().cloned()).collect();
+                let (header, commands) = self.snapshots.split_first_mut().ok_or_else(|| "header snapshot unavailable".to_owned())?;
+                (header.input(&mut self.cx.e), commands, diags)
+            }
+        };
+        let header = header.ok_or_else(|| "header snapshot unavailable".to_owned())?;
+        let mut prepared: Vec<lean_rt::obj::Obj> = Vec::with_capacity(commands.len());
+        for s in commands {
             if s.prepared_snap.is_none()
                 && let Some(input) = s.input(&mut self.cx.e)
             {
@@ -2873,7 +2889,6 @@ impl LspSession {
                 prepared.push(prep.clone());
             }
         }
-        let diags: Vec<lean_rt::obj::Obj> = self.snapshots.iter().flat_map(|s| s.interactive_diags.iter().cloned()).collect();
         let sticky: Vec<lean_rt::obj::Obj> = self
             .sticky_messages
             .iter()
@@ -2889,7 +2904,7 @@ impl LspSession {
             &refs(&prepared),
             &refs(&diags),
             &refs(&sticky),
-            self.doc_complete,
+            self.doc_complete || self.broken_header.is_some(),
         )?;
         self.cached_doc = Some(doc.clone());
         Ok((doc, init))
@@ -3292,12 +3307,27 @@ fn header_info(
     if let Err(x) = e.lean_meta_header_checks(stx) {
         diagnostics.push(fatal_header_diagnostic(file_map, 0, message(e, x)));
     }
+    let mut header = logged_header_info(e, stx, fe.file.pos as usize, file_map, lean_file_map, silent_diagnostic_support, has_widgets);
+    diagnostics.append(&mut header.diagnostics);
+    HeaderInfo { diagnostics, ..header }
+}
+
+/// The header `stx`, which ends at `end`, with the messages logged for it.
+fn logged_header_info(
+    e: &mut crate::elab::Elab<crate::meta::Meta>,
+    stx: &crate::syntax::Syntax,
+    end: usize,
+    file_map: &FileMap,
+    lean_file_map: Option<&lean_rt::obj::Obj>,
+    silent_diagnostic_support: bool,
+    has_widgets: bool,
+) -> HeaderInfo {
     let (messages, _) = e.take_command_messages();
-    diagnostics.extend(messages_to_diagnostics(&messages, file_map, silent_diagnostic_support));
+    let diagnostics = messages_to_diagnostics(&messages, file_map, silent_diagnostic_support);
     let trees = build_header_info_trees(e, stx);
     let lean_msgs = extract_lean_messages(&messages);
     let input = e.unlinted_info(stx, &trees)
-        .and_then(|info| e.editor_input(info, fe.file.pos as usize, lean_msgs, Vec::new()));
+        .and_then(|info| e.editor_input(info, end, lean_msgs, Vec::new()));
     let interactive = lean_file_map.map(|fm| {
         messages_to_interactive_diags(e, fm.borrow(), &messages, file_map, has_widgets)
     }).unwrap_or_default();
@@ -4066,6 +4096,100 @@ theorem lazy : True := by
             assert_eq!(sess.snapshots.iter().map(|s| s.interactive_diags.len()).sum::<usize>(), 3 + 3);
             if version < 4 && let Some(before) = &before { assert_eq!(*before, shown, "a kept command's messages changed"); }
             before = Some(shown);
+        }
+        println!("{MARKER}ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finished proofs are marked where stock marks them: a theorem or a proposition's `example` that the file has itself,
+    /// that a macro expands to, or that stands after `… in`, but none that a command written in Lean elaborates.
+    #[test]
+    fn finished_proofs_of_the_file_are_marked() {
+        const CHILD: &str = "LEAP_TEST_FINISHED_PROOFS_CHILD";
+        const MARKER: &str = "FINISHED_PROOFS=";
+        // Lean 4.37's server has the message at the lines that say so.
+        let text = "import Lean\nopen Lean Elab Command\n\
+            elab \"elab_thm \" x:ident : command => do elabCommand (← `(theorem $x : 1 = 1 := by simp))\n\
+            elab \"elab_example\" : command => do elabCommand (← `(example : 1 = 1 := by simp))\n\
+            elab \"same \" c:command : command => elabCommand c\n\
+            macro \"macro_thm \" x:ident : command => `(theorem $x : 1 = 1 := by simp)\n\
+            macro \"macro_elab \" x:ident : command => `(elab_thm $x)\n\
+            elab_thm t1\n\
+            elab_example\n\
+            same theorem t2 : 1 = 1 := by simp\n\
+            macro_elab t3\n\
+            run_cmd elabCommand (← `(theorem $(mkIdent `t4) : 1 = 1 := by simp))\n\
+            open Nat in elab_thm t5\n\
+            macro_thm t6 -- marked\n\
+            open Nat in theorem t7 : 1 = 1 := by simp -- marked\n\
+            theorem t8 : 1 = 1 := by simp -- marked\n\
+            example : 1 = 1 := by simp -- marked\n\
+            example : Nat := 3\n";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("finished_proofs_of_the_file_are_marked", CHILD, MARKER) else { return };
+            let marked: Vec<usize> = serde_json::from_str(&run_child("run")).unwrap();
+            let expected: Vec<usize> = text.lines().enumerate().filter(|(_, line)| line.ends_with("-- marked")).map(|(i, _)| i).collect();
+            assert_eq!(marked, expected);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-finished-proofs-{}", std::process::id()));
+        let mut sess = open_session(&dir, text);
+        sess.silent_diagnostic_support = true;
+        let mut diags = Diags::new();
+        let outcome = sess.elaborate(
+            &super::FileMap::new(text), 1, true, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+        );
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        assert!(diags.iter().all(|d| d.3 == "Goals accomplished!"), "{diags:?}");
+        println!("{MARKER}{}", serde_json::to_string(&diags.iter().map(|d| d.0).collect::<Vec<_>>()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the header doesn't parse, requests see a document that has nothing but the header's error, not the text of the
+    /// last pass. Once it parses again, they see the text.
+    #[test]
+    fn a_broken_header_has_no_document_of_the_text_before() {
+        const CHILD: &str = "LEAP_TEST_BROKEN_HEADER_CHILD";
+        const MARKER: &str = "BROKEN_HEADER=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_broken_header_has_no_document_of_the_text_before", CHILD, MARKER) else { return };
+            run_child("run");
+            return;
+        }
+        let good = "/-! Some text about the module. -/\ndef foo : Nat := 3\ntheorem bar : foo = 3 := by\n  rfl\n#check foo\n";
+        let dir = std::env::temp_dir().join(format!("leap-broken-header-{}", std::process::id()));
+        let mut sess = open_session(&dir, good);
+        let mut version = 0;
+        let mut pass = |sess: &mut super::LspSession, text: &str| {
+            version += 1;
+            sess.elaborate(&super::FileMap::new(text), version, version == 1, &|| false, |_| {}, |_, _, _| {}, |_| None, |_, _| {})
+        };
+        let uri = sess.uri.clone();
+        let request = |sess: &mut super::LspSession, method: &str, line: u32, character: u32| {
+            let params = serde_json::json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } });
+            let out = sess.dispatch_request(&crate::lsp::jsonrpc::RequestId::Int(1), method, &params.to_string()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["ok"].clone()
+        };
+        for round in 0..2 {
+            assert!(matches!(pass(&mut sess, good), super::ElaborateOutcome::Done { .. }), "round {round}");
+            assert!(request(&mut sess, "textDocument/hover", 1, 5).to_string().contains("foo : Nat"));
+            assert!(request(&mut sess, "$/lean/plainGoal", 3, 2).to_string().contains("foo = 3"));
+            assert_ne!(request(&mut sess, "textDocument/documentSymbol", 0, 0), serde_json::json!([]));
+            assert!(sess.broken_header.is_none());
+            for (broken, error_at) in [("\n\nimport\n", (3, 0)), ("\n\nimport\n", (3, 0)), ("import\n/-! Some text. -/\ndef foo : Nat := 3\n", (0, 6))] {
+                assert!(matches!(pass(&mut sess, broken), super::ElaborateOutcome::Fatal), "round {round}");
+                for (line, character) in [(0, 2), (1, 5), (2, 2)] {
+                    for method in ["textDocument/hover", "$/lean/plainGoal", "$/lean/plainTermGoal"] {
+                        assert_eq!(request(&mut sess, method, line, character), serde_json::Value::Null, "{method} {line}:{character}");
+                    }
+                }
+                for method in ["textDocument/documentSymbol", "textDocument/foldingRange"] {
+                    assert_eq!(request(&mut sess, method, 0, 0), serde_json::json!([]), "{method}");
+                }
+                let header = sess.broken_header.as_ref().expect("a broken header");
+                assert_eq!(header.interactive.len(), 1);
+                assert_eq!(header.diagnostics.iter().map(|d| (d.range.start.line, d.range.start.character)).collect::<Vec<_>>(), [error_at]);
+            }
         }
         println!("{MARKER}ok");
         let _ = std::fs::remove_dir_all(&dir);
