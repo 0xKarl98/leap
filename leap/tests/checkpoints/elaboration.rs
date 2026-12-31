@@ -357,6 +357,12 @@ fn extra_ctor_params_except_ctor_params() {
     check_project(&[("CompPoly", include_str!("../fixtures/ctor_param_mvar_field.lean"))]);
 }
 
+/// The hypotheses of a match's equations are about the parameters in force, whichever of them their types depend on.
+#[test]
+fn overlapping_patterns_on_dependent_families_have_equations() {
+    check_project(&[("CompPoly", include_str!("../fixtures/match_overlap_types.lean"))]);
+}
+
 /// `match`'s `withToClear` keeps a generalized variable the alternative's type may depend on through a metavariable.
 #[test]
 fn match_keeps_variables_the_type_may_depend_on() {
@@ -1372,12 +1378,6 @@ fn inference_shares_deep_arguments_and_respects_disabled_caching() {
 #[test]
 fn inference_and_checking_report_the_constant_with_its_universe_arguments() {
     check_project(&[("CompPoly", include_str!("../fixtures/constant_universes.lean"))]);
-}
-
-/// The hypotheses of a match's equations are about the parameters in force, whichever of them their types depend on.
-#[test]
-fn overlapping_patterns_on_dependent_families_have_equations() {
-    check_project(&[("CompPoly", include_str!("../fixtures/match_overlap_types.lean"))]);
 }
 
 /// Reducing a `match` fails where its matcher is no constant of the view, as that of a definition whose body isn't exposed.
