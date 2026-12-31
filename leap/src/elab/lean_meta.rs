@@ -257,6 +257,8 @@ pub struct MetaHost<C: Core> {
     /// The innermost scope's state of the term elaborators' extension, as last read: only a new entry replaces it, or the end of
     /// a scope that had one. A new scope shares it.
     term_entries: Option<Obj>,
+    /// Whether the environment now has no built state of the term elaborators' extension, and with it no `local` entry.
+    lacks_term_state: bool,
     /// What [`env::live_state_mark`] gave when `term_entries` was read.
     term_mark: Option<env::LiveStateMark>,
     handler_state_version: u64,
@@ -1224,6 +1226,15 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
     }
 }
 
+/// What is known of the term elaborators that dependencies and the module add for a syntax kind: some have records, or only the
+/// module's state has one, as a `local` attribute adds it.
+#[derive(Clone, Copy, PartialEq)]
+enum AddedElabs {
+    None,
+    Recorded,
+    Local,
+}
+
 thread_local! {
     /// The modules a file build's meta layer imports (its dependencies' roots), given before the meta layer loads.
     static IMPORTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -1265,7 +1276,7 @@ thread_local! {
     /// Whether `TERM_ELAB_KINDS` has already been populated from the loaded meta layer's `terms` table (or installed by a realization snapshot).
     static TERM_ELAB_KINDS_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `TERM_ELAB_KINDS`'s answers by kind, until the set changes.
-    static TERM_ELAB_KIND_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<crate::name::Name, bool>> = std::cell::RefCell::new(Default::default());
+    static TERM_ELAB_KIND_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<crate::name::Name, AddedElabs>> = std::cell::RefCell::new(Default::default());
 }
 
 /// Note a record of the current module's: a `[term_elab]` entry's syntax kind, whose elaborators run before the
@@ -3079,6 +3090,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         tactic_state: None,
         term_extension: None,
         term_entries: None,
+        lacks_term_state: true,
         term_mark: None,
         handler_state_version: 1,
         do_builtins: None,
@@ -3859,7 +3871,7 @@ impl<C: Core> Meta<C> {
             .unwrap_or_else(|e| panic!("meta layer: keyed attribute state: {e:?}"));
         if matches!(which, Table::Terms) {
             use lean_rt::views::{PersistentEnvExtensionState, ScopedStateStack};
-            // An environment whose state isn't built has no entries of the module's.
+            rt.host.lacks_term_state = state.is_none();
             let Some(state) = state else { return };
             let state: lean_rt::obj::Ref<'_, PersistentEnvExtensionState<Any, ScopedStateStack<Any, Any, Any>>> =
                 state.ref_handle().downcast().expect("a scoped extension's state");
@@ -11699,12 +11711,13 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// Whether a macro takes the term `stx`, which `elabTermAux` asks before any elaborator of its kind: it expands it or throws.
-    /// The macros are tried on a copy of the quotation state.
+    /// Whether one of Lean's macros takes the term `stx`, which `elabTermAux` asks before any elaborator of its kind: it expands it
+    /// or throws. They are tried on a copy of the quotation state. Where the file or a dependency has a macro for the kind,
+    /// all of the kind were tried already (`lean_meta_expand_dependency_macro`), and declined.
     pub(in crate::elab) fn is_taken_by_macro(&mut self, stx: &Stx) -> bool {
         let kind = self.syntax_kind(stx);
         let candidates = self.macro_candidates(kind);
-        if candidates.is_empty() { return false; }
+        if candidates.is_empty() || self.has_dependency_macro_of(stx) { return false; }
         self.without_modifying_quot(|me| {
             let Some(mut meta) = Meta::enter(me) else { return false };
             let lstx = syntax::to_lean_owned(&mut meta.rt.host, stx);
@@ -11969,12 +11982,13 @@ impl<C: Core> Elab<C> {
         out
     }
 
-    /// Whether `termElabAttribute`'s state in the module has an elaborator for `kind` that isn't Lean's own.
-    fn has_term_elab_in_state(&mut self, kind: crate::name::Name) -> bool {
-        let Some(mut meta) = Meta::enter(self) else { return false };
-        if meta.rt.host.term_entries.is_none() { return false; }
+    /// Whether `termElabAttribute`'s state in the environment has an elaborator for `kind` that isn't Lean's own; `None` when the
+    /// environment has no state of it.
+    fn has_term_elab_in_state(&mut self, kind: crate::name::Name) -> Option<bool> {
+        let mut meta = Meta::enter(self)?;
+        if meta.rt.host.lacks_term_state { return None; }
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, kind));
-        !meta.imported(Table::Terms, key).is_empty()
+        Some(!meta.imported(Table::Terms, key).is_empty())
     }
 
     /// The term elaborators of `stx`'s kind that Lean's `elabUsingElabFns` tries before the builtin one (the native one
@@ -11990,19 +12004,26 @@ impl<C: Core> Elab<C> {
         let k = self.syntax_kind(stx);
         let known = TERM_ELAB_KIND_CACHE.with(|c| c.borrow().get(&k).copied());
         let has = match known {
-            Some(b) => b,
+            Some(has) => has,
             None => {
                 let kind = self.m.st_ref().names.display(k);
-                // A `local` attribute adds an elaborator to the state alone, without a record.
-                let b = TERM_ELAB_KINDS.with(|t| t.borrow().contains(&kind)) || self.has_term_elab_in_state(k);
-                TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().insert(k, b));
-                b
+                let has = if TERM_ELAB_KINDS.with(|t| t.borrow().contains(&kind)) { AddedElabs::Recorded } else {
+                    // The answers belong to the entries last read, and this environment has none.
+                    let Some(is_local) = self.has_term_elab_in_state(k) else { return Ok(None) };
+                    if is_local { AddedElabs::Local } else { AddedElabs::None }
+                };
+                TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().insert(k, has));
+                has
             }
         };
-        if !has {
+        if has == AddedElabs::None {
             return Ok(None);
         }
         let Some(mut meta) = Meta::enter(self) else { return Ok(None) };
+        // A realization works for the declaration it was asked for, which has no part in the scope that asks.
+        if has == AddedElabs::Local && (meta.rt.host.lacks_term_state || !meta.rt.host.realizing.is_empty()) {
+            return Ok(None);
+        }
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         let fs = meta.imported(Table::Terms, key);
         if fs.is_empty() {
