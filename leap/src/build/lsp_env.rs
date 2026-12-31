@@ -1741,7 +1741,8 @@ impl LspSession {
         self.cx.e.suppress_elab_errors = false;
         let keep = self.rollback_to(keep, new_text, true).map_or(0, |(k, _)| k);
         let valid_end = self.snapshots[keep].raw_end.min(new_text.len());
-        self.last_text = new_text[..valid_end].to_owned();
+        // The whole of it: the kept commands are as this text has them, with what follows them.
+        self.last_text = new_text.to_owned();
         ElaborateOutcome::Cancelled { valid_end, interrupted_request }
     }
 
@@ -3946,6 +3947,43 @@ mod tests {
         }
         assert!(cancelled > ROUNDS / 2, "only {cancelled} passes were cancelled");
         println!("{MARKER}{}", serde_json::to_string(&wrong).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Edits that come faster than a pass over the edited command takes leave the commands above it as they are.
+    #[test]
+    fn cancelled_passes_keep_the_commands_above_the_edit() {
+        const CHILD: &str = "LEAP_TEST_CANCELLED_PASSES_CHILD";
+        const MARKER: &str = "REUSED_COMMANDS=";
+        const ABOVE: usize = 12;
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("cancelled_passes_keep_the_commands_above_the_edit", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), format!("[{ABOVE},{ABOVE}]"));
+            return;
+        }
+        let above: String = (0..ABOVE).map(|i| format!("theorem above{i} : {i} = {i} := rfl\n")).collect();
+        let text = |typed: &str| format!("import Init\n{above}theorem edited : 1 = 1 := by\n  {typed}\n\ndef below := 1\n");
+        let dir = std::env::temp_dir().join(format!("leap-cancelled-passes-{}", std::process::id()));
+        let mut session = open_session(&dir, &text("skip"));
+        let mut version = 0;
+        let mut pass = |typed: &str, cancelled: bool| {
+            version += 1;
+            session.elaborate(
+                &super::FileMap::new(&text(typed)), version, version == 1, &|| cancelled, |_| {}, |_, _, _| {}, |_| None, |_, _| {},
+            )
+        };
+        assert!(matches!(pass("skip", false), super::ElaborateOutcome::Done { .. }));
+        let mut reused = Vec::new();
+        // Each character but the last cancels the pass over the one before.
+        for word in ["exact rfl", "decide"] {
+            for end in 1..word.len() {
+                let outcome = pass(&word[..end], true);
+                assert!(matches!(outcome, super::ElaborateOutcome::Cancelled { .. }), "{outcome:?}");
+            }
+            let super::ElaborateOutcome::Done { reused_commands, .. } = pass(word, false) else { panic!("an uncancelled pass ended early") };
+            reused.push(reused_commands);
+        }
+        println!("{MARKER}{}", serde_json::to_string(&reused).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

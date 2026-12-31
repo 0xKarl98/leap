@@ -1,0 +1,1 @@
+- Typing fast in the editor no longer elaborates finished commands above the edit again. Each keystroke that came before the server was done with the last one made it go back one more command.
