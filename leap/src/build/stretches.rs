@@ -24,8 +24,6 @@ const REDIRECTIONS: usize = 5;
 /// The requests in a row that bring no piece after which a download has failed, and the wait before the second, doubled for each one after it.
 const ATTEMPTS: u32 = 4;
 const WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
-/// The seconds without a byte after which an answer has broken off.
-const STALL: &str = if cfg!(test) { "3" } else { "30" };
 
 /// Where pieces lie in a file of `total` bytes: the first byte of each and the one after its last, none before the end of the one before it.
 pub(crate) struct Pieces {
@@ -198,7 +196,7 @@ fn ask(url: &str, pieces: &Pieces, stretches: &[Stretch], errors: &Path, take: i
     let mut curl = std::process::Command::new("curl");
     // The heads come before the body in the output, those of redirections first.
     curl.args(["--silent", "--show-error", "--include", "--suppress-connect-headers", "--fail", "--location", "--max-redirs", &REDIRECTIONS.to_string(),
-        "--proto", "=http,https", "--proto-redir", "=http,https", "--retry", "0", "--speed-limit", "1", "--speed-time", STALL,
+        "--proto", "=http,https", "--proto-redir", "=http,https", "--retry", "0", "--speed-limit", "1", "--speed-time", super::partial::stalled_after(),
         "--header", &format!("Range: {}", range_header(stretches)), "--output", "-"]).arg(url)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
         .stderr(std::fs::File::create(errors).map_err(|e| format!("{}: {e}", errors.display()))?);
