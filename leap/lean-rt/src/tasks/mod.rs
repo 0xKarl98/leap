@@ -1328,19 +1328,27 @@ mod tests {
         let mut rt = Rt::new(NoHost);
         let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let [command, other] = [(); 2].map(|()| pending_task(&mut rt, Obj::scalar(0)));
-        for (task, name, begins, first, second) in [(&other, "other", false, 5, 10), (&command, "command", true, 10, 40)] {
-            let (handle, order) = (task.clone(), order.clone());
-            spawn(&mut rt, task.clone(), HostState::default(), move |rt| {
-                sleep(rt, first)?;
-                let number = begins.then(|| rt.tasks.begin_command());
-                sleep(rt, second)?;
-                order.borrow_mut().push(name);
-                if let Some(number) = number { rt.tasks.end_command(number); }
-                complete(rt, handle.borrow(), Obj::scalar(0))
-            });
-        }
-        // This fiber and the other can run before the command ends.
-        sleep(&mut rt, 20).unwrap();
+        let promise = new_promise(&mut rt);
+        let begun = promise.borrow().task().to_owned();
+        let (handle, awaited, of_other) = (other.clone(), begun.clone(), order.clone());
+        spawn(&mut rt, other.clone(), HostState::default(), move |rt| {
+            task_value(rt, awaited)?;
+            of_other.borrow_mut().push("other");
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        let (handle, of_command) = (command.clone(), order.clone());
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            // No event is dispatched before the caller waits, too.
+            sleep(rt, 0)?;
+            let number = rt.tasks.begin_command();
+            // The caller and the other can run from here on.
+            resolve(rt, promise.borrow(), Obj::scalar(7))?;
+            sleep(rt, 20)?;
+            of_command.borrow_mut().push("command");
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        task_value(&mut rt, begun).unwrap();
         order.borrow_mut().push("main");
         for task in [other, command] { task_value(&mut rt, task).unwrap(); }
         assert_eq!(order.borrow()[0], "command");
