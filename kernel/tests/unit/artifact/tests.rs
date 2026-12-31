@@ -1750,11 +1750,12 @@ fn sections_entered_apart_are_the_same_modules() {
         let mut input = load_bootstrap_mapped(files[1].backing(|_| {}), &sections, TOOLCHAIN, NonZeroUsize::MIN).unwrap();
         let nodes = input.t.node_len();
         let section = holds_alias(&mut input, &checked, "AliasAgain");
-        let identities: Vec<_> = ["Claim", "Claim.proof", "Alias", "AliasProof", "AliasHolds", "AliasAgain", "Witness", "Witness.intro", "Witness.rec"].iter().map(|name| {
+        let mut identities = Vec::new();
+        for name in ["Claim", "Claim.proof", "Alias", "AliasProof", "AliasHolds", "AliasAgain", "Witness", "Witness.intro", "Witness.rec"] {
             let name = input.env.name(name);
             let name = input.visible_constant(name);
-            input.declaration_identity(name).unwrap()
-        }).collect();
+            identities.push(format!("{:?}", input.declaration_identity(name).unwrap()));
+        }
         (nodes, input.count, section.bytes, section.hash, identities)
     };
     let (merged, apart) = (over_image(false), over_image(true));
