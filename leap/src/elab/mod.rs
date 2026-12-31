@@ -2642,18 +2642,18 @@ impl<C: Core> Elab<C> {
 
     /// The expansion of the term `stx` by the latest macro of its kind that applies when the module or a dependency
     /// declares one for it (Lean's own macros of a kind are the native elaborator's fallback); `None` for `by`
-    /// blocks and the kinds the native elaborator takes as written (parentheses and type ascriptions).
+    /// blocks, and for parentheses and type ascriptions without one, which the native elaborator takes as written.
     fn term_macro_expansion(&mut self, stx: &Syntax) -> R<Option<Syntax>> {
         let kind = self.syntax_kind(stx);
         if kind == self.k.by_tactic || kind == self.k.by_tactic_ {
             return Ok(None);
         }
+        if let Some(result) = self.lean_meta_expand_dependency_macro(stx) {
+            return result;
+        }
         if kind == self.k.paren || kind == self.k.type_ascription {
             self.fresh_macro_scope();
             return Ok(None);
-        }
-        if let Some(result) = self.lean_meta_expand_dependency_macro(stx) {
-            return result;
         }
         if !matches!(&*stx.0, crate::syntax::Node::Node(..)) {
             return Ok(None);
@@ -2721,7 +2721,8 @@ impl<C: Core> Elab<C> {
         if !is_macro {
             // The kind's added elaborators first: each has its info node, a partial one when it declines.
             let elabs = match self.added_term_elabs(stx) {
-                Ok(elabs) => elabs,
+                // What Lean has as a macro is native here, and an added elaborator never sees it.
+                Ok(elabs) => elabs.filter(|_| !self.is_taken_by_macro(stx)),
                 Err(ex) => {
                     self.depth -= 1;
                     return self.recover_elab_fn(Err(ex), expected);

@@ -2948,3 +2948,9 @@ fn section_variables_are_elaborated_in_the_visibility_of_the_command() {
     let expected = ["true", "true", "false", "false", "true", "true", "false", "false", "false", "false", "true", "false", "false", "false", "false"];
     assert_eq!(said, [&expected[..], &public_section[..]].concat(), "{messages}");
 }
+
+/// A file's own elaborators and macros for the syntax of Lean's terms take Lean's place, `local` ones as long as their scope is open.
+#[test]
+fn local_elaborators_of_leans_syntax_apply() {
+    check_project(&[("Aeneas", include_str!("../fixtures/local_term_elabs.lean"))]);
+}
