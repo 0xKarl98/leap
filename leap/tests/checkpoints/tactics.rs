@@ -979,3 +979,9 @@ fn open_in_a_nested_tactic_keeps_the_metavariables_around_it() {
 fn nested_stuck_matches_stay_within_the_heartbeats() {
     check_project(&[("CompPoly", include_str!("../fixtures/nested_stuck_matches.lean"))]);
 }
+
+/// `ac_rfl` proves equations alone: a goal that isn't one, `True` too, is refused as Lean's `rfl` refuses it.
+#[test]
+fn ac_rfl_proves_equations_alone() {
+    check_project(&[("CompPoly", include_str!("../fixtures/ac_rfl_goal.lean"))]);
+}
