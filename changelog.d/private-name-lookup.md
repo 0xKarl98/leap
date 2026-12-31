@@ -1,0 +1,1 @@
+- In a module with many `import all`, edits to unfinished proofs take about 10 % less work: names are looked up among the private names of those modules only where one can match.
