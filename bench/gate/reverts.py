@@ -51,12 +51,14 @@ def renamed_paths(main_rev, cand):
 
 
 def released(main_rev, cand, path):
-    """Whether path is a file of change notes whose lines at main_rev all stand in cand's CHANGELOG.md. There, an entry can
-    say that it is of one Lean version only."""
+    """Whether path is a file of change notes whose entries at main_rev, each with the indented lines below it, all stand in
+    cand's CHANGELOG.md. There, an entry can say that it is of one Lean version only."""
     if not path.startswith('changelog.d/') or blob(cand, 'CHANGELOG.md') is None:
         return False
-    words = lambda text: {re.sub(r'^- \*\*[^*]+ only\*\*: ', '- ', line.rstrip()) for line in text.splitlines() if line.strip()}
-    return words(git('show', f'{main_rev}:{path}')) <= words(git('show', f'{cand}:CHANGELOG.md'))
+    def entries(rev, name):
+        parts = re.split(r'\n(?=\S)', git('show', f'{rev}:{name}'))
+        return {re.sub(r'^- \*\*[^*]+ only\*\*: ', '- ', '\n'.join(l.rstrip() for l in part.splitlines() if l.strip())) for part in parts}
+    return entries(main_rev, path) <= entries(cand, 'CHANGELOG.md')
 
 
 def recent_paths(main_rev):
