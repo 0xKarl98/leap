@@ -8405,9 +8405,10 @@ impl<C: Core> Meta<C> {
             let lstx = syntax::to_lean_owned(&mut self.rt.host, stx);
             // Lean's `elabUsingElabFnsAux` restores the term state with the metavariable context: the pending work of
             // the terms an elaborator elaborated before it declined is gone with their metavariables, and so are the
-            // messages they logged.
+            // messages they logged and what they made of the universe names. An error keeps those.
             let term_state = boundary::NativeTermState::capture(self.rt.elab());
             let messages = self.rt.elab().messages.clone();
+            let level_names = self.rt.elab().level_names.clone();
             let r = self.run_term(f, lstx, expected);
             if !r.as_ref().err().is_none_or(crate::meta::Ex::is_abort_tactic) {
                 // Initializing the empty Lean context can fail before creating a version.
@@ -8424,6 +8425,7 @@ impl<C: Core> Meta<C> {
             match r {
                 Err(ex) if ex.is_unsupported_syntax() => {
                     self.rt.elab().messages = messages;
+                    self.rt.elab().level_names = level_names;
                     continue;
                 }
                 Err(ex) if self.rt.trace_frames => {

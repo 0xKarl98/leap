@@ -160,3 +160,29 @@ example (α : Type u) (x : α) : α := by solve_by_elim [@id.{u+1} α x]
   α -/
 #guard_msgs in
 example (α : Type u) (x : α) (f : α → α) : f x = f x := by simp only [@id.{u+1} α x]
+/-! An elaborator that declines leaves nothing behind for the next one, nor for what comes after; one that fails does. -/
+syntax (name := myProbe) "myProbeTerm" : term
+@[term_elab myProbe] def keepProbe : TermElab := fun _ _ => do
+  unless (← getLevelNames).contains `u do throwError "lost u"
+  return mkNatLit 0
+@[term_elab myProbe] def declineProbe : TermElab := fun _ _ => do
+  setLevelNames []
+  throwUnsupportedSyntax
+example : Nat := myProbeTerm
+example (α : Type u) (x : α) : α := let _ := myProbeTerm; @id.{u+1} α x
+@[term_elab Lean.Parser.Term.proj] def declineProj : TermElab := fun _ _ => do
+  setLevelNames []
+  throwUnsupportedSyntax
+example (α : Type u) (x : α × Nat) : α := let _ := x.2; @id.{u+1} α x.1
+elab "failProbe" : term => do setLevelNames []; throwError "no"
+/-- error: no
+---
+error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := let _ : Nat := failProbe; @id.{u+1} α x
+elab "waitProbe" : term <= t => do setLevelNames []; tryPostponeIfMVar t; return mkNatLit 0
+example (α : Type u) (x : α) : α := let _y := waitProbe; @id.{u+1} α x
+/-- error: unknown universe level `u` -/
+#guard_msgs in
+example (α : Type u) (x : α) : α := let _y := (waitProbe : Nat); @id.{u+1} α x
+example (α : Type u) (x : α) : α := (fun (_ : Nat) => @id.{u+1} α x) waitProbe
