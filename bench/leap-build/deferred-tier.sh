@@ -289,7 +289,8 @@ grep -q "^downloaded what a build derived from dep's dependency set" "$work/imag
 
 # 1c'. A get leaves ready what the workspace has by then, whatever it had to download: the set of the one module it imports, which comes alone;
 # once it imports none, that of the derived files, which come with all of the packages only now; and its own again.
-ends_in() { tail -qn 1 "$HOME"/.cache/leap/sets/*/modules.txt | grep -q "^$1 "; }
+# To the end of what tail writes, which would fail if grep stopped at the first.
+ends_in() { tail -qn 1 "$HOME"/.cache/leap/sets/*/modules.txt | grep "^$1 " > /dev/null; }
 startups() { find "$HOME/.cache/leap/startup" -name olean-entries.bin | wc -l; }
 printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
 # The workspace imports base alone, and a file of it then modules of extra, a package that the get left in its archive: `lean` brings them, together.
