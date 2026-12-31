@@ -720,7 +720,7 @@ impl<C: Core> Elab<C> {
             if suppressed {
                 if let Some(&gid) = self.realized_kernel_group_of.get(&name) {
                     let group = self.realized_kernel_groups[gid].consts.clone();
-                    let _ = self.omit_realized_kernel_group(&group, consts);
+                    self.omit_realized_kernel_group(&group, consts);
                 } else if let Some(i) = consts.iter().position(|c| c.name == name) {
                     self.refusal_fallback(&r, name, consts, i);
                 }
@@ -745,7 +745,7 @@ impl<C: Core> Elab<C> {
             }
             if let Some(&gid) = self.realized_kernel_group_of.get(&name) {
                 let group = self.realized_kernel_groups[gid].consts.clone();
-                let _ = self.omit_realized_kernel_group(&group, consts);
+                self.omit_realized_kernel_group(&group, consts);
                 continue;
             }
             let Some(i) = consts.iter().position(|c| c.name == name) else { continue };
@@ -842,32 +842,21 @@ impl<C: Core> Elab<C> {
         }).collect()
     }
 
-    /// Apply kernel refusal fallbacks (`addAsAxiom` / `sorry` / drop) to `consts` and the live environment,
-    /// propagating any kernel retraction failure.
-    pub(crate) fn try_apply_refusal_fallbacks(
-        &mut self,
-        refusals: &[crate::kernel::worker::Refusal],
-        consts: &mut Vec<crate::env::Const>,
-    ) -> R<()> {
-        for r in refusals {
-            let name = r.name(self.m.st());
-            if let Some(&gid) = self.realized_kernel_group_of.get(&name) {
-                let group = self.realized_kernel_groups[gid].consts.clone();
-                self.omit_realized_kernel_group(&group, consts)?;
-            } else if let Some(i) = consts.iter().position(|c| c.name == name) {
-                self.refusal_fallback(r, name, consts, i);
-            }
-        }
-        Ok(())
-    }
-
     /// Apply kernel refusal fallbacks (`addAsAxiom` / `sorry` / drop) to `consts` and the live environment.
     pub(crate) fn apply_refusal_fallbacks(
         &mut self,
         refusals: &[crate::kernel::worker::Refusal],
         consts: &mut Vec<crate::env::Const>,
     ) {
-        let _ = self.try_apply_refusal_fallbacks(refusals, consts);
+        for r in refusals {
+            let name = r.name(self.m.st());
+            if let Some(&gid) = self.realized_kernel_group_of.get(&name) {
+                let group = self.realized_kernel_groups[gid].consts.clone();
+                self.omit_realized_kernel_group(&group, consts);
+            } else if let Some(i) = consts.iter().position(|c| c.name == name) {
+                self.refusal_fallback(r, name, consts, i);
+            }
+        }
     }
 
     /// Log kernel refusals into the current command's message log without applying fallbacks.
@@ -957,7 +946,8 @@ impl<C: Core> Elab<C> {
     /// messages so far.
     pub(crate) fn report_kernel_refusals_in_command(&mut self, refusals: Vec<crate::kernel::worker::Refusal>, consts: &mut Vec<crate::env::Const>) -> R<()> {
         self.log_kernel_refusals_in_command(&refusals)?;
-        self.try_apply_refusal_fallbacks(&refusals, consts)
+        self.apply_refusal_fallbacks(&refusals, consts);
+        Ok(())
     }
 
     /// Filter kernel refusals through Lean 4.37's first-refusal-per-realization rule:
@@ -997,7 +987,7 @@ impl<C: Core> Elab<C> {
                 // Lean's kernel error went to a log that discards it; the declaration still falls back.
                 if let Some(&gid) = self.realized_kernel_group_of.get(&name) {
                     let group = self.realized_kernel_groups[gid].consts.clone();
-                    self.omit_realized_kernel_group(&group, consts)?;
+                    self.omit_realized_kernel_group(&group, consts);
                 } else if let Some(i) = consts.iter().position(|c| c.name == name) {
                     self.refusal_fallback(&r, name, consts, i);
                 }
@@ -1018,7 +1008,7 @@ impl<C: Core> Elab<C> {
             self.module_messages.insert_at_kernel_mark(Self::module_entries(&kernel_messages));
             if let Some(&gid) = self.realized_kernel_group_of.get(&name) {
                 let group = self.realized_kernel_groups[gid].consts.clone();
-                self.omit_realized_kernel_group(&group, consts)?;
+                self.omit_realized_kernel_group(&group, consts);
                 continue;
             }
             let Some(i) = consts.iter().position(|c| c.name == name) else { continue };
@@ -1059,9 +1049,8 @@ impl<C: Core> Elab<C> {
             return Ok(());
         }
         let mut consts = std::mem::take(&mut self.effects.consts);
-        let fallback = self.try_apply_refusal_fallbacks(&active, &mut consts);
+        self.apply_refusal_fallbacks(&active, &mut consts);
         self.effects.consts = consts;
-        fallback?;
         if self.meta_loaded() && !(self.in_example && prior_example_error) {
             return self.prepare_async_linter_tasks(active);
         }
@@ -1095,15 +1084,15 @@ impl<C: Core> Elab<C> {
     /// Omit every constant of a kernel-rejected outermost `realizeConst` group from the kernel environment
     /// and module constants list (matching Lean 4.37's `Environment.realizeConst`, which leaves `env.checked`
     /// at the pre-realization kernel environment without adding axioms).
-    pub(crate) fn omit_realized_kernel_group(&mut self, group: &[crate::name::Name], consts: &mut Vec<crate::env::Const>) -> R<()> {
-        self.m.retract_declarations(group)?;
+    pub(crate) fn omit_realized_kernel_group(&mut self, group: &[crate::name::Name], consts: &mut Vec<crate::env::Const>) {
+        // `Meta::retract_declarations` only parks/discards in-memory kernel records and always returns `Ok(())`.
+        let _ = self.m.retract_declarations(group);
         for &c in group {
             if self.m.env_get(c).is_some() {
                 self.m.kernel_omit(c);
             }
         }
         consts.retain(|c| !group.contains(&c.name));
-        Ok(())
     }
 
     fn refusal_source_for_name(&self, name: crate::name::Name) -> crate::core::RefusalSource {

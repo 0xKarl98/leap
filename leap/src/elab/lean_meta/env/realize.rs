@@ -1367,6 +1367,7 @@ fn activate_command<C: Core, T>(
     let reducibility = std::mem::take(&mut rt.host.reducibility);
     let grind = std::mem::take(&mut rt.host.grind_simprocs);
     let command = std::mem::replace(&mut rt.host.command, false);
+    let forward_depth = std::mem::replace(&mut rt.host.forward_depth, 0);
     let core_state = rt.host.replace_core_state(None);
     let realizing = std::mem::take(&mut rt.host.realizing);
     let adds_native = rt.host.adds_native.take();
@@ -1378,6 +1379,7 @@ fn activate_command<C: Core, T>(
     rt.host.adds_native = adds_native;
     rt.host.realizing = realizing;
     rt.host.replace_core_state(core_state);
+    rt.host.forward_depth = forward_depth;
     rt.host.command = command;
     rt.host.grind_simprocs = grind;
     rt.host.reducibility = reducibility;

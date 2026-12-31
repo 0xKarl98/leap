@@ -20097,14 +20097,13 @@ pub(super) fn flush_isolated_pending<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
             let active = rt.elab().filter_realized_kernel_refusals(refusals);
             if !active.is_empty() {
                 let mut consts = std::mem::take(&mut rt.elab().effects.consts);
-                let fallback = if !rt.host.realizing.is_empty() {
+                if !rt.host.realizing.is_empty() {
                     let refused_names: Vec<Name> = active.iter().map(|r| r.name(rt.elab().m.st())).collect();
-                    rt.elab().omit_realized_kernel_group(&refused_names, &mut consts)
+                    rt.elab().omit_realized_kernel_group(&refused_names, &mut consts);
                 } else {
-                    rt.elab().try_apply_refusal_fallbacks(&active, &mut consts)
-                };
+                    rt.elab().apply_refusal_fallbacks(&active, &mut consts);
+                }
                 rt.elab().effects.consts = consts;
-                fallback.map_err(|e| lean_rt::interp::Trap(super::messages::ex_text(rt, &e)))?;
                 for r in &active {
                     let name = r.name(rt.elab().m.st());
                     let reason = format!("{}: (kernel) {}", rt.elab().m.st_ref().names.display(name), r.message);
