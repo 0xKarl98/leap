@@ -254,7 +254,9 @@ pub struct MetaHost<C: Core> {
     tactic_extension: Option<env::State>,
     tactic_state: Option<env::State>,
     term_extension: Option<env::State>,
-    term_state: Option<env::State>,
+    /// The innermost scope's state of the term elaborators' extension, as last read: only a new entry replaces it, or the end of
+    /// a scope that had one. A new scope shares it.
+    term_entries: Option<Obj>,
     handler_state_version: u64,
     do_builtins: Option<Obj<DoBuiltins>>,
     /// Syntax kinds without a build entry in this state or a non-core entry in the images.
@@ -3074,7 +3076,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         tactic_extension: None,
         tactic_state: None,
         term_extension: None,
-        term_state: None,
+        term_entries: None,
         handler_state_version: 1,
         do_builtins: None,
         core_macro_kinds: rustc_hash::FxHashSet::default(),
@@ -3848,8 +3850,14 @@ impl<C: Core> Meta<C> {
         let state = env::live_built_state(rt, ext.ref_handle(), module)
             .unwrap_or_else(|e| panic!("meta layer: keyed attribute state: {e:?}"));
         if matches!(which, Table::Terms) {
-            if state != rt.host.term_state {
-                rt.host.term_state = state;
+            use lean_rt::views::{PersistentEnvExtensionState, ScopedStateStack};
+            // An environment whose state isn't built has no entries of the module's.
+            let Some(state) = state else { return };
+            let state: lean_rt::obj::Ref<'_, PersistentEnvExtensionState<Any, ScopedStateStack<Any, Any, Any>>> =
+                state.ref_handle().downcast().expect("a scoped extension's state");
+            let entries = state.state().state_stack().uncons().map(|(top, _)| top.state());
+            if entries.map(|e| e.addr()) != rt.host.term_entries.as_ref().map(|e| e.borrow().addr()) {
+                rt.host.term_entries = entries.map(|e| e.to_owned());
                 TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
             }
             return;
@@ -11037,7 +11045,6 @@ impl<C: Core> Elab<C> {
         for (ext, expected, label) in [
             (meta.rt.host.macro_extension.clone(), meta.rt.host.macro_state.clone(), "macroAttribute"),
             (meta.rt.host.tactic_extension.clone(), meta.rt.host.tactic_state.clone(), "tacticElabAttribute"),
-            (meta.rt.host.term_extension.clone(), meta.rt.host.term_state.clone(), "termElabAttribute"),
         ] {
             let Some(ext) = ext else { continue };
             let slow = env::environment(&mut meta.rt, module)
@@ -11957,7 +11964,7 @@ impl<C: Core> Elab<C> {
     /// Whether `termElabAttribute`'s state in the module has an elaborator for `kind` that isn't Lean's own.
     fn has_term_elab_in_state(&mut self, kind: crate::name::Name) -> bool {
         let Some(mut meta) = Meta::enter(self) else { return false };
-        if meta.rt.host.term_state.is_none() { return false; }
+        if meta.rt.host.term_entries.is_none() { return false; }
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, kind));
         !meta.imported(Table::Terms, key).is_empty()
     }
