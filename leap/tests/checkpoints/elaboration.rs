@@ -607,7 +607,18 @@ fn refine_lift_syntax_has_its_reference_positions() {
 /// A macro's expansion has the coercions its definition was elaborated with, Lean's and the project's.
 #[test]
 fn macro_expansions_have_their_quotations_coercions() {
-    check_project(&[("AeneasMeta", include_str!("../fixtures/macro_coercions.lean"))]);
+    let project = fixture(&[("AeneasMeta", include_str!("../fixtures/macro_coercions.lean"))]);
+    let out = project.0.join("out");
+    let macros = project.0.join("macros");
+    let stderr = run_build(&project, &out, "AeneasMeta", &[("LEAP_TEST_NATIVE_MACROS", macros.clone())]);
+    assert_eq!(statuses(&out, &stderr), ["AeneasMeta"], "{stderr}");
+    let macros = std::fs::read_to_string(macros).unwrap();
+    let kinds = |how: &str| -> Vec<String> { macros.lines().filter_map(|l| l.strip_suffix(how)).map(|k| k.trim_end().to_owned()).collect() };
+    // Quotations as they are written: of a variable whose kind is the one asked for, or only changed to it.
+    assert_eq!(kinds(" native"), ["NATIVE"]);
+    // A coercion that adds nodes or takes some away, by Lean's quotation, a project's or the constructor, in all
+    // alternatives or one, and a variable alone.
+    assert_eq!(kinds(" code"), ["CODE"]);
 }
 
 /// A `·` function's expansion rebuilds the nodes it passes through as synthetic: a deprecated syntax inside one is

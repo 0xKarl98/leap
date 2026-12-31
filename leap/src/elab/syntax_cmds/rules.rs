@@ -396,9 +396,16 @@ pub fn native<H: Host>(h: &mut H, kind: Kind, k: Name, decl: Name, value: Expr, 
         }
         Ok(native)
     })();
-    if let Ok(alts) = built
-        && super::native_macro::returns_templates(h.st(), value, &alts.iter().map(|(_, t)| t).collect::<Vec<_>>())
-    {
+    let alts = built.ok().filter(|alts| {
+        super::native_macro::returns_templates(h.st(), value, &alts.iter().map(|(_, t)| t).collect::<Vec<_>>())
+    });
+    // For the test that says which macros these are, a line per macro: its syntax kind, and `native` or `code`.
+    if let Some(file) = std::env::var_os("LEAP_TEST_NATIVE_MACROS") {
+        use std::io::Write;
+        let line = format!("{} {}\n", h.st().names.display(k), if alts.is_some() { "native" } else { "code" });
+        std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(line.as_bytes())).expect("LEAP_TEST_NATIVE_MACROS names a file to append to");
+    }
+    if let Some(alts) = alts {
         out.native_macros.push((kind, super::native_macro::NativeMacro { kind: k, decl, alts }));
     }
 }

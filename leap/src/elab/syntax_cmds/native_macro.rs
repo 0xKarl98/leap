@@ -96,6 +96,9 @@ pub fn instantiate(t: &Tmpl, binds: &[(Name, Syntax)], info: Info, scoped: &mut 
 /// followed in `value`, and has to be a quotation of the shape of a template, with a variable's own syntax in the place of
 /// each variable, and one for each template: a coercion only adds nodes, so none can make one template's quotation look
 /// like another's while all of them are there. A term of another form is not judged: the macro's code runs then.
+///
+/// The operations (`bind`, `pure`, `map`, `throw`, the scope and reference a quotation asks for) are known by their names, and
+/// taken to be those of `MacroM`: a project's own instance of one of these classes for `MacroM` is not looked for.
 pub fn returns_templates(st: &mut Store, value: Expr, templates: &[&Tmpl]) -> bool {
     // Such a quotation can't be told from a returned variable of the macro's code.
     if templates.iter().any(|t| matches!(t, Tmpl::Var(_))) { return false; }
