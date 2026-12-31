@@ -83,8 +83,10 @@ git -C "$work/base" -c user.name=t -c user.email=t@t commit -qm base
 # A git package Dep requires and nothing imports, as Mathlib requires Cli: Dep's closure holds more than the workspace's
 # dependency set, and Dep's archive still brings what a build derives from that set.
 mkdir -p "$work/extra"
-printf 'import Lake\nopen Lake DSL\n\npackage extra\n\nlean_lib Extra\n' > "$work/extra/lakefile.lean"
-printf 'def Extra.zero : Nat := 0\n' > "$work/extra/Extra.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage extra\n\n@[default_target]\nlean_lib Extra\n' > "$work/extra/lakefile.lean"
+mkdir "$work/extra/Extra"
+printf 'theorem Extra.zero : 0 = 0 := rfl\n' > "$work/extra/Extra/Zero.lean"
+printf 'import Extra.Zero\n\ntheorem Extra.other : 0 = 0 := Extra.zero\n' > "$work/extra/Extra.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/extra/"
 git -C "$work/extra" init -q -b main
 git -C "$work/extra" add -A
@@ -128,12 +130,13 @@ printf '\ntheorem Root.again : Dep.val = 41 := Root.val\n' >> Root.lean
 printf '\n#check Dep.thm\n' >> Proof.lean
 leap build Root Proof > "$work/producer-again.log" 2>&1 || { cat "$work/producer-again.log" >&2; fail "the producer's second build failed"; }
 cp "$work/ws/Root.lean" "$work/ws/Proof.lean" .
-for p in dep base; do
+leap build @extra > "$work/producer-extra.log" 2>&1 || { cat "$work/producer-extra.log" >&2; fail "the producer's build of extra failed"; }
+for p in dep base extra; do
   leap cache pack "$work/served" $p >> "$work/pack.log" 2>&1 || { cat "$work/pack.log" >&2; fail "leap cache pack of $p failed"; }
 done
 grep -q "^packed dep .*with the set's snapshot and kernel image" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "dep's archive has no kernel image"; }
 grep -q "^packed base (69 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
-[ "$(find "$work/served" -path '*/manifests/*.json.zst' | wc -l)" = 2 ] || { find "$work/served" >&2; fail "not a manifest per package"; }
+[ "$(find "$work/served" -path '*/manifests/*.json.zst' | wc -l)" = 3 ] || { find "$work/served" >&2; fail "not a manifest per package"; }
 # Packed again, the same files make the same pack.
 leap cache pack "$work/served-again" base > "$work/pack-again.log" 2>&1 || { cat "$work/pack-again.log" >&2; fail "leap cache pack of base again failed"; }
 for f in $(cd "$work/served-again" && find . -path '*/packs/*.tar.zst'); do
@@ -289,12 +292,15 @@ grep -q "^downloaded what a build derived from dep's dependency set" "$work/imag
 ends_in() { tail -qn 1 "$HOME"/.cache/leap/sets/*/modules.txt | grep -q "^$1 "; }
 startups() { find "$HOME/.cache/leap/startup" -name olean-entries.bin | wc -l; }
 printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
-# The workspace imports base alone, and a file of it then dep, a package that the get left in its archive: `lean` brings it. What this workspace
-# completes is that; another one of the same home, which imports base alone too, leaves dep's artifacts as they are.
+# The workspace imports base alone, and a file of it then modules of extra, a package that the get left in its archive: `lean` brings them, together.
+# Those of dep, which are over native code that nothing has linked here, are not built, as in Lake. What this workspace completes is what it asked
+# for; another one of the same home, which imports base alone too, leaves extra's artifacts as they are.
 brings=base consumer unused
-printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
-leap env lean Scratch.lean > "$work/unused.log" 2>&1 && grep -q "Dep.thm : Dep.val + 1 = 42" "$work/unused.log" \
+: > "$work/requests"
+printf 'import Extra.Zero\nimport Extra\n\n#check Extra.other\n' > Scratch.lean
+leap env lean Scratch.lean > "$work/unused.log" 2>&1 && grep -q "Extra.other : 0 = 0" "$work/unused.log" \
   || { cat "$work/unused.log" >&2; fail "unused: lean failed on a file that imports a package that the workspace does not"; }
+[ "$(grep -c manifests "$work/requests")" = 1 ] || { cat "$work/requests" >&2; fail "unused: lean asked for more than one package once"; }
 n=$(partial)
 mkdir "$work/unused-other"
 tar --exclude=./.lake/leap --exclude=./.lake/build -cf - . | tar -C "$work/unused-other" -xf -
@@ -303,6 +309,9 @@ tar --exclude=./.lake/leap --exclude=./.lake/build -cf - . | tar -C "$work/unuse
 rm -rf "$work/unused-other"
 leap cache complete > "$work/unused-complete.log" 2>&1 || { cat "$work/unused-complete.log" >&2; fail "unused: the completion failed"; }
 [ "$(partial)" = 0 ] || { cat "$work/unused-complete.log" >&2; fail "unused: the completion left $(partial) partial artifacts"; }
+printf 'import Dep\n' > Native.lean
+! leap env lean Native.lean > "$work/unused-native.log" 2>&1 && grep -q "unknown module prefix 'Dep'" "$work/unused-native.log" \
+  || { cat "$work/unused-native.log" >&2; fail "unused: lean found a module over native code that nothing has linked"; }
 brings=base consumer changing
 [ "$(find "$HOME/.cache/leap/artifacts" -name '*.oleap' | wc -l)" -lt 10 ] || fail "changing: the get brought more of base than the workspace imports"
 cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"

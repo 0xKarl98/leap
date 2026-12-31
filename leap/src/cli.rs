@@ -9767,7 +9767,7 @@ impl Workspace {
     }
 
     /// Note the packages that the workspace pins and its plan `plan` has no module of, which `leap cache get` left in the archives: `lean` brings
-    /// their modules when a file imports them, as those of the packages that it took some of ([`Workspace::is_dependency_built`]).
+    /// their modules when a file imports them, as those of the packages that it took some of ([`Workspace::bring_dependencies`]).
     fn note_unused(&self, plan: &Plan, cfg: BuildCfg) {
         if crate::elab::lean_meta::cache_base_dir().is_some() { return; }
         let unused = self.archives(plan).into_iter().filter(|a| a.modules.is_empty()).map(|a| a.key);
@@ -10267,8 +10267,9 @@ impl Workspace {
             let _reading = self.read_set();
             self.found_builds(plan)
         };
-        // One of all the plan's dependencies.
+        // One of all the plan's dependencies, which are downloaded together, once.
         let mut baseline = None;
+        let mut is_brought = false;
         imports.iter().position(|import| {
             if found.has(import) || found.waiting().iter().any(|root| root.module == *import) || found.stock(import).is_some_and(|olean| olean.is_file()) { return false; }
             // The workspace's set loses a build once an import has another: the command makes it again, or finds it in the cache.
@@ -10281,9 +10282,10 @@ impl Workspace {
                 return !set.names().any(|name| name == import);
             }
             // Its own imports alone: the file may be a dependency's too, with settings of this command.
-            let mut plan = plan.clone();
-            restrict_plan_to_module(&mut plan, import, false);
-            !self.is_dependency_built(&plan, cfg)
+            let mut own = plan.clone();
+            restrict_plan_to_module(&mut own, import, false);
+            if self.is_dependency_here(&own, cfg) { return false; }
+            !(!std::mem::replace(&mut is_brought, true) && self.bring_dependencies(plan, cfg) && self.is_dependency_here(&own, cfg))
         })
     }
 
@@ -10303,21 +10305,29 @@ impl Workspace {
         None
     }
 
-    /// Whether the dependency modules of `plan` are built for this workspace: the user's cache has each one, of its source as it is,
-    /// over the native parts that the workspace linked last ([`Workspace::natives_as_linked`]). It is asked for a file that `lean` checks, whose
-    /// set has them ([`Workspace::wider_set`]). Those that it lacks are downloaded when `leap cache get` took others from the archives of their
-    /// packages: it takes what the workspace imports alone, and the rest is as good as built.
+    /// Whether the dependency modules of `plan` are built for this workspace, once those that `leap cache get` left in their archives are downloaded
+    /// ([`Workspace::is_dependency_here`], [`Workspace::bring_dependencies`]).
     fn is_dependency_built(&self, plan: &Plan, cfg: BuildCfg) -> bool {
+        self.is_dependency_here(plan, cfg) || self.bring_dependencies(plan, cfg) && self.is_dependency_here(plan, cfg)
+    }
+
+    /// Whether the user's cache has each dependency module of `plan`, of its source as it is, over the native parts that the workspace linked last
+    /// ([`Workspace::natives_as_linked`]). It is asked for a file that `lean` checks, whose set has them ([`Workspace::wider_set`]).
+    fn is_dependency_here(&self, plan: &Plan, cfg: BuildCfg) -> bool {
         let (natives, linked) = self.natives_as_linked(plan);
-        let native_keys = plan.native_fingerprints(&natives, &linked);
-        let is_built = || matches!(self.dependency_set_match(plan, &native_keys, cfg.no_olean, true, false, Some(cfg)), DependencySetMatch::Complete(_));
-        if is_built() { return true; }
+        matches!(self.dependency_set_match(plan, &plan.native_fingerprints(&natives, &linked), cfg.no_olean, true, false, Some(cfg)), DependencySetMatch::Complete(_))
+    }
+
+    /// Download the dependency modules of `plan` that the user's cache lacks, when `leap cache get` was at the archives of their packages: it takes
+    /// what the workspace imports alone, and the rest is as good as built. Whether any was asked for, be it that another command brought them
+    /// meanwhile. Those over native code that the workspace has not linked are none that it has built, and do not enter.
+    fn bring_dependencies(&self, plan: &Plan, cfg: BuildCfg) -> bool {
         if cfg.no_cache || cfg.olean_only { return false; }
         let (archives, cache) = (self.archives(plan), crate::elab::lean_meta::cache_dir());
         if !archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::had(&a.key, &cache)) { return false; }
-        self.admit_archives(plan, &native_keys, download_archives(archives, plan, &self.base, cfg), cfg);
-        // Also when another command has brought them meanwhile.
-        is_built()
+        let (natives, linked) = self.natives_as_linked(plan);
+        self.admit_archives(plan, &plan.native_fingerprints(&natives, &linked), download_archives(archives, plan, &self.base, cfg), cfg);
+        true
     }
 
     /// The plan of `imports`, modules outside the toolchain that a file imports, or the first that `lean` does not find: one that
@@ -10378,7 +10388,7 @@ impl Workspace {
             let one = plan.dependencies_unordered().into_iter().map(|m| m.name.clone()).find(|name| same(&name.as_str()));
             if let Some(one) = one {
                 restrict_plan_to_module(&mut plan, &one, false);
-                if self.is_dependency_built(&plan, cfg) { dirs.extend(dir(&one)); }
+                if self.is_dependency_here(&plan, cfg) { dirs.extend(dir(&one)); }
             }
         }
         dirs.sort();
