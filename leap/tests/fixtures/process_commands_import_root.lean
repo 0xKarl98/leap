@@ -21,6 +21,7 @@ eval_msgs: [42, ({ x := 3, s := "hi" }, true)]
 syntax_msgs: [100, 20, 13, 12, 99]
 sorry_msgs: [<cmd>:1:8: warning: declaration uses `sorry`] has_info: true
 realize_msgs: [eqns(Nat.add)=some (2), eqns(localRec)=some (2), eqns(Nat.mul)=some (2)]
+realize_thms_ok: true
 kernel_refusal: true
 branch_isolated: true
 err_recovered: true
@@ -75,7 +76,23 @@ def localRec : Nat → Nat | 0 => 1 | n + 1 => localRec n + 1
 theorem t_loc : localRec 2 = 3 := by
   check_eqns localRec
   simp [localRec]
+
+def localMatch (a b : Nat) : Nat :=
+  match a, b with
+  | 0, 0 => 1
+  | _, _ => 2
+theorem t_match : localMatch 0 0 = 1 := by
+  simp [localMatch]
 "
+  let isThm (env : Environment) (n : Name) : Bool :=
+    match (env.setExporting false).find? n, env.checked.get.find? n with
+    | some (.thmInfo _), some (.thmInfo _) => true
+    | _, _ => false
+  let matchEq1 := mkPrivateName e5a `localMatch.match_1.eq_1
+  let matchEq2 := mkPrivateName e5a `localMatch.match_1.eq_2
+  let realizeThmsOk :=
+    isThm e5a `localRec.eq_1 && isThm e5a `localRec.eq_2 &&
+    isThm e5a matchEq1 && isThm e5a matchEq2
   let (e5b, m5b, _) ← runCmds e5a "
 theorem t_chain : localRec 3 = 4 := by
   check_eqns Nat.mul
@@ -198,6 +215,7 @@ mk_target 30
   IO.println s!"syntax_msgs: {m3a ++ m3b}"
   IO.println s!"sorry_msgs: {m4} has_info: {hasInfo}"
   IO.println s!"realize_msgs: {m5a ++ m5b}"
+  IO.println s!"realize_thms_ok: {realizeThmsOk}"
   IO.println s!"kernel_refusal: {kernelRefusal}"
   IO.println s!"branch_isolated: {branchIsolated}"
   IO.println s!"err_recovered: {errRecovered}"
