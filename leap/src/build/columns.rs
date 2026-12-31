@@ -1530,81 +1530,6 @@ pub(super) mod tests {
         files
     }
 
-    /// What the artifacts of a set (`LEAP_COLUMNS_SET`, its directory) are in groups: how much each coder takes, sizes, times.
-    #[test]
-    #[ignore]
-    fn measure_a_set() {
-        use std::time::Instant;
-        let set = std::path::PathBuf::from(std::env::var("LEAP_COLUMNS_SET").unwrap());
-        let text = std::fs::read_to_string(set.join("modules.txt")).unwrap();
-        // Lean's own modules are in no pack of a package's: they are measured when the set has no others.
-        let is_lean = |line: &str| ["Init", "Std", "Lean", "Lake", "LeapMeta"].contains(&line.split(['.', ' ']).next().unwrap());
-        let lines: Vec<&str> = text.lines().filter(|l| l.split_whitespace().count() == 2).collect();
-        let others: Vec<&str> = lines.iter().copied().filter(|l| !is_lean(l)).collect();
-        let whole: Vec<(Vec<u8>, usize)> = super::super::par::map(if others.is_empty() { &lines } else { &others }, |line| {
-            let hash = crate::artifact::of_hex(line.split_whitespace().nth(1).unwrap()).unwrap();
-            let path = crate::artifact::path(&set.join("artifacts"), &hash);
-            let cut = super::super::partial::cut(&crate::artifact::Artifact::map(&path, &hash).unwrap()).unwrap();
-            (std::fs::read(&path).unwrap(), cut)
-        });
-        let files: Vec<&[u8]> = whole.iter().map(|(bytes, cut)| &bytes[..*cut]).collect();
-        let raw: usize = files.iter().map(|f| f.len()).sum();
-        let mut by = std::collections::BTreeMap::<u8, usize>::new();
-        for &f in &files { let r = ranges(f); for r in &r { *by.entry(r.coder).or_default() += r.len; } *by.entry(PLAIN).or_default() += f.len() - r.iter().map(|r| r.len).sum::<usize>(); }
-        println!("{} files, {:.1} MB; MB by coder (plain, imports, names, nodes, objects, ascending): {:.1?}", files.len(), raw as f64 / 1e6, by.values().map(|n| *n as f64 / 1e6).collect::<Vec<_>>());
-        let mut groups: Vec<Vec<&[u8]>> = vec![vec![]];
-        let mut size = 0;
-        for &f in files.iter().filter(|f| f.len() <= 32 << 20) {
-            if size + f.len() > 32 << 20 { groups.push(vec![]); size = 0; }
-            size += f.len();
-            groups.last_mut().unwrap().push(f);
-        }
-        let threads = super::super::par::threads();
-        let at = Instant::now();
-        let done: Vec<(Vec<u8>, f64, f64)> = super::super::par::map(&groups, |g| {
-            let t = Instant::now();
-            let encoded = encode(g);
-            let both = t.elapsed().as_secs_f64();
-            let t = Instant::now();
-            decode(&encoded, usize::MAX, |_| Ok(())).unwrap();
-            let decoding = t.elapsed().as_secs_f64();
-            (encoded, both - decoding, decoding)
-        });
-        println!("{} groups on {threads} threads in {:.1} s; thread seconds: encoding {:.1}, decoding {:.1}", groups.len(), at.elapsed().as_secs_f64(), done.iter().map(|d| d.1).sum::<f64>(), done.iter().map(|d| d.2).sum::<f64>());
-        let mut columns = [0usize; COLUMNS];
-        for (g, _, _) in &done { let n = u32_at(g, 0).unwrap() as usize; for (c, total) in columns.iter_mut().enumerate() { *total += u64_at(g, 4 + 8 * (n + c)).unwrap() as usize; } }
-        println!("MB by column: {:.1?}", columns.map(|n| n as f64 / 1e6));
-        let packed = |name: &str, parts: &mut dyn Iterator<Item = &[u8]>| {
-            use std::io::Write;
-            let t = Instant::now();
-            let mut e = zstd::stream::write::Encoder::new(Vec::new(), 19).unwrap();
-            e.long_distance_matching(true).unwrap(); e.window_log(23).unwrap(); e.multithread(threads as u32).unwrap();
-            let mut n = 0;
-            for p in parts { n += p.len(); e.write_all(p).unwrap(); }
-            let out = e.finish().unwrap();
-            let took = t.elapsed().as_secs_f64();
-            let t = Instant::now();
-            std::io::copy(&mut zstd::stream::read::Decoder::new(&out[..]).unwrap(), &mut std::io::sink()).unwrap();
-            println!("{name}: {:.1} MB, zstd {:.1} MB in {took:.1} s, back in {:.1} s", n as f64 / 1e6, out.len() as f64 / 1e6, t.elapsed().as_secs_f64());
-        };
-        packed("as they are", &mut files.iter().copied());
-        packed("by columns", &mut done.iter().map(|d| &d.0[..]));
-        // The parts past the cuts, in frames as a deferred pack has them.
-        let frames: Vec<&[(Vec<u8>, usize)]> = whole.chunks(16).collect();
-        let t = Instant::now();
-        let sizes = super::super::par::map(&frames, |frame| {
-            use std::io::Write;
-            let t = Instant::now();
-            let mut e = zstd::stream::write::Encoder::new(Vec::new(), 19).unwrap();
-            e.long_distance_matching(true).unwrap(); e.window_log(23).unwrap();
-            let mut n = 0;
-            for (bytes, cut) in frame.iter() { n += bytes.len() - cut; e.write_all(&bytes[*cut..]).unwrap(); }
-            (n, e.finish().unwrap().len(), t.elapsed().as_secs_f64())
-        });
-        println!("deferred: {} frames, {:.1} MB, zstd {:.1} MB in {:.1} s, thread seconds {:.1}, the longest {:.1}", frames.len(), sizes.iter().map(|s| s.0).sum::<usize>() as f64 / 1e6,
-            sizes.iter().map(|s| s.1).sum::<usize>() as f64 / 1e6, t.elapsed().as_secs_f64(), sizes.iter().map(|s| s.2).sum::<f64>(), sizes.iter().map(|s| s.2).fold(0.0, f64::max));
-    }
-
     /// References to nodes with more than [`PENDING`] after them that are no other's child yet, and again to the same, some more than [`REACH`]
     /// ago: what was told is what is followed, and one told by more is refused.
     #[test]
@@ -1649,32 +1574,6 @@ pub(super) mod tests {
         for _ in 0..REACH { old.follow(Told::Before, || Ok(3), next).unwrap(); }
         assert!(old.follow(Told::Recent, || Ok(REACH as u32 + 5), next).is_err());
     }
-
-    /// The costliest references that a group has room for: each to the node that was last referred to the longest ago.
-    #[test]
-    #[ignore]
-    fn measure_the_costliest_references() {
-        let n = GROUP_FOR_TEST / NODE;
-        let mut references = References::default();
-        references.start(2 * n);
-        for node in 0..n as u32 { references.written(node); }
-        for old in [1usize, 1 << 12, 1 << 16, REACH / 2 - 1] {
-            let mut references = References::default();
-            references.start(2 * n);
-            for node in 0..n as u32 { references.written(node); }
-            for _ in 0..old { references.follow(Told::Latest, || Ok(0), n as u32).unwrap(); }
-            // One node again and again, which takes the old ones as far back as is reached.
-            let t = std::time::Instant::now();
-            let (mut count, mut near) = (0, 0);
-            while count + near < 2 * n - old - 1 {
-                if near < REACH - 2 * old { references.follow(Told::Recent, || Ok(0), n as u32).unwrap(); near += 1; continue; }
-                references.follow(Told::Recent, || Ok(old as u32 - 1), n as u32).unwrap();
-                count += 1;
-            }
-            println!("{old} old ones: {:.0} ns for each of {} references", t.elapsed().as_nanos() as f64 / (count + near) as f64, count + near);
-        }
-    }
-    const GROUP_FOR_TEST: usize = 32 << 20;
 
     /// A name whose string is longer than [`HASHED`] has its hash as it is.
     #[test]

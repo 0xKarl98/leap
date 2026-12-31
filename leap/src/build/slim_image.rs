@@ -283,29 +283,6 @@ mod tests {
         (0..width * n).map(|i| ((i / width) as u8).wrapping_mul(7).wrapping_add((i % width) as u8 ^ seed)).collect()
     }
 
-    /// What the image `LEAP_IMAGE` is over the image `LEAP_IMAGE_BASE`: its slim form's size as a pack has it, and the times.
-    #[test]
-    #[ignore]
-    fn measure_an_image() {
-        use std::{io::Write, time::Instant};
-        let read = |name: &str| std::fs::read(std::env::var(name).unwrap()).unwrap();
-        let (image, base) = (read("LEAP_IMAGE"), read("LEAP_IMAGE_BASE"));
-        let t = Instant::now();
-        let mut slim = Vec::new();
-        super::write(&image, &base, &mut slim).unwrap();
-        println!("image {:.1} MB, base {:.1} MB, slim {:.1} MB in {:.1} s", image.len() as f64 / 1e6, base.len() as f64 / 1e6, slim.len() as f64 / 1e6, t.elapsed().as_secs_f64());
-        let t = Instant::now();
-        super::rebuild(&slim, &base, &mut std::io::sink()).unwrap();
-        println!("rebuilt in {:.1} s", t.elapsed().as_secs_f64());
-        let t = Instant::now();
-        let mut e = zstd::stream::write::Encoder::new(Vec::new(), 19).unwrap();
-        e.long_distance_matching(true).unwrap();
-        e.window_log(super::super::dependency_cache::WINDOW_LOG).unwrap();
-        e.multithread(super::super::par::threads() as u32).unwrap();
-        e.write_all(&slim).unwrap();
-        println!("zstd {:.1} MB in {:.1} s", e.finish().unwrap().len() as f64 / 1e6, t.elapsed().as_secs_f64());
-    }
-
     #[test]
     fn a_slim_image_rebuilds_over_its_base_alone() {
         let base = image(&[(16, records(16, 40, 1)), (1, b"abc".to_vec()), (4, records(4, 9, 3))]);
