@@ -3,8 +3,8 @@
 
 A generator is a module of this directory (generators, below): its `declarations(random, n)` gives a file's prelude and N declarations, the same for the
 same seed, its `COMPONENT` names the part of leap they are about, and its docstring says what they try. Each run makes K files of every generator from the
-seed N. The files are elaborated with Lean's `lean` and leap's `leap lean` on the PATH, in OUT, whose `lean-toolchain` is the Lean version leap is built
-for (leap/lean-meta/lean-toolchain).
+seed N. The files are elaborated by leap's release build of this checkout (leap/target/release, with its native library) on its published toolchain set
+(bench/leap-toolchain.sh), and by elan's Lean of the version that leap is built for (leap/lean-meta/lean-toolchain).
 
 What is compared is all that each prints, without what the two may count apart: the numbers of metavariables, and the module's name within private names
 and macro scopes.
@@ -14,7 +14,8 @@ other's place. A difference that matches one is none.
 A file with a difference is cut down to declarations that still make one, as it can depend on what was elaborated before, and written to
 OUT/GENERATOR-I.lean. OUT/differences.jsonl has a line for each: `component`, `seed`, `file`, `declaration` (what is left of the file after the prelude),
 and `stock` and `leap`, the lines that each prints in the other's place. The exit status is 0 with differences too, and another one when the comparison
-itself did not work: a command that can't be run, a prelude stock refuses, stock not done in time."""
+itself did not work: a program that is missing, a prelude stock refuses, a leap that
+does not start, stock not done in time."""
 import argparse
 import concurrent.futures
 import difflib
@@ -29,9 +30,9 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 GENERATORS = ['instances', 'universes', 'matches', 'macros', 'views']
 DECLARATIONS = 100
-STOCK, LEAP = ['lean'], ['leap', 'lean']
 TIMEOUT = 300
 JOBS = 4
 NOISE = [(re.compile(r'\?([um])\.\d+'), r'?\1'), (re.compile(r'_private(\.[A-Za-z_][A-Za-z_0-9]*)+\.0'), '_private'),
@@ -42,15 +43,37 @@ class NoComparison(Exception):
     """The comparison did not work, whatever leap does."""
 
 
-def output(command: list[str], file: Path) -> str:
-    """What COMMAND prints for FILE, in its directory, without the file's name and what the two count apart."""
+class Side:
+    """Stock Lean or leap: a command that elaborates the file named last, and its environment."""
+
+    def __init__(self, command: list[str], env: dict[str, str]):
+        self.command, self.env = command, env
+
+
+def sides(work: Path) -> tuple[Side, Side]:
+    """Stock and leap for files in WORK, leap with a home of its own there, which has nothing but its toolchain set."""
+    toolchain = (REPO / 'leap/lean-meta/lean-toolchain').read_text().strip()
+    (work / 'lean-toolchain').write_text(toolchain + '\n')
+    name = toolchain.replace('/', '--').replace(':', '---')
+    elan = Path(os.environ.get('ELAN_HOME', Path.home() / '.elan'))
+    published = subprocess.run(['bash', REPO / 'bench/leap-toolchain.sh', REPO], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    installed = work / 'home/.cache/leap/toolchains'
+    installed.mkdir(parents=True)
+    (installed / name).symlink_to(published)
+    # leap does what the name it is started by says.
+    (work / 'leap').symlink_to(REPO / 'leap/target/release/leap-elab')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('LEAP_', 'LEAN_'))}
+    return (Side([str(elan / 'toolchains' / name / 'bin/lean')], env),
+            Side([str(work.resolve() / 'leap'), 'lean'], env | {'HOME': str(work.resolve() / 'home'), 'ELAN_HOME': str(elan), 'LEAP_NO_UPDATE_CHECK': '1'}))
+
+
+def output(side: Side, file: Path) -> str:
+    """What SIDE prints for FILE, in its directory, without the file's name and what the two count apart."""
     try:
-        run = subprocess.run([*command, file.name], cwd=file.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=TIMEOUT)
+        run = subprocess.run([*side.command, file.name], cwd=file.parent, env=side.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=TIMEOUT)
         text = run.stdout + (f'ended by signal {-run.returncode}\n' if run.returncode < 0 else '')
     except subprocess.TimeoutExpired:
         text = f'not done after {TIMEOUT} s\n'
-    if command == STOCK and re.search(r'^(ended by signal|not done after) ', text, re.M):
-        raise NoComparison(f'{file.name}: stock {text[-300:]}')
     text = re.sub(rf'^\S*{re.escape(file.name)}:', 'FILE:', text, flags=re.M)
     for pattern, by in NOISE:
         text = pattern.sub(by, text)
@@ -63,8 +86,8 @@ Change = tuple[str, str]
 class Case:
     """A file's prelude and declarations, and how to compare a part of them."""
 
-    def __init__(self, name: str, prelude: str, declarations: list[str], accepted: list[dict[str, str]], work: Path):
-        self.name, self.prelude, self.declarations, self.accepted, self.work, self.runs = name, prelude, declarations, accepted, work, 0
+    def __init__(self, name: str, prelude: str, declarations: list[str], accepted: list[dict[str, str]], work: Path, both: tuple[Side, Side]):
+        self.name, self.prelude, self.declarations, self.accepted, self.work, self.both, self.runs = name, prelude, declarations, accepted, work, both, 0
 
     def changes(self, declarations: list[str]) -> list[Change]:
         """The lines that stock and leap print in each other's place for these declarations, without the accepted ones."""
@@ -73,8 +96,10 @@ class Case:
         # leap answers a file it has seen from its cache.
         file.write_text('\n'.join([self.prelude, *declarations, f'-- {os.getpid()} {self.runs}', '']))
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            stock, leap = (text.splitlines() for text in pool.map(lambda command: output(command, file), (STOCK, LEAP)))
+            stock, leap = (text.splitlines() for text in pool.map(lambda side: output(side, file), self.both))
         file.unlink()
+        if stock and re.match(r'(ended by signal|not done after) ', stock[-1]):
+            raise NoComparison(f'{file.name}: stock: {stock[-1]}')
         blocks = [block for block in difflib.SequenceMatcher(None, stock, leap, autojunk=False).get_opcodes() if block[0] != 'equal']
         return [('\n'.join(stock[a:b]), '\n'.join(leap[c:d])) for _, a, b, c, d in blocks if not self.is_accepted(stock[a:b], leap[c:d])]
 
@@ -100,11 +125,11 @@ class Case:
             part = max(1, part // 2)
 
 
-def check(generator: str, i: int, seed: int, accepted: list[dict[str, str]], out: Path, work: Path) -> dict[str, str | int] | None:
+def check(generator: str, i: int, seed: int, accepted: list[dict[str, str]], out: Path, work: Path, both: tuple[Side, Side]) -> dict[str, str | int] | None:
     """The line of differences.jsonl for the generator's file I, if stock and leap differ on it."""
     module = importlib.import_module(generator)
     prelude, declarations = module.declarations(random.Random(f'{seed}/{i}'), DECLARATIONS)
-    case = Case(f'{generator}{i}', prelude, declarations, [x for x in accepted if x['component'] == module.COMPONENT], work)
+    case = Case(f'{generator}{i}', prelude, declarations, [x for x in accepted if x['component'] == module.COMPONENT], work, both)
     if not case.changes(declarations):
         return None
     kept = case.reduced()
@@ -127,18 +152,20 @@ def main() -> int:
     generators = args.generator or GENERATORS
     accepted = json.loads((HERE / 'accepted.json').read_text())
     args.out.mkdir(parents=True, exist_ok=True)
-    toolchain = (HERE.parents[1] / 'leap/lean-meta/lean-toolchain').read_text()
-    (args.out / 'lean-toolchain').write_text(toolchain)
     with tempfile.TemporaryDirectory(dir=args.out, prefix='work-') as directory, concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         work = Path(directory)
-        (work / 'lean-toolchain').write_text(toolchain)
+        both = sides(work)
         for generator in generators:
             file = work / f'{generator}.lean'
             file.write_text(importlib.import_module(generator).declarations(random.Random(0), 0)[0] + '\n')
-            if printed := output(STOCK, file):
+            if printed := output(both[0], file):
                 raise NoComparison(f'{generator}: stock prints for the prelude: {printed[:300]}')
+        # Whatever leap prints for this is about its installation, not a difference in every file.
+        (work / 'starts.lean').write_text('def x := 1\n')
+        if printed := output(both[1], work / 'starts.lean'):
+            raise NoComparison(f'leap does not start: {printed[:300]}')
         runs = [(generator, i) for generator in generators for i in range(args.files)]
-        found = [d for d in pool.map(lambda run: check(*run, args.seed, accepted, args.out, work), runs) if d]
+        found = [d for d in pool.map(lambda run: check(*run, args.seed, accepted, args.out, work, both), runs) if d]
     (args.out / 'differences.jsonl').write_text(''.join(json.dumps(d, ensure_ascii=False) + '\n' for d in found))
     for d in found:
         print(f'{d["component"]}: {args.out / str(d["file"])}')

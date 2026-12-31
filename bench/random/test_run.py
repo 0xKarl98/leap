@@ -13,6 +13,8 @@ LEAN = '''#!/usr/bin/env python3
 import re, sys
 text = open(sys.argv[-1]).read()
 prelude_error = {prelude_error}
+word = ''
+{wrong}
 if prelude_error: print('error')
 for i, word in enumerate(re.findall(r'^#synth (\\w+)', text, re.M)):
     print(f'{{sys.argv[-1]}}:{{i}}:0: {{word}}' if not {wrong} else 'WRONG')
@@ -29,13 +31,14 @@ class RunTest(unittest.TestCase):
                 (here / name).write_text((HERE / name).read_text())
             (here / 'accepted.json').write_text(accepted)
             (root / 'leap/lean-meta').mkdir(parents=True)
-            (root / 'leap/lean-meta/lean-toolchain').write_text('stock\n')
-            (root / 'bin').mkdir()
-            for name, w in (('lean', 'False'), ('leap', wrong)):
-                (root / 'bin' / name).write_text(LEAN.format(wrong=w, prelude_error=prelude_error))
-                (root / 'bin' / name).chmod(0o755)
+            (root / 'leap/lean-meta/lean-toolchain').write_text('leanprover/lean4:v4.0.0\n')
+            (root / 'bench/leap-toolchain.sh').write_text(f'echo {root}\n')
+            for file, w in (('elan/toolchains/leanprover--lean4---v4.0.0/bin/lean', 'False'), ('leap/target/release/leap-elab', wrong)):
+                (root / file).parent.mkdir(parents=True)
+                (root / file).write_text(LEAN.format(wrong=w, prelude_error=prelude_error))
+                (root / file).chmod(0o755)
             run = subprocess.run([sys.executable, '-B', str(here / 'run.py'), str(root / 'out'), '--seed', '1', '--files', '2', '--generator', 'instances'],
-                                 env=os.environ | {'PATH': f'{root / "bin"}:{os.environ["PATH"]}'}, capture_output=True, text=True)
+                                 env=os.environ | {'ELAN_HOME': str(root / 'elan')}, capture_output=True, text=True)
             found = root / 'out/differences.jsonl'
             return run, [json.loads(line) for line in found.read_text().splitlines()] if found.exists() else []
 
@@ -56,6 +59,11 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_with("word == 'Hashable'", accepted=accepted)[1], [])
         found = self.run_with("word in ('Hashable', 'BEq')", accepted=accepted)[1]
         self.assertEqual({d['declaration'].split('#synth ')[1].split()[0] for d in found}, {'BEq'})
+
+    def test_a_leap_that_does_not_start_is_no_comparison(self) -> None:
+        run, _ = self.run_with("print('no toolchain set')")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('leap does not start: no toolchain set', run.stderr)
 
     def test_a_prelude_that_stock_refuses_is_no_comparison(self) -> None:
         run, found = self.run_with('False', prelude_error=True)
