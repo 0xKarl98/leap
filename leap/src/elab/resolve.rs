@@ -303,6 +303,10 @@ impl<C: Core> Elab<C> {
     pub(super) fn resolve_id(&mut self, id: &Syntax, kind: &str, with_info: bool) -> R<Option<Expr>> {
         self.with_ref(id, |me| {
             let Some(name) = id.ident_name() else { return err("identifier expected") };
+            // `resolveName`'s `CompletionInfo.id`.
+            if me.info.enabled {
+                me.push_info_leaf(super::info_tree::Info::IdCompletion { stx: id.clone(), id: name, dangling: false, lctx: me.m.lctx(), expected: None });
+            }
             let candidates = me.resolve_name_cands(name, id.pre(), &[]).unwrap_or_default();
             let exact: Vec<_> = candidates.into_iter().filter_map(|(e, projs, _)| projs.is_empty().then_some(e)).collect();
             match exact.as_slice() {
@@ -529,6 +533,8 @@ pub(crate) trait GlobalNames {
     /// `resolvePrivateName`'s modules: the current one, then the effective `import all` ones; none when the scope
     /// does not see private names.
     fn private_modules(&self) -> Vec<Name>;
+    /// Whether `contains` can hold for `n` made private when the table of names has no private name that begins as `n` does.
+    fn unseen_private(&self, n: Name) -> bool;
     /// The `open` declarations, oldest first.
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>>;
 }
@@ -559,6 +565,13 @@ impl<C: Core> GlobalNames for Elab<C> {
         }
         ms
     }
+    /// A reserved name can stand for a constant of another module (`List.filter.match_1.splitter`), and the pending proof of a
+    /// public theorem declares private names of its own.
+    fn unseen_private(&self, n: Name) -> bool {
+        let st = self.m.st_ref();
+        st.names.last_str(n).is_some_and(|s| super::lean_meta::reserved::could_match_builtin_reserved_suffix(s.as_bytes()))
+            || self.m.env().public_proof_may_declare(st, n)
+    }
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>> {
         self.command.scope.opens.clone()
     }
@@ -583,7 +596,7 @@ impl GlobalNames for EnvNames<'_> {
         self.names
     }
     fn contains(&mut self, n: Name) -> bool {
-        let Some(i) = self.env.index_of(n) else { return false };
+        let Some(i) = self.env.unseen_index_of(n) else { return false };
         match (self.modules, self.visible) {
             (Some(ms), Some(v)) => ms.seen_as(v, i, || false).is_some(),
             _ => true,
@@ -601,6 +614,9 @@ impl GlobalNames for EnvNames<'_> {
     fn private_modules(&self) -> Vec<Name> {
         self.private_modules.clone()
     }
+    fn unseen_private(&self, _: Name) -> bool {
+        false
+    }
     fn open_decls(&self) -> std::sync::Arc<Vec<OpenDecl>> {
         self.opens.clone()
     }
@@ -608,12 +624,11 @@ impl GlobalNames for EnvNames<'_> {
 
 /// A private name of `n` in `resolvePrivateName`'s modules.
 fn private_name(g: &mut impl GlobalNames, n: Name) -> Option<Name> {
+    let mut unseen = None;
     for module in g.private_modules() {
-        let names = g.names();
-        let p = names.of("_private");
-        let p = names.append(p, module);
-        let p = names.num(p, 0);
-        let r = names.append(p, n);
+        let prefix = g.names().private_prefix(module);
+        if !g.names().begins_private(prefix, n) && !*unseen.get_or_insert_with(|| g.unseen_private(n)) { continue; }
+        let r = g.names().append(prefix, n);
         if g.contains(r) {
             return Some(r);
         }

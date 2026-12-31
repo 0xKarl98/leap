@@ -1,7 +1,7 @@
 //! Partial artifacts, the leap cache's base tier: an artifact whose file ends at its first theorem-proof node
-//! ([`cut`]). The artifact format puts the Constants section's proof nodes, the Kernel section and the ColdEntries
-//! section last (`artifact::FILE_ORDER`), so the prefix holds everything an importing build reads but theorem proofs,
-//! the kernel's declarations and cold entries; the rest, the artifact's deferred suffix, is a frame of the archive's
+//! ([`cut`]). The artifact format puts the Constants section's proof nodes, the Kernel section, the ColdEntries
+//! section and the Ilean section last (`artifact::FILE_ORDER`), so the prefix holds everything an importing build reads but
+//! theorem proofs, the kernel's declarations, cold entries and references; the rest, the artifact's deferred suffix, is a frame of the archive's
 //! deferred pack on the server. `leap cache get` writes a partial artifact at its place in the user's store with its
 //! record beside the store (`partial/HASH.json`, [`Record`]), from the archive, whose SHA-256 the server's `.sha256`
 //! names: the record binds the artifact, its cut and the digests of its prefix and suffix. The record admits the prefix
@@ -373,8 +373,8 @@ pub(crate) fn check_prefix(bytes: &[u8], hash: &Hash, record: &Record) -> Result
     Artifact::check_prefix(bytes, hash, cut, super::const_section::ConstSectionLayout::proof_nodes_at)
 }
 
-/// Where the artifact `a`'s deferred suffix begins: its Constants section's first theorem-proof node, which the Kernel
-/// and ColdEntries sections follow to the end of the file.
+/// Where the artifact `a`'s deferred suffix begins: its Constants section's first theorem-proof node, which the Kernel,
+/// ColdEntries and Ilean sections follow to the end of the file.
 pub(crate) fn cut(a: &Artifact) -> Result<usize, String> {
     let (at, len, _) = a.place(Section::Constants)?;
     let proofs = super::const_section::ConstSectionLayout::proof_nodes_at(a.section_lazy(Section::Constants)?, len)?;
@@ -481,21 +481,70 @@ fn fetch_frame(d: &Deferred) -> Result<Vec<u8>, String> {
     decode_frame(&d.url, &compressed)
 }
 
-/// The bytes `at..at + len` of `url`, by an HTTP range request.
+/// For how many seconds a download may bring nothing before it is given up.
+const STALLED: &str = "30";
+#[cfg(not(test))]
+pub(super) fn stalled_after() -> &'static str { STALLED }
+/// A test's own, for a download that is to stall.
+#[cfg(test)]
+pub(super) fn stalled_after() -> &'static str { tests::stalled_after() }
+/// How often [`fetch_range`] asks; how long it waits after the first time, twice as long after the second, unless the server says how long;
+/// and the longest that it waits for a server.
+const RANGE_ATTEMPTS: u32 = 3;
+const RANGE_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+const RANGE_LONGEST: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The bytes `at..at + len` of `url`, by an HTTP range request, however slow, but given up when it stalls ([`stalled_after`]), and made again when
+/// that or a failure of the server or the connection ends it.
 fn fetch_range(url: &str, at: u64, len: u64) -> Result<Vec<u8>, String> {
+    let mut attempt = 0;
+    loop {
+        let (error, wait) = match request_range(url, at, len) {
+            Ok(bytes) => return Ok(bytes),
+            Err(failed) => failed,
+        };
+        attempt += 1;
+        let Some(wait) = wait.filter(|_| attempt < RANGE_ATTEMPTS) else { return Err(error) };
+        std::thread::sleep(wait.max(RANGE_WAIT * attempt));
+    }
+}
+
+/// [`fetch_range`] by one request: an error with how long to wait at least before another request, none when that is no use.
+fn request_range(url: &str, at: u64, len: u64) -> Result<Vec<u8>, (String, Option<std::time::Duration>)> {
     let mut curl = std::process::Command::new("curl");
-    curl.args(["--silent", "--show-error", "--location", "--fail", "--retry", "2", "--range"])
+    // Without retries of curl's own, also where the user's configuration of curl asks for them: it would write the range again after what it has
+    // written of it.
+    curl.args(["--silent", "--show-error", "--location", "--fail", "--no-buffer", "--retry", "0", "--dump-header", "/dev/stderr"])
+        .args(["--connect-timeout", stalled_after(), "--speed-limit", "1", "--speed-time", stalled_after(), "--range"])
         .arg(format!("{at}-{}", at + len - 1))
         .arg(url);
-    leap_sys::process::die_with_parent_cmd(&mut curl);
-    let out = curl.output().map_err(|e| format!("curl: {e}"))?;
+    // Nothing is set up in the child, whose start would otherwise fork this process and copy its page tables: 40 ms for one with
+    // Mathlib loaded, and a search makes hundreds of requests. A `curl` that outlives this process ends at its closed pipe with the
+    // next bytes that come, which it doesn't hold back (`--no-buffer`), or when it stalls.
+    let out = curl.output().map_err(|e| (format!("curl: {e}"), None))?;
     if !out.status.success() {
-        return Err(format!("{url}: {} ({})", String::from_utf8_lossy(&out.stderr).trim(), out.status));
+        let said = String::from_utf8_lossy(&out.stderr);
+        // What curl says itself, and the last answer's head: those before it are redirections and a proxy's.
+        let (error, heads): (Vec<&str>, Vec<&str>) = said.lines().partition(|l| l.starts_with("curl: "));
+        let last = heads.iter().rposition(|l| l.starts_with("HTTP/")).unwrap_or(heads.len());
+        return Err((format!("{url}: {} ({})", error.join(" "), out.status), again_after(&heads[last..])));
     }
     if out.stdout.len() as u64 != len {
-        return Err(format!("{url}: {} bytes for the range of {len}", out.stdout.len()));
+        // Fewer are an answer without a length that broke off; more are another answer than the range, which a server gives each time.
+        let again = ((out.stdout.len() as u64) < len).then_some(std::time::Duration::ZERO);
+        return Err((format!("{url}: {} bytes for the range of {len}", out.stdout.len()), again));
     }
     Ok(out.stdout)
+}
+
+/// How long to wait at least before a request is made again that failed after the answer with the head `head`, empty without an answer:
+/// what its `Retry-After` says in seconds. None when the server refuses the request itself, or for longer than [`RANGE_LONGEST`].
+fn again_after(head: &[&str]) -> Option<std::time::Duration> {
+    let status = head.first().and_then(|l| l.split_ascii_whitespace().nth(1)).unwrap_or("");
+    if status.starts_with('4') && !matches!(status, "408" | "429") { return None; }
+    let after = head.iter().filter_map(|l| l.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case("retry-after"));
+    let wait = std::time::Duration::from_secs(after.and_then(|(_, seconds)| seconds.trim().parse().ok()).unwrap_or(0));
+    (wait <= RANGE_LONGEST).then_some(wait)
 }
 
 /// The decompressed frame `compressed` of the deferred pack at `url`.
@@ -726,6 +775,46 @@ pub(crate) fn whole_artifact(a: Artifact) -> Result<Artifact, CacheError> {
         .map_err(|cause| CacheError { artifact: a.hash, module: Some(a.header.module.clone()), theorem: None, cause })
 }
 
+/// Complete any partial artifacts among `items` (`(path_in_set, hash, module_name)`): first batch-complete
+/// those still partial in the user's cache (`complete_all`, fetching each deferred frame once), then link
+/// or complete each partial file in place via [`whole`].
+pub(crate) fn complete_set_artifacts(items: &[(PathBuf, Hash, Option<String>)]) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let cache = crate::artifact::user_cache();
+    if fetch_allowed().is_ok() && crate::elab::lean_meta::cache_base_dir().is_none() {
+        let store = cache.join("artifacts");
+        let batch_hashes: Vec<Hash> = items
+            .iter()
+            .map(|(_, hash, _)| *hash)
+            .filter(|hash| crate::artifact::path(&store, hash).is_file())
+            .collect();
+        if !batch_hashes.is_empty() {
+            let _ = complete_all(&cache, &batch_hashes);
+        }
+    }
+    for (path, hash, module) in items {
+        whole(path, hash).map_err(|mut e| {
+            if e.module.is_none() {
+                e.module = module.clone();
+            }
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
+/// Complete any partial artifacts among `modules` whose file is shorter than their directory's end.
+pub(crate) fn complete_modules(modules: &[&super::deps::Module]) -> Result<(), String> {
+    let items: Vec<(PathBuf, Hash, Option<String>)> = modules
+        .iter()
+        .filter(|m| !std::fs::metadata(&m.path).is_ok_and(|meta| meta.len() >= m.directory.end() as u64))
+        .map(|m| (m.path.clone(), m.hash, Some(m.header.module.clone())))
+        .collect();
+    complete_set_artifacts(&items)
+}
+
 /// Check the artifact `a` against its hash ([`Artifact::verify`]); a partial artifact's prefix against its record
 /// ([`Artifact::verify_prefix`]), its suffix checked as it is completed.
 pub(crate) fn verify(a: &Artifact) -> Result<(), String> {
@@ -778,18 +867,129 @@ pub(crate) mod tests {
     use crate::env::{Block, Const, Env, Kind, Store};
 
     /// An artifact whose Constants section has a theorem, so proof nodes end it, with the Records section `records` and
-    /// Kernel and ColdEntries sections.
+    /// Kernel, ColdEntries and Ilean sections.
     pub(in crate::build) fn artifact(store: &Path, records: &[u8]) -> Hash {
         artifact_with(store, records, &[4u8; 5000])
+    }
+
+    /// A server for a test at `address`, stopped when this is dropped.
+    struct Served { address: std::net::SocketAddr, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The connection it waits for.
+            let _ = std::net::TcpStream::connect(self.address);
+            let _ = self.thread.take().expect("the server's thread").join();
+        }
+    }
+
+    /// A range that breaks off, stalls or meets a failing server is asked for again, no sooner than the server says, and is then the range
+    /// alone; one that the server hasn't, that it is busy for too long to give or that it answers with more is not.
+    #[test]
+    fn a_range_that_fails_once_is_had_again() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, stop, asked) = (listener.local_addr().unwrap(), std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let (stopped, count) = (stop.clone(), asked.clone());
+        let thread = std::thread::spawn(move || for stream in listener.incoming() {
+            if stopped.load(SeqCst) { return; }
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            let is_first = count.fetch_add(1, SeqCst) == 0;
+            let path = String::from_utf8_lossy(&request[..n]).split(' ').nth(1).unwrap().to_owned();
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/8\r\nConnection: close\r\n\r\n";
+            let _ = match (&path[..], is_first) {
+                ("/none", _) => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/fails", true) => stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/busy", true) => stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/closed", _) => stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3600\r\nVia: HTTP/1.1 a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                ("/stalls", true) => {
+                    let _ = stream.write_all(format!("{head}123").as_bytes());
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    stream.read(&mut request).map(|_| ())
+                }
+                ("/ends", true) => stream.write_all(b"HTTP/1.0 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\n\r\n123"),
+                ("/whole", _) => stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n1234567890"),
+                ("/breaks", true) => stream.write_all(format!("{head}123").as_bytes()),
+                _ => stream.write_all(format!("{head}12345678").as_bytes()),
+            };
+        });
+        let server = Served { address, stop, thread: Some(thread) };
+        for path in ["fails", "busy", "stalls", "breaks", "ends"] {
+            asked.store(0, SeqCst);
+            let start = std::time::Instant::now();
+            let fetch = || fetch_range(&format!("http://{}/{path}", server.address), 0, 8);
+            let stalls = path == "stalls";
+            assert_eq!(if stalls { stalling(fetch) } else { fetch() }.as_deref(), Ok(&b"12345678"[..]), "{path}");
+            // With the short limit, a busy machine can end the second request too.
+            assert!(asked.load(SeqCst) == 2 || stalls && asked.load(SeqCst) == 3, "{path}: asked {} times", asked.load(SeqCst));
+            assert!(path != "busy" || start.elapsed() >= std::time::Duration::from_secs(2), "asked again after {:?}", start.elapsed());
+        }
+        for (path, why) in [("none", "404"), ("closed", "503"), ("whole", "10 bytes for the range of 8")] {
+            asked.store(0, SeqCst);
+            let error = fetch_range(&format!("http://{}/{path}", server.address), 0, 8).unwrap_err();
+            assert!(error.contains(why) && asked.load(SeqCst) == 1, "{error}, asked {} times", asked.load(SeqCst));
+        }
+    }
+
+    /// A range whose server falls silent after its headers is given up, and one that trickles in is not.
+    #[test]
+    fn a_stalled_range_is_given_up_and_a_slow_one_is_not() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, stop) = (listener.local_addr().unwrap(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || for stream in listener.incoming() {
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) { return; }
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let n = stream.read(&mut request).unwrap();
+                let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/8\r\n\r\n");
+                if request[..n].starts_with(b"GET /slow") {
+                    // Longer than a stall may take in all, each pause with room for a busy machine.
+                    for byte in b"12345678" {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let _ = stream.write_all(&[*byte]);
+                    }
+                }
+                // Silent until the client goes, but not for ever: a client that does not give up gets a range cut short.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.read(&mut request);
+            });
+        });
+        let server = Served { address, stop, thread: Some(thread) };
+        std::thread::scope(|s| {
+            let stalled = s.spawn(|| stalling(|| fetch_range(&format!("http://{}/stalled", server.address), 0, 8)));
+            assert_eq!(stalling(|| fetch_range(&format!("http://{}/slow", server.address), 0, 8)).unwrap(), b"12345678");
+            let error = stalled.join().unwrap().unwrap_err();
+            assert!(error.contains("too slow"), "{error}");
+        });
     }
 
     /// [`artifact`] with the ColdEntries section `cold`, which its deferred part holds.
     pub(in crate::build) fn artifact_with(store: &Path, records: &[u8], cold: &[u8]) -> Hash { artifact_of("P", store, records, cold) }
 
     thread_local! {
+        /// Whether this thread's downloads are given up soon.
+        static STALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What this thread does at each step ([`step`]).
         static AT_STEPS: std::cell::RefCell<Option<Box<dyn FnMut(bool) -> Result<(), String>>>> = const { std::cell::RefCell::new(None) };
     }
+
+    /// `run`, whose downloads on this thread are given up after 3 seconds that bring nothing. The other tests' have as long as a user's:
+    /// on a busy machine, one that doesn't stall can bring nothing for that long too.
+    pub(in crate::build) fn stalling<T>(run: impl FnOnce() -> T) -> T {
+        STALLS.set(true);
+        let result = run();
+        STALLS.set(false);
+        result
+    }
+
+    pub(super) fn stalled_after() -> &'static str { if STALLS.get() { "3" } else { super::STALLED } }
 
     /// `run`, with `at` at each of its steps ([`step`]), but for those of `at` itself.
     pub(in crate::build) fn at_steps<T>(at: impl FnMut(bool) -> Result<(), String> + 'static, run: impl FnOnce() -> T) -> T {
@@ -818,8 +1018,11 @@ pub(crate) mod tests {
         };
         let constants = super::super::const_section::write(&st, &[&c, &hidden], &Env::new(vec![]));
         let header = crate::artifact::Header { module: module.into(), origin: crate::artifact::Origin::Built, base: [0; 32], direct: vec![] };
-        crate::artifact::store(store, &header, &[], &[(Section::Constants, &constants), (Section::Records, records),
-            (Section::Module, br#"{"cold_entries_exts":["Lean.declRangeExt"]}"#), (Section::Kernel, b"kernel"), (Section::ColdEntries, cold)]).unwrap()
+        crate::kernel::recorded::store_for_test(store, &header, &[], &[(Section::Constants, &constants), (Section::Records, records),
+            (Section::Module, br#"{"cold_entries_exts":["Lean.declRangeExt"]}"#), (Section::Kernel, b"kernel"), (Section::ColdEntries, cold),
+            // Its two rows the other way round: `hidden`, then `thm`.
+            (Section::Rows, &[2u32, 2, 0, 0, 1, 1, 0].map(u32::to_le_bytes).concat()),
+            (Section::Ilean, &super::super::ilean::encode_section(b"{}"))]).unwrap()
     }
 
     /// Frames of a deferred pack each beginning where the one before ends make one run, fetched by one range request.
@@ -1016,6 +1219,54 @@ pub(crate) mod tests {
         (cache, hash)
     }
 
+    /// The comparison of a listing with its kernel section finds the constants of the modules the module's imports import too,
+    /// a toolchain's among them, in a partial artifact's prefix, and of each module in the artifact it has at the time.
+    #[test]
+    fn rows_are_named_by_a_partial_artifact_s_prefix_and_by_a_stand_in() {
+        use crate::kernel::recorded::row_is;
+        in_home("build::partial::tests::rows_are_named_by_a_partial_artifact_s_prefix_and_by_a_stand_in", 0, &[], || {
+            let (cache, hash) = user_cache_with_artifact();
+            let (path, whole, _) = install(&cache, &hash, "http://127.0.0.1:1/none", false);
+            let (header, directory) = Artifact::header(&path, &hash).unwrap();
+            // N imports W, which imports the toolchain's module P.
+            let layout = crate::build::layout::Layout {
+                deps: 1, dep_end: 1, names: ["P", "W", "N"].map(String::from).to_vec(), imports: vec![vec![], vec![(0, "p")], vec![(1, "p")]],
+                stock: vec![0; 3], files: vec![PathBuf::new(); 3], module: vec![true; 3], unbuildable: Default::default(), missing: Default::default(), plugins: Default::default(), sourceless: vec![false; 3], oleans: vec![None; 3],
+            };
+            let set = crate::build::deps::DependencySet {
+                dir: cache.clone(), modules: vec![crate::build::deps::Module { header, hash, path: path.clone(), directory, cold_exts: None }], layers: None, lossy_modules: vec![], reader_lease: None,
+            };
+            assert_eq!(set.toolchain_len(), 1);
+            let build = cache.join("build");
+            let mut artifacts = crate::build::artifacts::Artifacts::new(build.clone(), &set, &layout, vec![], Default::default());
+            let kernel = *blake3::hash(b"kernel").as_bytes();
+            let is = |artifacts: &crate::build::artifacts::Artifacts, module: &str, row, name: &str| row_is(&mut artifacts.import_rows(2), module, &kernel, row, name);
+            for (row, name) in [(0, "hidden"), (1, "thm")] {
+                assert_eq!(is(&artifacts, "P", row, name), Ok(true));
+                assert_eq!(is(&artifacts, "P", 1 - row, name), Ok(false));
+            }
+            assert!(is(&artifacts, "P", 2, "thm").unwrap_err().ends_with("which has no such row"));
+            assert!(row_is(&mut artifacts.import_rows(2), "P", &[0; 32], 0, "hidden").unwrap_err().contains("another kernel section of P"));
+            assert!(is(&artifacts, "Q", 0, "thm").unwrap_err().ends_with("which the module doesn't import"));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), Artifact::map(&path, &hash).unwrap().section_prefix(Section::Constants).unwrap().len() as u64
+                + Artifact::map(&path, &hash).unwrap().place(Section::Constants).unwrap().0 as u64);
+            assert!((std::fs::metadata(&path).unwrap().len() as usize) < whole.len(), "nothing completed it");
+
+            // W, and then its stand-in, whose rows are at other positions.
+            let mut st = Store::empty();
+            let constants = ["a", "b"].map(|n| { let name = st.names.of(n); Const { name, lparams: vec![], ty: st.prop(), unsafe_: false, kind: Kind::Axiom } });
+            let constants = super::super::const_section::write(&st, &constants.iter().collect::<Vec<_>>(), &Env::new(vec![]));
+            let mut store = |origin, rows: &[u32]| {
+                let rows: Vec<u8> = rows.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let hash = crate::kernel::recorded::store_for_test(&build, &artifacts.header(1, origin), &[], &[(Section::Constants, &constants), (Section::Kernel, b"kernel"), (Section::Rows, &rows)]).unwrap();
+                artifacts.set(1, hash, origin);
+                ["a", "b"].map(|name| is(&artifacts, "W", 0, name))
+            };
+            assert_eq!(store(crate::artifact::Origin::Built, &[2, 0, 0]), [Ok(true), Ok(false)]);
+            assert_eq!(store(crate::artifact::Origin::StandIn, &[2, 2, 0, 0, 1, 1, 0]), [Ok(false), Ok(true)]);
+        });
+    }
+
     /// The readers of a partial artifact read what its prefix has and refuse what lies past its cut, and only the prefix
     /// its record names is admitted, wherever a link puts it.
     #[test]
@@ -1027,7 +1278,7 @@ pub(crate) mod tests {
             let a = Artifact::map(&path, &hash).unwrap();
             assert!(a.is_partial());
             assert_eq!(a.section(Section::Records).unwrap(), b"records");
-            for s in [Section::Constants, Section::Kernel, Section::ColdEntries] {
+            for s in [Section::Constants, Section::Kernel, Section::ColdEntries, Section::Ilean] {
                 assert!(a.section(s).is_err() && a.section_lazy(s).is_err(), "{s:?}");
             }
             let (offset, _, _) = a.place(Section::Constants).unwrap();
@@ -1089,9 +1340,11 @@ pub(crate) mod tests {
             std::fs::write(served.join("deferred"), &frame).unwrap();
             assert!(std::fs::metadata(&path).unwrap().len() < bytes.len() as u64);
             assert_eq!(read().unwrap(), bytes);
-            std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+            let (offset, len, _) = directory.place(Section::ColdEntries).unwrap();
+            let cut = offset + len - 1;
+            std::fs::write(&path, &bytes[..cut]).unwrap();
             assert!(read().unwrap_err().cause.contains("without its ColdEntries"));
-            assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64 - 1, "left as it is");
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), cut as u64, "left as it is");
         });
     }
 
