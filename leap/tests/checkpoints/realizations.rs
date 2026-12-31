@@ -2999,3 +2999,14 @@ run_cmd liftTermElabM do
         "outer_pending kernel paths\n{messages}"
     );
 }
+
+/// The records of induction principles (`funIndInfoExt`) that a module exports, by the kind of declaration that asks
+/// for the principle, of its own functions and of imported ones: the unary helper's principle has one unless only
+/// theorems' proofs asked.
+#[test]
+fn induction_principle_records_by_asking_declaration() {
+    check_project(&[
+        ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/induction_records_producer.lean")),
+        ("CompPoly", include_str!("../fixtures/induction_records_consumer.lean")),
+    ]);
+}

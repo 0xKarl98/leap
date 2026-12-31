@@ -1,0 +1,1 @@
+- A module that asks for the functional induction principle of a function by well-founded recursion with several arguments records the principle of its unary helper too, as stock Lean does (#1747).
