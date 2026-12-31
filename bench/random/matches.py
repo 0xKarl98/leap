@@ -6,6 +6,8 @@ COMPONENT = 'match equations'
 
 PRELUDE = '''import Lean
 set_option match.ignoreUnusedAlts true
+-- The comparison is about equations; an error about a pattern names its unknowns, which leap numbers otherwise.
+set_option pp.mvars false
 set_option linter.unusedVariables false
 inductive V (α : Type) : Nat → Type | nil : V α 0 | cons {n : Nat} (a : α) (v : V α n) : V α (n + 1)
 def all (n : Nat) : Fin n → Bool := fun _ => true
