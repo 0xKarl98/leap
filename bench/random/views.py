@@ -81,13 +81,14 @@ meta def head (e : Expr) : MetaM Name := do
   return n
 meta def ofExpr (x : MetaM Expr) : MetaM MessageData := return m!"{← x}"
 meta def ofOpt (x : MetaM (Option Expr)) : MetaM MessageData := return m!"{← x}"
+meta def reduceM : Expr → MetaM MessageData := fun e => do
+    match ← reduceMatcher? e with
+    | .reduced e => return m!"reduced {e}" | .stuck e => return m!"stuck {e.getAppFn}" | .notMatcher => return "not" | .partialApp => return "partial"
 meta def ops : List (String × (Expr → MetaM MessageData)) := [
   ("inferType", (ofExpr <| inferType ·)), ("check", fun e => do check e; return "ok"),
   ("whnf", (ofExpr <| whnf ·)), ("whnfR", (ofExpr <| whnfR ·)), ("whnfI", (ofExpr <| whnfI ·)), ("whnfCore", (ofExpr <| whnfCore ·)),
   ("whnfAll", fun e => ofExpr <| withTransparency .all <| whnf e), ("reduce", (ofExpr <| reduce ·)),
-  ("unfoldDefinition?", (ofOpt <| unfoldDefinition? ·)), ("delta?", (ofOpt <| delta? ·)), ("reduceMatcher?", fun e => do
-    match ← reduceMatcher? e with
-    | .reduced e => return m!"reduced {e}" | .stuck e => return m!"stuck {e.getAppFn}" | .notMatcher => return "not" | .partialApp => return "partial"),
+  ("unfoldDefinition?", (ofOpt <| unfoldDefinition? ·)), ("delta?", (ofOpt <| delta? ·)), ("reduceMatcher?", reduceM),
   ("reduceRecMatcher?", (ofOpt <| reduceRecMatcher? ·)), ("reduceProj?", (ofOpt <| reduceProj? ·)), ("unfoldProjInst?", (ofOpt <| unfoldProjInst? ·)),
   ("isConstructorApp?", fun e => return m!"{(← isConstructorApp? e).map (·.name)}"), ("isConstructorApp'?", fun e => return m!"{(← isConstructorApp'? e).map (·.name)}"),
   ("getFunInfo", fun e => return m!"{(← getFunInfo e.getAppFn).paramInfo.size}"), ("mkCongrSimp?", fun e => return m!"{(← mkCongrSimp? e.getAppFn).map (·.type)}"),

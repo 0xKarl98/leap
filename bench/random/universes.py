@@ -16,6 +16,8 @@ elab "#univs " id:ident : command => do
   for (c, i) in made.toArray.qsort (fun a b => a.1.toString < b.1.toString) do
     let type ← liftTermElabM <| withOptions (fun o => pp.universes.set o true) <| addMessageContext m!"{i.type}"
     logInfo m!"{privateToUserName c}.{i.levelParams} : {type}"
+-- An error about a function being defined shows its calls with all their arguments in stock, whose type it can't look up yet.
+set_option pp.explicit true
 set_option linter.unusedVariables false
 universe u v'''
 SORTS = ['Type', 'Type u', 'Type v', 'Type _', 'Type _', 'TypeS', 'TypeS', 'SortS', 'Sort _', 'Type w', 'Type (max u v)', 'Type u_1']

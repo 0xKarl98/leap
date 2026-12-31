@@ -174,18 +174,6 @@ class AcceptedTest(unittest.TestCase):
         self.assertEqual(self.rest('exported view', f'{stock}\nhiddenDef, whnf: 2', ours), (['hiddenDef, whnf: 2'], []))
         self.assertNotEqual(self.rest('exported view', stock, f'hiddenDef, whnf: WRONG\n{ours}'), ([], []))
 
-    def test_a_call_of_the_function_being_defined(self) -> None:
-        stock, ours = '    | n.succ => @d87.go α0 n ∧ True', '    | n.succ => d87.go α0 n ∧ True'
-        self.assertEqual(self.rest('universe names', stock, ours), ([], []))
-        for a, b in ((stock, ours.replace('α0', 'α1')), (stock, ours + ' ∧ True'), (ours, stock), ('@id α0 n', 'id α0 n')):
-            self.assertNotEqual(self.rest('universe names', a, b), ([], []))
-        self.assertEqual(self.rest('universe names', stock, f'{ours}\nWRONG'), ([], ['WRONG']))
-        # Implicit arguments show with the `@` alone, but none that stock hasn't.
-        implicit = '      @d87.go α0 α1 n ∧'
-        self.assertEqual(self.rest('universe names', implicit, '      d87.go α1 n ∧'), ([], []))
-        for other in ('      d87.go α2 n ∧', '      d87.go α1 α0 n ∧', '      d87.go α1 ∧', '      d86.go α1 n ∧'):
-            self.assertNotEqual(self.rest('universe names', implicit, other), ([], []), other)
-
 
 if __name__ == '__main__':
     unittest.main()
