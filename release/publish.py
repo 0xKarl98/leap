@@ -321,19 +321,26 @@ def make(release: Release, out: Path, kept: Path | None = None, published: dict[
                 shutil.rmtree(Path(tmp) / name)
 
             sources_name = release.sources(platform)
-            if (
-                build_records_match
-                and kept is not None
-                and (kept / sources_name).is_file()
-                and published[sources_name] == f"sha256:{sha256(kept / sources_name)}"
-            ):
-                _link_or_copy(kept / sources_name, out / sources_name)
+            sources_store = out.parent.parent / ".kit-sources"
+            published_sources = (
+                published[sources_name].removeprefix("sha256:")
+                if build_records_match and published is not None and published[sources_name].startswith("sha256:")
+                else None
+            )
+            candidate = (
+                kept / sources_name
+                if kept is not None and (kept / sources_name).is_file()
+                else (sources_store / published_sources if published_sources else None)
+            )
+            if published_sources is not None and candidate is not None and candidate.is_file() and sha256(candidate) == published_sources:
+                _link_or_copy(candidate, out / sources_name)
             else:
-                kit_sources.pack(kit_sources.rows(platform, release.patches), out.parent.parent / ".kit-sources", out / sources_name, int(epoch))
+                kit_sources.pack(kit_sources.rows(platform, release.patches), sources_store, out / sources_name, int(epoch))
                 if (
                     build_records_match
                     and published is not None
-                    and published[sources_name] != f"sha256:{sha256(out / sources_name)}"
+                    and published_sources is not None
+                    and published_sources != sha256(out / sources_name)
                     and platform in whole_published
                     and (kept is None or not (kept / sources_name).is_file())
                     and published[unpack_name] == f"sha256:{sha256(out / unpack_name)}"
@@ -343,8 +350,12 @@ def make(release: Release, out: Path, kept: Path | None = None, published: dict[
                     dl.mkdir()
                     run("gh", "release", "download", release.tag, "-R", REPO, "-p", sources_name, "-D", dl)
                     downloaded = dl / sources_name
-                    if not downloaded.is_file() or published[sources_name] != f"sha256:{sha256(downloaded)}":
+                    if not downloaded.is_file() or sha256(downloaded) != published_sources:
                         raise Refused(f"{release.tag} is published without this {sources_name}")
+                    sources_store.mkdir(parents=True, exist_ok=True)
+                    part = sources_store / f"{published_sources}.part.{os.getpid()}"
+                    shutil.copyfile(downloaded, part)
+                    part.replace(sources_store / published_sources)
                     downloaded.replace(out / sources_name)
     (out / "SHA256SUMS").write_text(sums(release, out, list(release.builds)))
 

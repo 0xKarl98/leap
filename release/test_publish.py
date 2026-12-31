@@ -741,8 +741,17 @@ class Publish(unittest.TestCase):
             shutil.rmtree(self.out / tag)
         mac36 = self.build(self.old, "4.36.0", "darwin-aarch64")
         mac37 = self.build(self.main, "4.37.0", "darwin-aarch64")
+
+        # Interrupt right at SHA256SUMS (gh --clobber deletes the old SHA256SUMS first); retry must still recover
+        # using the verified durable copy in OUT/.kit-sources without touching Linux's published files.
+        (self.state / "fail-upload").write_text("SHA256SUMS")
+        self.assertEqual(self.again(self.b36, mac36, self.b37, mac37)[0], 1)
+        self.assertFalse((self.state / "assets/4.36-0.15/SHA256SUMS").exists())
+        (self.state / "fail-upload").unlink()
+
         self.assertEqual(self.again(self.b36, mac36, self.b37, mac37), (0, ""))
         self.assertTrue(all("darwin-aarch64" in u or u.endswith(" SHA256SUMS") for u in self.uploads()), self.uploads())
+        self.assertEqual([u for u in self.uploads() if u.startswith("4.36-0.15 ")], ["4.36-0.15 SHA256SUMS"])
         for tag in ("4.36-0.15", "4.37-0.15"):
             store = self.state / "assets" / tag
             after = {f.name: f.read_bytes() for f in store.iterdir()}
