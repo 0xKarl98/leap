@@ -234,7 +234,9 @@ impl<C: Core> Elab<C> {
     /// Reconstruct `MatchEqns` for a matcher whose equations and splitter are already present in `self.m`
     /// without re-running realization or emitting any constants.
     fn match_eqns_existing(&mut self, m: Name, base: Name, splitter: Name) -> R<MatchEqns> {
-        let Some(mi) = self.m.info().matchers.get(&m).map(|m| m.to_owned()) else { return err("not a matcher") };
+        let Some(mi) = self.m.info().matchers.get(&m).map(|m| m.to_owned()) else {
+            return err(format!("`{}` is not a matcher function", self.m.st_ref().names.display(m)));
+        };
         let n_alts = mi.alt_num_params.len();
         let eqn_names: Vec<Name> = (1..=n_alts).map(|i| self.m.st().names.str(base, &format!("eq_{i}"))).collect();
         let Some(c) = self.m.find(m).cloned() else { return err("unknown matcher") };
@@ -251,7 +253,9 @@ impl<C: Core> Elab<C> {
     }
 
     fn match_eqns_core(&mut self, m: Name) -> R<MatchEqns> {
-        let Some(mi) = self.m.info().matchers.get(&m).map(|m| m.to_owned()) else { return err("not a matcher") };
+        let Some(mi) = self.m.info().matchers.get(&m).map(|m| m.to_owned()) else {
+            return err(format!("`{}` is not a matcher function", self.m.st_ref().names.display(m)));
+        };
         let base = self.mk_private_name(m);
         let splitter = self.m.st().names.str(base, "splitter");
         let n_alts = mi.alt_num_params.len();
