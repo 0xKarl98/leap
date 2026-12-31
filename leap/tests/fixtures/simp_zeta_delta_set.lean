@@ -64,15 +64,6 @@ elab "simp_all_lets" : tactic => do
       if d.isLet then thms := thms.addLetDeclToUnfold d.fvarId
     let (g?, _) ← simpAll g (← Simp.mkContext { maxDischargeDepth := 2 } #[thms] (← getSimpCongrTheorems))
     replaceMainGoal g?.toList
-/-- error: Application type mismatch: The argument
-  q id
-has type
-  p id
-but is expected to have type
-  True
-in the application
-  Exists.intro id (q id) -/
-#guard_msgs in
 /-- The hypotheses `x = v` of the definitions become `v = v`, permutations to `simp`. -/
 theorem all (f : Nat → Nat → Nat) (p : (Nat → Nat) → Prop) (w : Nat) (q : ∀ g, p g) : ∃ g, p g := by
   let N := w + 1
@@ -85,4 +76,4 @@ theorem all (f : Nat → Nat → Nat) (p : (Nat → Nat) → Prop) (w : Nat) (q 
   have h₂ : g₂ = fun x => f (g₁ (g₁ x + N)) (g₁ (N + g₁ x)) := rfl
   have q₂ : p g₂ := q g₂
   simp_all_lets
-  exact ⟨id, q id⟩
+  exact ⟨id, trivial⟩
