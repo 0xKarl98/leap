@@ -979,3 +979,25 @@ fn open_in_a_nested_tactic_keeps_the_metavariables_around_it() {
 fn nested_stuck_matches_stay_within_the_heartbeats() {
     check_project(&[("CompPoly", include_str!("../fixtures/nested_stuck_matches.lean"))]);
 }
+
+/// Local definitions and what depends on them, congruence over decidable predicates, goal names, holes, eliminators, patterns, branches and fields: the
+/// proofs are stock's, and so are the messages of what is refused.
+#[test]
+fn tactics_and_their_refusals_are_stocks() {
+    check_project(&[("CompPoly", include_str!("../fixtures/tactic_cases.lean"))]);
+}
+
+/// Tactics read another module's functions, rules, attributes, options, reducibility and patterns as stock does.
+#[test]
+fn tactics_over_declarations_of_another_module_are_stocks() {
+    check_project(&[
+        ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/imported_metadata_producer.lean")),
+        ("CompPoly", include_str!("../fixtures/imported_metadata_consumer.lean")),
+    ]);
+}
+
+/// A tactic that runs others, one of them in an environment that it discards: the next doesn't bring back what that one added.
+#[test]
+fn a_discarded_environment_stays_discarded_for_the_next_tactic() {
+    check_project(&[("CompPoly", include_str!("../fixtures/callback_environments.lean"))]);
+}
