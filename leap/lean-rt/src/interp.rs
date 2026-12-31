@@ -5610,7 +5610,9 @@ mod tests {
         }
         extern "C" fn tell(handle: *mut leap_sys::uv::uv_handle_t) {
             UvHandle::of_callback(handle).close();
-            WAITS.with(|w| w.borrow_mut().take()).expect("a waiting thread").send(()).unwrap();
+            let waits = WAITS.with(|w| w.borrow_mut().take());
+            // The other thread can have given up.
+            let _ = waits.map(|waits| waits.send(()));
         }
         WAITS.with(|w| *w.borrow_mut() = Some(waits));
         assert_eq!(UvHandle::timer().unwrap().timer_start(tell, 0, 0), 0);
