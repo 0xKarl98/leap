@@ -106,9 +106,9 @@ jobs:
           fi
           kit="true"
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            kit_re='^(release/(executable-kit\.sh|test-executable\.sh|ExecutableFlags\.lean|executable-abi/|executable-loaders/|kit-licenses/|kit-sources/|kit_sources\.py|third-party/|macos/check-executable-kit\.sh)|leap/src/cli/executable(\.rs|/)|leap/lean-native/src/exe.*\.rs|leap/lean-meta/(lean-toolchain|lean-patches\.tsv)|leap/rust-toolchain\.toml|\.github/workflows/macos\.yml)$'
+            kit_re='^(release/(executable-kit\.sh|test-executable\.sh|ExecutableFlags\.lean|executable-abi/.*|executable-loaders/.*|kit-licenses/.*|kit-sources/.*|kit_sources\.py|third-party/.*|macos/check-executable-kit\.sh)|leap/src/(build|cli)/executable(\.rs|/.*)|leap/src/elab/lean_meta/ir_compare/executable\.rs|leap/lean-native/src/(exe.*|bin/leap-llvm-exe)\.rs|leap/lean-meta/(lean-toolchain|lean-patches\.tsv)|leap/rust-toolchain\.toml|\.github/workflows/macos\.yml)$'
             if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename'); then
-              if printf '%s\n' "$files" | grep -Eq "$kit_re"; then
+              if grep -Eq "$kit_re" <<< "$files"; then
                 kit="true"
                 echo "PR touches executable/kit/toolchain files: enabling macOS executable-kit check."
               else
@@ -165,5 +165,7 @@ jobs:
           if [ -f release/macos/check-executable-kit.sh ]; then
             bash release/macos/check-executable-kit.sh leap/target/release/leap-elab
           else
-            echo "::notice::Skipping macOS executable-kit check: release/macos/check-executable-kit.sh is not on this branch yet."
+            git fetch -q --depth=1 origin main
+            git show FETCH_HEAD:release/macos/check-executable-kit.sh > "$RUNNER_TEMP/check-executable-kit.sh"
+            bash "$RUNNER_TEMP/check-executable-kit.sh" leap/target/release/leap-elab "$PWD"
           fi

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# release/macos/check-executable-kit.sh LEAP_ELAB: builds and tests the macOS arm64 executable kit(s) of this checkout
-# (release/executable-kit.sh, release/kit_sources.py, and release/test-executable.sh) without building Lean core and
-# LeapMeta from source, by borrowing `toolchain/` from the latest published macOS release of the same Lean version when
-# its artifactFormat, leapmetaKey, and toolchain match this checkout. When no published release matches (for example on a
-# format or LeapMeta change), validates release/kit-sources tables statically and prints an explicit notice before
-# skipping the borrowed-toolchain build so the skip is never silent.
+# release/macos/check-executable-kit.sh LEAP_ELAB [REPO]: builds and tests the macOS arm64 executable kit(s) of
+# REPO (default: this script's checkout) (release/executable-kit.sh, release/kit_sources.py, and
+# release/test-executable.sh) without building Lean core and LeapMeta from source, by borrowing `toolchain/` from the
+# latest published macOS release of the same Lean version when its artifactFormat, leapmetaKey, and toolchain match
+# REPO. When no published release matches (for example on a format or LeapMeta change), validates release/kit-sources
+# tables statically and prints an explicit notice before skipping the borrowed-toolchain build so the skip is never
+# silent.
 set -euo pipefail
 os=$(uname -s)
 arch=$(uname -m)
@@ -20,7 +21,7 @@ notice() {
   fi
 }
 
-repo=$(cd "$(dirname "$0")/../.." && pwd)
+repo=$(real_path "${2:-$(dirname "$0")/../..}")
 elab=$(real_path "$1")
 bindir=$(dirname "$elab")
 launch=$bindir/leap-launch
