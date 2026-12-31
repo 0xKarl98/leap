@@ -520,7 +520,10 @@ fn process_shared_completions<H: Host>(rt: &mut Rt<H>, force: bool) -> R<bool> {
     if !force && rt.tasks.seen_completion == generation { return Ok(false); }
     rt.tasks.seen_completion = generation;
     let mut changed = false;
-    let sources: Vec<Obj> = rt.tasks.dependents.values().map(|(t, _)| t.clone()).collect();
+    let sources: Vec<Obj> = rt.tasks.dependents.values()
+        .filter(|(t, _)| t.borrow().task_result().is_some())
+        .map(|(t, _)| t.clone())
+        .collect();
     for task in sources {
         match value(rt, task.borrow()) {
             Ok(Some(_)) => {
@@ -537,7 +540,10 @@ fn process_shared_completions<H: Host>(rt: &mut Rt<H>, force: bool) -> R<bool> {
             Ok(None) => {}
         }
     }
-    let waiters: Vec<Obj> = rt.tasks.waiters.values().map(|(t, _)| t.clone()).collect();
+    let waiters: Vec<Obj> = rt.tasks.waiters.values()
+        .filter(|(t, _)| t.borrow().task_result().is_some())
+        .map(|(t, _)| t.clone())
+        .collect();
     for task in waiters {
         if !matches!(value(rt, task.borrow()), Ok(None)) {
             wake_waiters(rt, task.borrow());
@@ -695,7 +701,9 @@ fn wait_on<H: Host>(rt: &mut Rt<H>, source: Ref<'_>, task: Ref<'_>) {
         source.task_observe();
     }
     rt.tasks.dependents.entry(source.addr()).or_insert_with(|| (source.to_owned(), Vec::new())).1.push(task.to_owned());
-    rt.tasks.seen_completion = u64::MAX;
+    if source.task_result().is_some() {
+        rt.tasks.seen_completion = u64::MAX;
+    }
 }
 
 fn with_trail(error: Trap, trail: &str) -> Trap {

@@ -217,7 +217,7 @@ pub struct MetaHost<C: Core> {
     info_empty_mctx: Option<Obj<lean_rt::views::MetavarContext>>,
     info_body_name: Option<Obj<lean_rt::views::Name>>,
     info_elab_ext_indices: Option<[usize; 4]>,
-    info_elaborators_key: Option<[Option<env::State>; 4]>,
+    info_elaborators_key: Option<(Name, [Option<env::State>; 4])>,
     info_elaborators: FxHashMap<(u8, u32), Obj<lean_rt::views::Name>>,
     boxed_fn_cache: FxHashMap<u32, u32>,
     /// The info tree conversion running, if any.
@@ -1578,11 +1578,13 @@ fn extra_mod_use_triples<C: Core>(rt: &mut Rt<MetaHost<C>>, out: Ref<'_, lean_rt
 pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State, env1: Ref<'_>, taken: &[(String, env::State, usize)]) -> lean_rt::interp::R<Obj<NewRecords>> {
     let mut ns_ext_name: Option<Obj<lean_rt::views::Name>> = None;
     let mut names = Vec::with_capacity(taken.len());
+    let mut wanted_mask = 0u64;
     for (name, o, _) in taken {
         let obj = o.clone().into_obj().downcast::<lean_rt::views::Name>().map_err(Trap)?;
         if name == env::NAMESPACES_EXT {
             ns_ext_name = Some(obj);
         } else {
+            wanted_mask |= 1u64 << records::ext_record_bucket(name);
             names.push(obj);
         }
     }
@@ -1590,7 +1592,7 @@ pub(super) fn new_records<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::St
     if !names.is_empty() {
         let names: Obj<lean_rt::view::Array<lean_rt::views::Name>> = Obj::array_of(names.into_iter());
         let since = rt.elab().command_records;
-        let (recent, held) = env::recent_entries(rt, since, env0_root, env::Env::of(env1)?)?;
+        let (recent, held) = env::recent_entries(rt, since, env0_root, env::Env::of(env1)?, wanted_mask)?;
         let recent = recent.into_obj().downcast().map_err(Trap)?;
         let held = held.into_obj().downcast().map_err(Trap)?;
         let out = lean_rt::calls::new_records(rt, env0_root.clone().into_obj(), env1.to_owned(), names, recent, held, lean_rt::typed::Erased)?;

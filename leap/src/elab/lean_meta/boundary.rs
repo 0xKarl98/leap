@@ -3296,7 +3296,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
     })?;
     scopes?;
     messages?;
-    match r? {
+    let out = match r? {
         Ok(Some(report)) => match entry {
             CommandEntry::Command => super::kernel_exception::log(rt, syntax, cctx, csref, &report),
             CommandEntry::Declaration => {
@@ -3306,7 +3306,39 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
         },
         Ok(None) => Ok(Obj::<IoResult<Any>>::ok(Obj::scalar(0))),
         Err(ex) => ex_result(rt, ex),
+    }?;
+    if super::env::in_active_import_root(rt)
+        && rt.host.forward_depth == 0
+        && rt.host.lean_frames == 0
+        && !rt.host.command
+        && rt.host.realizing.is_empty()
+        && rt.host.term_states.roots.is_empty()
+        && rt.host.simp_runs.is_empty()
+        && rt.host.info_conv.is_none()
+        && rt.host.thrown_environment.is_none()
+        && rt.host.elab_ref().info.trees.is_empty()
+        && rt.host.elab_ref().info.frames.is_empty()
+    {
+        rt.host.direct_inst_cache.clear();
+        rt.host.live_inst_cache = None;
+        rt.host.reducible_target_cache = None;
+        rt.host.unfold_reducible_caches.clear();
+        rt.host.alpha_share_scratch = None;
+        rt.host.simp_state_caches = None;
+        crate::shared::clear_map(&mut rt.host.find_neg_cache);
+        if rt.host.sync.has_no_live_mctxs()
+            && rt.host.hs.has_no_open_local_handles(rt.host.elab_ref().m.st_ref())
+        {
+            super::messages::freeze(rt);
+            rt.host.sync.end_declaration();
+            rt.host.hs.forget_variable_conversions();
+            rt.host.info_projection = None;
+            rt.host.info_history = Default::default();
+            rt.elab().m.reset_command_variables();
+            rt.elab().reset_generation += 1;
+        }
     }
+    Ok(out)
 }
 
 /// The command `stx` elaborated for the Lean caller of `elab_command` (its arguments `a`), in the namespace and

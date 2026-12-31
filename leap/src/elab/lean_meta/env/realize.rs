@@ -1400,7 +1400,8 @@ pub(super) fn run_in_command_scope<C: Core>(
     let (core, enabled, barriers, mut initial_view, initial_records, retagged_env) = {
         let body = src_ctx.body();
         let retagged = retag_environment(rt, env, src_id, run_id, &body.view.added_at)?;
-        let core = rt.elab().m.fork_realization(&body.native);
+        let mut core = rt.elab().m.fork_realization(&body.native);
+        core.independent_command_locals(&mut rt.elab().m);
         (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), body.view.clone(), body.records.clone(), retagged)
     };
     if checked.full() {
@@ -1519,6 +1520,9 @@ pub(super) fn run_in_command_scope<C: Core>(
         rt.host.exts.realizations.command_scope = command_scope;
         rt.host.exts.realizations.invocation = invocation;
         super::super::RECORDS.with(|r| r.replace(records));
+        if active == 0 {
+            rt.host.exts.realizations.end_declaration();
+        }
         rt.host.exts.forget_terms();
         rt.host.exts.base.clear();
         rt.host.exts.applied = Default::default();
@@ -1537,6 +1541,14 @@ pub(super) fn run_in_command_scope<C: Core>(
         result
     });
     rt.elab().m.restore_realization(elab.m);
+    if suspended.is_none()
+        && rt.host.exts.realizations.active == 0
+        && !rt.tasks.has_pending()
+        && rt.host.hs.has_no_local_handles()
+        && rt.elab().m.has_no_live_variables()
+    {
+        rt.elab().m.rewind_scratch_terms();
+    }
     if let Some(ctx) = suspended { *ctx.body.borrow_mut() = None; }
     result
 }

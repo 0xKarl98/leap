@@ -369,6 +369,51 @@ impl Handles {
             "fvarNames": self.fvar_name.len(), "mvarNames": self.mvar_name.len(), "levelNames": self.lmvar_name.len(),
             "literalValues": self.lits.len(), "levelLists": self.lists.len()})
     }
+    pub(crate) fn has_no_local_handles(&self) -> bool {
+        self.local_entries.iter().all(Option::is_none)
+    }
+
+    /// Whether no live local handle references any native fvar, mvar, or lmvar.
+    pub(crate) fn has_no_open_local_handles(&self, st: &crate::env::Store) -> bool {
+        self.local_entries.iter().enumerate().all(|(i, e)| {
+            let Some(entry) = e.as_ref() else { return true };
+            if entry.is_unused() { return true; }
+            let id = self.local_slots[i].id;
+            match kind_of(entry.object()) {
+                Some((K_EXPR, _)) => !st.ex.has_fvar(Expr(id)) && !st.ex.has_any_mvar(Expr(id)),
+                Some((K_LEVEL, _)) => !st.lv.has_mvar(Level(id)),
+                _ => true,
+            }
+        })
+    }
+
+    /// Drop conversion memos and variable-name tables after resetting native variables between top-level
+    /// commands while keeping closed local/lasting term handles intact.
+    pub(crate) fn forget_variable_conversions(&mut self) {
+        self.forget_bindings(CONV_MVAR | CONV_FVAR | CONV_FVAR_ALT);
+        crate::shared::clear_map(&mut self.fvar_name);
+        crate::shared::clear_name_map(&mut self.fvar_of);
+        crate::shared::clear_name_map(&mut self.fvar_alts);
+        crate::shared::clear_vec(&mut self.fvar_alts_log);
+        let g = next_alts_generation();
+        self.alts_generation = g;
+        self.alts_reset_gen = g;
+        self.fvar_map_gen = next_alts_generation();
+        self.context_swap_gen = next_alts_generation();
+        crate::shared::clear_map(&mut self.mvar_name);
+        self.generated_mvar_gen = self.generated_mvar_gen.wrapping_add(1);
+        crate::shared::clear_name_map(&mut self.metavariable_names.exprs);
+        self.rebound_names = false;
+        self.invalidate_aliases();
+        crate::shared::clear_map(&mut self.term_mvars);
+        self.lean_assigned_values = false;
+        crate::shared::clear_map(&mut self.lmvar_name);
+        crate::shared::clear_name_map(&mut self.metavariable_names.levels);
+        self.metavariable_names.history = Renames::default();
+        crate::shared::clear_name_map(&mut self.metavariable_names.retired_exprs);
+        crate::shared::clear_name_map(&mut self.metavariable_names.retired_levels);
+    }
+
     pub(crate) fn swap_context(&mut self, other: &mut Self) {
         self.swap_metavariable_context(other);
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut other.$f);)* } }
