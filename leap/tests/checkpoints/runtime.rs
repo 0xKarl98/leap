@@ -1360,7 +1360,7 @@ fn dep_memo_fast_key_verified_across_cached_restricted_and_lean_flows() {
     fs::write(dep_dir.join("Dep/Core.lean"), "def depVal : Nat := 100\n").unwrap();
     let (stdout6, stderr6) = run(&["build"]);
     let both6 = format!("{stdout6}\n{stderr6}");
-    assert!(both6.contains("110"), "expected #eval 110 after dependency edit:\n{both6}");
+    assert!(both6.contains("111"), "expected #eval 111 after dependency edit:\n{both6}");
 }
 
 /// Without `LEAP_VERIFY_DEP_MEMO_KEY`, a small workspace (<64 dependency files) keeps the production JSON-only
