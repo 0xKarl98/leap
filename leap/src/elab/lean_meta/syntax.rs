@@ -22,6 +22,44 @@ use lean_rt::views::{self as lean, PreresolvedView, SourceInfoView, SyntaxView};
 
 const NO_INFO: usize = 2;
 
+/// The syntax nodes converted to Lean in the running command, each with its Lean object: a macro's expansion holds most
+/// of the syntax it was given, and what a tactic nests is part of each tactic around it. The object of a node is the
+/// same each time, and it leads back to the node. Both are held, so that neither's address is another's meanwhile.
+#[derive(Default)]
+pub(super) struct Converted {
+    nodes: Vec<(Stx, Obj<lean::Syntax>)>,
+    by_node: rustc_hash::FxHashMap<usize, u32>,
+    by_object: rustc_hash::FxHashMap<usize, u32>,
+}
+
+impl Converted {
+    /// How many nodes are held at most: beyond, they are converted afresh.
+    const NODES: usize = 1 << 16;
+
+    fn object(&self, s: &Stx) -> Option<Obj<lean::Syntax>> {
+        let (node, object) = &self.nodes[*self.by_node.get(&(std::sync::Arc::as_ptr(&s.0) as usize))? as usize];
+        (node.1 == s.1).then(|| object.clone())
+    }
+
+    fn node(&self, object: Ref<'_, lean::Syntax>) -> Option<Stx> {
+        Some(self.nodes[*self.by_object.get(&object.addr())? as usize].0.clone())
+    }
+
+    fn add(&mut self, s: &Stx, object: &Obj<lean::Syntax>) {
+        if self.nodes.len() == Self::NODES { self.clear(); }
+        let i = self.nodes.len() as u32;
+        self.by_node.insert(std::sync::Arc::as_ptr(&s.0) as usize, i);
+        self.by_object.insert(object.borrow().addr(), i);
+        self.nodes.push((s.clone(), object.clone()));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.by_node.clear();
+        self.by_object.clear();
+        self.nodes.clear();
+    }
+}
+
 impl<'a> crate::pretty::format::Document<'a> for Ref<'a, lean::Format> {
     fn piece(self) -> Option<crate::pretty::format::Piece<'a, Self>> {
         use crate::pretty::format::{Flatten, Piece};
@@ -548,7 +586,15 @@ pub(super) fn to_lean_with_positions<C: Core>(
 
 /// A native syntax tree owned by the Lean caller.
 pub(super) fn to_lean_owned<C: Core>(h: &mut MetaHost<C>, s: &Stx) -> Obj<lean::Syntax> {
-    to_lean_with_positions(h, s, &synth_pos_to_lean)
+    let Node::Node(k, args) = &*s.0 else { return to_lean_with_positions(h, s, &synth_pos_to_lean) };
+    if args.is_empty() { return to_lean_with_positions(h, s, &synth_pos_to_lean); }
+    if let Some(object) = h.converted.object(s) { return object; }
+    let kind = lean_name_owned(h, *k);
+    let args: Vec<Obj<lean::Syntax>> = args.iter().map(|x| to_lean_owned(h, x)).collect();
+    let info = info_to_lean_with(h, s.1, &synth_pos_to_lean);
+    let object = Obj::<lean::Syntax>::node(info, kind, Obj::<Array<lean::Syntax>>::array_of(args.into_iter()));
+    h.converted.add(s, &object);
+    object
 }
 
 /// The `rawVal` of an identifier of name `n` without source text (`default_ident_raw`), memoized by
@@ -603,6 +649,7 @@ fn of<C: Core>(h: &mut MetaHost<C>, s: Ref<'_, lean::Syntax>) -> R<Stx> {
     Ok(match s.view() {
         SyntaxView::Missing => Stx::missing(),
         SyntaxView::Node(x) => {
+            if let Some(node) = h.converted.node(s) { return Ok(node); }
             let k = native_name_ref(h, x.kind());
             let v = x.args().iter().map(|a| of(h, a)).collect::<R<_>>()?;
             Stx::with_info(Node::Node(k, v), info_in(h, x.info())?)
