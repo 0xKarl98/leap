@@ -1158,4 +1158,50 @@ define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable "probe-stack"=
         assert!(!syms.contains(" _l_dead\n"), "dead alias should be stripped: {syms}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn merge_relocatable_objects_combines_two_objects() {
+        let dir = std::env::temp_dir().join(format!("leap-merge-r-{}", leap_sys::fs::unique_name()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_o = dir.join("a.o");
+        let b_o = dir.join("b.o");
+        let merged_o = dir.join("merged.o");
+        let flags = ExeCompileFlags::default();
+
+        compile_cgu_ll_to_obj(
+            "define dso_local i64 @merge_test_a(i64 %x) nounwind {\n  %y = add i64 %x, 1\n  ret i64 %y\n}\n"
+                .to_owned(),
+            false,
+            &a_o,
+            &flags,
+        )
+        .unwrap();
+        compile_cgu_ll_to_obj(
+            "declare i64 @merge_test_a(i64) nounwind\ndefine dso_local i64 @merge_test_b(i64 %x) nounwind {\n  %y = call i64 @merge_test_a(i64 %x)\n  %z = add i64 %y, 2\n  ret i64 %z\n}\n"
+                .to_owned(),
+            false,
+            &b_o,
+            &flags,
+        )
+        .unwrap();
+
+        merge_relocatable_objects(&[a_o.clone(), b_o.clone()], &merged_o).unwrap();
+        assert!(merged_o.is_file());
+
+        let nm = Command::new(crate::tools().join("llvm-nm"))
+            .arg("--defined-only")
+            .arg("--just-symbol-name")
+            .arg(&merged_o)
+            .output()
+            .unwrap();
+        assert!(nm.status.success(), "{}", String::from_utf8_lossy(&nm.stderr));
+        let syms: Vec<&str> = std::str::from_utf8(&nm.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.strip_prefix('_').unwrap_or(l))
+            .collect();
+        assert!(syms.contains(&"merge_test_a"), "missing merge_test_a in {syms:?}");
+        assert!(syms.contains(&"merge_test_b"), "missing merge_test_b in {syms:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
