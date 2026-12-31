@@ -2954,3 +2954,12 @@ fn section_variables_are_elaborated_in_the_visibility_of_the_command() {
 fn local_elaborators_of_leans_syntax_apply() {
     check_project(&[("Aeneas", include_str!("../fixtures/local_term_elabs.lean"))]);
 }
+
+/// A dependency's macro is asked once for a term, and one that declines leaves nothing behind.
+#[test]
+fn a_macro_that_declines_is_asked_once() {
+    check_project(&[
+        ("Aeneas", include_str!("../fixtures/declining_macro_defs.lean")),
+        ("AeneasMeta", include_str!("../fixtures/declining_macro.lean")),
+    ]);
+}
