@@ -30,6 +30,7 @@ nested_ok: true
 set_main_mod_ok: true
 nested_inc_ok: true
 hygienic_macro_decls_ok: true
+tactic_backtrack_ok: true
 no_root_leak_all: true
 -/
 #guard_msgs in
@@ -205,7 +206,33 @@ mk_target 30
   let hygDecls := eHyg.constants.map₂.toList.filter (fun (n, _) => n.toString.startsWith "configDecl.")
   let hygienicMacroDeclsOk := mHyg.isEmpty && hygDecls.length == 3 && noRootLeak eHyg
 
-  let noLeakAll := [e1, eCustom, e2, e3, e4, e5a, e5b, eBad, eBranchA, eBranchB, eNested, eMod, eNestedInc, eHyg].all noRootLeak
+  -- 13. Tactic calling `addDecl` inside a backtracking native declaration (`first | ... | ...`)
+  --     after queuing an auxiliary declaration must queue and backtrack cleanly without name collisions
+  let backtrackSrc := "
+open Lean Meta Elab
+elab \"addAuxThenFail\" : tactic => do
+  let some parent ← Term.getDeclName? | throwError \"no decl\"
+  let n := parent ++ `tacAux
+  liftM (m := CoreM) <| addDecl (.thmDecl {
+    name := n
+    levelParams := []
+    type := mkConst ``True
+    value := mkConst ``True.intro
+  })
+  throwError \"intentional tactic fail\"
+theorem tRetry : True := by
+  have h1 : 1 + 1 = 2 := by decide
+  first
+  | (have h2 : 2 + 2 = 4 := by decide
+     addAuxThenFail)
+  | (have h2 : 2 + 2 = 4 := by decide
+     exact trivial)
+"
+  let (eBacktrack, mBacktrack, _) ← runCmds base backtrackSrc "Backtrack.lean"
+  let kcRetry := match Kernel.check eBacktrack {} (mkConst `tRetry) with | .ok _ => true | .error _ => false
+  let tacticBacktrackOk := mBacktrack.isEmpty && kcRetry && !eBacktrack.contains `tRetry.tacAux
+
+  let noLeakAll := [e1, eCustom, e2, e3, e4, e5a, e5b, eBad, eBranchA, eBranchB, eNested, eMod, eNestedInc, eHyg, eBacktrack].all noRootLeak
 
   IO.println s!"priv_default: {privDefault}"
   IO.println s!"priv_custom: {privCustom}"
@@ -224,4 +251,5 @@ mk_target 30
   IO.println s!"set_main_mod_ok: {setMainModOk}"
   IO.println s!"nested_inc_ok: {nestedIncOk}"
   IO.println s!"hygienic_macro_decls_ok: {hygienicMacroDeclsOk}"
+  IO.println s!"tactic_backtrack_ok: {tacticBacktrackOk}"
   IO.println s!"no_root_leak_all: {noLeakAll}"
