@@ -9105,7 +9105,7 @@ impl Workspace {
             let dir = out.join(package).join(lean_rt::patches::active().version);
             let files: Vec<PathBuf> = modules.iter().map(|m| crate::artifact::path(cache.store(), &artifacts[m.name.as_str()])
                 .strip_prefix(&root).expect("the store in the user's cache").to_path_buf()).collect();
-            let (id, _) = crate::build::dependency_cache::write_pack(&root, &files, &dir, threads, crate::build::dependency_cache::Form::Files).unwrap_or_else(|e| fail(&e));
+            let id = crate::build::dependency_cache::write_pack(&root, &files, &dir, threads, crate::build::dependency_cache::Form::Files).unwrap_or_else(|e| fail(&e)).id;
             let key = crate::build::dependency_cache::baseline_key(build_id, &base, &pins, package, rev, modules);
             crate::build::dependency_cache::write_baseline(&key, vec![id], &dir).unwrap_or_else(|e| fail(&e));
             let inputs = serde_json::json!({"package": package, "rev": rev, "pins": pins, "modules": modules});
@@ -9499,9 +9499,16 @@ impl Workspace {
             artifacts.push(artifact.strip_prefix(&root).expect("the store in the user's cache").to_path_buf());
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        let (id, pack) = crate::build::dependency_cache::write_pack(&root, &artifacts, out, threads, crate::build::dependency_cache::Form::Columns).unwrap_or_else(|e| fail(&e));
-        manifest.packs.push(id);
-        let mut bytes = std::fs::metadata(&pack).map_or(0, |m| m.len());
+        let packed = crate::build::dependency_cache::write_pack(&root, &artifacts, out, threads, crate::build::dependency_cache::Form::Columns).unwrap_or_else(|e| fail(&e));
+        let mut bytes = std::fs::metadata(&packed.path).map_or(0, |m| m.len());
+        // The same artifacts one by one, those that the most modules need first, so that what a project needs lies close together.
+        let names: Vec<(&str, Vec<&str>)> = mine.iter().map(|&i| (dependencies[i].name.as_str(), dependencies[i].dependencies().collect())).collect();
+        let mut seen = std::collections::HashSet::new();
+        let singles: Vec<crate::artifact::Hash> = crate::build::singles::most_used_first(&names).into_iter()
+            .map(|n| entries[mine[n]].2.artifact).filter(|artifact| seen.insert(*artifact)).collect();
+        let (singles, _) = crate::build::dependency_cache::write_singles(&root, &packed, &singles, out).unwrap_or_else(|e| fail(&e));
+        manifest.singles = Some(singles);
+        manifest.packs.push(packed.id);
         // What the build derived from the workspace's dependency set, named by the manifest of the package whose closure
         // it is. A workspace that imports no dependency module (one that only requires the package, to build `@PACKAGE`)
         // has no set to derive from: its manifest names the package's modules alone.
@@ -9533,9 +9540,9 @@ impl Workspace {
                 derived = derived_files();
             }
             let mut pack_of = |root: &Path, files: &[PathBuf]| {
-                let (id, pack) = crate::build::dependency_cache::write_pack(root, files, out, threads, crate::build::dependency_cache::Form::Columns).unwrap_or_else(|e| fail(&e));
-                bytes += std::fs::metadata(&pack).map_or(0, |m| m.len());
-                id
+                let pack = crate::build::dependency_cache::write_pack(root, files, out, threads, crate::build::dependency_cache::Form::Columns).unwrap_or_else(|e| fail(&e));
+                bytes += std::fs::metadata(&pack.path).map_or(0, |m| m.len());
+                pack.id
             };
             // The image in its slim form over the toolchain set's image, which every consumer of this binary has.
             let image = derived.image.map(|(dir, files)| {

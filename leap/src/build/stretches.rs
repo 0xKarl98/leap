@@ -3,7 +3,7 @@
 //!
 //! The table of the lengths and the answers come from the server and are not trusted: every number is bounded before anything of its size is
 //! read or asked for. What a piece holds is checked by who takes it.
-use std::io::Read;
+use std::{io::Read, path::Path};
 
 /// The most pieces of a file, the longest and the most bytes of all.
 const MOST_PIECES: usize = 1 << 18;
@@ -17,6 +17,15 @@ const NAMED: usize = 350;
 const LINE: usize = 1 << 10;
 const LINES: usize = 16;
 const HEAD: usize = 4 << 10;
+/// The most lines of an answer's own head and their bytes, and the most redirections before it.
+const ANSWER_LINES: usize = 100;
+const ANSWER_HEAD: usize = 64 << 10;
+const REDIRECTIONS: usize = 5;
+/// The requests in a row that bring no piece after which a download has failed, and the wait before the second, doubled for each one after it.
+const ATTEMPTS: u32 = 4;
+const WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+/// The seconds without a byte after which an answer has broken off.
+const STALL: &str = if cfg!(test) { "3" } else { "30" };
 
 /// Where pieces lie that follow each other in a file, by their lengths: the end of each, after that of the one before.
 pub(crate) struct Pieces(Vec<u64>);
@@ -135,6 +144,97 @@ pub(crate) fn take_answer(body: impl Read, content_type: &str, content_range: Op
         if line(&mut body, &mut head)? != format!("--{boundary}{}", if last { "--" } else { "" }).as_bytes() { return Err(format!("another separator than expected after part {n}")); }
     }
     ends(&mut body)
+}
+
+/// The pieces `wanted`, which ascend, of the file at `url` whose pieces lie at `pieces`, each given to `take` with its number, in order: in as few
+/// requests as name them, an answer that breaks off asked for again from the first piece it didn't bring. The bytes that were asked for.
+/// curl's errors go to `errors`. A piece that `take` refuses ends the download.
+pub(crate) fn fetch(url: &str, pieces: &Pieces, wanted: impl IntoIterator<Item = usize>, errors: &Path, mut take: impl FnMut(usize, Vec<u8>) -> Result<(), String>) -> Result<u64, String> {
+    let mut left: std::collections::VecDeque<usize> = wanted.into_iter().filter(|&i| { let (start, end) = pieces.place(i); start < end }).collect();
+    let (mut bytes, mut attempts) = (0, 0);
+    while !left.is_empty() {
+        let stretches = pieces.stretches(left.iter().copied());
+        let asked = requests(&stretches).next().expect("a stretch");
+        let (mut came, mut refused) = (0, false);
+        let answer = ask(url, pieces, asked, errors, |i, piece| {
+            debug_assert_eq!(left.get(came), Some(&i));
+            take(i, piece).inspect_err(|_| refused = true)?;
+            came += 1;
+            Ok(())
+        });
+        left.drain(..came);
+        match answer {
+            Ok(()) => {
+                bytes += asked.iter().map(|s| s.end - s.start).sum::<u64>();
+                attempts = 0;
+            }
+            Err(e) => {
+                attempts = if came > 0 { 1 } else { attempts + 1 };
+                if refused || attempts == ATTEMPTS { return Err(format!("{url}: {e}")); }
+                std::thread::sleep(WAIT * 2u32.pow(attempts - 1));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// One request for `stretches` of the file at `url`, and its answer ([`take_answer`]).
+fn ask(url: &str, pieces: &Pieces, stretches: &[Stretch], errors: &Path, take: impl FnMut(usize, Vec<u8>) -> Result<(), String>) -> Result<(), String> {
+    let mut curl = std::process::Command::new("curl");
+    // The heads come before the body in the output, those of redirections first.
+    curl.args(["--silent", "--show-error", "--include", "--suppress-connect-headers", "--fail", "--location", "--max-redirs", &REDIRECTIONS.to_string(),
+        "--proto", "=http,https", "--proto-redir", "=http,https", "--retry", "0", "--speed-limit", "1", "--speed-time", STALL,
+        "--header", &format!("Range: {}", range_header(stretches)), "--output", "-"]).arg(url)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+        .stderr(std::fs::File::create(errors).map_err(|e| format!("{}: {e}", errors.display()))?);
+    leap_sys::process::die_with_parent_cmd(&mut curl);
+    let mut child = curl.spawn().map_err(|e| format!("curl: {e}"))?;
+    let most = most_answered(stretches) + ((REDIRECTIONS + 1) * ANSWER_HEAD) as u64;
+    let mut out = std::io::BufReader::with_capacity(1 << 20, child.stdout.take().expect("curl's output").take(most));
+    let taken = answer_head(&mut out).and_then(|(kind, range)| take_answer(&mut out, &kind, range.as_deref(), pieces, stretches, take));
+    // An answer that was taken whole has ended; curl is ended with any other.
+    if taken.is_err() { let _ = child.kill(); }
+    drop(out);
+    let status = child.wait().map_err(|e| format!("curl: {e}"))?;
+    match taken {
+        Ok(()) if status.success() => Ok(()),
+        taken => {
+            let said = std::fs::read_to_string(errors).unwrap_or_default();
+            Err(match (said.trim(), taken) { ("", Err(e)) => e, ("", Ok(())) => format!("curl {status}"), (said, _) => said.to_owned() })
+        }
+    }
+}
+
+/// The content type and the content range of the answer that `body` begins with, a partial one, after those that redirect.
+fn answer_head(body: &mut impl std::io::BufRead) -> Result<(String, Option<String>), String> {
+    for _ in 0..=REDIRECTIONS {
+        let mut head = 0;
+        let mut next = |body: &mut _| -> Result<String, String> {
+            let mut line = Vec::new();
+            std::io::BufRead::read_until(&mut Read::take(Read::by_ref(body), (ANSWER_HEAD - head) as u64), b'\n', &mut line).map_err(|e| e.to_string())?;
+            head += line.len();
+            let line = line.strip_suffix(b"\n").ok_or("an answer whose head doesn't end")?;
+            String::from_utf8(line.strip_suffix(b"\r").unwrap_or(line).to_vec()).map_err(|_| "an answer's head that is no text".into())
+        };
+        let status = next(body)?;
+        let code = status.strip_prefix("HTTP/").and_then(|s| s.split(' ').nth(1)).ok_or("an answer without a status")?.to_owned();
+        let (mut kind, mut range) = (None, None);
+        for lines in 0.. {
+            let line = next(body)?;
+            if line.is_empty() { break; }
+            if lines == ANSWER_LINES { return Err(format!("an answer's head of more than {ANSWER_LINES} lines")); }
+            let Some((name, value)) = line.split_once(':') else { continue };
+            for (field, of) in [("content-type", &mut kind), ("content-range", &mut range)] {
+                if name.eq_ignore_ascii_case(field) && of.replace(value.trim().to_owned()).is_some() { return Err(format!("an answer with two of {field}")); }
+            }
+        }
+        match code.as_str() {
+            "206" => return Ok((kind.unwrap_or_default(), range)),
+            "301" | "302" | "303" | "307" | "308" => {}
+            _ => return Err(format!("an answer of status {code}, not a partial one")),
+        }
+    }
+    Err(format!("more than {REDIRECTIONS} redirections"))
 }
 
 /// The separator of a content type of several parts; none for another type.
@@ -287,5 +387,96 @@ mod tests {
         assert!(taken(&pieces, &one, &answer(&bytes, &pieces.stretches([4]))).is_err());
         // What takes a piece can refuse it.
         assert_eq!(take_answer(&good.2[..], &good.0, None, &pieces, &stretches, |i, _| if i == 2 { Err("no".into()) } else { Ok(()) }), Err("no".into()));
+    }
+
+    /// A server that gives each request the answer that `answer` makes of the value of its `Range` header and the number of the request, then hangs up.
+    fn serve(answer: impl Fn(usize, &str) -> Vec<u8> + Send + 'static) -> String {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || for (n, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            let mut range = String::new();
+            for line in std::io::BufReader::new(stream.try_clone().unwrap()).lines() {
+                let line = line.unwrap();
+                if line.is_empty() { break; }
+                if let Some(value) = line.strip_prefix("Range: ") { range = value.to_owned(); }
+            }
+            let _ = stream.write_all(&answer(n, &range));
+        });
+        url
+    }
+
+    /// An answer with its head.
+    fn whole((kind, range, body): &(String, Option<String>, Vec<u8>)) -> Vec<u8> {
+        let range = range.as_ref().map_or(String::new(), |r| format!("Content-Range: {r}\r\n"));
+        [format!("HTTP/1.1 206 Partial Content\r\nContent-Type: {kind}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(), body].concat()
+    }
+
+    /// The stretches that a `Range` header names.
+    fn named(range: &str) -> Vec<Stretch> {
+        range.strip_prefix("bytes=").unwrap().split(',').map(|r| {
+            let (start, last) = r.split_once('-').unwrap();
+            Stretch { start: start.parse().unwrap(), end: last.parse::<u64>().unwrap() + 1, pieces: vec![] }
+        }).collect()
+    }
+
+    fn fetched(url: &str, pieces: &Pieces, wanted: &[usize]) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        let errors = std::env::temp_dir().join(format!("leap-stretches-{}", leap_sys::fs::unique_name()));
+        let mut taken = Vec::new();
+        let result = fetch(url, pieces, wanted.iter().copied(), &errors, |i, bytes| { taken.push((i, bytes)); Ok(()) });
+        let _ = std::fs::remove_file(&errors);
+        result.map(|_| taken)
+    }
+
+    #[test]
+    fn pieces_come_in_as_many_requests_as_name_them() {
+        let (pieces, bytes) = file(&(0..900).map(|i| if i % 2 == 0 { 3 } else { BRIDGED + 1 }).collect::<Vec<_>>());
+        let wanted: Vec<usize> = (0..900).step_by(2).collect();
+        let of: Vec<(usize, Vec<u8>)> = wanted.iter().map(|&i| { let (a, b) = pieces.place(i); (i, bytes[a as usize..b as usize].to_vec()) }).collect();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Some answers break off, one before its first piece; the pieces that came are not asked for again.
+        for broken in [false, true] {
+            let (bytes, count) = (bytes.clone(), requests.clone());
+            count.store(0, std::sync::atomic::Ordering::SeqCst);
+            let url = serve(move |n, range| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = whole(&answer(&bytes, &named(range)));
+                let len = if broken && n == 0 { 400 } else if broken && n == 1 { 20 } else { answer.len() };
+                answer[..len].to_vec()
+            });
+            assert_eq!(fetched(&url, &pieces, &wanted).unwrap(), of);
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), if broken { 4 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_partial_is_refused() {
+        let (pieces, bytes) = file(&[10, 100_000, 10]);
+        let good = whole(&answer(&bytes, &pieces.stretches([0, 2])));
+        let of = |answer: Vec<u8>| { let url = serve(move |_, _| answer.clone()); fetched(&url, &pieces, &[0, 2]) };
+        assert_eq!(of(good.clone()).unwrap().len(), 2);
+        let head = |status: &str, more: &str| format!("HTTP/1.1 {status}\r\nConnection: close\r\n{more}\r\n").into_bytes();
+        for (what, bad) in [("the whole file", [head("200 OK", &format!("Content-Length: {}\r\n", bytes.len())), bytes.clone()].concat()), ("none", head("404 Not Found", "Content-Length: 0\r\n")),
+            ("a long head", head("206 Partial Content", &format!("X: {}\r\n", "x".repeat(ANSWER_HEAD)))), ("many lines", head("206 Partial Content", &"X: x\r\n".repeat(ANSWER_LINES + 1))),
+            ("nothing", Vec::new()), ("two types", head("206 Partial Content", "Content-Type: a\r\nContent-Type: b\r\n"))]
+        {
+            assert!(of(bad).is_err(), "{what}");
+        }
+        // A redirection to a file here is not followed; one to a server is.
+        assert!(of(head("302 Found", "Location: file:///etc/hostname\r\nContent-Length: 0\r\n")).is_err());
+        let there = serve(move |_, _| good.clone());
+        assert_eq!(of(head("302 Found", &format!("Location: {there}\r\nContent-Length: 0\r\n"))).unwrap().len(), 2);
+    }
+
+    /// What takes the pieces ends the download, which isn't tried again.
+    #[test]
+    fn a_refused_piece_ends_the_download() {
+        let (pieces, bytes) = file(&[10, 100_000, 10]);
+        let url = serve(move |n, range| if n == 0 { whole(&answer(&bytes, &named(range))) } else { panic!("another request") });
+        let errors = std::env::temp_dir().join(format!("leap-stretches-{}", leap_sys::fs::unique_name()));
+        let result = fetch(&url, &pieces, [0, 2], &errors, |i, _| if i == 2 { Err("no".into()) } else { Ok(()) });
+        assert!(result.unwrap_err().ends_with(": no"));
+        let _ = std::fs::remove_file(&errors);
     }
 }

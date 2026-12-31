@@ -840,6 +840,9 @@ impl Artifact {
         Self::read_head(bytes).map(|(header, _, _)| header)
     }
 
+    /// The bytes that the artifact's hash is of: its header and directory.
+    pub fn header_bytes(&self) -> &[u8] { &self.map[..self.directory.header_len] }
+
     /// The artifact's directory, for [`Artifact::remap`].
     pub fn directory(&self) -> &Directory {
         &self.directory

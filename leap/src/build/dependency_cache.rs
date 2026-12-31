@@ -116,14 +116,21 @@ fn deferred_path(id: &str) -> String {
     format!("{}/packs/{id}.deferred", crate::artifact::hex(&crate::artifact::toolchain()))
 }
 
+/// The path of a file of single artifacts in the server's cache.
+fn singles_path(id: &str) -> String {
+    format!("{}/singles/{id}", crate::artifact::hex(&crate::artifact::toolchain()))
+}
+
 /// A package's build by a binary, in the server's cache: the packs that hold its artifacts, by ID; its index entries,
-/// by key in hex; and, of the package whose closure a workspace's dependency set is, what that binary's build derived
-/// from the set.
+/// by key in hex; of the package whose closure a workspace's dependency set is, what that binary's build derived
+/// from the set; and the artifacts one by one.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Manifest {
     pub packs: Vec<String>,
     pub index: std::collections::BTreeMap<String, serde_json::Value>,
     pub derived: Option<DerivedRefs>,
+    /// The artifacts of the packs one by one, for a project that needs some of them.
+    pub singles: Option<super::singles::Singles>,
 }
 
 /// What a build derived from its workspace's dependency set, which the top package's manifest names: the set, by its key
@@ -906,7 +913,7 @@ pub(crate) fn write_baseline(key: &Hash, packs: Vec<String>, out: &Path) -> Resu
     let path = out.join(baseline_path(key));
     let dir = path.parent().expect("the baselines' directory");
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let manifest = Manifest { packs, index: Default::default(), derived: None };
+    let manifest = Manifest { packs, index: Default::default(), ..Default::default() };
     let staging = path.with_extension(format!("zst.{}.tmp", leap_sys::fs::unique_name()));
     let bytes = zstd::encode_all(&serde_json::to_vec(&manifest).expect("a manifest")[..], 19).map_err(|e| format!("{}: {e}", staging.display()))?;
     std::fs::write(&staging, bytes).map_err(|e| format!("{}: {e}", staging.display()))?;
@@ -1396,8 +1403,8 @@ pub(crate) fn write_manifest(key: &Hash, manifest: &Manifest, out: &Path) -> Res
 /// 2^`WINDOW_LOG`, compressed on `threads` threads, its files in the order `files` gives them and their tar headers
 /// without owner or time, so that the same files make the same bytes. It goes to `OUT/FORMAT/packs/ID.tar.zst`, ID its
 /// SHA-256, with its artifacts' deferred parts beside it in a deferred pack named by its own SHA-256, which the pack's
-/// `deferred` file names; `OUT` keeps either when it has it. The artifacts go in as `form` says. Its ID and path.
-pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u32, form: Form) -> Result<(String, PathBuf), String> {
+/// `deferred` file names; `OUT` keeps either when it has it. The artifacts go in as `form` says.
+pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u32, form: Form) -> Result<Packed, String> {
     let dir = out.join(pack_path("x")).parent().expect("the packs' directory").to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let staging = dir.join(format!(".pack-{}.tmp", leap_sys::fs::unique_name()));
@@ -1548,7 +1555,28 @@ pub(crate) fn write_pack(cache: &Path, files: &[PathBuf], out: &Path, threads: u
         None => { let _ = std::fs::remove_file(&deferred_staging); }
     }
     put(&staging, &pack)?;
-    Ok((id, pack))
+    Ok(Packed { id, path: pack, deferred: deferred_id, records })
+}
+
+/// A pack that was written: its ID and path, its deferred pack's ID and the records of the artifacts whose rest that one has.
+pub(crate) struct Packed {
+    pub id: String,
+    pub path: PathBuf,
+    pub deferred: Option<String>,
+    pub records: std::collections::HashMap<Hash, super::partial::Record>,
+}
+
+/// The file of the single artifacts `artifacts`, those of the pack `packed` of the user's cache `cache` in the order it has them, in
+/// `OUT/FORMAT/singles/ID`: what the manifest says of it, and its path.
+pub(crate) fn write_singles(cache: &Path, packed: &Packed, artifacts: &[Hash], out: &Path) -> Result<(super::singles::Singles, PathBuf), String> {
+    let dir = out.join(singles_path("x")).parent().expect("the directory of single artifacts").to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let staging = dir.join(format!(".singles-{}.tmp", leap_sys::fs::unique_name()));
+    let mut singles = super::singles::write(&cache.join("artifacts"), artifacts, &packed.records, packed.deferred.clone(), &staging)?;
+    singles.id = sha256(&staging)?;
+    let path = out.join(singles_path(&singles.id));
+    put(&staging, &path)?;
+    Ok((singles, path))
 }
 
 /// The file `staged` in place at `path` unless a file is there, which stays: whether it went in. A link, so that two
@@ -1841,9 +1869,9 @@ pub(super) mod tests {
         let hashes = MODULES.map(|(name, part, _)| super::super::partial::tests::artifact_of(name, &from.join("artifacts"), b"records", &[part; 5000]));
         for (key, of) in REVISIONS {
             let files = of.map(|i| crate::artifact::path(Path::new("artifacts"), &hashes[i]));
-            let (id, _) = write_pack(&from, &files, &out, 1, Form::Columns).unwrap();
+            let Packed { id, .. } = write_pack(&from, &files, &out, 1, Form::Columns).unwrap();
             let index = of.iter().map(|&i| (crate::artifact::hex(&MODULES[i].2), entry(&hashes[i]))).collect();
-            write_manifest(&key, &Manifest { packs: vec![id], index, derived: None }, &out).unwrap();
+            write_manifest(&key, &Manifest { packs: vec![id], index, ..Default::default() }, &out).unwrap();
         }
         let server = serve(out);
         std::thread::scope(|s| for first in 1..=8u64 {
@@ -1869,14 +1897,14 @@ pub(super) mod tests {
         let (own, other) = ([1u8; 32], [2u8; 32]);
         let key = [7; 32];
         let out = root.join("out");
-        let (id, _) = write_pack(&from, std::slice::from_ref(&artifact), &out, 2, Form::Columns).unwrap();
+        let Packed { id, .. } = write_pack(&from, std::slice::from_ref(&artifact), &out, 2, Form::Columns).unwrap();
         let claiming = {
             let mut entry = entry(&hash);
             (entry["stand_in"], entry["facts"]) = (true.into(), "00".into());
             entry
         };
         let index = [own, other].iter().map(|k| (crate::artifact::hex(k), claiming.clone())).collect();
-        write_manifest(&key, &Manifest { packs: vec![id.clone()], index, derived: None }, &out).unwrap();
+        write_manifest(&key, &Manifest { packs: vec![id.clone()], index, ..Default::default() }, &out).unwrap();
         // A manifest once written stays: another under its key is refused.
         assert!(write_manifest(&key, &Manifest::default(), &out).is_err());
         let server = serve(out.clone());
@@ -1908,7 +1936,7 @@ pub(super) mod tests {
         for (name, value) in [(lettered.to_uppercase(), entry(&hash)), ("k".to_string(), entry(&hash)), ("../../x".to_string(), entry(&hash)), (lettered, serde_json::json!({"artifact": "a"}))] {
             let out = root.join("out-bad");
             let _ = std::fs::remove_dir_all(&out);
-            write_manifest(&[8; 32], &Manifest { packs: vec![id.clone()], index: [(name.clone(), value)].into(), derived: None }, &out).unwrap();
+            write_manifest(&[8; 32], &Manifest { packs: vec![id.clone()], index: [(name.clone(), value)].into(), ..Default::default() }, &out).unwrap();
             std::fs::create_dir_all(out.join(pack_path(&id)).parent().unwrap()).unwrap();
             std::fs::copy(root.join("out").join(pack_path(&id)), out.join(pack_path(&id))).unwrap();
             let into = root.join("into");
@@ -1929,12 +1957,12 @@ pub(super) mod tests {
         let hash = super::super::partial::tests::artifact(&from.join("artifacts"), b"records");
         let artifact = crate::artifact::path(Path::new("artifacts"), &hash);
         let files = [artifact.clone()];
-        let (id, pack) = write_pack(&from, &files, &out, 2, Form::Columns).unwrap();
+        let Packed { id, path: pack, .. } = write_pack(&from, &files, &out, 2, Form::Columns).unwrap();
         assert_eq!(id, sha256(&pack).unwrap());
         for threads in [1, 4] {
-            assert_eq!(write_pack(&from, &files, &root.join(format!("out-{threads}")), threads, Form::Columns).unwrap().0, id, "{threads} threads");
+            assert_eq!(write_pack(&from, &files, &root.join(format!("out-{threads}")), threads, Form::Columns).unwrap().id, id, "{threads} threads");
         }
-        assert_eq!(write_pack(&from, &files, &out, 2, Form::Columns).unwrap().0, id, "packed again");
+        assert_eq!(write_pack(&from, &files, &out, 2, Form::Columns).unwrap().id, id, "packed again");
         // What the entries of a pack are named for, and that its groups are of a size that a reader takes.
         let kinds = |pack: &Path| -> std::collections::BTreeSet<String> {
             let mut tar = tar::Archive::new(zstd::stream::read::Decoder::new(std::fs::File::open(pack).unwrap()).unwrap());
@@ -1962,7 +1990,7 @@ pub(super) mod tests {
         let whole = std::fs::read(from.join(&artifact)).unwrap();
         assert_eq!(std::fs::read(to.join(&artifact)).unwrap(), &whole[..record.cut as usize]);
         // A pack of files, which a baseline is, brings the same.
-        let (_, as_files) = write_pack(&from, &files, &root.join("out-files"), 2, Form::Files).unwrap();
+        let Packed { path: as_files, .. } = write_pack(&from, &files, &root.join("out-files"), 2, Form::Files).unwrap();
         assert_eq!(kinds(&as_files).into_iter().collect::<Vec<_>>(), ["artifacts", "deferred", "partial"]);
         let other = root.join("to-files");
         assert_eq!(unpack(&as_files, &tempdir(&other, "test").unwrap(), &other).unwrap(), 3);
@@ -2110,15 +2138,15 @@ pub(super) mod tests {
         let dir = slim;
         let snapshot_files = derived.snapshot.expect("the snapshot");
         assert!(snapshot_files.iter().all(|f| f.starts_with("snapshots")), "{snapshot_files:?}");
-        let snapshot = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap().0;
+        let snapshot = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap().id;
         let image_name = super::super::cache::KernelImageKeys::dependencies().key(&set.key);
         let snapshot_name = super::super::cache::dependency_set(&set.key);
         let installed = |cache: &Path, name: &str| super::super::cache::snapshot_complete(&cache.join("snapshots").join(name), name);
         // A manifest of key `n` whose image pack holds `files` of `dir`.
         let publish = |n: u8, dir: &Path, files: &[PathBuf]| {
-            let image = write_pack(dir, files, &out, 2, Form::Columns).unwrap().0;
+            let image = write_pack(dir, files, &out, 2, Form::Columns).unwrap().id;
             let refs = DerivedRefs { set: crate::artifact::hex(&set.key), roots: vec!["B".into()], image: Some(image), snapshot: Some(snapshot.clone()) };
-            write_manifest(&[n; 32], &Manifest { packs: vec![], index: Default::default(), derived: Some(refs) }, &out).unwrap();
+            write_manifest(&[n; 32], &Manifest { packs: vec![], index: Default::default(), derived: Some(refs), singles: None }, &out).unwrap();
             [n; 32]
         };
         let key = publish(7, &dir, &files);
@@ -2190,10 +2218,10 @@ pub(super) mod tests {
         // Two artifacts whose deferred parts differ, so that their packs name two deferred packs.
         let hashes = [(b"records one".as_slice(), 4u8), (b"records two", 5)].map(|(r, c)| super::super::partial::tests::artifact_with(&from.join("artifacts"), r, &[c; 5000]));
         let rels = hashes.map(|h| crate::artifact::path(Path::new("artifacts"), &h));
-        let ids: Vec<String> = rels.iter().map(|rel| write_pack(&from, std::slice::from_ref(rel), &out, 2, Form::Columns).unwrap().0).collect();
+        let ids: Vec<String> = rels.iter().map(|rel| write_pack(&from, std::slice::from_ref(rel), &out, 2, Form::Columns).unwrap().id).collect();
         let index = hashes.iter().enumerate().map(|(i, h)| (crate::artifact::hex(&[i as u8 + 1; 32]), entry(h))).collect();
         let key = [7; 32];
-        write_manifest(&key, &Manifest { packs: ids.clone(), index, derived: None }, &out).unwrap();
+        write_manifest(&key, &Manifest { packs: ids.clone(), index, ..Default::default() }, &out).unwrap();
         let server = serve(out.clone());
         let full = root.join("full");
         assert!(matches!(get_from(&server, &key, &full, false, || {}), Ok(Got::Unpacked { modules: 2, .. })));
@@ -2216,13 +2244,13 @@ pub(super) mod tests {
             for d in std::fs::read_dir(out.join(pack_path(&ids[0])).parent().unwrap()).unwrap().flatten() {
                 if d.file_name().to_string_lossy().ends_with(".deferred") { std::fs::copy(d.path(), bad.join(pack_path("x")).with_file_name(d.file_name())).unwrap(); }
             }
-            write_manifest(&key, &Manifest { packs: vec![id], index: Default::default(), derived: None }, &bad).unwrap();
+            write_manifest(&key, &Manifest { packs: vec![id], index: Default::default(), ..Default::default() }, &bad).unwrap();
             assert!(get_from(&serve(bad), &key, &root.join("into"), false, || {}).is_err(), "{name}");
         }
         let twice = root.join("twice");
         std::fs::create_dir_all(twice.join(pack_path("x")).parent().unwrap()).unwrap();
         for d in std::fs::read_dir(out.join(pack_path(&ids[0])).parent().unwrap()).unwrap().flatten() { std::fs::copy(d.path(), twice.join(pack_path("x")).with_file_name(d.file_name())).unwrap(); }
-        write_manifest(&key, &Manifest { packs: vec![ids[0].clone(), ids[0].clone()], index: Default::default(), derived: None }, &twice).unwrap();
+        write_manifest(&key, &Manifest { packs: vec![ids[0].clone(), ids[0].clone()], index: Default::default(), ..Default::default() }, &twice).unwrap();
         let e = get_from(&serve(twice), &key, &root.join("into-twice"), false, || {}).map(|_| ()).unwrap_err();
         assert!(e.contains("in two packs"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
@@ -2308,13 +2336,13 @@ pub(super) mod tests {
         let hash = super::super::partial::tests::artifact(&from.join("artifacts"), b"records");
         let artifact = crate::artifact::path(Path::new("artifacts"), &hash);
         let set = derived_fixture(&from);
-        let (id, _) = write_pack(&from, std::slice::from_ref(&artifact), &out, 2, Form::Columns).unwrap();
+        let Packed { id, .. } = write_pack(&from, std::slice::from_ref(&artifact), &out, 2, Form::Columns).unwrap();
         let snapshot_files = derived_files(&from, &set.key).unwrap().snapshot.unwrap();
-        let (snapshot_id, _) = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap();
+        let Packed { id: snapshot_id, .. } = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap();
         let key = [7; 32];
         let index = [(crate::artifact::hex(&[1; 32]), entry(&hash))].into();
         let refs = DerivedRefs { set: crate::artifact::hex(&set.key), roots: vec!["B".into()], image: None, snapshot: Some(snapshot_id) };
-        write_manifest(&key, &Manifest { packs: vec![id], index, derived: Some(refs.clone()) }, &out).unwrap();
+        write_manifest(&key, &Manifest { packs: vec![id], index, derived: Some(refs.clone()), singles: None }, &out).unwrap();
         let server = serve(out.clone());
         let offline = "http://127.0.0.1:1";
         let cache = root.join("cache");
@@ -2366,14 +2394,14 @@ pub(super) mod tests {
         let hash = super::super::partial::tests::artifact(&from.join("artifacts"), b"records");
         let artifact = crate::artifact::path(Path::new("artifacts"), &hash);
         let set = derived_fixture(&from);
-        let (id, _) = write_pack(&from, std::slice::from_ref(&artifact), &out, 2, Form::Columns).unwrap();
+        let Packed { id, .. } = write_pack(&from, std::slice::from_ref(&artifact), &out, 2, Form::Columns).unwrap();
         let snapshot_files = derived_files(&from, &set.key).unwrap().snapshot.unwrap();
-        let (snapshot_id, _) = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap();
+        let Packed { id: snapshot_id, .. } = write_pack(&from, &snapshot_files, &out, 2, Form::Columns).unwrap();
         let key = [7; 32];
         let index_key = [1; 32];
         let index = [(crate::artifact::hex(&index_key), entry(&hash))].into();
         let refs = DerivedRefs { set: crate::artifact::hex(&set.key), roots: vec!["B".into()], image: None, snapshot: Some(snapshot_id.clone()) };
-        write_manifest(&key, &Manifest { packs: vec![id], index, derived: Some(refs) }, &out).unwrap();
+        write_manifest(&key, &Manifest { packs: vec![id], index, derived: Some(refs), singles: None }, &out).unwrap();
         let gate = PathBuf::from(format!("{}.gate", out.join(pack_path(&snapshot_id)).display()));
         let server = serve(out.clone());
         let cache = root.join("cache");
@@ -2501,8 +2529,8 @@ pub(super) mod tests {
         let entry_key = [1; 32];
         let key = [7; 32];
         let good = root.join("good");
-        let (id, pack) = write_pack(&from, std::slice::from_ref(&artifact), &good, 2, Form::Columns).unwrap();
-        let manifest = Manifest { packs: vec![id.clone()], index: [(crate::artifact::hex(&entry_key), entry(&hash))].into(), derived: None };
+        let Packed { id, path: pack, .. } = write_pack(&from, std::slice::from_ref(&artifact), &good, 2, Form::Columns).unwrap();
+        let manifest = Manifest { packs: vec![id.clone()], index: [(crate::artifact::hex(&entry_key), entry(&hash))].into(), ..Default::default() };
         write_manifest(&key, &manifest, &good).unwrap();
         let bytes = std::fs::read(&pack).unwrap();
         // A server like the good one, with its pack as given or none.
