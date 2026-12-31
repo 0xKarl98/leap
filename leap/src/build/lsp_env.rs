@@ -12,7 +12,7 @@ use super::deps::{DependencySet, SetText};
 use super::driver::{
     self, CommandParser, Cx, Lent, SET_DATA, SET_PARTIAL_AXIOMS, SET_UNEXPOSED_DEFS, Stages, apply_parser_effects,
     deps_snapshot_with_progress, enter_module, install_dependencies, lean_exception, message,
-    prepare_dependencies, submit_declarations, visible_renames,
+    prepare_dependencies, replay_projected_modules, submit_declarations, visible_renames,
 };
 use super::layout::Layout;
 use super::plan;
@@ -153,6 +153,8 @@ struct CommandSnapshot {
     raw_end: usize,
     /// Byte offset where the command's last token ended (`stx.tail_pos()`), or `raw_end` for post-header.
     token_end: usize,
+    /// How the command was parsed; none for the header, which every edit parses again.
+    parsed: Option<crate::parse::module::Parsed>,
     elab: CommandElabSnapshot,
     linters: FrontendLinterCheckpoint,
     kernel: Option<crate::kernel::worker::KernelCommandCheckpoint>,
@@ -327,7 +329,6 @@ fn partition_dependency_set(
         Some(layers) => layer_split(layers, all_index.get(target_module).copied()),
         None => all_index.get(target_module).copied().unwrap_or(set.modules.len()),
     };
-    let prefix_hashes: FxHashMap<&str, Hash> = set.modules[..prefix_len].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
     let suffix = &set.modules[prefix_len..];
 
     // Collect the strict transitive import closure of `direct_imports` and `plugins` that lives in `suffix`.
@@ -353,10 +354,10 @@ fn partition_dependency_set(
         }
     }
 
-    // If every needed module in `suffix` was built over the prefix (`deps::Module::built_over`), the session restores
+    // If every needed module in `suffix` was built over the set (`DependencySet::built_over_itself`), the session restores
     // them over the prefix, which every file of the workspace shares. Otherwise (e.g. multi-batch `.lake/leap/set`),
     // the base is all of the set but `target_module` and the modules that transitively import it.
-    let compatible = suffix.iter().enumerate().all(|(i, m)| !needed[i] || m.built_over(&prefix_hashes));
+    let compatible = set.built_over_itself(&(prefix_len..set.modules.len()).filter(|i| needed[i - prefix_len]).collect::<Vec<_>>());
     let of = if compatible {
         BaseOf::Layer(prefix_len)
     } else {
@@ -687,6 +688,8 @@ pub(crate) struct LspBase {
     work_dir: WorkDir,
     deps_lease: super::cache::Lease,
     kernel_lease: Option<driver::DependencyImage>,
+    /// The modules that the kernel's image has and the base does not.
+    unused_in_image: FxHashSet<String>,
 }
 
 /// What a file's session opens over ([`LspSession::opening`]): its dependency set as one read found it. A build that
@@ -721,7 +724,7 @@ impl LspBase {
     /// Load the base `spec` specifies of the set `set`.
     pub(crate) fn load(spec: BaseSpec, set: SetText, on_progress: &mut dyn FnMut(&str)) -> Result<Self, (usize, String)> {
         let BaseSpec { set_dir, base: of, base_key, mut roots, build_modules, natives, precompiled } = spec;
-        let (base, _) = base_set(DependencySet::load_as(&set_dir, set), &of);
+        let (base, own) = base_set(DependencySet::load_as(&set_dir, set), &of);
         assert_eq!(base.key(), base_key, "{}: another base than the one specified", set_dir.display());
         let work_dir = leap_sys::fs::create_private_dir(&std::env::temp_dir(), &format!("leap-lsp-base-{}", std::process::id()))
             .map_err(|e| (0, format!("create worker dir: {e}")))?;
@@ -898,22 +901,18 @@ impl LspBase {
         }
 
         lsp_phase("open: elab setup");
-        let mut kernel_lease = kernel_worker
-            .is_ok()
-            .then(|| prepare_dependencies(&mut cx, &base, &cache_source))
-            .transpose().map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
-        cx.unloaded = match kernel_worker {
+        let (kernel_lease, unused_in_image) = match kernel_worker {
             Ok(kernel) => {
-                cx.e.m.kernel = Some(kernel);
-                None
+                cx.unloaded = None;
+                install_kernel(&mut cx, kernel, &base, own.iter().map(|m| m.header.module.clone()), &cache_source)?
             }
-            Err(reason) => Some(reason),
+            Err(reason) => {
+                cx.unloaded = Some(reason);
+                Default::default()
+            }
         };
-        if cx.e.m.kernel.is_some() {
-            kernel_lease = install_dependencies(&mut cx, kernel_lease.take().expect("kernel image"));
-        }
         lsp_phase("open: kernel dependencies");
-        Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease })
+        Ok(LspBase { cx, set: base, base_key, work_dir, deps_lease, kernel_lease, unused_in_image })
     }
 }
 
@@ -1062,6 +1061,21 @@ impl Drop for WorkDir {
     }
 }
 
+/// `kernel` with an image of the base `base` as the kernel of `cx`: the image's lease, and the modules that it has and the base does not. None
+/// of these is named as one of `own`, modules that the sessions take over the base and the kernel knows by their names.
+fn install_kernel(cx: &mut Cx, kernel: crate::kernel::worker::BuildKernel, base: &DependencySet, own: impl Iterator<Item = String>, cache_source: &std::path::Path)
+    -> Result<(Option<driver::DependencyImage>, FxHashSet<String>), (usize, String)>
+{
+    let mut layout = base_layout(base);
+    layout.names.extend(own);
+    let (image, replay, unused) = prepare_dependencies(cx, base, &layout, cache_source).map_err(|e| (0, format!("prepare dependency kernel image: {e}")))?;
+    cx.e.m.kernel = Some(kernel);
+    let lease = install_dependencies(cx, image);
+    if cx.e.m.root_kernels.sources.image_slots.is_none() { return Ok((lease, Default::default())); }
+    replay_projected_modules(cx, replay);
+    Ok((lease, unused.into_iter().collect()))
+}
+
 /// The layout of the base layer `base` alone, its modules all dependencies.
 fn base_layout(base: &DependencySet) -> Layout {
     let names: Vec<String> = base.names().map(String::from).collect();
@@ -1160,9 +1174,28 @@ impl LspSession {
         let set_reader_lease = super::deps::acquire_reader_lease(&config.set_dir);
         let extra = super::deps::modules_of(&config.set_dir, modules);
         let learned_dir = base.learned_dir();
-        let dep_sections = base.cx.e.m.root_kernels.sources.image.as_ref().map(|(_, sections)| sections.clone());
-        let LspBase { mut cx, set: base_deps, base_key, work_dir, deps_lease, kernel_lease } = base;
+        let LspBase { mut cx, set: base_deps, base_key, work_dir, deps_lease, kernel_lease, mut unused_in_image } = base;
         std::mem::forget((work_dir, deps_lease, kernel_lease));
+        if cx.e.m.kernel.is_some() && extra.iter().any(|m| unused_in_image.contains(&m.header.module)) {
+            // A module that the workspace has since the template loaded: its kernel section has the name that one of the image's has.
+            // The kernel that the sessions share keeps its image, and this one takes a process of its own.
+            // The base's import graph, which the template let go of ([`Artifacts::trim_for_template`]).
+            let whole = cx.artifacts.extended(&base_deps, &base_layout(&base_deps));
+            std::mem::forget(std::mem::replace(&mut cx.artifacts, whole));
+            let sources = &mut cx.e.m.root_kernels.sources;
+            sources.image_slots = None;
+            sources.registered.clear();
+            sources.imported.clear();
+            cx.e.m.kernel_replayed.clear();
+            let own = extra.iter().map(|m| m.header.module.clone());
+            let kernel = crate::kernel::worker::BuildKernel::start_with_trusted_store(&config.set_dir.join("artifacts"))
+                .map_err(|e| (0, format!("start a kernel for the file: {e}")))?;
+            let (lease, unused) = install_kernel(&mut cx, kernel, &base_deps, own, &crate::elab::lean_meta::cache_dir())?;
+            std::mem::forget(lease);
+            unused_in_image = unused;
+            lsp_phase("open: kernel of its own");
+        }
+        let dep_sections = cx.e.m.root_kernels.sources.image.as_ref().map(|(_, sections)| sections.clone());
         lean_meta::add_build_module(&config.module_name);
         lsp_phase("open: session module headers");
         // Read only `is_module` in parallel, dropping each `Artifact` immediately so we never hold
@@ -1198,12 +1231,14 @@ impl LspSession {
             .map(|idx| (layout.deps + idx, idx))
             .collect();
         let mut target_k = old_target_k;
-        let mut target_kernel_name: Option<String> = None;
+        let live_kernel_name = || format!("__leap_lsp_live__{}", config.module_name);
+        let mut target_kernel_name = unused_in_image.contains(&config.module_name).then(live_kernel_name);
         let mut ws_kernel_sections: Option<Vec<(u32, crate::artifact::Hash)>> = None;
         let mut ws_kernel_dep_len = 0usize;
 
         if !extra.is_empty()
             && cx.e.m.kernel.is_some()
+            && cx.e.m.root_kernels.sources.image_slots.is_none()
             && let Some(dep_sections) = dep_sections.as_deref()
         {
             let cache_source = crate::elab::lean_meta::cache_dir();
@@ -1214,7 +1249,7 @@ impl LspSession {
                 &extra,
             ) {
                 let target_in_image = pre.manifest.modules.iter().any(|m| m.name == config.module_name);
-                let live_kernel_name = target_in_image.then(|| format!("__leap_lsp_live__{}", config.module_name));
+                let live_kernel_name = target_in_image.then(live_kernel_name);
                 let mut aligned_layout = layout.clone();
                 if let Some(ref live_name) = live_kernel_name {
                     aligned_layout.names[old_target_k] = live_name.clone();
@@ -1297,6 +1332,7 @@ impl LspSession {
         lean_meta::plan_imports(&cx.e, std::iter::once(target_k as u32));
 
         if let Some(kernel) = &mut cx.e.m.kernel {
+            let sources = &mut cx.e.m.root_kernels.sources;
             let mods: Vec<(u32, String)> = (layout.deps..layout.names.len())
                 .filter(|&k| selected[k] && !in_ws_image.contains(&(k as u32)))
                 .map(|k| {
@@ -1305,14 +1341,14 @@ impl LspSession {
                     } else {
                         layout.names[k].clone()
                     };
-                    (k as u32, name)
+                    (sources.image_index(k as u32), name)
                 })
                 .collect();
             if !mods.is_empty() {
                 kernel
                     .register_modules(&mods)
                     .map_err(|e| (0, format!("register modules: {e}")))?;
-                cx.e.m.root_kernels.sources.registered.extend(mods);
+                sources.registered.extend(mods);
             }
         }
 
@@ -1466,9 +1502,8 @@ impl LspSession {
         }
         lsp_phase("open: enter target module");
 
-        let mut native_module = cx
-            .artifacts
-            .native(target_k, cx.e.m.modules.as_ref().expect("session modules"));
+        let native = cx.artifacts.native(target_k, cx.e.m.modules.as_ref().expect("session modules"));
+        let mut native_module = cx.e.m.root_kernels.sources.image_module(native);
         if let Some(live_name) = target_kernel_name {
             native_module.name = live_name;
         }
@@ -1508,6 +1543,7 @@ impl LspSession {
         lsp_phase("open: begin module and header");
         let init_params_obj = cx.e.lean_meta_lsp_parse_init_params(&config.init_params_json).ok();
         let lean_file_map = cx.e.lean_meta_lsp_mk_file_map(text).ok();
+        cx.e.message_form = lean_file_map.clone().map(|fm| (fm, config.has_widgets));
         let header = header_info(&mut cx.e, &mut fe, &header.to_syntax(), file_map, lean_file_map.as_ref(),
             config.silent_diagnostic_support, config.has_widgets);
         lsp_phase("open: header snapshot");
@@ -1515,6 +1551,7 @@ impl LspSession {
         let snap0 = CommandSnapshot {
             terminal: false,
             raw_end: header_end,
+            parsed: None,
             token_end: header_end,
             elab: cx.e.save_command_snapshot(),
             linters: lean_meta::save_frontend_linters(&mut cx.e),
@@ -1655,6 +1692,42 @@ impl LspSession {
         Ok((keep, resubmitted))
     }
 
+    /// The commands that an edit whose first change is at `diff_pos` leaves as they are: up to the first number, those whose
+    /// own text, trailing whitespace included, ends before it. Up to the second, also what the parser read behind them does.
+    /// What a parser function in Lean read isn't known: as stock's server, take it to be no more than the next two commands.
+    fn commands_before(&self, diff_pos: usize) -> (usize, usize) {
+        // Nothing goes on after a command that ends the file.
+        let own = self.snapshots[1..].iter().take_while(|s| !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos);
+        let own: Vec<_> = own.enumerate().map(|(i, s)| s.parsed.as_ref().is_some_and(|p| {
+            p.looked_to <= diff_pos && (!p.opaque || self.snapshots.get(i + 3).is_some_and(|after| after.raw_end < diff_pos))
+        })).collect();
+        (own.len(), own.iter().take_while(|&&sure| sure).count())
+    }
+
+    /// The first command after `sure`, up to `keep`, that the edited text has otherwise: a word after a command can go on
+    /// with it (`dsimp o`, completed to `dsimp only`). The session is at `keep`, where a command that changed the parser
+    /// since can't be parsed again, so that it counts as changed.
+    fn first_parsed_anew(&mut self, sure: usize, keep: usize) -> Option<usize> {
+        let mut anew = None;
+        for i in sure + 1..=keep {
+            let (before, end, snap) = (&self.snapshots[i - 1], &self.snapshots[keep], &self.snapshots[i]);
+            let parsed = snap.parsed.expect("a command's parse");
+            let same_parser = before.parser_entries_len == end.parser_entries_len
+                && before.registered_parser_decls_len == end.registered_parser_decls_len && before.fe_saved.same(&end.fe_saved);
+            let mut src = Src::new(&mut self.cx.e, None);
+            let again = if same_parser { self.fe.parses_again(&mut self.cx.ps, &mut src, before.file_mark, snap.file_mark, &parsed) } else { None };
+            let Some(again) = again else {
+                anew = Some(i);
+                break;
+            };
+            self.snapshots[i].parsed = Some(again);
+        }
+        self.fe.file.rewind(self.snapshots[keep].file_mark);
+        self.fe.file.errors.clear();
+        self.fe.file.unsupported.clear();
+        anew
+    }
+
     /// End a pass that a newer edit has cancelled, at the snapshot `keep`: nothing the pass did after it is left.
     fn cancelled(
         &mut self, keep: usize, new_text: &str,
@@ -1703,6 +1776,7 @@ impl LspSession {
         self.snapshots_valid_for_version = false;
         if !is_initial || self.lean_file_map.is_none() {
             self.lean_file_map = self.cx.e.lean_meta_lsp_mk_file_map(new_text).ok();
+            self.cx.e.message_form = self.lean_file_map.clone().map(|fm| (fm, self.has_widgets));
         }
         self.doc_complete = false;
         self.cached_doc = None;
@@ -1762,20 +1836,11 @@ impl LspSession {
                 snap.cached_semantic_tokens = None;
                 0
             } else {
-                // Keep all commands whose trailing whitespace ended strictly before `diff_pos`
-                // (so appending comments/whitespace right at `raw_end` reparses that command's
-                // trailing trivia cleanly instead of seeing raw comment text at `has_leading`).
-                let mut keep = 0usize;
-                for i in 1..self.snapshots.len() {
-                    let s = &self.snapshots[i];
-                    // Nothing goes on after a command that ends the file.
-                    if !s.terminal && s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
-                        keep = i;
-                    } else {
-                        break;
-                    }
-                }
-                match self.rollback_to(keep, new_text, false) {
+                let (keep, sure) = self.commands_before(diff_pos);
+                match self.rollback_to(keep, new_text, false).and_then(|(keep, n)| match self.first_parsed_anew(sure, keep) {
+                    None => Ok((keep, n)),
+                    Some(anew) => self.rollback_to(anew - 1, new_text, false).map(|(keep, more)| (keep, n + more)),
+                }) {
                     Ok((actual_keep, n)) => {
                         kernel_resubmitted = n;
                         actual_keep
@@ -2276,6 +2341,7 @@ impl LspSession {
                 self.fe.next_command(&mut self.cx.ps, &mut src)
             };
             let cmd_raw_end = self.fe.file.pos as usize;
+            let cmd_parsed = self.fe.file.parsed(&stx);
             let cmd_token_end = stx
                 .tail_info()
                 .and_then(crate::parse::stx::Info::end)
@@ -2710,6 +2776,7 @@ impl LspSession {
             let snap = CommandSnapshot {
                 terminal,
                 raw_end: cmd_raw_end,
+                parsed: Some(cmd_parsed),
                 token_end: cmd_token_end,
                 elab: self.cx.e.save_command_snapshot(),
                 linters: lean_meta::save_frontend_linters(&mut self.cx.e),
@@ -2997,15 +3064,8 @@ impl LspSession {
         if diff_pos <= self.header_end {
             return Ok(lean_meta::encode_semantic_tokens_envelope(&[], Some(false)));
         }
-        let mut keep = 0usize;
-        for i in 1..self.snapshots.len() {
-            let s = &self.snapshots[i];
-            if s.kernel_checked && s.raw_end < diff_pos && s.token_end < diff_pos {
-                keep = i;
-            } else {
-                break;
-            }
-        }
+        // Of the later ones, the edited text may have other commands.
+        let (_, keep) = self.commands_before(diff_pos);
         let data = self.collect_semantic_tokens_up_to(pre_edit_file_map, keep + 1, 0, None)?;
         Ok(lean_meta::encode_semantic_tokens_envelope(&data, Some(false)))
     }
@@ -3329,6 +3389,10 @@ fn messages_to_interactive_diags(
     let mut out = Vec::new();
     for m in msgs {
         if m.reported {
+            continue;
+        }
+        if let Some(written) = m.interactive.get() {
+            out.push(written.clone());
             continue;
         }
         let start_byte = file_map.lsp_to_utf8(file_map.lean_pos_to_lsp(m.line, m.column));
@@ -3863,6 +3927,105 @@ mod tests {
         }
         assert!(cancelled > ROUNDS / 2, "only {cancelled} passes were cancelled");
         println!("{MARKER}{}", serde_json::to_string(&wrong).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The editor's text of a message and its form for the info view are made together: writing a goal with its context can
+    /// take longer than the proof.
+    #[test]
+    fn a_message_is_written_once() {
+        const CHILD: &str = "LEAP_TEST_MESSAGE_ONCE_CHILD";
+        const MARKER: &str = "MESSAGE_ONCE=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_message_is_written_once", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "[\"x\",[[3,0,1,\"written\"]]]");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-message-once-{}", std::process::id()));
+        let written = dir.join("written");
+        // The message adds an `x` to the file each time it is written.
+        let text = format!("import Lean\nopen Lean Elab Command\n\nrun_cmd logError (.lazy fun _ => do\n  \
+            discard <| (IO.FS.withFile {written:?} .append (·.putStr \"x\")).toBaseIO\n  return m!\"written\")\n");
+        let mut session = open_session(&dir, &text);
+        let mut diags = Diags::new();
+        let outcome = session.elaborate(
+            &super::FileMap::new(&text), 1, true, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+        );
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        let written = std::fs::read_to_string(&written).unwrap_or_default();
+        println!("{MARKER}{}", serde_json::to_string(&(written, diags)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text typed one character after the other, and deleted again, has the messages of the same text elaborated from the
+    /// start after each of them. What is typed goes on with the command above it, ends it, or begins one of its own, and
+    /// which of these can change with every character (`dsimp o`, `dsimp only`).
+    #[test]
+    fn typed_text_has_the_messages_of_a_fresh_elaboration() {
+        const CHILD: &str = "LEAP_TEST_TYPED_TEXT_CHILD";
+        const MARKER: &str = "TYPED_TEXT_MESSAGES=";
+        type Messages = Vec<(String, Diags)>;
+        let Ok(mode) = std::env::var(CHILD) else {
+            let Some(run_child) = session_child("typed_text_has_the_messages_of_a_fresh_elaboration", CHILD, MARKER) else { return };
+            let [typed, fresh] = std::thread::scope(|scope| {
+                ["typed", "fresh"].map(|mode| scope.spawn(|| serde_json::from_str::<Messages>(&run_child(mode)).unwrap())).map(|t| t.join().unwrap())
+            });
+            assert_eq!(typed.len(), fresh.len());
+            for (typed, fresh) in typed.iter().zip(&fresh) { assert_eq!(typed, fresh, "typed, and elaborated from the start"); }
+            return;
+        };
+        let proof = "theorem below (a b : Nat) (h : (fun x => x + 0) a = b) : a = b ∧ True := by\n  have k := h\n";
+        // A command whose parser, written in Lean, fails when a `!` comes anywhere after it.
+        let reads_ahead = "open Lean Parser Elab Command\n\
+            def quiet : Parser := { fn := fun c s => if (c.extract s.pos c.endPos).contains '!' then s.mkError \"quiet\" else s }\n\
+            @[combinator_formatter quiet] def quiet.formatter : PrettyPrinter.Formatter := pure ()\n\
+            @[combinator_parenthesizer quiet] def quiet.parenthesizer : PrettyPrinter.Parenthesizer := pure ()\n\
+            @[command_parser] def ahead := leading_parser \"#ahead\" >> quiet\n\
+            @[command_elab ahead] def elabAhead : CommandElab := fun _ => logInfo \"quiet\"\n\
+            #ahead\n";
+        // The text above, the typed text and the text below.
+        let documents = [
+            (proof, "  dsimp only at h", "\n  exact ⟨h, trivial⟩\n"),
+            (proof, "  simp only [Nat.add_zero] at h ⊢", "\n  exact ⟨h, trivial⟩\n"),
+            (proof, "  obtain rfl | hn := Nat.eq_zero_or_pos a <;> simp_all", "\n\nexample : 1 = 1 := rfl\n"),
+            (proof, "  refine ⟨?_, trivial⟩; exact h", ""),
+            (proof, "  constructor\n  · exact h\n  · trivial", "\n\ntheorem last : True := trivial\n"),
+            (proof, "  exact ⟨by rw [← h], trivial⟩ -- done", "\n\ndef last := 1\n"),
+            ("structure S where\n  x : Nat\n", "  y : Nat := x\n  deriving Repr", "\n\n#check S.y\n"),
+            ("inductive T where\n  | a\n", "  | b (n : Nat) : T", "\n\n#check T.b\n"),
+            ("def f : Nat → Nat\n  | 0 => 0\n", "  | n + 1 => f n\ntermination_by n => n", "\n\n#eval f 3\n"),
+            ("def g (n : Nat) : Nat := go n\n", "where go (n : Nat) : Nat := n + 1", "\n\n#eval g 3\n"),
+            ("def v := 1\n\n", "@[simp] theorem v_eq : v = 1 := rfl", ""),
+            ("structure P where\n  x : Nat\n\n", "/-- A note. -/ @[simp] ", "theorem v_eq : 1 = 1 := rfl\n"),
+            ("def w := 1\n", "open Nat in\nset_option maxRecDepth 100 in", "\ntheorem w_eq : w = 1 := rfl\n"),
+            ("#check Nat.succ 1", " /- open -/", "\n"),
+            ("axiom a : List Nat", " /- open -/", "\n\n#check a\n"),
+            ("def s := \"a\"", " ++ \"b\" ++ s!\"{1}\"", "\n\n#eval s\n"),
+            (reads_ahead, "def x := 1\n-- !", "\n"),
+            ("notation \"⟪\" a \"⟫\" => a + 1\n", "example : ⟪1⟫ = 2 := rfl", "\n"),
+        ];
+        let dir = std::env::temp_dir().join(format!("leap-typed-text-{}", std::process::id()));
+        // A change in the header takes every command back.
+        let text = |header: usize, (above, typed, below): (&str, &str, &str)| format!("import Lean -- {header}\ntheorem first : 1 + 1 = 2 := by\n  decide\n\n{above}{typed}{below}");
+        let header = |version: usize| if mode == "fresh" { version } else { 0 };
+        let mut session = open_session(&dir, &text(header(1), (documents[0].0, "", documents[0].2)));
+        let mut messages = Messages::new();
+        for document in documents {
+            let ends: Vec<usize> = document.1.char_indices().map(|(i, _)| i).chain([document.1.len()]).collect();
+            for &end in ends.iter().chain(ends.iter().rev()) {
+                let version = messages.len() + 1;
+                let typed = &document.1[..end];
+                let text = text(header(version), (document.0, typed, document.2));
+                let mut diags = Diags::new();
+                let outcome = session.elaborate(
+                    &super::FileMap::new(&text), version as i64, version == 1, &|| false, |ev| collect_diags(ev, &mut diags),
+                    |_, _, _| {}, |_| None, |_, _| {},
+                );
+                assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+                messages.push((typed.to_owned(), diags));
+            }
+        }
+        println!("{MARKER}{}", serde_json::to_string(&messages).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
