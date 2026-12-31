@@ -239,9 +239,9 @@ pub(crate) struct LspSession {
     lean_file_map: Option<lean_rt::obj::Obj>,
     sticky_messages: Vec<String>,
     cached_doc: Option<lean_rt::obj::Obj>,
-    /// The header of `doc_version` when it doesn't parse: requests then see a document of the header's error alone,
-    /// not the last pass's.
-    broken_header: Option<HeaderInfo>,
+    /// The error of `doc_version`'s header when it doesn't parse: requests then see a document of this error alone, not
+    /// the last pass's.
+    broken_header: Option<BrokenHeader>,
     /// Whether elaboration of `doc_version` has completed through EOF and drained pending kernel/lint work.
     doc_complete: bool,
     /// Persistent `Lean.Server.FileWorker.InlayHintState` carried across requests and edits.
@@ -1753,10 +1753,7 @@ impl LspSession {
         // 1. Check header for changes or parse errors.
         match plan::parse_imports(new_text) {
             Err((pos, err_msg)) => {
-                let _ = lean_meta::diagnostic_file(&mut self.cx.e, &self.file_path_str, new_text);
-                let _ = self.cx.e.log_parse_error(pos as u32, None, err_msg.clone());
-                self.broken_header = Some(logged_header_info(&mut self.cx.e, &crate::syntax::Syntax::missing(), new_text.len(),
-                    file_map, self.lean_file_map.as_ref(), self.silent_diagnostic_support, self.has_widgets));
+                self.broken_header = Some(BrokenHeader { at: plan::line_col(new_text, pos), error: err_msg.clone() });
                 let diag = fatal_header_diagnostic(file_map, pos, err_msg);
                 emit(ElaborateEvent::Fatal { diagnostics: vec![diag] });
                 return ElaborateOutcome::Fatal;
@@ -2864,10 +2861,11 @@ impl LspSession {
             return Ok((doc.clone(), init));
         }
         let fm = self.lean_file_map.clone().ok_or_else(|| "fileMap unavailable".to_owned())?;
-        let (header, commands, diags) = match &mut self.broken_header {
-            Some(broken) => {
-                let input = broken.input.as_mut().and_then(|input| input.read(&mut self.cx.e).ok());
-                (input, &mut [][..], broken.interactive.clone())
+        let (header, commands, diags) = match &self.broken_header {
+            Some(BrokenHeader { at, error }) => {
+                let input = self.cx.e.failed_header_input(self.doc_file_map.text().len())?.read(&mut self.cx.e)?;
+                let diag = self.cx.e.lean_meta_lsp_error_to_interactive_diag(fm.borrow(), *at, error, self.has_widgets)?;
+                (Some(input), &mut [][..], vec![diag])
             }
             None => {
                 let diags = self.snapshots.iter().flat_map(|s| s.interactive_diags.iter().cloned()).collect();
@@ -3282,6 +3280,12 @@ fn collect_import_nodes(
     }
 }
 
+/// The error of a header that doesn't parse, at a line and column as Lean counts them.
+struct BrokenHeader {
+    at: (usize, usize),
+    error: String,
+}
+
 struct HeaderInfo {
     input: Option<lean_meta::EditorInput>,
     diagnostics: Vec<LeanDiagnostic>,
@@ -3306,27 +3310,12 @@ fn header_info(
     if let Err(x) = e.lean_meta_header_checks(stx) {
         diagnostics.push(fatal_header_diagnostic(file_map, 0, message(e, x)));
     }
-    let mut header = logged_header_info(e, stx, fe.file.pos as usize, file_map, lean_file_map, silent_diagnostic_support, has_widgets);
-    diagnostics.append(&mut header.diagnostics);
-    HeaderInfo { diagnostics, ..header }
-}
-
-/// The header `stx`, which ends at `end`, with the messages logged for it.
-fn logged_header_info(
-    e: &mut crate::elab::Elab<crate::meta::Meta>,
-    stx: &crate::syntax::Syntax,
-    end: usize,
-    file_map: &FileMap,
-    lean_file_map: Option<&lean_rt::obj::Obj>,
-    silent_diagnostic_support: bool,
-    has_widgets: bool,
-) -> HeaderInfo {
     let (messages, _) = e.take_command_messages();
-    let diagnostics = messages_to_diagnostics(&messages, file_map, silent_diagnostic_support);
+    diagnostics.extend(messages_to_diagnostics(&messages, file_map, silent_diagnostic_support));
     let trees = build_header_info_trees(e, stx);
     let lean_msgs = extract_lean_messages(&messages);
     let input = e.unlinted_info(stx, &trees)
-        .and_then(|info| e.editor_input(info, end, lean_msgs, Vec::new()));
+        .and_then(|info| e.editor_input(info, fe.file.pos as usize, lean_msgs, Vec::new()));
     let interactive = lean_file_map.map(|fm| {
         messages_to_interactive_diags(e, fm.borrow(), &messages, file_map, has_widgets)
     }).unwrap_or_default();
@@ -4155,7 +4144,8 @@ theorem lazy : True := by
             run_child("run");
             return;
         }
-        let good = "/-! Some text about the module. -/\ndef foo : Nat := 3\ntheorem bar : foo = 3 := by\n  rfl\n#check foo\n";
+        let good = "import Lean\n/-! Some text about the module. -/\ndef foo : Nat := 3\ntheorem bar : foo = 3 := by\n  rfl\n\
+            @[server_rpc_method]\ndef myRpc (n : Nat) : Lean.Server.RequestM (Lean.Server.RequestTask Nat) :=\n  return .pure (n + 10)\n";
         let dir = std::env::temp_dir().join(format!("leap-broken-header-{}", std::process::id()));
         let mut sess = open_session(&dir, good);
         let mut version = 0;
@@ -4164,19 +4154,29 @@ theorem lazy : True := by
             sess.elaborate(&super::FileMap::new(text), version, version == 1, &|| false, |_| {}, |_, _, _| {}, |_| None, |_, _| {})
         };
         let uri = sess.uri.clone();
-        let request = |sess: &mut super::LspSession, method: &str, line: u32, character: u32| {
-            let params = serde_json::json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } });
+        let send = |sess: &mut super::LspSession, method: &str, params: serde_json::Value| {
             let out = sess.dispatch_request(&crate::lsp::jsonrpc::RequestId::Int(1), method, &params.to_string()).unwrap();
-            serde_json::from_str::<serde_json::Value>(&out).unwrap()["ok"].clone()
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
         };
-        let typed = ("\n\nimport\n", (3, 0));
-        for versions in [&[typed, typed][..], &[("-- foo\nimport\n", (2, 0))], &[]] {
+        let request = |sess: &mut super::LspSession, method: &str, line: u32, character: u32| {
+            send(sess, method, serde_json::json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }))["ok"].clone()
+        };
+        // What the infoview or a widget calls, on a connection of its own.
+        let call = |sess: &mut super::LspSession, line: u32, method: &str, params: serde_json::Value| {
+            let connected = send(sess, "$/lean/rpc/connect", serde_json::json!({ "uri": uri }));
+            send(sess, "$/lean/rpc/call", serde_json::json!({
+                "textDocument": { "uri": uri }, "position": { "line": line, "character": 0 },
+                "sessionId": connected["ok"]["sessionId"], "method": method, "params": params,
+            }))
+        };
+        let typed = ("\n\nimport\n", 3);
+        for versions in [&[typed, typed][..], &[("-- foo\nimport\n", 2)], &[]] {
             assert!(matches!(pass(&mut sess, good), super::ElaborateOutcome::Done { .. }));
-            assert!(request(&mut sess, "textDocument/hover", 1, 5).to_string().contains("foo : Nat"));
-            assert!(request(&mut sess, "$/lean/plainGoal", 3, 2).to_string().contains("foo = 3"));
+            assert!(request(&mut sess, "textDocument/hover", 2, 5).to_string().contains("foo : Nat"));
+            assert!(request(&mut sess, "$/lean/plainGoal", 4, 2).to_string().contains("foo = 3"));
             assert_ne!(request(&mut sess, "textDocument/documentSymbol", 0, 0), serde_json::json!([]));
-            assert!(sess.broken_header.is_none());
-            for &(broken, error_at) in versions {
+            assert_eq!(call(&mut sess, 8, "myRpc", 7.into())["ok"], 17);
+            for &(broken, last_line) in versions {
                 assert!(matches!(pass(&mut sess, broken), super::ElaborateOutcome::Fatal));
                 for (line, character) in [(0, 2), (1, 5)] {
                     for method in ["textDocument/hover", "$/lean/plainGoal", "$/lean/plainTermGoal"] {
@@ -4186,9 +4186,11 @@ theorem lazy : True := by
                 for method in ["textDocument/documentSymbol", "textDocument/foldingRange"] {
                     assert_eq!(request(&mut sess, method, 0, 0), serde_json::json!([]), "{method}");
                 }
-                let header = sess.broken_header.as_ref().expect("a broken header");
-                assert_eq!(header.interactive.len(), 1);
-                assert_eq!(header.diagnostics.iter().map(|d| (d.range.start.line, d.range.start.character)).collect::<Vec<_>>(), [error_at]);
+                // The module's own procedures are gone with its commands.
+                assert_eq!(call(&mut sess, last_line, "myRpc", 7.into())["error"]["code"], -32601);
+                let shown = call(&mut sess, last_line, "Lean.Widget.getInteractiveDiagnostics", serde_json::json!({}))["ok"].clone();
+                let shown: Vec<_> = shown.as_array().unwrap().iter().map(|d| (d["range"]["start"]["line"].clone(), d["message"]["text"].clone())).collect();
+                assert_eq!(shown, [(last_line.into(), "unexpected end of input; expected identifier".into())]);
             }
         }
         println!("{MARKER}ok");

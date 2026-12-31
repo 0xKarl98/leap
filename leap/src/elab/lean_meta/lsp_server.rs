@@ -102,6 +102,11 @@ pub(crate) fn msg_to_interactive_diag<C: Core>(
     call_io(rt, "LeapServer.msgToInteractiveDiag", vec![held(file_map), held(msg.erase()), Value::Scalar(has_widgets as u64)])
 }
 
+/// The environment of no imports.
+pub(crate) fn empty_environment<C: Core>(rt: &mut Rt<H<C>>) -> Result<Obj, String> {
+    call_io(rt, "Lean.mkEmptyEnvironment", vec![Value::Scalar(0)])
+}
+
 pub(crate) fn mk_snap_input<C: Core>(
     rt: &mut Rt<H<C>>,
     stx: Ref<'_, lean::Syntax>,

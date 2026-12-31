@@ -9290,6 +9290,15 @@ impl<C: Core> Elab<C> {
         Some(EditorInput { env, info, end_pos, messages, report_messages, ready: None })
     }
 
+    /// The input of a header that failed: no syntax, and an environment of no imports.
+    pub(crate) fn failed_header_input(&mut self, end_pos: usize) -> Result<EditorInput, String> {
+        let mut meta = Meta::enter(self).ok_or("meta layer unavailable")?;
+        let env = lsp_server::empty_environment(&mut meta.rt)?;
+        let stx = syntax::to_lean_cached(&mut meta.rt.host, &crate::syntax::Syntax::missing());
+        let info = CommandInfo::new(stx, Vec::new(), Vec::new());
+        Ok(EditorInput { env, info, end_pos, messages: Vec::new(), report_messages: Vec::new(), ready: None })
+    }
+
     pub(crate) fn lean_meta_lsp_mk_file_map(&mut self, src: &str) -> Result<lean_rt::obj::Obj, String> {
         let Some(mut meta) = Meta::enter(self) else {
             return Err("meta layer unavailable".into());
@@ -9329,6 +9338,29 @@ impl<C: Core> Elab<C> {
         if msg.silent {
             m.set_is_silent(true);
         }
+        let m = m.into_obj();
+        lsp_server::msg_to_interactive_diag(rt, file_map, m.borrow(), has_widgets)
+    }
+
+    /// The diagnostic of an error at `line` and `column` (as Lean counts them) of `file_map`'s text, which need not be the
+    /// text that Lean code runs in.
+    pub(crate) fn lean_meta_lsp_error_to_interactive_diag(
+        &mut self,
+        file_map: Ref<'_>,
+        (line, column): (usize, usize),
+        error: &str,
+        has_widgets: bool,
+    ) -> Result<lean_rt::obj::Obj, String> {
+        use lean_rt::view::Nat;
+        let mut meta = Meta::enter(self).ok_or("meta layer unavailable")?;
+        let rt = &mut meta.rt;
+        let opts = options::caller(rt).map_err(|Trap(t)| t)?;
+        let (start, severity) = (Obj::<Nat>::small(0), Obj::<Nat>::small(super::log::Severity::Error as usize));
+        let m = lean_rt::calls::native_text_message(rt, start.borrow(), Obj::none(), severity.borrow(), Obj::string_of(error), opts.borrow(), lean_rt::typed::Erased)
+            .map_err(|Trap(t)| t)?;
+        let mut m = m.into_mut();
+        m.set_pos(Obj::<lean_rt::views::Position>::new(Obj::<Nat>::small(line), Obj::<Nat>::small(column)));
+        m.set_keep_full_range(true);
         let m = m.into_obj();
         lsp_server::msg_to_interactive_diag(rt, file_map, m.borrow(), has_widgets)
     }
