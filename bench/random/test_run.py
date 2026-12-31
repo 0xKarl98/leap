@@ -17,7 +17,7 @@ word = ''
 {wrong}
 if prelude_error: print('error')
 for i, word in enumerate(re.findall(r'^#synth (\\w+)', text, re.M)):
-    print(f'{{sys.argv[-1]}}:{{i}}:0: {{word}}' if not {wrong} else 'WRONG')
+    print(f'{{sys.argv[-1]}}:{{i}}:0: {{word}}' if not ({wrong}) else 'WRONG')
 '''
 
 
@@ -53,6 +53,12 @@ class RunTest(unittest.TestCase):
             self.assertEqual((d['component'], d['seed'], d['leap']), ('instance search', 1, 'WRONG'))
             self.assertRegex(d['declaration'], r'\A(set_option .* in\n)?#synth Hashable .*\Z')
             self.assertEqual(d['stock'], 'FILE:0:0: Hashable')
+
+    def test_what_leap_says_early_is_no_difference_and_its_exit_status_is_one(self) -> None:
+        early = "__import__('os').write(2, b'x (not finished): 1:0: error') and False"
+        self.assertEqual(self.run_with(f"'#synth' in text and {early}")[1], [])
+        found = self.run_with("word == 'Repr' and __import__('atexit').register(__import__('os')._exit, 3) is None")[1]
+        self.assertEqual({d['leap'].splitlines()[-1] for d in found}, {'exit status 3'})
 
     def test_an_accepted_difference_is_none_and_hides_no_other(self) -> None:
         accepted = json.dumps([{'component': 'instance search', 'stock': '.*Hashable', 'leap': 'WRONG', 'reason': 'a test'}])

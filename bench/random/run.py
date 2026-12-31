@@ -6,7 +6,7 @@ same seed, its `COMPONENT` names the part of leap they are about, and its docstr
 seed N. The files are elaborated by leap's release build of this checkout (leap/target/release, with its native library) on its published toolchain set
 (bench/leap-toolchain.sh), and by elan's Lean of the version that leap is built for (leap/lean-meta/lean-toolchain).
 
-What is compared is all that each prints, without what the two may count apart: the numbers of metavariables, and the module's name within private names
+What is compared is all that each prints on stdout and its exit status, without what the two may count apart: the numbers of metavariables, and the module's name within private names
 and macro scopes.
 accepted.json lists the differences that stay, each with its reason: a component, and regular expressions for the lines that stock and leap print in each
 other's place. A difference that matches one is none.
@@ -67,11 +67,13 @@ def sides(work: Path) -> tuple[Side, Side]:
             Side([str(work.resolve() / 'leap'), 'lean'], env | {'HOME': str(work.resolve() / 'home'), 'ELAN_HOME': str(elan), 'LEAP_NO_UPDATE_CHECK': '1'}))
 
 
-def output(side: Side, file: Path) -> str:
-    """What SIDE prints for FILE, in its directory, without the file's name and what the two count apart."""
+def output(side: Side, file: Path, stderr: bool = False) -> str:
+    """What SIDE prints for FILE, in its directory, and its exit status if it isn't 0, without the file's name and what the two count apart. STDERR, where
+    leap tells of errors before a slow file is done, is left out unless asked for."""
     try:
-        run = subprocess.run([*side.command, file.name], cwd=file.parent, env=side.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=TIMEOUT)
-        text = run.stdout + (f'ended by signal {-run.returncode}\n' if run.returncode < 0 else '')
+        run = subprocess.run([*side.command, file.name], cwd=file.parent, env=side.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=TIMEOUT)
+        ended = f'ended by signal {-run.returncode}\n' if run.returncode < 0 else f'exit status {run.returncode}\n' if run.returncode else ''
+        text = (run.stderr if stderr else '') + run.stdout + ended
     except subprocess.TimeoutExpired:
         text = f'not done after {TIMEOUT} s\n'
     text = re.sub(rf'^\S*{re.escape(file.name)}:', 'FILE:', text, flags=re.M)
@@ -158,11 +160,11 @@ def main() -> int:
         for generator in generators:
             file = work / f'{generator}.lean'
             file.write_text(importlib.import_module(generator).declarations(random.Random(0), 0)[0] + '\n')
-            if printed := output(both[0], file):
+            if printed := output(both[0], file, stderr=True):
                 raise NoComparison(f'{generator}: stock prints for the prelude: {printed[:300]}')
         # Whatever leap prints for this is about its installation, not a difference in every file.
         (work / 'starts.lean').write_text('def x := 1\n')
-        if printed := output(both[1], work / 'starts.lean'):
+        if printed := output(both[1], work / 'starts.lean', stderr=True):
             raise NoComparison(f'leap does not start: {printed[:300]}')
         runs = [(generator, i) for generator in generators for i in range(args.files)]
         found = [d for d in pool.map(lambda run: check(*run, args.seed, accepted, args.out, work, both), runs) if d]
