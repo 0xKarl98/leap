@@ -331,9 +331,11 @@ leap build Root > "$work/part.log" 2>&1 || { cat "$work/part.log" >&2; fail "par
 no_cache_failure "$work/part.log"
 settle
 [ "$(images)" = "$n" ] || fail "part: the build made an image beside the downloaded one"
+printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
+! leap env lean Scratch.lean > "$work/part-offline.log" 2>&1 && grep -q "of module Dep does not exist" "$work/part-offline.log" \
+  || { cat "$work/part-offline.log" >&2; fail "part: with the server down, lean did not miss the module that is not here"; }
 serve
 : > "$work/requests"
-printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
 leap env lean Scratch.lean > "$work/part-more.log" 2>&1 || { cat "$work/part-more.log" >&2; fail "part: lean failed on a file with other imports"; }
 grep -q "Dep.thm : Dep.val + 1 = 42" "$work/part-more.log" || { cat "$work/part-more.log" >&2; fail "part: lean printed something else for a file with other imports"; }
 grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && ! grep -q manifests "$work/requests" || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
