@@ -459,6 +459,12 @@ fn guess_lex_tactic_goal_is_cleaned_up() {
     check_project(&[("CompPoly", include_str!("../fixtures/guess_lex_cleanup.lean"))]);
 }
 
+/// `ac_rfl` proves equations alone: a goal that isn't one, `True` too, is refused as Lean's `rfl` refuses it.
+#[test]
+fn ac_rfl_proves_equations_alone() {
+    check_project(&[("CompPoly", include_str!("../fixtures/ac_rfl_goal.lean"))]);
+}
+
 /// Match branch variables retain their link to generalized binders for info-tree linters.
 #[test]
 fn match_generalized_binder_info() {
@@ -980,8 +986,8 @@ fn nested_stuck_matches_stay_within_the_heartbeats() {
     check_project(&[("CompPoly", include_str!("../fixtures/nested_stuck_matches.lean"))]);
 }
 
-/// `ac_rfl` proves equations alone: a goal that isn't one, `True` too, is refused as Lean's `rfl` refuses it.
+/// An error thrown in `open … in` names constants as the place that reports it does.
 #[test]
-fn ac_rfl_proves_equations_alone() {
-    check_project(&[("CompPoly", include_str!("../fixtures/ac_rfl_goal.lean"))]);
+fn errors_after_open_in_name_constants_as_outside_of_it() {
+    check_project(&[("Aeneas", include_str!("../fixtures/names_after_open_in.lean"))]);
 }
