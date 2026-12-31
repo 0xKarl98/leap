@@ -2356,7 +2356,7 @@ impl<'a> Ref<'a> {
     }
     /// Checked constructor layout: `(header, object_fields, scalar_bytes)`.
     #[inline(always)]
-    pub fn ctor_parts(self) -> Option<(&'a Header, &'a [Ref<'a>], &'a [u8])> {
+    pub(crate) fn ctor_parts(self) -> Option<(&'a Header, &'a [Ref<'a>], &'a [u8])> {
         let (h, objs) = self.ctor_header_and_fields()?;
         let scalar_off = layout::HEADER as usize + 8 * objs.len();
         let scalar_len = (h.size() as usize).saturating_sub(scalar_off);

@@ -9,6 +9,7 @@
 //! `ModuleImportInfo.addImport` and `leap/src/modules.rs`'s `effective_imports`.
 #![forbid(unsafe_code)]
 
+use lean_rt::name::Comp::{self, Num, Str};
 use crate::artifact::{DirectImport, Hash, Header};
 use crate::env::{Block, Const, Env, Hints, Kind, Store};
 use crate::expr::{E, Expr, KV, KVal, ProjIndex, VisitedExprs};
@@ -357,16 +358,12 @@ pub(crate) fn empty_exported_entries_hash() -> Hash {
 /// Stock `.olean` emits this extension in exported entries while Leap resolves `Lean.getOriginalConstKind?` natively
 /// from the private constant table. Original kinds of `Exported::Axiom` declarations are hashed directly into
 /// `pub_hash` by [`compute_self_digests`].
-pub(super) const PRIVATE_CONST_KINDS_EXT: &str = "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt";
-
-/// The extensions whose entries hold the elaborator's terms and are known by their types: the compiler's pure phases (`LCNF.Decl .pure`) and
-/// mono types, and what the equations of recursive functions are made of (`EqnInfo`). The digests leave out the numbers of hidden binders in them.
-pub(super) const TERM_EXTS: &[&str] = &["Lean.Compiler.LCNF.baseExt", "Lean.Compiler.LCNF.monoExt", "Lean.Compiler.LCNF.monoTypeExt",
-    "Lean.Elab.Structural.eqnInfoExt", "Lean.Elab.WF.eqnInfoExt"];
+pub(super) const PRIVATE_CONST_KINDS_EXT: &[Comp<'static>] =
+    &[Str("_private"), Str("Lean"), Str("OriginalConstKind"), Num(0), Str("Lean"), Str("privateConstKindsExt")];
 
 /// The hash of what the region of tables `bytes` exports.
 pub(crate) fn exported_entries_hash(bytes: &[u8]) -> Result<Hash, String> {
-    let hash = lean_rt::region::hash_exported_entries(bytes, PRIVATE_CONST_KINDS_EXT, TERM_EXTS).map_err(|e| format!("meta layer: hashing exported entries: {e}"))?;
+    let hash = lean_rt::region::hash_exported_entries(bytes, PRIVATE_CONST_KINDS_EXT).map_err(|e| format!("meta layer: hashing exported entries: {e}"))?;
     Ok(hash.unwrap_or_else(empty_exported_entries_hash))
 }
 
@@ -394,13 +391,14 @@ fn hash_str_slice(h: &mut blake3::Hasher, items: &[String]) {
 }
 
 /// Whether `rec` is invisible to a `module` importer without `import all`.
-/// `DeclRanges` lives in `.olean.server` only, and no importer takes up an `ExtraModUse` (`addImportedFn _ := {}`); records keyed by a
+/// `DeclRanges` lives in `.olean.server` only; `ExtraModUse { exported: false, .. }` is private; records keyed by a
 /// private name that is NOT exported (`private_in_public`) are hidden by `Modules::sees_entry`.
 pub(super) fn record_is_private_only(names: &Names, rec: &Record, exported_names: &FxHashSet<Name>) -> bool {
     let priv_unexported = |n: Name| names.is_private(n) && !exported_names.contains(&n);
     match rec {
         Record::DeclRanges { .. } => true,
-        Record::ExtraModUse { .. } => true,
+        Record::ExtraModUse { exported: false, .. } => true,
+        Record::ExtraModUse { exported: true, .. } => false,
         Record::Tag(_, n)
         | Record::Reducibility { name: n, .. }
         | Record::SimpUnfold { unfold: n, .. }
@@ -1507,10 +1505,9 @@ impl<'a> ConstHasher<'a> {
 }
 
 /// Bucket classification for canonicalizing public records across `StandIn` (per-extension hash-map iteration) and
-/// `Built` (elaboration order): ordered kinds keep exact relative order within their bucket, and within each simp or
-/// `grind` set, whose entries are an extension's of its own, `Reducibility` keeps per-declaration order while sorting
-/// distinct declarations canonically, and map/set-backed kinds are sorted canonically (with set-backed duplicates
-/// collapsed).
+/// `Built` (elaboration order): ordered kinds keep exact relative order within their bucket, `Reducibility` keeps
+/// per-declaration order while sorting distinct declarations canonically, and map/set-backed kinds are sorted
+/// canonically (with set-backed duplicates collapsed).
 enum RecordBucketKind {
     Ordered(usize),
     Reducibility,
@@ -1520,7 +1517,7 @@ enum RecordBucketKind {
 
 const ORDERED_BUCKETS: usize = 22;
 const MAP_BUCKETS: usize = 13;
-const SET_BUCKETS: usize = 2;
+const SET_BUCKETS: usize = 3;
 
 fn classify_record(r: &Record) -> RecordBucketKind {
     match r {
@@ -1561,14 +1558,15 @@ fn classify_record(r: &Record) -> RecordBucketKind {
         Record::DeprecatedArg { .. } => RecordBucketKind::UnorderedMap(11),
         Record::MethodSpecs { .. } => RecordBucketKind::UnorderedMap(12),
         Record::Tag(..) => RecordBucketKind::UnorderedSet(0),
-        Record::IndirectModUse { .. } => RecordBucketKind::UnorderedSet(1),
-        Record::DeclRanges { .. } | Record::ExtraModUse { .. } => unreachable!("filtered as private-only"),
+        Record::ExtraModUse { .. } => RecordBucketKind::UnorderedSet(1),
+        Record::IndirectModUse { .. } => RecordBucketKind::UnorderedSet(2),
+        Record::DeclRanges { .. } => unreachable!("DeclRanges is filtered as private-only"),
     }
 }
 
-/// Whether the order of the records of its kind counts.
+/// Whether the order of the records of its kind counts in the digests.
 pub(super) fn is_ordered(r: &Record) -> bool {
-    !matches!(r, Record::DeclRanges { .. } | Record::ExtraModUse { .. }) && matches!(classify_record(r), RecordBucketKind::Ordered(_))
+    !matches!(r, Record::DeclRanges { .. } | Record::ExtraModUse { exported: false, .. }) && matches!(classify_record(r), RecordBucketKind::Ordered(_))
 }
 
 /// The simp or `grind` set that a record adds to.
@@ -1579,6 +1577,24 @@ pub(super) fn record_set(r: &Record) -> Option<Name> {
         | Record::GrindFunCC { set, .. } => Some(set),
         _ => None,
     }
+}
+
+/// A module's records as its artifact has them, whether Lean or leap built the module: those of a simp or `grind` set together, the sets by
+/// name, each set's in their own order, and a matcher's overlaps ascending. Lean's files have the sets apart, each in an extension of its own,
+/// so that only the order within one is known of both. The digests are of the records in this form, which is what importers load.
+pub(crate) fn stored_records<'a>(names: &Names, records: &'a [Record]) -> std::borrow::Cow<'a, [Record]> {
+    let places: Vec<usize> = (0..records.len()).filter(|&i| record_set(&records[i]).is_some()).collect();
+    let mut by_set = places.clone();
+    let set = |i: usize| record_set(&records[i]).expect("a set's record");
+    by_set.sort_by(|&a, &b| cmp_name(names, set(a), set(b)));
+    let is_unsorted = |r: &Record| matches!(r, Record::Matcher { overlaps, .. } if *overlaps != crate::info::sorted_overlaps(overlaps));
+    if by_set == places && !records.iter().any(is_unsorted) { return records.into(); }
+    let mut stored = records.to_vec();
+    for (&at, &from) in places.iter().zip(&by_set) { stored[at] = records[from].clone(); }
+    for r in &mut stored {
+        if let Record::Matcher { overlaps, .. } = r { *overlaps = crate::info::sorted_overlaps(overlaps); }
+    }
+    stored.into()
 }
 
 fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHashSet<Name>) -> Hash {
@@ -1595,15 +1611,7 @@ fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHas
         match classify_record(r) {
             RecordBucketKind::Ordered(i) => ordered[i].push(r),
             RecordBucketKind::Reducibility => reducibility.push(r),
-            RecordBucketKind::UnorderedMap(i) => maps[i].push(match r {
-                // The order of a matcher's overlaps shows in Lean's table alone, which the exported entries have.
-                Record::Matcher { overlaps, .. } => {
-                    let mut sorted = r.clone();
-                    if let Record::Matcher { overlaps: of, .. } = &mut sorted { *of = crate::info::sorted_overlaps(overlaps); }
-                    single_enc.encode_one(&sorted)
-                }
-                r => single_enc.encode_one(r),
-            }),
+            RecordBucketKind::UnorderedMap(i) => maps[i].push(single_enc.encode_one(r)),
             RecordBucketKind::UnorderedSet(i) => sets[i].push(single_enc.encode_one(r)),
         }
     }
@@ -1611,11 +1619,7 @@ fn hash_public_records(names: &Names, records: &[Record], exported_names: &FxHas
     static H: std::sync::LazyLock<blake3::Hasher> =
         std::sync::LazyLock::new(|| blake3::Hasher::new_derive_key("leap interface public records v1"));
     let mut h = H.clone();
-    for bucket in &mut ordered {
-        bucket.sort_by(|a, b| match (record_set(a), record_set(b)) {
-            (Some(a), Some(b)) => cmp_name(names, a, b),
-            _ => std::cmp::Ordering::Equal,
-        });
+    for bucket in &ordered {
         let bytes = crate::record_bin::encode_refs(names, bucket);
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(&bytes);
@@ -2531,6 +2535,19 @@ mod tests {
     }
 
     #[test]
+    fn stored_records_have_each_set_together_in_its_own_order() {
+        let mut names = Names::new();
+        let [a, b, x, y, z] = ["a_set", "b_set", "x", "y", "z"].map(|n| names.of(n));
+        let unfold = |set, n| Record::SimpUnfold { set, unfold: n, scope: None };
+        let tag = |n| Record::Tag(crate::record::Tag::Protected, n);
+        let mixed = [unfold(b, z), tag(y), unfold(a, y), unfold(b, x), tag(x), unfold(a, z)];
+        let stored = [unfold(a, y), tag(y), unfold(a, z), unfold(b, z), tag(x), unfold(b, x)];
+        assert_eq!(*stored_records(&names, &mixed), stored);
+        assert!(matches!(stored_records(&names, &stored), std::borrow::Cow::Borrowed(_)));
+        assert_ne!(*stored_records(&names, &[unfold(b, x), unfold(b, z)]), *stored_records(&names, &[unfold(b, z), unfold(b, x)]));
+    }
+
+    #[test]
     fn standin_and_built_canonical_digests_match_and_preserve_soundness() {
         use crate::expr::BI;
         use crate::record::Tag;
@@ -2601,15 +2618,12 @@ mod tests {
             inv: false, keys: vec!["k2".into()], priority: 1000, post: true, perm: false, rfl: false, scope: None,
         };
 
-        // A theorem of another simp set, whose entries are another extension's.
-        let mut other_set = simp1.clone();
-        if let Record::SimpThm { set, .. } = &mut other_set { *set = st.names.of("other"); }
-
         let recs_standin = vec![
-            other_set.clone(),
             Record::Tag(Tag::Protected, g_name),
             Record::Tag(Tag::Protected, f_name),
             Record::ExtraModUse { module: dep2, exported: true, meta: false },
+            Record::ExtraModUse { module: dep1, exported: true, meta: false },
+            Record::ExtraModUse { module: dep1, exported: true, meta: false }, // duplicate ExtraModUse in StandIn
             Record::Reducibility { name: g_name, status: "reducible".into(), scope: None },
             Record::Reducibility { name: f_name, status: "semireducible".into(), scope: None },
             simp1.clone(),
@@ -2620,10 +2634,10 @@ mod tests {
             Record::Tag(Tag::Protected, f_name),
             Record::Reducibility { name: f_name, status: "semireducible".into(), scope: None },
             Record::ExtraModUse { module: dep1, exported: true, meta: false },
-            other_set.clone(),
             simp2.clone(),
             Record::Tag(Tag::Protected, g_name),
             Record::Reducibility { name: g_name, status: "reducible".into(), scope: None },
+            Record::ExtraModUse { module: dep2, exported: true, meta: false },
         ];
 
         let env = Env::new(vec![]);
@@ -2636,7 +2650,7 @@ mod tests {
         let pa_a = vec![serde_json::json!(["M", "g"]), serde_json::json!(["M", "f"])];
         let pa_b = vec![serde_json::json!(["M", "f"]), serde_json::json!(["M", "g"])];
 
-        // StandIn vs Built: reversed const order, interleaved/reordered unordered records, other `ExtraModUse`s,
+        // StandIn vs Built: reversed const order, interleaved/reordered unordered records, duplicate ExtraModUse,
         // reordered recursion/partial_axioms, and different hygienic macro-scope counters MUST share pub_hash.
         let cs_standin = [&t_thm, &g_def, &f_standin];
         let cs_built = [&f_built, &g_def, &t_thm];
@@ -2672,7 +2686,6 @@ mod tests {
         // 5) Reordering ordered records (`SimpThm`) must invalidate.
         let mut recs_swapped = recs_built.clone();
         recs_swapped.retain(|r| !matches!(r, Record::SimpThm { .. }));
-        recs_swapped.push(other_set);
         recs_swapped.push(simp2);
         recs_swapped.push(simp1);
         assert_ne!(d_built.pub_hash, digest(&cs_built, &recs_swapped));

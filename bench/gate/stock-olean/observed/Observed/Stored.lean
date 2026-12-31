@@ -1,6 +1,6 @@
 module
 
-public import Interface.Extension
+public import Observed.Extension
 
 /-! An entry that importers read, and no declaration. -/
 

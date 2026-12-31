@@ -6735,7 +6735,7 @@ fn environment_contains_miss<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref
             // whichever branch, keyed on it or made by the realization of another key.
             let e = rt.elab();
             if e.realization_of(n).is_none() { return Ok(0); }
-            return Ok((if env.exporting() { e.is_reserved_in_public(n) } else { e.reserved_name(n).is_some() }) as u64);
+            return Ok(e.is_reserved_in(n, env.exporting()) as u64);
         }
         contains_in_named(rt, env, name, n)
     });

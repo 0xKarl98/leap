@@ -251,7 +251,8 @@ impl Seen {
             let is_as_is = |n: &Name| exported.contains(n) && !axioms.contains(n);
             wf.retain(|n, _| is_as_is(n));
             structural.retain(|n, _| is_as_is(n));
-            records.retain(|r| !super::interface::record_is_private_only(&st.names, r, &exported));
+            // Lean exports none of the modules that a module uses.
+            records.retain(|r| r.module_use().is_none() && !super::interface::record_is_private_only(&st.names, r, &exported));
             if let Some(visibility) = module.get_mut("visibility").and_then(Value::as_object_mut) { visibility.remove("absent"); }
             if let Some(groups) = module.get_mut("recursion").and_then(Value::as_array_mut) {
                 groups.retain(|group| group.get("structural").or(group.get("wf")).and_then(Value::as_array)
@@ -511,36 +512,6 @@ fn first_difference(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, E
     Some(format!("{path}: {} || {}", show(a), show(b)))
 }
 
-/// Whether two entries of one of `interface::TERM_EXTS` differ at most in the macro scopes of hidden binders, which the digests leave out
-/// (`hash_exported_entries`).
-fn same_but_numbers(a: Ref<'static>, b: Ref<'static>) -> bool {
-    use lean_rt::name::Comp;
-    // A hidden name without its macro scopes.
-    let bare = |name: Ref<'static>| -> Option<Vec<Comp<'static>>> {
-        let mut parts = lean_rt::name::name_components(as_name(name)?);
-        let at = parts.iter().rposition(|c| matches!(c, Comp::Str("_@")))?;
-        parts[at..].iter().any(|c| matches!(c, Comp::Str("_hyg"))).then(|| { parts.truncate(at); parts })
-    };
-    let mut left = vec![(a, b)];
-    let mut met = FxHashSet::default();
-    while let Some((a, b)) = left.pop() {
-        if a.same(b) || !met.insert((a.addr(), b.addr())) { continue; }
-        let is_same = if let (Some((_, xs, p)), Some((_, ys, q))) = (a.ctor_parts(), b.ctor_parts()) {
-            let is_term = matches!((a.object_kind(), xs.len()), (lean_rt::obj::ObjKind::Ctor(6 | 7), 3) | (lean_rt::obj::ObjKind::Ctor(8), 4));
-            let is_hidden = is_term && xs.len() == ys.len() && bare(xs[0]).is_some_and(|x| bare(ys[0]) == Some(x));
-            left.extend(xs.iter().copied().zip(ys.iter().copied()).skip(usize::from(is_hidden)));
-            a.object_kind() == b.object_kind() && xs.len() == ys.len() && p == q
-        } else if a.object_kind() == lean_rt::obj::ObjKind::Array && b.object_kind() == lean_rt::obj::ObjKind::Array {
-            left.extend(elements(a).zip(elements(b)));
-            a.array_size() == b.array_size()
-        } else {
-            a.same_plain_data(b, &mut FxHashSet::default())
-        };
-        if !is_same { return false; }
-    }
-    true
-}
-
 /// An entry as text of limited length: names, strings and numbers as they are, other objects as their constructor's number and fields.
 fn entry_text(entry: Ref<'static>) -> String {
     use lean_rt::obj::ObjKind;
@@ -645,10 +616,10 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
     for (old, new) in old.entries.iter().zip(&new.entries).skip(1) {
         for ext in old.iter().chain(new).map(|(ext, _)| ext) {
             // The digests have the kinds of the constants in its place.
-            if ext == super::interface::PRIVATE_CONST_KINDS_EXT { continue; }
+            if *ext == crate::name::module_text(super::interface::PRIVATE_CONST_KINDS_EXT) { continue; }
             let entries = [old, new].map(|tables| table(tables, ext).into_iter().flat_map(elements).collect::<Vec<_>>());
             let [old, new] = &entries;
-            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal) && !(super::interface::TERM_EXTS.contains(&ext.as_str()) && same_but_numbers(*a, *b))).unwrap_or(old.len().min(new.len()));
+            let k = old.iter().zip(new).position(|(a, b)| !a.same_plain_data(*b, &mut equal)).unwrap_or(old.len().min(new.len()));
             if k < old.len().max(new.len()) { tables.insert(ext.clone(), entries.map(|e| e.get(k).map(|e| entry_text(*e)))); }
         }
     }
@@ -667,8 +638,8 @@ fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
 }
 
 /// `artifact-interface`: for each line `OLD NEW` of the input, two artifacts of a module, a line of JSON: whether their public digests are the
-/// same, what importers see otherwise ([`seen_otherwise`]), which regions of tables have other digests, and, though importers don't see it, which
-/// modules (whether exported, whether for code) only one of them says it uses.
+/// same, what importers see otherwise ([`seen_otherwise`]), which regions of tables have other digests (alone, if they have the same big numbers
+/// in other numbers of copies), and which modules (whether exported, whether for code) only one of them says it uses.
 pub(crate) fn interface_command() {
     for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
         let (old, new) = pair.split_once(' ').expect("two artifacts");

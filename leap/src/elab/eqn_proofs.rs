@@ -895,8 +895,11 @@ impl<C: Core> Elab<C> {
     }
 
     /// Whether `n` is reserved in the exported view, by which Lean's exported environment finds it in `allRealizations`.
-    pub(in crate::elab) fn is_reserved_in_public(&mut self, n: Name) -> bool {
-        let saved = self.replace_exporting(true);
+    pub(in crate::elab) fn is_reserved_in_public(&mut self, n: Name) -> bool { self.is_reserved_in(n, true) }
+
+    /// `isReservedName env n` of an environment that is exporting or not, whichever view is in force.
+    pub(in crate::elab) fn is_reserved_in(&mut self, n: Name, exporting: bool) -> bool {
+        let saved = self.replace_exporting(exporting);
         let reserved = self.reserved_name(n);
         self.set_exporting(saved);
         reserved.is_some()

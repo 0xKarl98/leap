@@ -7,8 +7,10 @@
 #   no-olean    then `--no-olean`: every module built by leap, none of the cache's conversions taken
 #   interface   bench/gate/stock-olean/interface: importers see the same of stock's build of each module as of leap's own, so
 #               the first edit of a file that stock built rebuilds no other; `leap-elab artifact-interface` names the rest
-#   interface-entry  then an entry of the project's own extension changes in a hidden name's number alone, which an importer
-#               reads: the importer is rebuilt and refused, over stock's build and over leap's
+#   observed-C-B  the other way round, bench/gate/stock-olean/observed: a change C of something that is no declaration but that an
+#               importer's elaborator reads (`entry`: a hidden name's number in an entry of the project's own extension, whose name has the
+#               text of one that leap leaves out; `mark`: a mark on a definition's value) gives the importer its new value, over stock's
+#               build (B `stock`) and over leap's (`own`; a mark isn't in those)
 #   mix-undefined  a call no import defines, one of a declaration with no compiled code (LEAP_TEST_IR_USE), ones of
 #                  functions stock's build of the import has no compiled code of (LEAP_TEST_STOCK_IR_DROP), and ones
 #                  over a damaged stock .olean of the import: refused
@@ -134,18 +136,26 @@ cp -r "$w/interface" "$w/interface-own"
 build interface "$w/interface" && build interface-own "$w/interface-own" --no-olean || code=1
 LEAP_TOOLCHAIN=$set python3 -B bench/gate/interface.py "$BIN" "$w/interface" "$w/home-interface" "$w/interface-own" "$w/home-interface-own" \
   > "$out/interface.txt" 2>&1; same=$?
-[ $code = 0 ] && [ "$(converted "$w/interface")" = 10 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
-row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 10 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
-# The other way round: an entry of the project's own extension that differs in a hidden name's number alone gives an importer another
-# value, whose check then fails, after a first edit as after a later one.
-refused=0
-for p in interface interface-own; do
-  sed -i 's/^store_key 5$/store_key 6/' "$w/$p/Interface/Stored.lean"
-  HOME_NAME=$p build "$p-entry" "$w/$p" || ! grep -q "Interface/Reads.lean" "$out/$p-entry.log" || refused=$((refused + 1))
-done
-[ $refused = 2 ]
-row interface-entry $(( $? == 0 )) "$refused of 2 builds see the other entry"
+[ $code = 0 ] && [ "$(converted "$w/interface")" = 7 ] && [ "$(converted "$w/interface-own")" = 0 ] && [ $same = 0 ]
+row interface $(( $? == 0 )) "builds $code, $(converted "$w/interface") of 7 converted; $(tail -n 1 "$out/interface.txt" | cut -c1-600)"
 rm -rf "$w/interface" "$w/interface-own" "$w/home-interface" "$w/home-interface-own"
+
+(cp -r bench/gate/stock-olean/observed "$w/observed" && cd "$w/observed" && "$TC/lake" build) > "$out/observed-lake.log" 2>&1; code=$?
+# CHANGE BASE FILE EDIT WAS NOW: the importer's message, which has both values it read, before and after EDIT in Observed/FILE.lean.
+while read -r change base file edit was now; do
+  p=observed-$change-$base; cp -r "$w/observed" "$w/$p"
+  HOME_NAME=$p build "$p-before" "$w/$p" $([ $base = own ] && echo --no-olean) && grep -q "${was/,/, }" "$out/$p-before.log"; before=$?
+  sed -i "${edit//_/ }" "$w/$p/Observed/$file.lean"
+  HOME_NAME=$p build "$p" "$w/$p" $([ $base = own ] && echo --no-olean) && grep -q "${now/,/, }" "$out/$p.log"; after=$?
+  [ $code = 0 ] && [ $before = 0 ] && [ $after = 0 ]
+  row "observed-$change-$base" $(( $? == 0 )) "lake build $code; $was before: $before, $now after: $after"
+  rm -rf "$w/$p" "$w/home-$p"
+done <<'CASES'
+entry stock Stored s/key_5$/key_6/ (1,1) (0,1)
+entry own Stored s/key_5$/key_6/ (1,0) (0,0)
+mark stock Marked s/=_marked$/=_17/ (1,1) (1,0)
+CASES
+rm -rf "$w/observed"
 
 # The mixing rule, over an import leap built: bench/gate/stock-olean/mix's Mix.A built by leap alone, then the rest
 # converted over it with the same cache. Mix.Run is edited, so that leap builds it and runs Mix.Pos's converted code.
