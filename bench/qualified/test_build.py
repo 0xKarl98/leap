@@ -66,9 +66,13 @@ sys.exit({exit})
         self.assertEqual([r['why'] for r in records], [None, 'its memory was not sampled'])
 
     def test_stock_s_builds_have_their_own_peaks(self):
-        left = {'windows': [WINDOW], 'warmWindow': WINDOW, 'peakCgroup': 11, 'warmPeakCgroup': 13}
-        records, _ = self.unit('stock', 'aeneas', 'bench/stock-wall.py', f'import sys\nopen(sys.argv[2], "w").write({json.dumps(json.dumps(left))})\n')
-        self.assertEqual([(r['cache'], r['ok'], r['peakCgroup']) for r in records], [('cold', True, 11), ('warm', True, 13)])
+        def records(cold, warm):
+            left = {'windows': [WINDOW], 'warmWindow': WINDOW, 'peakCgroup': cold, 'warmPeakCgroup': warm}
+            return self.unit('stock', 'aeneas', 'bench/stock-wall.py', f'import sys\nopen(sys.argv[2], "w").write({json.dumps(json.dumps(left))})\n')[0]
+        self.assertEqual([(r['cache'], r['ok'], r['peakCgroup']) for r in records(11, 13)], [('cold', True, 11), ('warm', True, 13)])
+        # A sampler stopped before its first look says 0.
+        self.assertEqual([r['why'] for r in records(0, 13)], ['its memory was not sampled', None])
+        self.assertEqual([r['why'] for r in records(11, 0)], [None, 'its memory was not sampled'])
 
     def test_a_script_that_left_nothing_is_no_measurement(self):
         for arm, name, script in (('leap', 'aeneas', 'bench/validate-part.sh'), ('stock', 'aeneas', 'bench/stock-wall.py'),

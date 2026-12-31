@@ -44,14 +44,13 @@ def build(cold):
         subprocess.run(['rsync', '-a', '--exclude=/.git', '--exclude=/.lake', f'{project}/', f'{tmp}/'], check=True)
         os.mkdir(f'{tmp}/.lake')
         os.symlink(project / '.lake/packages', f'{tmp}/.lake/packages')
-        command = ['taskset', '-c', cpus, str(Path.home() / '.elan/bin/lake'), '--old', '--no-cache', 'build', *modules]
+        command = [str(Path.home() / '.elan/bin/lake'), '--old', '--no-cache', 'build', *modules]
         if prepare:
-            return subprocess.run(command, cwd=tmp, env=env).returncode
+            return subprocess.run(['taskset', '-c', cpus, *command], cwd=tmp, env=env).returncode
         if cold:
             subprocess.run(['bash', '-c', 'sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null'], check=True)
         measured, peak = Path(tmp) / 'window.json', Path(tmp) / 'peak'
-        subprocess.run(['python3', '-B', window.__file__, '--cpus', cpus, str(measured), 'bash', str(Path(__file__).parent / 'sampled.sh'), str(peak), *command],
-                       cwd=tmp, env=env, check=True)
+        subprocess.run(['bash', str(Path(__file__).parent / 'sampled.sh'), str(peak), cpus, str(measured), '--', *command], cwd=tmp, env=env, check=True)
         return json.loads(measured.read_text()), int(peak.read_text().split()[0])
 
 

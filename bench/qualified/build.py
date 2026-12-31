@@ -42,6 +42,8 @@ MATHLIB = {'mathlib-workspace': 'root', 'mathlib-dependency': 'user', 'new-proje
 # The shapes over each tool's published cache.
 CACHED = ('cached', 'more', 'part', 'bare')
 UNITS = [*PROJECTS, *MATHLIB]
+# Why a build is no measurement whose sampler ended before its first look (cgroup-anon-peak.py then says 0), or left nothing.
+UNSAMPLED = 'its memory was not sampled'
 # What measures stock's builds.
 SCRIPTS = ['bench/qualified/build.py', 'bench/stock-wall.py', 'bench/stock-deps.sh', 'bench/window.py',
            'bench/memory-milestone/run.sh', 'bench/sampled.sh', 'bench/cgroup-anon-peak.py']
@@ -105,7 +107,8 @@ def suite_stock(p, out):
     if r.returncode != 0 or not (out / 'stock-wall.json').exists():
         return [{'cache': c, 'ok': False, 'why': f'stock-wall.py exited {r.returncode}'} for c in ('cold', 'warm')]
     w = json.loads((out / 'stock-wall.json').read_text())
-    return [{'cache': c, 'ok': x['exit'] == 0, 'why': None if x['exit'] == 0 else f'the build exited {x["exit"]}', 'window': x, 'peakCgroup': peak}
+    why = lambda x, peak: f'the build exited {x["exit"]}' if x['exit'] != 0 else None if peak > 0 else UNSAMPLED
+    return [{'cache': c, 'ok': why(x, peak) is None, 'why': why(x, peak), 'window': x, 'peakCgroup': peak}
             for c, x, peak in (('cold', w['windows'][0], w['peakCgroup']), ('warm', w['warmWindow'], w['warmPeakCgroup']))]
 
 
@@ -134,7 +137,7 @@ def suite_leap(tree, p, out):
         if not window or window['exit'] != 0:
             why = 'no build' if not window else f'the build exited {window["exit"]}'
         else:
-            why = incomplete(out / f'files/{p}' / status, expected) or (None if peak else 'its memory was not sampled')
+            why = incomplete(out / f'files/{p}' / status, expected) or (None if peak else UNSAMPLED)
         # What a failed cold build left in the page cache is no warm build's start.
         why = why or (cold and f'its cold build: {cold}')
         cold = why

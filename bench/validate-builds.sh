@@ -46,7 +46,7 @@ file_build() {
   local lists=$HOME/.cache/leap/startup-files
   python3 -B "$(dirname "$0")/startup-lists.py" snapshot "$lists" > "$d.lists-before"
   BENCH_CPUS=$cpus LEAP_TOOLCHAIN=$s/deps/leap/$name LEAP_LEAN_PATH="$(cat "$s/verif-elab/$p-env/lean-path.txt"):$image" \
-    python3 -B "$(dirname "$0")/window.py" --cpus "$cpus" --events instructions:u "$d.window.json" taskset -c "$cpus" bash "$(dirname "$0")/sampled.sh" "$d.peak" \
+    bash "$(dirname "$0")/sampled.sh" "$d.peak" "$cpus" --events instructions:u "$d.window.json" -- \
     "$bin" build "${checkout[$p]}" "$deps" "$s/verif-elab/$p-env/modules" "$s/verif-elab/$p-env/meta" "$s/parse/stock/$p/export.jsonl" \
     "$d" "$@" > "$d.log" 2>&1 || echo "build failed: $p" >> "$d.log"
   python3 -B "$(dirname "$0")/startup-lists.py" snapshot "$lists" > "$d.lists-after"
