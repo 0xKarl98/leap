@@ -36,6 +36,14 @@ def bySyncTheorem (n acc : Nat) : Nat := if n = 0 then acc else bySyncTheorem (n
 termination_by n
 decreasing_by all_goals (simp_wf; omega)
 
+def byTheoremThenAgain (n acc : Nat) : Nat := if n = 0 then acc else byTheoremThenAgain (n - 1) (acc + 1)
+termination_by n
+decreasing_by all_goals (simp_wf; omega)
+
+def byTheoremThenFailure (n acc : Nat) : Nat := if n = 0 then acc else byTheoremThenFailure (n - 1) (acc + 1)
+termination_by n
+decreasing_by all_goals (simp_wf; omega)
+
 mutual
 def evenT (n k : Nat) : Bool := if n = 0 then true else oddT (n - 1) k
 termination_by n
@@ -93,6 +101,14 @@ termination_by n
 decreasing_by all_goals (simp_wf; omega)
 
 def bySyncTheorem (n acc : Nat) : Nat := if n = 0 then acc else bySyncTheorem (n - 1) (acc + 1)
+termination_by n
+decreasing_by all_goals (simp_wf; omega)
+
+def byTheoremThenAgain (n acc : Nat) : Nat := if n = 0 then acc else byTheoremThenAgain (n - 1) (acc + 1)
+termination_by n
+decreasing_by all_goals (simp_wf; omega)
+
+def byTheoremThenFailure (n acc : Nat) : Nat := if n = 0 then acc else byTheoremThenFailure (n - 1) (acc + 1)
 termination_by n
 decreasing_by all_goals (simp_wf; omega)
 
@@ -172,3 +188,22 @@ def Local.mutualDefAsks : Nat := by
   have := @Local.evenD.mutual_induct
   have := @Local.oneD.induct_unfolding
   exact 1
+
+theorem Local.theorem_asks_before_again : True := by
+  have := @Local.byTheoremThenAgain.induct
+  trivial
+def Local.defAsksAgain : Nat := by
+  first
+  | have := @Local.byTheoremThenAgain.induct
+    fail
+  | have := @Local.byTheoremThenAgain.induct
+    exact 1
+
+theorem Local.theorem_asks_before_failure : True := by
+  have := @Local.byTheoremThenFailure.induct
+  trivial
+def Local.defAsksInVain : Nat := by
+  first
+  | have := @Local.byTheoremThenFailure.induct
+    fail
+  | exact 1

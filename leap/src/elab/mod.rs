@@ -3706,7 +3706,6 @@ pub(in crate::elab) struct RealizationUndo {
     branch: bool,
     asynchronous: bool,
     added_projection: bool,
-    proof_only: bool,
     export: Option<crate::modules::Exported>,
 }
 
@@ -3827,7 +3826,6 @@ impl<C: Core> Elab<C> {
                 branch: true,
                 asynchronous: self.command.async_realized.contains(&n),
                 added_projection: false,
-                proof_only: false,
                 export: None,
             });
         }

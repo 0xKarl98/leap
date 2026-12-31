@@ -55,3 +55,22 @@ def mutualDefAsks : Nat := by
   have := @evenD.mutual_induct
   have := @oneD.induct_unfolding
   exact 1
+
+theorem theorem_asks_before_again : True := by
+  have := @byTheoremThenAgain.induct
+  trivial
+def defAsksAgain : Nat := by
+  first
+  | have := @byTheoremThenAgain.induct
+    fail
+  | have := @byTheoremThenAgain.induct
+    exact 1
+
+theorem theorem_asks_before_failure : True := by
+  have := @byTheoremThenFailure.induct
+  trivial
+def defAsksInVain : Nat := by
+  first
+  | have := @byTheoremThenFailure.induct
+    fail
+  | exact 1

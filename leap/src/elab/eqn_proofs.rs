@@ -312,7 +312,6 @@ impl<C: Core> Elab<C> {
         self.command.dropped_realized.remove(&n);
         let old = (self.branch_realized.contains(&n), self.command.async_realized.contains(&n));
         let mut export = None;
-        let mut proof_only = false;
         let mut added_projection = false;
         self.branch_realized.insert(n);
         if self.async_proof.is_some() {
@@ -329,8 +328,7 @@ impl<C: Core> Elab<C> {
         } else if !self.in_example && self.projected_realization(n) {
             added_projection = self.command.main_projections.insert(n).is_none();
         } else if !self.in_example && self.command.async_realized.remove(&n).is_some() {
-            proof_only = self.command.branch_only_realized.remove(&n).is_some();
-            if proof_only && let Some(entry) = self.command.branch_only_entries.get(&n) {
+            if let Some(entry) = self.command.branch_only_entries.get(&n) {
                 self.effects.entries.push(entry.clone());
             }
             // Realized again on the main branch: its public view is this realization's (`asyncConstsMap.public`),
@@ -351,7 +349,7 @@ impl<C: Core> Elab<C> {
         }
         if added_projection || old != (self.branch_realized.contains(&n), self.command.async_realized.contains(&n)) {
             self.realized_undo.push(super::RealizationUndo {
-                name: n, branch: old.0, asynchronous: old.1, added_projection, proof_only, export,
+                name: n, branch: old.0, asynchronous: old.1, added_projection, export,
             });
         }
     }
@@ -370,7 +368,6 @@ impl<C: Core> Elab<C> {
             }
             if !undo.asynchronous || self.command.async_realized.insert(n).is_some() { continue; }
             if !undo.branch { self.branch_realized.remove(&n); }
-            if undo.proof_only { self.command.branch_only_realized.insert(n); }
             if let Some(export) = undo.export {
                 self.m.set_const_export(n, export);
             }
@@ -412,7 +409,7 @@ impl<C: Core> Elab<C> {
             // Congruence names under private parents are reserved in the private environment, where
             // map-declaration extensions export their entries even though the public constant is absent.
             if !(congr && self.m.find(for_const).is_some()) {
-                self.command.branch_only_realized.insert(c.name);
+                self.command.unreserved_in_proof.insert(c.name);
             }
         }
         if !self.module_file {
