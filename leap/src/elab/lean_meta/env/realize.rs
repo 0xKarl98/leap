@@ -1583,6 +1583,7 @@ pub(super) fn run_in_command_scope<C: Core>(
     rt.elab().m.restore_realization(elab.m);
     if suspended.is_none()
         && rt.host.exts.realizations.active == 0
+        && rt.host.elab_ref().m.st_ref().ex.local_len() >= (1 << 15)
         && !rt.tasks.has_pending()
         && rt.host.forward_depth == 0
         && rt.host.lean_frames == 0

@@ -208,10 +208,11 @@ impl Tasks {
         }
         if !active { notify_shared_completion(); }
     }
-    /// Whether any cooperative fiber other than the running one is suspended or runnable.
-    pub fn has_suspended_fibers(&self) -> bool {
-        !self.sched.runnable.is_empty()
-            || self.sched.fibers.iter().enumerate().any(|(i, f)| i != self.sched.current && i != 0 && f.is_some())
+    /// Whether every other suspended fiber's host task context satisfies `f`.
+    pub fn all_other_fibers(&self, mut f: impl FnMut(&Option<Box<dyn std::any::Any>>) -> bool) -> bool {
+        self.sched.fibers.iter().enumerate().all(|(i, fb)| {
+            i == self.sched.current || fb.as_ref().is_none_or(|fb| f(&fb.ctx.host.0))
+        })
     }
     /// Whether the scheduler still has queued, dependent, waiting, or suspended cooperative tasks.
     pub fn has_pending(&self) -> bool {
@@ -219,7 +220,8 @@ impl Tasks {
             || !self.dependents.is_empty()
             || !self.event_completions.is_empty()
             || !self.waiters.is_empty()
-            || self.has_suspended_fibers()
+            || !self.sched.runnable.is_empty()
+            || self.sched.fibers.iter().enumerate().any(|(i, f)| i != self.sched.current && i != 0 && f.is_some())
     }
     /// Discard queued tasks and suspended fibers whose elaboration context is ending.
     pub fn end_declaration(&mut self) {

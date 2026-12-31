@@ -3319,7 +3319,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
         && rt.host.elab_ref().info.trees.is_empty()
         && rt.host.elab_ref().info.frames.is_empty()
         && rt.host.elab_ref().tactic_lctx.is_none()
-        && !rt.tasks.has_suspended_fibers()
+        && super::other_fibers_idle(rt)
     {
         rt.host.direct_inst_cache.clear();
         rt.host.live_inst_cache = None;

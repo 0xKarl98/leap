@@ -8091,6 +8091,23 @@ pub(super) fn reset_forwarded_indices<C: Core>(elab: &mut Elab<C>) {
     state::replace_projection_counters(&mut meta.rt, (0, 0));
 }
 
+/// Whether every other suspended cooperative fiber has no active native elaboration call or live `MetavarContext`.
+pub(super) fn other_fibers_idle<C: Core>(rt: &Rt<MetaHost<C>>) -> bool {
+    rt.tasks.all_other_fibers(|host| {
+        let Some(ctx) = host.as_deref().and_then(|a| a.downcast_ref::<TaskContext<C>>()) else {
+            return true;
+        };
+        ctx.calls.forward_depth == 0
+            && ctx.calls.lean_frames == 0
+            && !ctx.calls.command
+            && ctx.calls.realizing.is_empty()
+            && ctx.calls.term_states.roots() == 0
+            && ctx.calls.simp_runs.is_empty()
+            && ctx.calls.info_conv.is_none()
+            && ctx.elaboration.sync.has_no_live_mctxs_readonly()
+    })
+}
+
 impl<C: Core> MetaHost<C> {
     /// Drop host caches that reference declaration-local terms or handles before ending a declaration or rewinding scratch terms.
     pub(super) fn clear_term_caches(&mut self) {
