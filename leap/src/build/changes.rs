@@ -7,7 +7,8 @@
 //! another type or value or be gone, and code may be another: what looks one of them up or runs it asks for its name. An
 //! added declaration that does something when it is imported is refused.
 use crate::artifact::{Artifact, Section};
-use crate::env::{Const, Kind, Store};
+use crate::env::{Const, Kind, LazyExpr, Store};
+use crate::expr::{E, Expr};
 use crate::name::{Name, Names};
 use crate::record::{Record, Tag};
 use lean_rt::obj::Ref;
@@ -432,6 +433,89 @@ pub(crate) fn shown(old: &Build, new: &Build, level: Level) -> Value {
                 "moved": c.moved, "uses": c.uses, "imports": c.imports, "tables": c.tables})
         }
         Err(e) => serde_json::json!({"differs": e}),
+    }
+}
+
+/// Whether two terms are equal but for the numbers of hidden binder names, which the digests leave out too.
+fn equal_but_numbers(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, Expr)>) -> bool {
+    if a == b || known.contains(&(a, b)) { return true; }
+    let hidden = |n: Name| st.names.has_macro_scopes(n).then(|| st.names.erase_macro_scopes(n));
+    let name = |n: Name, m: Name| n == m || hidden(n).is_some_and(|n| hidden(m) == Some(n));
+    let mut eq = |x, y| equal_but_numbers(st, x, y, known);
+    let equal = match (st.get(a), st.get(b)) {
+        (E::App(f, x), E::App(g, y)) => eq(f, g) && eq(x, y),
+        (E::Lam(n, i, t, x), E::Lam(m, j, u, y)) | (E::Pi(n, i, t, x), E::Pi(m, j, u, y)) => name(n, m) && i == j && eq(t, u) && eq(x, y),
+        (E::Let(n, t, v, x, d), E::Let(m, u, w, y, e)) => name(n, m) && d == e && eq(t, u) && eq(v, w) && eq(x, y),
+        (E::Proj(n, i, x), E::Proj(m, j, y)) => n == m && i == j && eq(x, y),
+        (E::MData(k, x), E::MData(l, y)) => k == l && eq(x, y),
+        _ => false,
+    };
+    if equal { known.insert((a, b)); }
+    equal
+}
+
+/// What importers without `import all` see otherwise in the build `new` than in `old`, for finding out why the public digests of two
+/// builds of one source differ ([`super::interface::SelfDigests`]): each constant with the part of it, the kinds of records and the tables.
+/// Orders that the digests leave out are no difference.
+fn seen_otherwise(old: &Build, new: &Build) -> Result<Value, String> {
+    let mut st = Store::empty();
+    let (old, new) = (Seen::of(&mut st, old, Level::Exported)?, Seen::of(&mut st, new, Level::Exported)?);
+    let has: FxHashMap<Name, &Const> = new.consts.iter().map(|c| (c.name, c)).collect();
+    let had: FxHashSet<Name> = old.consts.iter().map(|c| c.name).collect();
+    let mut known = FxHashSet::default();
+    let mut constants: std::collections::BTreeMap<String, &str> = new.consts.iter().filter(|c| !had.contains(&c.name)).map(|c| (st.names.display(c.name).to_string(), "added")).collect();
+    for c in &old.consts {
+        let mut equal = |a, b| equal_but_numbers(&st, a, b, &mut known);
+        let part = match has.get(&c.name) {
+            None => "gone",
+            Some(d) if c.lparams != d.lparams || c.unsafe_ != d.unsafe_ || !equal(c.ty, d.ty) => "statement",
+            Some(d) => match (&c.kind, &d.kind) {
+                (Kind::Thm { value: LazyExpr::Ready(v), .. }, Kind::Thm { value: LazyExpr::Ready(w), .. }) => if equal(*v, *w) { continue } else { "proof" },
+                (Kind::Def { value: v, hints, partial, .. }, Kind::Def { value: w, hints: i, partial: q, .. }) if same(hints, i) && partial == q && equal(*v, *w) => continue,
+                (Kind::Opaque { value: v, .. }, Kind::Opaque { value: w, .. }) if equal(*v, *w) => continue,
+                (Kind::Rec { rules: r, .. }, Kind::Rec { rules: s, .. })
+                    if r.len() == s.len() && r.iter().zip(s).all(|(x, y)| x.ctor == y.ctor && x.nfields == y.nfields && equal(x.rhs, y.rhs)) => continue,
+                (k, l) if same(k, l) => continue,
+                _ => "value",
+            },
+        };
+        constants.insert(st.names.display(c.name).to_string(), part);
+    }
+    let of_kind = |records: &[Record]| {
+        let mut kinds: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for r in records {
+            let text = format!("{r:?}");
+            kinds.entry(text.split([' ', '(']).next().unwrap_or_default().to_owned()).or_default().push(text);
+        }
+        for texts in kinds.values_mut() { texts.sort_unstable(); texts.dedup(); }
+        kinds
+    };
+    let (had, has) = (of_kind(&old.records), of_kind(&new.records));
+    let records: Vec<&String> = had.keys().chain(has.keys()).collect::<BTreeSet<_>>().into_iter().filter(|k| had.get(*k) != has.get(*k)).collect();
+    let mut equal = FxHashSet::default();
+    let mut tables = BTreeSet::new();
+    for (old, new) in old.entries.iter().zip(&new.entries).skip(1) {
+        for ext in old.iter().chain(new).map(|(ext, _)| ext) {
+            // The digests have the kinds of the constants in its place (`interface::PRIVATE_CONST_KINDS_EXT`).
+            if ext.ends_with("Lean.privateConstKindsExt") { continue; }
+            if !table(old, ext).zip(table(new, ext)).is_some_and(|(a, b)| a.same_plain_data(b, &mut equal)) { tables.insert(ext.clone()); }
+        }
+    }
+    Ok(serde_json::json!({"constants": constants, "records": records, "tables": tables}))
+}
+
+/// `artifact-interface`: for each line `OLD NEW` of the input, two artifacts of a module, a line of JSON: whether their public digests are the
+/// same, and what importers see otherwise ([`seen_otherwise`]).
+pub(crate) fn interface_command() {
+    for pair in std::io::stdin().lines().map(|l| l.expect("a line")) {
+        let (old, new) = pair.split_once(' ').expect("two artifacts");
+        let [old, new] = [old, new].map(|path| Build::open(Path::new(path)).expect("an artifact"));
+        let digest = |build: &Build| {
+            let module: super::module_data::ModuleData = crate::json::from_slice_deep(build.artifact.section(Section::Module).expect("module data")).expect("module data");
+            module.self_digests.expect("digests").pub_hash
+        };
+        let differs = seen_otherwise(&old, &new).unwrap_or_else(|e| serde_json::json!({"error": e}));
+        println!("{}", serde_json::json!({"module": new.header.module, "same": digest(&old) == digest(&new), "differs": differs}));
     }
 }
 

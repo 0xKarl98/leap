@@ -172,6 +172,7 @@ fn command() {
             }
         }
         Some("artifact-changes") => build::changes::command(),
+        Some("artifact-interface") => build::changes::interface_command(),
         Some("import-changes") => build::views::command(std::path::Path::new(args.get(2).expect("import-changes TOOLCHAIN"))),
         Some("cache-identity") => std::process::exit(cli::cache_identity_command()),
         Some("compare-artifacts") => {
