@@ -1160,7 +1160,10 @@ fn extract(archive: impl Read, what: &str, staging: &Path, role: Role) -> Result
     let failed = std::sync::atomic::AtomicBool::new(false);
     leap_sys::process::scope(|scope| {
         let failed = &failed;
-        let decoders: Vec<_> = std::iter::repeat_n(received, DECODERS).map(|received| scope.spawn_join(move || -> Result<Vec<PathBuf>, String> {
+        let mut decoders = Vec::new();
+        // It goes before the decoders, which end once it has and are waited for when they go, also in a panic, be it while they start.
+        let sent = sent;
+        for received in std::iter::repeat_n(received, DECODERS) { decoders.push(scope.spawn_join(move || -> Result<Vec<PathBuf>, String> {
             let mut files = Vec::new();
             let mut result = Ok(());
             loop {
@@ -1171,9 +1174,7 @@ fn extract(archive: impl Read, what: &str, staging: &Path, role: Role) -> Result
                 result = ungroup(&group, staging, &mut files).map_err(|e| format!("{what}: {e}"));
                 if result.is_err() { failed.store(true, std::sync::atomic::Ordering::Release); }
             }
-        })).collect();
-        // It goes before the decoders, which end once it has and are waited for when they go, also in a panic.
-        let sent = sent;
+        })); }
         let files = extract_with(archive, what, staging, role, || !failed.load(std::sync::atomic::Ordering::Acquire), |group| sent.send(group).is_ok());
         drop(sent);
         // A decoder's failure ended the stream: it is the cause.
