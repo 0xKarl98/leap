@@ -308,7 +308,7 @@ fn synth_cache_spans_cleaned_locals() {
 /// `simp`'s comparisons see through the local definitions of its `zetaDeltaSet`, not through those it unfolds.
 #[test]
 fn simp_compares_under_its_own_zeta_delta_set() {
-    check_project(&[("CompPoly", include_str!("../fixtures/simp_zeta_delta_set.lean"))]);
+    check_project(&[("AeneasMeta", include_str!("../fixtures/simp_zeta_delta_set.lean"))]);
 }
 
 /// Typeclass search stays within the default heartbeat budget when a local `let` or `have` carries a delayed proof.
