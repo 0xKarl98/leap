@@ -161,11 +161,22 @@ jobs:
           bash release/test-front.sh leap/target/release/leap-elab
       - name: Executable kit and kit-sources check
         if: needs.gate.outputs.kit == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -f release/macos/check-executable-kit.sh ]; then
             bash release/macos/check-executable-kit.sh leap/target/release/leap-elab
           else
             git fetch -q --depth=1 origin main
-            git show FETCH_HEAD:release/macos/check-executable-kit.sh > "$RUNNER_TEMP/check-executable-kit.sh"
-            bash "$RUNNER_TEMP/check-executable-kit.sh" leap/target/release/leap-elab "$PWD"
+            rm -rf "$RUNNER_TEMP/main-kit"
+            mkdir -p "$RUNNER_TEMP/main-kit"
+            git show FETCH_HEAD:release/macos/check-executable-kit.sh > "$RUNNER_TEMP/main-kit/check-executable-kit.sh"
+            kit_args=()
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              # Scheduled/manual checks on older release branches (e.g. lean-4.36 before main merges) use main's
+              # publisher kit_sources.py and tables, matching release/publish.py without masking PR edits.
+              git archive FETCH_HEAD -- release/kit_sources.py release/kit-sources | tar -C "$RUNNER_TEMP/main-kit" -xf -
+              kit_args=(--kit-sources "$RUNNER_TEMP/main-kit/release")
+            fi
+            bash "$RUNNER_TEMP/main-kit/check-executable-kit.sh" "${kit_args[@]}" leap/target/release/leap-elab "$PWD"
           fi

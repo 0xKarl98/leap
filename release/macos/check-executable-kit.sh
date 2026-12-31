@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# release/macos/check-executable-kit.sh LEAP_ELAB [REPO]: builds and tests the macOS arm64 executable kit(s) of
-# REPO (default: this script's checkout) (release/executable-kit.sh, release/kit_sources.py, and
+# release/macos/check-executable-kit.sh [--kit-sources DIR] LEAP_ELAB [REPO]: builds and tests the macOS arm64
+# executable kit(s) of REPO (default: this script's checkout) (release/executable-kit.sh, release/kit_sources.py, and
 # release/test-executable.sh) without building Lean core and LeapMeta from source, by borrowing `toolchain/` from the
 # latest published macOS release of the same Lean version when its artifactFormat, leapmetaKey, and toolchain match
 # REPO. When no published release matches (for example on a format or LeapMeta change), validates release/kit-sources
 # tables statically and prints an explicit notice before skipping the borrowed-toolchain build so the skip is never
-# silent.
+# silent. --kit-sources DIR overrides the directory holding kit_sources.py and kit-sources/ (default: REPO/release).
 set -euo pipefail
 os=$(uname -s)
 arch=$(uname -m)
@@ -21,7 +21,13 @@ notice() {
   fi
 }
 
+kit_sources_dir=
+if [ "${1:-}" = "--kit-sources" ]; then
+  kit_sources_dir=$(real_path "$2")
+  shift 2
+fi
 repo=$(real_path "${2:-$(dirname "$0")/../..}")
+kit_sources_dir=${kit_sources_dir:-$repo/release}
 elab=$(real_path "$1")
 bindir=$(dirname "$elab")
 launch=$bindir/leap-launch
@@ -39,7 +45,7 @@ done < <(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$repo/leap/lean-meta/lean-patch
 [ "${#lean_patches[@]}" -gt 0 ] || { echo "release/macos/check-executable-kit.sh: no patches in leap/lean-meta/lean-patches.tsv" >&2; exit 1; }
 
 # Always validate kit-sources tables for all listed patches, even if a format/LeapMeta change skips the kit build.
-python3 -B - "$repo/release" "${lean_patches[@]}" <<'PY'
+python3 -B - "$kit_sources_dir" "${lean_patches[@]}" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import kit_sources
@@ -184,7 +190,7 @@ for patch in "${lean_patches[@]}"; do
   kits+=("$kit")
   stock=$(cd "$ELAN_HOME/toolchains/leanprover--lean4---v$patch" && pwd -P)
   SOURCE_DATE_EPOCH="$epoch" bash "$repo/release/executable-kit.sh" "$stock" "$dist" "$kit"
-  python3 -B - "$repo/release" "$kit" "$patch" <<'PY'
+  python3 -B - "$kit_sources_dir" "$kit" "$patch" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
