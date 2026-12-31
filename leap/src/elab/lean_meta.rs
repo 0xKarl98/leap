@@ -9223,6 +9223,7 @@ impl<C: Core> Elab<C> {
                     elab.messages = messages;
                     elab.task_logs = task_logs;
                     elab.rendered_early = rendered;
+                    elab.message_form.clone_from(&outer.message_form);
                     elab.decl_kernel = decl_kernel;
                     elab.set_command_output(output);
                     elab.linter_realized = linter_realized;
@@ -9337,10 +9338,7 @@ impl<C: Core> Elab<C> {
         let Some(mut meta) = Meta::enter(self) else {
             return Err("meta layer unavailable".into());
         };
-        if let Some(lm) = &msg.lean {
-            return lsp_server::msg_to_interactive_diag(&mut meta.rt, file_map, lm.message(), has_widgets);
-        }
-        // Materialize a `Lean.Message` for native-only diagnostics (parse errors, kernel refusals, etc.).
+        // Materialize a `Lean.Message`: Lean's own are written with their texts (`messages::render_texts`).
         let rt = &mut meta.rt;
         let opts = options::caller(rt).map_err(|Trap(t)| t)?;
         let (pos, sev) = (Obj::<lean_rt::view::Nat>::small(start_byte), Obj::<lean_rt::view::Nat>::small(msg.severity as usize));
@@ -10176,7 +10174,7 @@ impl<C: Core> Elab<C> {
             } else { severity };
             let text = msg.formatted().expect("without the meta layer every message is native").to_owned();
             let flags = super::log::MessageFlags { keep_full_range, ..Default::default() };
-            self.messages.push(Message { line, column, end: None, name: None, kind: None, caption: None, severity, silent: false, flags, text: text.into(), lean: None, reported: false });
+            self.messages.push(Message { line, column, end: None, name: None, kind: None, caption: None, severity, silent: false, flags, text: text.into(), interactive: Default::default(), lean: None, reported: false });
             return Ok(());
         };
         let rt = &mut meta.rt;

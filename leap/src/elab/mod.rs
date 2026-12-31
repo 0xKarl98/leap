@@ -608,6 +608,9 @@ pub struct Elab<C: Core> {
     task_logs: Vec<TaskLog>,
     /// The task messages of the command that were rendered when its elaboration ended ([`lean_meta::PendingCommandLint`]).
     rendered_early: Vec<std::rc::Rc<log::Message>>,
+    /// The language server's: the document's `Lean.FileMap` and whether the client shows widgets. Its messages are written
+    /// for the info view, once, and their texts made of that, as in stock's server.
+    pub(crate) message_form: Option<(lean_rt::obj::Obj, bool)>,
     /// Whether any native snapshot task in the current command logged an unreported error or `sorry`.
     task_had_err_or_sorry: bool,
     /// Nesting depth of active `in_task_log_of` scopes.
@@ -1140,6 +1143,7 @@ impl<C: Core> Elab<C> {
             defer_task_logs: false,
             task_logs: Vec::new(),
             rendered_early: Vec::new(),
+            message_form: None,
             task_had_err_or_sorry: false,
             task_log_depth: 0,
             core_msg_base: 0,

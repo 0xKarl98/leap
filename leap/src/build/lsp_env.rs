@@ -1509,6 +1509,7 @@ impl LspSession {
         lsp_phase("open: begin module and header");
         let init_params_obj = cx.e.lean_meta_lsp_parse_init_params(&config.init_params_json).ok();
         let lean_file_map = cx.e.lean_meta_lsp_mk_file_map(text).ok();
+        cx.e.message_form = lean_file_map.clone().map(|fm| (fm, config.has_widgets));
         let header = header_info(&mut cx.e, &mut fe, &header.to_syntax(), file_map, lean_file_map.as_ref(),
             config.silent_diagnostic_support, config.has_widgets);
         lsp_phase("open: header snapshot");
@@ -1741,6 +1742,7 @@ impl LspSession {
         self.snapshots_valid_for_version = false;
         if !is_initial || self.lean_file_map.is_none() {
             self.lean_file_map = self.cx.e.lean_meta_lsp_mk_file_map(new_text).ok();
+            self.cx.e.message_form = self.lean_file_map.clone().map(|fm| (fm, self.has_widgets));
         }
         self.doc_complete = false;
         self.cached_doc = None;
@@ -3355,6 +3357,10 @@ fn messages_to_interactive_diags(
         if m.reported {
             continue;
         }
+        if let Some(written) = m.interactive.get() {
+            out.push(written.clone());
+            continue;
+        }
         let start_byte = file_map.lsp_to_utf8(file_map.lean_pos_to_lsp(m.line, m.column));
         let end_byte = m
             .end
@@ -3887,6 +3893,33 @@ mod tests {
         }
         assert!(cancelled > ROUNDS / 2, "only {cancelled} passes were cancelled");
         println!("{MARKER}{}", serde_json::to_string(&wrong).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The editor's text of a message and its form for the info view are made together: writing a goal with its context can
+    /// take longer than the proof.
+    #[test]
+    fn a_message_is_written_once() {
+        const CHILD: &str = "LEAP_TEST_MESSAGE_ONCE_CHILD";
+        const MARKER: &str = "MESSAGE_ONCE=";
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("a_message_is_written_once", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), "[\"x\",[[3,0,1,\"written\"]]]");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-message-once-{}", std::process::id()));
+        let written = dir.join("written");
+        // The message adds an `x` to the file each time it is written.
+        let text = format!("import Lean\nopen Lean Elab Command\n\nrun_cmd logError (.lazy fun _ => do\n  \
+            discard <| (IO.FS.withFile {written:?} .append (·.putStr \"x\")).toBaseIO\n  return m!\"written\")\n");
+        let mut session = open_session(&dir, &text);
+        let mut diags = Diags::new();
+        let outcome = session.elaborate(
+            &super::FileMap::new(&text), 1, true, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+        );
+        assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
+        let written = std::fs::read_to_string(&written).unwrap_or_default();
+        println!("{MARKER}{}", serde_json::to_string(&(written, diags)).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
