@@ -1453,6 +1453,26 @@ pub(super) fn run_in_command_scope<C: Core>(
         let core_state = rt.host.replace_core_state(None);
         let realizing = std::mem::take(&mut rt.host.realizing);
         let adds_native = rt.host.adds_native.take();
+        let scope_frame = rt.host.scope_frame.take();
+        let outer_scopes = std::mem::take(&mut rt.host.outer_scopes);
+        let opened = std::mem::take(&mut rt.host.opened);
+        let open_decls_cache = rt.host.open_decls_cache.take();
+        let section_vars = rt.host.section_vars.take();
+        let forward_depth = std::mem::replace(&mut rt.host.forward_depth, 0);
+        let lean_commands = std::mem::replace(&mut rt.host.lean_commands, 0);
+        let applied_parser_effects = std::mem::take(&mut rt.host.applied_parser_effects);
+        let message_scope = rt.host.message_scope.take();
+        let term_states = std::mem::take(&mut rt.host.term_states);
+        let macro_stacks = std::mem::take(&mut rt.host.macro_stacks);
+        let fresh_marks = std::mem::take(&mut rt.host.fresh_marks);
+        let command_aux = std::mem::replace(&mut rt.host.command_aux, 0);
+        let sync_kernel_refusals = std::mem::take(&mut rt.host.sync_kernel_refusals);
+        let log_at_kernel_refusal = rt.host.log_at_kernel_refusal.take();
+        let info_projection = rt.host.info_projection.take();
+        let info_history = std::mem::take(&mut rt.host.info_history);
+        let info_conv = rt.host.info_conv.take();
+        let expanded_macro_decls = std::mem::take(&mut rt.host.expanded_macro_decls);
+        let source_text = rt.host.source_text.take();
         let pair = Obj::pair(file_name.clone(), file_map);
         let prev_file_ref = match rt.find_str("Leap.fileRef") {
             Some(func) => match rt.call_objs(func, Vec::new()).and_then(|r| {
@@ -1504,6 +1524,26 @@ pub(super) fn run_in_command_scope<C: Core>(
             view: final_view,
             epoch: final_epoch,
         });
+        rt.host.source_text = source_text;
+        rt.host.expanded_macro_decls = expanded_macro_decls;
+        rt.host.info_conv = info_conv;
+        rt.host.info_history = info_history;
+        rt.host.info_projection = info_projection;
+        rt.host.log_at_kernel_refusal = log_at_kernel_refusal;
+        rt.host.sync_kernel_refusals = sync_kernel_refusals;
+        rt.host.command_aux = command_aux;
+        rt.host.fresh_marks = fresh_marks;
+        rt.host.macro_stacks = macro_stacks;
+        rt.host.term_states = term_states;
+        rt.host.message_scope = message_scope;
+        rt.host.applied_parser_effects = applied_parser_effects;
+        rt.host.lean_commands = lean_commands;
+        rt.host.forward_depth = forward_depth;
+        rt.host.section_vars = section_vars;
+        rt.host.open_decls_cache = open_decls_cache;
+        rt.host.opened = opened;
+        rt.host.outer_scopes = outer_scopes;
+        rt.host.scope_frame = scope_frame;
         rt.host.adds_native = adds_native;
         rt.host.realizing = realizing;
         rt.host.replace_core_state(core_state);

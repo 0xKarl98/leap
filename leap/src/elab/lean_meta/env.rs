@@ -2403,12 +2403,9 @@ pub(super) fn cap_env_to_lsp_snapshot<C: Core>(
 /// initialized via `realize::active_environment`).
 fn build_module_environment<C: Core>(rt: &mut Rt<H<C>>, module: Name, with_async_consts: bool) -> R<(State, bool)> {
     if let Some(mut env) = realize::active_environment(rt, module) {
-        let states = rt.host.exts.forwarded_exts.clone().filter(|s| {
-            Env::of(env.ref_handle()).is_ok_and(|e| !e.exts().same(s.ref_handle()))
-        });
-        let header = rt.host.exts.forwarded_header.clone().filter(|h| {
-            Env::of(env.ref_handle()).is_ok_and(|e| !e.kernel().field(7).same(h.ref_handle()))
-        });
+        let checked = Env::of(env.ref_handle())?;
+        let states = rt.host.exts.forwarded_exts.clone().filter(|s| !checked.exts().same(s.ref_handle()));
+        let header = rt.host.exts.forwarded_header.clone().filter(|h| !checked.kernel().field(7).same(h.ref_handle()));
         if states.is_some() || header.is_some() {
             env = State::from(with_env_kernel(&mut rt.host.exts, rt.tasks.owner_id(), env.ref_handle(), |kernel| {
                 let mut kernel = kernel.copy_ctor();
