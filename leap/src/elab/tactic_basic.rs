@@ -3,11 +3,10 @@
 use crate::meta::kabstract::Occurrences;
 use super::Elab;
 use super::goal::FVarSubst;
-use super::tactic::{Goals, PAREN_SCOPES, SEQUENCE_SCOPES, THEN_ALL_SCOPES};
-use super::stx_tmpl::Bind::One;
+use super::tactic::{Goals, SEQUENCE_SCOPES, THEN_ALL_SCOPES};
 use crate::core::Core;
 use crate::expr::{BI, E, Expr};
-use crate::meta::{Ex, MKind, R, Transparency as T, err};
+use crate::meta::{MKind, R, Transparency as T, err};
 use crate::name::Name;
 use crate::syntax::Syntax;
 use crate::meta::msg_data::MsgData;
