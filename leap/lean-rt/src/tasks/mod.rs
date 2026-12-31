@@ -296,6 +296,11 @@ impl Scheduler {
     /// Whether fiber `f`, which is in [`block`], goes on.
     fn goes_on(&self, f: usize) -> bool { !self.fibers[f].as_ref().unwrap().blocked && !self.waits_for_command(f) }
 
+    /// Whether the running fiber `cur`, which is in [`block`], goes on, or another that no command goes before.
+    fn any_goes_on(&self, cur: usize) -> bool {
+        self.goes_on(cur) || self.runnable.iter().any(|&f| f != cur && self.fibers[f].is_some() && !self.waits_for_command(f))
+    }
+
     /// Whether the running fiber `cur` or one that can run lets a command go first.
     fn lets_commands_go_first(&self, cur: usize) -> bool {
         !self.fibers[cur].as_ref().unwrap().blocked || self.runnable.iter().any(|&f| f != cur && self.fibers[f].is_some())
@@ -505,13 +510,12 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
                 if !rt.tasks.sched.fibers[cur].as_ref().unwrap().blocked { rt.tasks.sched.queue(cur, false); }
                 switch_to(rt, next);
             } else if !run_ready(rt)? {
-                if rt.tasks.sched.goes_on(cur) { continue; }
-                if process_shared_completions(rt, true)? { continue; }
+                // Both can wake a fiber without starting one.
+                if process_shared_completions(rt, true)? || rt.tasks.sched.any_goes_on(cur) { continue; }
                 if shared_pending(rt) {
                     let before = COMPLETION_GENERATION.load(Ordering::Acquire);
                     crate::prims::uv::poll_nowait(rt)?;
-                    if rt.tasks.sched.goes_on(cur) { continue; }
-                    if process_shared_completions(rt, true)? { continue; }
+                    if process_shared_completions(rt, true)? || rt.tasks.sched.any_goes_on(cur) { continue; }
                     let (waiting, changed) = &*COMPLETION_WAIT;
                     let guard = waiting.lock().unwrap();
                     if COMPLETION_GENERATION.load(Ordering::Acquire) == before {
@@ -556,7 +560,10 @@ pub fn finish<H: Host>(rt: &mut Rt<H>) -> R<()> {
         if let Some(next) = s.next() {
             switch_to(rt, next);
         } else if !run_ready(rt)? && !crate::prims::uv::run_once(rt)? {
-            let Some(next) = rt.tasks.sched.next_of_any() else { return Ok(()) };
+            // Looking for ready tasks can have woken a fiber.
+            let s = &mut rt.tasks.sched;
+            let next = match s.next() { None => s.next_of_any(), next => next };
+            let Some(next) = next else { return Ok(()) };
             switch_to(rt, next);
         }
     }
@@ -1352,6 +1359,37 @@ mod tests {
             });
             resolve(rt, gate.borrow(), Obj::scalar(7))?;
             sleep(rt, 20)?;
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), Obj::scalar(0))
+        });
+        assert!(rt.tasks.sched.commands.is_empty(), "caller ran with the command still open");
+        task_value(&mut rt, command).unwrap();
+    }
+
+    /// A dropped promise wakes the command, without starting a fiber or an event: it goes on before its caller.
+    #[test]
+    fn dropped_promise_resumes_command_before_caller() {
+        let mut rt = Rt::new(NoHost);
+        let command = pending_task(&mut rt, Obj::scalar(0));
+        let handle = command.clone();
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            let number = rt.tasks.begin_command();
+            let gate = new_promise(rt);
+            let start = gate.borrow().task().to_owned();
+            let promise = new_promise(rt);
+            let dropped = promise.borrow().task().to_owned();
+            let child = pending_task(rt, Obj::scalar(0));
+            let id = std::rc::Rc::new(std::cell::Cell::new(0));
+            let of_child = id.clone();
+            spawn(rt, child, HostState::default(), move |rt| {
+                task_value(rt, start)?;
+                drop(promise);
+                of_child.set(running(rt));
+                block(rt)
+            });
+            resolve(rt, gate.borrow(), Obj::scalar(7))?;
+            task_value(rt, dropped)?;
+            wake(rt, id.get());
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), Obj::scalar(0))
         });
