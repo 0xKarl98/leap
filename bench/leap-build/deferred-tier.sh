@@ -140,8 +140,8 @@ for f in $(cd "$work/served-again" && find . -path '*/packs/*.tar.zst'); do
   [ -e "$work/served/$f" ] || fail "base's pack is not the same packed again"
 done
 
-# consumer NAME [--full]: a fresh home and copy of the workspace, its dependency downloaded partial, or whole with --full; HOME and the
-# working directory its. The previous consumer's home and workspace go, each about 2 GB of what its builds derived.
+# consumer NAME [--full]: a fresh home and copy of the workspace, its dependency downloaded partial, or whole with --full: the packages
+# `brings` alone, of which the workspace imports modules; HOME and the working directory its. The previous consumer's home and workspace go, each about 2 GB of what its builds derived.
 # settle: what a build of the current consumer started apart from itself has ended (`leap cache complete` and `leap cache ready`, their pids in
 # .lake/leap/completion.pid and ready.pid), so that it sends no request while another consumer counts them, and what it makes is there.
 settle() {
@@ -152,7 +152,7 @@ settle() {
     while kill -0 "$pid" 2> /dev/null; do sleep 0.2; done
   done
 }
-consumer=
+consumer= brings='dep base'
 consumer() {
   [ ! -d .lake/leap ] || settle
   cd "$work"
@@ -167,9 +167,8 @@ consumer() {
   cd "$work/$1-ws"
   serve
   leap cache get "${@:2}" > "$work/$1-get.log" 2>&1 || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get failed"; }
-  for p in dep base; do
-    grep -q "^downloaded $p " "$work/$1-get.log" || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get did not download $p"; }
-  done
+  [ "$(sed -n 's/^downloaded \([a-z]*\) (.*/\1/p' "$work/$1-get.log" | sort)" = "$(printf '%s\n' $brings | sort)" ] \
+    || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get did not download $brings"; }
   [ $# = 2 ] || ls "$HOME/.cache/leap/partial/"*.json > /dev/null 2>&1 || fail "$1: leap cache get left no partial artifact"
 }
 # partial: how many of the downloaded artifacts are still partial.
@@ -270,20 +269,22 @@ leap cache get > "$work/image-evicted-get.log" 2>&1 || { cat "$work/image-evicte
 grep -q "^downloaded what a build derived from dep's dependency set" "$work/image-evicted-get.log" \
   || { cat "$work/image-evicted-get.log" >&2; fail "image: a get did not bring the derived files the cache let go"; }
 
-# 1c'. A get leaves ready what the workspace has by then, whatever it had to download: the set of the one module it imports; once it
-# imports none, that of the derived files, which come only now, the packages being there; and its own again.
+# 1c'. A get leaves ready what the workspace has by then, whatever it had to download: the set of the one module it imports, which comes alone;
+# once it imports none, that of the derived files, which come with all of the packages only now; and its own again.
 ends_in() { tail -qn 1 "$HOME"/.cache/leap/sets/*/modules.txt | grep -q "^$1 "; }
 startups() { find "$HOME/.cache/leap/startup" -name olean-entries.bin | wc -l; }
 printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
-consumer changing
+brings=base consumer changing
+[ "$(find "$HOME/.cache/leap/artifacts" -name '*.oleap' | wc -l)" -lt 10 ] || fail "changing: the get brought more of base than the workspace imports"
 cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
 ends_in Base || fail "changing: the get left no set of Base"
 ! ends_in Dep || fail "changing: the get made a set of Dep, which the workspace does not import"
 before=$(startups)
 printf 'def root := 1\n' > Root.lean
 leap cache get > "$work/changing-none-get.log" 2>&1 || { cat "$work/changing-none-get.log" >&2; fail "changing: leap cache get without an import failed"; }
-grep -q "^downloaded what a build derived from dep's dependency set" "$work/changing-none-get.log" && ! grep -q "^downloaded dep \|^downloaded base " "$work/changing-none-get.log" \
-  || { cat "$work/changing-none-get.log" >&2; fail "changing: the get without an import did not bring the derived files alone"; }
+for p in "what a build derived from dep's dependency set" dep base; do
+  grep -q "^downloaded $p" "$work/changing-none-get.log" || { cat "$work/changing-none-get.log" >&2; fail "changing: the get without an import did not bring $p"; }
+done
 ends_in Dep || fail "changing: the get left no set for the derived files it brought"
 [ "$(startups)" -gt "$before" ] || fail "changing: the get made no startup caches for the derived files it brought"
 # With everything downloaded before, a get makes again what the cache has let go of, for the workspace without an import and with its own.
