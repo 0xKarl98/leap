@@ -14,8 +14,8 @@ elab "#univs " id:ident : command => do
   let ns ← getCurrNamespace
   let made := (← getEnv).constants.map₂.toList.filter fun (c, _) => (ns ++ id.getId).isPrefixOf (privateToUserName c)
   for (c, i) in made.toArray.qsort (fun a b => a.1.toString < b.1.toString) do
-    logInfo m!"{privateToUserName c}.{i.levelParams} : {i.type}"
-set_option pp.universes true
+    let type ← liftTermElabM <| withOptions (fun o => pp.universes.set o true) <| addMessageContext m!"{i.type}"
+    logInfo m!"{privateToUserName c}.{i.levelParams} : {type}"
 set_option linter.unusedVariables false
 universe u v'''
 SORTS = ['Type', 'Type u', 'Type v', 'Type _', 'Type _', 'TypeS', 'TypeS', 'SortS', 'Sort _', 'Type w', 'Type (max u v)', 'Type u_1']
@@ -78,7 +78,8 @@ def declarations(r: Random, n: int) -> tuple[str, list[str]]:
             return f'axiom {head(d, vs, own)} : {body(vs)}'
         if k == 12:
             return (f'def {head(d, vs, own)} (n : Nat) : Nat := if h : n = 0 then 0 else {d} {" ".join("(" + x + " := " + x + ")" for x, _ in vs)} (n - 1)\n'
-                    f'termination_by (fun (_ : {sort()}) => n) PUnit\n'
+                    # A sort left open here is refused by both.
+                    f'termination_by (fun (_ : {r.choice([x for x in SORTS if "_" not in x])}) => n) PUnit\n'
                     f'decreasing_by\n  have : ∀ (γ : {sort()}), Nonempty (γ → γ) := fun _ => ⟨id⟩\n  simp_wf; omega')
         return f'variable (ξ{i} : {sort()}) in\ndef {head(d, vs, own)} (x : ξ{i}) (y : ζ{i}) : Prop := x = x ∧ y = y ∧ {body(vs)}'
 
