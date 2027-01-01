@@ -8,6 +8,7 @@ mod shared;
 mod elab;
 mod env;
 mod expr;
+mod expr_table;
 mod branch_terms;
 mod instr;
 mod info;
