@@ -179,10 +179,16 @@ impl Verdict {
 /// constructor application calls for each field (`eta_struct`). Where the fields are made of several fields of another
 /// such structure, and so on, the same few comparisons would be made again at each level, a number exponential in
 /// the levels.
+///
+/// An answer that ran instance searches depends on more, as on how many searches are nested at most: it is an answer of
+/// the running call alone.
 #[derive(Default)]
 pub struct LocalDefEqCache {
-    values: FxHashMap<(DefEqKey, super::Ctx, u32, u32), (u64, Verdict, bool)>,
+    values: LocalAnswers,
+    searched: LocalAnswers,
 }
+
+type LocalAnswers = FxHashMap<(DefEqKey, super::Ctx, u32, u32), (u64, Verdict, bool)>;
 
 impl super::inst::Caches {
     pub(super) fn clear_defeq_per_call(&mut self) {
@@ -192,6 +198,7 @@ impl super::inst::Caches {
 
     /// What an `isDefEq` inside another one forgets.
     fn clear_defeq_nested(&mut self) {
+        crate::shared::clear_map(&mut self.defeq_local.searched);
         let c = &mut self.defeq;
         if c.is_empty() {
             return;
@@ -1886,8 +1893,8 @@ impl Meta {
         let state = self.state_id();
         let local_key = (key, self.lctx, self.depth, self.level_assign_depth);
         if self.can_unfold_custom.is_none()
-            && let Some((cached_state, r, let_mvar)) = self.caches.defeq_local.values.get(&local_key)
-            && *cached_state == state
+            && let Some((_, r, let_mvar)) = [&self.caches.defeq_local.values, &self.caches.defeq_local.searched].into_iter()
+                .find_map(|answers| answers.get(&local_key).filter(|(found_in, ..)| *found_in == state))
         {
             let r = r.clone();
             self.whnf_let_mvar |= *let_mvar;
@@ -1912,9 +1919,12 @@ impl Meta {
             let verdict = Verdict::new(r, deps);
             // Diagnostics and traces have what Lean's calls do. The outermost answer has nobody to ask for it again.
             if self.can_unfold_custom.is_none() && self.state_id() == state
-                && (let_mvar || self.defeq_depth > 0 && !self.opts.diagnostics && !self.trace_enabled(super::trace::Class::IsDefEq))
+                && (let_mvar || self.defeq_depth > 0 && verdict.searches.is_none() && !self.opts.diagnostics
+                    && !self.trace_enabled(super::trace::Class::IsDefEq))
             {
-                self.caches.defeq_local.values.insert(local_key, (state, verdict.clone(), let_mvar));
+                let local = &mut self.caches.defeq_local;
+                let answers = if verdict.searches.is_none() { &mut local.values } else { &mut local.searched };
+                answers.insert(local_key, (state, verdict.clone(), let_mvar));
             }
             if let_mvar {
             } else if closed && verdict.searches.is_none() {
@@ -3354,6 +3364,35 @@ mod tests {
         m.defeq_depth = 0;
         assert!(m.is_def_eq(nat, nat).unwrap());
         assert!(m.caches.defeq_local.values.is_empty());
+    }
+
+    #[test]
+    fn answers_that_searched_instances_are_the_running_calls_alone() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let one = m.st.lv.one();
+        let sort = m.st.sort(one);
+        let class = m.n("Class");
+        m.env.push(Const { name: class, lparams: Vec::new(), ty: sort, kind: Kind::Axiom, unsafe_: false });
+        m.info.classes.insert(class, crate::info::ClassInfo::default());
+        let class = m.st.cnst(class, &[]);
+        let f = m.n("f");
+        let ty = m.st.pi(Name::ANON, BI::Inst, class, class);
+        m.env.push(Const { name: f, lparams: Vec::new(), ty, kind: Kind::Axiom, unsafe_: false });
+        let f = m.st.cnst(f, &[]);
+        let local = m.push_local(Name::ANON, class, None, BI::Inst, false);
+        let instance = m.new_mvar(class, MKind::Natural);
+        let E::MVar(id) = m.st.get(instance) else { unreachable!() };
+        (m.depth, m.level_assign_depth, m.defeq_depth) = (1, 1, 1);
+        let (lhs, rhs) = (m.st.app(f, instance), m.st.app(f, local));
+
+        // Within as many nested searches as there may be, the instance isn't looked for. With one fewer it is found.
+        m.synth.pending_depth = m.opts.max_synth_pending_depth + 1;
+        let state = m.state_id();
+        assert!(!m.is_def_eq(lhs, rhs).unwrap());
+        assert!(!m.is_assigned(id) && m.state_id() == state);
+        m.synth.pending_depth = m.opts.max_synth_pending_depth;
+        assert!(m.is_def_eq(lhs, rhs).unwrap());
+        assert!(m.is_assigned(id));
     }
 
     #[test]
