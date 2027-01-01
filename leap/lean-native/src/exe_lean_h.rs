@@ -962,29 +962,21 @@ fn emit_nat_inline(f: &mut ExeFun<'_, '_>, c_sym: &str, vs: &[String]) -> Option
             //   - `t1 + even = 2*(n1 + n2) + 1`, which overflows `u64` iff `n1 + n2 > MAX_SMALL_NAT`
             //   - when it fits, the sum is already `box(n1 + n2)` with no shifts or retagging
             //   - on overflow, `(t1 >> 1) + (t2 >> 1) = n1 + n2 < 2^64` passes straight to `lean_big_usize_to_nat`
-            // Clear the tag on a constant operand when `vs[0]` is constant (`1 + x` folds to `adds x, #2`).
             let (fast, fit, ov_lbl, slow_a, slow_b, done) =
                 (f.l(), f.l(), f.l(), f.l(), f.l(), f.l());
             br_both_scalars_split(f, &vs[0], &vs[1], &fast, &slow_a, &slow_b);
             f.begin(&fast);
             let t1 = f.coerce(&vs[0], true, false);
             let t2 = f.coerce(&vs[1], true, false);
-            let (lhs, rhs) = if vs[0].starts_with("inttoptr") {
-                let even = f.t();
-                f.line(&format!("{even} = xor i64 {t1}, 1"));
-                (t2.clone(), even)
-            } else {
-                let even = f.t();
-                f.line(&format!("{even} = xor i64 {t2}, 1"));
-                (t1.clone(), even)
-            };
+            let even = f.t();
+            f.line(&format!("{even} = xor i64 {t2}, 1"));
             f.declare_c(
                 "llvm.uadd.with.overflow.i64",
                 "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64) nounwind",
             );
             let w = f.t();
             f.line(&format!(
-                "{w} = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 {lhs}, i64 {rhs})"
+                "{w} = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 {t1}, i64 {even})"
             ));
             let sum = f.t();
             f.line(&format!("{sum} = extractvalue {{ i64, i1 }} {w}, 0"));
