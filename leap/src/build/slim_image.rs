@@ -525,9 +525,8 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
         put(outside.get(from_outside..).and_then(|rest| rest.get(..gap)).ok_or("a truncated slim image")?)?;
         from_outside += gap;
         put(prefix(e)?)?;
-        let parts = |k: usize| -> Result<Parts<'_>, String> { Ok([prefix(&entries[k])?, &kept[k]]) };
         if form == TABLE && tables.is_none() {
-            tables = Some(name_tables(parts(NAMES_SECTION)?, parts(BYTES_SECTION)?).ok_or("names of no image")?);
+            tables = Some(name_tables([prefix(&entries[NAMES_SECTION])?, &kept[NAMES_SECTION]], [prefix(&entries[BYTES_SECTION])?, &kept[BYTES_SECTION]]).ok_or("names of no image")?);
             for done in [NAMES_SECTION, BYTES_SECTION] { kept[done] = Vec::new(); }
         }
         if form == INDEX {
@@ -537,6 +536,7 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
             // Each after the one before, and the pairs those of the terms in none: known before any of them is made.
             let in_order = words.is_sorted_by(|a, b| a < b) && words.last().is_none_or(|&end| end as usize <= terms);
             if !in_order || size != 8 * (terms - without.iter().map(|range| range.len()).sum::<usize>()) { return Err("an index of other terms than it says".into()); }
+            let parts = |k: usize| -> Result<Parts<'_>, String> { Ok([prefix(&entries[k])?, &kept[k]]) };
             let of = Indexed {
                 terms: parts(TERMS_SECTION)?, extra: parts(EXTRA_SECTION)?, levels: parts(LEVELS_SECTION)?, nats: parts(NATS_SECTION)?,
                 strs: parts(STRS_SECTION)?, bytes: parts(BYTES_SECTION)?, names: entries[NAMES_SECTION][1] / NAME,
@@ -717,10 +717,11 @@ mod tests {
         let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let mut bytes = b"text".to_vec();
         bytes.extend([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0]);
+        bytes.extend(b"shownas");
         let of = |bytes: &[u8]| {
             // A string, a number with a zero within and one above its highest digit, and a constant with two levels; the string and the number as names.
             let (terms, levels, nats, strs) = (words(&[0, 0, 0, 10, 0, 0, 0, 9, 1, 1, 0, 3]), words(&[2, 5, 6]), words(&[4, 0, 11]), words(&[0, 0, 4]));
-            let names = words(&[1, 0, 0, 0, 4, 0, 0, 4, 2, 0, 4, 0, 11, 0, 0, 4]);
+            let names = words(&[1, 0, 0, 0, 4, 15, 0, 5, 2, 0, 4, 0, 11, 20, 0, 2]);
             let indexed = super::Indexed { terms: [&terms, &[]], extra: [&[], &[]], levels: [&levels, &[]], nats: [&nats, &[]], strs: [&strs, &[]], bytes: [bytes, &[]], names: 2 };
             let index = indexed.index(&[]).unwrap();
             let tables = super::name_tables([&names, &[]], [bytes, &[]]).unwrap().map(|t| super::le_bytes(&t));
