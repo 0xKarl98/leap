@@ -1181,7 +1181,18 @@ impl Programs {
         if let Err(e) = write_rsp(&rsp_path, &rsp_args) {
             return Err(format!("writing {}: {e}", rsp_path.display()));
         }
-        let prog_tmp = dir.join(format!("program.tmp.{}", leap_sys::fs::unique_name()));
+        // Stage into a unique subdirectory using the final executable basename so macOS arm64's
+        // linker ad-hoc codesign embeds a deterministic CodeDirectory identifier rather than a
+        // per-invocation temp filename.
+        let stage_dir = super::TempPath::new(dir.join(format!("link.tmp.{}", leap_sys::fs::unique_name())));
+        if let Err(e) = std::fs::create_dir_all(stage_dir.path()) {
+            return Err(format!("creating {}: {e}", stage_dir.path().display()));
+        }
+        let exe_name = file
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| std::ffi::OsStr::new("program"));
+        let prog_tmp = stage_dir.path().join(exe_name);
         let link_out = Command::new(cc)
             .current_dir(ws_dir)
             .arg("-o")
@@ -1195,14 +1206,13 @@ impl Programs {
             String::from_utf8_lossy(&link_out.stderr)
         );
         if !link_out.status.success() {
-            let _ = std::fs::remove_file(&prog_tmp);
             return Err(format!("building {}: {}", file.display(), link_diag.trim()));
         }
         let warning = (!link_diag.trim().is_empty()).then(|| link_diag.trim().to_owned());
         if let Err(e) = std::fs::rename(&prog_tmp, program) {
-            let _ = std::fs::remove_file(&prog_tmp);
             return Err(format!("writing {}: {e}", program.display()));
         }
+        drop(stage_dir);
 
         self.verify_sources_unchanged_result(needed)?;
 
