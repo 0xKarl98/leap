@@ -20,6 +20,8 @@
 # - compiling a definition against a dependency's, which reads its cold entries, with the server down;
 # - in the language server, the proof with the server down beside a file that needs no deferred part, a hover, which completes
 #   the artifact of its constant's module alone, and a partial set without its kernel image;
+# - a workspace with a file of a name that a package's module looks for, and one in which a file of a package was changed: what fits is taken, the rest
+#   is said once more by each get and not downloaded again;
 # - a build that succeeds online, whose background completion (`leap cache complete`) completes the artifacts after it.
 # - a baseline (`leap cache get --baseline=ID`): the dependencies as a published producer built them, the workspace's
 #   dependency set as it is, offline too, refused when it or the workspace's inputs are not those it is of.
@@ -76,6 +78,11 @@ for i in $(seq 64); do
   printf 'theorem Base.m%s : 1 + 1 = 2 := rfl\n' "$i" > "$work/base/Base/M$i.lean"
   printf 'import Base.M%s\n' "$i"
 done > "$work/base/Base/Many.lean"
+# It looks for a file in the working directory, as Mathlib's docstrings do for docs/references.bib: the packages are built where there is none.
+printf '\n#eval show IO Unit from do discard <| System.FilePath.pathExists "docs/cites.bib"\n' >> "$work/base/Base/Many.lean"
+# A module that nothing imports, with a definition that says whether the file was there.
+printf 'import Lean\n\nelab "cites!" : term => do return Lean.mkStrLit (if ← System.FilePath.pathExists "docs/cites.bib" then "there" else "missing")\n\ndef Base.cites : String := cites!\n' \
+  > "$work/base/Base/Cites.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$work/base/"
 git -C "$work/base" init -q -b main
 git -C "$work/base" add -A
@@ -135,7 +142,7 @@ for p in dep base extra; do
   leap cache pack "$work/served" $p >> "$work/pack.log" 2>&1 || { cat "$work/pack.log" >&2; fail "leap cache pack of $p failed"; }
 done
 grep -q "^packed dep .*with the set's snapshot and kernel image" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "dep's archive has no kernel image"; }
-grep -q "^packed base (69 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
+grep -q "^packed base (70 modules, [0-9]* MB)" "$work/pack.log" || { cat "$work/pack.log" >&2; fail "base's archive does not hold base alone, without the set's derived files"; }
 [ "$(find "$work/served" -path '*/manifests/*.json.zst' | wc -l)" = 3 ] || { find "$work/served" >&2; fail "not a manifest per package"; }
 # Packed again, the same files make the same pack.
 leap cache pack "$work/served-again" base > "$work/pack-again.log" 2>&1 || { cat "$work/pack-again.log" >&2; fail "leap cache pack of base again failed"; }
@@ -513,6 +520,38 @@ for plan in $plans; do
 done
 leap build Root > "$work/snapshot-junk-parser-plan.log" 2>&1 || { cat "$work/snapshot-junk-parser-plan.log" >&2; fail "junk-parser-plan: the build after it failed"; }
 untamper
+
+# 1f. What the workspace has that the packages were not built with. A file of its own under a name that a package's module looks for changes
+# nothing: a published build is taken as it was made, as stock's Lake takes one. A file of a package that was changed here leaves out the modules above it alone, and a get says so, again without a download; once the
+# file is as it was, they are taken, and a build makes nothing of the packages.
+consumer fits --none
+mkdir docs; echo '@book{mine}' > docs/cites.bib
+printf 'import Base.Cites\n\n#eval Base.cites\n' > Cited.lean
+echo '-- changed' >> .lake/packages/base/Base/M2.lean
+left_out() {
+  grep -q "^warning: the leap cache: 2 of 6[0-9] modules of base don't fit this project .*/Base/M2.lean was changed here$" "$1" &&
+    grep -q "^warning: the leap cache: 2 of 2 modules of dep don't fit this project .*/Base/M2.lean was changed here$" "$1" &&
+    [ "$(grep -c "^warning: the leap cache" "$1")" = 2 ] || { cat "$1" >&2; fail "fits: $2"; }
+}
+leap cache get > "$work/fits.log" 2>&1 || { cat "$work/fits.log" >&2; fail "fits: leap cache get with a changed file failed"; }
+left_out "$work/fits.log" "a get did not say which modules it left out and why"
+: > "$work/requests"
+leap cache get > "$work/fits-again.log" 2>&1 || { cat "$work/fits-again.log" >&2; fail "fits: a second get with a changed file failed"; }
+left_out "$work/fits-again.log" "a second get did not say again what does not fit"
+[ ! -s "$work/requests" ] || { cat "$work/requests" >&2; fail "fits: a second get downloaded again what does not fit"; }
+git -C .lake/packages/base checkout -q Base/M2.lean
+leap cache get > "$work/fits-restored.log" 2>&1 || { cat "$work/fits-restored.log" >&2; fail "fits: a get with the file as it was failed"; }
+! grep -q "warning:" "$work/fits-restored.log" && ! grep -q "singles\|tar.zst" "$work/requests" || { cat "$work/fits-restored.log" "$work/requests" >&2; fail "fits: a get did not take what came before, now that it fits"; }
+leap env lean Cited.lean > "$work/fits-cited.log" 2>&1 && grep -q '"missing"' "$work/fits-cited.log" || { cat "$work/fits-cited.log" >&2; fail "fits: a published module is not taken as it was made"; }
+# The same package as the project itself, with the file: its module is built as it is there, and the other workspace keeps the published one.
+cp -r .lake/packages/base "$work/base-own"; rm -rf "$work/base-own/.lake"
+(cd "$work/base-own" && mkdir docs && echo mine > docs/cites.bib && printf 'import Base.Cites\n\n#eval Base.cites\n' > Cited.lean && leap build Base.Cites && leap env lean Cited.lean) > "$work/fits-own.log" 2>&1 \
+  && grep -q '"there"' "$work/fits-own.log" || { cat "$work/fits-own.log" >&2; fail "fits: a package takes its own published build for another one"; }
+leap env lean Cited.lean > "$work/fits-cited.log" 2>&1 && grep -q '"missing"' "$work/fits-cited.log" || { cat "$work/fits-cited.log" >&2; fail "fits: what is built elsewhere hides the published module"; }
+stop
+leap build Root > "$work/fits-build.log" 2>&1 || { cat "$work/fits-build.log" >&2; fail "fits: the build failed"; }
+! grep -q "Building dependency set" "$work/fits-build.log" || { cat "$work/fits-build.log" >&2; fail "fits: the build made modules that the get had brought"; }
+no_cache_failure "$work/fits-build.log"
 
 # 2. No image, the server down: the kernel replays the dependencies' sections, whose modules build from source.
 consumer noimage

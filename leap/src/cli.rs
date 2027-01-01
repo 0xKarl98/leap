@@ -5340,7 +5340,7 @@ impl Workspace {
                                     false,
                                     true,
                                     false,
-                                    &preferred_stand_ins, &Default::default());
+                                    &preferred_stand_ins, &self.archives_of(plan), &Default::default());
                                 let cached_names: rustc_hash::FxHashSet<&str> =
                                     cached_hits.iter().map(|(m, _, _, _)| m.as_str()).collect();
                                 let eligible: Vec<&crate::build::plan::Module> = plan.modules.iter()
@@ -6548,7 +6548,7 @@ impl Workspace {
         let looked_up = std::sync::atomic::AtomicUsize::new(0);
         let mut hits = long_phase(cfg, cacheable_unbuilt.len(),
             |_| format!("Looking up modules in the cache ({}/{})...", looked_up.load(std::sync::atomic::Ordering::Relaxed), cacheable_unbuilt.len()),
-            || cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins, &looked_up));
+            || cached_prefix(&cache, base_view, &cacheable_unbuilt, &settings, native_keys, &self.dir, prior_set.as_deref(), cfg.no_olean, true, !is_deps, &preferred_stand_ins, &self.archives_of(plan), &looked_up));
         crate::build::deps::keep_facts(hits.iter().filter_map(|(_, _, entry, _)| Some((entry.artifact, entry.sealed.clone()?))));
         // `UserCache` stores text messages without `SerialMessage` JSON metadata (`kind`, `caption`, `keepFullRange`).
         // Clean targets with no messages have empty JSON output and reuse the cache; targets with messages elaborate
@@ -6589,7 +6589,7 @@ impl Workspace {
             WaitingRoots::new(&self.state, plan, base_view.key(), &canon_ws, unbuilt.iter().copied().filter(|m| !hit.contains(m.name.as_str()) && !needed.contains(m.name.as_str())
                 && !slots.is_some_and(|slots| slots.contains_key(&m.name))), |m| {
                 let native = native_keys.get(&m.name);
-                let (source, key) = cache.module_and_source_key(&m.file, &base_view.toolchain_key(), &m.name, settings[&m.name].get(), native.map(|n| n.key.as_str()), &canon_ws)?;
+                let (source, key) = crate::build::user_cache::UserCache::source_and_module_key(&m.file, &base_view.toolchain_key(), &m.name, settings[&m.name].get(), native.map(|n| n.key.as_str()))?;
                 // That key leaves out what the module's library takes besides its modules, which the cache's entries hold.
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(&key);
@@ -6642,7 +6642,7 @@ impl Workspace {
             let cached: rustc_hash::FxHashSet<&str> = hits.iter().map(|(m, _, _, _)| m.as_str()).collect();
             let from_stock: Vec<_> = unbuilt.iter().copied().filter(|m| Some(m.file.as_path()) != checked).collect();
             let oleans = self.compute_plan_oleans(&plan.workspace, &from_stock, &cached, cfg);
-            if cfg.olean_only && oleans.is_empty() && !has_any_cached_artifact(&cache, base_view, &unbuilt, &settings, native_keys, &self.dir) {
+            if cfg.olean_only && oleans.is_empty() && !has_any_cached_artifact(&cache, base_view, &unbuilt, &settings, native_keys, &self.dir, &self.archives_of(plan)) {
                 std::fs::create_dir_all(out).expect("create the build directory");
                 std::fs::write(out.join("status.jsonl"), "").expect("write empty status");
                 for m in &unbuilt {
@@ -7073,7 +7073,7 @@ impl Workspace {
         let base = load_manifest(base);
         let settings = plan.settings_for(&own.iter().map(|m| m.name.as_str()).collect());
         let hits = cached_prefix(&crate::build::user_cache::UserCache::open(), crate::build::deps::SetView::Manifest(&base), &own, &settings, native_keys,
-            &self.dir, Some(&self.set()), false, true, true, &self.prior_stand_ins(false), &Default::default());
+            &self.dir, Some(&self.set()), false, true, true, &self.prior_stand_ins(false), &Archives::default(), &Default::default());
         hits.into_iter().map(|(m, ..)| m).collect()
     }
 
@@ -7246,7 +7246,7 @@ impl Workspace {
         };
         let path = self.state.join(format!("plan-run-{}.bin", leap_sys::fs::unique_name()));
         let guard = TempPath::new(path.clone());
-        let bytes = run_plan.to_run_bin(kept_native_keys.as_ref(), &precompiled_deps);
+        let bytes = run_plan.to_run_bin(kept_native_keys.as_ref(), &precompiled_deps, &self.archives_of(plan).of_package);
         std::fs::write(&path, bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         guard
     }
@@ -8177,6 +8177,7 @@ impl Workspace {
             return DependencySetMatch::None;
         }
         let memo = self.state.join("dependency-set.json");
+        let archives = self.archives_of(plan);
         // An eviction from the user's store (`build::partial::evict`) takes back a module the set may hold.
         let evictions = crate::build::partial::evictions(&crate::elab::lean_meta::cache_dir());
         let has_external_override = plan
@@ -8195,6 +8196,7 @@ impl Workspace {
                     &plan_hash,
                     native_keys,
                     evictions,
+                    &archives,
                 )
             });
         #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -8296,7 +8298,7 @@ impl Workspace {
             && b.fast_key == Some(fk)
         {
             if verify_fast_key {
-                let expected = dep_memo_inputs(plan, &self.base, native_keys, leap_only, check_stock_oleans, evictions);
+                let expected = dep_memo_inputs(plan, &self.base, native_keys, leap_only, check_stock_oleans, evictions, &archives);
                 assert_eq!(
                     b.inputs, expected,
                     "dependency-set fast_key hit diverged from full inputs (stale Plan::source_hash?)"
@@ -8313,7 +8315,7 @@ impl Workspace {
             prefetched_bin = None;
             default_memo_failed_stamps = true;
         }
-        let inputs = dep_memo_inputs(plan, &self.base, native_keys, leap_only, check_stock_oleans, evictions);
+        let inputs = dep_memo_inputs(plan, &self.base, native_keys, leap_only, check_stock_oleans, evictions, &archives);
         let load_memo = |path: &Path, existing_bin: Option<MemoBin>| -> Option<PackedDeps> {
             let (m, from_bin, bin_fast_key) = if let Some(b) = existing_bin.or_else(|| read_memo_bin(path)) {
                 let bfk = b.fast_key;
@@ -8369,7 +8371,7 @@ impl Workspace {
         } else {
             self.prior_dep_stand_ins()
         };
-        let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base), &dependencies, &settings, native_keys, &self.dir, None, leap_only, check_stock_oleans, false, &preferred_stand_ins, &Default::default());
+        let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base), &dependencies, &settings, native_keys, &self.dir, None, leap_only, check_stock_oleans, false, &preferred_stand_ins, &archives, &Default::default());
         if hits.len() < dependencies.len() {
             if !allow_partial || hits.len() < PARTIAL_DEP_MIN_MODULES {
                 return DependencySetMatch::None;
@@ -8564,6 +8566,11 @@ impl Workspace {
         }).collect()
     }
 
+    /// The archives that the workspace takes the modules of `plan` from.
+    fn archives_of(&self, plan: &Plan) -> Archives {
+        Archives { of_package: self.package_keys_by_size(Vec::new).into_iter().collect(), package_of: plan.package_of.clone() }
+    }
+
     /// The archives `leap cache get` fetches, of the workspace's dependency packages ([`Workspace::package_keys`]), a package after those it
     /// depends on.
     fn archives(&self, plan: &Plan) -> Vec<Archive> {
@@ -8723,6 +8730,11 @@ impl Workspace {
                             self.package_index_keys(plan, native_keys, others.as_ref(), &package, &staged, &mut whole, cfg)
                         };
                         let got = staged.admit(&cache, &keys)?;
+                        let left_out: std::collections::BTreeSet<&str> = staged.left_out().collect();
+                        if !left_out.is_empty() {
+                            log_warn(cfg, &format!("warning: the leap cache: {} of {} modules of {package} don't fit this project and can only be built from source, which takes long: {}",
+                                left_out.len(), own.len().max(left_out.len()), self.why_left_out(plan, &package, &staged, &left_out)));
+                        }
                         brought.extend(staged.artifacts().copied());
                         Ok(got)
                     })();
@@ -8792,7 +8804,7 @@ impl Workspace {
         let toolchain = load_set(&self.base);
         let user = crate::build::user_cache::UserCache::open();
         let look_up = |cache: &crate::build::user_cache::UserCache| {
-            cached_prefix(cache, crate::build::deps::SetView::Full(&toolchain), &closure, &plan.settings(), native_keys, &self.dir, None, true, true, false, &Default::default(), &Default::default())
+            cached_prefix(cache, crate::build::deps::SetView::Full(&toolchain), &closure, &plan.settings(), native_keys, &self.dir, None, true, true, false, &Default::default(), &self.archives_of(plan), &Default::default())
         };
         let mut hits = look_up(&user);
         let mut headers = None;
@@ -8874,6 +8886,8 @@ impl Workspace {
         package: &str, staged: &crate::build::dependency_cache::Staged, whole: &mut Option<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>)>,
         cfg: BuildCfg) -> std::collections::HashMap<crate::artifact::Hash, String>
     {
+        let staged_keys = staged.index_keys();
+        let staged_entries: std::collections::HashSet<crate::artifact::Hash> = staged_keys.iter().map(|(key, _)| *key).collect();
         let keys_of = |plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>| -> std::collections::HashMap<crate::artifact::Hash, String> {
             let deps = plan.dependencies();
             let closure = self.package_closure(&Self::package_imports(&deps), package);
@@ -8883,18 +8897,60 @@ impl Workspace {
                 modules.iter().filter(|m| m.package.as_deref() == Some(package)).map(|m| m.name.as_str()).collect();
             let cache = crate::build::user_cache::UserCache::with_staged(staged.index());
             let no_stand_ins = rustc_hash::FxHashMap::default();
-            cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &modules, &plan.settings(), native_keys, &self.dir, None, true, true, false, &no_stand_ins, &Default::default())
-                .into_iter().filter(|(name, ..)| own.contains(name.as_str())).map(|(name, key, _, _)| (key, name)).collect()
+            let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &modules, &plan.settings(), native_keys, &self.dir, None, true, true, false, &no_stand_ins, &self.archives_of(plan), &Default::default());
+            // No entry of the archive's is one of a package below, over which its modules would seem to fit.
+            if hits.iter().any(|(name, key, ..)| !own.contains(name.as_str()) && staged_entries.contains(key)) { return Default::default(); }
+            hits.into_iter().filter(|(name, ..)| own.contains(name.as_str())).map(|(name, key, _, _)| (key, name)).collect()
+        };
+        // A module of a plan whose key is another than its entry's doesn't fit, which no other plan changes.
+        let lacks = |plans: &[&Plan]| {
+            let planned: std::collections::HashSet<&str> = plans.iter().flat_map(|plan| plan.dependencies_unordered()).filter(|m| m.package.as_deref() == Some(package)).map(|m| m.name.as_str()).collect();
+            staged_keys.iter().any(|(_, module)| module.is_none_or(|module| !planned.contains(module)))
         };
         let mut keys = keys_of(plan, native_keys);
-        if let Some((others, native_keys)) = others.filter(|_| staged.index_keys().iter().any(|key| !keys.contains_key(key))) {
-            keys.extend(keys_of(others, native_keys));
-        }
-        if staged.index_keys().iter().any(|key| !keys.contains_key(key)) {
+        let others = others.filter(|_| lacks(&[plan]));
+        if let Some((others, native_keys)) = others { keys.extend(keys_of(others, native_keys)); }
+        if lacks(&[&[plan][..], &others.iter().map(|(others, _)| others).collect::<Vec<_>>()].concat()) {
             let (all, all_native_keys) = whole.get_or_insert_with(|| self.package_plan(package, cfg));
             keys.extend(keys_of(all, all_native_keys));
         }
         keys
+    }
+
+    /// Why the modules `left_out` of the dependency package `package`, from its archive `staged`, are of other artifacts than the workspace's would be
+    /// ([`crate::build::dependency_cache::Staged::admit`]): the first of what a user can change that differs.
+    fn why_left_out(&self, plan: &Plan, package: &str, staged: &crate::build::dependency_cache::Staged, left_out: &std::collections::BTreeSet<&str>) -> String {
+        let modules = plan.dependencies();
+        let of: std::collections::HashMap<&str, &crate::build::plan::Module> = modules.iter().map(|m| (m.name.as_str(), *m)).collect();
+        // The first of them: those whose imports in the package all fit. What differs is in one of these, or in a package below them.
+        let first: Vec<&crate::build::plan::Module> = modules.iter().copied().filter(|m| left_out.contains(m.name.as_str()) && !m.dependencies().any(|d| left_out.contains(d))).collect();
+        let (mut below, mut seen, mut todo) = (std::collections::HashSet::new(), std::collections::HashSet::new(), first.clone());
+        while let Some(m) = todo.pop() {
+            if !seen.insert(m.name.as_str()) { continue; }
+            below.extend(m.package.as_deref());
+            todo.extend(m.dependencies().filter_map(|d| of.get(d)));
+        }
+        let pins = std::fs::read_to_string(self.dir.join("lake-manifest.json")).ok().and_then(|text| crate::build::dependency_cache::pinned(&text).ok()).unwrap_or_default();
+        let own: Vec<(String, String)> = self.own_pins(package).into_iter().filter(|(name, _)| below.contains(name.as_str())).collect();
+        let short = |rev: &str| rev.get(..10).unwrap_or(rev).to_owned();
+        let others: Vec<String> = own.iter().filter_map(|(name, rev)| {
+            let (_, here) = pins.iter().find(|(pinned, here)| pinned == name && here != rev)?;
+            Some(format!("{name} at {} (here {})", short(rev), short(here)))
+        }).collect();
+        if !others.is_empty() { return format!("{package} was built with {}", others.join(", ")); }
+        for name in own.iter().map(|(name, _)| name.as_str()).chain([package]) {
+            let Some(dir) = self.package_dir(name) else { continue };
+            let changed = std::process::Command::new("git").arg("-C").arg(&dir).args(["diff", "--name-only", "HEAD"]).output().ok().filter(|out| out.status.success());
+            if let Some(file) = changed.and_then(|out| String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned)) {
+                return format!("{} was changed here", dir.join(file).display());
+            }
+        }
+        let Some(first) = first.first() else { return format!("{package} was built from something else than the project has") };
+        let differs = staged.entry(&first.name).and_then(|entry| crate::build::user_cache::other_read(&entry, &first.file));
+        match differs {
+            Some(file) => format!("{} was built with another {}", first.name, file.display()),
+            None => format!("{} was built with other options or native parts", first.name),
+        }
     }
 
     /// The plan of the dependency package `package`'s default targets (`@PACKAGE`), with the native libraries its
@@ -8929,13 +8985,15 @@ impl Workspace {
     /// depends on. Its manifest is at its root, which the root's manifest names: in the packages directory, at its git
     /// repository's `subDir`.
     fn own_pins(&self, package: &str) -> Vec<(String, String)> {
-        let manifest = std::fs::read_to_string(self.dir.join("lake-manifest.json")).ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).unwrap_or_default();
-        let packages_dir = self.dir.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
-        let sub_dir = manifest["packages"].as_array().into_iter().flatten()
-            .find(|p| p["name"].as_str() == Some(package)).and_then(|p| p["subDir"].as_str()).unwrap_or("");
-        std::fs::read_to_string(packages_dir.join(package).join(sub_dir).join("lake-manifest.json")).ok()
+        self.package_dir(package).and_then(|dir| std::fs::read_to_string(dir.join("lake-manifest.json")).ok())
             .map_or_else(Vec::new, |m| crate::build::dependency_cache::pinned(&m).unwrap_or_default())
+    }
+
+    /// Where the dependency package `package`, by git, has its files: none when the root's manifest does not name it.
+    fn package_dir(&self, package: &str) -> Option<PathBuf> {
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(self.dir.join("lake-manifest.json")).ok()?).ok()?;
+        let sub_dir = manifest["packages"].as_array()?.iter().find(|p| p["name"].as_str() == Some(package))?["subDir"].as_str().unwrap_or("");
+        Some(self.dir.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages")).join(package).join(sub_dir))
     }
 
     /// The workspace's packages configured by a `lakefile.lean`, by the name Lake's configuration trace gives each (the
@@ -9435,7 +9493,7 @@ impl Workspace {
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
         let cache = crate::build::user_cache::UserCache::open();
-        let entries = cached_entries(&cache, &load_set(&self.base), &dependencies, &plan.settings(), &native_keys, &self.dir, true, true, &Default::default())
+        let entries = cached_entries(&cache, &load_set(&self.base), &dependencies, &plan.settings(), &native_keys, &self.dir, true, true, &Default::default(), &self.archives_of(&plan))
             .unwrap_or_else(|| fail("the user's cache lacks a dependency module of the workspace: build them first (`leap cache build-baseline`)"));
         let portable: std::collections::HashSet<usize> = portable_pack_indices(&dependencies, &entries).into_iter().collect();
         let nonportable: Vec<&str> = (0..entries.len()).filter(|i| !portable.contains(i)).map(|i| entries[i].0.as_str()).collect();
@@ -9691,7 +9749,7 @@ impl Workspace {
         } else {
             self.prior_dep_stand_ins()
         };
-        let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins, &Default::default());
+        let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins, &self.archives_of(plan), &Default::default());
         (hits.into_iter().map(|(_, _, entry, _)| entry.artifact).collect(), dependencies.len())
     }
 
@@ -9758,7 +9816,7 @@ impl Workspace {
                     leap_only,
                     true,
                     false,
-                    &preferred_stand_ins, &Default::default())
+                    &preferred_stand_ins, &self.archives_of(plan), &Default::default())
                 .into_iter()
                 .map(|(m, _, entry, _)| (m, entry.artifact))
                 .collect()
@@ -9820,8 +9878,11 @@ impl Workspace {
         match got {
             crate::build::dependency_cache::Got::Unpacked { .. } => {}
             crate::build::dependency_cache::Got::Missing if is_here => log_line(cfg, "the workspace's dependencies are in the local cache"),
-            crate::build::dependency_cache::Got::Had =>
-                log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before"),
+            crate::build::dependency_cache::Got::Had => {
+                let (cached, total) = self.cached_dependencies(&plan, &native_keys, cfg.no_olean);
+                if cached.len() == total { log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before"); }
+                else { log_line(cfg, &format!("{} of the {total} modules of the workspace's dependencies are in the local cache", cached.len())); }
+            }
             crate::build::dependency_cache::Got::Missing => {
                 let why = if self.not_brought.borrow().is_empty() { "are not in the leap cache" } else { "did not come from the leap cache" };
                 log_line(cfg, &format!("the workspace's dependencies {why}: `leap build` builds them from source"));
@@ -9859,7 +9920,9 @@ impl Workspace {
         let native_keys = covered.native_fingerprints(&native_rows, &verified_natives);
         let cache = crate::build::user_cache::UserCache::open();
         let no_stand_ins = rustc_hash::FxHashMap::default();
-        let entries = cached_entries(&cache, &load_set(&self.base), &dependencies, &covered.settings(), &native_keys, &self.dir, true, true, &no_stand_ins)
+        // As the dependency set has them, what the build derived from which goes with them.
+        let taken_from = self.archives_of(&covered);
+        let entries = cached_entries(&cache, &load_set(&self.base), &dependencies, &covered.settings(), &native_keys, &self.dir, true, true, &no_stand_ins, &taken_from)
             .unwrap_or_else(|| fail(&format!("the user's cache lacks a module of `@{package}`: build it (`leap build @{package}`) first")));
         let kept: std::collections::HashSet<usize> = portable_pack_indices(&dependencies, &entries).into_iter().collect();
         let all: Vec<usize> = (0..dependencies.len()).filter(|&i| dependencies[i].package.as_deref() == Some(package)).collect();
@@ -9877,7 +9940,10 @@ impl Workspace {
         let mut artifacts = Vec::with_capacity(mine.len());
         for &i in &mine {
             let (_, key, entry) = &entries[i];
-            let path = root.join("index").join(crate::artifact::hex(key));
+            let named = |key: &crate::artifact::Hash| root.join("index").join(crate::artifact::hex(key));
+            let published = taken_from.of(dependencies[i]).map(|archive| named(&crate::build::user_cache::published_key(key, archive)));
+            let names_it = |path: &PathBuf| std::fs::read(path).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok()).is_some_and(|value| value["artifact"] == crate::artifact::hex(&entry.artifact));
+            let path = published.filter(names_it).unwrap_or_else(|| named(key));
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
             let mut value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
             // Another process may have replaced the entry since, by one of an artifact that the pack would not hold.
@@ -9922,6 +9988,10 @@ impl Workspace {
             }
             if !closure.iter().map(|m| m.name.as_str()).eq(set.modules[set.toolchain_len()..].iter().map(|m| m.header.module.as_str())) {
                 fail("the workspace's dependency set is not the closure of the dependency modules its modules import");
+            }
+            let packed_as: std::collections::HashMap<&str, &crate::artifact::Hash> = entries.iter().map(|(name, _, entry)| (name.as_str(), &entry.artifact)).collect();
+            if let Some(m) = set.modules[set.toolchain_len()..].iter().find(|m| packed_as.get(m.header.module.as_str()).is_some_and(|artifact| **artifact != m.hash)) {
+                fail(&format!("the workspace's dependency set has another build of {} than the one to pack: build the workspace first", m.header.module));
             }
             let mut pack_of = |root: &Path, files: &[PathBuf]| {
                 let pack = crate::build::dependency_cache::write_pack(root, files, out, threads, crate::build::dependency_cache::Form::Columns).unwrap_or_else(|e| fail(&e));
@@ -10603,7 +10673,7 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, all: bool
                         taken: &taken,
                     };
                     // The largest archive shows its progress.
-                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), needed, Some(ask), is_largest, downloading)
+                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), needed, Some(ask), &crate::build::dependency_cache::Watch::default().showing(is_largest), downloading)
                         .unwrap_or_else(Fetched::Failed)
                 }
             };
@@ -12402,9 +12472,9 @@ fn cached_artifacts(cache: &crate::build::user_cache::UserCache, base: &crate::b
     modules: &[&crate::build::plan::Module], settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
     workspace: &Path, leap_only: bool, check_stock_oleans: bool,
-    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>) -> Option<Vec<(String, crate::build::user_cache::Entry)>>
+    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>, archives: &Archives) -> Option<Vec<(String, crate::build::user_cache::Entry)>>
 {
-    Some(cached_entries(cache, base, modules, settings, native_keys, workspace, leap_only, check_stock_oleans, preferred_stand_ins)?.into_iter().map(|(m, _, entry)| (m, entry)).collect())
+    Some(cached_entries(cache, base, modules, settings, native_keys, workspace, leap_only, check_stock_oleans, preferred_stand_ins, archives)?.into_iter().map(|(m, _, entry)| (m, entry)).collect())
 }
 
 /// Indices of portable dependency entries to include in a release dependency archive: omits any module that is itself
@@ -12433,9 +12503,9 @@ fn cached_entries(cache: &crate::build::user_cache::UserCache, base: &crate::bui
     modules: &[&crate::build::plan::Module], settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
     workspace: &Path, leap_only: bool, check_stock_oleans: bool,
-    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>) -> Option<Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry)>>
+    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>, archives: &Archives) -> Option<Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry)>>
 {
-    let entries = cached_prefix(cache, crate::build::deps::SetView::Full(base), modules, settings, native_keys, workspace, None, leap_only, check_stock_oleans, false, preferred_stand_ins, &Default::default());
+    let entries = cached_prefix(cache, crate::build::deps::SetView::Full(base), modules, settings, native_keys, workspace, None, leap_only, check_stock_oleans, false, preferred_stand_ins, archives, &Default::default());
     (entries.len() == modules.len()).then(|| entries.into_iter().map(|(m, k, e, _)| (m, k, e)).collect())
 }
 
@@ -12480,6 +12550,22 @@ fn optimistic_native_fingerprints(
     plan.native_fingerprints(&optimistic_avail, &optimistic_verified)
 }
 
+/// The archives that a workspace takes the modules of a plan from ([`Workspace::archives_of`]).
+#[derive(Default)]
+struct Archives {
+    /// Each dependency package's, whether the server has it or not.
+    of_package: std::collections::HashMap<String, crate::artifact::Hash>,
+    /// [`Plan::package_of`].
+    package_of: rustc_hash::FxHashMap<String, Option<String>>,
+}
+
+impl Archives {
+    /// The one of module `m`: none for a module of the project's.
+    fn of(&self, m: &crate::build::plan::Module) -> Option<&crate::artifact::Hash> {
+        self.of_package.get(self.package_of.get(&m.name).unwrap_or(&m.package).as_deref()?)
+    }
+}
+
 /// What module `m`'s own library takes besides its modules ([`crate::build::plan::NativeKey::inputs`]).
 fn library_inputs<'a>(native_keys: &'a std::collections::HashMap<String, crate::build::plan::NativeKey>, m: &str) -> Option<&'a str> {
     native_keys.get(m)?.inputs.as_deref()
@@ -12490,7 +12576,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
     modules: &[&crate::build::plan::Module], settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
     workspace: &Path, prior_set: Option<&Path>, leap_only: bool, check_stock_oleans: bool, allow_interface: bool,
-    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>, looked_up: &std::sync::atomic::AtomicUsize)
+    preferred_stand_ins: &rustc_hash::FxHashMap<String, crate::artifact::Hash>, archives: &Archives, looked_up: &std::sync::atomic::AtomicUsize)
     -> Vec<(String, crate::artifact::Hash, crate::build::user_cache::Entry, bool)>
 {
     if modules.is_empty() {
@@ -12569,7 +12655,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                         let pref = (!reject_stand_in)
                             .then(|| preferred_stand_ins.get(&m.name))
                             .flatten();
-                        let cand = cache.read_candidate(&spec_key, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name));
+                        let cand = cache.read_candidate(&spec_key, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name), archives.of(m));
                         (spec_key, cand)
                     })
             } else {
@@ -12612,7 +12698,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
         let exact_cand = if !dep_iface {
             match spec {
                 Some((spec_key, cand)) if spec_key == exact_key => cand,
-                _ => cache.read_candidate(&exact_key, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name)),
+                _ => cache.read_candidate(&exact_key, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name), archives.of(m)),
             }
         } else {
             None
@@ -12685,7 +12771,7 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
                 continue;
             };
             let ik = crate::build::user_cache::UserCache::interface_key(mk, m.module, trace);
-            let Some(c) = cache.read_candidate(&ik, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name)) else {
+            let Some(c) = cache.read_candidate(&ik, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name), archives.of(m)) else {
                 candidates.push(None);
                 continue;
             };
@@ -12855,12 +12941,12 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: crate::build
             .then(|| preferred_stand_ins.get(&m.name))
             .flatten();
         let (ck, entry, is_iface) = if !dep_iface
-            && let Some(e) = cache.lookup_in_precomputed(&exact_ck, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name))
+            && let Some(e) = cache.lookup_in_precomputed(&exact_ck, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name), archives.of(m))
         {
             (exact_ck, e, false)
         } else if let Some((trace, _)) = trans_info.as_ref() {
             let ik = crate::build::user_cache::UserCache::interface_key(mk, m.module, trace);
-            let Some(e) = cache.lookup_in_precomputed(&ik, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name)) else { continue };
+            let Some(e) = cache.lookup_in_precomputed(&ik, norm_src, real_src, &canon_ws, leap_only, pref, library_inputs(native_keys, &m.name), archives.of(m)) else { continue };
             (ik, e, true)
         } else {
             continue;
@@ -12993,6 +13079,7 @@ fn dep_memo_inputs(
     leap_only: bool,
     check_stock_oleans: bool,
     evictions: u64,
+    archives: &Archives,
 ) -> String {
     let mut sorted_deps = plan.dependencies_unordered();
     sorted_deps.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -13017,6 +13104,7 @@ fn dep_memo_inputs(
         inputs.update(&[u8::from(m.module)]);
     });
     inputs.update(&evictions.to_le_bytes());
+    hash_archives(archives, &mut inputs);
     inputs.finalize().to_hex().to_string()
 }
 
@@ -13030,6 +13118,7 @@ fn dep_memo_fast_key(
     plan_hash: &crate::artifact::Hash,
     native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
     evictions: u64,
+    archives: &Archives,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"LDSB0002-fast-v1\0");
@@ -13057,7 +13146,20 @@ fn dep_memo_fast_key(
     h.update(&acc_lo.to_le_bytes());
     h.update(&acc_hi.to_le_bytes());
     h.update(&evictions.to_le_bytes());
+    hash_archives(archives, &mut h);
     *h.finalize().as_bytes()
+}
+
+/// Which archive each package is taken from decides on which build of its modules is ([`crate::build::user_cache::published_key`]), also where the
+/// plan is the same: a revision can change nothing that the plan has.
+fn hash_archives(archives: &Archives, h: &mut blake3::Hasher) {
+    let mut sorted: Vec<_> = archives.of_package.iter().collect();
+    sorted.sort_unstable();
+    h.update(&(sorted.len() as u64).to_le_bytes());
+    for (package, key) in sorted { h.update(&(package.len() as u64).to_le_bytes()).update(package.as_bytes()).update(key); }
+    let mut renamed: Vec<_> = archives.package_of.iter().collect();
+    renamed.sort_unstable();
+    for part in renamed.into_iter().flat_map(|(m, package)| [m.as_str(), package.as_deref().unwrap_or("")]) { h.update(&(part.len() as u64).to_le_bytes()).update(part.as_bytes()); }
 }
 
 /// Minimum number of exact-hit cached workspace modules before packing a reusable workspace-prefix dependency set.
@@ -14340,7 +14442,7 @@ fn script_set(
     } else {
         let cache = crate::build::user_cache::UserCache::open().for_lean_file(Some(&file));
         let cwd = std::env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
-        cached_artifacts(&cache, &base_set, &[&plan.modules[0]], &plan.settings(), &Default::default(), &cwd, true, false, &Default::default())
+        cached_artifacts(&cache, &base_set, &[&plan.modules[0]], &plan.settings(), &Default::default(), &cwd, true, false, &Default::default(), &Archives::default())
     };
     let work = crate::build::deps::sibling_temp(&place(&[0; 32]), "tmp");
     let mut cleanup = TempPath::new(work.clone());
@@ -16764,7 +16866,7 @@ fn ws_imports_up_to_date(
         let needed_names: rustc_hash::FxHashSet<&str> = needed_own.iter().map(|m| m.name.as_str()).collect();
         let settings = plan.settings_for(&needed_names);
         let hits = cached_prefix(&cache, crate::build::deps::SetView::Full(&base_set), &needed_own, &settings, native_keys, &ws.dir,
-            allow_interface.then_some(ws_set_dir.as_path()), false, false, allow_interface, &preferred_stand_ins, &Default::default());
+            allow_interface.then_some(ws_set_dir.as_path()), false, false, allow_interface, &preferred_stand_ins, &Archives::default(), &Default::default());
         if hits.len() != needed_own.len() {
             log_reason("user_cache_miss");
             return false;
@@ -16810,6 +16912,7 @@ fn has_any_cached_artifact(
     settings: &std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
     workspace: &Path,
+    archives: &Archives,
 ) -> bool {
     let key = base.toolchain_key();
     cache.over(base.dir());
@@ -16829,7 +16932,7 @@ fn has_any_cached_artifact(
             ),
             &imports,
         );
-        if let Some(entry) = cache.lookup_in_prefer(&module_key, &m.file, workspace, false, None, library_inputs(native_keys, &m.name)) {
+        if let Some(entry) = cache.lookup_in_prefer(&module_key, &m.file, workspace, false, None, library_inputs(native_keys, &m.name), archives.of(m)) {
             hashes.insert(&m.name, entry.artifact);
             return true;
         }
@@ -16851,7 +16954,7 @@ fn ws_has_any_cached_import(
         let base_set = load_manifest(&ws.base);
         let deps: Vec<&crate::build::plan::Module> = plan.modules.iter().filter(|m| m.package != plan.root).collect();
         let cache = crate::build::user_cache::UserCache::open();
-        return has_any_cached_artifact(&cache, crate::build::deps::SetView::Manifest(&base_set), &deps, &plan.settings(), native_keys, &ws.dir);
+        return has_any_cached_artifact(&cache, crate::build::deps::SetView::Manifest(&base_set), &deps, &plan.settings(), native_keys, &ws.dir, &ws.archives_of(plan));
     };
     let base_set = load_manifest(&base_dir);
     let base_names: rustc_hash::FxHashSet<&str> = base_set.names().collect();
@@ -16864,7 +16967,7 @@ fn ws_has_any_cached_import(
         return true;
     }
     let cache = crate::build::user_cache::UserCache::open();
-    has_any_cached_artifact(&cache, crate::build::deps::SetView::Manifest(&base_set), &needed_own, &plan.settings(), native_keys, &ws.dir)
+    has_any_cached_artifact(&cache, crate::build::deps::SetView::Manifest(&base_set), &needed_own, &plan.settings(), native_keys, &ws.dir, &Archives::default())
 }
 
 /// Check existing cached plans in `plans_dir` for `file_in_ws` without spawning the Lake resolver.
@@ -21821,16 +21924,21 @@ package dep
         let mut nat_inputs = nat_1.clone();
         nat_inputs.get_mut("A").unwrap().inputs = Some("1".to_owned());
 
-        let k0 = super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_1, 0);
-        assert_eq!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_2, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_b, false, true, false, &plan_a, &nat_1, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, true, true, false, &plan_a, &nat_1, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, false, false, &plan_a, &nat_1, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, true, &plan_a, &nat_1, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_b, &nat_1, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_diff, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_inputs, 0));
-        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_1, 1));
+        let none = super::Archives::default();
+        let of = |key: u8| super::Archives { of_package: [("p".to_owned(), [key; 32])].into(), ..Default::default() };
+        let k0 = super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_1, 0, &none);
+        assert_eq!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_2, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_b, false, true, false, &plan_a, &nat_1, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, true, true, false, &plan_a, &nat_1, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, false, false, &plan_a, &nat_1, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, true, &plan_a, &nat_1, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_b, &nat_1, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_diff, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_inputs, 0, &none));
+        assert_ne!(k0, super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_1, 1, &none));
+        // A package of an archive, of another revision's and of none.
+        let [first, second] = [1, 2].map(|archive| super::dep_memo_fast_key(base_a, false, true, false, &plan_a, &nat_1, 0, &of(archive)));
+        assert!(k0 != first && first != second && k0 != second);
     }
 
     #[test]
@@ -22110,7 +22218,13 @@ package dep
         };
         let native_keys = std::collections::HashMap::new();
         let evictions = crate::build::partial::evictions(&crate::elab::lean_meta::cache_dir());
-        let inputs = super::dep_memo_inputs(&plan, &ws.base, &native_keys, false, true, evictions);
+        let inputs = super::dep_memo_inputs(&plan, &ws.base, &native_keys, false, true, evictions, &super::Archives::default());
+        // A package of an archive, of another revision's and of none are not the same.
+        let [first, second] = [1, 2].map(|key| {
+            let archives = super::Archives { of_package: [("p".to_owned(), [key; 32])].into(), ..Default::default() };
+            super::dep_memo_inputs(&plan, &ws.base, &native_keys, false, true, evictions, &archives)
+        });
+        assert!(inputs != first && first != second && inputs != second);
         // Write a valid `dependency-set.json` with 64 entries so `load_memo` upgrades it to `LDSB0002` `dependency-set.bin`.
         let files: Vec<_> = (0..64).map(|_| (dep_file.clone(), st)).collect();
         let lstats: Vec<_> = (0..64).map(|_| ls).collect();
