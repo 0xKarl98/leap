@@ -80,7 +80,8 @@ class Server:
         self.uri, self.version = (project / file).as_uri(), 0
         self.process = subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.inbox = queue.Queue()
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         self.send(id=0, method='initialize', params={'processId': os.getpid(), 'rootUri': project.as_uri(),
                                                       'capabilities': {'lean': {'incrementalDiagnosticSupport': True}}})
         self.answer(0, None)
@@ -143,6 +144,9 @@ class Server:
     def end(self):
         self.process.kill()
         self.process.wait()
+        self.reader.join()
+        self.process.stdin.close()
+        self.process.stdout.close()
 
 
 def edited(command, env, project, file):
