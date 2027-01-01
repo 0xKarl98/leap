@@ -456,8 +456,7 @@ pub(crate) fn shown(old: &Build, new: &Build, level: Level) -> Value {
 /// Whether two terms are equal but for the numbers of hidden binder names, which the digests leave out too.
 fn equal_but_numbers(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, Expr)>) -> bool {
     if a == b || known.contains(&(a, b)) { return true; }
-    let hidden = |n: Name| st.names.has_macro_scopes(n).then(|| st.names.erase_macro_scopes(n));
-    let name = |n: Name, m: Name| n == m || hidden(n).is_some_and(|n| hidden(m) == Some(n));
+    let name = |n: Name, m: Name| n == m;
     let mut eq = |x, y| equal_but_numbers(st, x, y, known);
     let equal = match (st.get(a), st.get(b)) {
         (E::App(f, x), E::App(g, y)) => eq(f, g) && eq(x, y),
@@ -474,8 +473,7 @@ fn equal_but_numbers(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, 
 /// Where two terms first differ in more than the numbers of hidden binders: the functions and binders on the way there, and both subterms' heads.
 fn first_difference(st: &Store, a: Expr, b: Expr, known: &mut FxHashSet<(Expr, Expr)>, path: &mut String) -> Option<String> {
     if equal_but_numbers(st, a, b, known) { return None; }
-    let hidden = |n: Name| st.names.has_macro_scopes(n).then(|| st.names.erase_macro_scopes(n));
-    let name = |n: Name, m: Name| n == m || hidden(n).is_some_and(|n| hidden(m) == Some(n));
+    let name = |n: Name, m: Name| n == m;
     let show = |e: Expr| {
         let (head, args) = st.app_args(e);
         let head = match st.get(head) {
