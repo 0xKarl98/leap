@@ -30,22 +30,32 @@ enum Of {
     Value { proof: bool, class: bool },
 }
 
-/// The type `outParam` is applied to in `e`.
-fn out_param<C: Core>(rt: &mut Rt<H<C>>, e: Expr) -> Option<Expr> {
+/// A node of the type read, each time it is.
+fn node<C: Core>(rt: &mut Rt<H<C>>, e: Expr) -> E {
+    crate::units::unit(crate::units::Path::Traverse);
+    rt.elab().m.st_ref().get(e)
+}
+
+/// The type `e` without an `outParam` around it, and whether there was one. None when `outParam` isn't reducible in
+/// `env`, where Lean's reductions stop at it.
+fn without_out_param<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, e: Expr) -> R<Option<(Expr, bool)>> {
+    let E::App(f, a) = node(rt, e) else { return Ok(Some((e, false))) };
+    let E::Const(c, _) = node(rt, f) else { return Ok(Some((e, false))) };
     let st = rt.elab().m.st_ref();
-    let E::App(f, a) = st.get(e) else { return None };
-    let E::Const(c, _) = st.get(f) else { return None };
-    (st.names.prefix(c).is_anon() && st.names.find_sym("outParam").is_some_and(|s| st.names.part(c) == crate::name::Part::Str(s))).then_some(a)
+    if !st.names.prefix(c).is_anon() || st.names.find_sym("outParam").is_none_or(|s| st.names.part(c) != crate::name::Part::Str(s)) {
+        return Ok(Some((e, false)));
+    }
+    let name = super::super::syntax::lean_name_owned(&mut rt.host, c);
+    Ok((super::super::boundary::reducibility_status_cached(rt, env, name.borrow())? == 0).then_some((a, true)))
 }
 
 /// The level `u` of the `Sort u` that `n` arguments lead to in the type `ty`, when its binders are all there.
 fn sort_after<C: Core>(rt: &mut Rt<H<C>>, mut ty: Expr, n: usize) -> Option<Level> {
-    let st = rt.elab().m.st_ref();
     for _ in 0..n {
-        let E::Pi(_, _, _, b) = st.get(ty) else { return None };
+        let E::Pi(_, _, _, b) = node(rt, ty) else { return None };
         ty = b;
     }
-    match st.get(ty) { E::Sort(u) => Some(u), _ => None }
+    match node(rt, ty) { E::Sort(u) => Some(u), _ => None }
 }
 
 /// `Level.isAlwaysZero` of `u`, a level in the constant's parameters, none when a level given for one has metavariables.
@@ -79,23 +89,23 @@ fn zero_in<C: Core>(rt: &mut Rt<H<C>>, u: Level, params: &[Name], levels: &[Leve
 /// or a look at the value of an argument.
 fn of_type<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, types: &mut SmallVec<[Expr; 16]>, mut ty: Expr, head: &Head<'_>) -> R<Option<Of>> {
     let outer = types.len();
-    while let E::Pi(_, _, d, b) = rt.elab().m.st_ref().get(ty) {
+    while let E::Pi(_, _, d, b) = node(rt, ty) {
         types.push(d);
         ty = b;
     }
     let mut args: SmallVec<[Expr; 8]> = SmallVec::new();
     let mut f = ty;
-    while let E::App(g, a) = rt.elab().m.st_ref().get(f) {
+    while let E::App(g, a) = node(rt, f) {
         args.push(a);
         f = g;
     }
     args.reverse();
-    match rt.elab().m.st_ref().get(f) {
+    match node(rt, f) {
         E::Sort(u) if args.is_empty() => Ok(Some(Of::Sort((types.len() == outer).then_some(u)))),
         // A free variable: its application is stuck, and no class.
         E::BVar(i) => {
             let Some(at) = types.len().checked_sub(i as usize + 1) else { return Ok(None) };
-            let ty = out_param(rt, types[at]).unwrap_or(types[at]);
+            let Some((ty, _)) = without_out_param(rt, env, types[at])? else { return Ok(None) };
             let Some(u) = sort_after(rt, ty, args.len()) else { return Ok(None) };
             Ok(zero(rt, u, head)?.map(|proof| Of::Value { proof, class: false }))
         }
@@ -112,7 +122,7 @@ fn of_type<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, types: &mut SmallVec<[Expr;
                     let params = projection.field(1);
                     if !params.is_scalar() { return Ok(None); }
                     let Some(&value) = args.get(params.unbox()) else { return Ok(None) };
-                    if !matches!(rt.elab().m.st_ref().get(value), E::BVar(_)) { return Ok(None); }
+                    if !matches!(node(rt, value), E::BVar(_)) { return Ok(None); }
                 }
                 _ => return Ok(None),
             }
@@ -128,19 +138,40 @@ fn of_type<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, types: &mut SmallVec<[Expr;
     }
 }
 
+/// Set `used` at each of its binders that `e` mentions, under all of them or the first `outer`.
+fn mark_used<C: Core>(rt: &mut Rt<H<C>>, e: Expr, outer: usize, used: &mut [bool]) {
+    let mut todo: SmallVec<[(Expr, usize); 32]> = smallvec::smallvec![(e, 0)];
+    let mut seen: rustc_hash::FxHashSet<(Expr, usize)> = Default::default();
+    while let Some((e, under)) = todo.pop() {
+        // None of them in it.
+        let range = rt.elab().m.st_ref().ex.lbr(e);
+        if range < crate::expr::LBR_SATURATED && range as usize <= under { continue; }
+        let n = node(rt, e);
+        if !matches!(n, E::BVar(_)) && !seen.insert((e, under)) { continue; }
+        match n {
+            E::BVar(i) => if let Some(at) = (i as usize).checked_sub(under).and_then(|i| outer.checked_sub(i + 1)) { used[at] = true },
+            E::App(f, a) => todo.extend([(f, under), (a, under)]),
+            E::Lam(_, _, d, b) | E::Pi(_, _, d, b) => todo.extend([(d, under), (b, under + 1)]),
+            E::Let(_, t, v, b, _) => todo.extend([(t, under), (v, under), (b, under + 1)]),
+            E::Proj(_, _, x) | E::MData(_, x) => todo.push((x, under)),
+            _ => {}
+        }
+    }
+}
+
 /// The kinds of the first `n` arguments of a constant of the type `ty`.
 fn kinds<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut ty: Expr, n: usize, head: &Head<'_>) -> R<Option<SmallVec<[Kind; 16]>>> {
     let mut binders: SmallVec<[(Expr, BI); 16]> = SmallVec::new();
     for _ in 0..n {
-        let E::Pi(_, bi, d, b) = rt.elab().m.st_ref().get(ty) else { return Ok(None) };
+        let E::Pi(_, bi, d, b) = node(rt, ty) else { return Ok(None) };
         binders.push((d, bi));
         ty = b;
     }
     let mut types: SmallVec<[Expr; 16]> = SmallVec::new();
-    let mut out = SmallVec::new();
+    let mut out: SmallVec<[Kind; 16]> = SmallVec::new();
     for (i, &(d, bi)) in binders.iter().enumerate() {
-        let inner = out_param(rt, d);
-        let of = of_type(rt, env, &mut types, inner.unwrap_or(d), head)?;
+        let Some((inner, is_out)) = without_out_param(rt, env, d)? else { return Ok(None) };
+        let of = of_type(rt, env, &mut types, inner, head)?;
         types.truncate(i);
         types.push(d);
         out.push(match of {
@@ -148,16 +179,21 @@ fn kinds<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut ty: Expr, n: usize, head:
             Some(Of::Sort(u)) => {
                 let prop = match u { Some(u) => zero(rt, u, head)?, None => Some(false) };
                 let Some(prop) = prop else { return Ok(None) };
-                // Lean's `hasFwdDeps`: a later argument's type mentions it, or the result's.
-                let st = rt.elab().m.st_ref();
-                let used = !prop && (st.has_loose_bvar(ty, (n - 1 - i) as u32)
-                    || binders[i + 1..].iter().enumerate().any(|(k, &(d, _))| st.has_loose_bvar(d, k as u32)));
-                if used { Kind::TypeFormer } else { Kind::Relevant }
+                if prop { Kind::Relevant } else { Kind::TypeFormer }
             }
             Some(Of::Value { proof: true, .. }) => Kind::Proof,
             Some(Of::Value { class, .. }) if class || bi == BI::Inst => Kind::InstImplicit,
-            Some(Of::Value { .. }) => if inner.is_some() { Kind::OutParam } else { Kind::Relevant },
+            Some(Of::Value { .. }) => if is_out { Kind::OutParam } else { Kind::Relevant },
         });
+    }
+    // A type former is one when Lean's `hasFwdDeps` holds: a later argument's type mentions it, or the result's.
+    if let Some(first) = out.iter().position(|&k| k == Kind::TypeFormer) {
+        let mut used: SmallVec<[bool; 16]> = smallvec::smallvec![false; n];
+        for (i, &(d, _)) in binders.iter().enumerate().skip(first + 1) { mark_used(rt, d, i, &mut used); }
+        mark_used(rt, ty, n, &mut used);
+        for (kind, used) in out.iter_mut().zip(used) {
+            if *kind == Kind::TypeFormer && !used { *kind = Kind::Relevant; }
+        }
     }
     Ok(Some(out))
 }

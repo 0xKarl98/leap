@@ -42,6 +42,23 @@ run_meta do
   discard <| isLevelDefEq u Level.zero
   logInfo m!"{← kinds (mkConst ``sorted [u]) 2}"
 
+-- `outParam` is a definition like another one, and is unfolded while it is reducible.
+def outClass (_ : outParam (Inhabited Nat)) : Nat := 0
+def outProp (p : outParam Prop) (_ : p) : Nat := 0
+def outInside (_ : ∀ α : outParam Type, α → α) : Nat := 0
+
+run_meta do
+  let ask : MetaM Unit := do
+    logInfo m!"{← kinds (mkConst ``outClass) 1} {← kinds (mkConst ``outProp) 2} {← kinds (mkConst ``outInside) 1} {← kinds (.const ``Membership.mem [.one, .one]) 5}"
+  let plain ← getEnv
+  ask
+  setReducibilityStatus ``outParam .irreducible
+  ask
+  setReducibilityStatus ``outParam .semireducible
+  ask
+  setEnv plain
+  ask
+
 -- Kinds read off a type: arguments that depend on earlier ones, projections, classes as explicit arguments, propositions.
 structure Carried where
   Elem : Type
