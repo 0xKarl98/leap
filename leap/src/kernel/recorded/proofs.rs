@@ -138,15 +138,21 @@ pub(super) enum Nodes<'a> {
     These(&'a [u32]),
 }
 
-/// A fingerprint, with the doubt about the constants in the term. Without a constant for a name, or of what no proof has, it
-/// says nothing.
-type Print = (u128, Doubt);
-
-/// The fingerprints of some of a listing's nodes.
-pub(super) struct Prints(FxHashMap<u32, Print>);
+/// The fingerprints of some of a listing's nodes, each with the doubt about the constants in it. Without a constant for a
+/// name, or of what no proof has, a fingerprint says nothing.
+pub(super) enum Prints {
+    /// By the numbers of the nodes, in two tables: a pair of them would take almost twice the memory.
+    All(Vec<u128>, Vec<Doubt>),
+    Few(FxHashMap<u32, (u128, Doubt)>),
+}
 
 impl Prints {
-    fn get(&self, node: u32) -> Option<Print> { self.0.get(&node).copied() }
+    fn get(&self, node: u32) -> Option<(u128, Doubt)> {
+        match self {
+            Self::All(prints, doubts) => Some((*prints.get(node as usize)?, doubts[node as usize])),
+            Self::Few(prints) => prints.get(&node).copied(),
+        }
+    }
 
     /// Whether the term `node` has the fingerprint `recorded`, and the doubt about its constants; none for no node.
     pub(super) fn is(&self, node: u32, recorded: u128) -> Option<(bool, Doubt)> {
@@ -166,9 +172,9 @@ pub(super) fn fingerprints(listing: &ConstSection<'_>, levels: &[u128], places: 
         ById::Few(places) => ById::Few(places.iter().map(|(&id, &place)| (id, constant(place))).collect()),
     };
     const NOTHING: (u128, Doubt) = (0, Doubt::Missing);
-    let print = |node: u32, prints: &dyn Fn(u32) -> Option<Print>| {
+    let print = |node: u32, prints: &Prints| {
         // A node is after those it has.
-        let of = |child: crate::expr::Expr| prints(child.0).unwrap_or(NOTHING);
+        let of = |child: crate::expr::Expr| prints.get(child.0).unwrap_or(NOTHING);
         let named = |name: crate::name::Name| constants.get(name.0).unwrap_or(NOTHING);
         let compound = |tag, parts: &[(u128, Doubt)]| parts.iter().fold((tagged(tag), Doubt::Sure), |(h, doubt), &(part, other)| (absorb_wide(h, part), doubt.max(other)));
         match listing.expr_view(node) {
@@ -195,67 +201,48 @@ pub(super) fn fingerprints(listing: &ConstSection<'_>, levels: &[u128], places: 
             E::Proj(_, ProjIndex::Big(_), _) | E::FVar(_) | E::MVar(_) => NOTHING,
         }
     };
-    let mut made = Prints(FxHashMap::default());
     match nodes {
         Nodes::Below(below) => {
-            let mut pages: Vec<Option<Page>> = (0..below.last_user.len()).map(|_| None).collect();
-            // The pages that no node needs after each one.
-            let mut done = vec![Vec::new(); pages.len()];
-            for (page, &user) in below.last_user.iter().enumerate() { done[page.max(user as usize / PAGE)].push(page); }
-            let mut roots = below.roots.iter().copied().peekable();
-            for page in 0..pages.len() {
-                let first = (page * PAGE) as u32;
-                for node in (first..first + PAGE as u32).filter(|&node| below.has(node)) {
-                    let print = print(node, &|child| {
-                        let (prints, doubts) = pages[child as usize / PAGE].as_ref()?;
-                        Some((prints[child as usize % PAGE], doubts[child as usize % PAGE]))
-                    });
-                    let (prints, doubts) = pages[page].get_or_insert_with(|| (vec![0; PAGE].into(), vec![Doubt::Missing; PAGE].into()));
-                    (prints[node as usize % PAGE], doubts[node as usize % PAGE]) = print;
-                    if roots.next_if_eq(&node).is_some() { made.0.insert(node, print); }
-                }
-                for unneeded in std::mem::take(&mut done[page]) { pages[unneeded] = None; }
+            let mut made = Prints::All(vec![0; below.count], vec![Doubt::Missing; below.count]);
+            for node in (0..below.count as u32).filter(|&node| below.has(node)) {
+                let (print, doubt) = print(node, &made);
+                let Prints::All(prints, doubts) = &mut made else { unreachable!() };
+                prints[node as usize] = print;
+                doubts[node as usize] = doubt;
             }
+            made
         }
         Nodes::These(nodes) => {
-            made.0.reserve(nodes.len());
+            let mut made = Prints::Few(FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default()));
             for &node in nodes {
-                let print = print(node, &|child| made.get(child));
-                made.0.insert(node, print);
+                let print = print(node, &made);
+                let Prints::Few(prints) = &mut made else { unreachable!() };
+                prints.insert(node, print);
             }
+            made
         }
     }
-    made
 }
-
-/// How many nodes' fingerprints are kept, and dropped, together.
-const PAGE: usize = 4096;
-
-/// The fingerprints of a page of nodes, in two tables: pairs of them would take almost twice the memory.
-type Page = (Box<[u128]>, Box<[Doubt]>);
 
 /// Some of a listing's nodes, with all those below them, by their numbers.
 pub(super) struct Below {
-    /// The terms that all others are below, in order.
-    roots: Vec<u32>,
+    /// How many there are up to the last.
+    count: usize,
     marks: Vec<u64>,
-    /// Of each page of nodes up to the last root, the last node that has one of them, or 0.
-    last_user: Vec<u32>,
 }
 
 impl Below {
-    fn has(&self, node: u32) -> bool { self.marks.get(node as usize / 64).is_some_and(|word| word >> (node % 64) & 1 != 0) }
+    fn has(&self, node: u32) -> bool { self.marks[node as usize / 64] >> (node % 64) & 1 != 0 }
 }
 
 /// The nodes of the terms `roots` of the listing, in one pass over it, and the names of the constants and structures in them, in order.
 pub(super) fn below(listing: &ConstSection<'_>, roots: impl IntoIterator<Item = u32>) -> (Below, Vec<u32>) {
     let mut marks = vec![0u64; listing.total_node_count().div_ceil(64)];
-    let mut roots: Vec<u32> = roots.into_iter().filter(|&root| (root as usize) < listing.total_node_count()).collect();
-    roots.sort_unstable();
-    roots.dedup();
-    for &root in &roots { marks[root as usize / 64] |= 1 << (root % 64); }
-    let last = roots.last().copied();
-    let mut last_user = vec![0; last.map_or(0, |last| last as usize / PAGE + 1)];
+    let mut last = None;
+    for root in roots.into_iter().filter(|&root| (root as usize) < listing.total_node_count()) {
+        marks[root as usize / 64] |= 1 << (root % 64);
+        last = last.max(Some(root));
+    }
     let mut seen = vec![false; listing.name_count()];
     for word in (0..last.map_or(0, |last| last as usize / 64 + 1)).rev() {
         // The highest first: a node is after those it has, which can be of the same word.
@@ -263,11 +250,7 @@ pub(super) fn below(listing: &ConstSection<'_>, roots: impl IntoIterator<Item = 
         while left != 0 {
             let bit = 63 - left.leading_zeros();
             let node = word as u32 * 64 + bit;
-            let mut mark = |child: crate::expr::Expr| if child.0 < node {
-                marks[child.0 as usize / 64] |= 1 << (child.0 % 64);
-                let user = &mut last_user[child.0 as usize / PAGE];
-                *user = node.max(*user);
-            };
+            let mut mark = |child: crate::expr::Expr| if child.0 < node { marks[child.0 as usize / 64] |= 1 << (child.0 % 64); };
             match listing.expr_view(node) {
                 E::Const(name, _) => seen[name.0 as usize] = true,
                 E::Proj(name, _, a) => {
@@ -282,7 +265,7 @@ pub(super) fn below(listing: &ConstSection<'_>, roots: impl IntoIterator<Item = 
             left = marks[word] & ((1 << bit) - 1);
         }
     }
-    (Below { roots, marks, last_user }, (0..seen.len() as u32).filter(|&id| seen[id as usize]).collect())
+    (Below { count: last.map_or(0, |last| last as usize + 1), marks }, (0..seen.len() as u32).filter(|&id| seen[id as usize]).collect())
 }
 
 /// The nodes of the terms `roots`, in order, and the names of the constants and structures in them.
