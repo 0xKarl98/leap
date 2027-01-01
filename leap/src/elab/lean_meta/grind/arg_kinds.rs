@@ -49,7 +49,7 @@ fn key<C: Core>(
         return Ok(None);
     }
     let Some(args) = n.small() else { return Ok(None) };
-    let data = super::super::handles::expr_flags(rt, f.erase())?;
+    let data = super::super::handles::expr_data(rt, f.erase())?;
     let config = ctx.keyed_config().key();
     Ok((data & (3 << 41) == 0).then(|| Key { hash: data as u32, args, config, options: core.option_flags() }))
 }
