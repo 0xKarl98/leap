@@ -70,6 +70,8 @@ const TAG_MODULE: u8 = 0x10;
 const TAG_ERROR: u8 = 0xFE;
 const TAG_EOF: u8 = 0xFF;
 
+// One batch must accommodate large import closures, but each hash costs the parent cache lookups.
+const MAX_PARTIAL_HASHES: usize = 32 * 1024;
 const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WIRE_COUNT: usize = 32 * 1024 * 1024;
 
@@ -3631,7 +3633,9 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
     let discover_ms = t_disc.elapsed().as_millis() as u64;
 
     if let Some(partials) = partials {
-        let hashes = partials.into_inner().unwrap();
+        let mut hashes = partials.into_inner().unwrap();
+        hashes.sort_unstable();
+        hashes.dedup();
         if !hashes.is_empty() {
             return writer.u8(TAG_PARTIAL)
                 .and_then(|()| writer.bytes(bytemuck::cast_slice(&hashes)))
@@ -5691,37 +5695,60 @@ fn feed_module_flat(
     Ok(())
 }
 
+type DecoderReader = WireReader<BufReader<std::process::ChildStdout>>;
+type DecoderStream = (std::process::Child, DecoderReader);
+
 /// Only the hashes come from the decoder. Paths and download locations come from the user's cache.
-fn complete_decoder_partials(bytes: &[u8]) -> Result<(), String> {
-    let hashes: &[Hash] = bytemuck::try_cast_slice(bytes).map_err(|_| "invalid decoder artifact hashes")?;
-    if hashes.is_empty() {
+fn complete_decoder_partials(mut child: Decoder, mut reader: DecoderReader) -> Result<(), String> {
+    let len = reader.u32()? as usize;
+    if len == 0 {
         return Err("empty decoder artifact request".into());
     }
-    super::partial::complete_all(&crate::artifact::user_cache(), hashes).map_err(|e| e.to_string())?;
-    Ok(())
+    if !len.is_multiple_of(size_of::<Hash>()) {
+        return Err("invalid decoder artifact hashes".into());
+    }
+    let count = len / size_of::<Hash>();
+    if count > MAX_PARTIAL_HASHES {
+        return Err(format!("too many decoder artifact hashes: {count} (limit {MAX_PARTIAL_HASHES})"));
+    }
+    let mut hashes = vec![Hash::default(); count];
+    reader.r.read_exact(bytemuck::cast_slice_mut(&mut hashes)).map_err(|e| format!("decoder stream truncated: {e}"))?;
+    finish_child(child.0.take().unwrap(), &mut reader)?;
+    super::partial::complete_requested(&crate::artifact::user_cache(), &hashes).map_err(|e| e.to_string())
 }
 
-/// A confined decoder may request one batch of deferred proofs before replay.
-fn spawn_decoder_child(req: &DecodeRequest) -> Result<(std::process::Child, WireReader<BufReader<std::process::ChildStdout>>), String> {
+/// A confined decoder may request one batch per check, including a restart with exact views.
+fn spawn_decoder_child(
+    req: &DecodeRequest,
+    requested: &mut bool,
+    spawn: &mut impl FnMut(&DecodeRequest) -> Result<DecoderStream, String>,
+) -> Result<(std::process::Child, DecoderReader, PipeHeader), String> {
     use std::io::BufRead;
-    let (child, mut reader) = spawn_decoder_once(req)?;
-    let mut child = Decoder(Some(child));
-    if req.sandbox_ro_paths.is_some()
-        && reader.r.fill_buf().map_err(|e| format!("decoder pipe read: {e}"))?.first() == Some(&TAG_PARTIAL)
-    {
-        reader.u8()?;
-        let bytes = reader.bytes()?;
-        finish_child(child.0.take().unwrap(), &mut reader)?;
-        complete_decoder_partials(&bytes)?;
-        // The next stream must start with a normal header or error, never another request.
-        return spawn_decoder_once(req);
+    loop {
+        let (child, mut reader) = spawn(req)?;
+        let mut child = Decoder(Some(child));
+        if req.sandbox_ro_paths.is_some()
+            && reader.r.fill_buf().map_err(|e| format!("decoder pipe read: {e}"))?.first() == Some(&TAG_PARTIAL)
+        {
+            if *requested {
+                return Err("decoder requested artifact completion more than once per check".into());
+            }
+            *requested = true;
+            reader.u8()?;
+            complete_decoder_partials(child, reader)?;
+            continue;
+        }
+        let header = reader.read_header(&req.targets)?;
+        return Ok((child.0.take().unwrap(), reader, header));
     }
-    Ok((child.0.take().unwrap(), reader))
 }
 
 /// Spawn the fresh isolated decoder child process and send `req` on its stdin.
-fn spawn_decoder_once(req: &DecodeRequest) -> Result<(std::process::Child, WireReader<BufReader<std::process::ChildStdout>>), String> {
+fn spawn_decoder_once(req: &DecodeRequest) -> Result<DecoderStream, String> {
+    #[cfg(not(test))]
     let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
+    #[cfg(test)]
+    let exe = tests::decoder_exe().ok_or("build leap-elab before running the sandboxed decoder")?;
     let mut child = Command::new(&exe)
         .arg("--leanchecker-decode-child")
         .stdin(Stdio::piped())
@@ -5779,39 +5806,8 @@ fn kill_child(mut child: std::process::Child) {
 /// Skips empty non-cone import modules so large Mathlib closures only open/commit the small active cone,
 /// passing each active module's minimal direct active import frontier to `begin_module_artifact` so
 /// kernel views match Lean's exact import closure.
-fn replay_views_isolated(
-    req: &DecodeRequest,
-    verbose: bool,
-    silent: bool,
-    k_threads: std::num::NonZeroUsize,
-    allowed_axioms_opt: Option<&[&str]>,
-) -> Result<AxiomCheckResult, String> {
-    let t_total = Instant::now();
-    let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
-    let (child, mut reader) = spawn_decoder_child(req)?;
-    let header = match reader.read_header(&req.targets) {
-        Ok(h) => h,
-        Err(e) => {
-            kill_child(child);
-            return Err(e);
-        }
-    };
-    replay_views_isolated_from(
-        child,
-        reader,
-        header,
-        req,
-        verbose,
-        silent,
-        t_total,
-        emit_timing,
-        k_threads,
-        allowed_axioms_opt,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-fn replay_views_isolated_from(
+fn replay_views_isolated(
     child: std::process::Child,
     mut reader: WireReader<BufReader<std::process::ChildStdout>>,
     header: PipeHeader,
@@ -6452,7 +6448,7 @@ pub(super) fn run_isolated_check(
     if !req.fresh && req.skip_import_thm_proofs && req.targets.len() >= 16 && total_threads.get() >= 2 {
         return run_isolated_check_sharded(req, verbose, silent, total_threads.get());
     }
-    let res = run_isolated_check_inner(req, verbose, silent, None, total_threads)?;
+    let res = run_isolated_check_inner(req, verbose, silent, None, total_threads, spawn_decoder_once)?;
     if let Some(err) = res.kernel_error {
         return Err(err);
     }
@@ -6570,7 +6566,7 @@ fn run_isolated_check_sharded(
                         decode_threads: Some(k_per_worker.get()),
                         ..req.clone()
                     };
-                    match run_isolated_check_inner(&shard_req, verbose, silent, None, k_per_worker) {
+                    match run_isolated_check_inner(&shard_req, verbose, silent, None, k_per_worker, spawn_decoder_once) {
                         Ok(res) => {
                             if let Some(err) = res.kernel_error {
                                 failed.store(true, Ordering::Release);
@@ -6624,7 +6620,7 @@ pub(super) fn run_isolated_check_for_lake_check(
         return Err("leap check requires fresh mode with all theorem proofs checked".into());
     }
     complete_oleap_set_for_request(req)?;
-    run_isolated_check_inner(req, false, true, Some(allowed_axioms), kernel_threads())
+    run_isolated_check_inner(req, false, true, Some(allowed_axioms), kernel_threads(), spawn_decoder_once)
 }
 
 fn intern_dotted_kname(input: &mut Input, dotted: &str) -> kt::Name {
@@ -6646,6 +6642,7 @@ fn run_isolated_check_inner(
     silent: bool,
     allowed_axioms_opt: Option<&[&str]>,
     k_threads: std::num::NonZeroUsize,
+    mut spawn: impl FnMut(&DecodeRequest) -> Result<DecoderStream, String>,
 ) -> Result<AxiomCheckResult, String> {
     if allowed_axioms_opt.is_some() && (!req.fresh || req.skip_import_thm_proofs) {
         return Err("axiom-checked replay requires fresh mode with all theorem proofs checked".into());
@@ -6653,20 +6650,14 @@ fn run_isolated_check_inner(
     let t_total = Instant::now();
     let emit_timing = std::env::var_os("LEAP_CHECKER_TIMING").is_some();
 
-    let (child, mut reader) = spawn_decoder_child(req)?;
-    let header = match reader.read_header(&req.targets) {
-        Ok(h) => h,
-        Err(e) => {
-            kill_child(child);
-            return Err(e);
-        }
-    };
-
+    let mut requested = false;
+    let mut start = || spawn_decoder_child(req, &mut requested, &mut spawn);
+    let (child, mut reader, header) = start()?;
     let any_module_target = !req.fresh && header.mods.iter().any(|m| m.is_target && m.is_module);
     // Module-system targets use exact per-module views directly (reusing the already-spawned
     // decoder child) so hidden definitions and `import all` visibility are checked in one pass.
     if allowed_axioms_opt.is_none() && any_module_target {
-        return replay_views_isolated_from(
+        return replay_views_isolated(
             child,
             reader,
             header,
@@ -6686,7 +6677,11 @@ fn run_isolated_check_inner(
         move |r| finish_child(decoder.0.take().unwrap(), r),
     )? {
         FlatStreamOutcome::Done(res) => Ok(res),
-        FlatStreamOutcome::NeedViewsFallback => replay_views_isolated(req, verbose, silent, k_threads, allowed_axioms_opt),
+        FlatStreamOutcome::NeedViewsFallback => {
+            let t_total = Instant::now();
+            let (child, reader, header) = start()?;
+            replay_views_isolated(child, reader, header, req, verbose, silent, t_total, emit_timing, k_threads, allowed_axioms_opt)
+        }
     }
 }
 
@@ -7409,12 +7404,18 @@ mod tests {
         }
     }
 
+    // The unit-test executable runs libtest, not --leanchecker-decode-child.
+    pub(super) fn decoder_exe() -> Option<PathBuf> {
+        std::env::current_exe().ok()?.ancestors().map(|d| d.join("leap-elab")).find(|p| p.is_file())
+    }
+
     #[test]
     fn sandboxed_check_leaves_the_build_set_to_the_decoder() {
         use std::os::unix::fs::symlink;
         let root = leap_sys::fs::create_private_dir(&std::env::temp_dir(), "leap-check").unwrap();
         let set = root.join("set");
-        fs::create_dir_all(set.join("artifacts")).unwrap();
+        fs::create_dir(&set).unwrap();
+        symlink("..", set.join("artifacts")).unwrap();
         fs::write(set.join("format"), crate::artifact::hex(&crate::artifact::toolchain())).unwrap();
         fs::write(set.join("head.jsonl"), "").unwrap();
         fs::write(set.join(super::super::deps::BUILTIN_PARSER), "").unwrap();
@@ -7427,7 +7428,22 @@ mod tests {
             report_target_err: false, decode_threads: None, sandbox_ro_paths: Some(vec![set.clone()]),
         };
         assert!(super::super::deps::DependencySet::is_complete(&set));
-        complete_oleap_set_for_request(&req).unwrap();
+        let sandbox = leap_sys::sandbox::probe_available().is_ok() && decoder_exe().is_some();
+        let check = || run_isolated_check_for_lake_check(&req, &[]).err().expect("check must fail");
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        if sandbox {
+            // An empty manifest reaches the decoder without taking either lock.
+            assert_eq!(check(), "unknown module 'A'");
+
+            // Reading the external file would give a format error, not a denied open.
+            let hash = [1; 32];
+            fs::write(set.join("modules.txt"), format!("A {}\n", crate::artifact::hex(&hash))).unwrap();
+            fs::write(crate::artifact::path(&root, &hash), b"invalid artifact").unwrap();
+            let path = crate::artifact::path(&set.join("artifacts"), &hash);
+            assert_eq!(check(), format!("A: {}: {denied}", path.display()));
+        } else {
+            complete_oleap_set_for_request(&req).unwrap();
+        }
         assert!(!root.join("readers").exists() && !root.join("update").exists());
 
         // An incomplete set must not trigger even the fallback manifest read in the parent.
@@ -7435,10 +7451,57 @@ mod tests {
         fs::remove_file(set.join("modules.txt")).unwrap();
         fs::write(root.join("outside"), "A outside-field").unwrap();
         symlink("../outside", set.join("modules.txt")).unwrap();
-        complete_oleap_set_for_request(&req).unwrap();
+        if sandbox {
+            assert_eq!(check(), format!("{}: {denied}", set.join("modules.txt").display()));
+        } else {
+            complete_oleap_set_for_request(&req).unwrap();
+        }
         let err = load_set_index(&set).unwrap_err();
         assert!(err.contains("invalid artifact hash") && !err.contains("outside-field"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // A short scripted reply still goes through the child's pipe, exit check and restart logic.
+    fn decoder_reply(bytes: &[u8]) -> Result<DecoderStream, String> {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let reader = WireReader::new(BufReader::new(child.stdout.take().unwrap()));
+        Ok((child, reader))
+    }
+
+    fn check_decoder_requests(req: &DecodeRequest, hash: Hash, module: &DecodedMod) {
+        let req = DecodeRequest { targets: vec!["Dep".into(), "Top".into()], ..req.clone() };
+        let rejected = |replies: &[&[u8]], reason: &str| {
+            let mut replies = replies.iter();
+            let result = run_isolated_check_inner(&req, false, true, Some(&["P", "h"]), std::num::NonZeroUsize::MIN,
+                |_| decoder_reply(replies.next().expect("unexpected decoder restart")));
+            let err = result.err().expect("decoder request accepted");
+            assert!(err.contains(reason), "{err}");
+            assert!(replies.next().is_none());
+        };
+        let request = |bytes: &[u8]| {
+            let mut buf = vec![TAG_PARTIAL];
+            WireWriter::new(&mut buf).bytes(bytes).unwrap();
+            buf
+        };
+        rejected(&[&request(&[])], "empty decoder artifact request");
+        rejected(&[&request(&hash[..31])], "invalid decoder artifact hashes");
+        rejected(&[&request(&[0; 32])], "no record of a partial artifact");
+        // Refuse the length before reading the payload or looking up any records.
+        let mut oversized = vec![TAG_PARTIAL];
+        WireWriter::new(&mut oversized).u32(((MAX_PARTIAL_HASHES + 1) * size_of::<Hash>()) as u32).unwrap();
+        rejected(&[&oversized], "too many decoder artifact hashes");
+
+        // The first request names an artifact completed concurrently. Two sibling modules
+        // declaring the same axiom force the flat replay to restart with exact views.
+        let known = request(&hash);
+        let mut siblings = encode_header(&[("Dep", false, true), ("Top", false, true)]);
+        let mut writer = WireWriter::new(&mut siblings);
+        writer.write_module(0, module).unwrap();
+        writer.write_module(1, module).unwrap();
+        writer.write_eof(2, 0, 0, 0).unwrap();
+        rejected(&[&known, &known], "more than once per check");
+        rejected(&[&known, &siblings, &known], "more than once per check");
     }
 
     #[test]
@@ -7600,22 +7663,32 @@ mod tests {
                 targets: vec!["Dep".into()], oleap_set_dir: Some(check_set.clone()),
                 sandbox_ro_paths: Some(vec![check_set, cache.clone()]), ..stale_req
             };
+            // Two names for the same prefix must cost the parent only one lookup.
+            let hex = crate::artifact::hex(&dep_hash);
+            fs::write(check_req.oleap_set_dir.as_ref().unwrap().join("modules.txt"), format!("Dep {hex}\nAlias {hex}\n")).unwrap();
+            let mut aliases = check_req.clone();
+            aliases.targets.push("Alias".into());
             let mut request = Vec::new();
-            run_decode_child(check_req.clone(), &mut WireWriter::new(&mut request)).unwrap();
+            run_decode_child(aliases, &mut WireWriter::new(&mut request)).unwrap();
             let mut reader = WireReader::new(&request[..]);
             assert_eq!(reader.u8().unwrap(), TAG_PARTIAL);
-            let hashes = reader.bytes().unwrap();
-            assert_eq!(hashes, dep_hash);
+            assert_eq!(reader.bytes().unwrap(), dep_hash);
             assert!(reader.r.is_empty());
-            assert!(complete_decoder_partials(&hashes[..31]).is_err());
-            assert!(complete_decoder_partials(&[]).is_err());
+
             fs::write(served.join("pack"), &frame).unwrap();
-            complete_decoder_partials(&hashes).unwrap();
+            let result = if leap_sys::sandbox::probe_available().is_ok() && decoder_exe().is_some() {
+                run_isolated_check_for_lake_check(&check_req, &["P", "h"]).unwrap()
+            } else {
+                run_isolated_check_inner(&check_req, false, true, Some(&["P", "h"]), std::num::NonZeroUsize::MIN, |req| {
+                    let mut bytes = Vec::new();
+                    run_decode_child(req.clone(), &mut WireWriter::new(&mut bytes))?;
+                    decoder_reply(&bytes)
+                }).unwrap()
+            };
+            assert!(result.illegal_axioms.is_empty() && result.kernel_error.is_none());
             assert_eq!(fs::read(&dep_partial_store).unwrap(), dep_whole_bytes);
-            let mut stream = Vec::new();
-            run_decode_child(check_req.clone(), &mut WireWriter::new(&mut stream)).unwrap();
-            WireReader::new(&stream[..]).read_header(&check_req.targets).unwrap();
             assert!(Artifact::map(&dep_check, &dep_hash).unwrap().is_partial());
+            check_decoder_requests(&check_req, dep_hash, &dm_full);
         });
     }
 
