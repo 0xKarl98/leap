@@ -8629,7 +8629,7 @@ impl Workspace {
     /// Why the dependency modules `modules` are built from source, when that is since the leap cache can't be reached.
     fn why_from_source(&self, modules: &[&crate::build::plan::Module]) -> &'static str {
         let unreachable = self.unreachable.borrow();
-        if modules.iter().any(|m| m.package.as_ref().is_some_and(|p| unreachable.contains_key(p))) { " from source, as the leap cache can't be reached" } else { "" }
+        if modules.iter().any(|m| m.package.as_ref().is_some_and(|p| unreachable.contains_key(p))) { " from source, as the leap cache can't be reached (with a connection, `leap cache get` downloads them)" } else { "" }
     }
 
     /// The dependency set that the next build starts over: the workspace's, or of the modules that the user's cache has of it.

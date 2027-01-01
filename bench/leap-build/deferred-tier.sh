@@ -385,8 +385,8 @@ serve
 : > "$work/requests"
 leap env lean Scratch.lean > "$work/part-more.log" 2>&1 || { cat "$work/part-more.log" >&2; fail "part: lean failed on a file with other imports"; }
 grep -q "Dep.thm : Dep.val + 1 = 42" "$work/part-more.log" || { cat "$work/part-more.log" >&2; fail "part: lean printed something else for a file with other imports"; }
-# The manifest too, of which the failed download let go: it may have been what was wrong.
-grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && [ "$(grep -c manifests "$work/requests")" = 1 ] || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
+# Not the manifest, which stays when there was no connection.
+grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && ! grep -q manifests "$work/requests" || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
 # Now all that the derived files are of is here: the completion leaves its set ready, over which `lean` checks files with no request and no set
 # of the file's own, and makes it again when the cache has let go of it.
 leap cache complete > "$work/part-complete.log" 2>&1 || { cat "$work/part-complete.log" >&2; fail "part: the completion failed"; }
@@ -928,6 +928,9 @@ for how in up down written; do
   built=$(grep -o "Built \(Dep\|Base\)[A-Za-z0-9.]*" "$work/later.log" || true)
   [ -n "$ok" ] && grep -q "Built Later" "$work/later.log" && [ "$built" = "$([ $how = up ] || echo "Built Base.More")" ] \
     || { cat "$work/later.log" >&2; fail "later: the build did not get the module alone ($how)"; }
+  # It says why, and what to do, in the line that the editor shows too.
+  [ $how != down ] || grep -q "^Building dependency set (1 module: base; .* from source, as the leap cache can't be reached (with a connection, .leap cache get. downloads them)" "$work/later.log" \
+    || { cat "$work/later.log" >&2; fail "later: the build did not say why it makes the module from source"; }
   [ $how != up ] || grep -q "^downloaded base (1 modules" "$work/later.log" || { cat "$work/later.log" >&2; fail "later: the module was not downloaded alone"; }
 done
 
