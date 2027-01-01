@@ -562,11 +562,11 @@ pub(super) fn current_snapshot_tasks<C: Core>(rt: &mut Rt<MetaHost<C>>) -> Runti
     Ok(Obj::array_of(std::iter::empty()))
 }
 
-/// Whether `task`, a `SnapshotTask SnapshotTree`, and those below it are done.
-fn is_finished(task: Ref<'_>) -> bool {
+/// Whether `task`, a `SnapshotTask SnapshotTree`, and the tasks below it are done, or can't be before the open scope ends.
+fn is_settled<C: Core>(rt: &Rt<MetaHost<C>>, task: Ref<'_>) -> bool {
     match lean_rt::tasks::try_result(task.field(3)) {
-        Ok(Some(tree)) => tree.field(1).as_array().expect("a snapshot's children").iter().all(is_finished),
-        Ok(None) => false,
+        Ok(Some(tree)) => tree.field(1).as_array().expect("a snapshot's children").iter().all(|task| is_settled(rt, task)),
+        Ok(None) => lean_rt::tasks::completes_after_scope(rt, task.field(3)),
         // One that failed says so when it is reported.
         Err(_) => true,
     }
@@ -726,7 +726,7 @@ impl<C: Core> Elab<C> {
                 .filter_map(|log| log.snapshot_tasks.as_ref().map(|tasks| tasks.0.clone())).collect()
         };
         // What keeps a task from going on is an error where it is reported.
-        let _ = lean_rt::tasks::run_until(rt, || logged.iter().all(|tasks| tasks.borrow().iter().all(is_finished)));
+        let _ = lean_rt::tasks::run_until(rt, |rt| logged.iter().all(|tasks| tasks.borrow().iter().all(|task| is_settled(rt, task))));
         let mut failure = None;
         for tasks in logged {
             let lasting = match env::publish_value(rt, tasks.borrow()) {

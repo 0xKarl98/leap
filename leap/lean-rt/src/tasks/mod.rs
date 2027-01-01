@@ -146,6 +146,8 @@ struct Fiber {
     sleeping: bool,
     /// Whether the scope its task belongs to is closing ([`finish_scope`]): it can't wait any more.
     ended: bool,
+    /// Its wait fails: what it waits for comes only after the open scope, to which it belongs ([`waits_in_vain`]).
+    in_vain: bool,
     /// What it runs first, taking the runtime.
     start: Option<Box<dyn FnOnce(*mut c_void)>>,
     /// The task whose value this fiber computes, if it is not the original thread.
@@ -361,6 +363,49 @@ fn runnable<H: Host>(rt: &Rt<H>) -> impl Iterator<Item = usize> + '_ {
 /// Whether [`next_fiber`] has one.
 fn can_go_on<H: Host>(rt: &Rt<H>) -> bool { runnable(rt).any(|f| !waits_for_command(rt, f)) }
 
+/// Whether `task` has no result before the open scope ends, whatever event comes: a task around the scope computes it, or what
+/// it waits for. Who resolves a promise isn't known, so one can have its result any time.
+pub fn completes_after_scope<H: Host>(rt: &Rt<H>, task: Ref<'_>) -> bool { completes_after(rt, task, &mut Default::default()) }
+
+fn completes_after<H: Host>(rt: &Rt<H>, task: Ref<'_>, seen: &mut rustc_hash::FxHashSet<usize>) -> bool {
+    if !matches!(value(rt, task), Ok(None)) { return false; }
+    // Tasks that wait for each other don't wait for the scope's end.
+    if !seen.insert(task.addr()) { return false; }
+    let is_task = |other: &Obj| other.borrow().addr() == task.addr();
+    let computes = |f: &Option<Fiber>| f.as_ref().is_some_and(|f| f.task.as_ref().is_some_and(is_task));
+    if let Some(i) = rt.tasks.sched.fibers.iter().position(computes) { return !in_place(rt, i) || waits_after(rt, i, seen); }
+    if let Some(work) = rt.background_tasks.iter().find(|work| is_task(&work.task)) { return work.place(rt) == Place::Elsewhere; }
+    if let Some(queued) = rt.tasks.ready.iter().flatten().find(|t| is_task(t)) { return !can_start(rt, queued); }
+    rt.tasks.dependents.values().find_map(|(source, waiting)| Some((source, waiting.iter().find(|t| is_task(t))?)))
+        .is_some_and(|(source, dependent)| !can_start(rt, dependent) || completes_after(rt, source.borrow(), seen))
+}
+
+/// Whether fiber `f` waits only for tasks that have no result before the open scope ends.
+fn waits_after<H: Host>(rt: &Rt<H>, f: usize, seen: &mut rustc_hash::FxHashSet<usize>) -> bool {
+    if !rt.tasks.sched.fibers[f].as_ref().is_some_and(|f| f.blocked) { return false; }
+    let mut awaited = rt.tasks.waiters.values().filter(|(_, waiting)| waiting.contains(&f)).peekable();
+    awaited.peek().is_some() && awaited.all(|(task, _)| completes_after(rt, task.borrow(), seen))
+}
+
+/// A fiber of the open scope whose wait can't end before the scope does, which ends only after the fiber.
+fn waits_in_vain<H: Host>(rt: &Rt<H>) -> Option<usize> {
+    let s = &rt.tasks.sched;
+    let is_here = |i: usize| match &s.fibers[i] {
+        Some(_) if i == s.current => H::task_scope(rt).is_some_and(|scope| H::scope_place(rt, scope) == Place::Here),
+        Some(f) => H::task_place(rt, &f.ctx.host) == Place::Here,
+        None => false,
+    };
+    (0..s.fibers.len()).find(|&i| is_here(i) && waits_after(rt, i, &mut Default::default()))
+}
+
+/// End the wait of a fiber that [`waits_in_vain`]: whether there was one.
+fn end_vain_wait<H: Host>(rt: &mut Rt<H>) -> bool {
+    let Some(i) = waits_in_vain(rt) else { return false };
+    rt.tasks.sched.fibers[i].as_mut().unwrap().in_vain = true;
+    wake(rt, i);
+    true
+}
+
 /// Whether [`next_of_any`] has one.
 fn can_run<H: Host>(rt: &Rt<H>) -> bool { runnable(rt).next().is_some() }
 
@@ -368,7 +413,7 @@ fn can_run<H: Host>(rt: &Rt<H>) -> bool { runnable(rt).next().is_some() }
 fn current<H: Host>(rt: &mut Rt<H>) -> usize {
     let s = &mut rt.tasks.sched;
     if s.fibers.is_empty() {
-        s.fibers.push(Some(Fiber { stack: None, sp: std::ptr::null_mut(), ctx: Context::new(crate::interp::Stack::none()), blocked: false, queued: false, suspended_at: None, ready_since: None, event_callback: None, io_request: None, sleeping: false, ended: false, start: None, task: None }));
+        s.fibers.push(Some(Fiber { stack: None, sp: std::ptr::null_mut(), ctx: Context::new(crate::interp::Stack::none()), blocked: false, queued: false, suspended_at: None, ready_since: None, event_callback: None, io_request: None, sleeping: false, ended: false, in_vain: false, start: None, task: None }));
     }
     s.current
 }
@@ -488,7 +533,7 @@ fn spawn<H: Host>(rt: &mut Rt<H>, task: Obj, host: HostState, run: impl FnOnce(&
     let s = &mut rt.tasks.sched;
     let mut ctx = Context::new(interp);
     ctx.host = host;
-    let fiber = Fiber { stack: Some(stack), sp, ctx, blocked: false, queued: false, suspended_at: None, ready_since: None, event_callback: None, io_request: None, sleeping: false, ended: false, start: Some(start), task: Some(task) };
+    let fiber = Fiber { stack: Some(stack), sp, ctx, blocked: false, queued: false, suspended_at: None, ready_since: None, event_callback: None, io_request: None, sleeping: false, ended: false, in_vain: false, start: Some(start), task: Some(task) };
     let id = match s.fibers.iter().position(|f| f.is_none()) {
         Some(i) => {
             s.fibers[i] = Some(fiber);
@@ -550,7 +595,8 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
     fiber.blocked = true;
     fiber.suspended_at = Some(begun);
     let result = (|| {
-        while !ended(rt) && !goes_on(rt, cur) {
+        let in_vain = |rt: &Rt<H>| rt.tasks.sched.fibers[cur].as_ref().unwrap().in_vain;
+        while !ended(rt) && !in_vain(rt) && !goes_on(rt, cur) {
             if let Some(next) = next_fiber(rt) {
                 // Woken already, and only letting a command go first: no other event wakes it.
                 if !blocked(rt) { rt.tasks.sched.queue(cur, false); }
@@ -558,7 +604,7 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
             } else if !run_ready(rt)? {
                 // Both can wake a fiber without starting one.
                 let goes_on = |rt: &Rt<H>| goes_on(rt, cur) || can_go_on(rt);
-                if process_shared_completions(rt, true)? || goes_on(rt) { continue; }
+                if process_shared_completions(rt, true)? || goes_on(rt) || end_vain_wait(rt) { continue; }
                 if wait_for_threads(rt, |rt| !goes_on(rt))? { continue; }
                 if !blocked(rt) || can_run(rt) {
                     if crate::prims::uv::poll_nowait(rt)? {
@@ -573,22 +619,23 @@ pub(crate) fn block<H: Host>(rt: &mut Rt<H>) -> R<()> {
                 } else if !crate::prims::uv::run_once(rt)? {
                     return trap(if rt.tasks.sched.runnable.is_empty() && rt.tasks.ready.iter().all(VecDeque::is_empty) {
                         "waiting on something no running task or event can bring about"
-                    } else {
-                        "waiting inside a realization or a command's linters on a task of the elaboration around them, which goes on only after them"
-                    });
+                    } else { IN_VAIN });
                 }
             }
         }
-        if ended(rt) { trap(SCOPE_ENDED) } else { Ok(()) }
+        if ended(rt) { trap(SCOPE_ENDED) } else if in_vain(rt) { trap(IN_VAIN) } else { Ok(()) }
     })();
     let fiber = rt.tasks.sched.fibers[cur].as_mut().unwrap();
-    fiber.blocked = false;
+    (fiber.blocked, fiber.in_vain) = (false, false);
     (fiber.suspended_at, fiber.ready_since) = (None, None);
     result
 }
 
 /// How a task fails that waits when the scope it belongs to closes.
 const SCOPE_ENDED: &str = "a task ends with the realization it was started in";
+
+/// How a wait fails that can't end before the scope it is in does.
+const IN_VAIN: &str = "waiting inside a realization or a command's linters on a task of the elaboration around them, which goes on only after them";
 
 /// If a task waits for another thread, wait a moment for one of those to complete it, unless something else happened that
 /// `idle` no longer holds after.
@@ -649,10 +696,11 @@ fn step<H: Host>(rt: &mut Rt<H>, cur: usize) -> R<bool> {
     Ok(true)
 }
 
-/// Let the other tasks run until `done`, or until none of them, no event and no other thread can bring them on.
-pub fn run_until<H: Host>(rt: &mut Rt<H>, done: impl Fn() -> bool) -> R<()> {
+/// Let the other tasks run until `done`, or until none of them, no event and no other thread can bring them on. What can't be done
+/// before the open scope ends ([`completes_after_scope`]) is `done`'s to leave out: an unrelated event can go on for long.
+pub fn run_until<H: Host>(rt: &mut Rt<H>, done: impl Fn(&Rt<H>) -> bool) -> R<()> {
     let cur = current(rt);
-    while !done() && (step(rt, cur)? || done() || wait_for_threads(rt, |rt| !done() && !can_go_on(rt))? || crate::prims::uv::run_once(rt)?) {}
+    while !done(rt) && (step(rt, cur)? || done(rt) || end_vain_wait(rt) || wait_for_threads(rt, |rt| !done(rt) && !can_go_on(rt))? || crate::prims::uv::run_once(rt)?) {}
     Ok(())
 }
 
@@ -2157,7 +2205,7 @@ mod tests {
         let (own_promise, own) = waiting_task(&mut rt, 7);
         resolve(&mut rt, promise.borrow(), Obj::scalar(0)).unwrap();
         resolve(&mut rt, own_promise.borrow(), Obj::scalar(0)).unwrap();
-        run_until(&mut rt, || false).unwrap();
+        run_until(&mut rt, |_| false).unwrap();
         assert!(outer.borrow().task_result().is_none());
         assert_eq!(own.borrow().task_result().unwrap().unbox(), 7);
         finish_scope(&mut rt);
@@ -2215,6 +2263,50 @@ mod tests {
         assert_eq!(task_value(&mut rt, outer).unwrap().borrow().unbox(), 5);
     }
 
+    /// It fails at once, also while an event from around the scope can still come, whoever of the scope waits, and however far
+    /// away the task is that the scope holds up. So does a wait for a logged task ([`run_until`]).
+    #[test]
+    fn a_vain_wait_in_a_scope_does_not_wait_for_unrelated_events() {
+        let _event_loop = crate::interp::tests::TASK_UV_TEST.lock().unwrap();
+        for case in 0..4 {
+            let mut rt = Rt::new(Scoped { open: 0, running: 0 });
+            let (sender, receiver) = background_work::<usize>().unwrap();
+            // It ends the test if the wait goes on with the event.
+            let (caller, returned) = std::sync::mpsc::channel::<()>();
+            let watchdog = std::thread::spawn(move || {
+                let in_time = returned.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+                sender.finish(3);
+                in_time
+            });
+            let (promise, outer) = waiting_task(&mut rt, 5);
+            let identity = identity(&mut rt);
+            let after = submit(&mut rt, BIND, outer.clone(), identity, 0).unwrap();
+            Scoped::enter(&mut rt, 1);
+            resolve(&mut rt, promise.borrow(), Obj::scalar(0)).unwrap();
+            match case {
+                0 | 1 => {
+                    let error = task_value(&mut rt, if case == 0 { outer.clone() } else { after.clone() }).err().expect("the task can't go on");
+                    assert_eq!(error.0, IN_VAIN);
+                }
+                2 => {
+                    let own = pending_task(&mut rt, Obj::scalar(0));
+                    let awaited = outer.clone();
+                    spawn(&mut rt, own.clone(), HostState::default(), move |rt| task_value(rt, awaited).map(drop));
+                    let error = task_value(&mut rt, own).err().expect("the task of the scope can't either");
+                    assert!(error.0.contains(IN_VAIN), "{}", error.0);
+                }
+                _ => run_until(&mut rt, |rt| completes_after_scope(rt, after.borrow())).unwrap(),
+            }
+            finish_scope(&mut rt);
+            Scoped::enter(&mut rt, 0);
+            assert_eq!(task_value(&mut rt, outer).unwrap().borrow().unbox(), 5);
+            assert_eq!(task_value(&mut rt, after).unwrap().borrow().unbox(), 5);
+            let _ = caller.send(());
+            assert!(watchdog.join().unwrap(), "case {case} waited for the event");
+            assert_eq!(receiver.wait(&mut rt).unwrap(), 3);
+        }
+    }
+
     /// The end of a scope finishes the scope's tasks, and fails the ones that nothing can make go on.
     #[test]
     fn a_scope_ends_with_its_tasks() {
@@ -2228,7 +2320,7 @@ mod tests {
         assert_eq!(task_value(&mut rt, finishes).unwrap().borrow().unbox(), 7);
         assert_eq!(task_value(&mut rt, waits).err().unwrap().0, "a task ends with the realization it was started in");
         drop(never);
-        run_until(&mut rt, || false).unwrap();
+        run_until(&mut rt, |_| false).unwrap();
     }
 
     /// A closure of the named function `name`, which takes `arity` arguments, over `args`.
@@ -2276,7 +2368,7 @@ mod tests {
         let (_promise, other) = waiting_task(&mut rt, 7);
         let live = start(&mut rt);
         sync::wake_waiting(&mut rt, condition.borrow(), false);
-        run_until(&mut rt, || false).unwrap();
+        run_until(&mut rt, |_| false).unwrap();
         assert!(other.borrow().task_result().is_none());
         assert!(live.borrow().task_result().is_some());
     }
@@ -2422,7 +2514,7 @@ mod tests {
         resolve(&mut rt, own_promise.borrow(), Obj::scalar(1)).unwrap();
         assert!(try_result(own.borrow()).unwrap().is_some());
         resolve(&mut rt, outer_promise.borrow(), Obj::scalar(2)).unwrap();
-        run_until(&mut rt, || false).unwrap();
+        run_until(&mut rt, |_| false).unwrap();
         assert!(try_result(outer.borrow()).unwrap().is_none());
         finish_scope(&mut rt);
         assert!(try_result(outer.borrow()).unwrap().is_none());
@@ -2430,7 +2522,7 @@ mod tests {
         Scoped::enter(&mut rt, 0);
         resolve(&mut rt, late_promise.borrow(), Obj::scalar(3)).unwrap();
         assert!(try_result(late.borrow()).is_err());
-        run_until(&mut rt, || false).unwrap();
+        run_until(&mut rt, |_| false).unwrap();
         assert!(try_result(outer.borrow()).unwrap().is_some());
         assert!(rt.tasks.scopes.is_empty() && rt.tasks.contexts.is_empty());
     }
@@ -2481,7 +2573,7 @@ mod tests {
             let runs = submit(&mut rt, SYNC, q.borrow().task().to_owned(), good, 0).unwrap();
             drop(p);
             drop(q);
-            if closes { finish_scope(&mut rt) } else { assert!(run_until(&mut rt, || false).is_err()) }
+            if closes { finish_scope(&mut rt) } else { assert!(run_until(&mut rt, |_| false).is_err()) }
             assert!(try_result(fails.borrow()).is_err_and(|e| !e.0.contains(SCOPE_ENDED)), "{closes}");
             assert!(try_result(runs.borrow()).unwrap().is_some(), "{closes}");
         }
