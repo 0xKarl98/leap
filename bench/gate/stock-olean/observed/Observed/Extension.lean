@@ -56,7 +56,7 @@ initialize Lean.registerBuiltinAttribute {
   add := fun decl stx _ => do
     let name := stx[1].getId
     let binder := match (← Lean.getConstInfo decl).value? with | some (.lam x ..) => x | _ => .anonymous
-    if (← freshNames.get).contains name || name == binder then Lean.throwError "the name {name} is not fresh"
+    if (← freshNames.get).contains name || name == binder then Lean.throwError m!"the name {repr name} is not fresh"
     freshNames.modify (·.push name)
 }
 
