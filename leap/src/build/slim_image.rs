@@ -589,23 +589,30 @@ fn end_of(e: &[usize; 7]) -> usize { e[0] + e[1] }
 
 /// [`rebuild`] of what `slim` reads over the image file `base` into the new file `out`, on a thread of its own, so that it goes on while more
 /// of `slim` comes. What is written goes to the disk meanwhile, so that little is left to wait for when the image is installed.
-pub(crate) fn rebuild_file(mut slim: impl Read, base: &Path, out: &Path) -> Result<(), String> {
+pub(crate) fn rebuild_file(slim: impl Read, base: &Path, out: &Path) -> Result<(), String> {
+    let of = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let base = std::fs::File::open(base).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| of(base, e))?;
+    let file = std::fs::File::create_new(out).map_err(|e| of(out, e))?;
+    rebuild_synced(slim, &base, file, SYNC, |file| file.sync_data().map_err(|e| of(out, e)))
+}
+
+/// [`rebuild_file`] over the image `base` into `file`, which `sync` brings to the disk: each time `every` more bytes are written, and at the end. A
+/// failure of any of them is the rebuild's, as the system tells a file's failed write once: a later sync of it can succeed.
+fn rebuild_synced(mut slim: impl Read, base: &[u8], file: std::fs::File, every: usize, sync: impl Fn(&std::fs::File) -> Result<(), String> + Sync) -> Result<(), String> {
     let (sent, received) = std::sync::mpsc::sync_channel(PIECES);
-    let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let syncing = file.try_clone().map_err(|e| format!("{}: {e}", out.display()))?;
-    let (more, written) = std::sync::mpsc::sync_channel(1);
-    // The sync that counts is the installation's, which says when it fails.
-    let sync = move || for () in written { let _ = syncing.sync_data(); };
+    let (more, written) = std::sync::mpsc::sync_channel::<()>(1);
+    let (file, sync) = (&file, &sync);
+    let sync_meanwhile = move || written.iter().try_for_each(|()| sync(file));
     let make = move || -> Result<(), String> {
-        let base = std::fs::File::open(base).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", base.display()))?;
-        let mut writer = std::io::BufWriter::with_capacity(CHUNK, Synced { file, new: 0, more });
-        rebuild(Pieces { received, piece: Vec::new(), at: 0 }, &base, &mut writer)?;
-        writer.flush().map_err(|e| format!("{}: {e}", out.display()))
+        let mut writer = std::io::BufWriter::with_capacity(CHUNK, Synced { file, every, new: 0, more });
+        rebuild(Pieces { received, piece: Vec::new(), at: 0 }, base, &mut writer)?;
+        writer.flush().map_err(|e| e.to_string())?;
+        sync(file)
     };
     leap_sys::process::scope(|scope| {
-        // It goes before the thread is waited for, which ends once it has.
+        // It goes before the threads are waited for, which end once it has.
         let sent = sent;
-        let _syncing = scope.spawn_join(sync);
+        let syncing = scope.spawn_join(sync_meanwhile);
         let making = scope.spawn_join(make);
         let read = loop {
             let mut piece = Vec::with_capacity(CHUNK);
@@ -618,24 +625,26 @@ pub(crate) fn rebuild_file(mut slim: impl Read, base: &Path, out: &Path) -> Resu
         };
         drop(sent);
         let made = making.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        read.and(made)
+        let synced = syncing.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        read.and(made).and(synced)
     })
 }
 
-/// A file that asks for a sync each time [`SYNC`] more bytes are written, unless one is asked for already.
-struct Synced {
-    file: std::fs::File,
+/// A file that asks for a sync each time `every` more bytes are written, unless one is asked for already.
+struct Synced<'a> {
+    file: &'a std::fs::File,
+    every: usize,
     new: usize,
     more: std::sync::mpsc::SyncSender<()>,
 }
 
 const SYNC: usize = 64 << 20;
 
-impl Write for Synced {
+impl Write for Synced<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write(buf)?;
         self.new += n;
-        if self.new >= SYNC && self.more.try_send(()).is_ok() { self.new = 0; }
+        if self.new >= self.every && self.more.try_send(()).is_ok() { self.new = 0; }
         Ok(n)
     }
 
@@ -744,6 +753,32 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         assert!(super::rebuild(&damaged[..], &base, &mut Vec::new()).unwrap_err().contains("not the image"));
         assert!(super::rebuild(&slim[..slim.len() - 1], &base, &mut Vec::new()).is_err());
+    }
+
+    /// A sync that fails while an image is made fails it, though the later ones succeed; what is written last is synced too.
+    #[test]
+    fn a_failed_sync_is_not_forgotten() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let base = image(&[(16, records(16, 40, 1))]);
+        let full = image(&[(16, records(16, 400, 1))]);
+        let mut slim = Vec::new();
+        super::write(&full, &base, &mut slim).unwrap();
+        let path = std::env::temp_dir().join(format!("leap-synced-image-{}", std::process::id()));
+        // The bytes that are written come at once: one sync while it is made, one at the end.
+        let made = |fails: usize| {
+            let syncs = AtomicUsize::new(0);
+            let file = std::fs::File::create(&path).unwrap();
+            let sync = |file: &std::fs::File| {
+                assert_eq!(file.metadata().unwrap().len(), full.len() as u64);
+                if syncs.fetch_add(1, Ordering::SeqCst) + 1 == fails { Err(format!("sync {fails} failed")) } else { Ok(()) }
+            };
+            let made = super::rebuild_synced(&slim[..], &base, file, 1, sync);
+            (made, syncs.into_inner(), std::fs::read(&path).unwrap() == full)
+        };
+        assert_eq!(made(0), (Ok(()), 2, true));
+        assert_eq!(made(1), (Err("sync 1 failed".into()), 2, true));
+        assert_eq!(made(2), (Err("sync 2 failed".into()), 2, true));
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The tables of an image's names are not in its slim form, and come back; an image with other tables has them.
