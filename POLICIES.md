@@ -16,10 +16,12 @@ A leap version is released for all maintained Lean versions together: `main`'s a
 
 Lean's patch releases (`4.37.0`, `4.37.1`) share one leap release as long as Lean's own code is the same in them. leap follows the patch version the project pins.
 
-Every planned release has a date and a time. They decide what goes into it:
+A planned release is the commit of `main` that the nightly run of a set date tests, once that run is clean. The start of that nightly decides what goes into the release:
 
-- **More than 24 hours before the release,** every change that is ready lands and is part of the release, whatever its size or risk. A change is ready when it is approved, tested and measured and has nothing else to wait for, such as another change or an open decision. If it was ready in time but is still in the merge queue, the release waits for it.
-- **In the last 24 hours,** the risk of a change decides whether it still goes in. Fixes and low-risk changes do. A change that is kept out lands right after the release.
+- **More than 24 hours before the nightly,** every change that is ready lands and is part of the release, whatever its size or risk. A change is ready when it is approved, tested and measured and has nothing else to wait for, such as another change or an open decision. If it was ready in time but is still in the merge queue, the nightly waits for it.
+- **In the last 24 hours,** the risk of a change decides whether it still goes in. Fixes and low-risk changes do. A change that is kept out lands right after the nightly has started.
+
+If the nightly isn't clean, what it found is fixed and the next clean nightly makes the release.
 
 ## Branches
 
