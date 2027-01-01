@@ -2,8 +2,8 @@
 # Lean tasks run on cooperative fibers multiplexed onto one OS thread (`leap/lean-rt/src/tasks/`). Every static here
 # is audited as either `per-thread` (safe across fiber switches) or `per-fiber` (naming where it is swapped).
 # Columns (tab-separated): FILE, NAME, CLASS (per-thread|per-fiber), SWAP (- or swap site), REASON.
-kernel/src/diagnostic.rs	CALLS	per-thread	-	diagnostic call stack in the kernel, which runs on dedicated OS worker threads rather than Lean cooperative fibers
-kernel/src/limits.rs	DECLARING	per-thread	-	kernel declaration-limit counters; the kernel runs on dedicated OS worker threads rather than Lean cooperative fibers
+kernel/src/diagnostic.rs	CALLS	per-thread	-	diagnostic call stack in the kernel crate, which does not depend on the Lean runtime and can never yield to a fiber
+kernel/src/limits.rs	DECLARING	per-thread	-	kernel declaration-limit counters; the kernel crate does not depend on the Lean runtime and can never yield to a fiber
 leap/lean-native/src/emit.rs	MSGS	per-thread	-	LLVM IR emitter scratch table populated and drained synchronously inside emit_function; never yields to a fiber
 leap/lean-rt/src/capi.rs	CURRENT	per-fiber	leap/lean-rt/src/tasks/mod.rs:swap_context	active C-ABI callback runtime pointer; saved and restored per fiber via capi::swap_fiber_state
 leap/lean-rt/src/capi.rs	TRAPPED	per-fiber	leap/lean-rt/src/tasks/mod.rs:swap_context	first trap raised by Lean callbacks inside the fiber's C call; saved and restored per fiber via capi::swap_fiber_state
