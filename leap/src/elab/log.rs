@@ -632,10 +632,10 @@ impl<C: Core> Elab<C> {
         messages: MessageLog,
         extra_errors: Vec<String>,
         reference: &Syntax,
+        parse_error: bool,
     ) -> (Vec<Rc<Message>>, Vec<String>) {
         let mut out: Vec<Rc<Message>> = messages.iter().filter(|m| !m.reported).cloned().collect();
-        // A command whose syntax isn't complete has a parse error, which the frontend reports.
-        if !reference.has_missing() && !out.iter().any(|m| m.severity == Severity::Error) {
+        if !parse_error && !out.iter().any(|m| m.severity == Severity::Error) {
             for reason in &messages.suppressed_kernel_refusals {
                 out.push(Rc::new(self.plain_error_message(reference, reason.clone())));
             }
@@ -644,10 +644,11 @@ impl<C: Core> Elab<C> {
     }
 
     /// Drain the command's rendered structured messages for LSP diagnostic streaming.
-    pub(crate) fn take_command_messages(&mut self) -> (Vec<Rc<Message>>, Vec<String>) {
+    /// With a `parse_error` shown for the command, whose syntax isn't complete, a dropped refusal isn't shown, too.
+    pub(crate) fn take_command_messages(&mut self, parse_error: bool) -> (Vec<Rc<Message>>, Vec<String>) {
         let (messages, extra_errors, ()) = self.finish_command_log(|_| ());
         let reference = self.get_ref().clone();
-        self.command_messages_from(messages, extra_errors, &reference)
+        self.command_messages_from(messages, extra_errors, &reference, parse_error)
     }
 
     /// The rendered messages that a command has when its elaboration ends, before its kernel checks and linters: its own,
