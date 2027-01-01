@@ -297,9 +297,8 @@ fn declarations_that_are_taken_back_leave_nothing() {
 }
 
 /// Repeated declarations in a dependency package (`lazy_deps.bin`'s `alike_repeated` path): identical theorems
-/// (including private ones inside `module` files imported by a non-`module` consumer) succeed, while copies
-/// differing in type, level parameters, `all`, or theorem-vs-unsafe-axiom, as well as a workspace clash on a
-/// listed dependency name, are refused.
+/// across dependency `module` files succeed, while copies differing in type, level parameters, `all`, or
+/// theorem-vs-unsafe-axiom, as well as a workspace clash on a listed dependency name, are refused.
 #[test]
 fn dependency_imports_of_two_declarations_of_a_name() {
     let fixture = Project::temporary("name-clash-dep-imports");

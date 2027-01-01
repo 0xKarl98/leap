@@ -2963,7 +2963,13 @@ fn deps_snapshot_with_hook(
             }
         }
         startup_phase("cache lazy index & metadata", &mut phase);
-        update_alike_repeated(&mut alike_repeated, set, &lazy_consts, &repeated, base_repeated_len);
+        update_alike_repeated(
+            &mut alike_repeated,
+            |m| set.modules[m as usize].open(),
+            &lazy_consts,
+            &repeated,
+            base_repeated_len,
+        );
         let mut alike_repeated_list: Vec<Name> = alike_repeated.into_iter().collect();
         alike_repeated_list.sort_unstable_by_key(|n| n.0);
         startup_phase("cache alike repeated", &mut phase);
@@ -3030,12 +3036,36 @@ fn deps_snapshot_with_hook(
     Ok(lease)
 }
 
+/// A mapped `Section::Constants` slice whose underlying `File` has already been closed, so
+/// scanning thousands of modules never exhausts the process's open-file descriptor limit.
+struct MappedConstSection {
+    map: memmap2::Mmap,
+    range: std::ops::Range<usize>,
+    layout: super::const_section::ConstSectionLayout,
+}
+
+impl MappedConstSection {
+    fn from_artifact(a: crate::artifact::Artifact) -> Self {
+        let layout = *super::const_section::ConstSection::of_artifact(&a)
+            .unwrap_or_else(|e| panic!("{}: random-access constants section: {e}", a.header.module));
+        let (map, range) = a
+            .into_section_prefix(Section::Constants)
+            .unwrap_or_else(|e| panic!("{e}"));
+        Self { map, range, layout }
+    }
+
+    #[inline]
+    fn section(&self) -> super::const_section::ConstSection<'_> {
+        super::const_section::ConstSection::from_layout(&self.map[self.range.clone()], self.layout)
+    }
+}
+
 /// For each repeated name that gained a slot in the suffix of `set.modules` (`repeated[base_repeated_len..]`),
 /// check whether all of its dependency slots are mutually subsuming theorems ([`crate::env::alike_theorems`]).
 /// Entries carried over from a base snapshot for names without a new slot stay untouched.
 fn update_alike_repeated(
     alike: &mut FxHashSet<crate::name::Name>,
-    set: &super::deps::DependencySet,
+    open_module: impl Fn(u32) -> crate::artifact::Artifact,
     lazy_consts: &[(crate::name::Name, u32, u32, u32)],
     repeated: &[[u32; 2]],
     base_repeated_len: usize,
@@ -3074,12 +3104,11 @@ fn update_alike_repeated(
             needed_mods.insert(lazy_consts[s as usize].1);
         }
     }
-    let needed_mods: Vec<u32> = needed_mods.into_iter().collect();
-    let opened: FxHashMap<u32, crate::artifact::Artifact> = super::par::map(&needed_mods, |&m| {
-        (m, set.modules[m as usize].open())
-    })
-    .into_iter()
-    .collect();
+    // Open and map one module at a time, closing each `File` immediately so peak open FDs stays O(1).
+    let opened: FxHashMap<u32, MappedConstSection> = needed_mods
+        .into_iter()
+        .map(|m| (m, MappedConstSection::from_artifact(open_module(m))))
+        .collect();
     let chunks: Vec<&[(crate::name::Name, Vec<u32>)]> = candidates.chunks(64).collect();
     let verified: Vec<Vec<crate::name::Name>> = super::par::map(&chunks, |chunk| {
         let empty_renames = FxHashMap::default();
@@ -3089,17 +3118,14 @@ fn update_alike_repeated(
         for (name, slots) in *chunk {
             let all_thms = slots.iter().all(|&s| {
                 let (_, mod_idx, const_idx, _) = lazy_consts[s as usize];
-                let sec = super::const_section::ConstSection::of_artifact(&opened[&mod_idx])
-                    .unwrap_or_else(|e| panic!("{}: random-access constants section: {e}", set.modules[mod_idx as usize].header.module));
-                sec.kind_tag(const_idx as usize) == crate::env::Kind::THEOREM
+                opened[&mod_idx].section().kind_tag(const_idx as usize) == crate::env::Kind::THEOREM
             });
             if !all_thms {
                 continue;
             }
             let decode = |s: u32, scratch: &mut crate::env::Store, memos: &mut FxHashMap<u32, super::const_section::DecodeMemo>| {
                 let (_, mod_idx, const_idx, _) = lazy_consts[s as usize];
-                let sec = super::const_section::ConstSection::of_artifact(&opened[&mod_idx])
-                    .unwrap_or_else(|e| panic!("{}: random-access constants section: {e}", set.modules[mod_idx as usize].header.module));
+                let sec = opened[&mod_idx].section();
                 let memo = memos.entry(mod_idx).or_default();
                 let mut sink = super::const_section::MutStoreSink { st: scratch, persist: false, renamed: &empty_renames };
                 sec.decode_const(const_idx as usize, Some(mod_idx), &mut sink, memo)
@@ -8929,5 +8955,129 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "517\n");
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn update_alike_repeated_incremental_invalidation_and_untouched_names() {
+        use crate::env::{Block, Const, Env, Kind, Store};
+        let mut st = Store::empty();
+        let na = st.names.of("A");
+        let nb = st.names.of("B");
+        let nc = st.names.of("C");
+        let nd = st.names.of("D");
+        let ne = st.names.of("E");
+        let u = st.names.of("u");
+        let bn_a = st.names.of("a");
+        let bn_b = st.names.of("b");
+        let prop = st.prop();
+        let ty1 = st.pi(bn_a, crate::expr::BI::Default, prop, prop);
+        let ty1_b = st.pi(bn_b, crate::expr::BI::Implicit, prop, prop);
+        let ty_diff = st.pi(bn_a, crate::expr::BI::Default, prop, st.bvar(0));
+        let p1 = st.cnst(st.names.of("P1"), &[]);
+        let p2 = st.cnst(st.names.of("P2"), &[]);
+        let mk_thm = |name, ty, prf| Const {
+            name, lparams: vec![u], ty, kind: Kind::Thm { value: prf.into(), all: Block::Alone }, unsafe_: false,
+        };
+        let mk_ax = |name, ty| Const { name, lparams: vec![u], ty, kind: Kind::Axiom, unsafe_: false };
+
+        let dir = crate::cli::TempDir::new("leap-alike-incr");
+        let store = dir.path().join("artifacts");
+        let mut hashes = Vec::new();
+        let mut store_mod = |mname: &str, cs: &[Const]| -> u32 {
+            let refs: Vec<&Const> = cs.iter().collect();
+            let bytes = crate::build::const_section::write(&st, &refs, &Env::new(vec![]));
+            let header = crate::artifact::Header {
+                module: mname.into(), origin: crate::artifact::Origin::Built, base: [0; 32], direct: vec![],
+            };
+            let hash = crate::kernel::recorded::store_for_test(&store, &header, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
+            let id = hashes.len() as u32;
+            hashes.push(hash);
+            id
+        };
+
+        // Base snapshot: A and B have two alike theorem slots (B in its own modules); C differs in type; D is theorem vs axiom.
+        let m0 = store_mod("M0", &[mk_thm(na, ty1, p1), mk_thm(nc, ty1, p1), mk_thm(nd, ty1, p1)]);
+        let m1 = store_mod("M1", &[mk_thm(na, ty1_b, p2), mk_thm(nc, ty_diff, p2), mk_ax(nd, ty1)]);
+        let mb0 = store_mod("MB0", &[mk_thm(nb, ty1, p1)]);
+        let mb1 = store_mod("MB1", &[mk_thm(nb, ty1_b, p2)]);
+        let mut lazy_consts = vec![
+            (na, m0, 0, 1), (nc, m0, 1, 1), (nd, m0, 2, 1),
+            (na, m1, 0, 1), (nc, m1, 1, 1), (nd, m1, 2, 1),
+            (nb, mb0, 0, 1), (nb, mb1, 0, 1),
+        ];
+        let mut repeated = vec![[0, 3], [1, 4], [2, 5], [6, 7]];
+        let mut alike = rustc_hash::FxHashSet::default();
+        super::update_alike_repeated(
+            &mut alike,
+            |m| crate::artifact::Artifact::open(&store, &hashes[m as usize]).unwrap(),
+            &lazy_consts,
+            &repeated,
+            0,
+        );
+        assert!(alike.contains(&na) && alike.contains(&nb), "expected A and B alike: {alike:?}");
+        assert!(!alike.contains(&nc) && !alike.contains(&nd), "C and D must not be alike: {alike:?}");
+
+        // Incremental extension: A gets a conflicting third slot, E gets two alike slots, B is untouched.
+        let m2 = store_mod("M2", &[mk_thm(na, ty_diff, p1), mk_thm(ne, ty1, p1)]);
+        let m3 = store_mod("M3", &[mk_thm(ne, ty1_b, p2)]);
+        let base_repeated_len = repeated.len();
+        lazy_consts.extend([(na, m2, 0, 1), (ne, m2, 1, 1), (ne, m3, 0, 1)]);
+        repeated.extend([[3, 8], [9, 10]]);
+        let opened_mods = std::cell::RefCell::new(rustc_hash::FxHashSet::default());
+        super::update_alike_repeated(
+            &mut alike,
+            |m| {
+                opened_mods.borrow_mut().insert(m);
+                crate::artifact::Artifact::open(&store, &hashes[m as usize]).unwrap()
+            },
+            &lazy_consts,
+            &repeated,
+            base_repeated_len,
+        );
+        assert!(!alike.contains(&na), "conflicting third slot must invalidate A: {alike:?}");
+        assert!(alike.contains(&nb), "untouched alike name B must remain listed: {alike:?}");
+        assert!(alike.contains(&ne), "new alike name E must be listed: {alike:?}");
+        assert!(!alike.contains(&nc) && !alike.contains(&nd));
+        assert!(!opened_mods.borrow().contains(&mb0) && !opened_mods.borrow().contains(&mb1), "untouched B's modules should not be reopened");
+    }
+
+    #[test]
+    fn update_alike_repeated_handles_many_modules_without_holding_fds() {
+        use crate::env::{Block, Const, Env, Kind, Store};
+        let mut st = Store::empty();
+        let name = st.names.of("ManyRep");
+        let prop = st.prop();
+        let dir = crate::cli::TempDir::new("leap-alike-many-fds");
+        let store = dir.path().join("artifacts");
+        // Exceeds the standard Linux 1024 soft RLIMIT_NOFILE when a single repeated theorem appears across modules.
+        const MODS: usize = 1100;
+        let mut hashes = Vec::with_capacity(MODS);
+        let mut lazy_consts = Vec::with_capacity(MODS);
+        let mut repeated = Vec::with_capacity(MODS - 1);
+        for m in 0..MODS {
+            let prf = st.cnst(st.names.of(&format!("Prf{m}")), &[]);
+            let c = Const {
+                name, lparams: vec![], ty: prop, kind: Kind::Thm { value: prf.into(), all: Block::Alone }, unsafe_: false,
+            };
+            let bytes = crate::build::const_section::write(&st, &[&c], &Env::new(vec![]));
+            let header = crate::artifact::Header {
+                module: format!("Mod{m}"), origin: crate::artifact::Origin::Built, base: [0; 32], direct: vec![],
+            };
+            let hash = crate::kernel::recorded::store_for_test(&store, &header, &[], &[(crate::artifact::Section::Constants, &bytes)]).unwrap();
+            hashes.push(hash);
+            lazy_consts.push((name, m as u32, 0, 0));
+            if m > 0 {
+                repeated.push([(m - 1) as u32, m as u32]);
+            }
+        }
+        let mut alike = rustc_hash::FxHashSet::default();
+        super::update_alike_repeated(
+            &mut alike,
+            |m| crate::artifact::Artifact::open(&store, &hashes[m as usize]).unwrap(),
+            &lazy_consts,
+            &repeated,
+            0,
+        );
+        assert!(alike.contains(&name));
     }
 }
