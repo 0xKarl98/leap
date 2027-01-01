@@ -733,7 +733,9 @@ LEAN
   if launcher; then echo 'expected native code for warn_exe' >&2; exit 1; fi
   test "$("$file")" = "warn-ok 34 1 0"
   test ! -e .lake/leap/executables/sources
-  ! grep -F 'ignoring unapplied C compiler flag' warn.log
+  if grep -F 'ignoring unapplied C compiler flag' warn.log; then
+    exit 1
+  fi
   if [[ $os == Darwin ]]; then
     warn_o=$(find .lake/leap/executables/"$LEAP_TEST_PATCH" -name 'Main*.llvm.o' | head -n 1)
     test -f "$warn_o"

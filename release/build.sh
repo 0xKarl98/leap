@@ -27,7 +27,7 @@
 #   programs/         pre-built helper program artifacts (`LakeOptions` resolver and `LeapServer` LSP adapter)
 #   bin/leantar       stock's, at the place under `lean --print-prefix` where Mathlib's `lake exe cache` runs it
 #   toolchain/        SET, which the installation links as leap's toolchain set (~/.cache/leap/toolchains/NAME)
-#   sysroot/          the LLVM tools leap compiles native code with (opt, llc, rust-lld and their libLLVM) of SRC's
+#   sysroot/          the LLVM tools leap compiles native code with (opt, llc, llvm-link, rust-lld and their libLLVM) of SRC's
 #                     pinned Rust toolchain, found directly relative to bin/leap-elab
 #   src/lean/         Lean's sources of the toolchain's version, as a stock toolchain has them
 #   LICENSE, NOTICE, LICENSES, third-party/
