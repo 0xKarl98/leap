@@ -4052,7 +4052,11 @@ mod tests {
         const CHILD: &str = "LEAP_TEST_HALF_TYPED_CHILD";
         const MARKER: &str = "HALF_TYPED=";
         let in_proof = |typed: &str| format!("import Init\ntheorem typed (n : Nat) : n = n := by\n{typed}\n");
-        let states: [(String, &[(usize, usize, &str)]); 6] = [
+        // The last `match` is tried again with the types' indices as discriminants and fails like the first time, whose error is
+        // shown. The first attempt made helper declarations that the second doesn't have.
+        let two_attempts = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/match_second_attempt.lean"));
+        let states: [(String, &[(usize, usize, &str)]); 7] = [
+            (two_attempts.into(), &[(22, 2, "Invalid pattern: Too many arguments to `rswitcher`; expected 0 explicit arguments")]),
             (in_proof("  match"), &[(3, 0, "unexpected end of input")]),
             (in_proof("  match n"), &[(2, 2, "Missing cases:\n_"), (3, 0, "unexpected end of input; expected 'with'")]),
             (in_proof("  match n with\n  |"), &[(3, 2, "Invalid pattern"), (4, 0, "unexpected end of input")]),
