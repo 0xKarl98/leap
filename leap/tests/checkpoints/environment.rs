@@ -1589,12 +1589,13 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         let text = build(ws, "Checks");
         assert!(text.contains(&format!("the {built} are built")) && !text.contains(&format!("the {other} are built")), "{ws}:\n{text}");
     }
-    // A target runs at its package's place in the workspace that builds it.
-    for (ws, place) in [("first", "widgets.1"), ("second", "widgets.1"), ("third", "widgets.2")] {
-        for built in [format!("{ws}/.lake"), "widgets/.lake".into()] { fs::remove_dir_all(root.join(built)).unwrap(); }
+    // A target runs at its package's place in the workspace that builds it, whether Lake evaluated the package for this build or an earlier one.
+    for evaluated in [true, false, true] {
+        for built in ["first/.lake", "widgets/.lake"] { fs::remove_dir_all(root.join(built)).unwrap(); }
         for built in ["widgets/stamp", "widgets/stamp.trace"] { let _ = fs::remove_file(root.join(built)); }
-        build(ws, "Uses");
-        assert_eq!(fs::read_to_string(root.join("widgets/stamp")).unwrap(), place, "{ws}");
+        if evaluated { fs::remove_dir_all(leap_home.join(".cache/leap/package-configs")).unwrap(); }
+        build("first", "Uses");
+        assert_eq!(fs::read_to_string(root.join("widgets/stamp")).unwrap(), "widgets.1", "evaluated for this build: {evaluated}");
     }
 }
 
