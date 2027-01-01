@@ -38,6 +38,10 @@ Known limits (a green check does NOT prove zero drift):
   - Does not inspect Lean's C++ runtime or kernel sources; covers Lean/, Init/, and Std/ only.
   - Builtin options are tracked only when leap references the option name as a string literal; a
     brand-new Lean option leap never names shows up only through the Lean function that reads it.
+  - The `dropped` check covers non-test Rust files under `leap/src/`, `leap/lean-rt/src/`,
+    `leap/leap-sys/src/`, and `leap/lean-native/src/` only; `leap/lean-meta/*.lean`, `kernel/`,
+    generated files (`views.rs`, `calls.rs`, `overrides.rs`), and everything outside those
+    prefixes are not inspected by `dropped`.
 """
 import argparse
 from collections import Counter
@@ -1010,9 +1014,9 @@ def split_diff_by_file(diff_text):
 def cross_version_merges(base, head, cwd=None):
     """Return `(target_ver, pairs, merges)` for BASE..HEAD.
 
-    `merges` is a list of `(merge_sha, target_parent, [(foreign_parent, foreign_ver), ...], n_parents)`
-    in reverse-chronological order (newest first) for merges targeting `target_ver` that bring in at
-    least one foreign-version parent.
+    `merges` is a list of `(merge_sha, target_parent, foreign_parent, foreign_ver)` in
+    reverse-chronological order (newest first) for two-parent merges targeting `target_ver` that
+    bring in a foreign-version parent. Fails if a cross-version merge has more than two parents.
     """
     raw_merges = git('rev-list', '--merges', '--parents', f'{base}..{head}', cwd=cwd)
     merge_rows = [line.split() for line in raw_merges.splitlines() if line.strip()]
@@ -1048,7 +1052,12 @@ def cross_version_merges(base, head, cwd=None):
                 others.add(pv)
                 p_foreigns.append((parent, pv))
         if p_targets and p_foreigns:
-            xver_merges.append((m, p_targets[0], p_foreigns, len(parents)))
+            if len(parents) != 2:
+                raise SystemExit(
+                    f'lean-drift: unsupported octopus cross-version merge {m} ({len(parents)} parents)'
+                )
+            p2, fv = p_foreigns[0]
+            xver_merges.append((m, p_targets[0], p2, fv))
     return target, [(o, target) for o in sorted(others)], xver_merges
 
 
@@ -1067,11 +1076,10 @@ def compute_dropped(base, head, cwd=None, target=None, merges=None):
     # Collect all foreign parents per foreign version so a line added by an earlier merge in
     # BASE..HEAD and later removed by a descendant foreign parent in the same range is not flagged.
     foreign_by_ver = {}  # foreign_ver -> list[rev]
-    for _m, _p1, p_foreigns, _np in merges:
-        for p2, fv in p_foreigns:
-            lst = foreign_by_ver.setdefault(fv, [])
-            if p2 not in lst:
-                lst.append(p2)
+    for _m, _p1, p2, fv in merges:
+        lst = foreign_by_ver.setdefault(fv, [])
+        if p2 not in lst:
+            lst.append(p2)
 
     def newest_descendant(p2, fv):
         for cand in foreign_by_ver.get(fv, ()):
@@ -1087,101 +1095,94 @@ def compute_dropped(base, head, cwd=None, target=None, merges=None):
     # (from_v, to_v, path) -> {'absent': bool, 'entries': list[str], 'samples': list[str]}
     agg = {}
 
-    for m, p1, p_foreigns, n_parents in merges:
-        if n_parents == 2:
-            rm_by_file = split_diff_by_file(git('show', '--remerge-diff', '-U0', '--format=', m, cwd=cwd))
-        else:
-            rm_by_file = {}
+    for m, p1, p2, from_v in merges:
+        rm_by_file = split_diff_by_file(git('show', '--remerge-diff', '-U0', '--format=', m, cwd=cwd))
         post_by_file = split_diff_by_file(git('diff', '-U0', m, head, cwd=cwd))
         touched = set(rm_by_file) | set(post_by_file)
 
-        for p2, from_v in p_foreigns:
-            mb_res = subprocess.run(
-                ['git', 'merge-base', p1, p2], cwd=cwd, capture_output=True, text=True
-            )
-            if mb_res.returncode != 0 or not mb_res.stdout.strip():
-                continue
-            mb = mb_res.stdout.strip()
-            main_by_file = split_diff_by_file(git('diff', '-U0', mb, p2, cwd=cwd))
-            if n_parents == 2:
-                cand_files = [
-                    f for f, (old_f, _) in main_by_file.items()
-                    if is_dropped_tracked_rs(f) and (f in touched or old_f in touched)
-                ]
-            else:
-                cand_files = [f for f in main_by_file if is_dropped_tracked_rs(f)]
-            if not cand_files:
-                continue
+        mb_res = subprocess.run(
+            ['git', 'merge-base', p1, p2], cwd=cwd, capture_output=True, text=True
+        )
+        if mb_res.returncode != 0 or not mb_res.stdout.strip():
+            continue
+        mb = mb_res.stdout.strip()
+        main_by_file = split_diff_by_file(git('diff', '-U0', mb, p2, cwd=cwd))
+        cand_files = [
+            f for f, (old_f, _) in main_by_file.items()
+            if is_dropped_tracked_rs(f) and (f in touched or old_f in touched)
+        ]
+        if not cand_files:
+            continue
 
-            old_paths = [main_by_file[f][0] for f in cand_files]
-            b_blobs = git_show_many(mb, old_paths, cwd=cwd)
-            p1_blobs = git_show_many(p1, list(set(cand_files) | set(old_paths)), cwd=cwd)
-            p2_blobs = git_show_many(p2, cand_files, cwd=cwd)
-            h_blobs = git_show_many(head, cand_files, cwd=cwd)
-            lat_rev = newest_descendant(p2, from_v)
-            lat_blobs = p2_blobs if lat_rev == p2 else git_show_many(lat_rev, cand_files, cwd=cwd)
+        old_paths = [main_by_file[f][0] for f in cand_files]
+        b_blobs = git_show_many(mb, old_paths, cwd=cwd)
+        p1_blobs = git_show_many(p1, list(set(cand_files) | set(old_paths)), cwd=cwd)
+        p2_blobs = git_show_many(p2, cand_files, cwd=cwd)
+        h_blobs = git_show_many(head, cand_files, cwd=cwd)
+        lat_rev = newest_descendant(p2, from_v)
+        lat_blobs = p2_blobs if lat_rev == p2 else git_show_many(lat_rev, cand_files, cwd=cwd)
 
-            for f in cand_files:
-                old_f, hunks = main_by_file[f]
-                if f not in h_blobs:
-                    if lat_rev != p2 and f not in lat_blobs:
-                        continue
-                    lat_c = rust_code_line_counts(lat_blobs.get(f))
-                    b_c = rust_code_line_counts(b_blobs.get(old_f))
-                    added = [l for _, adds in hunks for l in adds if lat_c[l] > b_c[l]]
-                    if added:
-                        rec = agg.setdefault((from_v, target, f), {'absent': True, 'entries': [], 'samples': []})
-                        rec['absent'] = True
-                        for l in added:
-                            rec['entries'].append(f'absent:{l}')
-                            rec['samples'].append(f'- {l}')
+        for f in cand_files:
+            old_f, hunks = main_by_file[f]
+            if f not in h_blobs:
+                if lat_rev != p2 and f not in lat_blobs:
                     continue
-
+                lat_c = rust_code_line_counts(lat_blobs.get(f))
                 b_c = rust_code_line_counts(b_blobs.get(old_f))
-                p1_c = rust_code_line_counts(p1_blobs.get(f, p1_blobs.get(old_f)))
-                p2_c = rust_code_line_counts(p2_blobs.get(f))
-                h_c = rust_code_line_counts(h_blobs.get(f))
-                lat_c = p2_c if lat_rev == p2 else rust_code_line_counts(lat_blobs.get(f))
-
-                removed_by_merge = set()
-                added_by_merge = set()
-                for d, a in (rm_by_file.get(f, (None, []))[1] + post_by_file.get(f, (None, []))[1]):
-                    removed_by_merge.update(d)
-                    added_by_merge.update(a)
-
-                dropped_adds = []
-                dropped_dels = []
-                for dels, adds in hunks:
-                    if adds:
-                        for l in adds:
-                            if (
-                                (n_parents > 2 or l in removed_by_merge)
-                                and p2_c[l] > b_c[l]
-                                and h_c[l] < p1_c[l] + (p2_c[l] - b_c[l])
-                                and h_c[l] < p2_c[l]
-                                and h_c[l] < lat_c[l]
-                            ):
-                                dropped_adds.append(l)
-                    elif dels:
-                        kept = [
-                            l for l in dels
-                            if b_c[l] > p2_c[l]
-                            and h_c[l] > p2_c[l]
-                            and h_c[l] > lat_c[l]
-                            and h_c[l] > p1_c[l] - (b_c[l] - p2_c[l])
-                            and (n_parents > 2 or l in added_by_merge or f in rm_by_file)
-                        ]
-                        if kept:
-                            dropped_dels.extend(kept)
-
-                if dropped_adds or dropped_dels:
-                    rec = agg.setdefault((from_v, target, f), {'absent': False, 'entries': [], 'samples': []})
-                    for l in dropped_adds:
-                        rec['entries'].append(f'-:{l}')
+                added = [l for _, adds in hunks for l in adds if lat_c[l] > b_c[l]]
+                if added:
+                    rec = agg.setdefault((from_v, target, f), {'absent': True, 'entries': [], 'samples': []})
+                    rec['absent'] = True
+                    for l in added:
+                        rec['entries'].append(f'absent:{l}')
                         rec['samples'].append(f'- {l}')
-                    for l in dropped_dels:
-                        rec['entries'].append(f'+:{l}')
-                        rec['samples'].append(f'+ {l}')
+                continue
+
+            b_c = rust_code_line_counts(b_blobs.get(old_f))
+            p1_c = rust_code_line_counts(p1_blobs.get(f, p1_blobs.get(old_f)))
+            p2_c = rust_code_line_counts(p2_blobs.get(f))
+            h_c = rust_code_line_counts(h_blobs.get(f))
+            lat_c = p2_c if lat_rev == p2 else rust_code_line_counts(lat_blobs.get(f))
+
+            removed_by_merge = set()
+            added_by_merge = set()
+            for d, a in (rm_by_file.get(f, (None, []))[1] + post_by_file.get(f, (None, []))[1]):
+                removed_by_merge.update(d)
+                added_by_merge.update(a)
+
+            dropped_adds = []
+            dropped_dels = []
+            for dels, adds in hunks:
+                if adds:
+                    for l in adds:
+                        if (
+                            l in removed_by_merge
+                            and p2_c[l] > b_c[l]
+                            and h_c[l] < p1_c[l] + (p2_c[l] - b_c[l])
+                            and h_c[l] < p2_c[l]
+                            and h_c[l] < lat_c[l]
+                        ):
+                            dropped_adds.append(l)
+                elif dels:
+                    kept = [
+                        l for l in dels
+                        if b_c[l] > p2_c[l]
+                        and h_c[l] > p2_c[l]
+                        and h_c[l] > lat_c[l]
+                        and h_c[l] > p1_c[l] - (b_c[l] - p2_c[l])
+                        and (l in added_by_merge or f in rm_by_file)
+                    ]
+                    if kept:
+                        dropped_dels.extend(kept)
+
+            if dropped_adds or dropped_dels:
+                rec = agg.setdefault((from_v, target, f), {'absent': False, 'entries': [], 'samples': []})
+                for l in dropped_adds:
+                    rec['entries'].append(f'-:{l}')
+                    rec['samples'].append(f'- {l}')
+                for l in dropped_dels:
+                    rec['entries'].append(f'+:{l}')
+                    rec['samples'].append(f'+ {l}')
 
     out = []
     for (from_v, to_v, path), rec in sorted(agg.items()):

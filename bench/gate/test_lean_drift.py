@@ -640,6 +640,27 @@ end Lean
         self.assertIn("file absent in target", r.stderr)
         self.assertIn("pub fn fix_check() -> bool {", r.stderr)
 
+    def test_octopus_cross_version_merge_fails_cleanly(self):
+        _, base_436 = self._setup_reviewed_436_and_437_branches()
+
+        self.git("checkout", "-q", "-b", "side436", base_436)
+        self.write("leap/src/side.rs", "pub fn side() {}\n")
+        c_side = self.commit("4.36 side branch")
+
+        self.git("checkout", "-q", "v437")
+        self.write("leap/src/other.rs", "pub fn other() {}\n")
+        c437 = self.commit("4.37 change")
+
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-commit", "--no-ff", c_side, c437)
+        self.write("leap/lean-meta/lean-toolchain", "leanprover/lean4:v4.36.0\n")
+        octopus = self.commit("octopus merge")
+
+        r = self.run_drift("check", base_436, octopus, "--src-root", str(self.toolchains))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unsupported octopus cross-version merge", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
