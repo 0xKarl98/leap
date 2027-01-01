@@ -5259,6 +5259,42 @@ fn bundled_programs_lake_configs_hit_on_cold_build_and_first_rebuild() {
     assert!(key_dirs >= 2, "expected bundled mathlib and proofwidgets lake-configs, found {key_dirs}");
     assert!(trace_count >= 3, "expected default + mathlib-opts bundled lake-configs, found {trace_count}");
 
+    // A new project over the pinned Mathlib and all its packages, by their configurations: none is evaluated, as the release brings each that
+    // is written in Lean. One that it lacks, has of another Mathlib or that is not taken has Lake's resolver start, which is made ready then.
+    let new = root.join("new");
+    let mathlib = scratch().join("ml-check");
+    let checkouts = fs::read_dir(mathlib.join(".lake/packages")).unwrap().map(|e| e.unwrap().path());
+    let packages: Vec<(String, PathBuf)> = std::iter::once(("mathlib".to_owned(), mathlib.clone()))
+        .chain(checkouts.map(|dir| (dir.file_name().unwrap().to_str().unwrap().to_owned(), dir))).collect();
+    let mut in_lean = Vec::new();
+    for (name, dir) in &packages {
+        let to = new.join("packages").join(name);
+        fs::create_dir_all(&to).unwrap();
+        let config = if dir.join("lakefile.lean").exists() { "lakefile.lean" } else { "lakefile.toml" };
+        fs::write(to.join(config), fs::read(dir.join(config)).unwrap()).unwrap();
+        if config == "lakefile.lean" { in_lean.push(name.as_str()); }
+    }
+    assert!(packages.len() > 5 && in_lean.contains(&"mathlib"), "{packages:?}");
+    let entries: Vec<_> = packages.iter().map(|(name, _)| serde_json::json!({
+        "type": "path", "scope": "", "name": name, "manifestFile": "lake-manifest.json", "inherited": name != "mathlib", "dir": format!("packages/{name}"), "copy": false,
+        "configFile": if in_lean.contains(&name.as_str()) { "lakefile.lean" } else { "lakefile.toml" },
+    })).collect();
+    let manifest = serde_json::json!({"version": "1.3.0", "packagesDir": ".lake/packages", "packages": entries, "name": "new", "lakeDir": ".lake"});
+    fs::write(new.join("lake-manifest.json"), manifest.to_string()).unwrap();
+    fs::write(new.join("lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n")).unwrap();
+    fs::write(new.join("lakefile.toml"), "name = \"new\"\ndefaultTargets = [\"New\"]\n[[require]]\nname = \"mathlib\"\npath = \"packages/mathlib\"\n[[lean_lib]]\nname = \"New\"\n").unwrap();
+    fs::write(new.join("New.lean"), "def x : Nat := 1\n").unwrap();
+    let new_home = root.join("new-home");
+    fs::create_dir_all(&new_home).unwrap();
+    let mut cmd = Command::new(&leap);
+    cmd.args(["build", "--no-cache"]).current_dir(&new).env("HOME", &new_home).env("ELAN_HOME", &elan).env("LAKE_NO_CACHE", "1").env("LEAP_NATIVE", "off")
+        .env_remove("LEAP_TOOLCHAIN").env_remove("LEAP_BUILD_CACHE").env_remove("LEAP_RUN_CACHE_DIR");
+    let out = run_fixture_command(&mut cmd);
+    let log = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{log}");
+    assert!(!new.join(".lake/leap/config").exists() && !new_home.join(".cache/leap/resolver").exists(),
+        "a new project with Mathlib starts Lake's resolver, though the release brings configurations for {in_lean:?}:\n{log}");
+
     // Build a minimal `lakefile.toml` workspace depending on the shipped `proofwidgets` lakefile.lean.
     let ws = root.join("ws");
     let pw = ws.join("packages/proofwidgets");

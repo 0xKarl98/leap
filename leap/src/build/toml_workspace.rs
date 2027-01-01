@@ -1812,7 +1812,7 @@ fn write_pkg_config_entry(dir: &Path, key: &str, entry: &LeanPkgCacheEntry) -> s
 }
 
 /// Write a pre-evaluated bundled `lakefile.lean` package config entry (with no extra env/file dependencies)
-/// into `dir/<key>.json` during `bundle-programs`.
+/// into `dir/<key>.json` during `bundle-programs`: an error when a project would not take it, and start Lake instead.
 pub fn write_bundled_pkg_config(
     dir: &Path,
     toolchain_key: &str,
@@ -1827,6 +1827,12 @@ pub fn write_bundled_pkg_config(
         extra_files: Vec::new(),
     };
     write_pkg_config_entry(dir, &key, &entry)?;
+    let taken = (|| {
+        let opts = extracted.lake_opts.iter().map(|(k, v)| Some((LeanName::parse(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
+        let mut obs = super::plan_cache::ObservedRecorder::new();
+        lookup_lean_pkg_config(&mut obs, &[dir.to_path_buf()], toolchain_key, PathBuf::from(&extracted.pkg_dir), source_bytes, &opts, 1, None)
+    })();
+    if taken.is_none() { return Err(std::io::Error::other("no project would take this configuration")); }
     Ok(key)
 }
 
@@ -1985,6 +1991,7 @@ fn read_observed_bytes(obs: &mut super::plan_cache::ObservedRecorder, path: &Pat
 
 fn lookup_lean_pkg_config(
     obs: &mut super::plan_cache::ObservedRecorder,
+    dirs: &[PathBuf],
     toolchain_key: &str,
     pkg_dir: PathBuf,
     source_bytes: &[u8],
@@ -2005,7 +2012,7 @@ fn lookup_lean_pkg_config(
         .collect();
     let key = package_config_key(toolchain_key, source_bytes, &opts_pairs);
     let file_name = format!("{key}.json");
-    for dir in pkg_config_search_dirs() {
+    for dir in dirs {
         let candidate = dir.join(&file_name);
         let Ok(bytes) = std::fs::read(&candidate) else { continue };
         let Ok(entry) = serde_json::from_slice::<LeanPkgCacheEntry>(&bytes) else { continue };
@@ -2099,7 +2106,7 @@ fn load_pkg_config(
         }
         ConfigFile::Lean(path) => {
             let bytes = read_observed_bytes(obs, &path)?;
-            let mut parsed = lookup_lean_pkg_config(obs, toolchain_key, pkg_dir.clone(), &bytes, lake_opts, ws_idx, assigned_name)?;
+            let mut parsed = lookup_lean_pkg_config(obs, &pkg_config_search_dirs(), toolchain_key, pkg_dir.clone(), &bytes, lake_opts, ws_idx, assigned_name)?;
             if ws_idx > 0 {
                 let text = std::str::from_utf8(&bytes).unwrap_or("");
                 parsed.standalone_safe = lean_lakefile_standalone_safe(text);
@@ -3695,13 +3702,13 @@ scope = "org"
 
         let mut rec1 = crate::build::plan_cache::ObservedRecorder::new();
         assert!(
-            lookup_lean_pkg_config(&mut rec1, &tc_key, root.clone(), orig, &[], 0, None).is_some(),
+            lookup_lean_pkg_config(&mut rec1, &pkg_config_search_dirs(), &tc_key, root.clone(), orig, &[], 0, None).is_some(),
             "package config must hit while stat-only optional file remains absent"
         );
         std::fs::write(&opt_cfg, b"enabled = true\n").unwrap();
         let mut rec2 = crate::build::plan_cache::ObservedRecorder::new();
         assert!(
-            lookup_lean_pkg_config(&mut rec2, &tc_key, root.clone(), orig, &[], 0, None).is_none(),
+            lookup_lean_pkg_config(&mut rec2, &pkg_config_search_dirs(), &tc_key, root.clone(), orig, &[], 0, None).is_none(),
             "creating stat-only optional file must invalidate cached package config"
         );
 
