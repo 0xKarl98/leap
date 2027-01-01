@@ -80,11 +80,14 @@ pub struct WorkspaceLayout {
     pub packages: Vec<WorkspacePkg>,
     pub libraries: Vec<WorkspaceLib>,
     pub exe_roots: Vec<WorkspaceExe>,
+    /// Resolved explicit Lean plugin module names of the root package (`ws.root.plugins`).
+    #[serde(default)]
+    pub root_plugins: Vec<String>,
 }
 
 impl WorkspaceLayout {
     pub fn is_empty(&self) -> bool {
-        self.packages.is_empty() && self.libraries.is_empty() && self.exe_roots.is_empty()
+        self.packages.is_empty() && self.libraries.is_empty() && self.exe_roots.is_empty() && self.root_plugins.is_empty()
     }
 }
 
@@ -103,10 +106,21 @@ pub struct WorkspacePkg {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceLib {
     pub pkg_key_name: String,
+    #[serde(default)]
+    pub name: String,
     pub src_dir: PathBuf,
     pub roots: Vec<String>,
     pub globs: Vec<GlobMeta>,
+    #[serde(default)]
+    pub precompile_modules: bool,
+    #[serde(default)]
+    pub should_precompile: bool,
     pub should_precompile_imports: bool,
+    #[serde(default)]
+    pub is_plugin: bool,
+    /// Resolved explicit plugin module names of this library (`lib.plugins`).
+    #[serde(default)]
+    pub plugins: Vec<String>,
 }
 
 /// A workspace executable root module in `Workspace.findTargetModule?` search order.
@@ -114,9 +128,16 @@ pub struct WorkspaceLib {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceExe {
     pub pkg_key_name: String,
+    #[serde(default)]
+    pub name: String,
     pub root: String,
     pub src_file: PathBuf,
+    #[serde(default)]
+    pub precompile_modules: bool,
     pub should_precompile_imports: bool,
+    /// Resolved explicit plugin module names of this executable (`exe.plugins`).
+    #[serde(default)]
+    pub plugins: Vec<String>,
 }
 
 /// Module identified by [`WorkspaceLayout::find_module_by_src`].
@@ -124,7 +145,11 @@ pub struct WorkspaceExe {
 pub struct WorkspaceModuleMatch {
     pub module: String,
     pub rel_file: String,
+    pub pkg_key_name: String,
+    pub lib_name: String,
+    pub precompile_modules: bool,
     pub should_precompile_imports: bool,
+    pub explicit_plugins: Vec<String>,
 }
 
 /// One library's linked native inputs, persisted in `.lake/leap/natives.json` and embedded in a build's plan.
@@ -409,8 +434,8 @@ impl Module {
     }
 }
 
-const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0012";
-const RUN_PLAN_BIN_MAGIC: &[u8; 8] = b"LPRN0012";
+const PLAN_BIN_MAGIC: &[u8; 8] = b"LPBN0013";
+const RUN_PLAN_BIN_MAGIC: &[u8; 8] = b"LPRN0013";
 
 /// Extra metadata carried alongside a per-invocation run plan (`RUN_PLAN_BIN_MAGIC`) so trimmed workspace run plans
 /// preserve precomputed native keys and precompiled dependency module names without shipping full dependency rows.
@@ -1881,6 +1906,8 @@ pub struct WorkspaceMeta {
     #[serde(default)]
     pub root_lean_args: Vec<String>,
     #[serde(default)]
+    pub root_plugins: Vec<PluginMeta>,
+    #[serde(default)]
     pub more_global_server_args: Vec<String>,
     #[serde(default)]
     pub root_server_options: Option<Box<RawValue>>,
@@ -1915,6 +1942,8 @@ pub struct WorkspaceCatalog {
     #[serde(default)]
     pub root_lean_args: Vec<String>,
     #[serde(default)]
+    pub root_plugins: Vec<PluginMeta>,
+    #[serde(default)]
     pub more_global_server_args: Vec<String>,
     #[serde(default)]
     pub root_server_options: Option<Box<RawValue>>,
@@ -1936,6 +1965,7 @@ impl WorkspaceMeta {
             env: self.env.clone(),
             root_lean_options: self.root_lean_options.clone(),
             root_lean_args: self.root_lean_args.clone(),
+            root_plugins: self.root_plugins.clone(),
             more_global_server_args: self.more_global_server_args.clone(),
             root_server_options: self.root_server_options.clone(),
             git_checkouts: self.git_checkouts.clone(),
@@ -2057,6 +2087,10 @@ pub struct LibMeta {
     pub server_options: Option<Box<RawValue>>,
     pub precompile: bool,
     pub precompile_imports: bool,
+    #[serde(default)]
+    pub precompile_library: bool,
+    #[serde(default)]
+    pub is_plugin: bool,
     pub allow_non_modules: bool,
     pub requires_module_system: bool,
     pub has_natives: bool,
@@ -2232,15 +2266,25 @@ impl WorkspaceLib {
 impl WorkspaceLayout {
     /// Build a [`WorkspaceLayout`] from [`WorkspaceMeta`] packages, libraries, and executable roots.
     pub fn from_meta(meta: &WorkspaceMeta) -> Self {
-        Self::from_parts(&meta.packages, &meta.libs, &meta.exes)
+        Self::from_parts(&meta.packages, &meta.libs, &meta.exes, &meta.root_plugins, None)
     }
 
     /// Build a [`WorkspaceLayout`] from a [`WorkspaceCatalog`].
     pub fn from_catalog(catalog: &WorkspaceCatalog) -> Self {
-        Self::from_parts(&catalog.packages, &catalog.libs, &catalog.exes)
+        Self::from_parts(&catalog.packages, &catalog.libs, &catalog.exes, &catalog.root_plugins, None)
     }
 
-    fn from_parts(packages: &[PkgMeta], libs: &[LibMeta], exes: &[ExeMeta]) -> Self {
+    fn from_parts(
+        packages: &[PkgMeta],
+        libs: &[LibMeta],
+        exes: &[ExeMeta],
+        root_plugins: &[PluginMeta],
+        resolved_plugins: Option<(&[Vec<String>], &[Vec<String>], Vec<String>)>,
+    ) -> Self {
+        let (lib_plugins, exe_plugins, resolved_root) = match resolved_plugins {
+            Some((lp, ep, rp)) => (Some(lp), Some(ep), Some(rp)),
+            None => (None, None, None),
+        };
         Self {
             packages: packages
                 .iter()
@@ -2253,24 +2297,105 @@ impl WorkspaceLayout {
                 .collect(),
             libraries: libs
                 .iter()
-                .map(|l| WorkspaceLib {
+                .enumerate()
+                .map(|(i, l)| WorkspaceLib {
                     pkg_key_name: l.pkg_key_name.clone(),
+                    name: l.name.clone(),
                     src_dir: l.src_dir.clone(),
                     roots: l.roots.clone(),
                     globs: l.globs.clone(),
+                    precompile_modules: l.precompile,
+                    should_precompile: l.precompile || l.precompile_library,
                     should_precompile_imports: l.precompile_imports,
+                    is_plugin: l.is_plugin,
+                    plugins: lib_plugins
+                        .and_then(|lp| lp.get(i).cloned())
+                        .unwrap_or_else(|| l.plugins.iter().filter_map(|p| p.module.as_ref().map(|m| m.name.clone())).collect()),
                 })
                 .collect(),
             exe_roots: exes
                 .iter()
-                .map(|e| WorkspaceExe {
+                .enumerate()
+                .map(|(i, e)| WorkspaceExe {
                     pkg_key_name: e.pkg_key_name.clone(),
+                    name: e.name.clone(),
                     root: e.root.name.clone(),
                     src_file: e.root.file.clone(),
+                    precompile_modules: e.root.precompile,
                     should_precompile_imports: e.root.precompile_imports,
+                    plugins: exe_plugins
+                        .and_then(|ep| ep.get(i).cloned())
+                        .unwrap_or_else(|| e.root.plugins.iter().filter_map(|p| p.module.as_ref().map(|m| m.name.clone())).collect()),
                 })
                 .collect(),
+            root_plugins: resolved_root
+                .unwrap_or_else(|| root_plugins.iter().filter_map(|p| p.module.as_ref().map(|m| m.name.clone())).collect()),
         }
+    }
+
+    /// Mirror `Workspace.findModule?` (`Lake/Config/Workspace.lean:274`): return the index into
+    /// `self.libraries` of the first buildable library for `module` (packages forward, `pkg.leanLibs` reversed).
+    pub fn find_buildable_lib_idx(&self, module: &str) -> Option<usize> {
+        let parts = split_lean_name(module);
+        for pkg in &self.packages {
+            if let Some(idx) = self
+                .libraries
+                .iter()
+                .position(|l| l.pkg_key_name == pkg.key_name && l.is_buildable_parts(&parts))
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Compute the precompiled-import plugins for a module or external file over this layout,
+    /// mirroring `Lake/Build/Module.lean`'s `computePrecompileImportsAux` / `computeTransImportsAux`,
+    /// `Module.fetchImportLibs` / `fetchImportLibs`, `mkLoadOrder`, and `computeModuleDeps`.
+    pub fn precompiled_import_plugins(
+        &self,
+        self_mod: Option<&WorkspaceModuleMatch>,
+        direct_imports: &[&str],
+        imports_of: &mut dyn FnMut(&str) -> Vec<String>,
+        cwd: &Path,
+        known_modules: &rustc_hash::FxHashSet<&str>,
+    ) -> Vec<String> {
+        let libs: Vec<PrecompileLibInfo<'_>> = self
+            .libraries
+            .iter()
+            .map(|l| PrecompileLibInfo {
+                pkg_key_name: l.pkg_key_name.as_str(),
+                name: l.name.as_str(),
+                should_precompile: l.should_precompile,
+                is_plugin: l.is_plugin,
+                root: l.is_plugin.then(|| l.roots.first().map(String::as_str)).flatten(),
+            })
+            .collect();
+        let mut lib_cache: rustc_hash::FxHashMap<String, Option<usize>> = Default::default();
+        let mut find_lib = |m: &str| -> Option<usize> {
+            if let Some(&cached) = lib_cache.get(m) {
+                return cached;
+            }
+            let res = self.find_buildable_lib_idx(m);
+            lib_cache.insert(m.to_owned(), res);
+            res
+        };
+        let self_lib = self_mod.map(|m| (m.pkg_key_name.as_str(), m.lib_name.as_str()));
+        let self_precompile = self_mod.is_some_and(|m| m.precompile_modules);
+        let self_precompile_imports = self_mod.is_some_and(|m| m.should_precompile_imports);
+        precompiled_import_plugins(
+            self_lib,
+            self_precompile,
+            self_precompile_imports,
+            direct_imports,
+            &libs,
+            &mut find_lib,
+            imports_of,
+            &mut |li, root| {
+                known_modules.contains(root)
+                    || clean_lexical_path(cwd, &self.libraries[li].src_file(root)).is_file()
+            },
+        )
     }
 
     /// Package-relative source path (`mod.relLeanFile`) for `abs_src` owned by package `pkg_key_name`.
@@ -2378,7 +2503,11 @@ impl WorkspaceLayout {
                     return Some(WorkspaceModuleMatch {
                         module: mod_name,
                         rel_file,
+                        pkg_key_name: lib.pkg_key_name.clone(),
+                        lib_name: lib.name.clone(),
+                        precompile_modules: lib.precompile_modules,
                         should_precompile_imports: lib.should_precompile_imports,
+                        explicit_plugins: lib.plugins.clone(),
                     });
                 }
             }
@@ -2388,7 +2517,11 @@ impl WorkspaceLayout {
                     return Some(WorkspaceModuleMatch {
                         module: exe.root.clone(),
                         rel_file,
+                        pkg_key_name: exe.pkg_key_name.clone(),
+                        lib_name: exe.name.clone(),
+                        precompile_modules: exe.precompile_modules,
                         should_precompile_imports: exe.should_precompile_imports,
+                        explicit_plugins: exe.plugins.clone(),
                     });
                 }
             }
@@ -2508,6 +2641,206 @@ fn clean_lexical_path(base: &Path, path: &Path) -> PathBuf {
         if !matches!(comp, std::path::Component::CurDir) {
             out.push(comp.as_os_str());
         }
+    }
+    out
+}
+
+/// Library properties read by Lake's precompiled-import plugin resolution (`Lake/Build/Module.lean`).
+struct PrecompileLibInfo<'a> {
+    pkg_key_name: &'a str,
+    name: &'a str,
+    should_precompile: bool,
+    is_plugin: bool,
+    root: Option<&'a str>,
+}
+
+/// Port of Lake's `computePrecompileImportsAux` / `computeTransImportsAux`, `Module.fetchImportLibs` /
+/// `fetchImportLibs`, `mkLoadOrder`, and `computeModuleDeps` (`Lake/Build/Module.lean`,
+/// `Lake/Build/Library.lean`), returning the module names whose initializers Stock Lean loads as
+/// plugins for `self` (in load order, deduplicated).
+#[allow(clippy::too_many_arguments)]
+fn precompiled_import_plugins(
+    self_lib: Option<(&str, &str)>,
+    self_precompile: bool,
+    self_precompile_imports: bool,
+    direct_imports: &[&str],
+    libs: &[PrecompileLibInfo<'_>],
+    find_lib: &mut dyn FnMut(&str) -> Option<usize>,
+    imports_of: &mut dyn FnMut(&str) -> Vec<String>,
+    has_plugin_root: &mut dyn FnMut(usize, &str) -> bool,
+) -> Vec<String> {
+    use rustc_hash::FxHashSet;
+
+    // 1. Collect `precompileImports` (`computeTransImportsAux` if `self_precompile_imports`, else
+    //    `computePrecompileImportsAux`), in post-order matching `collectImportsAux`.
+    let mut visited: FxHashSet<String> = FxHashSet::default();
+    let mut precompile_imports: Vec<String> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        imp: &str,
+        self_precompile_imports: bool,
+        libs: &[PrecompileLibInfo<'_>],
+        find_lib: &mut dyn FnMut(&str) -> Option<usize>,
+        imports_of: &mut dyn FnMut(&str) -> Vec<String>,
+        visited: &mut FxHashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        let Some(li) = find_lib(imp) else { return };
+        if !visited.insert(imp.to_owned()) {
+            return;
+        }
+        for child in imports_of(imp) {
+            collect(&child, self_precompile_imports, libs, find_lib, imports_of, visited, out);
+        }
+        if self_precompile_imports || libs[li].should_precompile {
+            out.push(imp.to_owned());
+        }
+    }
+    for &imp in direct_imports {
+        collect(imp, self_precompile_imports, libs, find_lib, imports_of, &mut visited, &mut precompile_imports);
+    }
+    if precompile_imports.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Map `precompile_imports` to dynamic libraries (`Module.fetchImportLibs` / `fetchImportLibs`):
+    //    same-library imports load as individual module dynlibs (always plugins) when `self_precompile`;
+    //    cross-library imports load as their whole library shared object (plugin iff `lib.is_plugin`).
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum ImpLib {
+        Mod(String, usize),
+        Lib(usize),
+    }
+    let mut seen_libs: FxHashSet<usize> = FxHashSet::default();
+    let mut seen_mods: FxHashSet<String> = FxHashSet::default();
+    let mut imp_libs: Vec<ImpLib> = Vec::new();
+    let mut lib_entries: rustc_hash::FxHashMap<usize, Vec<String>> = Default::default();
+    for imp in &precompile_imports {
+        let Some(imp_li) = find_lib(imp) else { continue };
+        lib_entries.entry(imp_li).or_default().push(imp.clone());
+        if seen_libs.contains(&imp_li) {
+            continue;
+        }
+        if self_lib == Some((libs[imp_li].pkg_key_name, libs[imp_li].name)) {
+            if self_precompile && seen_mods.insert(imp.clone()) {
+                imp_libs.push(ImpLib::Mod(imp.clone(), imp_li));
+            }
+        } else if self_precompile_imports || libs[imp_li].should_precompile {
+            seen_libs.insert(imp_li);
+            imp_libs.push(ImpLib::Lib(imp_li));
+        }
+    }
+    if imp_libs.is_empty() {
+        return Vec::new();
+    }
+
+    // 3. Topologically order `imp_libs` (`mkLoadOrder`) and emit entries with `plugin == true`
+    //    (`computeModuleDeps`).
+    let mut done_libs: FxHashSet<ImpLib> = FxHashSet::default();
+    let mut active: FxHashSet<ImpLib> = FxHashSet::default();
+    let mut emitted: FxHashSet<String> = FxHashSet::default();
+    let mut out: Vec<String> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn emit_in_order(
+        node: ImpLib,
+        self_lib: Option<(&str, &str)>,
+        libs: &[PrecompileLibInfo<'_>],
+        lib_entries: &rustc_hash::FxHashMap<usize, Vec<String>>,
+        find_lib: &mut dyn FnMut(&str) -> Option<usize>,
+        imports_of: &mut dyn FnMut(&str) -> Vec<String>,
+        has_plugin_root: &mut dyn FnMut(usize, &str) -> bool,
+        done: &mut FxHashSet<ImpLib>,
+        active: &mut FxHashSet<ImpLib>,
+        emitted: &mut FxHashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if done.contains(&node) || !active.insert(node.clone()) {
+            return;
+        }
+        match &node {
+            ImpLib::Mod(m, m_li) => {
+                // `Module.recBuildDynlib` calls `mod.fetchImportLibs imps true true`.
+                let mut dep_libs: FxHashSet<usize> = FxHashSet::default();
+                for child in imports_of(m) {
+                    let Some(c_li) = find_lib(&child) else { continue };
+                    if c_li == *m_li {
+                        emit_in_order(
+                            ImpLib::Mod(child, c_li),
+                            self_lib, libs, lib_entries, find_lib, imports_of, has_plugin_root,
+                            done, active, emitted, out,
+                        );
+                    } else if dep_libs.insert(c_li) {
+                        emit_in_order(
+                            ImpLib::Lib(c_li),
+                            self_lib, libs, lib_entries, find_lib, imports_of, has_plugin_root,
+                            done, active, emitted, out,
+                        );
+                    }
+                }
+                if emitted.insert(m.clone()) {
+                    out.push(m.clone());
+                }
+            }
+            ImpLib::Lib(li) => {
+                let li = *li;
+                if self_lib == Some((libs[li].pkg_key_name, libs[li].name)) {
+                    active.remove(&node);
+                    done.insert(node);
+                    return;
+                }
+                // `LeanLib.recBuildShared`: depends on `imp.lib.shared` for every other library
+                // transitively imported by this library's modules.
+                let mut seeds: Vec<String> = Vec::new();
+                let root_opt = libs[li].root.filter(|r| find_lib(r) == Some(li) && has_plugin_root(li, r));
+                if let Some(root) = root_opt {
+                    seeds.push(root.to_owned());
+                }
+                if let Some(entries) = lib_entries.get(&li) {
+                    for e in entries {
+                        if !seeds.contains(e) {
+                            seeds.push(e.clone());
+                        }
+                    }
+                }
+                let mut walk_seen: FxHashSet<String> = FxHashSet::default();
+                let mut stack = seeds;
+                let mut dep_libs_order: Vec<usize> = Vec::new();
+                let mut dep_libs_set: FxHashSet<usize> = FxHashSet::default();
+                while let Some(cur) = stack.pop() {
+                    if !walk_seen.insert(cur.clone()) {
+                        continue;
+                    }
+                    for child in imports_of(&cur) {
+                        let Some(c_li) = find_lib(&child) else { continue };
+                        if c_li == li {
+                            if !walk_seen.contains(&child) {
+                                stack.push(child);
+                            }
+                        } else if dep_libs_set.insert(c_li) {
+                            dep_libs_order.push(c_li);
+                        }
+                    }
+                }
+                for dep_li in dep_libs_order {
+                    emit_in_order(
+                        ImpLib::Lib(dep_li),
+                        self_lib, libs, lib_entries, find_lib, imports_of, has_plugin_root,
+                        done, active, emitted, out,
+                    );
+                }
+                if let Some(root) = root_opt && emitted.insert(root.to_owned()) {
+                    out.push(root.to_owned());
+                }
+            }
+        }
+        active.remove(&node);
+        done.insert(node);
+    }
+    for node in imp_libs {
+        emit_in_order(
+            node, self_lib, libs, &lib_entries, find_lib, imports_of, has_plugin_root,
+            &mut done_libs, &mut active, &mut emitted, &mut out,
+        );
     }
     out
 }
@@ -2697,6 +3030,21 @@ fn resolve_from_meta_with_kept(
         let (is_module, imports) = crate::elab::lean_meta::stock_header(&olean).ok()?;
         Some(Scanned::Ok { file: if gone { olean } else { source.to_path_buf() }, is_module, imports })
     };
+    let precompile_lib_infos: Vec<PrecompileLibInfo<'_>> = meta
+        .libs
+        .iter()
+        .map(|l| PrecompileLibInfo {
+            pkg_key_name: l.pkg_key_name.as_str(),
+            name: l.name.as_str(),
+            should_precompile: l.precompile || l.precompile_library,
+            is_plugin: l.is_plugin,
+            root: l.is_plugin.then(|| l.roots.first().map(String::as_str)).flatten(),
+        })
+        .collect();
+    let any_precompile = precompile_lib_infos.iter().any(|l| l.should_precompile)
+        || meta.libs.iter().any(|l| l.precompile_imports)
+        || meta.seed_modules.iter().any(|s| s.precompile || s.precompile_imports);
+
     let mut scanned: FxHashMap<String, Scanned> = FxHashMap::default();
     while !frontier.is_empty() {
         let batch = std::mem::take(&mut frontier);
@@ -2751,6 +3099,65 @@ fn resolve_from_meta_with_kept(
             }
             scanned.insert(name, res);
         }
+        // Discover library root modules needed as cross-library plugins (`imp.lib:shared` when
+        // `imp.lib.isPlugin`) once direct/transitive imports finish scanning.
+        if frontier.is_empty() && any_precompile {
+            let mut candidates: Vec<(usize, String)> = Vec::new();
+            let scanned_names: Vec<String> = scanned.keys().cloned().collect();
+            for name in &scanned_names {
+                let Some(Scanned::Ok { imports, .. }) = scanned.get(name) else { continue };
+                let (self_lib, self_precompile, self_precompile_imports) = match seed_idx.get(name.as_str()) {
+                    Some(&si) => {
+                        let s = &meta.seed_modules[si];
+                        (Some((s.pkg_key_name.as_str(), s.lib_name.as_str())), s.precompile, s.precompile_imports)
+                    }
+                    None => match find_ws_lib(name) {
+                        Some(li) => {
+                            let l = &meta.libs[li];
+                            (Some((l.pkg_key_name.as_str(), l.name.as_str())), l.precompile, l.precompile_imports)
+                        }
+                        None => continue,
+                    },
+                };
+                let direct: Vec<&str> = imports.iter().map(|i| i.module.as_str()).collect();
+                let roots = precompiled_import_plugins(
+                    self_lib,
+                    self_precompile,
+                    self_precompile_imports,
+                    &direct,
+                    &precompile_lib_infos,
+                    &mut find_ws_lib,
+                    &mut |m| match scanned.get(m) {
+                        Some(Scanned::Ok { imports, .. }) => imports.iter().map(|i| i.module.clone()).collect(),
+                        _ => Vec::new(),
+                    },
+                    &mut |_, _| true,
+                );
+                for root in roots {
+                    if !discovered.contains(&root)
+                        && let Some(li) = find_ws_lib(&root)
+                    {
+                        candidates.push((li, root));
+                    }
+                }
+            }
+            for (li, root) in candidates {
+                if discovered.contains(&root) {
+                    continue;
+                }
+                let file = file_of(&root, ModRef::Lib(li));
+                let abs = clean_lexical_path(cwd, &file);
+                if abs.is_file() || by_build(&root, &abs).is_some() {
+                    enqueue(root, file, &mut discovered, &mut frontier);
+                } else {
+                    // Record absence so creating the library root file later invalidates the plan cache.
+                    captured.read.entry(abs.clone()).or_insert_with(|| super::plan_cache::CapturedRead {
+                        stamp: super::plan_cache::stamp(&abs),
+                        content: super::plan_cache::Content::Kind(super::plan_cache::path_kind(&abs)),
+                    });
+                }
+            }
+        }
     }
     if !read_files.is_empty() {
         let refs: Vec<&PathBuf> = read_files.iter().collect();
@@ -2800,6 +3207,8 @@ fn resolve_from_meta_with_kept(
         is_seed: bool,
         meta: &WorkspaceMeta,
         parsed_libs: &[ParsedLib<'_>],
+        precompile_lib_infos: &[PrecompileLibInfo<'_>],
+        any_precompile: bool,
         cwd: &Path,
         seed_idx: &FxHashMap<&str, usize>,
         find_ws_lib: &mut dyn FnMut(&str) -> Option<usize>,
@@ -2828,19 +3237,21 @@ fn resolve_from_meta_with_kept(
             None => return Err(format!("missing header scan for {name}")),
         };
 
-        let (pkg_id, pkg_key_name, rel_file, settings, lean_args, weak_lean_args, server_options, precompile, allow_non_modules, native, plugins) = match mref {
+        let (pkg_id, pkg_key_name, lib_name, rel_file, settings, lean_args, weak_lean_args, server_options, precompile, precompile_imports, allow_non_modules, native, plugins) = match mref {
             ModRef::Seed(i) => {
                 let s = &meta.seed_modules[i];
                 let server_options = s.server_options.as_ref().filter(|so| so.get() != s.settings.get()).cloned();
                 (
                     s.pkg_id.clone(),
                     s.pkg_key_name.as_str(),
+                    s.lib_name.as_str(),
                     s.rel_file.clone(),
                     s.settings.clone(),
                     s.lean_args.clone(),
                     s.weak_lean_args.clone(),
                     server_options,
                     s.precompile,
+                    s.precompile_imports,
                     s.allow_non_modules,
                     s.native.clone(),
                     &s.plugins,
@@ -2854,12 +3265,14 @@ fn resolve_from_meta_with_kept(
                 (
                     lib.pkg_id.clone(),
                     lib.pkg_key_name.as_str(),
+                    lib.name.as_str(),
                     rel_file,
                     lib.settings.clone(),
                     lib.lean_args.clone(),
                     lib.weak_lean_args.clone(),
                     server_options,
                     lib.precompile,
+                    lib.precompile_imports,
                     lib.allow_non_modules,
                     lib.native.clone(),
                     &lib.plugins,
@@ -2911,7 +3324,7 @@ fn resolve_from_meta_with_kept(
                     };
                     warnings.push(msg);
                 }
-                visit(&imp.module, false, meta, parsed_libs, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
+                visit(&imp.module, false, meta, parsed_libs, precompile_lib_infos, any_precompile, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
             }
         }
         let mut loaded = Vec::new();
@@ -2926,9 +3339,30 @@ fn resolve_from_meta_with_kept(
                 }
             }
         }
+        if any_precompile {
+            let direct: Vec<&str> = imports.iter().map(|i| i.module.as_str()).collect();
+            let imp_plugins = precompiled_import_plugins(
+                Some((pkg_key_name, lib_name)),
+                precompile,
+                precompile_imports,
+                &direct,
+                precompile_lib_infos,
+                find_ws_lib,
+                &mut |m| match scanned.get(m) {
+                    Some(Scanned::Ok { imports, .. }) => imports.iter().map(|i| i.module.clone()).collect(),
+                    _ => Vec::new(),
+                },
+                &mut |_, root| scanned.contains_key(root),
+            );
+            for p in imp_plugins {
+                if !loaded.contains(&p) {
+                    loaded.push(p);
+                }
+            }
+        }
         let plugins = loaded;
         for root in &plugins {
-            visit(root, false, meta, parsed_libs, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
+            visit(root, false, meta, parsed_libs, precompile_lib_infos, any_precompile, cwd, seed_idx, find_ws_lib, scanned, visiting, done, rows, row_natives)?;
         }
         visiting.remove(name);
         done.insert(name.to_owned());
@@ -2982,7 +3416,7 @@ fn resolve_from_meta_with_kept(
     let mut visiting: FxHashSet<String> = FxHashSet::default();
     for t in &meta.targets {
         for name in &t.modules {
-            visit(name, true, &meta, &parsed_libs, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives)?;
+            visit(name, true, &meta, &parsed_libs, &precompile_lib_infos, any_precompile, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives)?;
         }
     }
     for name in &kept_names {
@@ -2992,7 +3426,7 @@ fn resolve_from_meta_with_kept(
         }
         let prev_len = rows.len();
         visiting.clear();
-        if visit(name, false, &meta, &parsed_libs, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives).is_err() {
+        if visit(name, false, &meta, &parsed_libs, &precompile_lib_infos, any_precompile, cwd, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows, &mut row_natives).is_err() {
             for dropped in rows.drain(prev_len..) {
                 done.remove(&dropped.name);
             }
@@ -3053,7 +3487,29 @@ fn resolve_from_meta_with_kept(
         }
     }
 
-    let workspace = WorkspaceLayout::from_meta(&meta);
+    let resolved_lib_plugins: Vec<Vec<String>> = meta
+        .libs
+        .iter()
+        .map(|l| l.plugins.iter().filter_map(|p| plugin_module(p, &meta, cwd, &seed_idx, &mut find_ws_lib).ok().cloned()).collect())
+        .collect();
+    let resolved_exe_plugins: Vec<Vec<String>> = meta
+        .exes
+        .iter()
+        .map(|e| e.root.plugins.iter().filter_map(|p| plugin_module(p, &meta, cwd, &seed_idx, &mut find_ws_lib).ok().cloned()).collect())
+        .collect();
+    let root_plugins: Vec<String> = meta
+        .root_plugins
+        .iter()
+        .filter_map(|p| plugin_module(p, &meta, cwd, &seed_idx, &mut find_ws_lib).ok().cloned())
+        .collect();
+
+    let workspace = WorkspaceLayout::from_parts(
+        &meta.packages,
+        &meta.libs,
+        &meta.exes,
+        &meta.root_plugins,
+        Some((&resolved_lib_plugins, &resolved_exe_plugins, root_plugins)),
+    );
 
     let plan = Plan {
         package_of: Default::default(),
@@ -3638,6 +4094,7 @@ pub fn resolve_targets_from_catalog(
         custom_targets: Vec::new(),
         root_lean_options: catalog.root_lean_options.clone(),
         root_lean_args: catalog.root_lean_args.clone(),
+        root_plugins: catalog.root_plugins.clone(),
         more_global_server_args: catalog.more_global_server_args.clone(),
         root_server_options: catalog.root_server_options.clone(),
         git_checkouts: catalog.git_checkouts.clone(),
@@ -5673,6 +6130,8 @@ mod tests {
             server_options: None,
             precompile: false,
             precompile_imports: false,
+            precompile_library: false,
+            is_plugin: true,
             allow_non_modules: true,
             requires_module_system: false,
             has_natives: false,
@@ -5748,32 +6207,51 @@ mod tests {
                 libraries: vec![
                     WorkspaceLib {
                         pkg_key_name: "app".into(),
+                        name: "App".into(),
                         src_dir: PathBuf::from("/ws"),
                         roots: vec!["App".into()],
                         globs: vec![GlobMeta { kind: "one".into(), name: "App".into() }],
+                        precompile_modules: false,
+                        should_precompile: false,
                         should_precompile_imports: false,
+                        is_plugin: true,
+                        plugins: Vec::new(),
                     },
                     WorkspaceLib {
                         pkg_key_name: "app".into(),
+                        name: "Sub".into(),
                         src_dir: PathBuf::from("/ws"),
                         roots: vec!["Sub.A".into()],
                         globs: vec![GlobMeta { kind: "one".into(), name: "Sub.A".into() }],
+                        precompile_modules: false,
+                        should_precompile: false,
                         should_precompile_imports: true,
+                        is_plugin: false,
+                        plugins: Vec::new(),
                     },
                     WorkspaceLib {
                         pkg_key_name: "dep".into(),
+                        name: "Dep".into(),
                         src_dir: PathBuf::from("/ws/.lake/packages/dep"),
                         roots: vec!["Dep".into()],
                         globs: vec![GlobMeta { kind: "andSubmodules".into(), name: "Dep".into() }],
+                        precompile_modules: false,
+                        should_precompile: false,
                         should_precompile_imports: false,
+                        is_plugin: true,
+                        plugins: Vec::new(),
                     },
                 ],
                 exe_roots: vec![WorkspaceExe {
                     pkg_key_name: "app".into(),
+                    name: "Tool".into(),
                     root: "Tool".into(),
                     src_file: PathBuf::from("/ws/Tool.lean"),
+                    precompile_modules: false,
                     should_precompile_imports: false,
+                    plugins: Vec::new(),
                 }],
+                root_plugins: Vec::new(),
             },
             source_hash: None,
         };
@@ -5791,7 +6269,11 @@ mod tests {
             Some(WorkspaceModuleMatch {
                 module: "App.Check".into(),
                 rel_file: "App/Check.lean".into(),
+                pkg_key_name: "app".into(),
+                lib_name: "App".into(),
+                precompile_modules: false,
                 should_precompile_imports: false,
+                explicit_plugins: Vec::new(),
             })
         );
         assert_eq!(
@@ -5799,8 +6281,102 @@ mod tests {
             Some(WorkspaceModuleMatch {
                 module: "Tool".into(),
                 rel_file: "Tool.lean".into(),
+                pkg_key_name: "app".into(),
+                lib_name: "Tool".into(),
+                precompile_modules: false,
                 should_precompile_imports: false,
+                explicit_plugins: Vec::new(),
             })
+        );
+    }
+
+    #[test]
+    fn precompiled_import_plugins_matches_lake_rules() {
+        use super::{PrecompileLibInfo, precompiled_import_plugins};
+
+        // 0: LibA (precompileModules=true, isPlugin=true, root=LibA)
+        // 1: LibB (precompileModules=false, isPlugin=true, root=LibB)
+        // 2: LibC (precompileImports=true, isPlugin=true, root=LibC)
+        // 3: LibMulti (precompileModules=true, isPlugin=false)
+        // 4: LibLibOnly (precompileLibrary=true, precompileModules=false, isPlugin=true, root=LibLibOnly)
+        // 5: LibMid (precompileModules=false, isPlugin=true, root=LibMid)
+        let libs = vec![
+            PrecompileLibInfo { pkg_key_name: "p", name: "LibA", should_precompile: true, is_plugin: true, root: Some("LibA") },
+            PrecompileLibInfo { pkg_key_name: "p", name: "LibB", should_precompile: false, is_plugin: true, root: Some("LibB") },
+            PrecompileLibInfo { pkg_key_name: "p", name: "LibC", should_precompile: false, is_plugin: true, root: Some("LibC") },
+            PrecompileLibInfo { pkg_key_name: "p", name: "LibMulti", should_precompile: true, is_plugin: false, root: None },
+            PrecompileLibInfo { pkg_key_name: "p", name: "LibLibOnly", should_precompile: true, is_plugin: true, root: Some("LibLibOnly") },
+            PrecompileLibInfo { pkg_key_name: "p", name: "LibMid", should_precompile: false, is_plugin: true, root: Some("LibMid") },
+        ];
+        let mut find_lib = |m: &str| -> Option<usize> {
+            if m.starts_with("LibA") { Some(0) }
+            else if m.starts_with("LibB") { Some(1) }
+            else if m.starts_with("LibC") { Some(2) }
+            else if m.starts_with("LibMulti") { Some(3) }
+            else if m.starts_with("LibLibOnly") { Some(4) }
+            else if m.starts_with("LibMid") { Some(5) }
+            else { None }
+        };
+        let mut imports_of = |m: &str| -> Vec<String> {
+            match m {
+                "LibA.Use" => vec!["LibA.Attr".into()],
+                "LibA" => vec!["LibA.Use".into()],
+                "LibB" => vec!["LibB.Attr".into(), "LibA.Attr".into()],
+                "LibMulti.R2" => vec!["LibMulti.R1".into()],
+                "LibLibOnly" => vec!["LibLibOnly.Attr".into()],
+                "LibMid" => vec!["LibA.Attr".into()],
+                _ => Vec::new(),
+            }
+        };
+        let mut has_root = |_: usize, _: &str| true;
+
+        // Same-library precompileModules=true: module dynlib plugin.
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibA")), true, true, &["LibA.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibA.Attr"]
+        );
+        // Same-library precompileModules=false: none.
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibB")), false, false, &["LibB.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            Vec::<String>::new()
+        );
+        // Cross-library importing precompiled single-root lib: loads LibA root.
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibB")), false, false, &["LibA.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibA"]
+        );
+        // Cross-library with precompileImports=true loads LibA before LibB (mkLoadOrder).
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibC")), false, true, &["LibB.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibA", "LibB"]
+        );
+        // Multi-root (isPlugin=false): same-lib gets module dynlib, cross-lib gets none.
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibMulti")), true, true, &["LibMulti.R1"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibMulti.R1"]
+        );
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibB")), false, false, &["LibMulti.R1"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            Vec::<String>::new()
+        );
+        // precompileLibrary=true (precompileModules=false): same-lib gets none, cross-lib gets root.
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibLibOnly")), false, false, &["LibLibOnly.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibB")), false, false, &["LibLibOnly.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibLibOnly"]
+        );
+        // Transitive import through non-precompiled LibMid still loads precompiled LibA.
+        assert_eq!(
+            precompiled_import_plugins(Some(("p", "LibB")), false, false, &["LibMid"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibA"]
+        );
+        // External file (self_lib=None) loads precompiled cross-library root.
+        assert_eq!(
+            precompiled_import_plugins(None, false, false, &["LibA.Attr"], &libs, &mut find_lib, &mut imports_of, &mut has_root),
+            vec!["LibA"]
         );
     }
 }

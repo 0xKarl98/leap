@@ -3686,6 +3686,44 @@ fn run_leap_lean(
         let lean_args = plan.root_lean_args.clone();
         let mut synth_mod = crate::build::plan::Module { package: plan.root.clone(), settings, lean_args,
             ..file_module(&synth_name, &file_in_ws, is_module, imports) };
+        if mode == LeanInvocationMode::LakeSetup {
+            let mut ext_plugins = plan.workspace.root_plugins.clone();
+            for _ in 0..=plan.workspace.libraries.len() {
+                let imp_map: rustc_hash::FxHashMap<&str, Vec<String>> = plan
+                    .modules
+                    .iter()
+                    .map(|m| (m.name.as_str(), m.imports.iter().map(|i| i.module.clone()).collect()))
+                    .collect();
+                let known: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+                let direct: Vec<&str> = synth_mod.imports.iter().map(|i| i.module.as_str()).collect();
+                let mut combined = plan.workspace.root_plugins.clone();
+                for p in plan.workspace.precompiled_import_plugins(
+                    None,
+                    &direct,
+                    &mut |m| imp_map.get(m).cloned().unwrap_or_default(),
+                    &ws.dir,
+                    &known,
+                ) {
+                    if !combined.contains(&p) {
+                        combined.push(p);
+                    }
+                }
+                let missing: Vec<String> = combined
+                    .iter()
+                    .filter(|p| !known.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                ext_plugins = combined;
+                if missing.is_empty() {
+                    break;
+                }
+                match ws.plan_imports(&missing, false, cfg, &mut announced_resolving) {
+                    Ok(extra) => merge_plan_modules(&mut plan, extra),
+                    Err(_) => break,
+                }
+            }
+            synth_mod.plugins = ext_plugins;
+        }
         apply_lean_invocation(&mut synth_mod, mode, defines);
         plan.modules.push(synth_mod);
         plan.source_hash = None;
@@ -4558,7 +4596,7 @@ impl Workspace {
             leap,
             &self.dir,
             &self.prefix,
-            &[String::from("__workspace_catalog_v5")],
+            &[String::from("__workspace_catalog_v6")],
         ))
     }
 
@@ -16920,7 +16958,52 @@ pub(crate) fn resolve_lsp_document_with_progress(
             }
         }
     }
-    let plugins: Vec<String> = plan.modules.iter().find(|m| configured && m.name == module_name).map(|m| m.plugins.clone()).unwrap_or_default();
+    let plugins: Vec<String> = if !configured {
+        Vec::new()
+    } else if plan.workspace.libraries.is_empty() && plan.workspace.root_plugins.is_empty() {
+        plan.modules.iter().find(|m| m.name == module_name).map(|m| m.plugins.clone()).unwrap_or_default()
+    } else {
+        let explicit: Vec<String> = match &identified_mod {
+            Some(m) => m.explicit_plugins.clone(),
+            None => plan.workspace.root_plugins.clone(),
+        };
+        let mut resolved = explicit.clone();
+        for _ in 0..=plan.workspace.libraries.len() {
+            let imp_map: rustc_hash::FxHashMap<&str, Vec<String>> = plan
+                .modules
+                .iter()
+                .map(|m| (m.name.as_str(), m.imports.iter().map(|i| i.module.clone()).collect()))
+                .collect();
+            let known: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+            let direct: Vec<&str> = parsed_imports.iter().map(String::as_str).collect();
+            let mut combined = explicit.clone();
+            for p in plan.workspace.precompiled_import_plugins(
+                identified_mod.as_ref(),
+                &direct,
+                &mut |m| imp_map.get(m).cloned().unwrap_or_default(),
+                &ws.dir,
+                &known,
+            ) {
+                if !combined.contains(&p) {
+                    combined.push(p);
+                }
+            }
+            let missing: Vec<String> = combined
+                .iter()
+                .filter(|p| !base_modules.contains(p.as_str()) && !known.contains(p.as_str()))
+                .cloned()
+                .collect();
+            resolved = combined;
+            if missing.is_empty() {
+                break;
+            }
+            match try_workspace_plan_with_progress(&ws, &missing, on_progress) {
+                Ok(extra) => merge_plan_modules(&mut plan, extra),
+                Err(_) => break,
+            }
+        }
+        resolved
+    };
     for plugin in &plugins {
         if !base_modules.contains(plugin) && !needed_ws_imports.contains(plugin) { needed_ws_imports.push(plugin.clone()); }
     }
@@ -19657,6 +19740,7 @@ package dep
                 "shouldPrecompileImports": false,
             })).unwrap()],
             exe_roots: Vec::new(),
+            root_plugins: Vec::new(),
         };
         let traced = |ms: &[&crate::build::plan::Module]| layout.lake_traced(ms);
 
@@ -21947,26 +22031,37 @@ package dep
             libraries: vec![
                 crate::build::plan::WorkspaceLib {
                     pkg_key_name: "app.0".into(),
+                    name: "App".into(),
                     src_dir: dir.to_path_buf(),
                     roots: vec!["App".into()],
                     globs: vec![crate::build::plan::GlobMeta {
                         kind: "andSubmodules".into(),
                         name: "App".into(),
                     }],
+                    precompile_modules: false,
+                    should_precompile: false,
                     should_precompile_imports: false,
+                    is_plugin: true,
+                    plugins: Vec::new(),
                 },
                 crate::build::plan::WorkspaceLib {
                     pkg_key_name: "app.0".into(),
+                    name: "PreApp".into(),
                     src_dir: dir.to_path_buf(),
                     roots: vec!["PreApp".into()],
                     globs: vec![crate::build::plan::GlobMeta {
                         kind: "andSubmodules".into(),
                         name: "PreApp".into(),
                     }],
+                    precompile_modules: true,
+                    should_precompile: true,
                     should_precompile_imports: true,
+                    is_plugin: true,
+                    plugins: Vec::new(),
                 },
             ],
             exe_roots: Vec::new(),
+            root_plugins: Vec::new(),
         };
         let base_modules: rustc_hash::FxHashSet<String> = Default::default();
         let empty_plan: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> = Default::default();
@@ -21977,7 +22072,11 @@ package dep
             Some(&crate::build::plan::WorkspaceModuleMatch {
                 module: "App.Check".to_owned(),
                 rel_file: "App/Check.lean".to_owned(),
+                pkg_key_name: "app.0".to_owned(),
+                lib_name: "App".to_owned(),
+                precompile_modules: false,
                 should_precompile_imports: false,
+                explicit_plugins: Vec::new(),
             })
         );
         assert_eq!(super::pkg_key_prefix("app.0"), "app");
@@ -22192,20 +22291,31 @@ package dep
             libraries: vec![
                 crate::build::plan::WorkspaceLib {
                     pkg_key_name: "app".into(),
+                    name: "App".into(),
                     src_dir: dir.to_path_buf(),
                     roots: vec!["App".into()],
                     globs: vec![crate::build::plan::GlobMeta { kind: "andSubmodules".into(), name: "App".into() }],
+                    precompile_modules: false,
+                    should_precompile: false,
                     should_precompile_imports: false,
+                    is_plugin: true,
+                    plugins: Vec::new(),
                 },
                 crate::build::plan::WorkspaceLib {
                     pkg_key_name: "app".into(),
+                    name: "Post".into(),
                     src_dir: dir.to_path_buf(),
                     roots: vec!["Post".into()],
                     globs: vec![crate::build::plan::GlobMeta { kind: "andSubmodules".into(), name: "Post".into() }],
+                    precompile_modules: false,
+                    should_precompile: false,
                     should_precompile_imports: false,
+                    is_plugin: true,
+                    plugins: Vec::new(),
                 },
             ],
             exe_roots: Vec::new(),
+            root_plugins: Vec::new(),
         };
         let mk_mod = |name: &str, file: &str, is_module: bool, settings: &str, weak: &[&str], lean: &[&str]| {
             crate::build::plan::Module {
