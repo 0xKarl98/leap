@@ -3507,7 +3507,8 @@ impl Worker {
         // Writing a large batch takes memory, and the kernel works on it for a while. What Lean code freed while it made the
         // proofs would stay with this process until the next declaration ends.
         let terms = st.ex.persisted_len();
-        if terms.saturating_sub(std::mem::replace(&mut self.terms_sent, terms)) >= LARGE_BATCH { lean_rt::obj::reclaim_unused_small_objects_now(); }
+        let large = terms.saturating_sub(std::mem::replace(&mut self.terms_sent, terms)) >= LARGE_BATCH;
+        if large { lean_rt::obj::reclaim_unused_small_objects_now(); }
         let (packet, written) = Writer::transport_ordered_in(st, env_view.env, cs);
         let batch: Vec<_> = written.iter().map(|c| {
             let key = self.kept.key(st, env_view, c).filter(|k| staged.is_none() || !matches!(k, Confirmed::Named(_)));
@@ -3518,6 +3519,8 @@ impl Worker {
             Budget::apply_staged(&mut budgets, &written, staged);
         }
         self.request(&Request::Check(packet, budgets));
+        // The packet's memory, which the allocator keeps while this process waits.
+        if large { crate::elab::return_freed_memory(); }
         self.submitted += 1;
         let end = batch.iter().all(|(_, key, _)| matches!(key, Some(Confirmed::At(_) | Confirmed::Held(_))))
             .then_some(env_view.env.len());
