@@ -1312,6 +1312,7 @@ fn encode_some_terms(rows: &[u8], first: u32, terms: &[u8]) -> Option<Vec<u8>> {
 
 /// The rows that `terms` reads the columns of ([`encode_terms`]), the first the image's `first`th, given to `out` in order, some at once.
 pub(crate) fn decode_terms(mut terms: impl std::io::Read, first: u32, mut out: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    use std::io::Read as _;
     let mut read = |n: u64| -> Result<Vec<u8>, String> {
         let mut bytes = Vec::new();
         terms.by_ref().take(n).read_to_end(&mut bytes).map_err(|e| e.to_string())?;

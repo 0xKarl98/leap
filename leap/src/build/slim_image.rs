@@ -321,6 +321,10 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
         put(outside.get(from_outside..).and_then(|rest| rest.get(..gap)).ok_or("a truncated slim image")?)?;
         from_outside += gap;
         put(prefix(e)?)?;
+        if form == TABLE && tables.is_none() {
+            let [names, bytes] = [NAMES_SECTION, BYTES_SECTION].map(|k| prefix(&entries[k]));
+            tables = Some(name_tables([names?, &named[0]], [bytes?, &named[1]]).ok_or("names of no image")?);
+        }
         let mut keep = [NAMES_SECTION, BYTES_SECTION].iter().position(|&n| tabled && n == k).map(|i| &mut named[i]);
         let mut made = shared;
         let mut put = |b: &[u8]| -> Result<(), String> {
@@ -333,12 +337,8 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
             PLAIN => put(&take(&mut slim, len)?)?,
             TRANSPOSED => transposed_back(&take(&mut slim, len)?, width, &mut put)?,
             TABLE => {
-                let tables = match &mut tables {
-                    Some(tables) => tables,
-                    none => none.insert(name_tables([prefix(&entries[NAMES_SECTION])?, &named[0]], [prefix(&entries[BYTES_SECTION])?, &named[1]]).ok_or("names of no image")?),
-                };
                 let i = TABLE_SECTIONS.iter().position(|&t| t == k).expect("a table's section");
-                for some in tables[i].chunks(CHUNK / 8) { put(&le_bytes(some))?; }
+                for some in tables.as_ref().expect("the names' tables")[i].chunks(CHUNK / 8) { put(&le_bytes(some))?; }
             }
             REGISTRY => super::columns::decode_registry(&take(&mut slim, len)?, size, &mut put)?,
             TERMS => {
@@ -362,19 +362,24 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
 fn end_of(e: &[usize; 7]) -> usize { e[0] + e[1] }
 
 /// [`rebuild`] of what `slim` reads over the image file `base` into the new file `out`, on a thread of its own, so that it goes on while more
-/// of `slim` comes.
+/// of `slim` comes. What is written goes to the disk meanwhile, so that little is left to wait for when the image is installed.
 pub(crate) fn rebuild_file(mut slim: impl Read, base: &Path, out: &Path) -> Result<(), String> {
     let (sent, received) = std::sync::mpsc::sync_channel(PIECES);
+    let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let syncing = file.try_clone().map_err(|e| format!("{}: {e}", out.display()))?;
+    let (more, written) = std::sync::mpsc::sync_channel(1);
+    // The sync that counts is the installation's, which says when it fails.
+    let sync = move || for () in written { let _ = syncing.sync_data(); };
     let make = move || -> Result<(), String> {
         let base = std::fs::File::open(base).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", base.display()))?;
-        let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
-        let mut writer = std::io::BufWriter::with_capacity(CHUNK, file);
+        let mut writer = std::io::BufWriter::with_capacity(CHUNK, Synced { file, new: 0, more });
         rebuild(Pieces { received, piece: Vec::new(), at: 0 }, &base, &mut writer)?;
         writer.flush().map_err(|e| format!("{}: {e}", out.display()))
     };
     leap_sys::process::scope(|scope| {
         // It goes before the thread is waited for, which ends once it has.
         let sent = sent;
+        let _syncing = scope.spawn_join(sync);
         let making = scope.spawn_join(make);
         let read = loop {
             let mut piece = Vec::with_capacity(CHUNK);
@@ -389,6 +394,26 @@ pub(crate) fn rebuild_file(mut slim: impl Read, base: &Path, out: &Path) -> Resu
         let made = making.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         read.and(made)
     })
+}
+
+/// A file that asks for a sync each time [`SYNC`] more bytes are written, unless one is asked for already.
+struct Synced {
+    file: std::fs::File,
+    new: usize,
+    more: std::sync::mpsc::SyncSender<()>,
+}
+
+const SYNC: usize = 64 << 20;
+
+impl Write for Synced {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.new += n;
+        if self.new >= SYNC && self.more.try_send(()).is_ok() { self.new = 0; }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { self.file.flush() }
 }
 
 /// How many pieces of a slim image wait for its rebuild.

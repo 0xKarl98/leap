@@ -1251,7 +1251,7 @@ fn build_with(
         && deferred_dep_replay.is_none()
         && (projected_replay.is_empty() || *startup_only)
         && !(is_ws_set && has_early_bootstrap);
-    if !defer_kernel_init {
+    if !defer_kernel_init && !*image_coming {
         if let Some(replay) = deferred_dep_replay.take() {
             if cx.e.m.kernel.is_some() {
                 deferred_dep_write = finish_live_ws_bootstrap(

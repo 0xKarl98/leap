@@ -6264,6 +6264,7 @@ impl Workspace {
         verified_natives: &rustc_hash::FxHashSet<(String, String)>,
         dep_dir: &Path,
         image: SetImage,
+        cfg: BuildCfg,
     ) -> Option<Warming> {
         let dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
         let (dep_roots, dep_natives) = {
@@ -6365,7 +6366,7 @@ impl Workspace {
             .stdout(log_file)
             .stderr(err_file);
         crate::elab::return_freed_memory();
-        Some(Warming { child: build.spawn().ok()?, _lease: dep_lease, _work: work_guard })
+        Some(Warming { child: build.spawn().ok()?, log: log_path, cfg, _lease: dep_lease, _work: work_guard })
     }
 
     /// Move this invocation's `run_out` (`build-<tag>`) and `run_out.log` into `.lake/leap/build` and
@@ -8518,7 +8519,7 @@ impl Workspace {
     fn start_ready(&self, plan: &Plan, dir: &Path, image: SetImage, cfg: BuildCfg) -> Option<Warming> {
         log_progress(cfg, "Preparing the dependencies for the first file...");
         let (native_files, verified) = self.available_natives(plan);
-        self.warm_dependency_set(plan, &native_files, &verified, dir, image)
+        self.warm_dependency_set(plan, &native_files, &verified, dir, image, cfg)
     }
 
     /// The release server's keys of the workspace's dependency packages that the root's manifest pins by git
@@ -9550,7 +9551,7 @@ impl Workspace {
             if has_image(set) || !load_set(set).dependencies_are_whole() { return 0; }
             let plan = self.plan(&[], cfg);
             let (native_files, verified) = self.available_natives(&plan);
-            drop(self.warm_dependency_set(&plan, &native_files, &verified, set, SetImage::Own));
+            drop(self.warm_dependency_set(&plan, &native_files, &verified, set, SetImage::Own, cfg));
         } else if !has_snapshot(set) {
             self.make_ready(&self.plan(&[], cfg), set, cfg);
         }
@@ -9884,7 +9885,7 @@ impl Workspace {
                 let mut derived = derived_files();
                 if derived.image.is_none() || snapshot && derived.snapshot.is_none() {
                     // The workspace's builds replay a few modules over another set's image, and the snapshot is made after a build, apart from it.
-                    drop(self.warm_dependency_set(&plan, &rows, &verified, dir, SetImage::Own));
+                    drop(self.warm_dependency_set(&plan, &rows, &verified, dir, SetImage::Own, cfg));
                     derived = derived_files();
                 }
                 let image = derived.image.map(|(dir, files)| {
@@ -14677,6 +14678,8 @@ enum SetImage {
 /// A run that prepares a dependency set, which ends before this is dropped.
 struct Warming {
     child: std::process::Child,
+    log: PathBuf,
+    cfg: BuildCfg,
     _lease: Option<crate::build::deps::SetLock>,
     _work: TempPath,
 }
@@ -14686,7 +14689,17 @@ impl Warming {
 }
 
 impl Drop for Warming {
-    fn drop(&mut self) { let _ = self.child.wait(); }
+    fn drop(&mut self) {
+        // The next build does without what a run that failed was to prepare, so that only its time tells.
+        let failed = match self.child.wait() {
+            Ok(status) if status.success() => return,
+            Ok(status) => status.to_string(),
+            Err(e) => e.to_string(),
+        };
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let last = log.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+        log_warn(self.cfg, &format!("warning: the dependencies are not prepared for the first file: {failed}: {last}"));
+    }
 }
 
 /// Module `module`'s `main` run from the dependency set `set` with the arguments `args` in the directory `cwd`, as its
