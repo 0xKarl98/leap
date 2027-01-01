@@ -8570,7 +8570,7 @@ pub(crate) struct PendingCommandLint {
     task_logs: Vec<super::TaskLog>,
     decl_kernel: rustc_hash::FxHashMap<Name, super::DeclKernelPos>,
     pub(crate) frame: LintFrame,
-    /// The task messages that [`Elab::pending_messages`] rendered.
+    /// The messages that were rendered while the command ran, then the task messages that [`Elab::pending_messages`] rendered.
     rendered: Vec<std::rc::Rc<super::log::Message>>,
 }
 
@@ -9268,7 +9268,9 @@ impl<C: Core> Elab<C> {
     /// The messages of the command that `pending` has, its own and its tasks', before its kernel checks and linters add theirs.
     pub(crate) fn pending_messages(&mut self, pending: &mut PendingCommandLint) -> R<[Vec<std::rc::Rc<super::log::Message>>; 2]> {
         let hb = self.m.enter_realization_heartbeats();
+        self.rendered_early = std::mem::take(&mut pending.rendered);
         let messages = self.messages_so_far(&pending.messages, &pending.task_logs);
+        self.rendered_early.clear();
         self.m.leave_realization_heartbeats(hb);
         let messages = messages?;
         pending.rendered = messages[1].clone();
@@ -9335,7 +9337,7 @@ impl<C: Core> Elab<C> {
                 all,
                 parser_view: self.parser_view.clone(),
             },
-            rendered: Vec::new(),
+            rendered: std::mem::take(&mut self.rendered_early),
         };
         Ok(pending)
     }

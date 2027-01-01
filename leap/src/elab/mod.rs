@@ -616,7 +616,8 @@ pub struct Elab<C: Core> {
     /// The message logs of the command's snapshot tasks (`Core.logSnapshotTask`), used only when the
     /// Lean meta runtime is unloaded (otherwise native tasks append directly to `messages.snapshot_tasks`).
     task_logs: Vec<TaskLog>,
-    /// The task messages of the command that were rendered when its elaboration ended ([`lean_meta::PendingCommandLint`]).
+    /// The messages of the command that were rendered while it ran ([`Elab::errors_are_final`]), and its task messages that were when its
+    /// elaboration ended ([`lean_meta::PendingCommandLint`]).
     rendered_early: Vec<std::rc::Rc<log::Message>>,
     /// The language server's: the document's `Lean.FileMap` and whether the client shows widgets. Its messages are written
     /// for the info view, once, and their texts made of that, as in stock's server.
@@ -654,6 +655,8 @@ pub struct Elab<C: Core> {
     /// runs its body on traces of its own).
     trace_floor: usize,
     module_messages: log::ModuleMessages,
+    /// Who is told of a command's errors while it runs on.
+    errors_so_far: Option<log::ErrorsSoFar>,
     /// Where `addDecl` added each declaration in the current command, for its kernel check (Lean's `addDecl` task
     /// under `Elab.async`).
     decl_kernel: rustc_hash::FxHashMap<Name, DeclKernelPos>,
@@ -1169,6 +1172,7 @@ impl<C: Core> Elab<C> {
             traces: Default::default(),
             trace_floor: 0,
             module_messages: Default::default(),
+            errors_so_far: None,
             command: CommandState::default(),
             decl_kernel: Default::default(),
             decl_kernel_seq: 0,
