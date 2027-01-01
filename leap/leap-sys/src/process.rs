@@ -1286,6 +1286,16 @@ pub fn register_child_pgid(pgid: i32) {
     assert!(ACTIVE_CHILDREN.iter().any(|slot| slot.compare_exchange(0, pgid, Ordering::AcqRel, Ordering::Acquire).is_ok()));
 }
 
+/// Send `SIGKILL` to every registered managed child process group.
+pub fn kill_active_children() {
+    for slot in &ACTIVE_CHILDREN {
+        let pgid = slot.load(Ordering::Acquire);
+        if pgid > 0 {
+            let _ = kill(pgid, true);
+        }
+    }
+}
+
 /// Unregister just this child, leaving concurrent process groups armed.
 pub fn clear_active_child_pgid(pgid: i32) {
     for slot in &ACTIVE_CHILDREN {
