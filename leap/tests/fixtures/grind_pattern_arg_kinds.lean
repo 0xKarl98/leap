@@ -112,6 +112,32 @@ run_meta do
     lines := lines.push (" ".intercalate asked)
   logInfo ("\n".intercalate lines.toList)
 
+-- Arguments whose types are definitions: seen through for a type or a proof unless irreducible, for a class while reducible.
+def Family := Nat → Type
+abbrev Nonempt (α : Type) := Inhabited α
+def Nonempt' (α : Type) := Inhabited α
+@[irreducible] def Sealed := Type
+@[irreducible] def SealedClass (α : Type) := Inhabited α
+def Statement := Prop
+def Small (n : Nat) : Prop := n < 3
+def ByCases : Nat → Type
+  | 0 => Nat
+  | _ + 1 => Nat → Nat
+def Table (α : Type) (β : α → Type) := List ((a : α) × β a)
+
+def decided (α : Type) (_ : DecidableEq α) (_ : (β : Type) → DecidableEq β) (_ : DecidableRel (α := α) (· = ·)) : Nat := 0
+set_option checkBinderAnnotations false in
+def classes (α : Type) (_ : Nonempt α) (_ : Nonempt' α) (_ : SealedClass α) [Nonempt' α] : Nat := 0
+def sorts (F _G : Family) (S : Sealed) (_ : S = S) (_ : Statement) (_ : F 0) : Nat := 0
+def values (_ : Small 1) (_ : ByCases 0) (_ : ∀ n, ByCases n) (_ : Table Nat Fin) (_ : Nat := 3) (_ : 1 = 1 := by rfl) (_ : Nat → Small 2) : Nat := 0
+
+/--
+info: decided:tiii classes:tirri sorts:trrprr values:prrrrpp
+-/
+#guard_msgs in
+run_meta do
+  logInfo s!"{← kinds (mkConst ``decided) 4} {← kinds (mkConst ``classes) 5} {← kinds (mkConst ``sorts) 6} {← kinds (mkConst ``values) 7}"
+
 -- A sixteenth of the constants of `Init`, `Std` and `Lean` that have a name of their own, each with all its arguments.
 
 /--

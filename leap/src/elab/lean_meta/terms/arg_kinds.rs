@@ -1,6 +1,6 @@
 //! `NormalizePattern.getPatternArgKinds` (EMatchTheorem.lean), which `grind` asks of the head of each application in a
-//! pattern: read off the binders of a constant's type where their form decides the kind, which needs no context of free
-//! variables, no inference and no reduction. Lean's function answers for everything else.
+//! pattern: read off the binders of a constant's type where their form decides the kind, after unfolding definitions, which
+//! needs no context of free variables and no inference. Lean's function answers for everything else.
 #![forbid(unsafe_code)]
 use super::*;
 use super::classify::{ZeroCheck, always_zero_native_subst, native_const_type};
@@ -15,6 +15,13 @@ use smallvec::SmallVec;
 /// `PatternArgKind`, by its constructors' indices.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind { Relevant, InstImplicit, Proof, TypeFormer, OutParam }
+
+/// `ReducibilityStatus`, by its constructors' indices.
+const REDUCIBLE: u8 = 0;
+const IRREDUCIBLE: u8 = 2;
+
+/// How many definitions are unfolded inside each other at most.
+const UNFOLDINGS: u32 = 16;
 
 /// The constant asked about: its universe parameters and the levels given for them.
 struct Head<'a> {
@@ -46,7 +53,7 @@ fn without_out_param<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, e: Expr) -> R<Opt
         return Ok(Some((e, false)));
     }
     let name = super::super::syntax::lean_name_owned(&mut rt.host, c);
-    Ok((super::super::boundary::reducibility_status_cached(rt, env, name.borrow())? == 0).then_some((a, true)))
+    Ok((super::super::boundary::reducibility_status_cached(rt, env, name.borrow())? == REDUCIBLE).then_some((a, true)))
 }
 
 /// The level `u` of the `Sort u` that `n` arguments lead to in the type `ty`, when its binders are all there.
@@ -85,22 +92,46 @@ fn zero_in<C: Core>(rt: &mut Rt<H<C>>, u: Level, params: &[Name], levels: &[Leve
     }
 }
 
-/// What the type `ty` says of an argument, under the binders whose types are `types`. None when that takes unfolding,
-/// or a look at the value of an argument.
-fn of_type<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, types: &mut SmallVec<[Expr; 16]>, mut ty: Expr, head: &Head<'_>) -> R<Option<Of>> {
+/// The definition `info` applied to `args`, unfolded: none unless it takes at least these arguments by its own lambdas,
+/// and when its value isn't in the store.
+fn unfolded<C: Core>(rt: &mut Rt<H<C>>, value: Ref<'_, lean::Expr>, params: &[Name], levels: &[Level], args: &[Expr]) -> Option<Expr> {
+    let raw = value.erase();
+    let mut body = match raw.external_word() {
+        Some((k, _)) if k & 0xff == super::super::handles::K_EXPR => Expr((k >> 32) as u32),
+        _ => super::super::lazy_value::term(&mut rt.host, raw)?,
+    };
+    for _ in args {
+        let E::Lam(_, _, _, b) = node(rt, body) else { return None };
+        body = b;
+    }
+    let st = rt.elab().m.st();
+    let body = st.instantiate_lparams(body, params, levels);
+    Some(st.instantiate_rev(body, args))
+}
+
+/// What the type `ty` says of an argument, under the binders whose types are `types`, unfolding at most `depth`
+/// definitions inside each other. None when that takes more than the forms read here.
+///
+/// Lean unfolds definitions but the irreducible ones to see a type former or a proof (`whnfD`), and the reducible ones
+/// alone to see a class (`isClass?`).
+fn of_type<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, types: &mut SmallVec<[Expr; 16]>, mut ty: Expr, head: &Head<'_>, depth: u32) -> R<Option<Of>> {
     let outer = types.len();
-    while let E::Pi(_, _, d, b) = node(rt, ty) {
-        types.push(d);
-        ty = b;
+    let mut f;
+    loop {
+        f = node(rt, ty);
+        match f {
+            E::Pi(_, _, d, b) => { types.push(d); ty = b; }
+            E::MData(_, e) => ty = e,
+            _ => break,
+        }
     }
     let mut args: SmallVec<[Expr; 8]> = SmallVec::new();
-    let mut f = ty;
-    while let E::App(g, a) = node(rt, f) {
+    while let E::App(g, a) = f {
         args.push(a);
-        f = g;
+        f = node(rt, g);
     }
     args.reverse();
-    match node(rt, f) {
+    match f {
         E::Sort(u) if args.is_empty() => Ok(Some(Of::Sort((types.len() == outer).then_some(u)))),
         // A free variable: its application is stuck, and no class.
         E::BVar(i) => {
@@ -113,29 +144,43 @@ fn of_type<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, types: &mut SmallVec<[Expr;
             let name = super::super::syntax::lean_name_owned(&mut rt.host, c);
             let Some(class) = super::super::env::is_class_in_env(rt, env, name.borrow())? else { return Ok(None) };
             let Some(info) = super::super::env::lookup_constant_info(rt, env, name.borrow())? else { return Ok(None) };
-            match info.borrow().view() {
-                ConstantInfoView::InductInfo(_) => {}
-                // A projection of a free variable is stuck too.
-                ConstantInfoView::DefnInfo(_) => {
-                    let projection = lean_rt::calls::get_projection_fn_info(rt, env.to_owned(), name.clone())?;
-                    let Some(projection) = projection.borrow().get() else { return Ok(None) };
-                    let params = projection.field(1);
-                    if !params.is_scalar() { return Ok(None); }
-                    let Some(&value) = args.get(params.unbox()) else { return Ok(None) };
-                    if !matches!(node(rt, value), E::BVar(_)) { return Ok(None); }
-                }
-                _ => return Ok(None),
-            }
             let val = super::levels::constant_val(info.borrow());
-            let Some(ty) = native_const_type(rt, val.type_()) else { return Ok(None) };
-            let Some(u) = sort_after(rt, ty, args.len()) else { return Ok(None) };
             let params: SmallVec<[Name; 4]> = val.level_params().iter().map(|n| super::super::syntax::native_name_ref(&mut rt.host, n)).collect();
             let levels: SmallVec<[Level; 4]> = SmallVec::from_slice(rt.elab().m.st_ref().lv.list_get(us));
             if params.len() != levels.len() { return Ok(None); }
+            match info.borrow().view() {
+                ConstantInfoView::InductInfo(_) => {}
+                ConstantInfoView::DefnInfo(d) if !stuck_projection(rt, env, &name, &args)? => {
+                    let status = super::super::boundary::reducibility_status_cached(rt, env, name.borrow())?;
+                    if status != IRREDUCIBLE {
+                        if depth == 0 { return Ok(None); }
+                        let Some(body) = unfolded(rt, d.val().value(), &params, &levels, &args) else { return Ok(None) };
+                        return Ok(match of_type(rt, env, types, body, head, depth - 1)? {
+                            Some(Of::Sort(u)) => Some(Of::Sort(u.filter(|_| types.len() == outer))),
+                            Some(Of::Value { proof, class: inner }) => Some(Of::Value { proof, class: class || status == REDUCIBLE && inner }),
+                            None => None,
+                        });
+                    }
+                }
+                ConstantInfoView::DefnInfo(_) => {}
+                _ => return Ok(None),
+            }
+            let Some(ty) = native_const_type(rt, val.type_()) else { return Ok(None) };
+            let Some(u) = sort_after(rt, ty, args.len()) else { return Ok(None) };
             Ok(zero_in(rt, u, &params, &levels, head)?.map(|proof| Of::Value { proof, class }))
         }
         _ => Ok(None),
     }
+}
+
+/// Whether the definition `name` applied to `args` is a structure's projection of a free variable, where its unfolding
+/// stops.
+fn stuck_projection<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, name: &Obj<lean::Name>, args: &[Expr]) -> R<bool> {
+    let projection = lean_rt::calls::get_projection_fn_info(rt, env.to_owned(), name.clone())?;
+    let Some(projection) = projection.borrow().get() else { return Ok(false) };
+    // `ProjectionFunctionInfo.numParams`: the structure comes after them.
+    let params = projection.field(1);
+    Ok(params.is_scalar() && args.get(params.unbox()).is_some_and(|&value| matches!(node(rt, value), E::BVar(_))))
 }
 
 /// Set `used` at each of its binders that `e` mentions, under all of them or the first `outer`.
@@ -171,7 +216,7 @@ fn kinds<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut ty: Expr, n: usize, head:
     let mut out: SmallVec<[Kind; 16]> = SmallVec::new();
     for (i, &(d, bi)) in binders.iter().enumerate() {
         let Some((inner, is_out)) = without_out_param(rt, env, d)? else { return Ok(None) };
-        let of = of_type(rt, env, &mut types, inner, head)?;
+        let of = of_type(rt, env, &mut types, inner, head, UNFOLDINGS)?;
         types.truncate(i);
         types.push(d);
         out.push(match of {
