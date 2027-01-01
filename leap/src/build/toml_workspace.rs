@@ -1527,6 +1527,8 @@ pub struct ExtractedPkgConfig {
     pub rel_config_file: String,
     #[serde(default)]
     pub lake_opts: Vec<(String, String)>,
+    /// The package's place in the workspace that was loaded ([`place_of`]).
+    pub place: String,
     pub pkg: CachedPkgConfig,
 }
 
@@ -1693,9 +1695,19 @@ fn cached_pkg_to_parsed(
     })
 }
 
+/// A package's place in a workspace, as `LakeOptions.pkgConfigJ` says it: its name there and its number. A configuration can look at it
+/// (`__name__`), and be another one elsewhere. The root's is the same in every workspace.
+fn place_of(ws_idx: u64, assigned_name: Option<&LeanName>) -> String {
+    match assigned_name {
+        Some(name) if ws_idx > 0 => name.push_num(ws_idx).to_string_escaped(),
+        _ => String::from("0"),
+    }
+}
+
 /// Content key for a `lakefile.lean` package configuration: covers format version, toolchain key,
 /// host OS/arch, BLAKE3 of `lakefile.lean` bytes, and sorted `lakeOpts` passed by the parent `require`.
-pub fn package_config_key(toolchain_key: &str, source_bytes: &[u8], lake_opts: &[(String, String)]) -> String {
+/// `place` is where the package was evaluated ([`place_of`]); none for a configuration that is the same everywhere.
+pub fn package_config_key(toolchain_key: &str, source_bytes: &[u8], lake_opts: &[(String, String)], place: Option<&str>) -> String {
     let mut sorted_opts = lake_opts.to_vec();
     sorted_opts.sort();
     let mut h = blake3::Hasher::new();
@@ -1709,6 +1721,7 @@ pub fn package_config_key(toolchain_key: &str, source_bytes: &[u8], lake_opts: &
         h.update(k.as_bytes()).update(b" ");
         h.update(v.as_bytes()).update(b" ");
     }
+    if let Some(place) = place { h.update(place.as_bytes()); }
     h.finalize().to_hex()[..32].to_owned()
 }
 
@@ -1819,7 +1832,11 @@ pub fn write_bundled_pkg_config(
     source_bytes: &[u8],
     extracted: &ExtractedPkgConfig,
 ) -> std::io::Result<String> {
-    let key = package_config_key(toolchain_key, source_bytes, &extracted.lake_opts);
+    // It is evaluated once for every place.
+    for word in ["__name__", "_package", "nameExt", "keyName"] {
+        if source_bytes.windows(word.len()).any(|w| w == word.as_bytes()) { return Err(std::io::Error::other(format!("it can depend on its place, by `{word}`"))); }
+    }
+    let key = package_config_key(toolchain_key, source_bytes, &extracted.lake_opts, None);
     let entry = LeanPkgCacheEntry {
         version: PKG_CONFIG_CACHE_VERSION,
         pkg: extracted.pkg.clone(),
@@ -1974,7 +1991,7 @@ pub fn store_lean_pkg_configs(toolchain_key: &str, configs: &[ExtractedPkgConfig
         extra_files.sort_by(|a, b| a.0.cmp(&b.0));
         extra_files.dedup();
 
-        let key = package_config_key(toolchain_key, &source_bytes, &cfg.lake_opts);
+        let key = package_config_key(toolchain_key, &source_bytes, &cfg.lake_opts, Some(&cfg.place));
         let entry = LeanPkgCacheEntry {
             version: PKG_CONFIG_CACHE_VERSION,
             pkg: cfg.pkg.clone(),
@@ -2010,10 +2027,9 @@ fn lookup_lean_pkg_config(
         .iter()
         .map(|(k, v)| (k.to_string_escaped(), v.clone()))
         .collect();
-    let key = package_config_key(toolchain_key, source_bytes, &opts_pairs);
-    let file_name = format!("{key}.json");
-    for dir in dirs {
-        let candidate = dir.join(&file_name);
+    let place = place_of(ws_idx, assigned_name.as_ref());
+    let files = [None, Some(place.as_str())].map(|place| format!("{}.json", package_config_key(toolchain_key, source_bytes, &opts_pairs, place)));
+    for candidate in dirs.iter().flat_map(|dir| files.iter().map(move |file| dir.join(file))) {
         let Ok(bytes) = std::fs::read(&candidate) else { continue };
         let Ok(entry) = serde_json::from_slice::<LeanPkgCacheEntry>(&bytes) else { continue };
         if entry.version != PKG_CONFIG_CACHE_VERSION {
@@ -3394,11 +3410,14 @@ mod tests {
         assert!(lakefile_imports_are_toolchain_only("import Lake\nopen Lake DSL\npackage foo where\n"));
         assert!(lakefile_imports_are_toolchain_only("import Lake\nimport Lean.Data.Json\nimport Init.System.IO\nimport Std\n"));
         assert!(!lakefile_imports_are_toolchain_only("import Lake\nimport MyLocalHelper\n"));
-        let k1 = package_config_key("tc1", b"package foo", &[("a".into(), "1".into()), ("b".into(), "2".into())]);
-        let k2 = package_config_key("tc1", b"package foo", &[("b".into(), "2".into()), ("a".into(), "1".into())]);
-        let k3 = package_config_key("tc2", b"package foo", &[("a".into(), "1".into()), ("b".into(), "2".into())]);
-        let k4 = package_config_key("tc1", b"package bar", &[("a".into(), "1".into()), ("b".into(), "2".into())]);
-        let k5 = package_config_key("tc1", b"package foo", &[]);
+        let k1 = package_config_key("tc1", b"package foo", &[("a".into(), "1".into()), ("b".into(), "2".into())], None);
+        let k2 = package_config_key("tc1", b"package foo", &[("b".into(), "2".into()), ("a".into(), "1".into())], None);
+        let k3 = package_config_key("tc2", b"package foo", &[("a".into(), "1".into()), ("b".into(), "2".into())], None);
+        let k4 = package_config_key("tc1", b"package bar", &[("a".into(), "1".into()), ("b".into(), "2".into())], None);
+        let k5 = package_config_key("tc1", b"package foo", &[], None);
+        let at = |place| package_config_key("tc1", b"package foo", &[], Some(place));
+        assert!(at("foo.1") != at("foo.2") && at("foo.1") != k5 && at("0") != k5);
+        assert_eq!((place_of(0, None), place_of(0, LeanName::parse("foo").as_ref()), place_of(3, LeanName::parse("foo").as_ref())), ("0".into(), "0".into(), "foo.3".into()));
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
@@ -3633,6 +3652,7 @@ scope = "org"
             pkg_dir: root.display().to_string(),
             rel_config_file: String::from("lakefile.lean"),
             lake_opts: Vec::new(),
+            place: String::from("0"),
             pkg: CachedPkgConfig {
                 orig_name: String::from("RacePkg"),
                 bootstrap: false,
@@ -3684,8 +3704,8 @@ scope = "org"
         store_lean_pkg_configs(&tc_key, std::slice::from_ref(&cfg), &obs);
 
         let cache_dir = crate::elab::lean_meta::cache_dir().join("package-configs");
-        let edited_key = package_config_key(&tc_key, edited, &[]);
-        let orig_key = package_config_key(&tc_key, orig, &[]);
+        let edited_key = package_config_key(&tc_key, edited, &[], Some("0"));
+        let orig_key = package_config_key(&tc_key, orig, &[], Some("0"));
         let edited_cached = cache_dir.join(format!("{edited_key}.json"));
         let orig_cached = cache_dir.join(format!("{orig_key}.json"));
         assert!(!edited_cached.exists(), "must not cache old pkg config under edited lakefile.lean key");

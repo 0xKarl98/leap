@@ -1539,7 +1539,7 @@ fn toml_workspace_needs_match_lake_options() {
 }
 
 /// The configuration of a package written in Lean, once Lake has evaluated it, resolves another workspace without Lake: also with a library
-/// that needs another one first, whose key has the package's place in the first workspace.
+/// that needs another one first. Which one can depend on the package's place in the workspace, so it is evaluated anew at another place.
 #[test]
 fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
     use std::fs;
@@ -1552,14 +1552,15 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         fs::write(path, text).unwrap();
     };
     write("widgets/lakefile.lean", "import Lake\nopen Lake DSL System\n\npackage widgets where\n\ntarget stamp pkg : FilePath := do\n  let file := pkg.dir / \"stamp\"\n  \
-        buildFileUnlessUpToDate' file (IO.FS.writeFile file \"\")\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos\n\nlean_lib Stamped where\n  needs := #[stamp, Demos]\n\n\
-        lean_lib Checks where\n  needs := #[Demos, Widgets]\n");
-    for (module, text) in [("Widgets", "def widget := 1\n"), ("Demos", "#eval \"the demos are built\"\n"), ("Checks", "def check := 1\n")] {
+        buildFileUnlessUpToDate' file (IO.FS.writeFile file \"\")\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos\n\nlean_lib Tools\n\n\
+        lean_lib Stamped where\n  needs := #[stamp, Demos]\n\nlean_lib Checks where\n  needs := if __name__ == Lean.Name.num `widgets 1 then #[Demos] else #[Tools]\n");
+    for (module, text) in [("Widgets", "def widget := 1\n"), ("Demos", "#eval \"the demos are built\"\n"), ("Tools", "#eval \"the tools are built\"\n"), ("Checks", "def check := 1\n")] {
         write(&format!("widgets/{module}.lean"), text);
     }
     write("other/lakefile.toml", "name = \"other\"\n");
     let require = |name: &str| format!("[[require]]\nname = \"{name}\"\npath = \"../{name}\"\n\n");
-    for (ws, requires) in [("first", require("widgets")), ("second", require("widgets") + &require("other"))] {
+    // Lake takes the last requirement first: in the third workspace, the package has another one before it.
+    for (ws, requires) in [("first", require("widgets")), ("second", require("widgets")), ("third", require("widgets") + &require("other"))] {
         write(&format!("{ws}/lakefile.toml"), &format!("name = \"{ws}\"\n\n{requires}[[lean_lib]]\nname = \"Root\"\n"));
         write(&format!("{ws}/Root.lean"), "import Widgets\n");
         write(&format!("{ws}/lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n"));
@@ -1573,17 +1574,19 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         assert!(output.status.success(), "{ws}, {target}:\n{text}");
         text
     };
-    // Each once without a manifest, which Lake makes and reads the configurations for, and anew with it.
-    for ws in ["first", "second"] {
-        build(ws, "Root");
+    let anew = |ws: &str| {
         fs::remove_dir_all(root.join(ws).join(".lake")).unwrap();
         build(ws, "Root");
-    }
-    assert!(root.join("first/.lake/leap/config").exists() && !root.join("second/.lake/leap/config").exists(), "the second workspace was resolved by Lake");
-    // Nothing imports the demos: the library that needs them has them built.
-    for ws in ["first", "second"] {
+        root.join(ws).join(".lake/leap/config").exists()
+    };
+    // Each once without a manifest, which Lake makes and reads the configurations for, and anew with it.
+    let by_lake = ["first", "second", "third"].map(|ws| { build(ws, "Root"); anew(ws) });
+    assert_eq!(by_lake, [true, false, true], "whether Lake resolved each workspace with its manifest");
+    assert!(!anew("third"), "the third workspace was resolved by Lake once it had been");
+    // Nothing imports them: the library that needs them has them built.
+    for (ws, built, other) in [("first", "demos", "tools"), ("second", "demos", "tools"), ("third", "tools", "demos")] {
         let text = build(ws, "Checks");
-        assert!(text.contains("the demos are built"), "{ws}:\n{text}");
+        assert!(text.contains(&format!("the {built} are built")) && !text.contains(&format!("the {other} are built")), "{ws}:\n{text}");
     }
 }
 

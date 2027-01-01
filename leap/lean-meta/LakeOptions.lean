@@ -823,6 +823,8 @@ def pkgConfigJ (pkg : Package) (lakeOpts : NameMap String) : Json :=
     ("pkgDir", toJson pkg.dir.toString),
     ("relConfigFile", toJson pkg.relConfigFile.toString),
     ("lakeOpts", nameMapStrJ lakeOpts),
+    -- The package's place in the workspace, which its configuration can look at (`__name__`): the root's is the same in each.
+    ("place", toJson <| match pkg.keyName with | .num _ 0 => "0" | name => name.toString),
     ("pkg", Json.mkObj [
       ("origName", toJson pkg.origName.toString),
       ("bootstrap", toJson pkg.bootstrap),
