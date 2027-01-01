@@ -270,6 +270,8 @@ pub(crate) struct UserCache {
     index: PathBuf,
     modules: PathBuf,
     stamps_dir: Option<PathBuf>,
+    /// Whether the stamps of the files that it verifies go there.
+    keeps_stamps: bool,
     file_stamps: RwLock<Option<FileStampStore>>,
     /// The index of an archive being admitted, read where the cache's own has no entry ([`UserCache::with_staged`]).
     staged: Option<PathBuf>,
@@ -899,13 +901,23 @@ impl UserCache {
         UserCache::open_in(crate::elab::lean_meta::cache_dir(), crate::elab::lean_meta::cache_base_dir())
     }
 
+    /// The user's cache for lookups that leave nothing in it, not even a directory, and say nothing.
+    pub(crate) fn to_look() -> UserCache {
+        UserCache::at(crate::elab::lean_meta::cache_dir(), crate::elab::lean_meta::cache_base_dir(), false)
+    }
+
     /// The cache in `root`, its entries looked up in `base` instead when a run caches apart from its read-only home cache.
     pub(crate) fn open_in(root: PathBuf, base: Option<PathBuf>) -> UserCache {
-        let (store, index, modules, stamps_dir) = (root.join("artifacts"), root.join("index"), root.join("modules"), root.join("file-stamps"));
-        for dir in [&store, &index, &modules] {
+        let cache = UserCache::at(root, base, true);
+        for dir in [&cache.store, &cache.index, &cache.modules] {
             if output::skip_cache_writes() { break; }
             if let Err(e) = std::fs::create_dir_all(dir) { output::cache_failure(dir, e); }
         }
+        cache
+    }
+
+    fn at(root: PathBuf, base: Option<PathBuf>, keeps_stamps: bool) -> UserCache {
+        let (store, index, modules, stamps_dir) = (root.join("artifacts"), root.join("index"), root.join("modules"), root.join("file-stamps"));
         // A run that caches in its workspace finds entries in the read-only home cache alone, and keeps no file stamps:
         // what it records lands in its own cache, which the project could have written, and is never looked up.
         let stamps_dir = base.is_none().then_some(stamps_dir);
@@ -918,6 +930,7 @@ impl UserCache {
             index,
             modules,
             stamps_dir,
+            keeps_stamps,
             file_stamps: RwLock::new(None),
             staged: None,
             headers: None,
@@ -1000,7 +1013,7 @@ impl UserCache {
     /// Persist any newly verified settled stamps and drop the in-memory stamp table (e.g. before `fork()`).
     pub(crate) fn flush_and_release_stamps(&self) {
         let store = self.file_stamps.write().ok().and_then(|mut w| w.take());
-        if let Some(store) = store {
+        if let Some(store) = store.filter(|_| self.keeps_stamps) {
             store.flush();
         }
     }
@@ -3177,6 +3190,7 @@ mod tests {
                 read_index: root.join("index"),
                 read_modules: root.join("modules"),
                 stamps_dir: Some(stamps_dir.clone()),
+                keeps_stamps: true,
                 file_stamps: std::sync::RwLock::new(None),
                 staged: None,
                 headers: None,
@@ -3246,6 +3260,7 @@ mod tests {
             read_index: root.join("index"),
             read_modules: root.join("modules"),
             stamps_dir: None,
+            keeps_stamps: true,
             file_stamps: std::sync::RwLock::new(None),
             staged: None,
             headers: None,
@@ -3324,6 +3339,7 @@ mod tests {
             read_index: root.join("index"),
             read_modules: root.join("modules"),
             stamps_dir: None,
+            keeps_stamps: true,
             file_stamps: std::sync::RwLock::new(None),
             staged: None,
             headers: None,

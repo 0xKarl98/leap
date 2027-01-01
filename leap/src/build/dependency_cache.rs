@@ -366,9 +366,10 @@ pub(crate) struct DerivedAsk<'a> {
 }
 
 /// The toolchain image that a downloaded image is slim over, in this binary's files or the user's snapshot cache `root` ([`toolchain_image`]),
-/// where it is made when it isn't there.
-fn base_image(root: &Path, toolchain: ToolchainImage) -> Result<(PathBuf, Option<std::fs::File>), String> {
+/// where it is made when it isn't there, once the download that needs it is asked for.
+fn base_image(root: &Path, toolchain: ToolchainImage, watch: &Watch) -> Result<(PathBuf, Option<std::fs::File>), String> {
     if let Some(found) = toolchain_image(root, &toolchain.artifacts) { return Ok(found); }
+    watch.asked_for()?;
     (toolchain.make)()?;
     toolchain_image(root, &toolchain.artifacts).ok_or_else(|| "this binary's toolchain image is not here".into())
 }
@@ -530,12 +531,29 @@ pub(crate) fn download(key: &Hash, cache: &Path, needed: Needed, derived: Option
     download_from(&url(), key, cache, needed, derived, watch, downloading)
 }
 
-/// How a download runs: what it shows, and whether it goes on.
+/// How a download runs: what it shows, whether it goes on, and whether it is asked for yet.
 #[derive(Clone, Default)]
 pub(crate) struct Watch {
     /// A progress bar on standard error when it is a terminal: for one of the downloads that run at once, whose bars would overwrite each other.
     pub progress: bool,
     end: std::sync::Arc<End>,
+    gate: std::sync::Arc<Gate>,
+}
+
+/// What a download that began by a guess does outside its staging directory, and says, in order, until somebody asks for it: none once it is asked
+/// for, as most are from the start. Of one that is stopped before, nothing is done.
+#[derive(Default)]
+struct Gate(std::sync::Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>);
+
+/// The transfers of this process that run, and whether it ends ([`end_transfers`]).
+static TRANSFERS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<std::process::Child>>>> = std::sync::Mutex::new(Vec::new());
+static ENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// End every download, as the process ends: its transfers would outlive it where the system doesn't end them with it.
+pub(crate) fn end_transfers() {
+    ENDS.store(true, std::sync::atomic::Ordering::SeqCst);
+    let curls = std::mem::take(&mut *TRANSFERS.lock().unwrap_or_else(|e| e.into_inner()));
+    for curl in curls.iter().filter_map(std::sync::Weak::upgrade) { let _ = curl.lock().unwrap_or_else(|e| e.into_inner()).kill(); }
 }
 
 /// The end of a download that nobody waits for any more.
@@ -548,16 +566,50 @@ struct End {
     whole: Option<std::sync::Arc<End>>,
 }
 
+impl Gate {
+    fn closed() -> std::sync::Arc<Gate> { std::sync::Arc::new(Gate(std::sync::Mutex::new(Some(Vec::new())))) }
+}
+
 impl End {
     fn with_whole(&self) -> impl Iterator<Item = &End> { std::iter::successors(Some(self), |end| end.whole.as_deref()) }
 }
 
 impl Watch {
     /// The same download's, with or without a bar.
-    pub(crate) fn showing(&self, progress: bool) -> Watch { Watch { progress, end: self.end.clone() } }
+    pub(crate) fn showing(&self, progress: bool) -> Watch { Watch { progress, ..self.clone() } }
+
+    /// Of downloads that begin by a guess: each package's ([`Watch::of_package`]) waits to be asked for ([`Watch::accept`]).
+    pub(crate) fn guess() -> Watch { Watch { gate: Gate::closed(), ..Watch::default() } }
 
     /// A part's, which can end before the rest.
-    pub(crate) fn part(&self) -> Watch { Watch { progress: self.progress, end: std::sync::Arc::new(End { whole: Some(self.end.clone()), ..End::default() }) } }
+    fn part(&self) -> Watch { Watch { end: std::sync::Arc::new(End { whole: Some(self.end.clone()), ..End::default() }), ..self.clone() } }
+
+    /// A package's, which can end before the others' and be asked for without them.
+    pub(crate) fn of_package(&self) -> Watch {
+        if self.is_asked_for() { self.part() } else { Watch { gate: Gate::closed(), ..self.part() } }
+    }
+
+    pub(crate) fn is_asked_for(&self) -> bool { self.gate.0.lock().expect("a download's gate").is_none() }
+
+    /// Somebody asks for it: what it put off is done.
+    pub(crate) fn accept(&self) {
+        let mut put_off = self.gate.0.lock().expect("a download's gate");
+        for effect in put_off.take().into_iter().flatten() { effect(); }
+    }
+
+    /// Do `effect`, which others see, now or once the download is asked for, if that comes.
+    pub(crate) fn once_asked_for(&self, effect: impl FnOnce() + Send + 'static) {
+        match &mut *self.gate.0.lock().expect("a download's gate") {
+            Some(put_off) => put_off.push(Box::new(effect)),
+            None => effect(),
+        }
+    }
+
+    /// Wait until somebody asks for it: an error when it ends before.
+    fn asked_for(&self) -> Result<(), String> {
+        while !self.is_asked_for() { self.wait(std::time::Duration::from_millis(50))?; }
+        self.goes_on()
+    }
 
     /// End the download, whose result nobody takes: it fails now.
     pub(crate) fn stop(&self) {
@@ -568,11 +620,12 @@ impl Watch {
 
     /// Whether it goes on: an error once it is stopped.
     pub(crate) fn goes_on(&self) -> Result<(), String> {
-        if self.end.with_whole().any(|end| end.is_here.load(std::sync::atomic::Ordering::SeqCst)) { Err("a download that was stopped".into()) } else { Ok(()) }
+        let is_here = |end: &std::sync::atomic::AtomicBool| end.load(std::sync::atomic::Ordering::SeqCst);
+        if is_here(&ENDS) || self.end.with_whole().any(|end| is_here(&end.is_here)) { Err("a download that was stopped".into()) } else { Ok(()) }
     }
 
     /// Wait for `time`, unless the download ends.
-    fn wait(&self, time: std::time::Duration) -> Result<(), String> {
+    pub(super) fn wait(&self, time: std::time::Duration) -> Result<(), String> {
         let at = std::time::Instant::now();
         while let Some(left) = time.checked_sub(at.elapsed()).filter(|left| !left.is_zero()) {
             self.goes_on()?;
@@ -581,15 +634,19 @@ impl Watch {
         self.goes_on()
     }
 
-    /// Have the transfer `curl` end with the download.
-    fn ends(&self, curl: &std::sync::Arc<std::sync::Mutex<std::process::Child>>) {
-        for end in self.end.with_whole() {
-            let mut curls = end.curls.lock().expect("the transfers");
+    /// Start the transfer `curl`, which ends with the download and with this process.
+    pub(super) fn start(&self, curl: &mut std::process::Command) -> Result<std::sync::Arc<std::sync::Mutex<std::process::Child>>, String> {
+        self.goes_on()?;
+        leap_sys::process::die_with_parent_cmd(curl);
+        let curl = std::sync::Arc::new(std::sync::Mutex::new(curl.spawn().map_err(|e| format!("curl: {e}"))?));
+        for curls in self.end.with_whole().map(|end| &end.curls).chain([&TRANSFERS]) {
+            let mut curls = curls.lock().expect("the transfers");
             curls.retain(|curl| curl.strong_count() > 0);
-            curls.push(std::sync::Arc::downgrade(curl));
+            curls.push(std::sync::Arc::downgrade(&curl));
         }
         // It may have been stopped before it knew of this one.
         if self.goes_on().is_err() { let _ = curl.lock().expect("a transfer").kill(); }
+        Ok(curl)
     }
 }
 
@@ -697,7 +754,7 @@ impl DerivedFetch {
             };
             if let (Some(id), Some(sent)) = (snapshot, snapshot_sent) { let _ = sent.send(fetch(&id, "snapshot", Role::Snapshot)); }
             if let (Some((id, root, toolchain)), Some(sent)) = (image, image_sent) {
-                let fetched = watch.goes_on().and_then(|()| base_image(&root, toolchain)).map_err(|e| format!("the kernel image: {e}"))
+                let fetched = watch.goes_on().and_then(|()| base_image(&root, toolchain, &watch)).map_err(|e| format!("the kernel image: {e}"))
                     .and_then(|(base, _lease)| fetch(&id, "image", Role::Image(&base)));
                 let _ = sent.send(fetched);
             }
@@ -1084,12 +1141,12 @@ impl Headers {
         unpacked: &std::sync::atomic::AtomicU64) -> Result<Vec<Hash>, String>
     {
         let url = format!("{server}/{}", manifest_path(key));
-        let (manifest, _) = manifest_of(server, key, cache, staging)?.ok_or_else(|| format!("{url}: not on the server"))?;
+        let (manifest, _) = manifest_of(server, key, cache, staging, &Watch::default())?.ok_or_else(|| format!("{url}: not on the server"))?;
         let singles = manifest.singles.as_ref().ok_or_else(|| format!("{url}: no single artifacts"))?;
         let (hashes, pieces) = singles.places().map_err(|e| format!("{url}: {e}"))?;
         let wanted: Vec<usize> = (0..hashes.len()).filter(|&i| modules.contains(&singles.modules[i])).collect();
         let first = singles.piece(super::singles::Part::Header, 0);
-        super::stretches::fetch(&format!("{server}/{}", singles_path(&singles.id)), &pieces, wanted.iter().map(|&i| first + i), &staging.join(format!("curl-{i}.err")), |n, piece| {
+        super::stretches::fetch(&format!("{server}/{}", singles_path(&singles.id)), &pieces, wanted.iter().map(|&i| first + i), &staging.join(format!("curl-{i}.err")), &Watch::default(), |n, piece| {
             let hash = &hashes[n - first];
             let to = staging.join("headers").join(crate::artifact::hex(hash));
             let header = super::singles::header(&piece, hash)?;
@@ -1163,8 +1220,10 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
     let staging = tempdir(cache, DOWNLOAD)?;
     let result = (|| {
         // The manifest first, small: a package the server lacks is known before anything large downloads.
-        let Some((manifest, file)) = manifest_of(server, key, cache, &staging)? else {
-            std::fs::write(&missing, format!("{url}\n")).map_err(|e| format!("{}: {e}", missing.display()))?;
+        let Some((manifest, file)) = manifest_of(server, key, cache, &staging, watch)? else {
+            // Where it can't be written, the server is asked again sooner.
+            let said = format!("{url}\n");
+            watch.once_asked_for(move || { let _ = std::fs::write(&missing, said); });
             return Ok(None);
         };
         if recorded.is_none() { derived = derived.filter(|ask| (ask.taken)(!manifest.derived.is_empty()) || manifest.derived.is_empty()); }
@@ -1179,8 +1238,9 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         let all = needed == Some(Needed::All);
         // What stands between here and the server may not pass on a request for many ranges or its answer: the pack comes by a plain one, when the
         // single artifacts do not come or are not what their hashes say, and nothing more is taken of them.
+        let whole_instead = |why: String| watch.once_asked_for(move || eprintln!("warning: the leap cache: {why}: downloading the whole package instead"));
         let mut singles = manifest.singles.as_ref().map(|singles| Ok((singles, singles.places()?))).transpose().unwrap_or_else(|e: String| {
-            eprintln!("warning: the leap cache: {url}: {e}: downloading the whole package instead");
+            whole_instead(format!("{url}: {e}"));
             None
         });
         let mut one_by_one = None;
@@ -1189,7 +1249,7 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
                 Ok(came) => one_by_one = Some(came),
                 Err(e) if unreachable(&e).is_some() || watch.goes_on().is_err() => return Err(e),
                 Err(e) => {
-                    eprintln!("warning: the leap cache: {e}: downloading the whole package instead");
+                    whole_instead(e);
                     let _ = std::fs::remove_dir_all(staging.join("singles"));
                     singles = None;
                 }
@@ -1243,8 +1303,11 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         });
         Ok(Some((entries, artifacts, bytes, derived, taken, file.map(|file| (file, kept_manifest(cache, key))))))
     })();
-    // A manifest that does not hold what it names is asked for again; without a connection it says what there is.
-    if result.as_ref().is_err_and(|e| unreachable(e).is_none()) { let _ = std::fs::remove_file(kept_manifest(cache, key)); }
+    // A manifest that does not hold what it names is asked for again; without a connection, and when nobody waits for the rest, it says what there is.
+    if result.as_ref().is_err_and(|e| unreachable(e).is_none()) && watch.goes_on().is_ok() {
+        let kept = kept_manifest(cache, key);
+        watch.once_asked_for(move || { let _ = std::fs::remove_file(kept); });
+    }
     match result {
         Ok(Some((entries, artifacts, bytes, derived, taken, manifest))) => Ok(Fetched::Staged(Staged {
             url, staging, entries, archive: *key, artifacts, artifacts_admitted: false, bytes, marker, taken, manifest, derived,
@@ -1306,29 +1369,32 @@ impl SomeOf<'_> {
 
 /// How much of a download has come, on standard error, a line that goes when the download ends.
 struct Progress {
-    all: u64,
+    /// Its bytes: none when they aren't known.
+    all: Option<u64>,
     came: u64,
     /// When it was last drawn: none when it isn't shown.
     drawn: Option<std::time::Instant>,
+    watch: Watch,
 }
 
 impl Progress {
-    /// Of a download of `all` bytes, when it is `wanted` and standard error is a terminal.
-    fn of(wanted: bool, all: u64) -> Self {
-        Progress { all, came: 0, drawn: (wanted && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(std::time::Instant::now) }
+    /// Of a download of `all` bytes, when `watch` wants it and standard error is a terminal: not before the download is asked for.
+    fn of(watch: &Watch, all: Option<u64>) -> Self {
+        Progress { all, came: 0, drawn: (watch.progress && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(std::time::Instant::now), watch: watch.clone() }
     }
 
     fn came(&mut self, bytes: u64) {
         self.came += bytes;
-        let Some(drawn) = self.drawn.as_mut().filter(|drawn| drawn.elapsed().as_millis() >= 100) else { return };
+        let Some(drawn) = self.drawn.as_mut().filter(|drawn| drawn.elapsed().as_millis() >= 100 && self.watch.is_asked_for()) else { return };
         *drawn = std::time::Instant::now();
-        let _ = write!(std::io::stderr(), "\r{} of {} MB", self.came / 1_000_000, self.all / 1_000_000);
+        let of = self.all.map_or(String::new(), |all| format!(" of {}", all / 1_000_000));
+        let _ = write!(std::io::stderr(), "\r{}{of} MB", self.came / 1_000_000);
     }
 }
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        if self.drawn.is_some() { let _ = write!(std::io::stderr(), "\r\x1b[K"); }
+        if self.drawn.is_some() && self.watch.is_asked_for() { let _ = write!(std::io::stderr(), "\r\x1b[K"); }
     }
 }
 
@@ -1380,9 +1446,8 @@ fn stream_singles(server: &str, some: &SomeOf<'_>, staging: &Path, watch: &Watch
         }
         let send = send;
         let wanted = some.wanted();
-        let mut shown = Progress::of(watch.progress, wanted.clone().map(|i| some.pieces.place(i)).map(|(start, end)| end - start).sum());
-        super::stretches::fetch(&url, some.pieces, wanted, &staging.join("curl-singles.err"), |i, piece| {
-            watch.goes_on()?;
+        let mut shown = Progress::of(watch, Some(wanted.clone().map(|i| some.pieces.place(i)).map(|(start, end)| end - start).sum()));
+        super::stretches::fetch(&url, some.pieces, wanted, &staging.join("curl-singles.err"), watch, |i, piece| {
             if failed.load(Ordering::Acquire) { return Err("a piece that is not what it should be".into()); }
             shown.came(piece.len() as u64);
             if i == super::singles::Singles::DICTIONARY_PIECE {
@@ -1499,7 +1564,7 @@ pub(crate) fn producer(id: &str, cache: &Path) -> Result<Producer, String> {
     let url = format!("{}/{}/producers/{id}.json", url(), crate::artifact::hex(&crate::artifact::toolchain()));
     let staging = tempdir(cache, "producer")?;
     let path = staging.join("producer.json");
-    let result = match fetch(&url, &path, false) {
+    let result = match fetch(&url, &path, &Watch::default()) {
         Ok(true) => std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
             .and_then(|bytes| serde_json::from_slice::<Producer>(&bytes).map_err(|e| format!("{url}: {e}"))),
         Ok(false) => Err(format!("{url}: the server has no producer {id} of this binary's artifact format")),
@@ -1521,7 +1586,7 @@ pub(crate) fn fetch_artifacts(key: &Hash, cache: &Path, select: impl Fn(&str) ->
     let staging = tempdir(cache, DOWNLOAD)?;
     let result = (|| {
         let compressed = staging.join("manifest.json.zst");
-        if !fetch(&url, &compressed, false)? { return Ok(None); }
+        if !fetch(&url, &compressed, &Watch::default())? { return Ok(None); }
         let file = std::fs::File::open(&compressed).map_err(|e| format!("{}: {e}", compressed.display()))?;
         let manifest: Baseline = read_manifest(file).map_err(|e| format!("{url}: {e}"))?;
         if !manifest.index.0.is_empty() || manifest.derived.is_some() { return Err(format!("{url}: not a baseline manifest of packs alone")); }
@@ -1549,7 +1614,10 @@ struct Transfer {
     url: String,
     /// Where curl's errors go, when it draws no progress bar.
     errors: PathBuf,
+    /// Whether curl draws its bar.
     progress: bool,
+    /// What is drawn where curl has no bar, as it began before the download was asked for.
+    shown: Option<Progress>,
     watch: Watch,
     curl: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
     out: std::process::ChildStdout,
@@ -1566,30 +1634,28 @@ impl Transfer {
     const ATTEMPTS: [u32; 2] = [2, 5];
     const WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
 
-    /// With `watch.progress`, curl's progress bar on standard error when it is a terminal.
+    /// With `watch.progress`, curl's progress bar on standard error when it is a terminal, or how much has come when it isn't asked for yet.
     fn start(url: &str, errors: PathBuf, watch: &Watch) -> Result<Self, String> {
-        let progress = watch.progress && std::io::IsTerminal::is_terminal(&std::io::stderr());
+        let is_asked_for = watch.is_asked_for();
+        let progress = is_asked_for && watch.progress && std::io::IsTerminal::is_terminal(&std::io::stderr());
         let (curl, out) = Self::curl(url, &errors, progress, 0, watch)?;
-        Ok(Transfer { url: url.to_string(), errors, progress, watch: watch.clone(), curl, out, bytes: 0, attempts: 0, failure: None })
+        let shown = (!is_asked_for).then(|| Progress::of(watch, None));
+        Ok(Transfer { url: url.to_string(), errors, progress, shown, watch: watch.clone(), curl, out, bytes: 0, attempts: 0, failure: None })
     }
 
     fn curl(url: &str, errors: &Path, progress: bool, from: u64, watch: &Watch) -> Result<(std::sync::Arc<std::sync::Mutex<std::process::Child>>, std::process::ChildStdout), String> {
-        watch.goes_on()?;
         let mut curl = super::partial::curl();
         // Without retries of curl's own, also where the user's configuration of curl asks for them: it would begin again where it began after
         // it has written some of the bytes.
         curl.args([if progress { "--progress-bar" } else { "--silent" }, "--fail", "--retry", "0", "--output", "-"]).stdout(std::process::Stdio::piped());
         if from > 0 { curl.args(["--continue-at", &from.to_string()]); }
         curl.args(["--", url]);
-        leap_sys::process::die_with_parent_cmd(&mut curl);
         curl.stderr(if progress { std::process::Stdio::inherit() } else {
             std::fs::File::create(errors).map_err(|e| format!("{}: {e}", errors.display()))?.into()
         });
-        let mut child = curl.spawn().map_err(|e| format!("curl: {e}"))?;
-        let out = child.stdout.take().expect("curl's output");
-        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-        watch.ends(&child);
-        Ok((child, out))
+        let curl = watch.start(&mut curl)?;
+        let out = curl.lock().expect("a transfer").stdout.take().expect("curl's output");
+        Ok((curl, out))
     }
 
     /// End the transfer before its last byte.
@@ -1624,6 +1690,7 @@ impl Read for Transfer {
             if n > 0 {
                 self.bytes += n as u64;
                 self.attempts = 0;
+                if let Some(shown) = &mut self.shown { shown.came(n as u64); }
                 return Ok(n);
             }
             let status = self.curl.lock().expect("a transfer").wait()?;
@@ -1659,19 +1726,25 @@ fn stream_pack(url: &str, id: &str, staging: &Path, root: &Path, role: Role<'_>,
     Ok((files, bytes))
 }
 
-/// `url` into `to` with curl: false when the server has none (404). With `progress`, curl's progress bar on standard
-/// error.
-fn fetch(url: &str, to: &Path, progress: bool) -> Result<bool, String> {
+/// `url` into `to` with curl: false when the server has none (404).
+fn fetch(url: &str, to: &Path, watch: &Watch) -> Result<bool, String> {
     let mut curl = super::partial::curl();
-    curl.args([if progress { "--progress-bar" } else { "--silent" }, "--retry", "2", "--max-filesize", &MANIFEST.to_string(), "--write-out", "%{http_code}", "--output"]);
-    leap_sys::process::die_with_parent_cmd(&mut curl);
-    if progress { curl.stderr(std::process::Stdio::inherit()); }
-    let out = curl.arg(to).args(["--", url]).output().map_err(|e| format!("curl: {e}"))?;
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    curl.args(["--silent", "--retry", "2", "--max-filesize", &MANIFEST.to_string(), "--write-out", "%{http_code}", "--output"]).arg(to).args(["--", url])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let curl = watch.start(&mut curl)?;
+    let (out, errors) = { let mut curl = curl.lock().expect("a transfer"); (curl.stdout.take().expect("curl's output"), curl.stderr.take().expect("curl's errors")) };
+    // A few lines each, which the pipes hold.
+    let [code, errors] = [&mut std::io::BufReader::new(out) as &mut dyn Read, &mut std::io::BufReader::new(errors)].map(|from| {
+        let mut text = Vec::new();
+        from.read_to_end(&mut text).map(|_| String::from_utf8_lossy(&text).trim().to_string())
+    });
+    let (code, errors) = (code.map_err(|e| format!("curl: {e}"))?, errors.map_err(|e| format!("curl: {e}"))?);
+    let status = curl.lock().expect("a transfer").wait().map_err(|e| format!("curl: {e}"))?;
+    watch.goes_on()?;
     match code.as_str() {
-        "200" if out.status.success() => Ok(true),
+        "200" if status.success() => Ok(true),
         "404" => Ok(false),
-        _ => Err(format!("{url}: {} (HTTP {code})", String::from_utf8_lossy(&out.stderr).trim())),
+        _ => Err(format!("{url}: {errors} (HTTP {code})")),
     }
 }
 
@@ -2003,12 +2076,12 @@ fn kept_manifest(cache: &Path, key: &Hash) -> PathBuf { download_marker(cache, k
 
 /// The manifest of `key` from the user's cache `cache` ([`kept_manifest`]), or from the server directory `server`, by way of `staging`, with its
 /// file there: none when that has none. It never changes under its key.
-fn manifest_of(server: &str, key: &Hash, cache: &Path, staging: &Path) -> Result<Option<(Manifest, Option<PathBuf>)>, String> {
+fn manifest_of(server: &str, key: &Hash, cache: &Path, staging: &Path, watch: &Watch) -> Result<Option<(Manifest, Option<PathBuf>)>, String> {
     let bounded = |manifest: Manifest| if manifest.derived.len() <= DERIVED { Ok(manifest) } else { Err(format!("more than {DERIVED} dependency sets")) };
     if let Ok(file) = std::fs::File::open(kept_manifest(cache, key)) && let Ok(manifest) = read_manifest(file).and_then(bounded) { return Ok(Some((manifest, None))); }
     let url = format!("{server}/{}", manifest_path(key));
     let compressed = staging.join(format!("manifest-{}.json.zst", leap_sys::fs::unique_name()));
-    if !fetch(&url, &compressed, false)? { return Ok(None); }
+    if !fetch(&url, &compressed, watch)? { return Ok(None); }
     let manifest = std::fs::File::open(&compressed).map_err(|e| e.to_string()).and_then(read_manifest).and_then(bounded).map_err(|e| format!("{url}: {e}"))?;
     Ok(Some((manifest, Some(compressed))))
 }
@@ -3208,6 +3281,71 @@ assert!(get(nowhere, &[]).is_none(), "had");
             racers.into_iter().map(|r| r.join().unwrap()).filter(|&ok| ok).count()
         });
         assert_eq!(written, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A download that began by a guess leaves no trace and says nothing until it is asked for, and none at all when it is stopped.
+    #[test]
+    fn a_guessed_download_does_nothing_before_it_is_asked_for() {
+        let root = std::env::temp_dir().join(format!("leap-guessed-{}", leap_sys::fs::unique_name()));
+        let (out, cache, key) = (root.join("out"), root.join("cache"), [3; 32]);
+        std::fs::create_dir_all(&out).unwrap();
+        let server = serve(out.clone());
+        let get = |watch: &Watch, said: &std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            let (own, said) = (watch.clone(), said.clone());
+            download_from(&server, &key, &cache, Needed::Some(["P".to_string()].into()), None, watch, move || own.once_asked_for(move || { said.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }))
+        };
+        let missing = download_marker(&cache, &key).with_extension("missing");
+        for is_asked_for in [false, true] {
+            let whole = Watch::guess();
+            let watch = whole.of_package();
+            assert!(matches!(get(&watch, &Default::default()), Ok(Fetched::Missing)) && !missing.exists());
+            if is_asked_for { watch.accept() } else { watch.stop() }
+            assert_eq!(missing.exists(), is_asked_for);
+            assert!(!whole.is_asked_for() && !whole.of_package().is_asked_for());
+        }
+        std::fs::remove_file(&missing).unwrap();
+        // A manifest here whose pack the server does not have: it goes when the download that found it so is asked for.
+        write_manifest(&key, &Manifest { packs: vec!["0".repeat(64)], index: Default::default(), derived: vec![], singles: None }, &out).unwrap();
+        let kept = kept_manifest(&cache, &key);
+        for is_asked_for in [false, true] {
+            std::fs::copy(out.join(manifest_path(&key)), &kept).unwrap();
+            let (watch, said) = (Watch::guess().of_package(), Default::default());
+            assert!(get(&watch, &said).is_err() && kept.exists() && said.load(std::sync::atomic::Ordering::SeqCst) == 0);
+            if is_asked_for { watch.accept() } else { watch.stop() }
+            assert_eq!((kept.exists(), said.load(std::sync::atomic::Ordering::SeqCst)), (!is_asked_for, usize::from(is_asked_for)));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A server that takes a request and never answers holds up nobody who stops the download: of a manifest, of pieces and of a pack.
+    #[test]
+    fn a_stopped_download_leaves_a_silent_server() {
+        let root = std::env::temp_dir().join(format!("leap-silent-{}", leap_sys::fs::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for stream in listener.incoming() { let _ = asked.send(stream); });
+        let pieces = super::super::stretches::Pieces::at([(0, 8)].into_iter(), 8).unwrap();
+        let downloads: [(&str, &(dyn Fn(&Watch) -> bool + Sync)); 3] = [
+            ("manifest", &|watch| fetch(&server, &root.join("manifest"), watch).is_err()),
+            ("pieces", &|watch| super::super::stretches::fetch(&server, &pieces, [0], &root.join("errors"), watch, |_, _| Ok(())).is_err()),
+            ("pack", &|watch| stream_pack(&server, &"0".repeat(64), &root, &root.join("pack"), Role::Artifacts, watch).is_err()),
+        ];
+        for (what, download) in downloads {
+            let whole = Watch::guess();
+            let watch = whole.of_package();
+            std::thread::scope(|s| {
+                let ended = s.spawn(|| download(&watch));
+                let held = requests.recv_timeout(std::time::Duration::from_secs(10)).expect(what);
+                let at = std::time::Instant::now();
+                whole.stop();
+                assert!(ended.join().unwrap() && at.elapsed().as_secs() < 5, "{what}");
+                drop(held);
+            });
+            assert!(requests.try_recv().is_err(), "{what}: asked again");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

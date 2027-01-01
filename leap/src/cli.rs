@@ -1241,6 +1241,7 @@ pub(crate) fn cleanup_temp_dirs() {
 
 fn exit_clean(code: i32) -> ! {
     clear_any_transient();
+    crate::build::dependency_cache::end_transfers();
     cleanup_temp_dirs();
     std::process::exit(code)
 }
@@ -5713,7 +5714,7 @@ impl Workspace {
         let paths = [&self.dir, &self.prefix, &self.base, &self.state].map(PathBuf::clone);
         let (headers, resolver) = (self.headers.get(), resolver.to_path_buf());
         let given: Vec<(String, String)> = given.iter().map(|(name, value)| (name.to_string(), value.clone())).collect();
-        let watch = crate::build::dependency_cache::Watch::default();
+        let watch = crate::build::dependency_cache::Watch::guess();
         let stopped = watch.clone();
         let thread = std::thread::spawn(move || {
             let ws = Workspace::apart_at(paths, ProjectWork::None, headers, Needed::default());
@@ -5727,7 +5728,7 @@ impl Workspace {
                 // The native parts that are not linked yet are most often none.
                 let (natives, linked) = ws.natives_as_linked(&plan);
                 let native_keys = optimistic_native_fingerprints(&plan, &natives, &linked, true);
-                let (cached, total) = ws.cached_dependencies(&plan, &native_keys, cfg.no_olean);
+                let (cached, total) = ws.cached_dependencies_in(&crate::build::user_cache::UserCache::to_look(), &plan, &native_keys, cfg.no_olean);
                 if total > 0 && cached.len() == total { return None; }
             }
             let asked = Asked::of(ws.archives(&plan), &plan, all);
@@ -9811,14 +9812,17 @@ impl Workspace {
     /// The artifacts the user's cache has of the workspace's dependency modules, those whose imports it has too
     /// (`cached_prefix`), and how many dependency modules the workspace has: without making a dependency set of them.
     fn cached_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, leap_only: bool) -> (Vec<crate::artifact::Hash>, usize) {
+        self.cached_dependencies_in(&crate::build::user_cache::UserCache::open(), plan, native_keys, leap_only)
+    }
+
+    fn cached_dependencies_in(&self, cache: &crate::build::user_cache::UserCache, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, leap_only: bool) -> (Vec<crate::artifact::Hash>, usize) {
         let dependencies = plan.dependencies();
-        let cache = crate::build::user_cache::UserCache::open();
         let preferred_stand_ins = if leap_only {
             Default::default()
         } else {
             self.prior_dep_stand_ins()
         };
-        let hits = cached_prefix(&cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins, &self.archives_of(plan), &Default::default());
+        let hits = cached_prefix(cache, crate::build::deps::SetView::Manifest(&load_manifest(&self.base)), &dependencies, &plan.settings(), native_keys, &self.dir, None, leap_only, true, false, &preferred_stand_ins, &self.archives_of(plan), &Default::default());
         (hits.into_iter().map(|(_, _, entry, _)| entry.artifact).collect(), dependencies.len())
     }
 
@@ -10682,7 +10686,8 @@ impl Asked {
 
 /// A package's download. Dropping it ends it.
 struct Download {
-    watch: crate::build::dependency_cache::Watch,
+    /// That of the download, and that of the one that may take its place ([`Download::go_on`]).
+    watches: Vec<crate::build::dependency_cache::Watch>,
     thread: Option<std::thread::JoinHandle<(String, crate::build::dependency_cache::Fetched)>>,
 }
 
@@ -10690,13 +10695,32 @@ impl Download {
     /// The package and what came of it, which may go on downloading what the package's build derived.
     fn ended(mut self) -> (String, crate::build::dependency_cache::Fetched) {
         let ended = self.thread.take().expect("a download").join().expect("a download");
-        self.watch = Default::default();
+        self.watches.clear();
         ended
+    }
+
+    /// This download, of the `i`th package, which had the turns `before`, when the packages above it turn out as they did then by `turns`, and
+    /// otherwise what `anew` downloads.
+    fn go_on(mut self, i: usize, before: std::sync::Arc<DerivedTurns>, turns: std::sync::Arc<DerivedTurns>,
+        anew: impl FnOnce(&crate::build::dependency_cache::Watch) -> (String, crate::build::dependency_cache::Fetched) + Send + 'static) -> Download
+    {
+        let watch = crate::build::dependency_cache::Watch::default().showing(self.watches.iter().any(|watch| watch.progress));
+        let watches = self.watches.iter().chain([&watch]).cloned().collect();
+        let thread = std::thread::spawn(move || {
+            if turns.is_above(i) != before.is_above(i) {
+                drop(self);
+                return anew(&watch);
+            }
+            for watch in &self.watches { watch.accept(); }
+            turns.known[i].get_or_init(|| *before.known[i].wait());
+            self.ended()
+        });
+        Download { watches, thread: Some(thread) }
     }
 }
 
 impl Drop for Download {
-    fn drop(&mut self) { self.watch.stop(); }
+    fn drop(&mut self) { for watch in &self.watches { watch.stop(); } }
 }
 
 /// The downloads of what was asked for, one for each of its archives.
@@ -10743,8 +10767,8 @@ impl Drop for Ahead {
 struct DerivedTurns {
     /// Per archive those above it, whose packages depend on its: of as large a closure or a larger one, so later ones.
     above: Vec<Vec<usize>>,
-    /// Per archive, once it is known, whether its package has some, or one above it.
-    known: Vec<std::sync::OnceLock<bool>>,
+    /// Per archive, once it is known, whether its package has some that the workspace may take, or one above it.
+    known: Vec<std::sync::Arc<std::sync::OnceLock<bool>>>,
 }
 
 impl DerivedTurns {
@@ -10756,9 +10780,21 @@ impl DerivedTurns {
         }
     }
 
+    /// The turns of the downloads that go on, of the same packages, without what was known of those of which `changed` says that they ask for other
+    /// modules, and of those below them: what the workspace may take of a package depends on its modules, too.
+    fn again(&self, changed: &[bool]) -> DerivedTurns {
+        let known = (0..self.above.len()).map(|i| if changed[i] || self.is_below(i, changed) { Default::default() } else { self.known[i].clone() }).collect();
+        DerivedTurns { above: self.above.clone(), known }
+    }
+
+    fn is_below(&self, i: usize, changed: &[bool]) -> bool { self.above[i].iter().any(|&j| changed[j]) }
+
+    /// Whether a package above that of archive `i` brings them, once it is known of all.
+    fn is_above(&self, i: usize) -> bool { self.above[i].iter().any(|&j| *self.known[j].wait()) }
+
     /// Whether the package of archive `i`, which `has` some, brings them, once it is known of those above it.
     fn taken(&self, i: usize, has: bool) -> bool {
-        let is_above = self.above[i].iter().any(|&j| *self.known[j].wait());
+        let is_above = self.is_above(i);
         self.known[i].get_or_init(|| has || is_above);
         has && !is_above
     }
@@ -10775,71 +10811,111 @@ impl DerivedTurns {
 /// any), unless a package above it, which depends on it, brings its own: Mathlib's beside packages that are not in the leap cache.
 /// It is over the toolchain set `base`, whose image the derived one is slim over: a release bundles it, and a home of
 /// another binary makes it when it has none.
-/// Of the downloads `began`, of the same packages, those that ask for the same go on, and the others end.
+/// Of the downloads `began`, of the same packages, those that ask for the same go on, and the others end. One below a package that asks for
+/// something else goes on once it is known that what the build derived is its to bring as it was before, and begins again otherwise.
 fn download_archives(asked: Asked, began: Option<Downloads>, base: &Path, watch: &crate::build::dependency_cache::Watch, cfg: BuildCfg) -> Downloads {
-    use crate::build::dependency_cache::Fetched;
-    // A run that caches apart from the read-only home cache takes cached modules from the home cache alone: an archive
-    // unpacked into its own cache would never be read.
-    let home = crate::elab::lean_meta::cache_base_dir();
-    let (turns, mut each) = match began {
-        // A package's turn is told by its manifest, which is the same.
-        Some(began) => (began.turns, began.each.into_iter().zip(began.asked.archives.iter().zip(&asked.archives)).map(|(download, (began, asked))| download.filter(|_| began == asked)).collect()),
-        None => (std::sync::Arc::new(DerivedTurns::of(asked.archives.iter().map(|(archive, _)| archive))), asked.archives.iter().map(|_| None).collect::<Vec<_>>()),
+    let count = asked.archives.len();
+    let (mut began, changed, before) = match began {
+        Some(Downloads { asked: of, turns, each }) => {
+            let changed: Vec<bool> = of.archives.iter().zip(&asked.archives).map(|(began, asked)| began != asked).collect();
+            (each, changed, Some(turns))
+        }
+        None => (asked.archives.iter().map(|_| None).collect(), vec![true; count], None),
     };
-    let to_begin: Vec<usize> = (0..each.len()).filter(|&i| each[i].is_none()).collect();
-    let largest = to_begin.iter().copied().max_by_key(|&i| (asked.archives[i].0.modules.len(), asked.archives[i].0.closure.len()));
-    let others = to_begin.len().saturating_sub(1);
-    let (ended, others_ended) = std::sync::mpsc::channel::<()>();
-    let mut others_ended = Some(others_ended);
-    let toolchain = load_manifest(base).key();
+    let turns = std::sync::Arc::new(match &before {
+        Some(before) => before.again(&changed),
+        None => DerivedTurns::of(asked.archives.iter().map(|(archive, _)| archive)),
+    });
+    let packages = std::sync::Arc::new(Packages { archives: asked.archives.clone(), all: asked.all, base: base.to_path_buf(), toolchain: load_manifest(base).key(), turns: turns.clone(), cfg });
 
-    for i in to_begin {
-        let (Archive { package, key, modules, .. }, graph) = asked.archives[i].clone();
+    let to_begin: Vec<usize> = (0..count).filter(|&i| changed[i]).collect();
+    let largest = to_begin.iter().copied().max_by_key(|&i| (asked.archives[i].0.modules.len(), asked.archives[i].0.closure.len()));
+    let (ended, others_ended) = std::sync::mpsc::channel::<()>();
+    let mut others = Some(Others { count: to_begin.len().saturating_sub(1), ended: others_ended });
+    let each = (0..count).map(|i| {
+        let download = began[i].take().filter(|_| !changed[i]);
+        if let (Some(download), Some(before)) = (download, &before) {
+            if turns.is_below(i, &changed) {
+                let packages = packages.clone();
+                return Some(download.go_on(i, before.clone(), turns.clone(), move |watch| packages.download(i, watch, None)));
+            }
+            for watch in &download.watches { watch.accept(); }
+            return Some(download);
+        }
         let is_largest = Some(i) == largest;
-        let home = home.clone();
-        let ended = (!is_largest).then(|| ended.clone());
-        let others_ended = is_largest.then(|| others_ended.take().expect("one largest package"));
-        let of_derived = (graph, base.to_path_buf());
-        let (watch, needed) = (watch.part().showing(is_largest), if asked.all { crate::build::dependency_cache::Needed::All } else { crate::build::dependency_cache::Needed::Some(modules) });
-        let (derived, its) = (turns.clone(), watch.clone());
+        let watch = watch.of_package().showing(is_largest);
+        let (packages, its, others, ended) = (packages.clone(), watch.clone(), is_largest.then(|| others.take()).flatten(), (!is_largest).then(|| ended.clone()));
         let thread = std::thread::spawn(move || {
-            let taken = |has: bool| derived.taken(i, has);
-            let fetched = match home {
-                Some(home) => if crate::build::dependency_cache::had(&key, &home) { Fetched::Had } else { Fetched::Missing },
-                None => {
-                    // The largest package's manifest, small, downloads beside the others' archives, and its packs after them.
-                    let downloading = || {
-                        if let Some(others_ended) = others_ended {
-                            for _ in 0..others { if others_ended.recv().is_err() { break; } }
-                        }
+            let came = packages.download(i, &watch, others);
+            if let Some(ended) = ended { let _ = ended.send(()); }
+            came
+        });
+        Some(Download { watches: vec![its], thread: Some(thread) })
+    }).collect();
+    Downloads { asked, turns, each }
+}
+
+/// The ends of the other downloads, which the largest waits for.
+struct Others {
+    count: usize,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+/// The packages that [`download_archives`] downloads.
+struct Packages {
+    archives: Vec<(Archive, crate::build::dependency_cache::DependencyGraph)>,
+    /// All of each ([`Asked::all`]).
+    all: bool,
+    base: PathBuf,
+    /// The key of the toolchain set there.
+    toolchain: crate::artifact::Hash,
+    turns: std::sync::Arc<DerivedTurns>,
+    cfg: BuildCfg,
+}
+
+impl Packages {
+    /// The `i`th package and what came of it. The one that is given `others` has its manifest, small, beside them, and its packs after them.
+    fn download(&self, i: usize, watch: &crate::build::dependency_cache::Watch, others: Option<Others>) -> (String, crate::build::dependency_cache::Fetched) {
+        use crate::build::dependency_cache::Fetched;
+        let (Archive { package, key, modules, .. }, graph) = self.archives[i].clone();
+        let taken = |has: bool| self.turns.taken(i, has);
+        // A run that caches apart from the read-only home cache takes cached modules from the home cache alone: an archive
+        // unpacked into its own cache would never be read.
+        let fetched = match crate::elab::lean_meta::cache_base_dir() {
+            Some(home) => if crate::build::dependency_cache::had(&key, &home) { Fetched::Had } else { Fetched::Missing },
+            None => {
+                let (cfg, shows) = (self.cfg, watch.progress);
+                let downloading = || {
+                    if let Some(others) = others {
+                        for _ in 0..others.count { if others.ended.recv().is_err() { break; } }
+                    }
+                    let package = package.clone();
+                    watch.once_asked_for(move || {
                         // Lean says nothing before a file's messages, but curl's progress bar on a terminal has to say what it is of.
-                        if is_largest && cfg.is_raw_lean() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                        if shows && cfg.is_raw_lean() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
                             eprintln!("Downloading {package} from the leap cache (once)...");
                         }
                         log_line(cfg, &format!("Downloading {package} from the leap cache..."));
-                    };
-                    let (graph, base) = of_derived;
-                    let ask = crate::build::dependency_cache::DerivedAsk {
-                        graph,
-                        toolchain: crate::build::dependency_cache::ToolchainImage {
-                            artifacts: toolchain,
-                            make: Box::new(move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))),
-                        },
-                        taken: &taken,
-                    };
-                    // The largest archive shows its progress.
-                    crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), needed, Some(ask), &watch, downloading)
-                        .unwrap_or_else(Fetched::Failed)
-                }
-            };
-            // A package that has none, or that does not come, stands before no other's.
-            taken(false);
-            if let Some(ended) = ended { let _ = ended.send(()); }
-            (package, fetched)
-        });
-        each[i] = Some(Download { watch: its, thread: Some(thread) });
+                    });
+                };
+                let base = self.base.clone();
+                let ask = crate::build::dependency_cache::DerivedAsk {
+                    graph,
+                    toolchain: crate::build::dependency_cache::ToolchainImage {
+                        artifacts: self.toolchain,
+                        make: Box::new(move || toolchain_startup_snapshots(&base, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))),
+                    },
+                    taken: &taken,
+                };
+                let needed = if self.all { crate::build::dependency_cache::Needed::All } else { crate::build::dependency_cache::Needed::Some(modules) };
+                crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), needed, Some(ask), watch, downloading)
+                    .unwrap_or_else(Fetched::Failed)
+            }
+        };
+        // A package that has none, or that does not come, stands before no other's.
+        taken(false);
+        (package, fetched)
     }
-    Downloads { asked, turns, each }
 }
 
 /// Whether the dependency modules of `plan` hold each of `roots`, a module of the package `top`: another package may have one of its name.
@@ -18201,6 +18277,36 @@ fn format_setup_file_failures(
 mod tests {
     /// Mathlib brings its derived files beside a package that has none, and beside one over it that the leap cache lacks; what stands below a
     /// package that brings its own does not, however the downloads end.
+    /// A download that began by a guess goes on when what a package above it has is the same for the real plan, and is made again when not.
+    #[test]
+    fn a_download_goes_on_by_what_is_above_it() {
+        use crate::build::dependency_cache::{Fetched, Watch};
+        let archive = |package: &str, closure: &[&str]| super::Archive { package: package.into(), key: [0; 32], modules: Default::default(), closure: closure.iter().map(|p| p.to_string()).collect() };
+        let archives = [archive("a", &["a"]), archive("b", &["a", "b"]), archive("other", &["other"])];
+        // What b has for the guess, or none when its download ends before it is known, and for the real plan.
+        for (guessed, real) in [(Some(true), true), (Some(false), false), (Some(true), false), (Some(false), true), (None, true), (None, false)] {
+            let before = std::sync::Arc::new(super::DerivedTurns::of(archives.iter()));
+            let turns = std::sync::Arc::new(before.again(&[false, true, false]));
+            let watch = Watch::guess();
+            let (its, a) = (before.clone(), watch.clone());
+            let began = super::Download { watches: vec![watch], thread: Some(std::thread::spawn(move || {
+                let taken = its.taken(0, true);
+                while a.goes_on().is_ok() && !a.is_asked_for() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                (format!("began {taken}"), Fetched::Had)
+            })) };
+            let (its, anew) = (turns.clone(), turns.clone());
+            let download = began.go_on(0, before.clone(), turns.clone(), move |_| (format!("anew {}", its.taken(0, true)), Fetched::Had));
+            // The abandoned download tells nothing to the one in its place, whichever comes first.
+            before.taken(1, guessed.unwrap_or(false));
+            assert_eq!(anew.taken(1, real), real);
+            before.taken(1, false);
+            let same = guessed.unwrap_or(false) == real;
+            assert_eq!(download.ended().0, format!("{} {}", if same { "began" } else { "anew" }, !real), "{guessed:?} {real}");
+            assert!(*turns.known[0].wait(), "a has some or is below some");
+            assert!(std::sync::Arc::ptr_eq(&before.known[2], &turns.known[2]) && !std::sync::Arc::ptr_eq(&before.known[0], &turns.known[0]));
+        }
+    }
+
     #[test]
     fn a_package_brings_its_derived_files_below_none_that_does() {
         let archives: Vec<super::Archive> = [("batteries", &["batteries"][..]), ("more", &["more"]), ("mathlib", &["batteries", "mathlib"]), ("over", &["batteries", "mathlib", "over"])]

@@ -561,11 +561,33 @@ leap cache get > "$work/ahead-again.log" 2>&1 || { cat "$work/ahead-again.log" >
 [ ! -s "$work/requests" ] || { cat "$work/requests" "$work/ahead-again.log" >&2; fail "ahead: a get with everything here asked for something"; }
 # The evaluation leaves another workspace than the text said: what began is let go, and the get brings what the workspace needs, alone.
 consumer ahead-other --none
-waiting '#[`Root]' 'IO.FS.writeFile "Root.lean" "import Base\\n\\ntheorem Root.one : Base.one = 1 := rfl\\n"' > lakefile.lean
+waiting '#[`Root]' 'IO.FS.writeFile "Root.lean" "import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n"' > lakefile.lean
 ahead "$work/ahead-other.log" || { cat "$work/ahead-other.log" >&2; fail "ahead: a get did not begin to download before the lakefile changed the workspace"; }
 [ "$(sed -n 's/^downloaded \([a-z]*\) (.*/\1/p' "$work/ahead-other.log")" = base ] && [ "$(find "$HOME/.cache/leap/artifacts" -name '*.oleap' | wc -l)" -lt 10 ] && ends_in Base && ! ends_in Dep \
   || { cat "$work/ahead-other.log" >&2; fail "ahead: a get kept what the workspace does not need"; }
-! grep -q "warning:\|stopped" "$work/ahead-other.log" || { cat "$work/ahead-other.log" >&2; fail "ahead: a get told of the download that it let go"; }
+! grep -q "warning:\|stopped\|Downloading dep" "$work/ahead-other.log" || { cat "$work/ahead-other.log" >&2; fail "ahead: a get told of the download that it let go"; }
+# The server never answers the first of the requests that began early, for a package of which the workspace turns out to need other
+# modules: the get asks for those and does not wait for it.
+consumer ahead-silent --none
+waiting '#[`Root]' 'IO.FS.writeFile "Root.lean" "import Dep\nimport Base.More\n\ntheorem Root.one : Base.one = 1 := rfl\n"' > lakefile.lean
+echo packs/ > "$work/requests.silent"
+at=$SECONDS
+ahead "$work/ahead-silent.log" || { cat "$work/ahead-silent.log" >&2; fail "ahead: a get did not begin to download from a server that answers all but one request"; }
+[ ! -e "$work/requests.silent" ] && [ $((SECONDS - at)) -lt 60 ] || { cat "$work/requests" "$work/ahead-silent.log" >&2; fail "ahead: a get waited for a request that it let go"; }
+prepared ahead-silent "$work/ahead-silent.log"
+tail -qn 200 "$HOME"/.cache/leap/sets/*/modules.txt | grep "^Base.More " > /dev/null || { cat "$work/ahead-silent.log" >&2; fail "ahead: a get lacks the module that its guess did not have"; }
+# A lakefile that fails: the get ends with it, and says nothing of a download.
+consumer ahead-failed --none
+waiting '#[`Root]' 'throw <| IO.userError "no workspace"' > lakefile.lean
+echo packs/ > "$work/requests.silent"
+rm -f evaluated; : > "$work/requests"; at=$SECONDS
+leap cache get > "$work/ahead-failed.log" 2>&1 & pid=$!
+for _ in $(seq 100); do [ -e "$work/requests.silent" ] || break; sleep 0.2; done
+touch evaluated
+! wait "$pid" || { cat "$work/ahead-failed.log" >&2; fail "ahead: a get of a workspace whose lakefile fails succeeded"; }
+[ ! -e "$work/requests.silent" ] && [ $((SECONDS - at)) -lt 60 ] && grep -q "no workspace" "$work/ahead-failed.log" && ! grep -q "Downloading\|stopped\|downloaded" "$work/ahead-failed.log" \
+  || { cat "$work/requests" "$work/ahead-failed.log" >&2; fail "ahead: a get did not end with its lakefile's failure"; }
+[ -z "$(find "$HOME/.cache/leap/downloads" -type f 2> /dev/null)" ] || { find "$HOME/.cache/leap/downloads" >&2; fail "ahead: a get whose lakefile failed left something of its download"; }
 # 1f. What the workspace has that the packages were not built with. A file of its own under a name that a package's module looks for changes
 # nothing: a published build is taken as it was made, as stock's Lake takes one. A file of a package that was changed here leaves out the modules above it alone, and a get says so, again without a download; once the
 # file is as it was, they are taken, and a build makes nothing of the packages.
