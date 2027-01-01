@@ -47,11 +47,15 @@ impl Drop for ExclusiveLock {
     }
 }
 
-/// Number of live writable snapshot leases held by this process (`Lease` with a lock file).
-/// Checked before spawning a nested `leap-elab build` so a parent cannot self-deadlock on its own lease.
+/// Count of writable snapshot leases acquired by this process (`Lease` with a lock file).
+/// This over-approximates the exact condition that can self-deadlock (holding a lease on the same
+/// snapshot key a nested `leap-elab build` must rewrite), and `LspBase` intentionally forgets its
+/// lease (`std::mem::forget`) so the count stays non-zero for the life of that process. Callers
+/// only use it as a `== 0` guard before spawning a nested build.
 static ACTIVE_LEASES: AtomicUsize = AtomicUsize::new(0);
 
-/// Number of live writable snapshot leases held by this process.
+/// Number of writable snapshot leases acquired and not dropped by this process (used only as a
+/// `== 0` guard before spawning a nested `leap-elab build`).
 pub(crate) fn active_leases() -> usize {
     ACTIVE_LEASES.load(Ordering::Acquire)
 }

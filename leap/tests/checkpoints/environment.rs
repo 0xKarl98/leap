@@ -5128,6 +5128,45 @@ fn lsp_template_isolated_cold_start_does_not_deadlock_and_exits_with_watchdog() 
     while connect_template(&state_dir, &sock1).is_err() && Instant::now() < deadline1 {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Wait until the nested `LeapServer` build subprocess actually holds a snapshot `.build` or
+    // `.lease` lock in `run_cache/snapshots` before killing the watchdog, so we prove that
+    // `kill_active_children()` terminates the build's process group rather than leaving it alive.
+    let snap_dir1 = run_cache.join("snapshots");
+    let snap_lock_files = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e == "lease" || e == "build")
+            })
+            .collect()
+    };
+    let held_deadline = Instant::now() + Duration::from_secs(30);
+    let mut saw_held_lock = false;
+    while Instant::now() < held_deadline {
+        for p in snap_lock_files(&snap_dir1) {
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p)
+                && matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+            {
+                saw_held_lock = true;
+                break;
+            }
+        }
+        if saw_held_lock {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_held_lock,
+        "expected nested LeapServer build to hold a snapshot lock in {} before watchdog exit",
+        snap_dir1.display()
+    );
     let _ = dummy_wd.kill();
     let _ = dummy_wd.wait();
     let wait_deadline = Instant::now() + Duration::from_secs(10);
@@ -5143,6 +5182,28 @@ fn lsp_template_isolated_cold_start_does_not_deadlock_and_exits_with_watchdog() 
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(exited.is_some(), "lsp-template outlived its watchdog while loading");
+    // Verify that `kill_active_children()` also terminated the nested build's process group so no
+    // orphaned subprocess still holds any `.lease` or `.build` lock in `run_cache/snapshots`.
+    let release_deadline = Instant::now() + Duration::from_secs(3);
+    let mut still_locked = Vec::new();
+    while Instant::now() < release_deadline {
+        still_locked.clear();
+        for p in snap_lock_files(&snap_dir1) {
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&p)
+                && f.try_lock().is_err()
+            {
+                still_locked.push(p);
+            }
+        }
+        if still_locked.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        still_locked.is_empty(),
+        "orphaned child process still holds snapshot locks after watchdog exit: {still_locked:?}"
+    );
 
     // 2. Live watchdog in an isolated run with empty home cache: template must finish loading
     // (including building `LeapServer` over the toolchain base) without self-deadlocking on `.lease`.
