@@ -3634,37 +3634,41 @@ fn run_leap_lean(
             let base_names: rustc_hash::FxHashSet<&str> = base_set.names().collect();
             imports.iter().map(|i| i.module.clone()).filter(|m| !base_names.contains(m.as_str())).collect()
         };
-        if ws_imports.is_empty() {
+        let mut plan = if ws_imports.is_empty() {
             if mode == LeanInvocationMode::RawLean {
                 return build_standalone_file(&ws.base, &file_in_ws, &ws.dir, lean_file, is_module, &imports, cfg, defines, dynlibs, mode, None, &[]);
             }
             // Match stock `Lake/Build/Module.lean:1736-1738` (`prepareLeanCommand` for files outside declared libs):
-            // pass `ws.leanOptions` (`root.leanOptions`) and `ws.leanArgs` (`root.moreLeanArgs`), excluding
-            // `weakLeanArgs` and server-only options.
+            // pass `ws.leanOptions` (`root.leanOptions`), `ws.leanArgs` (`root.moreLeanArgs`), and `ws.root.plugins`,
+            // excluding `weakLeanArgs` and server-only options.
             let root_plan = cached_default_plan
                 .or_else(|| ws.try_cached_plan(&[], cfg))
                 .filter(|plan| announced_resolving || Workspace::check_git_checkouts(&plan.git_checkouts, cfg))
                 .unwrap_or_else(|| ws.plan_with_state(&[String::from(NO_TARGETS_SPEC)], cfg, &mut announced_resolving));
-            let env = env_of(&root_plan);
-            return build_standalone_file(
-                &ws.base,
-                &file_in_ws,
-                &ws.dir,
-                lean_file.map(|file| LeanFile { env: &env, ..file }),
-                is_module,
-                &imports,
-                cfg,
-                defines,
-                dynlibs,
-                mode,
-                root_plan.root_lean_options.as_deref(),
-                &root_plan.root_lean_args,
-            );
-        }
-        let mut plan = match ws.plan_imports(&ws_imports, mode == LeanInvocationMode::RawLean, cfg, &mut announced_resolving) {
-            Ok(plan) => plan,
-            Err(_) if mode == LeanInvocationMode::RawLean => return over_builds(is_module, &imports),
-            Err(missing) => return ws.unknown_import(&missing, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg, json),
+            if root_plan.workspace.root_plugins.is_empty() {
+                let env = env_of(&root_plan);
+                return build_standalone_file(
+                    &ws.base,
+                    &file_in_ws,
+                    &ws.dir,
+                    lean_file.map(|file| LeanFile { env: &env, ..file }),
+                    is_module,
+                    &imports,
+                    cfg,
+                    defines,
+                    dynlibs,
+                    mode,
+                    root_plan.root_lean_options.as_deref(),
+                    &root_plan.root_lean_args,
+                );
+            }
+            root_plan
+        } else {
+            match ws.plan_imports(&ws_imports, mode == LeanInvocationMode::RawLean, cfg, &mut announced_resolving) {
+                Ok(plan) => plan,
+                Err(_) if mode == LeanInvocationMode::RawLean => return over_builds(is_module, &imports),
+                Err(missing) => return ws.unknown_import(&missing, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg, json),
+            }
         };
         if has_gap(&plan) { return over_builds(is_module, &imports); }
         ws.allow(work);
