@@ -189,14 +189,6 @@ expect "$(cd "$tmp" && "$leap" -d p35 build)" "leap 4.35-0.6 -d p35 build" "leap
 expect "$(cd "$tmp" && "$leap" -q --dir=p35/sub build)" "leap 4.35-0.6 -q --dir=p35/sub build" "leap --dir="
 expect "$(cd "$tmp" && "$leap" --version)" "leap 4.35-0.6 --version" "leap outside a project"
 
-# A project must not redirect the front to a release in its own checkout.
-project p_path 4.35.0/../../../../p_path
-cp -R "$HOME/.leap/toolchains/4.35.0/4.35-0.6" "$tmp/p_path/4.35-0.99"
-for command in leap lake; do
-  if out=$("$HOME/.leap/front/bin/$command" -d "$tmp/p_path" check 2>&1); then fail "$command ran a project release: $out"; fi
-  expect "$out" "leap: the Lean version in lean-toolchain cannot contain '/'" "$command refusing a path"
-done
-
 # A Lean version without its toolchain installed: installed on first use. Its line is newer: current moves to it.
 expect "$(cd "$tmp/p35" && "$leap" -j 4 -d ../p_active build 2> /dev/null)" "leap $active_series-0.6 -j 4 -d ../p_active build" "first use of Lean $active"
 expect "$(readlink "$HOME/.leap/current")" "toolchains/$active/$active_series-0.6" "current after installing Lean $active"
@@ -209,6 +201,14 @@ if [ "$active" != "$active_series.0" ]; then
   sh "$site/install.sh" "$active_series-0.6" > /dev/null
   expect "$(readlink "$HOME/.leap/toolchains/$active_series.0/$active_series-0.6")" "../$active/$active_series-0.6" "older patch symlink after reinstall"
 fi
+
+# A path in lean-toolchain names no Lean version. Both fronts must run current, never the release in the checkout.
+project p_path 4.35.0/../../../../p_path
+cp -R "$HOME/.leap/toolchains/4.35.0/4.35-0.6" "$tmp/p_path/4.35-0.99"
+for command in leap lake; do
+  out=$(cd "$tmp" && "$HOME/.leap/front/bin/$command" -d p_path check)
+  expect "$out" "$command $active_series-0.6 -d p_path check" "$command ignoring a path in lean-toolchain"
+done
 
 # A Lean version leap has no release for: refused with the ones it has.
 if out=$(cd "$tmp/p30" && "$leap" build 2>&1); then fail "Lean 4.30.0 was not refused: $out"; fi
