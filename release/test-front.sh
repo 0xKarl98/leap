@@ -189,6 +189,14 @@ expect "$(cd "$tmp" && "$leap" -d p35 build)" "leap 4.35-0.6 -d p35 build" "leap
 expect "$(cd "$tmp" && "$leap" -q --dir=p35/sub build)" "leap 4.35-0.6 -q --dir=p35/sub build" "leap --dir="
 expect "$(cd "$tmp" && "$leap" --version)" "leap 4.35-0.6 --version" "leap outside a project"
 
+# A project must not redirect the front to a release in its own checkout.
+project p_path 4.35.0/../../../../p_path
+cp -R "$HOME/.leap/toolchains/4.35.0/4.35-0.6" "$tmp/p_path/4.35-0.99"
+for command in leap lake; do
+  if out=$("$HOME/.leap/front/bin/$command" -d "$tmp/p_path" check 2>&1); then fail "$command ran a project release: $out"; fi
+  expect "$out" "leap: the Lean version in lean-toolchain cannot contain '/'" "$command refusing a path"
+done
+
 # A Lean version without its toolchain installed: installed on first use. Its line is newer: current moves to it.
 expect "$(cd "$tmp/p35" && "$leap" -j 4 -d ../p_active build 2> /dev/null)" "leap $active_series-0.6 -j 4 -d ../p_active build" "first use of Lean $active"
 expect "$(readlink "$HOME/.leap/current")" "toolchains/$active/$active_series-0.6" "current after installing Lean $active"

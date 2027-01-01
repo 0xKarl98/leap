@@ -1,0 +1,1 @@
+- The launcher rejects paths in the version part of `lean-toolchain`. Previously, a project could redirect `leap check` or `lake check` to its own executable before the sandbox started.

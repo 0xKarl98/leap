@@ -265,6 +265,10 @@ fn run_front() -> ! {
         exec_target(&target, rest);
     };
 
+    // Keep the project-supplied version to one path component under toolchains/.
+    if version.contains('/') {
+        fail("the Lean version in lean-toolchain cannot contain '/'");
+    }
     if let Some(target) = newest_installed(&home, &version, name) {
         exec_target(&target, rest);
     }
