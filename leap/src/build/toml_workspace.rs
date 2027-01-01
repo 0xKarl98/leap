@@ -2026,9 +2026,9 @@ fn lookup_lean_pkg_config(
         .collect();
     let place = place_of(ws_idx, assigned_name.as_ref());
     for dir in dirs {
-        let (dir, place) = match dir {
-            PkgConfigDir::Shipped(dir) => (dir, None),
-            PkgConfigDir::Evaluated(dir) => (dir, Some(place.as_str())),
+        let (dir, place, shipped) = match dir {
+            PkgConfigDir::Shipped(dir) => (dir, None, true),
+            PkgConfigDir::Evaluated(dir) => (dir, Some(place.as_str()), false),
         };
         let candidate = dir.join(format!("{}.json", package_config_key(toolchain_key, source_bytes, &opts_pairs, place)));
         let Ok(bytes) = std::fs::read(&candidate) else { continue };
@@ -2056,7 +2056,10 @@ fn lookup_lean_pkg_config(
                 }
             }
         }
-        return cached_pkg_to_parsed(&entry.pkg, pkg_dir, ws_idx, assigned_name);
+        let mut parsed = cached_pkg_to_parsed(&entry.pkg, pkg_dir, ws_idx, assigned_name)?;
+        // Loaded alone, a package is the root, at another place than it has here, which its targets can read.
+        if ws_idx > 0 { parsed.standalone_safe = shipped && lean_lakefile_standalone_safe(source_str); }
+        return Some(parsed);
     }
     None
 }
@@ -2087,7 +2090,7 @@ fn resolve_config_file(obs: &mut super::plan_cache::ObservedRecorder, pkg_dir: &
     canonicalize_observed(obs, &toml_path).map(ConfigFile::Toml)
 }
 
-/// Whether a dependency `lakefile.lean` avoids workspace/root-sensitive APIs that behave
+/// Whether a shipped dependency `lakefile.lean` avoids workspace/root-sensitive APIs that behave
 /// differently when loaded as a standalone 1-package root workspace.
 fn lean_lakefile_standalone_safe(text: &str) -> bool {
     const WORKSPACE_TOKENS: &[&str] = &[
@@ -2123,11 +2126,7 @@ fn load_pkg_config(
         }
         ConfigFile::Lean(path) => {
             let bytes = read_observed_bytes(obs, &path)?;
-            let mut parsed = lookup_lean_pkg_config(obs, &pkg_config_search_dirs(), toolchain_key, pkg_dir.clone(), &bytes, lake_opts, ws_idx, assigned_name)?;
-            if ws_idx > 0 {
-                let text = std::str::from_utf8(&bytes).unwrap_or("");
-                parsed.standalone_safe = lean_lakefile_standalone_safe(text);
-            }
+            let parsed = lookup_lean_pkg_config(obs, &pkg_config_search_dirs(), toolchain_key, pkg_dir.clone(), &bytes, lake_opts, ws_idx, assigned_name)?;
             (path, parsed)
         }
     };
