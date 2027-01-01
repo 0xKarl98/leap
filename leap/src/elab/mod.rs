@@ -616,7 +616,8 @@ pub struct Elab<C: Core> {
     /// The message logs of the command's snapshot tasks (`Core.logSnapshotTask`), used only when the
     /// Lean meta runtime is unloaded (otherwise native tasks append directly to `messages.snapshot_tasks`).
     task_logs: Vec<TaskLog>,
-    /// The task messages of the command that were rendered when its elaboration ended ([`lean_meta::PendingCommandLint`]).
+    /// The messages of the command that were rendered while it ran ([`Elab::errors_are_final`]), and its task messages that were when its
+    /// elaboration ended ([`lean_meta::PendingCommandLint`]).
     rendered_early: Vec<std::rc::Rc<log::Message>>,
     /// The language server's: the document's `Lean.FileMap` and whether the client shows widgets. Its messages are written
     /// for the info view, once, and their texts made of that, as in stock's server.

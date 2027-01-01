@@ -63,6 +63,11 @@ impl Message {
         format!("{}:{}{end}: {}{name}: {}", self.line, self.column, self.severity.label(), self.text())
     }
 
+    /// Whether it is the same message, logged once: Lean code's are taken over anew when its log is read again.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.lean.as_ref().zip(other.lean.as_ref()).is_some_and(|(a, b)| a.message().same(b.message()))
+    }
+
     /// Whether the user sees the same message, both rendered.
     pub(crate) fn shows_as(&self, other: &Self) -> bool {
         let shown = |m: &Self| (m.severity, m.line, m.column, m.end, m.silent, m.flags);
@@ -620,6 +625,7 @@ impl<C: Core> Elab<C> {
             }
         }
         self.render_message_texts();
+        self.rendered_early.clear();
         if let Err(e) = reported {
             extra_errors.push(format!("snapshot tasks: {e}"));
         }
@@ -696,7 +702,7 @@ impl<C: Core> Elab<C> {
         // The statement and the proof have logs of their own.
         let mut new = MessageLog::default();
         for m in self.messages.iter().filter(|m| m.severity == Severity::Error) {
-            if !so_far.logged.iter().any(|known| Rc::ptr_eq(known, m)) { new.push_shared(m.clone()); }
+            if !so_far.logged.iter().any(|known| known.is(m)) { new.push_shared(m.clone()); }
         }
         if new.len() == 0 { return; }
         so_far.logged.extend(new.iter().cloned());
@@ -705,6 +711,7 @@ impl<C: Core> Elab<C> {
         self.m.leave_realization_heartbeats(hb);
         // What can't be shown now comes with the command's end.
         let Ok([rendered, _]) = rendered else { return };
+        self.rendered_early.extend(rendered.iter().filter(|m| m.lean.is_some()).cloned());
         let so_far = self.errors_so_far.as_mut().expect("who is told");
         so_far.errors.extend(rendered.into_iter().filter(|m| !m.silent));
         let (told, errors) = (so_far.told.clone(), so_far.errors.clone());
