@@ -180,6 +180,12 @@ consumer() {
   [ "$(sed -n 's/^downloaded \([a-z]*\) (.*/\1/p' "$work/$1-get.log" | sort)" = "$(printf '%s\n' $brings | sort)" ] \
     || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get did not download $brings"; }
   [ $# = 2 ] || ls "$HOME/.cache/leap/partial/"*.json > /dev/null 2>&1 || fail "$1: leap cache get left no partial artifact"
+  prepared "$1" "$work/$1-get.log"
+}
+# prepared NAME LOG: a get that printed LOG prepared the dependencies for the first file once, and nothing failed in it.
+prepared() {
+  [ "$(grep -c "^Preparing the dependencies for the first file" "$2")" = 1 ] && ! grep -q "not prepared for the first file" "$2" \
+    || { cat "$2" >&2; fail "$1: leap cache get did not prepare the dependencies"; }
 }
 # partial: how many of the downloaded artifacts are still partial.
 partial() {
@@ -983,6 +989,54 @@ for plan in cold warm; do
   grep -q "^downloaded rthree (2 modules" "$work/three-get.log" && ! grep -q "warning: the leap cache\|other does not build" "$work/three-get.log" || { cat "$work/three-get.log" >&2; fail "three: rthree did not come whole, or with a warning ($plan)"; }
   settle
 done
+# Two packages apart from each other, of which the first brings a kernel image and the second none: what the get prepares while the image comes is
+# the set of both, over which the first build starts. That build makes nothing of it again. The second one depends on more packages than the first, so
+# that it comes after it.
+mkdir -p "$pair/apart" "$pair/both"
+printf 'import Lake\nopen Lake DSL\n\npackage apart\n\n' > "$pair/apart/lakefile.lean"
+for p in low1 low2 low3 low4; do
+  mkdir "$pair/$p"
+  printf 'import Lake\nopen Lake DSL\n\npackage %s\n' $p > "$pair/$p/lakefile.lean"
+  cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/$p/"
+  git -C "$pair/$p" init -q -b main
+  git -C "$pair/$p" add -A
+  git -C "$pair/$p" -c user.name=t -c user.email=t@t commit -qm $p
+  printf 'require %s from git "%s" @ "main"\n' $p "$pair/$p" >> "$pair/apart/lakefile.lean"
+done
+printf '\n@[default_target]\nlean_lib Apart\n' >> "$pair/apart/lakefile.lean"
+printf 'def Apart.one : Nat := 1\n' > "$pair/apart/Apart.lean"
+cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/apart/"
+(export HOME=$work/producer; cd "$pair/apart" && exec -a lake "$leap" update) > "$work/apart-update.log" 2>&1 || { cat "$work/apart-update.log" >&2; fail "both: lake update of apart failed"; }
+rm -rf "$pair/apart/.lake"
+git -C "$pair/apart" init -q -b main
+git -C "$pair/apart" add -A
+git -C "$pair/apart" -c user.name=t -c user.email=t@t commit -qm apart
+cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/both/"
+printf 'import Lake\nopen Lake DSL\n\npackage both\n\nrequire dep from git "%s" @ "main"\nrequire apart from git "%s" @ "main"\n\n@[default_target]\nlean_lib Root\n' "$work/dep" "$pair/apart" > "$pair/both/lakefile.lean"
+printf 'import Dep\nimport Apart\n\ntheorem Root.both : Dep.val + Apart.one = 42 := rfl\n' > "$pair/both/Root.lean"
+export HOME=$work/producer
+cp -r "$pair/both" "$pair/producer-both"
+cd "$pair/producer-both"
+(exec -a lake "$leap" update) > "$work/both-update.log" 2>&1 || { cat "$work/both-update.log" >&2; fail "both: lake update failed"; }
+{ leap build @apart && leap build Root && leap cache pack "$work/served" apart; } > "$work/both-pack.log" 2>&1 || { cat "$work/both-pack.log" >&2; fail "both: building and packing apart failed"; }
+grep "^packed apart (1 modules" "$work/both-pack.log" | grep -qv "kernel image" || { cat "$work/both-pack.log" >&2; fail "both: apart's archive does not hold its module alone"; }
+settle
+export HOME=$pair/home-both
+home "$HOME"
+cp -r "$pair/both" "$pair/consumer-both"
+cd "$pair/consumer-both"
+cp "$pair/producer-both/lake-manifest.json" .
+leap cache get > "$work/both-get.log" 2>&1 || { cat "$work/both-get.log" >&2; fail "both: leap cache get failed"; }
+prepared both "$work/both-get.log"
+for said in "downloaded dep (" "downloaded apart (" "downloaded what a build derived from dep's"; do
+  grep -qF "$said" "$work/both-get.log" || { cat "$work/both-get.log" >&2; fail "both: the get did not say \`$said\`"; }
+done
+of_both=$(grep -l "^Apart " "$HOME"/.cache/leap/sets/*/modules.txt | xargs -r grep -l "^Dep ") || true
+[ -n "$of_both" ] || fail "both: the get left no set of both packages"
+before=$(ready) || fail "both: the get left nothing ready"
+leap build Root > "$work/both-build.log" 2>&1 || { cat "$work/both-build.log" >&2; fail "both: the first build failed"; }
+[ "$(ready)" = "$before" ] || { diff <(echo "$before") <(ready) >&2; fail "both: the first build made ready what the get was to"; }
+settle
 stop
 export HOME=$before_pair
 cd "$work/$consumer-ws"
