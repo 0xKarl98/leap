@@ -4098,7 +4098,8 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let Some(run_child) = session_child("errors_of_a_running_command_are_told", CHILD, MARKER) else { return };
             // The lines of the errors told of before each `look`, of those the file has at its end, and of all that were ever told of.
-            assert_eq!(run_child("run"), "[\"x\",[[5],[9,10],[],[15],[],[],[]],[5,9,10,15],[5,9,10,15]]");
+            // `quietly` drops the error of the statement only: a proof's own (line 32) aren't in the messages it puts back.
+            assert_eq!(run_child("run"), "[\"x\",[[5],[9,10],[],[15],[],[],[]],[5,9,10,15,32],[5,9,10,15]]");
             return;
         }
         let dir = std::env::temp_dir().join(format!("leap-running-errors-{}", std::process::id()));
