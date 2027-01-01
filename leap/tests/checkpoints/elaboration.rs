@@ -464,6 +464,18 @@ fn a_body_and_its_header_can_share_a_universe_name() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/body_universe_names.lean"))]);
 }
 
+/// Each part of a declaration knows the universe names of its own scope, no more and no fewer.
+#[test]
+fn universe_names_end_with_their_scope() {
+    check_project(&[("CompPoly", include_str!("../fixtures/universe_names_scope.lean"))]);
+}
+
+/// `decreasing_by` and `where … finally` run in term elaborations of their own, which know no universe names and number theirs anew.
+#[test]
+fn proofs_after_a_declaration_start_without_universe_names() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/universe_names_fresh.lean"))]);
+}
+
 /// `instantiateMVars` of a metavariable Lean code assigned is the value it assigned, the same object wherever the
 /// metavariable occurs; a term's own subterms and the values the unifier assigned stay the objects Lean holds, in
 /// `instantiateMVars` and in the body `mkLambdaFVars` closes (grind's pointer-keyed tables rely on it).
@@ -613,6 +625,12 @@ fn declining_term_elaborator_restores_pending_work() {
         ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/term_elab_decline_producer.lean")),
         ("CompPoly", include_str!("../fixtures/term_elab_decline_consumer.lean")),
     ]);
+}
+
+/// The expansions of Lean's core macros have the positions Lean gives them, and code that a deriving handler makes expands as code from a file.
+#[test]
+fn core_macros_expand_with_their_positions() {
+    check_project(&[("CompPoly", include_str!("../fixtures/core_macro_positions.lean"))]);
 }
 
 /// The syntax the `have`, `let` and `suffices` tactics elaborate has the positions of the quotations that make it: an
