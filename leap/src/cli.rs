@@ -3688,38 +3688,24 @@ fn run_leap_lean(
             ..file_module(&synth_name, &file_in_ws, is_module, imports) };
         if mode == LeanInvocationMode::LakeSetup {
             let mut ext_plugins = plan.workspace.root_plugins.clone();
-            for _ in 0..=plan.workspace.libraries.len() {
-                let imp_map: rustc_hash::FxHashMap<&str, Vec<String>> = plan
-                    .modules
-                    .iter()
-                    .map(|m| (m.name.as_str(), m.imports.iter().map(|i| i.module.clone()).collect()))
-                    .collect();
-                let known: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
-                let direct: Vec<&str> = synth_mod.imports.iter().map(|i| i.module.as_str()).collect();
-                let mut combined = plan.workspace.root_plugins.clone();
-                for p in plan.workspace.precompiled_import_plugins(
-                    None,
-                    &direct,
-                    &mut |m| imp_map.get(m).cloned().unwrap_or_default(),
-                    &ws.dir,
-                    &known,
-                ) {
-                    if !combined.contains(&p) {
-                        combined.push(p);
-                    }
+            let direct: Vec<&str> = synth_mod.imports.iter().map(|i| i.module.as_str()).collect();
+            for p in plan.workspace.precompiled_import_plugins(None, &direct, &plan.modules, &ws.dir) {
+                if !ext_plugins.contains(&p) {
+                    ext_plugins.push(p);
                 }
-                let missing: Vec<String> = combined
+            }
+            if !ext_plugins.is_empty() {
+                let known: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+                let missing: Vec<String> = ext_plugins
                     .iter()
                     .filter(|p| !known.contains(p.as_str()))
                     .cloned()
                     .collect();
-                ext_plugins = combined;
-                if missing.is_empty() {
-                    break;
-                }
-                match ws.plan_imports(&missing, false, cfg, &mut announced_resolving) {
-                    Ok(extra) => merge_plan_modules(&mut plan, extra),
-                    Err(_) => break,
+                if !missing.is_empty() {
+                    match ws.plan_imports(&missing, false, cfg, &mut announced_resolving) {
+                        Ok(extra) => merge_plan_modules(&mut plan, extra),
+                        Err(missing) => return ws.unknown_import(&missing, &lean_name, &lean_source(&file_in_ws), BUILD_HINT, cfg, json),
+                    }
                 }
             }
             synth_mod.plugins = ext_plugins;
@@ -5579,6 +5565,13 @@ impl Workspace {
             for file in &scanned.files {
                 plan_observed.read.insert(file.clone());
                 plan_observed.real.insert(file.clone());
+            }
+            for dir in &scanned.listed_dirs {
+                plan_observed.listed.insert(dir.clone());
+            }
+            for path in &scanned.checked_paths {
+                plan_observed.stat.insert(path.clone());
+                plan_observed.lstat.insert(path.clone());
             }
             // Prepare target-independent WorkspaceCatalog and post-build `natives-check` cache payloads.
             let mut catalog_obs = meta_observed;
@@ -16303,6 +16296,13 @@ fn try_workspace_plan_with_progress(
             obs.read.insert(file.clone());
             obs.real.insert(file.clone());
         }
+        for dir in &scanned.listed_dirs {
+            obs.listed.insert(dir.clone());
+        }
+        for path in &scanned.checked_paths {
+            obs.stat.insert(path.clone());
+            obs.lstat.insert(path.clone());
+        }
         let source_set: std::collections::HashSet<&Path> = plan
             .modules
             .iter()
@@ -16958,63 +16958,6 @@ pub(crate) fn resolve_lsp_document_with_progress(
             }
         }
     }
-    let plugins: Vec<String> = if !configured {
-        Vec::new()
-    } else if plan.workspace.libraries.is_empty() && plan.workspace.root_plugins.is_empty() {
-        plan.modules.iter().find(|m| m.name == module_name).map(|m| m.plugins.clone()).unwrap_or_default()
-    } else {
-        let explicit: Vec<String> = match &identified_mod {
-            Some(m) => m.explicit_plugins.clone(),
-            None => plan.workspace.root_plugins.clone(),
-        };
-        let mut resolved = explicit.clone();
-        for _ in 0..=plan.workspace.libraries.len() {
-            let imp_map: rustc_hash::FxHashMap<&str, Vec<String>> = plan
-                .modules
-                .iter()
-                .map(|m| (m.name.as_str(), m.imports.iter().map(|i| i.module.clone()).collect()))
-                .collect();
-            let known: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
-            let direct: Vec<&str> = parsed_imports.iter().map(String::as_str).collect();
-            let mut combined = explicit.clone();
-            for p in plan.workspace.precompiled_import_plugins(
-                identified_mod.as_ref(),
-                &direct,
-                &mut |m| imp_map.get(m).cloned().unwrap_or_default(),
-                &ws.dir,
-                &known,
-            ) {
-                if !combined.contains(&p) {
-                    combined.push(p);
-                }
-            }
-            let missing: Vec<String> = combined
-                .iter()
-                .filter(|p| !base_modules.contains(p.as_str()) && !known.contains(p.as_str()))
-                .cloned()
-                .collect();
-            resolved = combined;
-            if missing.is_empty() {
-                break;
-            }
-            match try_workspace_plan_with_progress(&ws, &missing, on_progress) {
-                Ok(extra) => merge_plan_modules(&mut plan, extra),
-                Err(_) => break,
-            }
-        }
-        resolved
-    };
-    for plugin in &plugins {
-        if !base_modules.contains(plugin) && !needed_ws_imports.contains(plugin) { needed_ws_imports.push(plugin.clone()); }
-    }
-    let precompiled: Vec<String> = plan
-        .modules
-        .iter()
-        .filter(|m| configured && m.precompile)
-        .map(|m| m.name.clone())
-        .collect();
-    let plan_by_name: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> =
-        plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
     let has_ws_setup_failure = configured && setup_analysis.as_ref().is_some_and(WorkspaceSetupAnalysis::has_setup_failure);
     if has_ws_setup_failure && needed_ws_imports.is_empty() {
         let analysis = setup_analysis.as_ref().expect("setup analysis");
@@ -17039,8 +16982,8 @@ pub(crate) fn resolve_lsp_document_with_progress(
             module_name: identified_mod.map(|m| m.module).unwrap_or(module_name),
             module_settings,
             natives: Vec::new(),
-            precompiled,
-            plugins,
+            precompiled: Vec::new(),
+            plugins: Vec::new(),
             src_search_path: plan_src_search_path(Some(&plan)),
             olean_search_path: plan_olean_search_path(Some(&plan), Some(&ws.prefix)),
             workspace_roots: None,
@@ -17049,6 +16992,66 @@ pub(crate) fn resolve_lsp_document_with_progress(
             startup_error: Some(err),
         };
     }
+    let plugins: Vec<String> = if !configured {
+        Vec::new()
+    } else if plan.workspace.libraries.is_empty() && plan.workspace.root_plugins.is_empty() {
+        plan.modules.iter().find(|m| m.name == module_name).map(|m| m.plugins.clone()).unwrap_or_default()
+    } else {
+        let mut resolved: Vec<String> = match &identified_mod {
+            Some(m) => m.explicit_plugins.clone(),
+            None => plan.workspace.root_plugins.clone(),
+        };
+        let direct: Vec<&str> = parsed_imports
+            .iter()
+            .filter(|imp| {
+                !has_ws_setup_failure
+                    || base_modules.contains(*imp)
+                    || needed_ws_imports.contains(*imp)
+            })
+            .map(String::as_str)
+            .collect();
+        for p in plan.workspace.precompiled_import_plugins(
+            identified_mod.as_ref(),
+            &direct,
+            &plan.modules,
+            &ws.dir,
+        ) {
+            if !resolved.contains(&p) {
+                resolved.push(p);
+            }
+        }
+        if !resolved.is_empty() {
+            let known: rustc_hash::FxHashSet<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+            let missing: Vec<String> = resolved
+                .iter()
+                .filter(|p| !base_modules.contains(p.as_str()) && !known.contains(p.as_str()))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                match try_workspace_plan_with_progress(&ws, &missing, on_progress) {
+                    Ok(extra) => merge_plan_modules(&mut plan, extra),
+                    Err((err, _)) => {
+                        return err_setup(
+                            identified_mod.map(|m| m.module).unwrap_or(module_name),
+                            err,
+                        );
+                    }
+                }
+            }
+        }
+        resolved
+    };
+    for plugin in &plugins {
+        if !base_modules.contains(plugin) && !needed_ws_imports.contains(plugin) { needed_ws_imports.push(plugin.clone()); }
+    }
+    let precompiled: Vec<String> = plan
+        .modules
+        .iter()
+        .filter(|m| configured && m.precompile)
+        .map(|m| m.name.clone())
+        .collect();
+    let plan_by_name: rustc_hash::FxHashMap<&str, &crate::build::plan::Module> =
+        plan.modules.iter().map(|m| (m.name.as_str(), m)).collect();
 
     // Compute transitive workspace import closure as canonical `file://` URIs for stale-dependency tracking.
     let mut import_closure = Vec::new();

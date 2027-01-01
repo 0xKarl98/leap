@@ -3182,6 +3182,9 @@ pub fn resolve_workspace(
     }
 
     let root = &pkgs[0];
+    if root.lean.has_loaded_libs {
+        return NativeTomlResult::Fallback;
+    }
     let mut root_lean_opts = LeanOptionsMap::default();
     root_lean_opts.extend_from(&root.lean.lean_options);
     let Some(root_lean_options) = root_lean_opts.to_raw_json(frontend_options) else {
