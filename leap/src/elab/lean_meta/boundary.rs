@@ -22,13 +22,14 @@ use lean_rt::views::{self as lean, ExprView};
 
 type H<C> = MetaHost<C>;
 
-/// Reducibility queries of one Lean environment at a fixed extension-state stamp.
+/// Reducibility queries of one Lean environment at a fixed extension-state stamp, and what follows from them.
 #[derive(Default)]
 pub(super) struct Reducibility {
     env: Option<Obj>,
     stamp: Option<super::env::BuiltStateStamp>,
     values: lean_rt::name::NameMap<u64>,
     projections: lean_rt::name::NameMap<Obj<Opt<Any>>>,
+    pub(super) pattern_arg_kinds: super::grind::PatternArgKinds,
 }
 
 impl Reducibility {
@@ -37,10 +38,12 @@ impl Reducibility {
         self.stamp = None;
         self.values.clear();
         self.projections.clear();
+        self.pattern_arg_kinds.clear();
     }
 }
 
-fn reducibility_at<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) {
+/// `rt.host.reducibility` for `env`: emptied when it was another environment's, or the extension state has changed.
+pub(super) fn reducibility_at<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) {
     let valid = rt.host.reducibility.env.as_ref().is_some_and(|e| e.borrow().same(env))
         && super::env::same_built_state_opt(rt, env, rt.host.reducibility.stamp.as_ref());
     if !valid {
