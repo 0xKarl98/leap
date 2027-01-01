@@ -8175,10 +8175,11 @@ fn task_context_idle<C: Core>(ctx: &TaskContext<C>) -> bool {
         && ctx.elaboration.sync.has_no_live_mctxs_readonly()
 }
 
-/// Whether every other cooperative fiber (including fiber 0) has no active native elaboration call
-/// or live `MetavarContext`. Fails closed on unexpected host-state types.
+/// Whether every other cooperative fiber (including fiber 0) and every unstarted scheduled task has no
+/// active native elaboration call, fresh mark, or live `MetavarContext`. Fails closed on unexpected
+/// host-state types.
 pub(super) fn other_fibers_idle<C: Core>(rt: &Rt<MetaHost<C>>) -> bool {
-    rt.tasks.all_other_fibers(|host| match host.as_deref() {
+    rt.tasks.all_other_task_states(|host| match host.as_deref() {
         None => true,
         Some(b) => {
             if let Some(fc) = b.downcast_ref::<FiberContext<C>>() {
@@ -8209,7 +8210,6 @@ pub(super) fn host_idle_for_reset<C: Core>(rt: &mut Rt<MetaHost<C>>) -> bool {
         || !rt.host.elab_ref().info.trees.is_empty()
         || !rt.host.elab_ref().info.frames.is_empty()
         || rt.host.elab_ref().tactic_lctx.is_some()
-        || rt.tasks.has_pending()
         || !other_fibers_idle(rt)
     {
         return false;

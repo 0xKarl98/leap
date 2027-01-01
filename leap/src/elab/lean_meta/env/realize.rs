@@ -1508,6 +1508,7 @@ fn maybe_rewind_scratch_terms<C: Core>(rt: &mut Rt<H<C>>, top_level: bool) {
     if top_level
         && rt.host.exts.realizations.active == 0
         && rt.host.elab_ref().m.st_ref().ex.local_len() >= (1 << 15)
+        && !rt.tasks.has_pending()
         && super::super::host_idle_for_reset(rt)
         && rt.elab().m.has_no_live_variables()
         && {

@@ -220,11 +220,11 @@ impl Tasks {
         }
         if !active { notify_shared_completion(); }
     }
-    /// Whether every other suspended fiber's host task context satisfies `f`.
-    pub fn all_other_fibers(&self, mut f: impl FnMut(&Option<Box<dyn std::any::Any>>) -> bool) -> bool {
+    /// Whether every other suspended fiber and every unstarted scheduled task's host context satisfies `f`.
+    pub fn all_other_task_states(&self, mut f: impl FnMut(&Option<Box<dyn std::any::Any>>) -> bool) -> bool {
         self.sched.fibers.iter().enumerate().all(|(i, fb)| {
             i == self.sched.current || fb.as_ref().is_none_or(|fb| f(&fb.ctx.host.0))
-        })
+        }) && self.contexts.values().all(|hs| f(&hs.0))
     }
     /// Whether the scheduler still has queued, dependent, waiting, or suspended cooperative tasks.
     pub fn has_pending(&self) -> bool {
