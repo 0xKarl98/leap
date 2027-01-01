@@ -3271,6 +3271,10 @@ struct PendingBatch {
     preliminary: Vec<Refusal>,
 }
 
+/// The bytes of a batch of declarations from which on the kernel needs much longer for it than this process does to give
+/// back its unused memory.
+const LARGE_BATCH: usize = 4 << 20;
+
 impl Worker {
     fn retract(&mut self, env: &Env, names: &[Name]) -> Vec<Installation> {
         // A failed batch is the module's failure; its layer is not installed.
@@ -3507,6 +3511,9 @@ impl Worker {
         if let Some(staged) = staged {
             Budget::apply_staged(&mut budgets, &written, staged);
         }
+        // The kernel works on a large batch for a while. What Lean code freed while it made the proofs would stay with this
+        // process until the next declaration ends.
+        if packet.len() >= LARGE_BATCH { lean_rt::obj::reclaim_unused_small_objects_now(); }
         self.request(&Request::Check(packet, budgets));
         self.submitted += 1;
         let end = batch.iter().all(|(_, key, _)| matches!(key, Some(Confirmed::At(_) | Confirmed::Held(_))))
