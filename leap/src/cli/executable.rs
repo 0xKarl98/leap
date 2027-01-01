@@ -888,6 +888,40 @@ fn compute_base_core_masks(
     (core_mask, rt_core_mask)
 }
 
+fn propagate_core_masks_over<'a>(
+    modules: impl IntoIterator<Item = (&'a str, bool, &'a [crate::build::plan::Import])>,
+    core_mask: &mut FxHashMap<String, u8>,
+    rt_core_mask: &mut FxHashMap<String, u8>,
+) {
+    for (name, is_module, imports) in modules {
+        let mut mask = 0u8;
+        let mut rt_mask = 0u8;
+        for imp in imports {
+            let imp_all = core_mask
+                .get(&imp.module)
+                .copied()
+                .unwrap_or_else(|| base_namespace_bit(&imp.module));
+            mask |= imp_all;
+            if !is_module {
+                // Legacy modules initialize all imports in `InitPhase::All` (including `meta import`s
+                // of any `module`-system files they import).
+                rt_mask |= imp_all;
+            } else if !imp.is_meta {
+                rt_mask |= rt_core_mask
+                    .get(&imp.module)
+                    .copied()
+                    .unwrap_or_else(|| base_namespace_bit(&imp.module));
+            }
+        }
+        if mask != 0 {
+            core_mask.insert(name.to_owned(), mask);
+        }
+        if rt_mask != 0 {
+            rt_core_mask.insert(name.to_owned(), rt_mask);
+        }
+    }
+}
+
 /// Pre-build `exe-base-mask.json` into `out` during `bundle-programs` so cold builds over a
 /// fresh user cache do not deserialize `ws.base`'s `set-index.bin`.
 pub(crate) fn bundle_base_core_mask(ws_base: &Path, base_key: &Hash, out: &Path) -> Result<(), String> {
@@ -1096,25 +1130,13 @@ impl Programs {
                 base_set = Some(loaded);
                 (core_mask, rt_core_mask)
             };
-        for m in &plan.modules {
-            let mut mask = 0u8;
-            let mut rt_mask = 0u8;
-            for imp in &m.imports {
-                mask |= core_mask.get(&imp.module).copied().unwrap_or_else(|| base_namespace_bit(&imp.module));
-                if !imp.is_meta {
-                    rt_mask |= rt_core_mask
-                        .get(&imp.module)
-                        .copied()
-                        .unwrap_or_else(|| base_namespace_bit(&imp.module));
-                }
-            }
-            if mask != 0 {
-                core_mask.insert(m.name.clone(), mask);
-            }
-            if rt_mask != 0 {
-                rt_core_mask.insert(m.name.clone(), rt_mask);
-            }
-        }
+        propagate_core_masks_over(
+            plan.modules
+                .iter()
+                .map(|m| (m.name.as_str(), m.module, m.imports.as_slice())),
+            &mut core_mask,
+            &mut rt_core_mask,
+        );
         let obtained = match kit::obtain(&base, cfg.no_cache || check) {
             Ok(obtained) => obtained,
             Err(reason) => {
@@ -3514,6 +3536,36 @@ mod tests {
         let with_lake = core_static_linker_flags(CORE_LAKE, true);
         assert!(with_lake.iter().any(|s| s == "-lLake"));
         assert_eq!(with_lake, core_static_linker_flags(0, false));
+    }
+
+    #[test]
+    fn propagate_plan_core_masks_skips_meta_imports_for_module_roots_only() {
+        let mk_imp = |module: &str, is_meta: bool| crate::build::plan::Import {
+            module: module.to_owned(),
+            is_meta,
+            is_exported: true,
+            import_all: false,
+        };
+        let mods = vec![
+            ("ModWithMetaLean", true, vec![mk_imp("Init", false), mk_imp("Lean.Meta", true)]),
+            ("ModRoot", true, vec![mk_imp("ModWithMetaLean", false)]),
+            ("LegacyBridge", false, vec![mk_imp("ModWithMetaLean", false)]),
+            ("ModOverLegacy", true, vec![mk_imp("LegacyBridge", false)]),
+            ("LegacyRoot", false, vec![mk_imp("ModWithMetaLean", false)]),
+        ];
+        let mut core_mask = FxHashMap::default();
+        let mut rt_core_mask = FxHashMap::default();
+        propagate_core_masks_over(
+            mods.iter().map(|(n, is_mod, imps)| (*n, *is_mod, imps.as_slice())),
+            &mut core_mask,
+            &mut rt_core_mask,
+        );
+        // Pure `module` chain skips `meta import Lean.Meta`.
+        assert_eq!(rt_core_mask.get("ModRoot").copied().unwrap_or(0), 0);
+        assert_eq!(core_mask.get("ModRoot").copied().unwrap_or(0), CORE_STD | CORE_LEAN);
+        // Legacy root or `module` root importing a legacy bridge enters `InitPhase::All`, requiring `CORE_LEAN`.
+        assert_eq!(core_mask.get("LegacyRoot").copied().unwrap_or(0), CORE_STD | CORE_LEAN);
+        assert_eq!(rt_core_mask.get("ModOverLegacy").copied().unwrap_or(0), CORE_STD | CORE_LEAN);
     }
 
     #[test]
