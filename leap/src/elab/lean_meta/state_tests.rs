@@ -1422,7 +1422,8 @@ fn isolated_indices_leave_the_callers_numbering() {
     let mut isolated = caller.isolated(3, &crate::meta::Undone::default());
     assert_eq!(isolated.get(2), Some(2));
     assert_eq!(isolated.reserve(5, isolated.next, |id| id == 3), 4);
-    assert_eq!((isolated.get(3), isolated.get(4)), (Some(2), Some(3)));
+    // The undone one has the number that the live one after it gets again.
+    assert_eq!((isolated.get(3), isolated.get(4)), (Some(3), Some(3)));
     isolated.set(1, 7);
     assert_eq!(isolated.get(1), Some(7));
     // The caller has none of the isolated context's indices.
