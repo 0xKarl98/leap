@@ -11796,8 +11796,10 @@ finally:
         "lean_root_plugins",
         &[
             ("lean-toolchain", toolchain),
-            ("lakefile.lean", "import Lake\nopen Lake DSL\npackage leanrootplug where\n  plugins := #[`@/RootPlug:shared]\nlean_lib RootPlug\n"),
-            ("RootPlug.lean", "import Lean\nopen Lean in\ninitialize registerBuiltinAttribute { name := `lean_root_plug_attr, descr := \"lean root plug\", add := fun _ _ _ => pure () }\n"),
+            ("plug/lean-toolchain", toolchain),
+            ("lakefile.lean", "import Lake\nopen Lake DSL\npackage leanrootplug where\n  plugins := #[`@plug/RootPlug:shared]\nrequire plug from \"plug\"\n"),
+            ("plug/lakefile.lean", "import Lake\nopen Lake DSL\npackage plug\nlean_lib RootPlug\n"),
+            ("plug/RootPlug.lean", "import Lean\nopen Lean in\ninitialize registerBuiltinAttribute { name := `lean_root_plug_attr, descr := \"lean root plug\", add := fun _ _ _ => pure () }\n"),
             ("External.lean", "@[lean_root_plug_attr] def extLeanPlug : Nat := 1\n"),
         ],
     );
