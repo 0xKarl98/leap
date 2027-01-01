@@ -461,7 +461,6 @@ struct BaseCache {
     build_id: String,
     base_key: Hash,
     core_mask: Vec<(String, u8)>,
-    rt_core_mask: Vec<(String, u8)>,
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -858,80 +857,27 @@ pub(crate) enum DirectLinkErr {
     Fatal(String),
 }
 
-fn compute_base_core_masks(
-    loaded: &crate::build::deps::DependencySet,
-) -> (FxHashMap<String, u8>, FxHashMap<String, u8>) {
+/// Pre-build `exe-base-mask.json` into `out` during `bundle-programs` so cold builds over a
+/// fresh user cache do not deserialize `ws.base`'s `set-index.bin`.
+pub(crate) fn bundle_base_core_mask(ws_base: &Path, base_key: &Hash, out: &Path) -> Result<(), String> {
+    let loaded = super::load_set(ws_base);
     let mut core_mask: FxHashMap<String, u8> = FxHashMap::default();
-    let mut rt_core_mask: FxHashMap<String, u8> = FxHashMap::default();
     for m in &loaded.modules {
         let mut mask = base_namespace_bit(&m.header.module);
-        let mut rt_mask = mask;
         for imp in &m.header.direct {
             mask |= core_mask
                 .get(&imp.module)
                 .copied()
                 .unwrap_or_else(|| base_namespace_bit(&imp.module));
-            if !imp.meta {
-                rt_mask |= rt_core_mask
-                    .get(&imp.module)
-                    .copied()
-                    .unwrap_or_else(|| base_namespace_bit(&imp.module));
-            }
         }
         if mask != 0 {
             core_mask.insert(m.header.module.clone(), mask);
         }
-        if rt_mask != 0 {
-            rt_core_mask.insert(m.header.module.clone(), rt_mask);
-        }
     }
-    (core_mask, rt_core_mask)
-}
-
-fn propagate_core_masks_over<'a>(
-    modules: impl IntoIterator<Item = (&'a str, bool, &'a [crate::build::plan::Import])>,
-    core_mask: &mut FxHashMap<String, u8>,
-    rt_core_mask: &mut FxHashMap<String, u8>,
-) {
-    for (name, is_module, imports) in modules {
-        let mut mask = 0u8;
-        let mut rt_mask = 0u8;
-        for imp in imports {
-            let imp_all = core_mask
-                .get(&imp.module)
-                .copied()
-                .unwrap_or_else(|| base_namespace_bit(&imp.module));
-            mask |= imp_all;
-            if !is_module {
-                // Legacy modules initialize all imports in `InitPhase::All` (including `meta import`s
-                // of any `module`-system files they import).
-                rt_mask |= imp_all;
-            } else if !imp.is_meta {
-                rt_mask |= rt_core_mask
-                    .get(&imp.module)
-                    .copied()
-                    .unwrap_or_else(|| base_namespace_bit(&imp.module));
-            }
-        }
-        if mask != 0 {
-            core_mask.insert(name.to_owned(), mask);
-        }
-        if rt_mask != 0 {
-            rt_core_mask.insert(name.to_owned(), rt_mask);
-        }
-    }
-}
-
-/// Pre-build `exe-base-mask.json` into `out` during `bundle-programs` so cold builds over a
-/// fresh user cache do not deserialize `ws.base`'s `set-index.bin`.
-pub(crate) fn bundle_base_core_mask(ws_base: &Path, base_key: &Hash, out: &Path) -> Result<(), String> {
-    let loaded = super::load_set(ws_base);
-    let (core_mask, rt_core_mask) = compute_base_core_masks(&loaded);
     let bytes = serde_json::to_vec(&BaseCache {
         build_id: env!("LEAP_BUILD_ID").to_owned(),
         base_key: *base_key,
         core_mask: core_mask.into_iter().collect(),
-        rt_core_mask: rt_core_mask.into_iter().collect(),
     })
     .map_err(|e| format!("serializing exe-base-mask.json: {e}"))?;
     let path = out.join("exe-base-mask.json");
@@ -1101,42 +1047,50 @@ impl Programs {
             hex(&base)
         ));
         let mut base_set = None;
-        let read_mask_cache = |path: &Path| -> Option<(FxHashMap<String, u8>, FxHashMap<String, u8>)> {
+        let read_mask_cache = |path: &Path| -> Option<FxHashMap<String, u8>> {
             let bytes = std::fs::read(path).ok()?;
             let cached: BaseCache = serde_json::from_slice(&bytes).ok()?;
-            (cached.build_id == env!("LEAP_BUILD_ID") && cached.base_key == base).then(|| {
-                (
-                    cached.core_mask.into_iter().collect(),
-                    cached.rt_core_mask.into_iter().collect(),
-                )
-            })
+            (cached.build_id == env!("LEAP_BUILD_ID") && cached.base_key == base)
+                .then(|| cached.core_mask.into_iter().collect())
         };
-        let (mut core_mask, mut rt_core_mask) =
-            if let Some(masks) = bundled_mask_path.as_deref().and_then(read_mask_cache) {
-                masks
-            } else if let Some(masks) = read_mask_cache(&base_cache_path) {
-                masks
-            } else {
-                let loaded = super::load_set(&ws.base);
-                let (core_mask, rt_core_mask) = compute_base_core_masks(&loaded);
-                if let Ok(bytes) = serde_json::to_vec(&BaseCache {
-                    build_id: env!("LEAP_BUILD_ID").to_owned(),
-                    base_key: base,
-                    core_mask: core_mask.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-                    rt_core_mask: rt_core_mask.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-                }) {
-                    let _ = super::write_atomic(&base_cache_path, &bytes);
+        let mut core_mask = if let Some(mask) = bundled_mask_path.as_deref().and_then(read_mask_cache) {
+            mask
+        } else if let Some(mask) = read_mask_cache(&base_cache_path) {
+            mask
+        } else {
+            let loaded = super::load_set(&ws.base);
+            let mut core_mask: FxHashMap<String, u8> = FxHashMap::default();
+            for m in &loaded.modules {
+                let mut mask = base_namespace_bit(&m.header.module);
+                for imp in &m.header.direct {
+                    mask |= core_mask
+                        .get(&imp.module)
+                        .copied()
+                        .unwrap_or_else(|| base_namespace_bit(&imp.module));
                 }
-                base_set = Some(loaded);
-                (core_mask, rt_core_mask)
-            };
-        propagate_core_masks_over(
-            plan.modules
-                .iter()
-                .map(|m| (m.name.as_str(), m.module, m.imports.as_slice())),
-            &mut core_mask,
-            &mut rt_core_mask,
-        );
+                if mask != 0 {
+                    core_mask.insert(m.header.module.clone(), mask);
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec(&BaseCache {
+                build_id: env!("LEAP_BUILD_ID").to_owned(),
+                base_key: base,
+                core_mask: core_mask.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+            }) {
+                let _ = super::write_atomic(&base_cache_path, &bytes);
+            }
+            base_set = Some(loaded);
+            core_mask
+        };
+        for m in &plan.modules {
+            let mut mask = 0u8;
+            for imp in &m.imports {
+                mask |= core_mask.get(&imp.module).copied().unwrap_or_else(|| base_namespace_bit(&imp.module));
+            }
+            if mask != 0 {
+                core_mask.insert(m.name.clone(), mask);
+            }
+        }
         let obtained = match kit::obtain(&base, cfg.no_cache || check) {
             Ok(obtained) => obtained,
             Err(reason) => {
@@ -1204,8 +1158,7 @@ impl Programs {
                     ordered.push(m.name.clone());
                 }
             }
-            let mask_table = if runtime_only { &rt_core_mask } else { &core_mask };
-            this.core_masks.insert(root.clone(), mask_table.get(&root).copied().unwrap_or(0));
+            this.core_masks.insert(root.clone(), core_mask.get(&root).copied().unwrap_or(0));
             this.checked.insert(root.clone(), checked_mods);
             this.closures.insert(root, ordered);
         }
@@ -3536,36 +3489,6 @@ mod tests {
         let with_lake = core_static_linker_flags(CORE_LAKE, true);
         assert!(with_lake.iter().any(|s| s == "-lLake"));
         assert_eq!(with_lake, core_static_linker_flags(0, false));
-    }
-
-    #[test]
-    fn propagate_plan_core_masks_skips_meta_imports_for_module_roots_only() {
-        let mk_imp = |module: &str, is_meta: bool| crate::build::plan::Import {
-            module: module.to_owned(),
-            is_meta,
-            is_exported: true,
-            import_all: false,
-        };
-        let mods = vec![
-            ("ModWithMetaLean", true, vec![mk_imp("Init", false), mk_imp("Lean.Meta", true)]),
-            ("ModRoot", true, vec![mk_imp("ModWithMetaLean", false)]),
-            ("LegacyBridge", false, vec![mk_imp("ModWithMetaLean", false)]),
-            ("ModOverLegacy", true, vec![mk_imp("LegacyBridge", false)]),
-            ("LegacyRoot", false, vec![mk_imp("ModWithMetaLean", false)]),
-        ];
-        let mut core_mask = FxHashMap::default();
-        let mut rt_core_mask = FxHashMap::default();
-        propagate_core_masks_over(
-            mods.iter().map(|(n, is_mod, imps)| (*n, *is_mod, imps.as_slice())),
-            &mut core_mask,
-            &mut rt_core_mask,
-        );
-        // Pure `module` chain skips `meta import Lean.Meta`.
-        assert_eq!(rt_core_mask.get("ModRoot").copied().unwrap_or(0), 0);
-        assert_eq!(core_mask.get("ModRoot").copied().unwrap_or(0), CORE_STD | CORE_LEAN);
-        // Legacy root or `module` root importing a legacy bridge enters `InitPhase::All`, requiring `CORE_LEAN`.
-        assert_eq!(core_mask.get("LegacyRoot").copied().unwrap_or(0), CORE_STD | CORE_LEAN);
-        assert_eq!(rt_core_mask.get("ModOverLegacy").copied().unwrap_or(0), CORE_STD | CORE_LEAN);
     }
 
     #[test]
