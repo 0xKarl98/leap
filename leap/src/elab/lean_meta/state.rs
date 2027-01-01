@@ -480,9 +480,9 @@ struct DeclarationIndices {
     reserved: usize,
     /// One past the largest index seen or reserved in the running task.
     next: usize,
-    /// The numbering the last context isolated in this one gave its unreserved declarations.
     /// The declarations undone at the end of those numbered (`Counter::undone`).
     undone: usize,
+    /// The numbering the last context isolated in this one gave its unreserved declarations.
     memo: IsolatedMemo,
 }
 
@@ -523,9 +523,9 @@ impl Clone for IsolatedMemo {
 /// Lean's counter of declarations as it numbers them in creation order: the next live one's index, and how many
 /// declarations undone since the last live one come before it.
 #[derive(Clone, Copy, Default)]
-struct Counter {
-    live: usize,
-    undone: usize,
+pub(super) struct Counter {
+    pub(super) live: usize,
+    pub(super) undone: usize,
 }
 
 impl Counter {
@@ -673,6 +673,13 @@ impl DeclarationIndices {
         self.next = self.next.max(counter.live);
         self.undone = counter.undone;
         counter.live
+    }
+
+    /// Number on from `counter`; the counter so far.
+    fn replace_counter(&mut self, counter: Counter) -> Counter {
+        let previous = Counter { live: self.next, undone: self.undone };
+        (self.next, self.undone) = (counter.live, counter.undone);
+        previous
     }
 
     fn set(&mut self, id: u32, index: usize) {
@@ -2199,11 +2206,10 @@ fn projection_counters<C: Core>(rt: &mut Rt<MetaHost<C>>) -> (usize, usize) {
 }
 
 /// Finish numbering the retained declarations, then switch the counters without changing their indices.
-pub(super) fn replace_projection_counters<C: Core>(rt: &mut Rt<MetaHost<C>>, counters: (usize, usize)) -> (usize, usize) {
-    let previous = projection_counters(rt);
-    rt.host.sync.expr_indices.next = counters.0;
-    rt.host.sync.level_indices.next = counters.1;
-    previous
+pub(super) fn replace_projection_counters<C: Core>(rt: &mut Rt<MetaHost<C>>, counters: (Counter, Counter)) -> (Counter, Counter) {
+    projection_counters(rt);
+    let sync = &mut rt.host.sync;
+    (sync.expr_indices.replace_counter(counters.0), sync.level_indices.replace_counter(counters.1))
 }
 
 /// An empty projection at the native depth, with the next indices available to Lean.
@@ -4557,6 +4563,18 @@ mod isolated_memo_tests {
         assert_eq!(caller.reserve(5, 2, |i| m.undone_mvar(i)), 3);
         assert_eq!((0..5).map(|i| caller.get(i).unwrap()).collect::<Vec<_>>(), [0, 1, 2, 3, 2]);
         agree(&mut caller, &m);
+        // A command's own counter starts without the undone ones before it, and the one before goes on after it.
+        let start = m.save();
+        new_mvars(&mut m, 1);
+        m.restore(start);
+        caller.reserve(6, 3, |i| m.undone_mvar(i));
+        let before = caller.replace_counter(Counter::default());
+        new_mvars(&mut m, 1);
+        caller.reserve(7, 0, |_| true);
+        caller.replace_counter(before);
+        new_mvars(&mut m, 1);
+        caller.reserve(8, 3, |_| true);
+        assert_eq!((5..8).map(|i| caller.get(i).unwrap()).collect::<Vec<_>>(), [3, 0, 4]);
     }
 
     /// The memo numbers as an isolated context does from scratch across restores that undo below, at and above its
