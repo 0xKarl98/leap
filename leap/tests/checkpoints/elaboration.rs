@@ -636,7 +636,7 @@ fn core_macros_expand_with_their_positions() {
 /// Long chains and deep nests of notations and tactics that Lean's macros expand cost what they are long.
 #[test]
 fn macros_cost_what_they_are_long() {
-    check_project(&[("CompPoly", include_str!("../fixtures/macros_cost_what_they_are_long.lean"))]);
+    check_project(&[("AeneasMeta", include_str!("../fixtures/macros_cost_what_they_are_long.lean"))]);
 }
 
 /// The syntax the `have`, `let` and `suffices` tactics elaborate has the positions of the quotations that make it: an
