@@ -329,11 +329,12 @@ pub(crate) struct MessageLog {
     pub(super) pending_kernel_markers: Vec<(super::lean_meta::MatchedMarkersRef, Vec<(u64, String)>)>,
 }
 
-/// Who is told of a command's errors while it runs on, and how many its log had then.
+/// Who is told of a command's errors while it runs on, and those it was told of: as the command logged them, and rendered.
 #[derive(Clone)]
 pub(super) struct ErrorsSoFar {
     told: Rc<std::cell::RefCell<dyn FnMut(Vec<Rc<Message>>)>>,
-    count: usize,
+    logged: Vec<Rc<Message>>,
+    errors: Vec<Rc<Message>>,
 }
 
 #[derive(Default, Clone)]
@@ -593,7 +594,7 @@ impl<C: Core> Elab<C> {
 
     /// Join the command's snapshot tasks and observe the completed command before rendering its log.
     pub(in crate::elab) fn finish_command_log<T>(&mut self, completed: impl FnOnce(&mut C) -> T) -> (MessageLog, Vec<String>, T) {
-        if let Some(so_far) = &mut self.errors_so_far { so_far.count = 0; }
+        if let Some(so_far) = &mut self.errors_so_far { (so_far.logged, so_far.errors) = Default::default(); }
         let refused = self.log_refused_exponents();
         let output = self.finish_output(None);
         // Language.Lean reports the command log, then its finished info tree,
@@ -684,23 +685,29 @@ impl<C: Core> Elab<C> {
 
     /// Tell `told` from now on of the errors of a command that isn't finished.
     pub(crate) fn tell_errors_so_far(&mut self, told: impl FnMut(Vec<Rc<Message>>) + 'static) {
-        self.errors_so_far = Some(ErrorsSoFar { told: Rc::new(std::cell::RefCell::new(told)), count: 0 });
+        self.errors_so_far = Some(ErrorsSoFar { told: Rc::new(std::cell::RefCell::new(told)), logged: Vec::new(), errors: Vec::new() });
     }
 
     /// The running command has come to a point after which nothing takes its messages back: the end of a declaration's statement, or of a
     /// step of its proof that no tactic around it can undo (`tac_incremental`). Lean's language server shows them from there on.
     pub(super) fn errors_are_final(&mut self) {
-        let count = self.messages.own_errors();
+        if self.messages.own_errors() == 0 { return; }
         let Some(so_far) = &mut self.errors_so_far else { return };
-        if std::mem::replace(&mut so_far.count, count) == count || count == 0 { return; }
-        let told = so_far.told.clone();
+        // The statement and the proof have logs of their own.
+        let mut new = MessageLog::default();
+        for m in self.messages.iter().filter(|m| m.severity == Severity::Error) {
+            if !so_far.logged.iter().any(|known| Rc::ptr_eq(known, m)) { new.push_shared(m.clone()); }
+        }
+        if new.len() == 0 { return; }
+        so_far.logged.extend(new.iter().cloned());
         let hb = self.m.enter_realization_heartbeats();
-        let messages = self.messages.clone();
-        let messages = self.without_modifying_quot(|me| me.messages_so_far(&messages, &[]));
+        let rendered = self.without_modifying_quot(|me| me.messages_so_far(&new, &[]));
         self.m.leave_realization_heartbeats(hb);
         // What can't be shown now comes with the command's end.
-        let Ok([own, _]) = messages else { return };
-        let errors = own.into_iter().filter(|m| m.severity == Severity::Error && !m.silent).collect();
+        let Ok([rendered, _]) = rendered else { return };
+        let so_far = self.errors_so_far.as_mut().expect("who is told");
+        so_far.errors.extend(rendered.into_iter().filter(|m| !m.silent));
+        let (told, errors) = (so_far.told.clone(), so_far.errors.clone());
         told.borrow_mut()(errors);
     }
 
