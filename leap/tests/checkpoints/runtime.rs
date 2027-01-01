@@ -3459,3 +3459,82 @@ fn capi_dynlib_matches_stock_lean() {
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+/// On a warm single-file `leap lean` check over `Init`, deferred `Section::Entries` mapping keeps
+/// 0 toolchain `.olean` sections mapped during `load_images` and leaves >90% of toolchain modules
+/// unmapped through elaboration.
+#[test]
+fn single_file_defers_unused_olean_mappings() {
+    use std::fs;
+    let fixture = Project::temporary("lazy_olean_single_file");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let file = root.join("Tiny.lean");
+
+    // Warm run populates startup caches (`olean-entries.bin`, `region-headers.bin`, etc.).
+    fs::write(&file, "theorem tiny_warm (n : Nat) : n + 0 = n := by simp\n").unwrap();
+    let warm = run_fixture_command(
+        Command::new(&leap)
+            .args(["lean", "Tiny.lean"])
+            .current_dir(root)
+            .env("HOME", &leap_home)
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_TOOLCHAIN", toolchain_set())
+            .env("LEAP_NATIVE", "off")
+            .env("LEAP_REGION_PACK", "0")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .env_remove("LEAP_BUILD_CACHE")
+            .env_remove("LEAP_RUN_CACHE_DIR"),
+    );
+    assert!(
+        warm.status.success(),
+        "warm lean failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr),
+    );
+
+    // Second run with edited source must elaborate with 0 `.olean` sections mapped at `load_images`
+    // and <10% mapped after elaboration.
+    fs::write(&file, "theorem tiny_check (n : Nat) : n + 0 = n := by simp\n").unwrap();
+    let check = run_fixture_command(
+        Command::new(&leap)
+            .args(["lean", "Tiny.lean"])
+            .current_dir(root)
+            .env("HOME", &leap_home)
+            .env("ELAN_HOME", &elan)
+            .env("LEAP_TOOLCHAIN", toolchain_set())
+            .env("LEAP_NATIVE", "off")
+            .env("LEAP_REGION_PACK", "0")
+            .env("LEAP_LOG_STARTUP", "1")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAP_LEAN_PATH")
+            .env_remove("LEAP_BUILD_CACHE")
+            .env_remove("LEAP_RUN_CACHE_DIR"),
+    );
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        check.status.success(),
+        "check lean failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&check.stdout),
+    );
+    assert!(
+        stderr.contains("0 olean mapped)"),
+        "expected 0 olean mapped during load_images, got stderr:\n{stderr}",
+    );
+    let counts = stderr
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("meta.olean_mapped: ")?;
+            let pair = rest.strip_suffix(" modules")?;
+            let (m, n) = pair.split_once('/')?;
+            Some((m.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+        })
+        .unwrap_or_else(|| panic!("missing meta.olean_mapped line in stderr:\n{stderr}"));
+    assert!(
+        counts.1 >= 1000 && counts.0 * 10 < counts.1,
+        "expected >90% of toolchain Section::Entries to stay unmapped, got {}/{}:\n{stderr}",
+        counts.0,
+        counts.1,
+    );
+}

@@ -5326,6 +5326,9 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
     let end = e.end_file();
     stages.elaborated(i0, meta0, workers0);
     startup_phase("module commands", &mut mod_phase);
+    if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
+        crate::elab::lean_meta::Meta::log_mapped_oleans(e);
+    }
     if let Err(x) = end {
         return first_error.unwrap_or(Status::Failed { stage: "elaborate", command: None, line: None, kind: None, reason: message(e, x) });
     }

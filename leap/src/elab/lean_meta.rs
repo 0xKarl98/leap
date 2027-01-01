@@ -3340,6 +3340,14 @@ impl<C: Core> Meta<C> {
         Some(Self::from_images_with_names(&path, images, mod_names))
     }
 
+    pub(crate) fn log_mapped_oleans(e: &mut Elab<C>) {
+        if let Some(meta) = Self::enter(e) {
+            let mods = meta.rt.host.im.modules();
+            let mapped = mods.iter().filter(|m| m.mapped_olean().is_some()).count();
+            eprintln!("  meta.olean_mapped: {mapped}/{} modules", mods.len());
+        }
+    }
+
     fn from_images_with_names(path: &str, images: Images, mod_names: Vec<String>) -> Box<Self> {
         Self::from_images_with_initialization(path, images, Some(mod_names), RuntimeInitialization::Run)
     }
