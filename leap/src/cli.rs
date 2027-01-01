@@ -15033,11 +15033,10 @@ fn link_natives_coherent(
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         }
 
-        // Domain-separated v2 key so no broken cached v1 `.so` (which linked temporary staged shared paths)
-        // can ever be reused. Static objects are keyed by bytes and staged into a private work dir; shared
+        // The key names the link command's version, which a cached `.so` of another command doesn't have. Static objects are keyed by bytes and staged into a private work dir; shared
         // libraries are linked at their real runtime path (preserving ELF DT_NEEDED / SONAME / rpath
         // resolution) and keyed by both runtime path and bytes.
-        let mut key = blake3::Hasher::new_derive_key("leap native link v2");
+        let mut key = blake3::Hasher::new_derive_key("leap native link v3");
         let mut file_hashes = Vec::with_capacity(pre_stamps.len());
         let mut staged_objects = Vec::with_capacity(objects.len());
         let mut runtime_libraries = Vec::with_capacity(libraries.len());
@@ -15153,7 +15152,11 @@ fn link_natives_in(
                 .arg(tmp)
                 .arg("-Wl,--start-group")
                 .args(staged_objs)
+                // The modules' code calls the libraries, which no object here needs to: some systems' compilers leave
+                // out a library that none does.
+                .arg("-Wl,--push-state,--no-as-needed")
                 .args(runtime_libs)
+                .arg("-Wl,--pop-state")
                 .arg("-Wl,--end-group");
             // Preserve DT_RPATH (not just DT_RUNPATH) for shared library directories so both direct SONAME
             // libraries and their relative sibling shared dependencies resolve cleanly in fresh processes.
@@ -17980,7 +17983,7 @@ mod tests {
             },
         ).expect("retry should succeed once input stabilizes");
         assert_eq!(calls, 2, "must retry after mid-link replacement");
-        let mut expected_hasher = blake3::Hasher::new_derive_key("leap native link v2");
+        let mut expected_hasher = blake3::Hasher::new_derive_key("leap native link v3");
         let b2 = b"object-v2-replaced-mid-link";
         expected_hasher.update(b"obj\0");
         expected_hasher.update(&(b2.len() as u64).to_le_bytes());
