@@ -71,7 +71,7 @@ impl<C: Core> Elab<C> {
                 return self.expand_simple_match(&discrs[0].arg(1), y, &alts[0].rhs, expected);
             }
         }
-        if motive.nargs() == 0 && !discrs.iter().all(|d| self.is_atomic_discr(&d.arg(1))) {
+        if motive.nargs() == 0 && !self.are_atomic_discrs(discrs.iter().map(|d| d.arg(1)))? {
             return self.elab_lifting_discrs(stx, 3, &discrs, |d| d.arg(1), |d, hole| d.set_arg(1, hole), expected);
         }
         if motive.nargs() > 0 && discrs.iter().any(|d| d.arg(0).nargs() > 0) {
@@ -312,7 +312,7 @@ impl<C: Core> Elab<C> {
     /// non-atomic ones bound first by `let_mvar%`.
     pub(super) fn elab_no_match(&mut self, stx: &Syntax, expected: Option<Expr>) -> R<Expr> {
         let discrs: Vec<Syntax> = stx.arg(1).args().iter().step_by(2).cloned().collect();
-        if discrs.iter().all(|d| self.is_atomic_discr(d)) {
+        if self.are_atomic_discrs(discrs.iter().cloned())? {
             let expected = self.wait_expected_type(expected)?;
             // Wait for the discriminants' types.
             for d in &discrs {
@@ -348,9 +348,15 @@ impl<C: Core> Elab<C> {
         self.elab_term(&f, expected, true, true)
     }
 
-    /// Lean's `isAtomicDiscr`.
-    fn is_atomic_discr(&self, d: &Syntax) -> bool {
-        d.is_ident() || (d.kind() == self.k.explicit && d.arg(1).is_ident()) || d.kind() == self.k.synthetic_hole
+    /// Lean's `isAtomicDiscr`. A discriminant that isn't typed yet ends the elaboration of the `match`, with no error besides
+    /// the parser's.
+    fn is_atomic_discr(&self, d: &Syntax) -> R<bool> {
+        if d.is_missing() { return Err(crate::meta::Ex::abort_term()); }
+        Ok(d.is_ident() || (d.kind() == self.k.explicit && d.arg(1).is_ident()) || d.kind() == self.k.synthetic_hole)
+    }
+
+    fn are_atomic_discrs(&self, mut discrs: impl Iterator<Item = Syntax>) -> R<bool> {
+        discrs.try_fold(true, |all, d| Ok(all && self.is_atomic_discr(&d)?))
     }
 
     /// The macro expansion of `stx` whose argument `at`, the discriminants `discrs`, has a fresh `?x` in place of each
@@ -363,7 +369,7 @@ impl<C: Core> Elab<C> {
         let mut lets = Vec::new();
         for d in discrs {
             let t = term(d);
-            if self.is_atomic_discr(&t) {
+            if self.is_atomic_discr(&t)? {
                 lifted.push(d.clone());
                 continue;
             }
