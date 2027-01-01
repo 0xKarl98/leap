@@ -1209,7 +1209,7 @@ impl<C: Core> Elab<C> {
         base: &ElabSaved<C>,
         results: &mut AppResults<C::Snap>,
     ) -> R<()> {
-        let n = id.ident_name().unwrap();
+        let n = id.get_id();
         // `resolveName`'s `CompletionInfo.id`.
         if self.info.enabled {
             self.push_info_leaf(super::info_tree::Info::IdCompletion { stx: id.clone(), id: n, dangling: false, lctx: self.m.lctx(), expected });

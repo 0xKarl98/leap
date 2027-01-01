@@ -390,6 +390,9 @@ impl Syntax {
     pub fn is_ident(&self) -> bool {
         matches!(&*self.0, Node::Ident(..))
     }
+    /// Lean's `getId`: the identifier's name, or the anonymous name of anything else, such as an identifier that isn't
+    /// typed yet.
+    pub fn get_id(&self) -> Name { self.ident_name().unwrap_or(Name::ANON) }
     pub fn ident_name(&self) -> Option<Name> {
         match &*self.0 {
             Node::Ident(n, _) => Some(*n),

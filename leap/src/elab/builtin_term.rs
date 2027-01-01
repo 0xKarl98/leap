@@ -317,7 +317,7 @@ impl<C: Core> Elab<C> {
         let id = stx.arg(1);
         self.with_ref(&id, |me| {
             let Some(e) = me.resolve_id(&id, "term", true)? else {
-                let name = id.ident_name().expect("resolveId checked the syntax");
+                let name = id.get_id();
                 return Err(Ex::error(me.unknown_constant(name)));
             };
             match me.m.st_ref().get(e) {

@@ -879,7 +879,7 @@ impl<C: Core> Elab<C> {
             } else {
                 let fresh = self.fresh_macro_scope();
                 let hole = self.scoped_hole(tag, fresh);
-                cases.push((hole.arg(1).ident_name().expect("a hole's name"), token, branch));
+                cases.push((hole.arg(1).get_id(), token, branch));
                 holes.push(hole);
             }
         }

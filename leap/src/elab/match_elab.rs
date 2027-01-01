@@ -1168,7 +1168,7 @@ impl<C: Core> Elab<C> {
             if let Some(h) = &d.h {
                 let pe = self.pattern_expr(p);
                 let t = self.mk_eq_heq(d.expr, pe)?;
-                let eq = self.m.push_local(h.ident_name().expect("an identifier"), t, None, BI::Default, false);
+                let eq = self.m.push_local(h.get_id(), t, None, BI::Default, false);
                 self.add_local_var_info(h, eq);
                 out.push(eq);
             }
