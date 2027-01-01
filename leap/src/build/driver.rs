@@ -4724,11 +4724,7 @@ fn module(cx: &mut Cx, layout: &Layout, file: &Path, display_name: Option<&str>,
     // messages have errors fails, at its first.
     let mut first_error: Option<Status> = None;
     let early_errors = std::rc::Rc::new(std::cell::RefCell::new(super::early_errors::Errors::of(m)));
-    e.tell_errors_so_far({
-        // Not kept from being dropped with the module's build.
-        let early_errors = std::rc::Rc::downgrade(&early_errors);
-        move |errors| if let Some(early_errors) = early_errors.upgrade() { early_errors.borrow_mut().found(errors.iter().map(|m| m.shown_line()).collect()) }
-    });
+    e.tell_errors_so_far(super::early_errors::OfRunningCommand(std::rc::Rc::downgrade(&early_errors)));
     let lint_mode = std::env::var("LEAP_TEST_LINT_MODE");
     let reader_available = matches!(lint_mode.as_deref(), Ok("worker"));
     let mut pipeline = CommandPipeline {

@@ -63,10 +63,8 @@ impl Message {
         format!("{}:{}{end}: {}{name}: {}", self.line, self.column, self.severity.label(), self.text())
     }
 
-    /// Whether it is the same message, logged once: Lean code's are taken over anew when its log is read again.
-    pub(super) fn is(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || self.lean.as_ref().zip(other.lean.as_ref()).is_some_and(|(a, b)| a.message().same(b.message()))
-    }
+    /// The same for a message whenever its log is read, as long as it lives: one of Lean code is taken over anew each time.
+    fn identity(&self) -> usize { self.lean.as_ref().map_or(std::ptr::from_ref(self).addr(), |lean| lean.message().addr()) }
 
     /// Whether the user sees the same message, both rendered.
     pub(crate) fn shows_as(&self, other: &Self) -> bool {
@@ -334,12 +332,23 @@ pub(crate) struct MessageLog {
     pub(super) pending_kernel_markers: Vec<(super::lean_meta::MatchedMarkersRef, Vec<(u64, String)>)>,
 }
 
-/// Who is told of a command's errors while it runs on, and those it was told of: as the command logged them, and rendered.
+/// Who is told of a command's errors while it runs on.
+pub(crate) trait RunningErrors {
+    /// Whether another error is wanted after `told` of the running command: writing one can take long.
+    fn wants(&self, told: usize) -> bool;
+    fn tell(&mut self, new: Vec<Rc<Message>>);
+    /// A command begins. What the one before had told of without having it among its messages in the end was none.
+    fn begin(&mut self);
+}
+
+/// Who is told, and the errors of the running command that were logged when they were told of.
 #[derive(Clone)]
 pub(super) struct ErrorsSoFar {
-    told: Rc<std::cell::RefCell<dyn FnMut(Vec<Rc<Message>>)>>,
+    listener: Rc<std::cell::RefCell<dyn RunningErrors>>,
+    /// By [`Message::identity`], which the messages kept here hold on to.
+    known: rustc_hash::FxHashSet<usize>,
     logged: Vec<Rc<Message>>,
-    errors: Vec<Rc<Message>>,
+    told: usize,
 }
 
 #[derive(Default, Clone)]
@@ -599,7 +608,6 @@ impl<C: Core> Elab<C> {
 
     /// Join the command's snapshot tasks and observe the completed command before rendering its log.
     pub(in crate::elab) fn finish_command_log<T>(&mut self, completed: impl FnOnce(&mut C) -> T) -> (MessageLog, Vec<String>, T) {
-        if let Some(so_far) = &mut self.errors_so_far { (so_far.logged, so_far.errors) = Default::default(); }
         let refused = self.log_refused_exponents();
         let output = self.finish_output(None);
         // Language.Lean reports the command log, then its finished info tree,
@@ -689,34 +697,46 @@ impl<C: Core> Elab<C> {
         Ok([own_messages, of_tasks])
     }
 
-    /// Tell `told` from now on of the errors of a command that isn't finished.
-    pub(crate) fn tell_errors_so_far(&mut self, told: impl FnMut(Vec<Rc<Message>>) + 'static) {
-        self.errors_so_far = Some(ErrorsSoFar { told: Rc::new(std::cell::RefCell::new(told)), logged: Vec::new(), errors: Vec::new() });
+    /// Tell `listener` from now on of the errors of a command that isn't finished.
+    pub(crate) fn tell_errors_so_far(&mut self, listener: impl RunningErrors + 'static) {
+        self.errors_so_far = Some(ErrorsSoFar { listener: Rc::new(std::cell::RefCell::new(listener)), known: Default::default(), logged: Vec::new(), told: 0 });
     }
 
-    /// The running command has come to a point after which nothing takes its messages back: the end of a declaration's statement, or of a
-    /// step of its proof that no tactic around it can undo (`tac_incremental`). Lean's language server shows them from there on.
-    pub(super) fn errors_are_final(&mut self) {
-        // The Lean code that runs this command has its messages, and can drop them (`#guard_msgs`).
-        if self.messages.own_errors() == 0 || super::lean_meta::in_forwarded_command::<C>() { return; }
+    /// A top-level command begins.
+    pub(super) fn begin_errors_so_far(&mut self) {
         let Some(so_far) = &mut self.errors_so_far else { return };
-        // The statement and the proof have logs of their own.
-        let mut new = MessageLog::default();
-        for m in self.messages.iter().filter(|m| m.severity == Severity::Error) {
-            if !so_far.logged.iter().any(|known| known.is(m)) { new.push_shared(m.clone()); }
-        }
-        if new.len() == 0 { return; }
+        (so_far.known, so_far.logged, so_far.told) = Default::default();
+        so_far.listener.borrow_mut().begin();
+    }
+
+    /// The running command has come to the end of a declaration's statement, or of a step of its proof that no tactic around it can undo
+    /// (`tac_incremental`): backtracking doesn't take its messages back from here on, and Lean's language server shows them. Only Lean code
+    /// that replaces the log itself still can, such as a later tactic that calls `Core.resetMessageLog`.
+    pub(super) fn errors_are_final(&mut self) {
+        if self.messages.own_errors() == 0 { return; }
+        let Some(so_far) = &mut self.errors_so_far else { return };
+        let listener = so_far.listener.clone();
+        // The Lean code that runs this command has its messages, and can drop them (`#guard_msgs`).
+        if !listener.borrow().wants(so_far.told) || super::lean_meta::in_forwarded_command::<C>() { return; }
+        // New ones come after those known of the same log. The statement and the proof have logs of their own.
+        let known = &so_far.known;
+        let mut new: Vec<Rc<Message>> = self.messages.entries.iter().flat_map(|log| log.items.iter().rev())
+            .filter(|m| m.severity == Severity::Error).take_while(|m| !known.contains(&m.identity())).cloned().collect();
+        if new.is_empty() { return; }
+        new.reverse();
+        so_far.known.extend(new.iter().map(|m| m.identity()));
         so_far.logged.extend(new.iter().cloned());
+        let mut log = MessageLog::default();
+        for m in new { log.push_shared(m); }
         let hb = self.m.enter_realization_heartbeats();
-        let rendered = self.without_modifying_quot(|me| me.messages_so_far(&new, &[]));
+        let rendered = self.without_modifying_quot(|me| me.messages_so_far(&log, &[]));
         self.m.leave_realization_heartbeats(hb);
         // What can't be shown now comes with the command's end.
         let Ok([rendered, _]) = rendered else { return };
         self.rendered_early.extend(rendered.iter().filter(|m| m.lean.is_some()).cloned());
-        let so_far = self.errors_so_far.as_mut().expect("who is told");
-        so_far.errors.extend(rendered.into_iter().filter(|m| !m.silent));
-        let (told, errors) = (so_far.told.clone(), so_far.errors.clone());
-        told.borrow_mut()(errors);
+        let errors: Vec<Rc<Message>> = rendered.into_iter().filter(|m| !m.silent).collect();
+        self.errors_so_far.as_mut().expect("who is told").told += errors.len();
+        listener.borrow_mut().tell(errors);
     }
 
     /// Construct a plain-text error message at `reference` without going through the Lean meta layer.

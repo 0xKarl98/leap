@@ -442,11 +442,12 @@ impl WorkerIo {
         self.publish_diagnostics(version, if adds { diagnostics } else { shown.all() }, adds)
     }
 
-    /// The errors that the running command has by now.
-    fn emit_running_errors(&self, version: i64, errors: Vec<LeanDiagnostic>) -> io::Result<()> {
+    /// New errors of the running command.
+    fn emit_running_errors(&self, version: i64, new: Vec<LeanDiagnostic>) -> io::Result<()> {
         let mut shown = self.shown.lock().expect("shown diagnostics");
-        shown.running = errors;
-        self.publish_diagnostics(version, shown.all(), false)
+        shown.running.extend(new.iter().cloned());
+        let adds = self.incremental_diagnostic_support;
+        self.publish_diagnostics(version, if adds { new } else { shown.all() }, adds)
     }
 
     /// The running command has ended. If it sent nothing of its own, its errors so far go.
@@ -1399,7 +1400,7 @@ trait SessionBackend {
         poll_action: impl FnMut(usize) -> Option<CooperativeAction>,
         send_response: impl FnMut(RequestId, Result<String, String>),
     ) -> ElaborateOutcome;
-    /// Tell `told` from now on of the errors of a command of `file_map` that isn't finished.
+    /// Tell `told` from now on of new errors of a command of `file_map` that isn't finished.
     fn tell_running_errors(&mut self, _file_map: FileMap, _told: Box<dyn FnMut(Vec<LeanDiagnostic>)>) {}
     fn kernel_failure(&self) -> Option<&str>;
     fn save_learned(&self);
@@ -2731,11 +2732,11 @@ mod tests {
     /// before only if the edit left the text as it was.
     #[test]
     fn a_stale_dependency_after_an_edit_brings_back_no_old_errors() {
-        for (text, kept) in [("def a := 2\n", &[][..]), ("def a := 1\n", &["finished"][..])] {
+        for (text, kept) in [(Some("def a := 2\n"), &[][..]), (None, &["finished"][..])] {
             let buf = SharedBuf::default();
             let (l, tx, latest, _exiting) = test_loop(&buf);
             let io_out = l.io_out.clone();
-            let changes = !kept.contains(&"finished");
+            let changes = text.is_some();
             let mock = MidElabSession {
                 log: Default::default(),
                 on_elab: Box::new(move |v, _, emit, _, _, _| {
@@ -2749,7 +2750,7 @@ mod tests {
                     latest.store(2, Ordering::Release);
                     tx.send(WorkerEvent::DidChange(DidChangeTextDocumentParams {
                         text_document: VersionedTextDocumentIdentifier { uri: "file:///Test.lean".into(), version: Some(2) },
-                        content_changes: vec![TextDocumentContentChangeEvent { range: None, text: text.into() }],
+                        content_changes: text.map(|text| TextDocumentContentChangeEvent { range: None, text: text.into() }).into_iter().collect(),
                     })).unwrap();
                     tx.send(WorkerEvent::StaleDependency).unwrap();
                     if changes { return ElaborateOutcome::Cancelled { valid_end: 0, interrupted_request: None }; }
@@ -2766,7 +2767,7 @@ mod tests {
                 )),
                 _ => None,
             }).collect();
-            if changes { assert_eq!(sent[1], (1, vec!["finished".to_owned(), "running".to_owned()]), "{sent:?}"); }
+            if changes { assert_eq!(sent[1], (1, vec!["running".to_owned()]), "{sent:?}"); }
             let notice = sent.iter().find(|(v, _)| *v == 2).expect("the notice");
             let expected: Vec<String> = std::iter::once(STALE_DEPENDENCY_MESSAGE).chain(kept.iter().copied()).map(str::to_owned).collect();
             assert_eq!(notice.1, expected, "{text:?}: {sent:?}");

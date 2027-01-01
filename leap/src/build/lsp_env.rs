@@ -207,6 +207,17 @@ impl ParsedHeaderKey {
     }
 }
 
+/// Tells the client of the first errors of a command that isn't finished.
+struct OfRunningCommand { told: Box<dyn FnMut(Vec<Rc<LogMessage>>)> }
+
+impl crate::elab::log::RunningErrors for OfRunningCommand {
+    /// After as many errors Lean ends a file (`maxErrors`).
+    fn wants(&self, told: usize) -> bool { told < crate::elab::log::DEFAULT_MAX_ERRORS }
+    fn tell(&mut self, new: Vec<Rc<LogMessage>>) { (self.told)(new) }
+    /// The client's are replaced by what it is sent at the command's end.
+    fn begin(&mut self) {}
+}
+
 /// Long-lived incremental elaboration session inside one `lsp-worker` process.
 pub(crate) struct LspSession {
     cx: Cx,
@@ -1760,10 +1771,10 @@ impl LspSession {
         self.cx.e.m.kernel.as_ref().and_then(|k| k.internal_failure())
     }
 
-    /// Tell `told` from now on of the errors of a command of `file_map` that isn't finished.
+    /// Tell `told` from now on of new errors of a command of `file_map` that isn't finished.
     pub(crate) fn tell_running_errors(&mut self, file_map: FileMap, mut told: Box<dyn FnMut(Vec<LeanDiagnostic>)>) {
         let silent = self.silent_diagnostic_support;
-        self.cx.e.tell_errors_so_far(move |errors| told(messages_to_diagnostics(&errors, &file_map, silent)));
+        self.cx.e.tell_errors_so_far(OfRunningCommand { told: Box::new(move |new| told(messages_to_diagnostics(&new, &file_map, silent))) });
     }
 
     /// Incrementally elaborate `file_map` from the first changed command onward, streaming
@@ -4101,7 +4112,9 @@ mod tests {
             #guard_msgs (drop error) in\ntheorem guarded (n : Nat) (h : n = (\"e\" : String)) : n = n := by\n  look\n  rfl\n\
             #guard_msgs (drop error) in\ntheorem guarded' (n : Nat) : n = n := by\n  have h : n = (\"f\" : String) := rfl\n  look\n  rfl\n\
             elab \"quietly \" c:command : command => do\n  let before := (← get).messages\n  Command.elabCommand c\n  modify fun s => {{ s with messages := before }}\n\
-            quietly theorem quiet (n : Nat) (h : n = (\"g\" : String)) : n = n := by\n  have h : n = (\"h\" : String) := rfl\n  look\n  rfl\n");
+            quietly theorem quiet (n : Nat) (h : n = (\"g\" : String)) : n = n := by\n  have h : n = (\"h\" : String) := rfl\n  look\n  rfl\n\
+            theorem many (n : Nat) : n = n := by\n{}  rfl\n", "  have h : n = (\"m\" : String) := rfl\n".repeat(150));
+        let many = text[..text.find("theorem many").unwrap()].lines().count() as u32;
         let mut session = open_session(&dir, &text);
         let file_map = super::FileMap::new(&text);
         let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, Vec<u32>)>::new()));
@@ -4112,14 +4125,17 @@ mod tests {
         let mut diags = Diags::new();
         let outcome = session.elaborate(&file_map, 1, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {});
         assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{outcome:?}");
-        // The last that was told before each look; nothing if it was told of before the look before.
+        // What was told of between each look and the one before it.
         let looks = std::fs::read(&looked).map_or(0, |l| l.len());
         let told = told.borrow();
-        let at: Vec<Vec<u32>> = (0..looks).map(|k| told.iter().rev().find(|t| t.0 == k).map_or(Vec::new(), |t| t.1.clone())).collect();
-        let mut lines: Vec<u32> = diags.iter().filter(|d| d.2 == Some(1)).map(|d| d.0).collect();
+        let at: Vec<Vec<u32>> = (0..looks).map(|k| told.iter().filter(|t| t.0 == k).flat_map(|t| t.1.iter().copied()).collect()).collect();
+        let mut lines: Vec<u32> = diags.iter().filter(|d| d.2 == Some(1) && d.0 < many).map(|d| d.0).collect();
         lines.sort_unstable();
         // All that it was ever told of.
-        let ever: std::collections::BTreeSet<u32> = told.iter().flat_map(|t| t.1.iter().copied()).collect();
+        let ever: Vec<u32> = told.iter().flat_map(|t| t.1.iter().copied()).collect();
+        // Of many errors the first ones are told of, each once.
+        assert_eq!(ever.iter().copied().filter(|l| *l > many).collect::<Vec<_>>(), (many + 1..=many + 100).collect::<Vec<_>>());
+        let ever: Vec<u32> = ever.into_iter().filter(|l| *l < many).collect();
         println!("{MARKER}{}", serde_json::to_string(&(std::fs::read_to_string(&written).unwrap_or_default(), at, lines, ever)).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
