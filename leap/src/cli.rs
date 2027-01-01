@@ -9864,7 +9864,7 @@ impl Workspace {
                     let mut packed = Vec::new();
                     for file in files {
                         if file == Path::new("kernel.image") {
-                            crate::build::slim_image::pack_file(&dir.join(&file), &base, &staging.join("kernel.slim"))
+                            crate::build::slim_image::write_file(&dir.join(&file), &base, &staging.join("kernel.slim"))
                                 .unwrap_or_else(|e| fail(&format!("the set's kernel image: {e}")));
                             packed.push(PathBuf::from("kernel.slim"));
                         } else {

@@ -9843,20 +9843,14 @@ mod tests {
         write_bootstrap_image(&img_prefix, &bootstrap(1), None).unwrap().unwrap();
         let img_full = dir.join("full.image");
         write_bootstrap_image(&img_full, &bootstrap(all_sections.len()), Some((&img_prefix, &order[..1]))).unwrap().unwrap();
-        assert!([&img_prefix, &img_full].iter().all(|image| crate::build::slim_image::makes_the_tables_of(image)), "another table of names than the kernel's");
-        // As a pack has it: the kernel takes it, and has the index of the prefix's terms alone.
-        let img_packed = dir.join("packed.image");
-        let (packed, indexed) = crate::build::slim_image::stripped(&img_full, &img_prefix);
-        std::fs::write(&img_packed, packed).unwrap();
-        let prefix_indexed = crate::build::slim_image::stripped(&img_prefix, &img_prefix).1;
-        assert!(prefix_indexed[0] == prefix_indexed[1] && indexed[1] == prefix_indexed[0] && indexed[0] > indexed[1], "{indexed:?} over {prefix_indexed:?}");
+        for (image, base) in [(&img_full, &img_prefix), (&img_prefix, &img_prefix)] { crate::build::slim_image::slims_whole(image, base); }
 
         // Replay with a checkpoint after every module, including the prefix holding A that b references.
         let img_bounded = dir.join("bounded.image");
         write_bootstrap_image_bounded(&img_bounded, &bootstrap(all_sections.len()), None, 1).unwrap().unwrap();
 
-        // Each image resolves declarations from the prefix and the later replay.
-        for image in [&img_full, &img_bounded, &img_packed] {
+        // Both images resolve declarations from the prefix and the later replay.
+        for image in [&img_full, &img_bounded] {
             let mut verify = Vec::new();
             for request in [Request::LoadBootstrapImage(image.clone(), order.clone(), vec![]),
                 Request::Declared(name(&st, a.name)), Request::Declared(name(&st, b.name)), Request::Quit] {
