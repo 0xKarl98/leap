@@ -5827,6 +5827,8 @@ impl Workspace {
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
                 match self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, false, cfg), cfg) {
+                    // What did not come was told.
+                    crate::build::dependency_cache::Got::Missing if !self.unreachable.borrow().is_empty() || !self.not_brought.borrow().is_empty() => {}
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -9821,7 +9823,8 @@ impl Workspace {
             crate::build::dependency_cache::Got::Had =>
                 log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before"),
             crate::build::dependency_cache::Got::Missing => {
-                log_line(cfg, "the workspace's dependencies are not in the leap cache: `leap build` builds them from source");
+                let why = if self.not_brought.borrow().is_empty() { "are not in the leap cache" } else { "did not come from the leap cache" };
+                log_line(cfg, &format!("the workspace's dependencies {why}: `leap build` builds them from source"));
                 return Err(1);
             }
         }

@@ -944,6 +944,16 @@ for how in up down written; do
   [ $how != up ] || grep -q "^downloaded base (1 modules" "$work/later.log" || { cat "$work/later.log" >&2; fail "later: the module was not downloaded alone"; }
 done
 
+# The same when nothing else is asked of the leap cache: a build does not say that what it can't reach is not there.
+printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
+brings=base consumer later-alone
+cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+stop
+printf 'import Base\nimport Base.More\n\ntheorem Root.more : Base.one + 1 = 2 := Base.more\n' > Root.lean
+leap build Root > "$work/later-alone.log" 2>&1 || { cat "$work/later-alone.log" >&2; fail "later-alone: the build failed with the server down"; }
+grep -q "^warning: the leap cache can't be reached: curl: (7)" "$work/later-alone.log" && ! grep -q "not in the leap cache" "$work/later-alone.log" \
+  || { cat "$work/later-alone.log" >&2; fail "later-alone: the build said something else than that the leap cache can't be reached"; }
+
 # 8c. Two packages with a module of one name: one has an executable of the root Main, and the other, whose archive the server lacks, a
 # library Main with a native library that does not build. For a workspace that imports nothing yet the first comes whole, its own Main with it,
 # and the second's is left alone.
