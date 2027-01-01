@@ -49,6 +49,8 @@ const INDEX_TABLE_SECTION: usize = 12;
 /// The size of a name's row, and the most names of an image whose tables are made here: Mathlib's has a million.
 const NAME: usize = 32;
 const MOST_NAMES: usize = 1 << 24;
+/// The most terms of an image whose index is made here: Mathlib's has 42 million. A small slim form can name many more.
+const MOST_TERMS: usize = 1 << 27;
 /// The most sections and the most bytes of an image that a pack has, which are fewer than the kernel's format allows: a small slim form can name a
 /// large image.
 const MOST_SECTIONS: usize = 64;
@@ -154,23 +156,41 @@ fn hash_table(hashes: &[u32], mut steps: usize) -> Option<Vec<u64>> {
     Some(table)
 }
 
+/// A section's bytes in two parts that follow each other: what it shares with the base's and the rest.
+type Parts<'a> = [&'a [u8]; 2];
+
+/// The `len` bytes of a section from `at`, which can be in both parts: an image shares as many bytes of its strings with the base's as are the same.
+fn bytes_at(section: Parts<'_>, at: usize, len: usize) -> Option<impl Iterator<Item = u8> + '_> {
+    let (end, first) = (at.checked_add(len)?, section[0].len());
+    let of_first = section[0].get(at.min(first)..end.min(first))?;
+    let of_rest = section[1].get(at.saturating_sub(first)..end.saturating_sub(first))?;
+    Some(of_first.iter().chain(of_rest).copied())
+}
+
+/// `hash` with a `step` for each digit of 32 bits of the number whose bytes are `bytes`, from the lowest to its highest.
+fn of_digits(bytes: impl Iterator<Item = u8>, hash: u64, step: impl Fn(u64, u32) -> u64) -> u64 {
+    // Zeros count once a digit above them does.
+    let digit = |(hash, zeros): (u64, usize), digit: u32| if digit == 0 { (hash, zeros + 1) } else { (step((0..zeros).fold(hash, |h, _| step(h, 0)), digit), 0) };
+    let (so_far, last, _) = bytes.fold(((hash, 0), 0u32, 0u32), |(so_far, d, shift), b| {
+        let d = d | u32::from(b) << shift;
+        if shift == 24 { (digit(so_far, d), 0, 0) } else { (so_far, d, shift + 8) }
+    });
+    digit(so_far, last).0
+}
+
 /// An image's hash tables of its names, by their keys and by how they are shown, made of its sections of names and of bytes, each given in two
-/// parts that follow each other, as the kernel writes them. None for sections of no image, which a part cuts within a name or a string. They
+/// parts that follow each other, as the kernel writes them. None for sections of no image, or with a name in both parts. They
 /// are not trusted to be the kernel's: [`write`] leaves out a table that is the same alone, and [`rebuild`] checks the whole image.
 fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]> {
     // An image has each string once, for the record that has it.
     let mut left = bytes[0].len().checked_add(bytes[1].len())?;
-    let mut part = |at: &[u32]| -> Option<&[u8]> {
+    let mut part = |at: &[u32]| {
         let (at, len) = (usize::try_from(u64::from(at[0]) | u64::from(at[1]) << 32).ok()?, at[2] as usize);
         left = left.checked_sub(len)?;
-        match at.checked_sub(bytes[0].len()) {
-            None => bytes[0].get(at..at.checked_add(len)?),
-            Some(at) => bytes[1].get(at..at.checked_add(len)?),
-        }
+        bytes_at(bytes, at, len)
     };
     let count: usize = names.iter().map(|part| part.len() / NAME).sum();
     let (mut keys, mut shown) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    let of_bytes = |h: u64, bytes: &[u8]| bytes.iter().fold(h, |h, &b| mix(h, u64::from(b)));
     for part_of in names {
         if part_of.len() % NAME != 0 { return None; }
         for record in part_of.chunks_exact(NAME) {
@@ -178,20 +198,17 @@ fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]> {
             let component = part(&words[2..5])?;
             keys.push(match words[0] {
                 0 => 0,
-                1 => (of_bytes(mix(1, u64::from(words[1])), component) >> 32) as u32,
-                2 => (digits(component).iter().fold(mix(2, u64::from(words[1])), |h, &d| mix(h, u64::from(d))) >> 32) as u32,
+                1 => (component.fold(mix(1, u64::from(words[1])), |h, b| mix(h, u64::from(b))) >> 32) as u32,
+                2 => (of_digits(component, mix(2, u64::from(words[1])), |h, d| mix(h, u64::from(d))) >> 32) as u32,
                 _ => return None,
             });
-            shown.push((of_bytes(0, part(&words[5..8])?) >> 32) as u32);
+            shown.push((part(&words[5..8])?.fold(0, |h, b| mix(h, u64::from(b))) >> 32) as u32);
         }
     }
     // A name of a real image passes fewer than one taken place on average.
     let steps = count.checked_mul(16)?.checked_add(1024)?;
     Some([hash_table(&keys, steps)?, hash_table(&shown, steps)?])
 }
-
-/// A section's bytes in two parts that follow each other, each of whole records.
-type Parts<'a> = [&'a [u8]; 2];
 
 /// The record `i` of N words of a section.
 fn record<const N: usize>(section: Parts<'_>, i: usize) -> Option<[u32; N]> {
@@ -242,13 +259,8 @@ impl Indexed<'_> {
     /// The hash of the term `term` (the kernel's `verified_node_eq::fingerprint`). It takes from `left` what it reads of lists and strings.
     fn hash(&self, [a, b, _, meta]: [u32; 4], left: &mut usize) -> Option<u64> {
         let kind = meta as u8;
-        let of = |words: &[u32]| words.iter().fold(u64::from(kind) + 1, |h, &w| h.wrapping_mul(0xf1357aea2e62a9c5).wrapping_add(u64::from(w)));
-        let bytes = |section: Parts<'_>| -> Option<&[u8]> {
-            let [low, high, len]: [u32; 3] = record(section, a as usize)?;
-            let (at, len) = (usize::try_from(u64::from(low) | u64::from(high) << 32).ok()?, len as usize);
-            let (part, at) = match at.checked_sub(self.bytes[0].len()) { None => (self.bytes[0], at), Some(at) => (self.bytes[1], at) };
-            part.get(at..at.checked_add(len)?)
-        };
+        let step = |h: u64, word: u32| h.wrapping_mul(0xf1357aea2e62a9c5).wrapping_add(u64::from(word));
+        let of = |words: &[u32]| words.iter().fold(u64::from(kind) + 1, |h, &w| step(h, w));
         Some(match kind {
             0..=2 => of(&[a]),
             3 if b == 0 => of(&[a]),
@@ -257,16 +269,17 @@ impl Indexed<'_> {
                 let at = b as usize - 1;
                 let [len] = record(self.levels, at)?;
                 *left = left.checked_sub(len as usize)?;
-                let levels = (1..=len as usize).map(|i| record(self.levels, at.checked_add(i)?).map(|[l]| l));
-                of(&std::iter::once(Some(a)).chain(levels).collect::<Option<Vec<u32>>>()?)
+                (1..=len as usize).try_fold(of(&[a]), |h, i| record(self.levels, at.checked_add(i)?).map(|[level]| step(h, level)))?
             }
             4..=6 => of(&[a, b]),
             7 => { let [value, body] = record(self.extra, b as usize)?; of(&[a, value, body]) }
             8 => { let [name, field] = record(self.extra, b as usize)?; of(&[name, field, a]) }
             9 | 10 => {
-                let bytes = bytes(if kind == 9 { self.nats } else { self.strs })?;
-                *left = left.checked_sub(bytes.len())?;
-                if kind == 9 { of(&digits(bytes)) } else { of(&bytes.iter().map(|&b| u32::from(b)).collect::<Vec<_>>()) }
+                let [low, high, len]: [u32; 3] = record(if kind == 9 { self.nats } else { self.strs }, a as usize)?;
+                let (at, len) = (usize::try_from(u64::from(low) | u64::from(high) << 32).ok()?, len as usize);
+                *left = left.checked_sub(len)?;
+                let bytes = bytes_at(self.bytes, at, len)?;
+                if kind == 9 { of_digits(bytes, of(&[]), step) } else { bytes.fold(of(&[]), |h, b| step(h, u32::from(b))) }
             }
             _ => return None,
         })
@@ -275,6 +288,7 @@ impl Indexed<'_> {
     /// The index of the terms but those in the ranges `without`, which are in order. None for sections of no image. As [`name_tables`] it is not trusted to
     /// be the kernel's.
     fn index(&self, without: &[std::ops::Range<u32>]) -> Option<Index> {
+        if self.count() > MOST_TERMS || self.names > MOST_NAMES || self.terms.iter().any(|part| part.len() % TERM != 0) { return None; }
         let keys = self.keys()?;
         let each = keys.div_ceil(INDEXERS);
         let ranges: Vec<_> = (0..INDEXERS).map(|i| (i * each).min(keys)..((i + 1) * each).min(keys)).collect();
@@ -336,13 +350,6 @@ impl Indexed<'_> {
         begins.pop();
         Some((pairs.iter().flat_map(|&(low, id)| [low, id]).flat_map(u32::to_le_bytes).collect(), begins.into_iter().flat_map(u32::to_le_bytes).collect()))
     }
-}
-
-/// The digits of 32 bits of the number whose bytes are `bytes`, none for those above its highest.
-fn digits(bytes: &[u8]) -> Vec<u32> {
-    let mut digits: Vec<u32> = bytes.chunks(4).map(|d| d.iter().rev().fold(0, |n, &b| n << 8 | u32::from(b))).collect();
-    digits.truncate(digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1));
-    digits
 }
 
 /// The terms that the index of the flat kernel image `image` with the sections `own` lacks, when it is as it is made here but for them.
@@ -493,6 +500,7 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
     if indexed {
         let (terms, names) = (entries[TERMS_SECTION][1], entries[NAMES_SECTION][1]);
         if terms % TERM != 0 || names % NAME != 0 { return Err("terms or names of partial records".into()); }
+        if terms / TERM > MOST_TERMS || names / NAME > MOST_NAMES { return Err(format!("an index of {} terms and {} names", terms / TERM, names / NAME)); }
         let keys = (terms / TERM).checked_add(names / NAME).and_then(|n| n.checked_add(2)).ok_or("a size out of range")?;
         if entries.get(INDEX_TABLE_SECTION).is_none_or(|e| e[5] != INDEX_TABLE || Some(e[1]) != keys.checked_mul(4)) { return Err("an index of another size than the terms'".into()); }
     }
@@ -518,6 +526,7 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
         let parts = |k: usize| -> Result<Parts<'_>, String> { Ok([prefix(&entries[k])?, &kept[k]]) };
         if form == TABLE && tables.is_none() {
             tables = Some(name_tables(parts(NAMES_SECTION)?, parts(BYTES_SECTION)?).ok_or("names of no image")?);
+            for done in [NAMES_SECTION, BYTES_SECTION] { kept[done] = Vec::new(); }
         }
         if form == INDEX {
             let words: Vec<u32> = take(&mut slim, len)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
@@ -531,6 +540,7 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
                 strs: parts(STRS_SECTION)?, bytes: parts(BYTES_SECTION)?, names: entries[NAMES_SECTION][1] / NAME,
             };
             index = Some(of.index(&without).ok_or("terms of no image")?);
+            for done in [TERMS_SECTION, EXTRA_SECTION, LEVELS_SECTION, NATS_SECTION, STRS_SECTION] { kept[done] = Vec::new(); }
         }
         let mut keep = keeps(k).then(|| &mut kept[k]);
         let mut made = shared;
@@ -547,8 +557,8 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
                 let i = TABLE_SECTIONS.iter().position(|&t| t == k).expect("a table's section");
                 for some in tables.as_ref().expect("the names' tables")[i].chunks(CHUNK / 8) { put(&le_bytes(some))?; }
             }
-            INDEX => for pairs in &index.as_ref().expect("the terms' index").pairs { put(pairs)?; },
-            INDEX_TABLE => for begins in &index.as_ref().expect("the terms' index").begins { put(begins)?; },
+            INDEX => for pairs in std::mem::take(&mut index.as_mut().expect("the terms' index").pairs) { put(&pairs)?; },
+            INDEX_TABLE => for begins in index.take().expect("the terms' index").begins { put(&begins)?; },
             REGISTRY => super::columns::decode_registry(&take(&mut slim, len)?, size, &mut put)?,
             TERMS => {
                 let mut terms = slim.by_ref().take(len as u64);
@@ -699,6 +709,40 @@ mod tests {
         assert!(again == other);
     }
 
+    /// What an image shares with its base ends within a string or a number's digits, of a term or of a name, wherever the bytes differ first.
+    #[test]
+    fn what_is_shared_ends_within_a_string() {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut bytes = b"text".to_vec();
+        bytes.extend([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0]);
+        let of = |bytes: &[u8]| {
+            // A string, a number with a zero within and one above its highest digit, and a constant with two levels; the string and the number as names.
+            let (terms, levels, nats, strs) = (words(&[0, 0, 0, 10, 0, 0, 0, 9, 1, 1, 0, 3]), words(&[2, 5, 6]), words(&[4, 0, 11]), words(&[0, 0, 4]));
+            let names = words(&[1, 0, 0, 0, 4, 0, 0, 4, 2, 0, 4, 0, 11, 0, 0, 4]);
+            let indexed = super::Indexed { terms: [&terms, &[]], extra: [&[], &[]], levels: [&levels, &[]], nats: [&nats, &[]], strs: [&strs, &[]], bytes: [bytes, &[]], names: 2 };
+            let index = indexed.index(&[]).unwrap();
+            let tables = super::name_tables([&names, &[]], [bytes, &[]]).unwrap().map(|t| super::le_bytes(&t));
+            let mut sections = vec![(4, Vec::new()); 16];
+            for (k, width, bytes) in [(super::TERMS_SECTION, 16, terms), (super::LEVELS_SECTION, 4, levels), (super::NATS_SECTION, 12, nats), (super::STRS_SECTION, 12, strs),
+                (super::NAMES_SECTION, 32, names), (super::BYTES_SECTION, 1, bytes.to_vec()), (super::INDEX_SECTION, 8, index.pairs.concat()), (super::INDEX_TABLE_SECTION, 4, index.begins.concat())] { sections[k] = (width, bytes); }
+            for (k, t) in super::TABLE_SECTIONS.into_iter().zip(tables) { sections[k] = (8, t); }
+            image(&sections)
+        };
+        let full = of(&bytes);
+        for at in 0..=bytes.len() {
+            let mut others = bytes.clone();
+            if let Some(b) = others.get_mut(at) { *b ^= 1; }
+            let base = of(&others);
+            let mut slim = Vec::new();
+            super::write(&full, &base, &mut slim).unwrap();
+            let entry = |k: usize, i: usize| u64::from_le_bytes(slim[96 + 56 * k + 8 * i..][..8].try_into().unwrap()) as usize;
+            assert_eq!([entry(super::BYTES_SECTION, 4), entry(super::INDEX_SECTION, 5), entry(super::TABLE_SECTIONS[0], 5)], [at, super::INDEX, super::TABLE]);
+            let mut again = Vec::new();
+            super::rebuild(&slim[..], &base, &mut again).unwrap();
+            assert!(again == full, "{at}");
+        }
+    }
+
     /// A small slim form of a large image is refused before anything is written: more sections or bytes than any image has, more of the base
     /// than there is, a registry or terms in another section's place.
     #[test]
@@ -733,6 +777,20 @@ mod tests {
         entries[super::TABLE_SECTIONS[0]] = [0, 1 << 30, 8, 0, 0, super::TABLE, 0];
         for e in &mut entries[super::TABLE_SECTIONS[0] + 1..] { e[0] = 1 << 30; }
         refused(&slim(1 << 30, &entries), "another size than the names'");
+        // An index of more terms or names than any image has, and one of another size than its terms'.
+        let indexed = |terms: usize, names: usize, keys: usize| {
+            let sizes = (0..13).map(|k| match k { super::TERMS_SECTION => 16 * terms, super::NAMES_SECTION => 32 * names, super::INDEX_SECTION => 8 * terms, super::INDEX_TABLE_SECTION => 4 * keys, _ => 0 });
+            let mut at = 0;
+            let entries: Vec<[usize; 7]> = sizes.enumerate().map(|(k, size)| {
+                let form = match k { super::TERMS_SECTION => super::TERMS, super::INDEX_SECTION => super::INDEX, super::INDEX_TABLE_SECTION => super::INDEX_TABLE, _ => super::PLAIN };
+                at += size;
+                [at - size, size, 1, 0, 0, form, if form == super::PLAIN { size } else { 0 }]
+            }).collect();
+            slim(at, &entries)
+        };
+        refused(&indexed(super::MOST_TERMS + 1, 0, super::MOST_TERMS + 3), "an index of 134217729 terms");
+        refused(&indexed(1, super::MOST_NAMES + 1, super::MOST_NAMES + 4), "terms and 16777217 names");
+        refused(&indexed(10, 3, 14), "an index of another size than the terms'");
         // One copy is written, and is not the image that it says.
         assert!(super::rebuild(&slim(n, &copies(1))[..], &base, &mut Vec::new()).unwrap_err().contains("not the image"));
     }
