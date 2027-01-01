@@ -8,10 +8,11 @@ ARM, what the files import, and the files; its logs go to OUT. unit measures, an
 wallSeconds adds up the files' medians, with each file's seconds beside it. inputs prints, as JSON,
 what decides stock's times beside what decides its builds' (bench/qualified/build.py inputs): this script and the projects.
 
-A file is opened, and when it is done, one line is put in and taken out again, in two theorems: the file's first with at least two tactics and the one nearest its
+A file is opened, and when it is done, one line is put in and taken out again, in up to two theorems: the file's first with at least two tactics and the one nearest its
 middle; in each a `skip` before the middle tactic, then a line with an error there. An edit's `whole` is the time until the server answers `textDocument/waitForDiagnostics`:
 what somebody waits for it, with the server's own delay before it reports (stock's is 200 ms by default), and not the time of elaboration. Its `error` is the time until the
-error that was put in is there. An edit after which the errors are not those of the file as it is, and those of the broken proof, makes the measurement no measurement."""
+error that was put in is there. The files have no errors of their own: any at all when one is opened, after a
+`skip` or when the line is out again, and any outside the broken proof, makes the measurement no measurement."""
 import contextlib
 import ctypes
 import hashlib
@@ -208,26 +209,23 @@ def edited(command, env, project, file):
     server = Server(command, env, project, file)
     try:
         server.initialize(project)
-        opened, _, base = server.show(text)
-        if any('mports are out of date' in message or 'ependencies are out of date' in message for _, message in base):
-            raise Failed(f'{file}: {base[0][1][:200]}')
+        opened, _, errors = server.show(text)
+        if errors:
+            raise Failed(f'{file} opens with errors, and was built without: {errors[:3]}')
         whole, error = [], []
         for start, end, tactics, pad in places(lines):
             at = tactics[len(tactics) // 2]
-            # The file's own errors with a line put in there, and those of them outside the proof.
-            moved = [(line + (line >= at), message) for line, message in base]
-            outside = [e for e in moved if not start <= e[0] <= end]
             for line, broken in ((f'{pad}skip', None), (f'{pad}exact {WRONG}', at)):
                 seconds, seen, errors = server.show('\n'.join(lines[:at] + [line] + lines[at:]), broken)
                 # What else is wrong in a proof that is broken is its own matter.
-                if errors != moved if broken is None else not planted(errors, at) or [e for e in errors if not start <= e[0] <= end] != outside:
+                if errors if broken is None else not planted(errors, at) or any(not start <= e[0] <= end for e in errors):
                     raise Failed(f'{file}: after {line.strip()!r} in line {at + 1} the errors are {errors[:3]}')
                 whole.append(seconds)
-                if broken:
+                if broken is not None:
                     error.append(seen)
                 seconds, _, errors = server.show(text)
-                if errors != base:
-                    raise Failed(f'{file}: without {line.strip()!r} in line {at + 1} the errors are {errors[:3]}, not {base[:3]}')
+                if errors:
+                    raise Failed(f'{file}: without {line.strip()!r} in line {at + 1} the errors are {errors[:3]}')
                 whole.append(seconds)
         return {'open': opened, 'whole': whole, 'error': error}
     finally:

@@ -26,7 +26,7 @@ while m := read():
     if m["method"] == "textDocument/waitForDiagnostics":
         found = [{"severity": 1, "message": "unknown nope_undefined", "range": {"start": {"line": i}}} for i, l in enumerate(text.split("\\n")) if "nope_undefined" in l and MODE != "deaf"]
         if found: found.append({"severity": 1, "message": "No goals to be solved", "range": {"start": {"line": found[0]["range"]["start"]["line"] + 1}}})
-        if MODE == "stuck" and p["version"] > 1: found.append({"severity": 1, "message": "left over", "range": {"start": {"line": 0}}})
+        if MODE == "always" or MODE == "stuck" and p["version"] > 1: found.append({"severity": 1, "message": "left over", "range": {"start": {"line": 0}}})
         if MODE == "elsewhere": found = [{**f, "range": {"start": {"line": 0 if i else 999}}} for i, f in enumerate(found)]
         d = {"uri": p["uri"], "version": p["version"]}
         if MODE == "unsaid" and p["version"] > 1 and not found: send(method="textDocument/publishDiagnostics", params={**d, "diagnostics": [], "isIncremental": True})
@@ -77,7 +77,7 @@ class Edits(unittest.TestCase):
         self.assertTrue(all(e <= w for e, w in zip(found['error'], found['whole'][2::4])))
 
     def test_wrong_messages_are_no_measurement(self) -> None:
-        for mode, why in (('deaf', 'after .*nope_undefined'), ('stuck', "after 'skip'"), ('elsewhere', 'after .*nope_undefined'), ('unsaid', 'no messages of version')):
+        for mode, why in (('deaf', 'after .*nope_undefined'), ('stuck', "after 'skip'"), ('always', 'opens with errors'), ('elsewhere', 'after .*nope_undefined'), ('unsaid', 'no messages of version')):
             with self.subTest(mode=mode), self.assertRaisesRegex(edits.Failed, why):
                 self.edited(mode)
 
