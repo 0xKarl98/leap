@@ -455,6 +455,12 @@ impl WorkerIo {
         self.emit_diagnostics(version, Vec::new(), true)
     }
 
+    /// The text is another one now: what was shown of the one before isn't sent again.
+    fn forget_diagnostics_of_text(&self) {
+        let mut shown = self.shown.lock().expect("shown diagnostics");
+        (shown.accumulated, shown.running) = Default::default();
+    }
+
     fn publish_diagnostics(&self, version: i64, diagnostics: Vec<LeanDiagnostic>, adds: bool) -> io::Result<()> {
         let params = PublishDiagnosticsParams {
             uri: self.uri.clone(),
@@ -2012,6 +2018,7 @@ fn serve_with<S: SessionBackend>(l: Loop, mut session: Option<S>) -> i32 {
                             };
                         }
                         file_map.apply_changes(&change.content_changes);
+                        io_out.forget_diagnostics_of_text();
                         elaborated_end_for_version = (-1, 0);
                         for req in keep_reqs {
                             pending_requests.push((req.id, req.method, req.params_json), req.arrived_at);
@@ -2717,6 +2724,52 @@ mod tests {
             self.log.lock().unwrap().push(format!("req:{method}"));
             (self.on_dispatch)(id, method);
             Ok(json!({"ok": method}).to_string())
+        }
+    }
+
+    /// A dependency turns stale right after an edit, before the new text is elaborated: the notice comes with the messages of the text
+    /// before only if the edit left the text as it was.
+    #[test]
+    fn a_stale_dependency_after_an_edit_brings_back_no_old_errors() {
+        for (text, kept) in [("def a := 2\n", &[][..]), ("def a := 1\n", &["finished"][..])] {
+            let buf = SharedBuf::default();
+            let (l, tx, latest, _exiting) = test_loop(&buf);
+            let io_out = l.io_out.clone();
+            let changes = !kept.contains(&"finished");
+            let mock = MidElabSession {
+                log: Default::default(),
+                on_elab: Box::new(move |v, _, emit, _, _, _| {
+                    if v == 2 {
+                        tx.send(WorkerEvent::Exit).unwrap();
+                        return ElaborateOutcome::Done { reused_commands: 0, elaborated_commands: 1, kernel_resubmitted: 0 };
+                    }
+                    let error = |message: &str| setup_header_diagnostic(&FileMap::new("def a := 1\n"), message.into());
+                    emit(ElaborateEvent::Diagnostics { diagnostics: vec![error("finished")], is_incremental: false });
+                    if changes { io_out.emit_running_errors(1, vec![error("running")]).unwrap(); }
+                    latest.store(2, Ordering::Release);
+                    tx.send(WorkerEvent::DidChange(DidChangeTextDocumentParams {
+                        text_document: VersionedTextDocumentIdentifier { uri: "file:///Test.lean".into(), version: Some(2) },
+                        content_changes: vec![TextDocumentContentChangeEvent { range: None, text: text.into() }],
+                    })).unwrap();
+                    tx.send(WorkerEvent::StaleDependency).unwrap();
+                    if changes { return ElaborateOutcome::Cancelled { valid_end: 0, interrupted_request: None }; }
+                    tx.send(WorkerEvent::Exit).unwrap();
+                    ElaborateOutcome::Done { reused_commands: 0, elaborated_commands: 1, kernel_resubmitted: 0 }
+                }),
+                on_dispatch: Box::new(|_, _| {}),
+            };
+            assert_eq!(serve_with(l, Some(mock)), 0);
+            let sent: Vec<(i64, Vec<String>)> = read_all_messages(&buf).iter().filter_map(|m| match m {
+                Message::Notification { method, params } if method == "textDocument/publishDiagnostics" => Some((
+                    params["version"].as_i64().unwrap(),
+                    params["diagnostics"].as_array().unwrap().iter().map(|d| d["message"].as_str().unwrap().to_owned()).collect(),
+                )),
+                _ => None,
+            }).collect();
+            if changes { assert_eq!(sent[1], (1, vec!["finished".to_owned(), "running".to_owned()]), "{sent:?}"); }
+            let notice = sent.iter().find(|(v, _)| *v == 2).expect("the notice");
+            let expected: Vec<String> = std::iter::once(STALE_DEPENDENCY_MESSAGE).chain(kept.iter().copied()).map(str::to_owned).collect();
+            assert_eq!(notice.1, expected, "{text:?}: {sent:?}");
         }
     }
 
