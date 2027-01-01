@@ -1,1 +1,2 @@
 - A package that links a shared library with Lean's own flags, such as with Lake's `buildLeanSharedLib`, builds on Linux with the system's C compiler ([#1727](https://github.com/zksecurity/leap/issues/1727)). If the library needs GMP, libuv, OpenSSL or libc++ and the system lacks it, leap names it.
+- The shared libraries that a library with precompiled modules lists as `dynlibs` are loaded before its code runs, also where the system's compiler leaves out libraries that no object calls ([#1727](https://github.com/zksecurity/leap/issues/1727)).
