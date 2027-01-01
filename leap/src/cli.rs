@@ -14797,7 +14797,7 @@ fn fetch_sources(
 }
 
 /// Prepare a Lake sysroot in `sysroot`, a workspace's `.lake/leap` (`bin/<cmd>` -> leap for every
-/// non-`leap` command in `release/commands.txt`, `include/lean` headers) atomically and return the
+/// non-`leap` command in `release/commands.txt`, `include/lean` headers, [`link_placeholders`]) atomically and return the
 /// augmented `PATH` for Lake build steps (`build_natives`, `custom_targets`) and hooks (`update`).
 fn lake_sysroot<'a>(sysroot: &'a Path, leap: &Path) -> Result<(&'a Path, String), String> {
     let bin = sysroot.join("bin");
@@ -14843,8 +14843,37 @@ fn lake_sysroot<'a>(sysroot: &'a Path, leap: &Path) -> Result<(&'a Path, String)
             write_atomic(&dest, text.as_bytes()).map_err(|e| format!("{}: {e}", dest.display()))?;
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    for (file, contents) in link_placeholders(&std::path::absolute(sysroot).map_err(|e| format!("{}: {e}", sysroot.display()))?) {
+        let dest = sysroot.join("lib").join(file);
+        if std::fs::read_to_string(&dest).ok().as_ref() != Some(&contents) {
+            std::fs::create_dir_all(dest.parent().expect("a directory below lib"))
+                .and_then(|()| write_atomic(&dest, contents.as_bytes()))
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+    }
     let search = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     Ok((sysroot, search))
+}
+
+/// Files without symbols below `lib` of the Lake sysroot at the absolute path `sysroot`, in the place of the libraries that a
+/// link of a shared library with Lean's flags names (`LINKER_FLAGS_SHARED`), or a lakefile itself (`-lleanshared`): Lake
+/// links with the system's C compiler there. A Lean process has the functions of Lean's own that such a library calls, and
+/// finds them when it loads it.
+///
+/// `lib/lean` is the toolchain's library directory (`-L`). `lib/placeholders` has the libraries of others that a toolchain
+/// brings along, for a system that lacks them, and a linker script that LakeOptions' `nativesInstall` puts before Lean's
+/// flags: GNU ld and lld search its directory after all others, so that they find the system's own libraries first. A `-L`
+/// would come before the directories that GNU ld searches by itself.
+#[cfg(not(target_os = "macos"))]
+fn link_placeholders(sysroot: &Path) -> impl Iterator<Item = (String, String)> {
+    let search = format!("SEARCH_DIR(\"{}\")\n", sysroot.join("lib/placeholders").display());
+    // A linker reads a library that is text as a script, by its path as well as by `-l`.
+    let lean = ["leanshared", "leanshared_1", "leanshared_2", "leanshared_3", "Init_shared", "Lake_shared"];
+    let others = ["cadical", "c++", "c++abi", "gmp", "uv", "ssl", "crypto"];
+    std::iter::once(("placeholders/search.ld".to_owned(), search))
+        .chain(lean.into_iter().map(|lib| (format!("lean/lib{lib}.so"), "/* A Lean process has these functions. */\n".to_owned())))
+        .chain(others.into_iter().map(|lib| (format!("placeholders/lib{lib}.a"), "!<arch>\n".to_owned())))
 }
 
 /// The workspace, by its canonical path, that an update runs in, for the commands that its hooks run ([`LakeUpdate::lock`]).
@@ -15191,11 +15220,10 @@ fn link_natives_coherent(
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         }
 
-        // Domain-separated v2 key so no broken cached v1 `.so` (which linked temporary staged shared paths)
-        // can ever be reused. Static objects are keyed by bytes and staged into a private work dir; shared
-        // libraries are linked at their real runtime path (preserving ELF DT_NEEDED / SONAME / rpath
-        // resolution) and keyed by both runtime path and bytes.
-        let mut key = blake3::Hasher::new_derive_key("leap native link v2");
+        // The key names the link command's version, which a cached `.so` of another command doesn't have. Static
+        // objects are keyed by bytes and staged into a private work dir; shared libraries are linked at their real
+        // runtime path (preserving ELF DT_NEEDED / SONAME / rpath resolution) and keyed by both runtime path and bytes.
+        let mut key = blake3::Hasher::new_derive_key("leap native link v3");
         let mut file_hashes = Vec::with_capacity(pre_stamps.len());
         let mut staged_objects = Vec::with_capacity(objects.len());
         let mut runtime_libraries = Vec::with_capacity(libraries.len());
@@ -15311,7 +15339,11 @@ fn link_natives_in(
                 .arg(tmp)
                 .arg("-Wl,--start-group")
                 .args(staged_objs)
+                // The modules' code calls the libraries, which no object here needs to: some systems' compilers leave
+                // out a library that none does.
+                .arg("-Wl,--push-state,--no-as-needed")
                 .args(runtime_libs)
+                .arg("-Wl,--pop-state")
                 .arg("-Wl,--end-group");
             // Preserve DT_RPATH (not just DT_RUNPATH) for shared library directories so both direct SONAME
             // libraries and their relative sibling shared dependencies resolve cleanly in fresh processes.
@@ -18195,7 +18227,7 @@ mod tests {
             },
         ).expect("retry should succeed once input stabilizes");
         assert_eq!(calls, 2, "must retry after mid-link replacement");
-        let mut expected_hasher = blake3::Hasher::new_derive_key("leap native link v2");
+        let mut expected_hasher = blake3::Hasher::new_derive_key("leap native link v3");
         let b2 = b"object-v2-replaced-mid-link";
         expected_hasher.update(b"obj\0");
         expected_hasher.update(&(b2.len() as u64).to_le_bytes());
@@ -23079,5 +23111,47 @@ package dep
             );
         }
         assert!(!sysroot.join("bin/leap").exists(), "lake_sysroot should only link non-leap commands");
+    }
+
+    /// A library of C code that calls Lean links with the system's compiler and the flags that Lake passes, and loads. The
+    /// linker takes a library from the directories that it searches by itself, and a placeholder only when there is none.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn placeholders_stand_for_missing_libraries_alone() {
+        let dir = super::TempDir::new("leap-link placeholders-test");
+        let dir = dir.path();
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let leap = dir.join("leap");
+        std::fs::write(&leap, b"").unwrap();
+        let sysroot = dir.join("sysroot");
+        super::lake_sysroot(&sysroot, &leap).unwrap();
+        let path = |file: &str| sysroot.join(file).display().to_string();
+        let (search, lean, include) = (path("lib/placeholders/search.ld"), format!("-L{}", path("lib/lean")), path("include"));
+        let compile = |name: &str, code: &str| {
+            std::fs::write(dir.join(format!("{name}.c")), code).unwrap();
+            run("cc", &["-c", "-fPIC", "-I", &include, &format!("{name}.c"), "-o", &format!("{name}.o")]);
+        };
+
+        compile("lean", "#include <lean/lean.h>\nLEAN_EXPORT lean_obj_res leap_probe(uint32_t n) { return lean_mk_string(\"a\"); }\n");
+        let mut args = vec!["-shared", "-Wl,-z,lazy", "-o", "lean.so", "lean.o", &lean, "-lleanshared", &search];
+        args.extend(lean_rt::prims::sys::LINKER_FLAGS_SHARED.split_whitespace());
+        run("cc", &args);
+        assert_eq!(lean_rt::capi::load_global_lazy(&dir.join("lean.so")), Ok(()));
+        run("cc", &["-shared", "-o", "path.so", "lean.o", &path("lib/lean/libleanshared.so")]);
+
+        // The linker by itself, over a system that has only a libuv, in a directory that the linker knows.
+        let system = dir.join("system");
+        std::fs::create_dir_all(system.join("usr/local/lib")).unwrap();
+        compile("uv", "void uv_default_loop(void) {}\n");
+        let installed = system.join("usr/local/lib/libuv.so").display().to_string();
+        run("ld", &["-shared", "-soname", "libuv-of-the-system.so", "-o", &installed, "uv.o"]);
+        compile("loop", "void uv_default_loop(void);\nvoid leap_loop(void) { uv_default_loop(); }\n");
+        run("ld", &["-shared", &format!("--sysroot={}", system.display()), "-o", "loop.so", "loop.o", &search,
+            "-lcadical", "--as-needed", "-lgmp", "-luv", "-lssl", "-lcrypto"]);
+        let linked = std::fs::read(dir.join("loop.so")).unwrap();
+        assert!(linked.windows(22).any(|w| w == b"libuv-of-the-system.so"));
     }
 }
