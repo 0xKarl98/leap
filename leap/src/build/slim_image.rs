@@ -54,7 +54,7 @@ const MOST_TERMS: usize = 1 << 27;
 /// The most sections and the most bytes of an image that a pack has, which are fewer than the kernel's format allows: a small slim form can name a
 /// large image.
 const MOST_SECTIONS: usize = 64;
-const MOST_BYTES: usize = 16 << 30;
+const MOST_BYTES: usize = 4 << 30;
 /// The bytes a section's rest is written out in.
 const CHUNK: usize = 1 << 20;
 
@@ -610,10 +610,10 @@ fn rebuild_synced(mut slim: impl Read, base: &[u8], file: std::fs::File, every: 
         sync(file)
     };
     leap_sys::process::scope(|scope| {
-        // It goes before the threads are waited for, which end once it has.
-        let sent = sent;
         let syncing = scope.spawn_join(sync_meanwhile);
         let making = scope.spawn_join(make);
+        // It goes before the threads are waited for, which end once it has, also in a panic here.
+        let sent = sent;
         let read = loop {
             let mut piece = Vec::with_capacity(CHUNK);
             match slim.by_ref().take(CHUNK as u64).read_to_end(&mut piece) {
