@@ -2142,6 +2142,7 @@ pub(super) mod tests {
             }
             Fetched::Had => Ok(Got::Had),
             Fetched::Missing => Ok(Got::Missing),
+            Fetched::Failed(e) => Err(e),
         }
     }
 
@@ -3074,6 +3075,7 @@ pub(super) mod tests {
                 }
                 Fetched::Had => Ok(Got::Had),
                 Fetched::Missing => Ok(Got::Missing),
+                Fetched::Failed(e) => Err(e),
             }
         };
         let some = |modules: &[usize]| Needed::Some(modules.iter().map(|i| format!("M{i}")).collect());
