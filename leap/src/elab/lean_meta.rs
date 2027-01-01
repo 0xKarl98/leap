@@ -12006,9 +12006,9 @@ impl<C: Core> Elab<C> {
         let k = self.m.st_ref().names.display(stx.kind());
         match k.as_str() {
             "term_/_" if stx.args().len() == 3 => {
-                self.is_static_rel_file_path(&stx.args()[0]) && self.is_static_rel_file_path(&stx.args()[2])
+                [0, 2].iter().all(|&i| self.is_static_rel_file_path(&stx.arg(i)))
             }
-            "Lean.Parser.Term.paren" if stx.args().len() == 3 => self.is_static_rel_file_path(&stx.args()[1]),
+            "Lean.Parser.Term.paren" if stx.args().len() == 3 => self.is_static_rel_file_path(&stx.arg(1)),
             _ => false,
         }
     }
@@ -12023,7 +12023,7 @@ impl<C: Core> Elab<C> {
         // `ctx.fileName`'s directory and returns only the file's contents; track the read relative to `source.parent()`.
         let static_rel_include_str = kind == "Lean.includeStr"
             && stx.args().len() == 2
-            && self.is_static_rel_file_path(&stx.args()[1]);
+            && self.is_static_rel_file_path(&stx.arg(1));
         let mut meta = Meta::enter(self)?;
         let key = NameRef(syntax::lean_name_ref(&mut meta.rt.host, k));
         let fs = meta.imported(Table::Terms, key);

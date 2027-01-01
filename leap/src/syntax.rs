@@ -544,3 +544,30 @@ mod trailing_tests {
         assert_eq!(unpos.synth_info_canonical(), Info::None);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// A command that is still being typed lacks the parts that aren't there yet, and a panic ends the file's process. The
+    /// elaborator reads a part with `arg`, a name with `get_id` and puts one in with `set_arg`, as Lean's functions do, which
+    /// have an answer for a part that is missing.
+    #[test]
+    fn the_elaborator_reads_syntax_without_assuming_its_parts() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { files(&path, out); } else if path.extension().is_some_and(|e| e == "rs") { out.push(path); }
+            }
+        }
+        let mut sources = Vec::new();
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/elab"), &mut sources);
+        assert!(sources.len() > 100, "{}", sources.len());
+        let refused = [".args()[", ".ident_name().unwrap()", ".ident_name().expect(", ".node_kind().unwrap()", ".node_kind().expect("];
+        let found: Vec<String> = sources.iter().flat_map(|path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            code.lines().enumerate().filter(|(_, line)| refused.iter().any(|r| line.contains(r)))
+                .map(|(i, line)| format!("{}:{}: {}", path.display(), i + 1, line.trim())).collect::<Vec<_>>()
+        }).collect();
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+}

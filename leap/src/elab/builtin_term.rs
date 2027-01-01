@@ -191,7 +191,7 @@ impl<C: Core> Elab<C> {
             let name = id.ident_name().unwrap_or(Name::ANON);
             let unscoped = self.m.st().names.erase_macro_scopes(name);
             let span = if stx.nargs() == 4 + usize::from(explicit_ref) {
-                Syntax::with_info(crate::syntax::Node::Node(stx.kind(), stx.args()[..stx.nargs() - 1].to_vec()), stx.1)
+                Syntax::with_info(crate::syntax::Node::Node(stx.kind(), stx.args().iter().take(stx.nargs() - 1).cloned().collect()), stx.1)
             } else {
                 stx.clone()
             };

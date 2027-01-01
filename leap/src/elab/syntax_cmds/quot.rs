@@ -318,7 +318,7 @@ impl<'a, H: Host> Q<'a, H> {
     /// name inside `` `(foo| ...) `` (`stx[0]` is atom ``"`(foo|"``).
     fn add_named_quot_info(&mut self, stx: &Stx, k: Name) -> Name {
         if stx.args().len() == 3
-            && let Stx::Atom(info, s) = &stx.args()[0]
+            && let Some(Stx::Atom(info, s)) = stx.args().first()
             && s.len() > 3
             && let (Some(l), Some(r)) = (info.pos(), info.end())
             && r > l + 3

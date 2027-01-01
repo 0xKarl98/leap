@@ -225,7 +225,7 @@ fn check_alt<H: Host>(h: &mut H, alt: &Stx, expected: Name, cmd: &str) -> R<(Stx
     for choice in quoted.args() {
         let actual = quoted_kind(h, choice);
         if check_rule_kind(h, actual, expected) {
-            let at = alt.args()[1].args().iter().position(|g| !matches!(g, Stx::Atom(..))).expect("a pattern group");
+            let at = arg(alt, 1).args().iter().position(|g| !matches!(g, Stx::Atom(..))).expect("a pattern group");
             return Ok((with_arg(alt, &[1, at, 0, 1], choice.clone()), choice.clone()));
         }
     }
