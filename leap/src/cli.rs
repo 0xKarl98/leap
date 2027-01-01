@@ -1241,7 +1241,6 @@ pub(crate) fn cleanup_temp_dirs() {
 
 fn exit_clean(code: i32) -> ! {
     clear_any_transient();
-    crate::build::dependency_cache::end_transfers();
     cleanup_temp_dirs();
     std::process::exit(code)
 }

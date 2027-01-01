@@ -587,7 +587,7 @@ touch evaluated
 ! wait "$pid" || { cat "$work/ahead-failed.log" >&2; fail "ahead: a get of a workspace whose lakefile fails succeeded"; }
 [ ! -e "$work/requests.silent" ] && [ $((SECONDS - at)) -lt 60 ] && grep -q "no workspace" "$work/ahead-failed.log" && ! grep -q "Downloading\|stopped\|downloaded" "$work/ahead-failed.log" \
   || { cat "$work/requests" "$work/ahead-failed.log" >&2; fail "ahead: a get did not end with its lakefile's failure"; }
-[ -z "$(find "$HOME/.cache/leap/downloads" -type f 2> /dev/null)" ] || { find "$HOME/.cache/leap/downloads" >&2; fail "ahead: a get whose lakefile failed left something of its download"; }
+[ ! -e "$HOME/.cache/leap/downloads" ] || { find "$HOME/.cache/leap/downloads" >&2; fail "ahead: a get whose lakefile failed left something of its download"; }
 # 1f. What the workspace has that the packages were not built with. A file of its own under a name that a package's module looks for changes
 # nothing: a published build is taken as it was made, as stock's Lake takes one. A file of a package that was changed here leaves out the modules above it alone, and a get says so, again without a download; once the
 # file is as it was, they are taken, and a build makes nothing of the packages.

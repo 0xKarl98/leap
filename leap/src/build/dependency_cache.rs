@@ -545,15 +545,38 @@ pub(crate) struct Watch {
 #[derive(Default)]
 struct Gate(std::sync::Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>);
 
-/// The transfers of this process that run, and whether it ends ([`end_transfers`]).
-static TRANSFERS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<std::process::Child>>>> = std::sync::Mutex::new(Vec::new());
-static ENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A transfer's curl.
+type Curl = std::sync::Arc<std::sync::Mutex<std::process::Child>>;
 
-/// End every download, as the process ends: its transfers would outlive it where the system doesn't end them with it.
-pub(crate) fn end_transfers() {
-    ENDS.store(true, std::sync::atomic::Ordering::SeqCst);
-    let curls = std::mem::take(&mut *TRANSFERS.lock().unwrap_or_else(|e| e.into_inner()));
-    for curl in curls.iter().filter_map(std::sync::Weak::upgrade) { let _ = curl.lock().unwrap_or_else(|e| e.into_inner()).kill(); }
+/// The transfers that run, until they all end and no other can start.
+struct Transfers {
+    ended: std::sync::atomic::AtomicBool,
+    curls: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<std::process::Child>>>>,
+}
+
+/// This process's, which end with it: where the system doesn't see to that, they would outlive it.
+static TRANSFERS: Transfers = Transfers::new();
+
+impl Transfers {
+    const fn new() -> Transfers { Transfers { ended: std::sync::atomic::AtomicBool::new(false), curls: std::sync::Mutex::new(Vec::new()) } }
+
+    fn have_ended(&self) -> bool { self.ended.load(std::sync::atomic::Ordering::SeqCst) }
+
+    /// Start `curl`, which is known here once it runs, so that [`Transfers::end`] misses none.
+    fn start(&self, curl: &mut std::process::Command) -> Result<Curl, String> {
+        let mut curls = self.curls.lock().unwrap_or_else(|e| e.into_inner());
+        if self.have_ended() { return Err(Watch::STOPPED.into()); }
+        let curl = std::sync::Arc::new(std::sync::Mutex::new(curl.spawn().map_err(|e| format!("curl: {e}"))?));
+        curls.retain(|curl| curl.strong_count() > 0);
+        curls.push(std::sync::Arc::downgrade(&curl));
+        Ok(curl)
+    }
+
+    fn end(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        let curls = std::mem::take(&mut *self.curls.lock().unwrap_or_else(|e| e.into_inner()));
+        for curl in curls.iter().filter_map(std::sync::Weak::upgrade) { let _ = curl.lock().unwrap_or_else(|e| e.into_inner()).kill(); }
+    }
 }
 
 /// The end of a download that nobody waits for any more.
@@ -575,6 +598,8 @@ impl End {
 }
 
 impl Watch {
+    const STOPPED: &str = "a download that was stopped";
+
     /// The same download's, with or without a bar.
     pub(crate) fn showing(&self, progress: bool) -> Watch { Watch { progress, ..self.clone() } }
 
@@ -621,7 +646,7 @@ impl Watch {
     /// Whether it goes on: an error once it is stopped.
     pub(crate) fn goes_on(&self) -> Result<(), String> {
         let is_here = |end: &std::sync::atomic::AtomicBool| end.load(std::sync::atomic::Ordering::SeqCst);
-        if is_here(&ENDS) || self.end.with_whole().any(|end| is_here(&end.is_here)) { Err("a download that was stopped".into()) } else { Ok(()) }
+        if TRANSFERS.have_ended() || self.end.with_whole().any(|end| is_here(&end.is_here)) { Err(Self::STOPPED.into()) } else { Ok(()) }
     }
 
     /// Wait for `time`, unless the download ends.
@@ -635,12 +660,14 @@ impl Watch {
     }
 
     /// Start the transfer `curl`, which ends with the download and with this process.
-    pub(super) fn start(&self, curl: &mut std::process::Command) -> Result<std::sync::Arc<std::sync::Mutex<std::process::Child>>, String> {
+    pub(super) fn start(&self, curl: &mut std::process::Command) -> Result<Curl, String> {
+        static AT_EXIT: std::sync::Once = std::sync::Once::new();
+        AT_EXIT.call_once(|| leap_sys::process::run_at_exit(|| TRANSFERS.end()));
         self.goes_on()?;
         leap_sys::process::die_with_parent_cmd(curl);
-        let curl = std::sync::Arc::new(std::sync::Mutex::new(curl.spawn().map_err(|e| format!("curl: {e}"))?));
-        for curls in self.end.with_whole().map(|end| &end.curls).chain([&TRANSFERS]) {
-            let mut curls = curls.lock().expect("the transfers");
+        let curl = TRANSFERS.start(curl)?;
+        for end in self.end.with_whole() {
+            let mut curls = end.curls.lock().expect("the transfers");
             curls.retain(|curl| curl.strong_count() > 0);
             curls.push(std::sync::Arc::downgrade(&curl));
         }
@@ -1215,8 +1242,12 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
     let missing = marker.with_extension("missing");
     let recent = |m: std::fs::Metadata| m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < MISSING_FOR);
     if std::fs::metadata(&missing).is_ok_and(recent) { return Ok(Fetched::Missing); }
-    std::fs::create_dir_all(marker.parent().expect("the downloads' directory")).map_err(|e| format!("{}: {e}", cache.display()))?;
-    remove_abandoned_downloads(cache);
+    let (downloads, all) = (marker.parent().expect("the downloads' directory").to_path_buf(), cache.to_path_buf());
+    watch.once_asked_for(move || {
+        // Where it can't be made, the marker that goes there tells.
+        let _ = std::fs::create_dir_all(downloads);
+        remove_abandoned_downloads(&all);
+    });
     let staging = tempdir(cache, DOWNLOAD)?;
     let result = (|| {
         // The manifest first, small: a package the server lacks is known before anything large downloads.
@@ -1619,7 +1650,7 @@ struct Transfer {
     /// What is drawn where curl has no bar, as it began before the download was asked for.
     shown: Option<Progress>,
     watch: Watch,
-    curl: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    curl: Curl,
     out: std::process::ChildStdout,
     bytes: u64,
     /// The attempts since a byte came.
@@ -1643,7 +1674,7 @@ impl Transfer {
         Ok(Transfer { url: url.to_string(), errors, progress, shown, watch: watch.clone(), curl, out, bytes: 0, attempts: 0, failure: None })
     }
 
-    fn curl(url: &str, errors: &Path, progress: bool, from: u64, watch: &Watch) -> Result<(std::sync::Arc<std::sync::Mutex<std::process::Child>>, std::process::ChildStdout), String> {
+    fn curl(url: &str, errors: &Path, progress: bool, from: u64, watch: &Watch) -> Result<(Curl, std::process::ChildStdout), String> {
         let mut curl = super::partial::curl();
         // Without retries of curl's own, also where the user's configuration of curl asks for them: it would begin again where it began after
         // it has written some of the bytes.
@@ -3296,12 +3327,15 @@ assert!(get(nowhere, &[]).is_none(), "had");
             download_from(&server, &key, &cache, Needed::Some(["P".to_string()].into()), None, watch, move || own.once_asked_for(move || { said.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }))
         };
         let missing = download_marker(&cache, &key).with_extension("missing");
+        // Left behind by a process that is gone.
+        let abandoned = cache.join(format!(".{DOWNLOAD}-1234-1"));
+        std::fs::create_dir_all(&abandoned).unwrap();
         for is_asked_for in [false, true] {
             let whole = Watch::guess();
             let watch = whole.of_package();
-            assert!(matches!(get(&watch, &Default::default()), Ok(Fetched::Missing)) && !missing.exists());
+            assert!(matches!(get(&watch, &Default::default()), Ok(Fetched::Missing)) && abandoned.exists() && !cache.join("downloads").exists());
             if is_asked_for { watch.accept() } else { watch.stop() }
-            assert_eq!(missing.exists(), is_asked_for);
+            assert_eq!((missing.exists(), abandoned.exists(), cache.join("downloads").exists()), (is_asked_for, !is_asked_for, is_asked_for));
             assert!(!whole.is_asked_for() && !whole.of_package().is_asked_for());
         }
         std::fs::remove_file(&missing).unwrap();
@@ -3316,6 +3350,25 @@ assert!(get(nowhere, &[]).is_none(), "had");
             assert_eq!((kept.exists(), said.load(std::sync::atomic::Ordering::SeqCst)), (!is_asked_for, usize::from(is_asked_for)));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// None of the transfers that several threads start outlives their end.
+    #[test]
+    fn no_transfer_outlives_the_end_of_all() {
+        for _ in 0..20 {
+            let transfers = Transfers::new();
+            let started = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                    let mut started = Vec::new();
+                    while let Ok(sleep) = transfers.start(std::process::Command::new("sleep").arg("60")) { started.push(sleep); }
+                    started
+                })).collect();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                transfers.end();
+                threads.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            });
+            for sleep in &started { assert!(!sleep.lock().unwrap().wait().unwrap().success()); }
+        }
     }
 
     /// A server that takes a request and never answers holds up nobody who stops the download: of a manifest, of pieces and of a pack.

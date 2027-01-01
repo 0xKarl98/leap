@@ -1299,11 +1299,15 @@ pub fn received_signal() -> i32 {
 }
 
 static ATEXIT_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Each with the process that registered it: one forked from it has them too, and nothing to end.
+static ATEXIT_WORK: Mutex<Vec<(u32, fn())>> = Mutex::new(Vec::new());
 static ATEXIT_INSTALLED: Once = Once::new();
 
-/// Run any directory removals registered with [`remove_dir_at_exit`] now, draining the list so a
-/// later `atexit` run or repeated call does not remove them twice.
+/// Run what was registered with [`run_at_exit`] and any directory removals registered with [`remove_dir_at_exit`] now, draining the lists so a
+/// later `atexit` run or repeated call does not do them twice.
 pub fn run_registered_dir_cleanups() {
+    let work = std::mem::take(&mut *ATEXIT_WORK.lock().unwrap_or_else(|e| e.into_inner()));
+    for (_, work) in work.iter().filter(|(pid, _)| *pid == std::process::id()) { work(); }
     // Held during the removals: [`forget_dir_at_exit`] returns once its directory is removed.
     for dir in ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         let _ = std::fs::remove_dir_all(dir);
@@ -1325,6 +1329,16 @@ pub fn forget_dir_at_exit(dir: &std::path::Path) -> bool {
 /// Register `dir` to be removed recursively when the process exits normally (`atexit`).
 pub fn remove_dir_at_exit(dir: PathBuf) {
     ATEXIT_DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(dir);
+    install_atexit();
+}
+
+/// Register `work` to run when the process exits normally (`atexit`), before the directories of [`remove_dir_at_exit`] go.
+pub fn run_at_exit(work: fn()) {
+    ATEXIT_WORK.lock().unwrap_or_else(|e| e.into_inner()).push((std::process::id(), work));
+    install_atexit();
+}
+
+fn install_atexit() {
     ATEXIT_INSTALLED.call_once(|| {
         // SAFETY: `remove_registered_dirs` is an `extern "C" fn()` registered once via `atexit`.
         assert_eq!(unsafe { libc::atexit(remove_registered_dirs) }, 0, "register atexit cleanup");
