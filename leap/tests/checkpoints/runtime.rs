@@ -3460,26 +3460,53 @@ fn capi_dynlib_matches_stock_lean() {
     );
 }
 
-/// On a warm single-file `leap lean` check over `Init`, deferred `Section::Entries` mapping keeps
-/// 0 toolchain `.olean` sections mapped during `load_images` and leaves >90% of toolchain modules
-/// unmapped through elaboration.
+/// On a warm single-file build over `Init`, deferred `Section::Entries` mapping keeps 0 toolchain
+/// `.olean` sections mapped during `load_images` and leaves >90% of toolchain modules unmapped
+/// through elaboration.
 #[test]
 fn single_file_defers_unused_olean_mappings() {
     use std::fs;
     let fixture = Project::temporary("lazy_olean_single_file");
     let root = &fixture.0;
-    let (leap, leap_home, elan) = leap_install(root);
+    let (_leap, leap_home, elan) = leap_install(root);
+    let bin = env!("CARGO_BIN_EXE_leap-elab");
     let file = root.join("Tiny.lean");
+    let plan = root.join("plan.json");
+    let out_dir = root.join("out");
+    let tc = toolchain_set();
+    let plan_json = serde_json::json!({
+        "root": "lazy_test",
+        "targets": [{"target": "Tiny", "modules": ["Tiny"], "exe": null}],
+        "modules": [{
+            "name": "Tiny",
+            "file": file,
+            "package": "lazy_test",
+            "module": false,
+            "imports": [],
+            "settings": [],
+            "precompile": false,
+            "plugins": []
+        }],
+        "env": [],
+        "natives": [],
+        "leanVersion": env!("LEAN_VERSION"),
+    });
+    fs::write(&plan, serde_json::to_vec(&plan_json).unwrap()).unwrap();
 
     // Warm run populates startup caches (`olean-entries.bin`, `region-headers.bin`, etc.).
+    fs::create_dir_all(&out_dir).unwrap();
     fs::write(&file, "theorem tiny_warm (n : Nat) : n + 0 = n := by simp\n").unwrap();
     let warm = run_fixture_command(
-        Command::new(&leap)
-            .args(["lean", "Tiny.lean"])
+        Command::new(bin)
+            .args(["build", "--plan"])
+            .arg(&plan)
+            .arg(&tc)
+            .arg(&out_dir)
+            .arg("Tiny")
             .current_dir(root)
             .env("HOME", &leap_home)
             .env("ELAN_HOME", &elan)
-            .env("LEAP_TOOLCHAIN", toolchain_set())
+            .env("LEAP_TOOLCHAIN", &tc)
             .env("LEAP_NATIVE", "off")
             .env("LEAP_REGION_PACK", "0")
             .env_remove("LEAN_PATH")
@@ -3489,21 +3516,27 @@ fn single_file_defers_unused_olean_mappings() {
     );
     assert!(
         warm.status.success(),
-        "warm lean failed:\nstdout:\n{}\nstderr:\n{}",
+        "warm build failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&warm.stdout),
         String::from_utf8_lossy(&warm.stderr),
     );
 
-    // Second run with edited source must elaborate with 0 `.olean` sections mapped at `load_images`
-    // and <10% mapped after elaboration.
+    // Second run with edited source and fresh output dir must elaborate with 0 `.olean` sections
+    // mapped at `load_images` and <10% mapped after elaboration.
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(&out_dir).unwrap();
     fs::write(&file, "theorem tiny_check (n : Nat) : n + 0 = n := by simp\n").unwrap();
     let check = run_fixture_command(
-        Command::new(&leap)
-            .args(["lean", "Tiny.lean"])
+        Command::new(bin)
+            .args(["build", "--plan"])
+            .arg(&plan)
+            .arg(&tc)
+            .arg(&out_dir)
+            .arg("Tiny")
             .current_dir(root)
             .env("HOME", &leap_home)
             .env("ELAN_HOME", &elan)
-            .env("LEAP_TOOLCHAIN", toolchain_set())
+            .env("LEAP_TOOLCHAIN", &tc)
             .env("LEAP_NATIVE", "off")
             .env("LEAP_REGION_PACK", "0")
             .env("LEAP_LOG_STARTUP", "1")
@@ -3515,7 +3548,7 @@ fn single_file_defers_unused_olean_mappings() {
     let stderr = String::from_utf8_lossy(&check.stderr);
     assert!(
         check.status.success(),
-        "check lean failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        "check build failed:\nstdout:\n{}\nstderr:\n{stderr}",
         String::from_utf8_lossy(&check.stdout),
     );
     assert!(
