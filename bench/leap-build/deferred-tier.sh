@@ -173,6 +173,12 @@ consumer() {
   [ "$(sed -n 's/^downloaded \([a-z]*\) (.*/\1/p' "$work/$1-get.log" | sort)" = "$(printf '%s\n' $brings | sort)" ] \
     || { cat "$work/$1-get.log" >&2; fail "$1: leap cache get did not download $brings"; }
   [ $# = 2 ] || ls "$HOME/.cache/leap/partial/"*.json > /dev/null 2>&1 || fail "$1: leap cache get left no partial artifact"
+  prepared "$1" "$work/$1-get.log"
+}
+# prepared NAME LOG: a get that printed LOG prepared the dependencies for the first file once, and nothing failed in it.
+prepared() {
+  [ "$(grep -c "^Preparing the dependencies for the first file" "$2")" = 1 ] && ! grep -q "not prepared for the first file" "$2" \
+    || { cat "$2" >&2; fail "$1: leap cache get did not prepare the dependencies"; }
 }
 # partial: how many of the downloaded artifacts are still partial.
 partial() {
