@@ -1,0 +1,1 @@
+- `grind` finds what kind of argument each parameter of a function is once, instead of for every pattern the function occurs in.
