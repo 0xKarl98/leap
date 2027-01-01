@@ -182,6 +182,8 @@ fn of_digits(bytes: impl Iterator<Item = u8>, hash: u64, step: impl Fn(u64, u32)
 /// parts that follow each other, as the kernel writes them. None for sections of no image, or with a name in both parts. They
 /// are not trusted to be the kernel's: [`write`] leaves out a table that is the same alone, and [`rebuild`] checks the whole image.
 fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]> {
+    let count: usize = names.iter().map(|part| part.len() / NAME).sum();
+    if count > MOST_NAMES { return None; }
     // An image has each string once, for the record that has it.
     let mut left = bytes[0].len().checked_add(bytes[1].len())?;
     let mut part = |at: &[u32]| {
@@ -189,7 +191,6 @@ fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]> {
         left = left.checked_sub(len)?;
         bytes_at(bytes, at, len)
     };
-    let count: usize = names.iter().map(|part| part.len() / NAME).sum();
     let (mut keys, mut shown) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for part_of in names {
         if part_of.len() % NAME != 0 { return None; }
@@ -242,6 +243,9 @@ const INDEXERS: usize = 4;
 impl Indexed<'_> {
     fn count(&self) -> usize { self.terms.iter().map(|part| part.len() / TERM).sum() }
 
+    /// Whether an index is made of them: of whole terms, and no more terms and names than [`rebuild`] takes.
+    fn is_taken(&self) -> bool { self.count() <= MOST_TERMS && self.names <= MOST_NAMES && self.terms.iter().all(|part| part.len() % TERM == 0) }
+
     /// How many keys the index has: a term's first child, a constant's name past the terms, and one for all others (the kernel's `hint_index`).
     fn keys(&self) -> Option<usize> { self.count().checked_add(self.names)?.checked_add(1).filter(|&keys| u32::try_from(keys).is_ok()) }
 
@@ -288,7 +292,7 @@ impl Indexed<'_> {
     /// The index of the terms but those in the ranges `without`, which are in order. None for sections of no image. As [`name_tables`] it is not trusted to
     /// be the kernel's.
     fn index(&self, without: &[std::ops::Range<u32>]) -> Option<Index> {
-        if self.count() > MOST_TERMS || self.names > MOST_NAMES || self.terms.iter().any(|part| part.len() % TERM != 0) { return None; }
+        if !self.is_taken() { return None; }
         let keys = self.keys()?;
         let each = keys.div_ceil(INDEXERS);
         let ranges: Vec<_> = (0..INDEXERS).map(|i| (i * each).min(keys)..((i + 1) * each).min(keys)).collect();
@@ -361,6 +365,7 @@ fn not_indexed(image: &[u8], own: &[Section]) -> Option<Vec<std::ops::Range<u32>
         terms: parts(TERMS_SECTION)?, extra: parts(EXTRA_SECTION)?, levels: parts(LEVELS_SECTION)?, nats: parts(NATS_SECTION)?, strs: parts(STRS_SECTION)?,
         bytes: parts(BYTES_SECTION)?, names: of(NAMES_SECTION)?.len() / NAME,
     };
+    if !indexed.is_taken() { return None; }
     let mut has = vec![false; indexed.count()];
     for pair in pairs.chunks_exact(8) { *has.get_mut(u32::from_le_bytes(pair[4..].try_into().expect("4 bytes")) as usize)? = true; }
     let (mut without, mut at) = (Vec::new(), 0u32);
