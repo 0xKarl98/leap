@@ -171,16 +171,27 @@ impl Verdict {
     }
 }
 
-/// A comparison can read a metavariable through a local let value without either term mentioning it.
-/// Reuse those answers within the same metavariable state and local context.
+/// The answers inside the running outermost `isDefEq`, each for the metavariable state and the local context it was
+/// found in, so that the same question has the same answer.
+///
+/// The other caches forget them: a comparison can read a metavariable through a local let value without either term
+/// mentioning it (the entries' flag), and Lean empties its cache on each `isDefEq`, which comparing a structure with a
+/// constructor application calls for each field (`eta_struct`). Where the fields are made of several fields of another
+/// such structure, and so on, the same few comparisons would be made again at each level, a number exponential in
+/// the levels.
 #[derive(Default)]
 pub struct LocalDefEqCache {
-    values: FxHashMap<(DefEqKey, super::Ctx, u32, u32), (u64, Verdict)>,
+    values: FxHashMap<(DefEqKey, super::Ctx, u32, u32), (u64, Verdict, bool)>,
 }
 
 impl super::inst::Caches {
     pub(super) fn clear_defeq_per_call(&mut self) {
         crate::shared::clear_map(&mut self.defeq_local.values);
+        self.clear_defeq_nested();
+    }
+
+    /// What an `isDefEq` inside another one forgets.
+    fn clear_defeq_nested(&mut self) {
         let c = &mut self.defeq;
         if c.is_empty() {
             return;
@@ -239,8 +250,10 @@ impl Meta {
         // Lean's `isExprDefEq` resets the permanent cache on every call: a result without metavariables in `t` and
         // `s` can still depend on metavariables in their free variables' types. Closed problems keep theirs. The call
         // can switch to the caches of another setting, which have an earlier call's results.
-        self.caches.clear_defeq_per_call();
-        for (caches, _) in self.config_stash.iter_mut().flatten() { caches.clear_defeq_per_call(); }
+        let nested = self.defeq_depth > 0;
+        for caches in std::iter::once(&mut *self.caches).chain(self.config_stash.iter_mut().flatten().map(|(caches, _)| &mut **caches)) {
+            if nested { caches.clear_defeq_nested(); } else { caches.clear_defeq_per_call(); }
+        }
         let context = self.defeq_context.replace(super::DefEqContext { lhs: t, rhs: s, local: self.lctx });
         let result = self.checkpoint_defeq(true, |m| m.defeq(t, s));
         self.defeq_context = context;
@@ -1873,11 +1886,11 @@ impl Meta {
         let state = self.state_id();
         let local_key = (key, self.lctx, self.depth, self.level_assign_depth);
         if self.can_unfold_custom.is_none()
-            && let Some((cached_state, r)) = self.caches.defeq_local.values.get(&local_key)
+            && let Some((cached_state, r, let_mvar)) = self.caches.defeq_local.values.get(&local_key)
             && *cached_state == state
         {
             let r = r.clone();
-            self.whnf_let_mvar = true;
+            self.whnf_let_mvar |= *let_mvar;
             return Ok(self.reuse(&r));
         }
         let np = self.postponed.len();
@@ -1897,10 +1910,13 @@ impl Meta {
         let r = r?;
         if np == self.postponed.len() && self.reduction_complete() {
             let verdict = Verdict::new(r, deps);
+            // Diagnostics and traces have what Lean's calls do. The outermost answer has nobody to ask for it again.
+            if self.can_unfold_custom.is_none() && self.state_id() == state
+                && (let_mvar || self.defeq_depth > 0 && !self.opts.diagnostics && !self.trace_enabled(super::trace::Class::IsDefEq))
+            {
+                self.caches.defeq_local.values.insert(local_key, (state, verdict.clone(), let_mvar));
+            }
             if let_mvar {
-                if self.can_unfold_custom.is_none() && self.state_id() == state {
-                    self.caches.defeq_local.values.insert(local_key, (state, verdict));
-                }
             } else if closed && verdict.searches.is_none() {
                 self.caches.defeq_closed.insert(key, verdict);
             } else if perm {
@@ -3292,6 +3308,55 @@ mod tests {
     }
 
     #[test]
+    fn answers_survive_nested_calls_in_the_same_state_alone() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let nat = m.st.cnst(m.k.nat, &[]);
+        let one = m.st.lv.succ(Level(0));
+        let sort = m.st.sort(one);
+        m.env.push(Const { name: m.k.nat, lparams: Vec::new(), ty: sort, kind: Kind::Axiom, unsafe_: false });
+        let f = m.n("f");
+        let ty = m.st.pi(Name::ANON, BI::Default, nat, nat);
+        m.env.push(Const { name: f, lparams: Vec::new(), ty, kind: Kind::Axiom, unsafe_: false });
+        let f = m.st.cnst(f, &[]);
+        let other = m.new_mvar(nat, MKind::Natural);
+        let E::MVar(other) = m.st.get(other) else { unreachable!() };
+        let (x, y) = (m.push_local(Name::ANON, nat, None, BI::Default, false), m.push_local(Name::ANON, nat, None, BI::Default, false));
+        let (lhs, rhs, zero) = (m.st.app(f, x), m.st.app(f, y), m.st.nat_lit(0));
+        let key = (m.defeq_key(lhs, rhs), m.lctx, m.depth, m.level_assign_depth);
+        let steps = |m: &mut Meta| {
+            let before = crate::units::by_path()[crate::units::Path::Defeq as usize];
+            assert!(!m.defeq(lhs, rhs).unwrap());
+            crate::units::by_path()[crate::units::Path::Defeq as usize] - before
+        };
+
+        // The outermost answer isn't kept. Inside another comparison it is, past the calls for the fields of a structure.
+        assert!(steps(&mut m) > 1);
+        assert!(m.caches.defeq_local.values.is_empty());
+        m.defeq_depth = 1;
+        m.caches.defeq.clear();
+        assert!(steps(&mut m) > 1);
+        assert!(m.is_def_eq(nat, nat).unwrap());
+        assert!(m.caches.defeq.is_empty() && m.caches.defeq_local.values.contains_key(&key));
+        assert_eq!(steps(&mut m), 1);
+        assert!(!m.whnf_let_mvar);
+
+        // Another state finds it out again, and the same one doesn't.
+        let saved = m.save();
+        m.assign(other, zero);
+        assert!(steps(&mut m) > 1);
+        m.restore(saved);
+        m.caches.defeq.clear();
+        assert!(steps(&mut m) > 1, "the other state's answer took its place");
+        m.caches.defeq.clear();
+        assert_eq!(steps(&mut m), 1);
+
+        // The next outermost call begins without it.
+        m.defeq_depth = 0;
+        assert!(m.is_def_eq(nat, nat).unwrap());
+        assert!(m.caches.defeq_local.values.is_empty());
+    }
+
+    #[test]
     fn let_value_comparisons_survive_rolled_back_checkpoint() {
         let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
         let nat = m.st.cnst(m.k.nat, &[]);
@@ -3331,7 +3396,7 @@ mod tests {
         assert!(m.assign_epoch > epoch_before);
         assert_eq!(m.state_id(), state_before);
         let key = (m.defeq_key(lhs, rhs), m.lctx, m.depth, m.level_assign_depth);
-        assert_eq!(m.caches.defeq_local.values.get(&key), Some(&(state_before, Verdict { equal: false, hints: true, searches: None })));
+        assert_eq!(m.caches.defeq_local.values.get(&key), Some(&(state_before, Verdict { equal: false, hints: true, searches: None }, true)));
 
         // Rolling back past `id := zero` and assigning `id := one` must NOT reuse the old state_id.
         m.restore(saved);
