@@ -10965,6 +10965,29 @@ fn lsp_files_outside_a_project_import_from_the_servers_directory_or_lean_path() 
     }
 }
 
+/// Commands of most kinds cut off after each of their words, as they are while they are typed: what isn't there yet must not
+/// end the file's process (#1789).
+#[test]
+fn lsp_half_typed_commands_are_elaborated() {
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lsp_half_typed.py");
+    let fixture = Project::temporary("lsp_half_typed");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let lean = root.join("bin/lean");
+    std::os::unix::fs::symlink(&leap, &lean).unwrap();
+    let files = root.join("files");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::write(files.join("lean-toolchain"), env!("LEAN_TOOLCHAIN")).unwrap();
+    let out = run_fixture_command(Command::new("python3").args(["-B", SCRIPT]).args([&lean, &files])
+        .env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache()).env("LEAP_NATIVE", "off")
+        .env("LEAP_NO_INSTR", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH"));
+    let (shown, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{shown}\n{errors}");
+    let result: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert!(result["states"].as_u64() > Some(1000), "{shown}");
+    assert_eq!(result["failed"], serde_json::json!([]), "{errors}");
+}
+
 /// Files of one project open at the same time as in stock's server while the server builds the imports of each (#1087),
 /// which adds to the project's dependency set and to its modules under the files that are opening.
 #[test]
