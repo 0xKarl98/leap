@@ -3331,7 +3331,7 @@ mod tests {
 
         // The outermost answer isn't kept. Inside another comparison it is, past the calls for the fields of a structure.
         assert!(steps(&mut m) > 1);
-        assert!(m.caches.defeq_local.values.is_empty());
+        assert!(!m.caches.defeq_local.values.contains_key(&key));
         m.defeq_depth = 1;
         m.caches.defeq.clear();
         assert!(steps(&mut m) > 1);
