@@ -1552,17 +1552,18 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         fs::write(path, text).unwrap();
     };
     write("widgets/lakefile.lean", "import Lake\nopen Lake DSL System\n\npackage widgets where\n\ntarget stamp pkg : FilePath := do\n  let file := pkg.dir / \"stamp\"\n  \
-        buildFileUnlessUpToDate' file (IO.FS.writeFile file \"\")\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos\n\nlean_lib Tools\n\n\
+        buildFileUnlessUpToDate' file (IO.FS.writeFile file (toString __name__))\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos\n\nlean_lib Tools\n\n\
         lean_lib Stamped where\n  needs := #[stamp, Demos]\n\nlean_lib Checks where\n  needs := if __name__ == Lean.Name.num `widgets 1 then #[Demos] else #[Tools]\n");
-    for (module, text) in [("Widgets", "def widget := 1\n"), ("Demos", "#eval \"the demos are built\"\n"), ("Tools", "#eval \"the tools are built\"\n"), ("Checks", "def check := 1\n")] {
+    for (module, text) in [("Widgets", "def widget := 1\n"), ("Demos", "#eval \"the demos are built\"\n"), ("Tools", "#eval \"the tools are built\"\n"), ("Checks", "def check := 1\n"), ("Stamped", "def stamped := 1\n")] {
         write(&format!("widgets/{module}.lean"), text);
     }
     write("other/lakefile.toml", "name = \"other\"\n");
     let require = |name: &str| format!("[[require]]\nname = \"{name}\"\npath = \"../{name}\"\n\n");
     // Lake takes the last requirement first: in the third workspace, the package has another one before it.
     for (ws, requires) in [("first", require("widgets")), ("second", require("widgets")), ("third", require("widgets") + &require("other"))] {
-        write(&format!("{ws}/lakefile.toml"), &format!("name = \"{ws}\"\n\n{requires}[[lean_lib]]\nname = \"Root\"\n"));
+        write(&format!("{ws}/lakefile.toml"), &format!("name = \"{ws}\"\n\n{requires}[[lean_lib]]\nname = \"Root\"\n\n[[lean_lib]]\nname = \"Uses\"\n"));
         write(&format!("{ws}/Root.lean"), "import Widgets\n");
+        write(&format!("{ws}/Uses.lean"), "import Stamped\n");
         write(&format!("{ws}/lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n"));
     }
     let build = |ws: &str, target: &str| {
@@ -1587,6 +1588,13 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
     for (ws, built, other) in [("first", "demos", "tools"), ("second", "demos", "tools"), ("third", "tools", "demos")] {
         let text = build(ws, "Checks");
         assert!(text.contains(&format!("the {built} are built")) && !text.contains(&format!("the {other} are built")), "{ws}:\n{text}");
+    }
+    // A target runs at its package's place in the workspace that builds it.
+    for (ws, place) in [("first", "widgets.1"), ("second", "widgets.1"), ("third", "widgets.2")] {
+        for built in [format!("{ws}/.lake"), "widgets/.lake".into()] { fs::remove_dir_all(root.join(built)).unwrap(); }
+        for built in ["widgets/stamp", "widgets/stamp.trace"] { let _ = fs::remove_file(root.join(built)); }
+        build(ws, "Uses");
+        assert_eq!(fs::read_to_string(root.join("widgets/stamp")).unwrap(), place, "{ws}");
     }
 }
 
