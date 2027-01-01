@@ -8692,7 +8692,10 @@ impl Workspace {
                                 image(ImageOf::Here);
                                 log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000))
                             }
-                            Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
+                            Some(Err(e)) => {
+                                image(ImageOf::Here);
+                                log_warn(cfg, &format!("warning: the leap cache: {package}: {e}"))
+                            }
                             None => {}
                         }
                         Ok(got)
@@ -9756,17 +9759,15 @@ impl Workspace {
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
         // What a first file reads of the dependencies is made while the kernel image downloads.
-        let (mut warming, mut is_ready) = (None, false);
+        let mut warming = None;
         let got = self.admit_archives_with(&plan, &native_keys, downloads, &mut |image| match image {
             ImageOf::Coming if !full => {
                 warming = self.first_set(&plan, &native_keys, cfg).and_then(|set| self.start_ready(&plan, &set, SetImage::Coming, cfg));
             }
             ImageOf::Coming => {}
-            ImageOf::Here => if let Some(warming) = &mut warming {
-                warming.image_is_here();
-                is_ready = true;
-            },
+            ImageOf::Here => if let Some(warming) = &mut warming { warming.image_is_here(); },
         }, cfg);
+        let is_ready = warming.is_some();
         drop(warming);
         match got {
             crate::build::dependency_cache::Got::Unpacked { .. } => {}
@@ -14658,7 +14659,7 @@ fn own_build(cmd: &mut Command) {
     cmd.env_remove(crate::build::DEFER_ROOTS).env_remove(crate::build::ONLY_CACHED);
 }
 
-/// A kernel image that archives bring ([`Workspace::admit_archives_with`]): all that they hold is admitted but it, and then it too.
+/// A kernel image that archives bring ([`Workspace::admit_archives_with`]): all that they hold is admitted but it, and then it is too, or refused.
 enum ImageOf {
     Coming,
     Here,
