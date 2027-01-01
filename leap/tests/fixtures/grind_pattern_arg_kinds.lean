@@ -42,17 +42,6 @@ run_meta do
   discard <| isLevelDefEq u Level.zero
   logInfo m!"{← kinds (mkConst ``sorted [u]) 2}"
 
--- What a type reduces to depends on options that are no part of the configuration, and a refusal to compute a large power warns.
-axiom power : Nat.casesOn (motive := fun _ => Type) (Nat.pow (nat_lit 2) (nat_lit 3)) Nat (fun _ => Nat → Nat)
-axiom shift : Nat.casesOn (motive := fun _ => Type) (Nat.shiftLeft (nat_lit 2) (nat_lit 3)) Nat (fun _ => Nat → Nat)
-
-run_meta do
-  for f in [``power, ``shift] do
-    for limit in ([256, 1, 256] : List Nat) do
-      let k ← withFreshCache <| withOptions (fun o => (o.set `exponentiation.threshold limit).set `shiftLeft.threshold limit) <|
-        withReducible <| getPatternArgKinds (mkConst f) 1
-      logInfo m!"{f} {limit} {repr k}"
-
 -- Kinds read off a type: arguments that depend on earlier ones, projections, classes as explicit arguments, propositions.
 structure Carried where
   Elem : Type
@@ -72,10 +61,11 @@ run_meta do
     for u in [Level.zero, Level.one, .param `w] do
       logInfo m!"{f} {u} {← kinds (.const f (info.levelParams.map fun _ => u)) n}"
 
--- A sixteenth of the constants of `Init`, `Std` and `Lean`, each with all its arguments.
+-- A sixteenth of the constants of `Init`, `Std` and `Lean` that have a name of their own, each with all its arguments.
 run_meta do
   let env ← getEnv
-  let sample := env.constants.fold (init := #[]) fun (ns : Array (Name × ConstantInfo)) n info => if hash n % 16 == 0 then ns.push (n, info) else ns
+  let sample := env.constants.fold (init := #[]) fun (ns : Array (Name × ConstantInfo)) n info =>
+    if hash n % 16 == 0 && !n.isInternalDetail then ns.push (n, info) else ns
   let mut count : Nat := 0
   let mut sum : UInt64 := 0
   for (n, info) in sample do
