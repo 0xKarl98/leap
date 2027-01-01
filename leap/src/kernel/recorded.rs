@@ -178,20 +178,25 @@ enum Universe {
     IMax(u32, u32),
 }
 
-enum Term<'a> {
+enum Term {
     Bound(u32),
     Sort(u32),
     /// With its universe levels, among [`KernelSection::arguments`].
-    Const(Row, std::ops::Range<usize>),
+    /// A constant and the place of its universes in `arguments`, with their number.
+    Const(Row, u32, u32),
     App(u32, u32),
     Lam(u32, u32),
     Pi(u32, u32),
     Let(u32, u32, u32),
     Proj(Row, u32, u32),
     /// Its digits, from the lowest.
-    Nat(&'a [u8]),
-    Str(&'a [u8]),
+    /// The places of literals' bytes in `literals`.
+    Nat(u32),
+    Str(u32),
 }
+
+// The section of a module with large types has millions.
+const _: () = assert!(size_of::<Term>() == 20);
 
 struct Declared {
     name: u32,
@@ -211,7 +216,8 @@ struct KernelSection<'a> {
     referenced: Vec<(&'a str, &'a Hash)>,
     universes: Vec<Universe>,
     arguments: Vec<u32>,
-    terms: Vec<Term<'a>>,
+    literals: Vec<&'a [u8]>,
+    terms: Vec<Term>,
     declared: Vec<Declared>,
 }
 
@@ -283,15 +289,19 @@ impl<'a> Reader<'a> {
     }
 
     /// The term after `before` others, in a section of `universes` levels.
-    fn term(&mut self, before: usize, universes: usize, arguments: &mut Vec<u32>, declaration: impl Fn(Row) -> Result<Row, String>) -> Result<Term<'a>, String> {
+    fn term(&mut self, before: usize, universes: usize, arguments: &mut Vec<u32>, literals: &mut Vec<&'a [u8]>, declaration: impl Fn(Row) -> Result<Row, String>) -> Result<Term, String> {
+        let mut literal = |bytes| {
+            literals.push(bytes);
+            literals.len() as u32 - 1
+        };
         Ok(match self.byte()? {
             0 => Term::Bound(self.u32()?),
             1 => Term::Sort(self.own(universes)?),
             2 => {
                 let constant = declaration(self.row()?)?;
-                let start = arguments.len();
+                let start = arguments.len() as u32;
                 for _ in 0..self.u32()? { arguments.push(self.own(universes)?); }
-                Term::Const(constant, start..arguments.len())
+                Term::Const(constant, start, arguments.len() as u32 - start)
             }
             3 => Term::App(self.own(before)?, self.own(before)?),
             4 => Term::Lam(self.own(before)?, self.own(before)?),
@@ -300,9 +310,9 @@ impl<'a> Reader<'a> {
             7 => Term::Proj(declaration(self.row()?)?, self.u32()?, self.own(before)?),
             8 => {
                 let digits = self.u32()? as usize;
-                Term::Nat(self.bytes(digits.checked_mul(4).ok_or(CUT)?)?)
+                Term::Nat(literal(self.bytes(digits.checked_mul(4).ok_or(CUT)?)?))
             }
-            9 => Term::Str(self.blob()?),
+            9 => Term::Str(literal(self.blob()?)),
             _ => return Err(LAYOUT.into()),
         })
     }
@@ -347,8 +357,10 @@ fn read<'a>(bytes: &'a [u8], names: &mut Names<'a>) -> Result<KernelSection<'a>,
         None if row.slot as usize >= referenced.len() => Err(LAYOUT.to_owned()),
         _ => Ok(row),
     };
-    let (mut terms, mut arguments) = (Vec::new(), Vec::new());
-    for i in 0..r.u32()? as usize { terms.push(r.term(i, universes.len(), &mut arguments, present)?); }
+    let count = r.u32()? as usize;
+    // A term takes five bytes at least.
+    let (mut terms, mut arguments, mut literals) = (Vec::with_capacity(count.min(r.0.len() / 5)), Vec::new(), Vec::new());
+    for i in 0..count { terms.push(r.term(i, universes.len(), &mut arguments, &mut literals, present)?); }
     let declaration = |row: Row| row.own().and_then(|i| declared.get(i as usize)).map(|&(name, _)| name).ok_or_else(|| LAYOUT.to_owned());
     let mut position = FxHashMap::default();
     let mut out = Vec::with_capacity(declared.len());
@@ -439,7 +451,7 @@ fn read<'a>(bytes: &'a [u8], names: &mut Names<'a>) -> Result<KernelSection<'a>,
         out.push(Declared { name, recorded: Recorded { lparams, unsafe_, kind }, terms: own, proof });
     }
     if !r.0.is_empty() { return Err("bytes after a kernel section".into()); }
-    Ok(KernelSection { module, referenced, universes, arguments, terms, declared: out })
+    Ok(KernelSection { module, referenced, universes, arguments, literals, terms, declared: out })
 }
 
 /// A module's Constants section with the Kernel section that records the same constants, as [`check`] found them.
@@ -883,7 +895,7 @@ pub(crate) fn row_is(imports: &mut dyn Imports, module: &str, kernel: &Hash, row
     let c = Const { name, lparams: vec![], ty: st.cnst(name, &[]), kind: crate::env::Kind::Axiom, unsafe_: false };
     let bytes = crate::build::const_section::write(&st, &[&c], &crate::env::Env::new(vec![]));
     let listing = ConstSection::parse(&bytes)?;
-    let section = KernelSection { module: "", referenced: vec![(module, kernel)], universes: vec![], arguments: vec![], terms: vec![Term::Const(Row { slot: 0, index: row }, 0..0)], declared: vec![] };
+    let section = KernelSection { module: "", referenced: vec![(module, kernel)], universes: vec![], arguments: vec![], literals: vec![], terms: vec![Term::Const(Row { slot: 0, index: row }, 0, 0)], declared: vec![] };
     let names = Names { numbers: FxHashMap::default(), parts: vec![(0, Part::Num(0))] };
     let mut walk = Walk::new(&listing, &section, names, Table::new(listing.name_count(), |id| listing.name_part(id)), imports);
     walk.same(listing.terms(0).ty, 0)
@@ -1163,7 +1175,8 @@ mod tests {
         let numbers = [0u8, 5, 6].map(num_bigint::BigUint::from).into_iter().chain([64, 130].map(|shift| (num_bigint::BigUint::from(1u8) << shift) + 5u8)).collect::<Vec<_>>();
         let strings = ["", "ü", "u"];
         let digits: Vec<Vec<u8>> = numbers.iter().map(word).collect();
-        let terms: Vec<Term<'_>> = digits.iter().map(|d| Term::Nat(d)).chain(strings.iter().map(|s| Term::Str(s.as_bytes()))).collect();
+        let literals: Vec<&[u8]> = digits.iter().map(|d| &d[..]).chain(strings.iter().map(|s| s.as_bytes())).collect();
+        let terms: Vec<Term> = (0..literals.len() as u32).map(|i| if (i as usize) < digits.len() { Term::Nat(i) } else { Term::Str(i) }).collect();
         let mut values: Vec<Expr> = numbers.iter().map(|n| match u64::try_from(n) {
             Ok(n) => st.nat_lit(n),
             Err(_) => { let n = st.ex.bignats.intern(n.clone()); st.mk(E::BigNat(n)) }
@@ -1179,7 +1192,7 @@ mod tests {
         let bytes = listing(&st, &constants);
         let listing = ConstSection::parse(&bytes).unwrap();
         let count = terms.len();
-        let kernel = KernelSection { module: "", referenced: vec![], universes: vec![], arguments: vec![], terms, declared: vec![] };
+        let kernel = KernelSection { module: "", referenced: vec![], universes: vec![], arguments: vec![], literals, terms, declared: vec![] };
         for i in 0..count {
             for j in 0..count {
                 let mut alone = Alone;

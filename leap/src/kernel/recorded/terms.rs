@@ -124,8 +124,8 @@ impl<'a, 's, F: Fn(u32) -> (u32, Part<'a>)> Walk<'a, 's, F> {
             let same = match (self.listing.expr_view(node), &kernel.terms[term as usize]) {
                 (E::BVar(i), Term::Bound(j)) => i == *j,
                 (E::Sort(a), Term::Sort(b)) => self.same_level(a.0, *b),
-                (E::Const(name, levels), Term::Const(row, args)) => {
-                    let (levels, args) = (self.listing.level_list(levels.0), &kernel.arguments[args.clone()]);
+                (E::Const(name, levels), &Term::Const(ref row, start, count)) => {
+                    let (levels, args) = (self.listing.level_list(levels.0), &kernel.arguments[start as usize..][..count as usize]);
                     levels.len() == args.len() && levels.zip(args).all(|(a, &b)| self.same_level(a, b)) && self.same_constant(name.0, *row)?
                 }
                 (E::App(a, b), Term::App(c, d)) | (E::Lam(_, _, a, b), Term::Lam(c, d)) | (E::Pi(_, _, a, b), Term::Pi(c, d)) => {
@@ -140,9 +140,9 @@ impl<'a, 's, F: Fn(u32) -> (u32, Part<'a>)> Walk<'a, 's, F> {
                     self.todo.push((a.0, *b));
                     i == *j && self.same_constant(name.0, *row)?
                 }
-                (E::Nat(n), Term::Nat(digits)) => same_number(&n.to_le_bytes(), digits),
-                (E::BigNat(n), Term::Nat(digits)) => same_number(self.listing.bignat(n), digits),
-                (E::Str(s), Term::Str(bytes)) => self.listing.str_lit(s) == *bytes,
+                (E::Nat(n), Term::Nat(digits)) => same_number(&n.to_le_bytes(), kernel.literals[*digits as usize]),
+                (E::BigNat(n), Term::Nat(digits)) => same_number(self.listing.bignat(n), kernel.literals[*digits as usize]),
+                (E::Str(s), Term::Str(bytes)) => self.listing.str_lit(s) == kernel.literals[*bytes as usize],
                 _ => false,
             };
             if !same { return Ok(false); }
