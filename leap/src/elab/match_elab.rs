@@ -670,7 +670,8 @@ impl<C: Core> Elab<C> {
                     None => Err(ex),
                 }
             };
-            let Some((idx, path)) = self.pattern_refinement.take() else { return throw(self, first, ex) };
+            // Only for a pattern whose type mismatches (stock's `PatternElabException`) does the first attempt's error count.
+            let Some((idx, path)) = self.pattern_refinement.take() else { return Err(ex) };
             let discr = discrs[idx].clone();
             let Some(index) = self.index_to_include(discr.expr, &path)? else { return throw(self, first, ex) };
             let mut present = false;
