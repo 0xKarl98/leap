@@ -2166,6 +2166,41 @@ mod tests {
         assert_eq!(task_value(&mut rt, outer).unwrap().borrow().unbox(), 5);
     }
 
+    /// A command that goes on only after the open scope doesn't go before the scope's tasks: they would wait for it while an
+    /// event can still come.
+    #[test]
+    fn a_scopes_tasks_go_before_a_command_around_it() {
+        let mut rt = Rt::new(Scoped { open: 0, running: 0 });
+        Scoped::enter(&mut rt, 1);
+        let (promise, own) = waiting_task(&mut rt, 7);
+        Scoped::enter(&mut rt, 0);
+        let gate = new_promise(&mut rt);
+        let opened = gate.borrow().task().to_owned();
+        let command = pending_task(&mut rt, Obj::scalar(0));
+        let handle = command.clone();
+        spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            let number = rt.tasks.begin_command();
+            task_value(rt, opened)?;
+            rt.tasks.end_command(number);
+            complete(rt, handle.borrow(), Obj::scalar(5))
+        });
+        Scoped::enter(&mut rt, 1);
+        let sleeper = pending_task(&mut rt, Obj::scalar(0));
+        let handle = sleeper.clone();
+        spawn(&mut rt, sleeper.clone(), HostState::default(), move |rt| {
+            sleep(rt, 200)?;
+            complete(rt, handle.borrow(), Obj::scalar(3))
+        });
+        resolve(&mut rt, gate.borrow(), Obj::scalar(0)).unwrap();
+        resolve(&mut rt, promise.borrow(), Obj::scalar(0)).unwrap();
+        assert_eq!(task_value(&mut rt, own).unwrap().borrow().unbox(), 7);
+        assert!(sleeper.borrow().task_result().is_none(), "the scope's task waited for the command");
+        finish_scope(&mut rt);
+        assert!(command.borrow().task_result().is_none());
+        Scoped::enter(&mut rt, 0);
+        assert_eq!(task_value(&mut rt, command).unwrap().borrow().unbox(), 5);
+    }
+
     /// Waiting inside a scope for a task of the one around it can't end, and says why.
     #[test]
     fn waiting_in_a_scope_for_a_task_around_it_fails() {
