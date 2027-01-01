@@ -449,7 +449,7 @@ fn build_base_world(
         for (pos, &idx) in wave.iter().enumerate() {
             let delta = wave_deltas[pos].take().expect("wave delta")?;
             uses_lean_map.insert(delta.module_name.clone(), uses_lean[idx]);
-            world.apply_delta(&delta, true);
+            world.apply_delta_owned(delta, true);
         }
     }
     drop(waves);

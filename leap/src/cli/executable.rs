@@ -2184,18 +2184,10 @@ impl Programs {
                 .enumerate()
                 .all(|(idx, opt)| opt.is_none_or(|h| h == tasks[idx].art_hash))
         {
-            let mut adopted = 0usize;
             for (idx, opt) in hw.applied_art_hashes.iter().enumerate() {
                 if opt.is_some() {
                     applied_to_world[idx] = true;
-                    adopted += 1;
                 }
-            }
-            if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
-                eprintln!(
-                    "direct-llvm: adopted preloaded ExeWorld ({adopted}/{} modules)",
-                    tasks.len()
-                );
             }
             lazy_world = Some(hw.world);
         }
@@ -2204,24 +2196,36 @@ impl Programs {
                             deltas: &mut [Option<lean_native::exe_meta::ModuleWorldDelta>],
                             applied_to_world: &mut [bool],
                             cached_world_info: &[Option<(u64, Hash)>],
-                            tasks: &[LlvmTask<'_>],
-                            needed_mask: &lean_native::exe_meta::ModSet|
+                            tasks: &[LlvmTask<'_>]|
          -> Result<(), DirectLinkErr> {
             let to_load: Vec<usize> = topo_indices
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    needed_mask.contains(idx as u32)
-                        && !applied_to_world[idx]
+                    !applied_to_world[idx]
                         && deltas[idx].is_none()
                         && cached_world_info[idx].is_some()
                 })
                 .collect();
+            let need_base = lazy_world.is_none();
+            let mut base_result: Option<Result<lean_native::exe_meta::ExeWorld, String>> = None;
             if !to_load.is_empty() {
+                let overlap_base = need_base && jobs > 1;
                 let next = AtomicUsize::new(0);
-                let worker_count = jobs.min(to_load.len()).max(1);
+                let worker_count = if overlap_base {
+                    (jobs - 1).min(to_load.len()).max(1)
+                } else {
+                    jobs.min(to_load.len()).max(1)
+                };
                 let results = std::sync::Mutex::new(Vec::with_capacity(to_load.len()));
+                let base_slot = std::sync::Mutex::new(None);
                 leap_sys::process::scope(|s| {
+                    if overlap_base {
+                        s.spawn(|| {
+                            let res = llvm::load_base_world(ws_base, &self.base_key, jobs);
+                            *base_slot.lock().expect("base world lock") = Some(res);
+                        });
+                    }
                     for _ in 0..worker_count {
                         s.spawn(|| {
                             let mut local = Vec::new();
@@ -2246,12 +2250,14 @@ impl Programs {
                         });
                     }
                 });
+                base_result = base_slot.into_inner().expect("base world result");
                 for (idx, d) in results.into_inner().expect("delta load results") {
                     deltas[idx] = d;
                 }
             }
-            if lazy_world.is_none() {
-                let mut w = llvm::load_base_world(ws_base, &self.base_key, jobs)
+            if need_base {
+                let mut w = base_result
+                    .unwrap_or_else(|| llvm::load_base_world(ws_base, &self.base_key, jobs))
                     .map_err(|e| DirectLinkErr::Fatal(format!("building {}: {e}", file.display())))?;
                 // Pre-intern every workspace task in `0..tasks.len()` order so `idx as u32`
                 // matches `world.module_id(&task_exe_names[idx])` identically.
@@ -2262,10 +2268,16 @@ impl Programs {
                 *lazy_world = Some(w);
             }
             let world = lazy_world.as_mut().expect("world initialized");
+            let additional_decls: usize = topo_indices
+                .iter()
+                .filter(|&&i| !applied_to_world[i])
+                .filter_map(|&i| deltas[i].as_ref().map(|d| d.ir_decls.len()))
+                .sum();
+            world.reserve_decls(additional_decls);
             for &prev_idx in &topo_indices {
-                if needed_mask.contains(prev_idx as u32) && !applied_to_world[prev_idx] {
+                if !applied_to_world[prev_idx] {
                     if let Some(prev_delta) = deltas[prev_idx].take() {
-                        world.apply_delta(&prev_delta, false);
+                        world.apply_delta_owned(prev_delta, false);
                         applied_to_world[prev_idx] = true;
                     } else if cached_world_info[prev_idx].is_some() {
                         let t = &tasks[prev_idx];
@@ -2277,7 +2289,7 @@ impl Programs {
                             &import_closures[prev_idx],
                         )
                         .map_err(|e| DirectLinkErr::Fatal(format!("building {}: {e}", file.display())))?;
-                        world.apply_delta(&d, false);
+                        world.apply_delta_owned(d, false);
                         applied_to_world[prev_idx] = true;
                     }
                 }
@@ -2330,17 +2342,12 @@ impl Programs {
             }
 
             if !miss_positions.is_empty() {
-                let mut needed_mask = lean_native::exe_meta::ModSet::default();
-                for &pos in &miss_positions {
-                    needed_mask.union_with(&import_closures[wave[pos]]);
-                }
                 ensure_world(
                     &mut lazy_world,
                     &mut deltas,
                     &mut applied_to_world,
                     &cached_world_info,
                     &tasks,
-                    &needed_mask,
                 )?;
                 let world_ref = lazy_world.as_ref().expect("world initialized");
                 let next_miss = AtomicUsize::new(0);
@@ -2472,18 +2479,12 @@ impl Programs {
             if check && needs_lake {
                 return Err(DirectLinkErr::Refused("native inputs changed".into()));
             }
-            let mut needed_mask = lean_native::exe_meta::ModSet::default();
-            for &idx in &dirty_indices {
-                needed_mask.insert(idx as u32);
-                needed_mask.union_with(&import_closures[idx]);
-            }
             ensure_world(
                 &mut lazy_world,
                 &mut deltas,
                 &mut applied_to_world,
                 &cached_world_info,
                 &tasks,
-                &needed_mask,
             )?;
             // Release Phase 1/2 scratch structures before parallel emission and `opt`/`llc`.
             drop(deltas);

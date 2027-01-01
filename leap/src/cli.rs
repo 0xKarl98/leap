@@ -6710,7 +6710,6 @@ impl Workspace {
                         pipe.seed_artifact(m, entry.artifact, p);
                     }
                 }
-                pipe.finish_seeding();
             }
             let unbuilt_len = unbuilt.len();
             let total = replayed_count + unbuilt_len;
@@ -6879,7 +6878,7 @@ impl Workspace {
                     build.env_remove("LEAP_EXACT_TARGETS");
                 }
             }
-            if exe_pipeline.as_ref().is_some_and(|p| p.uses_spare_cores()) {
+            if exe_pipeline.is_some() {
                 build.env("LEAP_REPORT_SPARE_CORES", "1");
             } else {
                 build.env_remove("LEAP_REPORT_SPARE_CORES");

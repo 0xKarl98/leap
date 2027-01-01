@@ -1112,51 +1112,6 @@ LEAN
       echo 'pipelined direct-LLVM executable differs from final-path build' >&2
       exit 1
     }
-
-    # 3. Single-module root edit with preload (-j 2) vs non-preload (-j 1): verify handoff adoption
-    #    and byte-identical output.
-    cat >DiamondMain.lean <<'LEAN'
-import Left
-import Right
-initialize do
-  IO.println "diamond-init"
-def main : IO Unit := do
-  IO.println s!"total={leftVal 5 + rightVal 7}"
-LEAN
-    LEAP_LOG_STARTUP=1 "$leap" --offline -j 2 build diamond_exe >preload-root.log 2>&1 || { cat preload-root.log; exit 1; }
-    if launcher; then echo 'expected native diamond_exe (preload root edit)' >&2; exit 1; fi
-    grep -F 'direct-llvm: adopted preloaded ExeWorld' preload-root.log || { cat preload-root.log; exit 1; }
-    test "$("$file")" = "$(printf 'diamond-init\ntotal=71')"
-    cp "$file" "$work/diamond-preload-root"
-
-    rm -rf .lake/leap/executables "$file"
-    "$leap" --offline -j 1 build diamond_exe
-    if launcher; then echo 'expected native diamond_exe (-j 1 root edit)' >&2; exit 1; fi
-    test "$("$file")" = "$(printf 'diamond-init\ntotal=71')"
-    cmp -s "$work/diamond-preload-root" "$file" || {
-      echo 'preloaded single-module root edit differs from -j 1 build' >&2
-      exit 1
-    }
-
-    # 4. Non-root body-only edit (Leaf.lean): preload holds all cached modules while -j 1 scopes
-    #    ensure_world to Leaf's own closure; both must produce byte-identical ELFs.
-    cat >Leaf.lean <<'LEAN'
-def leafConst : Nat := 19
-def leafStep (f : Nat → Nat) (n : Nat) : Nat := f (n + leafConst)
-LEAN
-    "$leap" --offline -j 2 build diamond_exe
-    if launcher; then echo 'expected native diamond_exe (preload non-root edit)' >&2; exit 1; fi
-    test "$("$file")" = "$(printf 'diamond-init\ntotal=77')"
-    cp "$file" "$work/diamond-preload-leaf"
-
-    rm -f .lake/leap/executables/direct-llvm-obj/*Leaf* "$file"
-    "$leap" --offline -j 1 build diamond_exe
-    if launcher; then echo 'expected native diamond_exe (-j 1 scoped non-root edit)' >&2; exit 1; fi
-    test "$("$file")" = "$(printf 'diamond-init\ntotal=77')"
-    cmp -s "$work/diamond-preload-leaf" "$file" || {
-      echo 'preloaded non-root body edit differs from -j 1 scoped build' >&2
-      exit 1
-    }
   )
 fi
 
