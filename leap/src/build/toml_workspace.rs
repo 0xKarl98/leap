@@ -1796,25 +1796,22 @@ fn is_standard_lake_env(name: &str) -> bool {
     )
 }
 
-fn pkg_config_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(root) = crate::cli::exe_root() {
-        let p = root.join("programs/package-configs");
-        if p.is_dir() {
-            dirs.push(p);
-        }
-    }
-    if let Some(tc) = std::env::var_os("LEAP_TOOLCHAIN") {
-        let p = PathBuf::from(tc).join("package-configs");
-        if p.is_dir() && !dirs.contains(&p) {
-            dirs.push(p);
-        }
+/// Where evaluated configurations are, those of every place and those of their own.
+enum PkgConfigDir {
+    /// A release's: each for every place.
+    Shipped(PathBuf),
+    /// The user's cache: each for the place where it was evaluated ([`place_of`]).
+    Evaluated(PathBuf),
+}
+
+fn pkg_config_search_dirs() -> Vec<PkgConfigDir> {
+    let mut shipped: Vec<PathBuf> = Vec::new();
+    for root in [crate::cli::exe_root().map(|root| root.join("programs")), std::env::var_os("LEAP_TOOLCHAIN").map(PathBuf::from)].into_iter().flatten() {
+        let dir = root.join("package-configs");
+        if dir.is_dir() && !shipped.contains(&dir) { shipped.push(dir); }
     }
     let user = crate::elab::lean_meta::cache_dir().join("package-configs");
-    if user.is_dir() && !dirs.contains(&user) {
-        dirs.push(user);
-    }
-    dirs
+    shipped.into_iter().map(PkgConfigDir::Shipped).chain(std::iter::once(PkgConfigDir::Evaluated(user))).collect()
 }
 
 fn write_pkg_config_entry(dir: &Path, key: &str, entry: &LeanPkgCacheEntry) -> std::io::Result<()> {
@@ -1847,7 +1844,7 @@ pub fn write_bundled_pkg_config(
     let taken = (|| {
         let opts = extracted.lake_opts.iter().map(|(k, v)| Some((LeanName::parse(k)?, v.clone()))).collect::<Option<Vec<_>>>()?;
         let mut obs = super::plan_cache::ObservedRecorder::new();
-        lookup_lean_pkg_config(&mut obs, &[dir.to_path_buf()], toolchain_key, PathBuf::from(&extracted.pkg_dir), source_bytes, &opts, 1, None)
+        lookup_lean_pkg_config(&mut obs, &[PkgConfigDir::Shipped(dir.to_path_buf())], toolchain_key, PathBuf::from(&extracted.pkg_dir), source_bytes, &opts, 1, None)
     })();
     if taken.is_none() { return Err(std::io::Error::other("no project would take this configuration")); }
     Ok(key)
@@ -2008,7 +2005,7 @@ fn read_observed_bytes(obs: &mut super::plan_cache::ObservedRecorder, path: &Pat
 
 fn lookup_lean_pkg_config(
     obs: &mut super::plan_cache::ObservedRecorder,
-    dirs: &[PathBuf],
+    dirs: &[PkgConfigDir],
     toolchain_key: &str,
     pkg_dir: PathBuf,
     source_bytes: &[u8],
@@ -2028,8 +2025,12 @@ fn lookup_lean_pkg_config(
         .map(|(k, v)| (k.to_string_escaped(), v.clone()))
         .collect();
     let place = place_of(ws_idx, assigned_name.as_ref());
-    let files = [None, Some(place.as_str())].map(|place| format!("{}.json", package_config_key(toolchain_key, source_bytes, &opts_pairs, place)));
-    for candidate in dirs.iter().flat_map(|dir| files.iter().map(move |file| dir.join(file))) {
+    for dir in dirs {
+        let (dir, place) = match dir {
+            PkgConfigDir::Shipped(dir) => (dir, None),
+            PkgConfigDir::Evaluated(dir) => (dir, Some(place.as_str())),
+        };
+        let candidate = dir.join(format!("{}.json", package_config_key(toolchain_key, source_bytes, &opts_pairs, place)));
         let Ok(bytes) = std::fs::read(&candidate) else { continue };
         let Ok(entry) = serde_json::from_slice::<LeanPkgCacheEntry>(&bytes) else { continue };
         if entry.version != PKG_CONFIG_CACHE_VERSION {
