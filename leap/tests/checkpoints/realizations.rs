@@ -3041,4 +3041,6 @@ fn induction_principle_records_by_asking_declaration() {
     let out = project.0.join("readers");
     let stderr = run_build(&project, &out, "CompPoly", &[("LEAP_TEST_PROOF_WORKERS", "2".into())]);
     assert_eq!(statuses(&out, &stderr), files.map(|(name, _)| name), "{stderr}");
+    // The seven asynchronous theorems of the producer, and those of the consumer.
+    assert_eq!(stderr.matches("proof reader: completed=7 resumed=0 ").count(), 2, "{stderr}");
 }
