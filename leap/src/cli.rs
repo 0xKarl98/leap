@@ -14663,11 +14663,11 @@ fn lake_sysroot<'a>(sysroot: &'a Path, leap: &Path) -> Result<(&'a Path, String)
         }
     }
     #[cfg(not(target_os = "macos"))]
-    for (file, text) in link_placeholders() {
+    for (file, contents) in link_placeholders(&std::path::absolute(sysroot).map_err(|e| format!("{}: {e}", sysroot.display()))?) {
         let dest = sysroot.join("lib").join(file);
-        if std::fs::read(&dest).ok().as_deref() != Some(text.as_bytes()) {
+        if std::fs::read_to_string(&dest).ok().as_ref() != Some(&contents) {
             std::fs::create_dir_all(dest.parent().expect("a directory below lib"))
-                .and_then(|()| write_atomic(&dest, text.as_bytes()))
+                .and_then(|()| write_atomic(&dest, contents.as_bytes()))
                 .map_err(|e| format!("{}: {e}", dest.display()))?;
         }
     }
@@ -14675,18 +14675,24 @@ fn lake_sysroot<'a>(sysroot: &'a Path, leap: &Path) -> Result<(&'a Path, String)
     Ok((sysroot, search))
 }
 
-/// The libraries that a link of a shared library with Lean's flags names (`LINKER_FLAGS_SHARED`), or a lakefile itself
-/// (`-lleanshared`), as files without symbols below a Lake sysroot's `lib`. A Lean process has the functions of
-/// Lean's own that the library calls, and finds them when it loads it. `lib/lean` is the toolchain's library directory
-/// (`-L`). `placeholders` has the other projects' libraries, which a toolchain brings along: LakeOptions' `nativesInstall`
-/// has the system's own searched first, and loading a library that needed one names it (`capi::missing_library`).
+/// Files without symbols below `lib` of the Lake sysroot at the absolute path `sysroot`, in the place of the libraries that a
+/// link of a shared library with Lean's flags names (`LINKER_FLAGS_SHARED`), or a lakefile itself (`-lleanshared`): Lake
+/// links with the system's C compiler there. A Lean process has the functions of Lean's own that such a library calls, and
+/// finds them when it loads it.
+///
+/// `lib/lean` is the toolchain's library directory (`-L`). `lib/placeholders` has the libraries of others that a toolchain
+/// brings along, for a system that lacks them, and a linker script that LakeOptions' `nativesInstall` puts before Lean's
+/// flags: GNU ld and lld search its directory after all others, so that they find the system's own libraries first. A `-L`
+/// would come before the directories that GNU ld searches by itself.
 #[cfg(not(target_os = "macos"))]
-fn link_placeholders() -> impl Iterator<Item = (String, &'static str)> {
+fn link_placeholders(sysroot: &Path) -> impl Iterator<Item = (String, String)> {
+    let search = format!("SEARCH_DIR(\"{}\")\n", sysroot.join("lib/placeholders").display());
     // A linker reads a library that is text as a script, by its path as well as by `-l`.
     let lean = ["leanshared", "leanshared_1", "leanshared_2", "leanshared_3", "Init_shared", "Lake_shared"];
     let others = ["cadical", "c++", "c++abi", "gmp", "uv", "ssl", "crypto"];
-    lean.into_iter().map(|lib| (format!("lean/lib{lib}.so"), "/* A Lean process has these functions. */\n"))
-        .chain(others.into_iter().map(|lib| (format!("placeholders/lib{lib}.a"), "!<arch>\n")))
+    std::iter::once(("placeholders/search.ld".to_owned(), search))
+        .chain(lean.into_iter().map(|lib| (format!("lean/lib{lib}.so"), "/* A Lean process has these functions. */\n".to_owned())))
+        .chain(others.into_iter().map(|lib| (format!("placeholders/lib{lib}.a"), "!<arch>\n".to_owned())))
 }
 
 /// The workspace, by its canonical path, that an update runs in, for the commands that its hooks run ([`LakeUpdate::lock`]).
@@ -22687,45 +22693,45 @@ package dep
         assert!(!sysroot.join("bin/leap").exists(), "lake_sysroot should only link non-leap commands");
     }
 
-    /// A shared library of C code that calls Lean links with the system's compiler and the flags Lake passes, and a
-    /// library that the system has is taken before its placeholder. Loading one that needed a placeholder names the library.
+    /// A library of C code that calls Lean links with the system's compiler and the flags that Lake passes, and loads. The
+    /// linker takes a library from the directories that it searches by itself, and a placeholder only when there is none.
     #[test]
     #[cfg(not(target_os = "macos"))]
-    fn a_lake_sysroot_links_shared_libraries_with_leans_flags() {
-        let dir = super::TempDir::new("leap-link-placeholders-test");
-        let fake_leap = dir.path().join("fake-leap-elab");
-        std::fs::write(&fake_leap, b"").unwrap();
-        let sysroot = dir.path().join("sysroot");
-        super::lake_sysroot(&sysroot, &fake_leap).unwrap();
-        let (lib, system) = (sysroot.join("lib"), dir.path().join("system"));
-        std::fs::create_dir(&system).unwrap();
-        let cc = |args: &[&str]| {
-            let out = std::process::Command::new("cc").current_dir(dir.path()).args(args).output().unwrap();
-            assert!(out.status.success(), "cc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    fn placeholders_stand_for_missing_libraries_alone() {
+        let dir = super::TempDir::new("leap-link placeholders-test");
+        let dir = dir.path();
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
-        std::fs::write(dir.path().join("a.c"), "#include <lean/lean.h>\nvoid uv_probe(void);\n\
-            LEAN_EXPORT lean_obj_res leap_probe(uint32_t a) { uv_probe(); return lean_mk_string(\"a\"); }\n").unwrap();
-        std::fs::write(dir.path().join("b.c"), "#include <lean/lean.h>\n\
-            LEAN_EXPORT lean_obj_res leap_probe_lean(uint32_t a) { return lean_mk_string(\"a\"); }\n").unwrap();
-        std::fs::write(system.join("uv.c"), "void uv_probe(void) {}\n").unwrap();
-        for c in ["a", "b"] {
-            cc(&["-c", "-fPIC", "-I", &sysroot.join("include").display().to_string(), &format!("{c}.c"), "-o", &format!("{c}.o")]);
-        }
-        cc(&["-shared", "-fPIC", "system/uv.c", "-o", "system/libuv.so"]);
-        let (lean, placeholders) = (format!("-L{}", lib.join("lean").display()), format!("-L{}", lib.join("placeholders").display()));
-        let (system, rpath) = (format!("-L{}", system.display()), format!("-rpath={}", system.display()));
-        let link = |object: &str, out: &str, beside: &[&str]| {
-            let mut args = vec!["-shared", "-o", out, object, &lean, "-lleanshared"];
-            args.extend(lean_rt::prims::sys::LINKER_FLAGS_SHARED.split_whitespace());
-            // The system's directories are searched after those of the compiler's arguments and before the linker's.
-            args.extend(beside.iter().flat_map(|arg| ["-Xlinker", arg]));
-            args.extend(["-Xlinker", &placeholders]);
-            cc(&args);
-            lean_rt::capi::load_global_lazy(&dir.path().join(out))
+        let leap = dir.join("leap");
+        std::fs::write(&leap, b"").unwrap();
+        let sysroot = dir.join("sysroot");
+        super::lake_sysroot(&sysroot, &leap).unwrap();
+        let path = |file: &str| sysroot.join(file).display().to_string();
+        let (search, lean, include) = (path("lib/placeholders/search.ld"), format!("-L{}", path("lib/lean")), path("include"));
+        let compile = |name: &str, code: &str| {
+            std::fs::write(dir.join(format!("{name}.c")), code).unwrap();
+            run("cc", &["-c", "-fPIC", "-I", &include, &format!("{name}.c"), "-o", &format!("{name}.o")]);
         };
-        assert_eq!(link("b.o", "lean.so", &[]), Ok(()));
-        let error = link("a.o", "alone.so", &[]).unwrap_err();
-        assert!(error.contains("alone.so uses libuv (`uv_probe`), which this system doesn't have"), "{error}");
-        assert_eq!(link("a.o", "beside.so", &[&system, &rpath]), Ok(()));
+
+        compile("lean", "#include <lean/lean.h>\nLEAN_EXPORT lean_obj_res leap_probe(uint32_t n) { return lean_mk_string(\"a\"); }\n");
+        let mut args = vec!["-shared", "-Wl,-z,lazy", "-o", "lean.so", "lean.o", &lean, "-lleanshared", &search];
+        args.extend(lean_rt::prims::sys::LINKER_FLAGS_SHARED.split_whitespace());
+        run("cc", &args);
+        assert_eq!(lean_rt::capi::load_global_lazy(&dir.join("lean.so")), Ok(()));
+        run("cc", &["-shared", "-o", "path.so", "lean.o", &path("lib/lean/libleanshared.so")]);
+
+        // The linker by itself, over a system that has only a libuv, in a directory that the linker knows.
+        let system = dir.join("system");
+        std::fs::create_dir_all(system.join("usr/local/lib")).unwrap();
+        compile("uv", "void uv_default_loop(void) {}\n");
+        let installed = system.join("usr/local/lib/libuv.so").display().to_string();
+        run("ld", &["-shared", "-soname", "libuv-of-the-system.so", "-o", &installed, "uv.o"]);
+        compile("loop", "void uv_default_loop(void);\nvoid leap_loop(void) { uv_default_loop(); }\n");
+        run("ld", &["-shared", &format!("--sysroot={}", system.display()), "-o", "loop.so", "loop.o", &search,
+            "-lcadical", "--as-needed", "-lgmp", "-luv", "-lssl", "-lcrypto"]);
+        let linked = std::fs::read(dir.join("loop.so")).unwrap();
+        assert!(linked.windows(22).any(|w| w == b"libuv-of-the-system.so"));
     }
 }

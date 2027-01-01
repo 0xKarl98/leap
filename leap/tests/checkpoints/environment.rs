@@ -2210,8 +2210,7 @@ fn a_function_seen_without_its_body_has_it_in_later_modules() {
 }
 
 /// A shared library of C code that calls Lean, linked with Lean's own flags (`buildLeanSharedLib`): a precompiled library that
-/// loads it (`dynlibs`) runs its functions, as with stock. One that needs a library which neither the system nor the
-/// toolchain set has is named with it, before its code runs.
+/// loads it (`dynlibs`) runs its functions, as with stock, and prefers them to those of a library that it links (`moreLinkLibs`).
 #[test]
 #[cfg(not(target_os = "macos"))]
 fn a_shared_library_linked_with_leans_flags_is_loaded() {
@@ -2220,7 +2219,11 @@ fn a_shared_library_linked_with_leans_flags_is_loaded() {
     let root = &fixture.0;
     let (leap, leap_home, elan) = leap_install(root);
     let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
-    let build = |name: &str, bin: &std::path::Path, c: &str| {
+    const C: &str = "#include <lean/lean.h>\n\
+        LEAN_EXPORT uint32_t c_size(uint32_t n, b_lean_obj_arg s) { return n + (uint32_t)lean_string_size(s); }\n\
+        LEAN_EXPORT uint32_t c_which(uint32_t n) { return 1; }\n\
+        LEAN_EXPORT lean_obj_res c_text(uint32_t n) { return lean_mk_string(\"from C\"); }\n";
+    let build = |name: &str, bin: &std::path::Path| {
         let dir = root.join(name);
         fs::create_dir(&dir).unwrap();
         for (file, text) in [
@@ -2230,11 +2233,16 @@ fn a_shared_library_linked_with_leans_flags_is_loaded() {
                   buildO (pkg.buildDir / \"c.o\") (← inputTextFile (pkg.dir / \"c.c\")) #[\"-I\", lean.includeDir.toString] #[\"-fPIC\"] \"cc\"\n\
                 target c_shared pkg : Dynlib := do\n  \
                   buildLeanSharedLib \"c_shared\" (pkg.sharedLibDir / nameToSharedLib \"c_shared\") #[← c_o.fetch] #[]\n\
-                lean_lib Calls where\n  precompileModules := true\n  dynlibs := #[`@/c_shared]\n\
+                target other_shared pkg : Dynlib := do\n  \
+                  let o ← buildO (pkg.buildDir / \"other.o\") (← inputTextFile (pkg.dir / \"other.c\")) #[] #[\"-fPIC\"] \"cc\"\n  \
+                  buildSharedLib \"other_shared\" (pkg.sharedLibDir / nameToSharedLib \"other_shared\") #[o] #[] (linker := \"cc\")\n\
+                lean_lib Calls where\n  precompileModules := true\n  dynlibs := #[`@/c_shared]\n  moreLinkLibs := #[`@/other_shared]\n\
                 @[default_target] lean_lib Runs where\n  dynlibs := #[`@/c_shared]\n"),
-            ("c.c", c),
+            ("c.c", C),
+            ("other.c", "#include <stdint.h>\nuint32_t c_which(uint32_t n) { return 2; }\n"),
             ("Calls.lean", "@[extern \"c_size\"] opaque size (n : UInt32) (s : @& String) : UInt32\n\
-                @[extern \"c_text\"] opaque text (n : UInt32) : String\ndef both (n : UInt32) : String := s!\"{size n \"abcd\"} {text n}\"\n"),
+                @[extern \"c_text\"] opaque text (n : UInt32) : String\n@[extern \"c_which\"] opaque which (n : UInt32) : UInt32\n\
+                def both (n : UInt32) : String := s!\"{size n \"abcd\"} {text n} {which n}\"\n"),
             ("Runs.lean", "import Calls\n#eval both 3\n"),
         ] { fs::write(dir.join(file), text).unwrap(); }
         let mut command = Command::new(bin);
@@ -2243,16 +2251,10 @@ fn a_shared_library_linked_with_leans_flags_is_loaded() {
         let out = run_fixture_command(&mut command);
         (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     };
-    const C: &str = "#include <lean/lean.h>\n\
-        LEAN_EXPORT uint32_t c_size(uint32_t n, b_lean_obj_arg s) { return n + (uint32_t)lean_string_size(s); }\n";
-    let whole = format!("{C}LEAN_EXPORT lean_obj_res c_text(uint32_t n) {{ return lean_mk_string(\"from C\"); }}\n");
     for (name, bin) in [("leap", &leap), ("stock", &stock)] {
-        let (built, text) = build(name, bin, &whole);
-        assert!(built && text.contains("info: Runs.lean:2:0: \"8 from C\""), "{name}:\n{text}");
+        let (built, text) = build(name, bin);
+        assert!(built && text.contains("info: Runs.lean:2:0: \"8 from C 1\""), "{name}:\n{text}");
     }
-    let missing = format!("{C}const char *uv_leap_probe(void);\nLEAN_EXPORT lean_obj_res c_text(uint32_t n) {{ return lean_mk_string(uv_leap_probe()); }}\n");
-    let (built, text) = build("missing", &leap, &missing);
-    assert!(!built && text.contains("libc_shared.so uses libuv (`uv_leap_probe`), which this system doesn't have"), "{text}");
 }
 
 /// `lake env lean [--run] FILE` runs no job of a built project, whoever built it, though a library there needs a target and links C

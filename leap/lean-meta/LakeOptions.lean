@@ -159,15 +159,15 @@ def withLeapExecutables (ws : Workspace) : Workspace :=
   ws.addFacetConfig build.toFacetConfig
 
 /-- The installation of Lean in `sysroot` that Lake's builds use. With a C compiler of the system's, a link with Lean's
-own flags names libraries the system need not have (`-lcadical`, `-luv`): leap's placeholders for them
-(`link_placeholders`) are searched last, after the system's directories, which a plain `-L` would hide. -/
+own flags names libraries the system need not have (`-lcadical`, `-luv`): the linker script before them has the directory of
+leap's placeholders searched after all others (`link_placeholders`). -/
 def nativesInstall (sysroot : System.FilePath) : BaseIO LeanInstall := do
   let install ← LeanInstall.get sysroot (collocated := true)
-  if !install.customCc then return install
-  let placeholders := #["-Xlinker", s!"-L{sysroot / "lib" / "placeholders"}"]
+  let search := sysroot / "lib" / "placeholders" / "search.ld"
+  if !install.customCc || !(← search.pathExists) then return install
   return { install with
-    linkSharedFlags := install.linkSharedFlags ++ placeholders
-    ccLinkSharedFlags := install.ccLinkSharedFlags ++ placeholders }
+    linkSharedFlags := #[search.toString] ++ install.linkSharedFlags
+    ccLinkSharedFlags := #[search.toString] ++ install.ccLinkSharedFlags }
 
 /-- The configuration under which the packages' post-update hooks run: they build with `nativesSysroot`, and without Lake's cache. -/
 unsafe def loadConfigForHooks (installPath nativesSysroot : String) : IO LoadConfig := do
@@ -723,10 +723,10 @@ def withLeanSources (ws : Workspace) : Workspace :=
 def foreignDynlibs (ws : Workspace) (lib : LeanLib) : TargetArray Lake.Dynlib :=
   lib.dynlibs.filter fun target => (leanDynlib? ws lib.pkg target.key).isNone
 
-/-- The shared libraries that the native code of `lib`'s modules needs in the process: those that it links (`moreLinkLibs`),
-and with precompiled modules those that Lean loads before them (`dynlibs`). -/
+/-- The shared libraries that the native code of `lib`'s modules needs in the process: with precompiled modules, those that
+Lean loads before them (`dynlibs`), whose symbols come first, and those that the code links (`moreLinkLibs`). -/
 def loadedLibs (ws : Workspace) (lib : LeanLib) : TargetArray Lake.Dynlib :=
-  if lib.precompileModules then lib.moreLinkLibs ++ foreignDynlibs ws lib else lib.moreLinkLibs
+  if lib.precompileModules then foreignDynlibs ws lib ++ lib.moreLinkLibs else lib.moreLinkLibs
 
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the
 hashes of the traces of its `extraDep` facet and its `dynlibs`. leap builds no shared libraries of the workspace's Lean code:

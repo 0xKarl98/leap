@@ -20,7 +20,6 @@ pub mod calls;
 pub mod capi;
 pub(crate) mod capi_impl;
 pub mod containers;
-pub mod elf;
 pub mod externs;
 pub mod interp;
 pub mod load;
