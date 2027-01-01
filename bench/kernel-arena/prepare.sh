@@ -12,4 +12,6 @@ made() { (cd "$cache" && sha256sum --quiet -c "$here/mathlib.ndjson.sha256"); }
 made 2> /dev/null || { "$here/export.sh" "$cache"; made; }
 rm -f "$tree/kernel/target/arena-build"
 "$tree/kernel/build.sh"
-echo "$(git -C "$tree" rev-parse HEAD) $(sha256sum < "$tree/kernel/target/release/leap-kernel")" > "$tree/kernel/target/arena-build"
+revision=$(git -C "$tree" rev-parse HEAD)
+built=$(sha256sum < "$tree/kernel/target/release/leap-kernel")
+echo "$revision $built" > "$tree/kernel/target/arena-build"

@@ -84,6 +84,12 @@ class Run(unittest.TestCase):
         self.assertNotEqual(self.script('prepare.sh').returncode, 0)
         self.assertIsNone(self.measured())
         (self.tree / 'kernel/broken').unlink()
+        # A build that says it is done and leaves none.
+        build = self.tree / 'kernel/build.sh'
+        build.write_text('#!/bin/sh\n')
+        self.assertNotEqual(self.script('prepare.sh').returncode, 0)
+        self.assertFalse((self.tree / 'kernel/target/arena-build').exists())
+        build.write_text(BUILD)
         self.assertEqual(self.script('prepare.sh').returncode, 0)
         self.assertEqual(self.measured()['revision'], b)
         # Another export.
