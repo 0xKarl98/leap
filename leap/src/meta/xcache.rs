@@ -110,8 +110,6 @@ struct ProofLog {
 pub(crate) struct ProofAnswers {
     proof: u32,
     stored: u64,
-    /// The signature's (`Meta::not_numerals`): the proof finds its own, wherever it runs.
-    not_numerals: super::NotNumerals,
 }
 
 /// The instance registrations and rollback position at a command boundary.
@@ -765,18 +763,16 @@ impl Meta {
     /// An answer has the binder names of the goal it was found for, so which ones a search finds shows in its result.
     pub(crate) fn enter_proof_answers(&mut self) -> ProofAnswers {
         self.leave_synth_environment();
-        let not_numerals = std::mem::take(&mut self.not_numerals);
         self.proofs_started += 1;
         let proof = self.proofs_started;
         self.running_proofs.push(proof);
         self.xcache.proofs.push(ProofLog { proof, ..Default::default() });
-        ProofAnswers { proof, stored: self.xcache_store_seq, not_numerals }
+        ProofAnswers { proof, stored: self.xcache_store_seq }
     }
 
     /// The proof ends, and with it the answers that have binder names: the main branch's environment is the signature's.
-    pub(crate) fn leave_proof_answers(&mut self, mut proof: ProofAnswers) {
+    pub(crate) fn leave_proof_answers(&mut self, proof: ProofAnswers) {
         self.leave_synth_environment();
-        self.not_numerals = std::mem::take(&mut proof.not_numerals);
         self.running_proofs.retain(|&p| p < proof.proof);
         self.xcache.leave_proof(&proof);
         for cache in self.set_aside_answers() { cache.leave_proof(&proof); }

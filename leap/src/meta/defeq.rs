@@ -2042,13 +2042,7 @@ impl Meta {
         }
         // What nests such operations asks about each of them, and a comparison about what it nests.
         crate::units::unit(crate::units::Path::Traverse);
-        // An exponent over the limit is told each time.
-        let key = (e, self.opts.exponentiation_threshold);
-        if self.not_numerals.contains(&key) { return None; }
-        let refused = self.refused_exponents.len();
-        let value = self.eval_nat_operation(e, c);
-        if value.is_none() && self.refused_exponents.len() == refused { self.not_numerals.insert(key); }
-        value
+        self.eval_nat_operation(e, c)
     }
 
     /// The operation and operands of `e`, an application of the heterogeneous operation `c` at the `Nat` instance, which
@@ -3020,8 +3014,7 @@ mod tests {
         assert!(!m.is_def_eq(numeral, other).unwrap());
     }
 
-    /// G4 of ideas/heartbeats.md for `evalNat`: what it visits counts, a nested sum once for each of its sums, and a
-    /// term known to be no numeral once.
+    /// G4 of ideas/heartbeats.md for `evalNat`: what it visits counts, a nested sum once for each of its sums.
     #[test]
     fn numeral_checks_count_what_they_visit() {
         let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
@@ -3045,37 +3038,7 @@ mod tests {
             open = sum(&mut m, open, one);
             if n % 20 == 0 { assert_eq!(visited(&mut m, number), (Some((n + 1).into()), n)); }
         }
-        assert_eq!(visited(&mut m, open), (None, 40));
-        assert_eq!(visited(&mut m, open), (None, 1));
-        let next = sum(&mut m, open, one);
-        assert_eq!(visited(&mut m, next), (None, 2));
-        // What one task or proof found is no other's: which of them runs first must not show in their counts.
-        let mut other = m.new_task_registers();
-        m.swap_task_registers(&mut other);
-        m.switch_task_caches(&mut other, false);
-        assert_eq!(visited(&mut m, next), (None, 41));
-        m.swap_task_registers(&mut other);
-        m.switch_task_caches(&mut other, false);
-        assert_eq!(visited(&mut m, next), (None, 1));
-        let proof = m.enter_proof_answers();
-        assert_eq!(visited(&mut m, next), (None, 41));
-        m.leave_proof_answers(proof);
-        assert_eq!(visited(&mut m, next), (None, 1));
-    }
-
-    /// An exponent over the limit is refused, and told, also where the power was no numeral under a higher limit.
-    #[test]
-    fn a_lower_limit_on_exponents_is_told_for_a_known_power() {
-        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
-        let nat = m.st.cnst(m.k.nat, &[]);
-        let x = m.push_local(Name::ANON, nat, None, BI::Default, false);
-        let (pow, eight) = (m.st.cnst(m.k.nat_pow, &[]), m.st.nat_lit(8));
-        let power = m.st.apps(pow, &[x, eight]);
-        for (limit, told) in [(8, 0), (7, 1), (7, 1), (8, 0)] {
-            m.opts.exponentiation_threshold = limit;
-            assert_eq!(m.eval_nat(power), None);
-            assert_eq!(m.take_refused_exponents().len(), told, "{limit}");
-        }
+        for _ in 0..2 { assert_eq!(visited(&mut m, open), (None, 40)); }
     }
 
     /// A known instance makes no operation of an application with more arguments, some under an annotation of the head.
