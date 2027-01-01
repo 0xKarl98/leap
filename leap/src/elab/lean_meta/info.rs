@@ -99,6 +99,7 @@ pub struct Conv {
     lazy_bodies: Option<Vec<(Obj<lean::Name>, Obj<lean::InfoTree>)>>,
     /// The prefix of the conversion's hole names for them, its epoch's (`mkFreshMVarId`'s uniqueness).
     lazy_prefix: Obj<lean::Name>,
+    /// The local instances of each context that ends with one.
     insts: FxHashMap<u32, Obj<Array<lean::LocalInstance>>>,
     env: Obj,
     /// The conversion's metavariable context, made empty and given its declarations once the trees are made; for a
@@ -1174,19 +1175,22 @@ impl Conv {
         if self.live {
             return state::lean_insts(rt, c);
         }
-        if let Some(o) = self.insts.get(&c.0) {
-            return Ok(o.clone());
-        }
-        let mut v = Vec::new();
-        for x in rt.elab().m.ctx_insts(c) {
+        // Contexts share the array of the one that ends with their last instance, and its elements with those that go on.
+        let (mut added, mut prefix) = (Vec::new(), c);
+        let mut insts = loop {
+            let Some((at, x, before)) = rt.elab().m.ctx_last_inst(prefix) else { break Obj::empty() };
+            if let Some(known) = self.insts.get(&at.0) { break known.clone(); }
+            added.push((at, x));
+            prefix = before;
+        };
+        for &(_, x) in added.iter().rev() {
             let Some(cls) = rt.elab().m.fdecl(x).inst_class else { continue };
             let fv = rt.elab().m.st().fvar(x);
             let fv = self.expr(rt, fv)?;
-            v.push(Obj::<lean::LocalInstance>::new(syntax::lean_name_owned(&mut rt.host, cls), fv));
+            insts = insts.push(Obj::<lean::LocalInstance>::new(syntax::lean_name_owned(&mut rt.host, cls), fv));
         }
-        let a = Obj::array_of(v.into_iter().rev());
-        self.insts.insert(c.0, a.clone());
-        Ok(a)
+        if let Some((at, _)) = added.first() { self.insts.insert(at.0, insts.clone()); }
+        Ok(insts)
     }
 
     fn tactic_context<C: Core>(&mut self, rt: &mut Rt<H<C>>, point: &TacticState, extra_goals: &[u32], roots: TacticRoots) -> R<Obj<MetavarContext>> {

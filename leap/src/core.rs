@@ -521,6 +521,8 @@ pub trait Core: 'static {
     /// The last declaration of `c` and its persistent prefix.
     fn ctx_tail(&self, c: Ctx) -> Option<(Ctx, u32)>;
     fn ctx_insts(&self, c: Ctx) -> Vec<u32>;
+    /// The context that ends with the last local instance of `c`, that instance, and the context before it.
+    fn ctx_last_inst(&self, c: Ctx) -> Option<(Ctx, u32, Ctx)>;
     fn ctx_filter_insts(&mut self, c: Ctx, allowed_roots: &[u32]) -> Ctx;
     fn is_custom_inst_ctx(&self, c: Ctx) -> bool;
     fn ctx_erase(&mut self, c: Ctx, xs: &[u32]) -> Ctx;
@@ -2002,6 +2004,9 @@ impl Core for Meta {
     }
     fn ctx_insts(&self, c: Ctx) -> Vec<u32> {
         Meta::ctx_insts(self, c)
+    }
+    fn ctx_last_inst(&self, c: Ctx) -> Option<(Ctx, u32, Ctx)> {
+        Meta::ctx_last_inst(self, c)
     }
     fn ctx_filter_insts(&mut self, c: Ctx, allowed_roots: &[u32]) -> Ctx {
         Meta::ctx_filter_insts(self, c, allowed_roots)

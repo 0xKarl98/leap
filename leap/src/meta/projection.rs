@@ -796,6 +796,77 @@ mod tests {
         check_all(&mut m, &mut inc, &[after_reset]);
     }
 
+    /// Versions along many branches, projected in any order, have the bindings of their own state, and everything that
+    /// a projection of its own reaches.
+    #[test]
+    fn a_continued_projection_is_the_version_s_own() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let local = m.push_local_raw(crate::name::Name::ANON, prop, None, crate::expr::BI::Default);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut ids, mut us) = (Vec::new(), Vec::new());
+        let (mut versions, mut saved) = (Vec::new(), Vec::new());
+        let mut history = History::default();
+        for step in 0..3000 {
+            let fresh = |m: &mut Meta, ids: &mut Vec<u32>, ty| {
+                let e = m.new_mvar(ty, MKind::Natural);
+                let E::MVar(i) = m.st.get(e) else { unreachable!() };
+                ids.push(i);
+            };
+            if ids.len() < 3 { fresh(&mut m, &mut ids, prop); }
+            let i = ids[random(ids.len())];
+            let other = m.st.mvar(ids[random(ids.len())]);
+            match random(12) {
+                0 | 1 => {
+                    let u = m.new_lmvar();
+                    let LNode::MVar(l) = m.st.lv.get(u) else { unreachable!() };
+                    us.push(l);
+                    let sort = m.st.sort(u);
+                    fresh(&mut m, &mut ids, sort);
+                }
+                2 => { let app = m.st.app(other, local); m.set_assignment_opt(i, Some(app)); }
+                3 => m.set_assignment_opt(i, Some(if random(2) == 0 { prop } else { other })),
+                4 => m.set_assignment_opt(i, None),
+                5 => { let E::MVar(pending) = m.st.get(other) else { unreachable!() }; m.assign_delayed(i, vec![], pending); }
+                6 => m.clear_delayed(i),
+                7 => m.set_kind(i, if random(2) == 0 { MKind::Synthetic } else { MKind::Natural }),
+                8 => if let Some(&u) = us.last() { m.set_level_assignment(us[random(us.len())].min(u), (random(2) == 0).then_some(Level(0))); },
+                9 => saved.push(m.save()),
+                10 => if !saved.is_empty() {
+                    let k = random(saved.len());
+                    saved.truncate(k + 1);
+                    m.restore(saved.pop().unwrap());
+                },
+                _ => versions.push((TacticVersion::capture(&mut m), other)),
+            }
+            if step % 7 != 0 || versions.is_empty() { continue; }
+            let (version, root) = versions[random(versions.len())].clone();
+            let roots = vec![root];
+            let bindings = version.version.bindings(&m);
+            let got = version.project(&mut m, &mut history, roots.clone(), &[]);
+            let own = version.project(&mut m, &mut History::default(), roots, &[]);
+            assert_eq!(got.fvar_assignments, own.fvar_assignments, "step {step}");
+            assert!(own.exprs.iter().all(|(i, b)| got.exprs.get(i) == Some(b)), "step {step}");
+            assert!(own.levels.iter().all(|(i, b)| got.levels.get(i) == Some(b)), "step {step}");
+            for (i, b) in &got.exprs {
+                assert!(*i < version.exprs);
+                assert_eq!(b.value, bindings.assignments.get(i).copied().unwrap_or_else(|| m.assignment(*i)), "step {step}");
+                assert_eq!(b.delayed.as_ref(), bindings.delayed.get(i).map_or_else(|| Core::delayed(&m, *i), Option::as_ref), "step {step}");
+                assert_eq!(&b.decl, bindings.decls.get(i).unwrap_or_else(|| m.mdecl(*i)), "step {step}");
+            }
+            for (i, b) in &got.levels {
+                assert_eq!(b.value, bindings.level_assignments.get(i).copied().unwrap_or_else(|| m.lassignment(*i)), "step {step}");
+            }
+        }
+        assert!(versions.len() > 100);
+    }
+
     #[test]
     fn diagnostic_and_tactic_capture_materialize_lazy_mvar_types() {
         let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());

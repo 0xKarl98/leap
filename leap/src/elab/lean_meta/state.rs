@@ -1350,17 +1350,20 @@ pub fn lean_insts<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ctx) -> R<Obj<Array<lean
     if let Some(a) = rt.host.sync.locals.insts_of.get(&c.0) {
         return Ok(a.clone());
     }
-    let mut xs = rt.elab().m.ctx_insts(c);
-    xs.reverse();
-    let mut v = Vec::new();
-    for x in xs {
-        if let Some(inst) = local_instance(rt, x) {
-            v.push(inst);
-        }
+    // A context has the instances of the one that ends with its last instance, which continue those before.
+    let (mut added, mut prefix) = (Vec::new(), c);
+    let mut insts = loop {
+        let Some((at, x, before)) = rt.elab().m.ctx_last_inst(prefix) else { break Obj::<Array<lean::LocalInstance>>::empty() };
+        if let Some(known) = rt.host.sync.locals.insts_of.get(&at.0) { break known.clone(); }
+        added.push((at, x));
+        prefix = before;
+    };
+    for &(_, x) in added.iter().rev() {
+        if let Some(inst) = local_instance(rt, x) { insts = insts.push(inst); }
     }
-    let a = Obj::<Array<lean::LocalInstance>>::array_of(v.into_iter());
-    rt.host.sync.locals.insts_of.insert(c.0, a.clone());
-    Ok(a)
+    if let Some((at, _)) = added.first() { rt.host.sync.locals.insts_of.insert(at.0, insts.clone()); }
+    rt.host.sync.locals.insts_of.insert(c.0, insts.clone());
+    Ok(insts)
 }
 
 const PA_INIT_SHIFT: usize = 5;
