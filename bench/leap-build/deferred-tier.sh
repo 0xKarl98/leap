@@ -746,6 +746,15 @@ printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > "$work/p
 consumer part-full
 cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
 grep -q "^downloaded dep (1 modules" "$work/part-full-get.log" || { cat "$work/part-full-get.log" >&2; fail "part-full: the get did not bring one module of dep"; }
+# Packs that the manifests name and the server does not give: --full says of which packages it did not get everything, though all that the workspace
+# imports is here. With the packs back, it gets them.
+mkdir "$work/held"
+packs=$(cd "$work/served" && find . -name '*.tar.zst')
+for f in $packs; do mkdir -p "$work/held/${f%/*}"; mv "$work/served/$f" "$work/held/$f"; done
+! leap cache get --full > "$work/part-full-failed.log" 2>&1 && grep -q "^error: not everything came from the leap cache: .* for .*dep" "$work/part-full-failed.log" \
+  || { cat "$work/part-full-failed.log" >&2; fail "part-full: --full did not fail without the packs"; }
+for f in $packs; do mv "$work/held/$f" "$work/served/$f"; done
+rm -r "$work/held"
 leap cache get --full > "$work/part-full.log" 2>&1 || { cat "$work/part-full.log" >&2; fail "part-full: leap cache get --full failed"; }
 grep -q "^downloaded dep (2 modules" "$work/part-full.log" || { cat "$work/part-full.log" >&2; fail "part-full: --full did not bring all of dep"; }
 [ "$(partial)" = 0 ] || fail "part-full: $(partial) artifacts still partial after --full"

@@ -4236,6 +4236,8 @@ struct Workspace {
     only_cached: std::cell::RefCell<(std::collections::BTreeMap<String, crate::artifact::Hash>, Option<String>)>,
     /// The packages of which the command asked the leap cache for something and got no connection, each with what curl said.
     unreachable: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// The packages that the leap cache has and that did not come from it: a download that failed, or an archive that was refused.
+    not_brought: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The dependency set that this command's build found made, by an earlier one, and how many modules of the root package's the build had.
     built_over: std::cell::RefCell<Option<(PathBuf, usize)>>,
     /// What this build is needed for, and what is built already ([`Workspace::build_needs`]).
@@ -4315,7 +4317,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), not_brought: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -4337,7 +4339,7 @@ impl Workspace {
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(work),
             headers: std::cell::Cell::new(headers),
-            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed, plans_apart: std::cell::Cell::new(true),
+            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), not_brought: Default::default(), built_over: Default::default(), needed, plans_apart: std::cell::Cell::new(true),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -8690,7 +8692,10 @@ impl Workspace {
             }
             Ok(Got::Had) => if matches!(got, Got::Missing) { got = Got::Had },
             Ok(Got::Missing) => {}
-            Err(e) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
+            Err(e) => {
+                self.not_brought.borrow_mut().insert(package.to_owned());
+                log_warn(cfg, &format!("warning: the leap cache: {package}: {e}"))
+            }
         };
         // What a build derived from a dependency set is admitted once every package is, so that the workspace's own set is known by then.
         let mut with_derived = Vec::new();
@@ -9804,6 +9809,12 @@ impl Workspace {
         let is_ready = warming.is_some();
         drop(warming);
         if !self.unreachable.borrow().is_empty() { return Err(1); }
+        // Who asks for everything relies on it afterwards; a build makes what does not come for it from source.
+        if full && !self.not_brought.borrow().is_empty() {
+            let packages: Vec<String> = self.not_brought.borrow().iter().cloned().collect();
+            log_warn(cfg, &format!("error: not everything came from the leap cache: run `leap cache get --full` again for {}", packages.join(", ")));
+            return Err(1);
+        }
         match got {
             crate::build::dependency_cache::Got::Unpacked { .. } => {}
             crate::build::dependency_cache::Got::Missing if is_here => log_line(cfg, "the workspace's dependencies are in the local cache"),
@@ -16291,7 +16302,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), not_brought: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -19133,7 +19144,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), not_brought: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -22048,7 +22059,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), not_brought: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {
@@ -22768,7 +22779,7 @@ package dep
             headers: Default::default(),
             own_set: Default::default(),
             sources: Default::default(),
-            may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), not_brought: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         // A needed build forks: the threads that the outer plan left running, here past the time a fork waits for them, end before.
