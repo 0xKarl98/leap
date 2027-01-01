@@ -3671,6 +3671,7 @@ impl<H: Host> Rt<H> {
         if let Some(p) = &mut self.profile { p.call(&self.frames); }
         if !self.trace
             && !args.is_empty()
+            && self.fns.quick_is_pure_ir(f as usize) == Some(true)
             && let Some(n) = self.resolve_slot_native(f)
         {
             return self.call_native(n, args);
@@ -9092,6 +9093,28 @@ mod tests {
         assert_eq!(rt.call(f_red, &[arg3.borrow().addr() as u64]).unwrap(), bx(0) as u64);
         assert_eq!(arg3.borrow().ref_count(), 1, "expand must retain borrowed arg for owned full");
         drop(arg3);
+    }
+
+    #[test]
+    fn overridden_native_function_runs_override_instead_of_native_body() {
+        extern "C" fn native_stub(_ctx: *mut crate::native::NativeCtx, _direct: *const (), _args: *const u64) -> u64 {
+            bx(11) as u64
+        }
+        fn override_prim(_: &mut Rt<TestHost>, _: &[u64]) -> R<u64> {
+            Ok(bx(22) as u64)
+        }
+        let mut rt = Rt::new(TestHost);
+        rt.native = Some(crate::native::State::new::<TestHost>());
+        let f = ir(&mut rt, "native_then_overridden", 1, vec![Op::ValRet { v: bx(1) as u64 }], vec![]);
+        let native = crate::native::NativeFn::for_test(native_stub);
+        rt.set_native(f, native, true);
+        assert_eq!(rt.call(f, &[bx(0) as u64]).unwrap(), bx(11) as u64);
+
+        // Overriding the slot's kind and resetting its fast entry leaves `fun.native` set; `call_checked`
+        // must dispatch through the new kind instead of the stale compiled body.
+        rt.fns[f as usize].kind = Kind::prim(override_prim, Own::Borrow);
+        rt.reset_entry(f);
+        assert_eq!(rt.call(f, &[bx(0) as u64]).unwrap(), bx(22) as u64);
     }
 
 }

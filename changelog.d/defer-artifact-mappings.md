@@ -1,1 +1,1 @@
-- Single-file `leap lean` and unpacked builds defer mapping dependency `Section::Entries` and `Section::Ir` artifact sections until first use, speeding up warm standalone and Mathlib single-file checks by 12–20% with no extra disk use.
+- leap maps a dependency's data only when a file first needs it, speeding up warm single-file checks and unpacked builds with no extra disk use.

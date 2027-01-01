@@ -134,6 +134,11 @@ impl NativeFn {
     pub(crate) fn direct(self) -> u64 {
         self.direct as u64
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(adapter: Adapter) -> Self {
+        Self { direct: std::ptr::null(), adapter }
+    }
 }
 
 pub type Adapter = unsafe extern "C" fn(*mut NativeCtx, *const (), *const u64) -> u64;
