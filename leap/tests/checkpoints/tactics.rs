@@ -1023,5 +1023,5 @@ fn errors_after_open_in_name_constants_as_outside_of_it() {
 /// The kinds of a function's arguments in `grind` patterns are those of the environment and the configuration that ask.
 #[test]
 fn grind_pattern_arg_kinds_follow_the_environment() {
-    check_project(&[("CompPoly", include_str!("../fixtures/grind_pattern_arg_kinds.lean"))]);
+    check_project(&[("Aeneas", include_str!("../fixtures/grind_pattern_arg_kinds.lean"))]);
 }
