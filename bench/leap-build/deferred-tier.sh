@@ -990,11 +990,24 @@ for plan in cold warm; do
   settle
 done
 # Two packages apart from each other, of which the first brings a kernel image and the second none: what the get prepares while the image comes is
-# the set of both, over which the first build starts. That build makes nothing of it again.
+# the set of both, over which the first build starts. That build makes nothing of it again. The second one depends on more packages than the first, so
+# that it comes after it.
 mkdir -p "$pair/apart" "$pair/both"
-printf 'import Lake\nopen Lake DSL\n\npackage apart\n\n@[default_target]\nlean_lib Apart\n' > "$pair/apart/lakefile.lean"
+printf 'import Lake\nopen Lake DSL\n\npackage apart\n\n' > "$pair/apart/lakefile.lean"
+for p in low1 low2 low3 low4; do
+  mkdir "$pair/$p"
+  printf 'import Lake\nopen Lake DSL\n\npackage %s\n' $p > "$pair/$p/lakefile.lean"
+  cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/$p/"
+  git -C "$pair/$p" init -q -b main
+  git -C "$pair/$p" add -A
+  git -C "$pair/$p" -c user.name=t -c user.email=t@t commit -qm $p
+  printf 'require %s from git "%s" @ "main"\n' $p "$pair/$p" >> "$pair/apart/lakefile.lean"
+done
+printf '\n@[default_target]\nlean_lib Apart\n' >> "$pair/apart/lakefile.lean"
 printf 'def Apart.one : Nat := 1\n' > "$pair/apart/Apart.lean"
 cp "$repo/bench/leap-build/root/lean-toolchain" "$pair/apart/"
+(export HOME=$work/producer; cd "$pair/apart" && exec -a lake "$leap" update) > "$work/apart-update.log" 2>&1 || { cat "$work/apart-update.log" >&2; fail "both: lake update of apart failed"; }
+rm -rf "$pair/apart/.lake"
 git -C "$pair/apart" init -q -b main
 git -C "$pair/apart" add -A
 git -C "$pair/apart" -c user.name=t -c user.email=t@t commit -qm apart
@@ -1015,8 +1028,8 @@ cd "$pair/consumer-both"
 cp "$pair/producer-both/lake-manifest.json" .
 leap cache get > "$work/both-get.log" 2>&1 || { cat "$work/both-get.log" >&2; fail "both: leap cache get failed"; }
 prepared both "$work/both-get.log"
-for brings in "downloaded dep (" "downloaded apart (" "downloaded what a build derived from dep's"; do
-  grep -qF "$brings" "$work/both-get.log" || { cat "$work/both-get.log" >&2; fail "both: the get did not say \`$brings\`"; }
+for said in "downloaded dep (" "downloaded apart (" "downloaded what a build derived from dep's"; do
+  grep -qF "$said" "$work/both-get.log" || { cat "$work/both-get.log" >&2; fail "both: the get did not say \`$said\`"; }
 done
 of_both=$(grep -l "^Apart " "$HOME"/.cache/leap/sets/*/modules.txt | xargs -r grep -l "^Dep ") || true
 [ -n "$of_both" ] || fail "both: the get left no set of both packages"
