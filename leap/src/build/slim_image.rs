@@ -501,6 +501,8 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
         let (terms, names) = (entries[TERMS_SECTION][1], entries[NAMES_SECTION][1]);
         if terms % TERM != 0 || names % NAME != 0 { return Err("terms or names of partial records".into()); }
         if terms / TERM > MOST_TERMS || names / NAME > MOST_NAMES { return Err(format!("an index of {} terms and {} names", terms / TERM, names / NAME)); }
+        // Between two ranges of terms that it lacks is one that it has.
+        if entries[INDEX_SECTION][6] / 8 > (terms / TERM).div_ceil(2) { return Err("an index that lacks more terms than there are".into()); }
         let keys = (terms / TERM).checked_add(names / NAME).and_then(|n| n.checked_add(2)).ok_or("a size out of range")?;
         if entries.get(INDEX_TABLE_SECTION).is_none_or(|e| e[5] != INDEX_TABLE || Some(e[1]) != keys.checked_mul(4)) { return Err("an index of another size than the terms'".into()); }
     }
