@@ -44,6 +44,11 @@ run_cmd Elab.Command.liftCoreM <| addDecl <| .thmDecl {
 (proj / "Wrong.lean").write_text("""import Lean
 open Lean Elab Tactic
 elab "wait" : tactic => IO.sleep 60000
+#guard_msgs (drop error) in
+theorem dropped (n : Nat) (h : n = ("dropped" : String)) : n = n := by
+  have h : n = ("dropped too" : String) := rfl
+  run_tac IO.sleep 7000
+  rfl
 theorem wrong (n : Nat) (h : n = ("a" : String)) : n = n := by
   first | (have h : n = ("taken back" : String) := rfl; fail) | wait
   rfl
@@ -122,11 +127,11 @@ told = []
 for line in build.stdout:
     told.append(line)
     if "(not finished)" in line: break
-assert told and "Wrong (not finished): 4:" in told[-1] and "Type mismatch" in told[-1], told
+assert told and "Wrong (not finished): 9:" in told[-1] and "Type mismatch" in told[-1], told
 os.killpg(build.pid, signal.SIGINT)
 build.communicate(timeout=60)
 log = (state / "build.log").read_text()
-assert "Wrong (not finished): 4:" in log and "taken back" not in log, log
+assert "Wrong (not finished): 9:" in log and "taken back" not in log and "dropped" not in log + "".join(told), log
 print("an error in the statement of a slow theorem: told before its end, and kept when the build is interrupted")
 print("leap-build long-check: pass")
 PY

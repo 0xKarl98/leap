@@ -697,7 +697,8 @@ impl<C: Core> Elab<C> {
     /// The running command has come to a point after which nothing takes its messages back: the end of a declaration's statement, or of a
     /// step of its proof that no tactic around it can undo (`tac_incremental`). Lean's language server shows them from there on.
     pub(super) fn errors_are_final(&mut self) {
-        if self.messages.own_errors() == 0 { return; }
+        // The Lean code that runs this command has its messages, and can drop them (`#guard_msgs`).
+        if self.messages.own_errors() == 0 || super::lean_meta::in_forwarded_command::<C>() { return; }
         let Some(so_far) = &mut self.errors_so_far else { return };
         // The statement and the proof have logs of their own.
         let mut new = MessageLog::default();

@@ -4079,15 +4079,15 @@ mod tests {
     }
 
     /// The errors of a theorem's statement and of each step of its proof are told while the proof goes on, but not one that `first` takes
-    /// back. Each message is written once.
+    /// back, nor those of a command that Lean code runs, which can drop them. Each message is written once.
     #[test]
     fn errors_of_a_running_command_are_told() {
         const CHILD: &str = "LEAP_TEST_RUNNING_ERRORS_CHILD";
         const MARKER: &str = "RUNNING_ERRORS=";
         if std::env::var_os(CHILD).is_none() {
             let Some(run_child) = session_child("errors_of_a_running_command_are_told", CHILD, MARKER) else { return };
-            // The lines of the errors told of before each `look`, and of those the file has at its end.
-            assert_eq!(run_child("run"), "[\"x\",[[5],[9,10],[],[15]],[5,9,10,15]]");
+            // The lines of the errors told of before each `look`, of those the file has at its end, and of all that were ever told of.
+            assert_eq!(run_child("run"), "[\"x\",[[5],[9,10],[],[15],[],[],[]],[5,9,10,15],[5,9,10,15]]");
             return;
         }
         let dir = std::env::temp_dir().join(format!("leap-running-errors-{}", std::process::id()));
@@ -4097,7 +4097,11 @@ mod tests {
             elab \"fails\" : tactic => logError (.lazy fun _ => do discard <| (IO.FS.withFile {written:?} .append (·.putStr \"x\")).toBaseIO; return m!\"written\")\n\
             \ntheorem statement (n : Nat) (h : n = (\"a\" : String)) : n = n := by\n  look\n  rfl\n\
             \ntheorem both (n : Nat) (h : n = (\"b\" : String)) : n = n := by\n  have h : n = (\"c\" : String) := rfl\n  look\n  rfl\n\
-            theorem back (n : Nat) : n = n := by\n  first | (have h : n = (\"d\" : String) := rfl; fail) | look\n  fails\n  look\n  rfl\n");
+            theorem back (n : Nat) : n = n := by\n  first | (have h : n = (\"d\" : String) := rfl; fail) | look\n  fails\n  look\n  rfl\n\
+            #guard_msgs (drop error) in\ntheorem guarded (n : Nat) (h : n = (\"e\" : String)) : n = n := by\n  look\n  rfl\n\
+            #guard_msgs (drop error) in\ntheorem guarded' (n : Nat) : n = n := by\n  have h : n = (\"f\" : String) := rfl\n  look\n  rfl\n\
+            elab \"quietly \" c:command : command => do\n  let before := (← get).messages\n  Command.elabCommand c\n  modify fun s => {{ s with messages := before }}\n\
+            quietly theorem quiet (n : Nat) (h : n = (\"g\" : String)) : n = n := by\n  have h : n = (\"h\" : String) := rfl\n  look\n  rfl\n");
         let mut session = open_session(&dir, &text);
         let file_map = super::FileMap::new(&text);
         let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, Vec<u32>)>::new()));
@@ -4114,7 +4118,9 @@ mod tests {
         let at: Vec<Vec<u32>> = (0..looks).map(|k| told.iter().rev().find(|t| t.0 == k).map_or(Vec::new(), |t| t.1.clone())).collect();
         let mut lines: Vec<u32> = diags.iter().filter(|d| d.2 == Some(1)).map(|d| d.0).collect();
         lines.sort_unstable();
-        println!("{MARKER}{}", serde_json::to_string(&(std::fs::read_to_string(&written).unwrap_or_default(), at, lines)).unwrap());
+        // All that it was ever told of.
+        let ever: std::collections::BTreeSet<u32> = told.iter().flat_map(|t| t.1.iter().copied()).collect();
+        println!("{MARKER}{}", serde_json::to_string(&(std::fs::read_to_string(&written).unwrap_or_default(), at, lines, ever)).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
