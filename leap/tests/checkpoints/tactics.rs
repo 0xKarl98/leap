@@ -465,6 +465,12 @@ fn guess_lex_tactic_goal_is_cleaned_up() {
     check_project(&[("CompPoly", include_str!("../fixtures/guess_lex_cleanup.lean"))]);
 }
 
+/// `ac_rfl` proves equations alone: a goal that isn't one, `True` too, is refused as Lean's `rfl` refuses it.
+#[test]
+fn ac_rfl_proves_equations_alone() {
+    check_project(&[("CompPoly", include_str!("../fixtures/ac_rfl_goal.lean"))]);
+}
+
 /// Match branch variables retain their link to generalized binders for info-tree linters.
 #[test]
 fn match_generalized_binder_info() {
