@@ -1,0 +1,1 @@
+- Native executables on macOS (Apple silicon) now compile directly from Lean IR through LLVM instead of going through C, speeding up executable builds and unifying Linux and macOS onto one path ([#1748](https://github.com/zksecurity/leap/issues/1748)).
