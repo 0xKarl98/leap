@@ -5,18 +5,21 @@ language server or leap's, on the CPUs that BENCH_CPUS names.
 FILES are the files edited, each with its project in the shared data. ARM is `stock` or a leap checkout with its measured build
 (bench/measure-build.sh). prepare gives ARM a copy of its own of each project (~/stock-builds/edits/stock or .../leap) and builds there, with
 ARM, what the files import, and the files; its logs go to OUT. unit measures, and writes OUT/records.json: one record, whose window's
-wallSeconds adds up the files' medians, with each file's seconds beside it. inputs prints what of this script decides the times.
+wallSeconds adds up the files' medians, with each file's seconds beside it. inputs prints, as JSON,
+what decides stock's times beside what decides its builds' (bench/qualified/build.py inputs): this script and the projects.
 
 A file is opened, and when it is done, one line is put in and taken out again, in two theorems: the file's first with at least two tactics and the one nearest its
-middle; in each a `skip` before the middle tactic, then a line with an error there. An edit's `whole` ends when the server has answered that all diagnostics
-of the version are out, its `error` when the error that was put in is. An edit after which the messages are not those of the file
-as it is, and the error put in, makes the measurement no measurement."""
+middle; in each a `skip` before the middle tactic, then a line with an error there. An edit's `whole` is the time until the server answers `textDocument/waitForDiagnostics`:
+what somebody waits for it, with the server's own delay before it reports (stock's is 200 ms by default), and not the time of elaboration. Its `error` is the time until the
+error that was put in is there. An edit after which the errors are not those of the file as it is, and those of the broken proof, makes the measurement no measurement."""
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -24,7 +27,8 @@ import threading
 import time
 
 REPO = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(REPO / 'bench'))
+sys.path[:0] = [str(REPO / 'bench'), str(REPO / 'bench/qualified')]
+from build import sources  # noqa: E402
 from window import parse_cpus  # noqa: E402
 
 SHARED = Path.home() / 'code/leap-scratch/projects'
@@ -73,15 +77,38 @@ def places(lines):
     return [found[0]] + ([middle] if middle != found[0] else [])
 
 
+def descendants(pid):
+    """The processes that PID started, and those that they did, which are in sessions of their own too."""
+    children = {}
+    for p in Path('/proc').iterdir():
+        if p.name.isdigit():
+            try:
+                parent = int((p / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            children.setdefault(parent, []).append(int(p.name))
+    found = [pid]
+    for p in found:
+        found += children.get(p, [])
+    return found[1:]
+
+
+def planted(errors, line):
+    """Whether the error that was put in LINE is among ERRORS."""
+    return any(at == line and WRONG in message for at, message in errors)
+
+
 class Server:
     """The language server COMMAND in the directory PROJECT with one file open."""
 
     def __init__(self, command, env, project, file):
-        self.uri, self.version = (project / file).as_uri(), 0
+        self.uri, self.version, self.errors = (project / file).as_uri(), 0, []
         self.process = subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.inbox = queue.Queue()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
+
+    def initialize(self, project):
         self.send(id=0, method='initialize', params={'processId': os.getpid(), 'rootUri': project.as_uri(),
                                                       'capabilities': {'lean': {'incrementalDiagnosticSupport': True}}})
         self.answer(0, None)
@@ -97,7 +124,8 @@ class Server:
             if not length:
                 self.inbox.put((0, None))
                 return
-            self.inbox.put((time.monotonic(), json.loads(out.read(length))))
+            body = out.read(length)
+            self.inbox.put((time.monotonic(), json.loads(body)))
 
     def send(self, **message):
         body = json.dumps({'jsonrpc': '2.0', **message}).encode()
@@ -105,8 +133,9 @@ class Server:
         self.process.stdin.flush()
 
     def answer(self, request, broken):
-        """The answer to REQUEST: when it came, when an error within the lines BROKEN was there (None when none was), and the file's errors."""
-        seen, errors = None, []
+        """The answer to REQUEST: when it came, when the error put in the line BROKEN was there (None when it was not), and the file's errors, as a client shows
+        them: a version's first message replaces those of the one before, and incremental ones add to it."""
+        seen, replaced = None, request == 0
         while True:
             try:
                 at, m = self.inbox.get(timeout=SILENCE)
@@ -118,17 +147,21 @@ class Server:
                 self.send(id=m['id'], result=None)
                 continue
             p = m.get('params') or {}
-            if m.get('method') == 'textDocument/publishDiagnostics' and p['uri'] == self.uri and p.get('version') in (None, self.version):
-                errors = (errors if p.get('isIncremental') else []) + [d for d in p['diagnostics'] if d.get('severity') == 1]
-                if broken and seen is None and any(broken[0] <= d['range']['start']['line'] < broken[1] for d in errors):
+            if m.get('method') == 'textDocument/publishDiagnostics' and p['uri'] == self.uri and p['version'] == self.version:
+                if not p.get('isIncremental'):
+                    self.errors, replaced = [], True
+                self.errors += [(d['range']['start']['line'], d['message']) for d in p['diagnostics'] if d.get('severity') == 1]
+                if seen is None and planted(self.errors, broken):
                     seen = at
             if m.get('id') == request and 'method' not in m:
                 if 'error' in m:
                     raise Failed(f'the server answered {m["error"]}')
-                return at, seen, sorted((d['range']['start']['line'], d['message']) for d in errors)
+                if not replaced:
+                    raise Failed(f'the server sent no messages of version {self.version}')
+                return at, seen, sorted(self.errors)
 
     def show(self, text, broken=None):
-        """The file as TEXT: the seconds until it is done and until an error is within the lines BROKEN, and its errors."""
+        """The file as TEXT: the seconds until it is done and until the error in the line BROKEN is there, and its errors."""
         self.version += 1
         start = time.monotonic()
         if self.version == 1:
@@ -142,10 +175,17 @@ class Server:
         return done - start, None if seen is None else seen - start, errors
 
     def end(self):
-        self.process.kill()
+        """Ends the server with all that it started: `lake serve` only waits for Lean's server, which has the pipes."""
+        started = descendants(self.process.pid)
+        for pid in (self.process.pid, *started):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         self.process.wait()
         self.reader.join()
-        self.process.stdin.close()
+        with contextlib.suppress(BrokenPipeError):
+            self.process.stdin.close()
         self.process.stdout.close()
 
 
@@ -155,15 +195,20 @@ def edited(command, env, project, file):
     lines = text.split('\n')
     server = Server(command, env, project, file)
     try:
+        server.initialize(project)
         opened, _, base = server.show(text)
         if any('mports are out of date' in message or 'ependencies are out of date' in message for _, message in base):
             raise Failed(f'{file}: {base[0][1][:200]}')
         whole, error = [], []
         for start, end, tactics, pad in places(lines):
             at = tactics[len(tactics) // 2]
-            for line, broken in ((f'{pad}skip', None), (f'{pad}exact {WRONG}', (start, end + 1))):
+            # The file's own errors with a line put in there, and those of them outside the proof.
+            moved = [(line + (line >= at), message) for line, message in base]
+            outside = [e for e in moved if not start <= e[0] <= end]
+            for line, broken in ((f'{pad}skip', None), (f'{pad}exact {WRONG}', at)):
                 seconds, seen, errors = server.show('\n'.join(lines[:at] + [line] + lines[at:]), broken)
-                if broken is None and len(errors) != len(base) or broken and (seen is None or not any(WRONG in message for _, message in errors)):
+                # What else is wrong in a proof that is broken is its own matter.
+                if errors != moved if broken is None else not planted(errors, at) or [e for e in errors if not start <= e[0] <= end] != outside:
                     raise Failed(f'{file}: after {line.strip()!r} in line {at + 1} the errors are {errors[:3]}')
                 whole.append(seconds)
                 if broken:
@@ -222,7 +267,7 @@ def unit(out, arm):
 def main(args):
     match args:
         case ['inputs']:
-            print(hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+            print(json.dumps({'script': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), 'projects': {p: sources(SHARED / p) for p in FILES}}, indent=1))
         case ['prepare' | 'unit' as step, out, arm]:
             Path(out).mkdir(parents=True, exist_ok=True)
             {'prepare': prepare, 'unit': unit}[step](Path(out).resolve(), arm if arm == 'stock' else str(Path(arm).resolve()))
