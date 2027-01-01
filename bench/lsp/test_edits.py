@@ -55,14 +55,6 @@ theorem later : two = 2 := by
 '''
 
 
-def running(pid: int) -> bool:
-    """Whether PID runs: one that was killed can wait for its parent to ask."""
-    try:
-        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-
-
 class Edits(unittest.TestCase):
     def edited(self, mode: str, text: str = FILE, command: tuple[str, ...] = ('server.py',)) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,7 +64,7 @@ class Edits(unittest.TestCase):
                 return edits.edited([sys.executable, *command], dict(os.environ), Path(tmp).resolve(), 'A.lean')
             finally:
                 if (pid := Path(tmp) / 'pid').exists():
-                    self.assertFalse(running(int(pid.read_text())))
+                    self.assertFalse(Path('/proc', pid.read_text()).exists())
 
     def test_the_theorems_with_two_tactics_side_by_side_are_edited(self) -> None:
         lines = FILE.split('\n')
@@ -91,7 +83,8 @@ class Edits(unittest.TestCase):
 
     def test_a_server_ends_with_what_it_started_however_it_went(self) -> None:
         launched = ('-c', LAUNCHER)
-        self.assertEqual(len(self.edited('right', command=launched)['whole']), 8)
+        for command in (launched, ('-c', LAUNCHER.replace('p.wait()', 'sys.exit()'))):
+            self.assertEqual(len(self.edited('right', command=command)['whole']), 8)
         for mode, why in (('deaf', 'after .*nope_undefined'), ('silent', 'the server was silent')):
             with self.subTest(mode=mode), mock.patch.object(edits, 'SILENCE', 1), self.assertRaisesRegex(edits.Failed, why):
                 self.edited(mode, command=launched)

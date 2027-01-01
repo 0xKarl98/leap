@@ -13,6 +13,7 @@ middle; in each a `skip` before the middle tactic, then a line with an error the
 what somebody waits for it, with the server's own delay before it reports (stock's is 200 ms by default), and not the time of elaboration. Its `error` is the time until the
 error that was put in is there. An edit after which the errors are not those of the file as it is, and those of the broken proof, makes the measurement no measurement."""
 import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -42,6 +43,8 @@ FILES = {
 THEOREM = re.compile(r'(@\[.*\] *)?((private|protected|omit .* in) )*(theorem|lemma)\b')
 WRONG = 'nope_undefined'
 SILENCE = 900  # seconds without a word of the server
+ENDING = 30  # seconds that the end of its processes may take
+PR_SET_CHILD_SUBREAPER = 36
 
 
 class Failed(Exception):
@@ -103,6 +106,8 @@ class Server:
 
     def __init__(self, command, env, project, file):
         self.uri, self.version, self.errors = (project / file).as_uri(), 0, []
+        if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'prctl')
         self.process = subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.inbox = queue.Queue()
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -175,17 +180,24 @@ class Server:
         return done - start, None if seen is None else seen - start, errors
 
     def end(self):
-        """Ends the server with all that it started: `lake serve` only waits for Lean's server, which has the pipes."""
-        started = descendants(self.process.pid)
-        for pid in (self.process.pid, *started):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        self.process.wait()
-        self.reader.join()
+        """Ends the server with all that it started: `lake serve` only waits for Lean's server, which has the pipes, and what loses its parent is adopted here."""
         with contextlib.suppress(BrokenPipeError):
             self.process.stdin.close()
+        self.process.kill()
+        self.process.wait()
+        by = time.monotonic() + ENDING
+        while left := descendants(os.getpid()):
+            if time.monotonic() > by:
+                raise Failed(f'processes of the server are still there: {left}')
+            for pid in left:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(pid, os.WNOHANG)
+            time.sleep(0.01)
+        self.reader.join(ENDING)
+        if self.reader.is_alive():
+            raise Failed('something still has the pipes of the server')
         self.process.stdout.close()
 
 
