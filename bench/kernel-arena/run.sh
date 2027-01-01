@@ -13,7 +13,8 @@ tree=$(cd "$here/../.." && pwd)
 cache=$HOME/.cache/kernel-arena
 in=$cache/mathlib.ndjson
 revision=$(git -C "$tree" rev-parse HEAD)
-[ "$(cat "$tree/kernel/target/arena-revision" 2> /dev/null)" = "$revision" ] && (cd "$cache" && sha256sum --quiet -c "$here/mathlib.ndjson.sha256") ||
+built=$(sha256sum < "$tree/kernel/target/release/leap-kernel") && [ "$(cat "$tree/kernel/target/arena-build")" = "$revision $built" ] &&
+  (cd "$cache" && sha256sum --quiet -c "$here/mathlib.ndjson.sha256") ||
   { echo "kernel-arena: the kernel of $revision or the Mathlib export is not there: run prepare.sh first" >&2; exit 1; }
 cp "$here/mathlib.ndjson.sha256" "$out/input.sha256"
 status=0
