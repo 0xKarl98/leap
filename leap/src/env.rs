@@ -4490,7 +4490,7 @@ mod lazy_deps_raw_tests {
                     module_recs: &[1, 2].map(|n| ModuleRec { hash: 0, bounds: [0, 0, 0, 0, 0, 0, 0, n] }),
                     repeated: &[[0, 1]], alike_repeated: alike_list,
                     modules_txt: "First\nSecond\n", imports_txt: "\n\n",
-                    visibility_jsonl: "{\"module\":true,\"absent\":[\"X\"]}\n{\"module\":true,\"absent\":[\"X\"]}\n",
+                    visibility_jsonl: "{\"module\":true,\"absent\":[[\"X\"]]}\n{\"module\":true,\"absent\":[[\"X\"]]}\n",
                     export_format: "leap-artifact-test\n",
                 }).unwrap();
                 let (mut st2, env2, _) = load_in(&snap, None);
