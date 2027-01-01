@@ -2779,6 +2779,7 @@ fn deps_snapshot_with_hook(
             mut lazy_consts,
             mut const_index,
             mut repeated,
+            mut alike_repeated,
             mut module_recs,
             mut wf_map,
             mut structural_map,
@@ -2839,6 +2840,7 @@ fn deps_snapshot_with_hook(
                 loaded.raw.consts,
                 loaded.raw.const_index,
                 loaded.raw.repeated,
+                loaded.raw.alike_repeated,
                 module_recs,
                 loaded.raw.wf_map,
                 loaded.raw.structural_map,
@@ -2903,12 +2905,14 @@ fn deps_snapshot_with_hook(
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                FxHashSet::default(),
                 Vec::with_capacity(set.modules.len()),
                 FxHashMap::default(),
                 FxHashMap::default(),
             )
         };
 
+        let base_repeated_len = repeated.len();
         let empty_renames = FxHashMap::default();
         on_phase("Preparing startup snapshot (indexing declarations and metadata)...");
         const BATCH: usize = 256;
@@ -2959,6 +2963,10 @@ fn deps_snapshot_with_hook(
             }
         }
         startup_phase("cache lazy index & metadata", &mut phase);
+        update_alike_repeated(&mut alike_repeated, set, &lazy_consts, &repeated, base_repeated_len);
+        let mut alike_repeated_list: Vec<Name> = alike_repeated.into_iter().collect();
+        alike_repeated_list.sort_unstable_by_key(|n| n.0);
+        startup_phase("cache alike repeated", &mut phase);
         let wf_lazy: Vec<_> = wf_map.into_iter().map(|((n, owner), (m, i))| (n, m, i, owner)).collect();
         let structural_lazy: Vec<_> = structural_map.into_iter().map(|((n, owner), (m, i))| (n, m, i, owner)).collect();
         let modules_txt: String = set.names().map(|n| format!("{n}\n")).collect();
@@ -2979,6 +2987,7 @@ fn deps_snapshot_with_hook(
                 const_index: &const_index,
                 module_recs: &module_recs,
                 repeated: &repeated,
+                alike_repeated: &alike_repeated_list,
                 modules_txt: &modules_txt,
                 imports_txt: &imports_txt,
                 visibility_jsonl: &visibility_jsonl,
@@ -2986,7 +2995,7 @@ fn deps_snapshot_with_hook(
             };
             crate::env::save_lazy_deps(temp, &st.names, env_names, &spec)?
         };
-        drop((lazy_modules, lazy_consts, wf_lazy, structural_lazy, const_index, module_recs, repeated, modules_txt, imports_txt, visibility_jsonl, export_format));
+        drop((lazy_modules, lazy_consts, wf_lazy, structural_lazy, const_index, module_recs, repeated, alike_repeated_list, modules_txt, imports_txt, visibility_jsonl, export_format));
         let crate::env::Store { names, .. } = st;
         info.save_snapshot_view(names, from_added.zip(from_inst), temp, stamp)?;
         if let Some(meta) = &base_prefix_meta {
@@ -3019,6 +3028,96 @@ fn deps_snapshot_with_hook(
     }
     lease.try_published().map_err(|e| snapshot_error(&lease.path, e))?;
     Ok(lease)
+}
+
+/// For each repeated name that gained a slot in the suffix of `set.modules` (`repeated[base_repeated_len..]`),
+/// check whether all of its dependency slots are mutually subsuming theorems ([`crate::env::alike_theorems`]).
+/// Entries carried over from a base snapshot for names without a new slot stay untouched.
+fn update_alike_repeated(
+    alike: &mut FxHashSet<crate::name::Name>,
+    set: &super::deps::DependencySet,
+    lazy_consts: &[(crate::name::Name, u32, u32, u32)],
+    repeated: &[[u32; 2]],
+    base_repeated_len: usize,
+) {
+    if repeated.len() == base_repeated_len {
+        return;
+    }
+    let mut dirty = FxHashSet::default();
+    for &[_, next] in &repeated[base_repeated_len..] {
+        dirty.insert(lazy_consts[next as usize].0);
+    }
+    for name in &dirty {
+        alike.remove(name);
+    }
+    let mut by_name: FxHashMap<crate::name::Name, Vec<u32>> = FxHashMap::default();
+    for &[prev, next] in repeated {
+        let name = lazy_consts[next as usize].0;
+        if dirty.contains(&name) {
+            by_name.entry(name).or_insert_with(|| vec![prev]).push(next);
+        }
+    }
+    // Equal universe parameter count is necessary for `alike_theorems` and costs no artifact reads.
+    let candidates: Vec<(crate::name::Name, Vec<u32>)> = by_name
+        .into_iter()
+        .filter(|(_, slots)| {
+            let lp = lazy_consts[slots[0] as usize].3;
+            slots[1..].iter().all(|&s| lazy_consts[s as usize].3 == lp)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let mut needed_mods = FxHashSet::default();
+    for (_, slots) in &candidates {
+        for &s in slots {
+            needed_mods.insert(lazy_consts[s as usize].1);
+        }
+    }
+    let needed_mods: Vec<u32> = needed_mods.into_iter().collect();
+    let opened: FxHashMap<u32, crate::artifact::Artifact> = super::par::map(&needed_mods, |&m| {
+        (m, set.modules[m as usize].open())
+    })
+    .into_iter()
+    .collect();
+    let chunks: Vec<&[(crate::name::Name, Vec<u32>)]> = candidates.chunks(64).collect();
+    let verified: Vec<Vec<crate::name::Name>> = super::par::map(&chunks, |chunk| {
+        let empty_renames = FxHashMap::default();
+        let mut scratch = crate::env::Store::empty();
+        let mut memos: FxHashMap<u32, super::const_section::DecodeMemo> = FxHashMap::default();
+        let mut out = Vec::new();
+        for (name, slots) in *chunk {
+            let all_thms = slots.iter().all(|&s| {
+                let (_, mod_idx, const_idx, _) = lazy_consts[s as usize];
+                let sec = super::const_section::ConstSection::of_artifact(&opened[&mod_idx])
+                    .unwrap_or_else(|e| panic!("{}: random-access constants section: {e}", set.modules[mod_idx as usize].header.module));
+                sec.kind_tag(const_idx as usize) == crate::env::Kind::THEOREM
+            });
+            if !all_thms {
+                continue;
+            }
+            let decode = |s: u32, scratch: &mut crate::env::Store, memos: &mut FxHashMap<u32, super::const_section::DecodeMemo>| {
+                let (_, mod_idx, const_idx, _) = lazy_consts[s as usize];
+                let sec = super::const_section::ConstSection::of_artifact(&opened[&mod_idx])
+                    .unwrap_or_else(|e| panic!("{}: random-access constants section: {e}", set.modules[mod_idx as usize].header.module));
+                let memo = memos.entry(mod_idx).or_default();
+                let mut sink = super::const_section::MutStoreSink { st: scratch, persist: false, renamed: &empty_renames };
+                sec.decode_const(const_idx as usize, Some(mod_idx), &mut sink, memo)
+            };
+            let first = decode(slots[0], &mut scratch, &mut memos);
+            let same = slots[1..].iter().all(|&s| {
+                let other = decode(s, &mut scratch, &mut memos);
+                crate::env::alike_theorems(&scratch, &first, &other)
+            });
+            if same {
+                out.push(*name);
+            }
+        }
+        out
+    });
+    for names in verified {
+        alike.extend(names);
+    }
 }
 
 pub(super) const KERNEL_SECTIONS_FILE: &str = "sections.bin";
