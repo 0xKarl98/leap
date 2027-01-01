@@ -5009,7 +5009,7 @@ impl Meta {
         self.snap_path.1.push((snap.clone(), self.trail.len()));
     }
     /// The registers of a task that starts now: the settings of the running one, whose caches it shares, outside the
-    /// native scopes running (zeta tracking, a custom unfolding predicate on the running caller's objects).
+    /// native scopes running (a comparison, zeta tracking, a custom unfolding predicate on the running caller's objects).
     pub fn new_task_registers(&self) -> TaskRegisters {
         TaskRegisters {
             lctx: self.lctx,
@@ -5023,7 +5023,7 @@ impl Meta {
             config_stash: [const { None }; 8],
             zeta_tracked: None,
             whnf_let_mvar: self.whnf_let_mvar,
-            defeq_elsewhere: self.defeq_elsewhere,
+            defeq_elsewhere: false,
             infer_dep_mvar: self.infer_dep_mvar,
             infer_dep_alias: self.infer_dep_alias,
             cache_infer_type: self.cache_infer_type,
@@ -5036,7 +5036,7 @@ impl Meta {
             cfg: self.cfg,
             opts: self.opts,
             hb: Heartbeats { core_init: self.hb.core_init, synth_init: self.hb.synth_init, timeout: None, units: crate::units::cost(), remainder: 0 },
-            defeq_depth: self.defeq_depth,
+            defeq_depth: 0,
             recursion_depth: self.recursion_depth,
             track: self.track,
             exporting: self.exporting,
