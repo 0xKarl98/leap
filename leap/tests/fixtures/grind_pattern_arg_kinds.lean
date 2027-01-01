@@ -49,7 +49,9 @@ def outInside (_ : ∀ α : outParam Type, α → α) : Nat := 0
 
 run_meta do
   let ask : MetaM Unit := do
-    logInfo m!"{← kinds (mkConst ``outClass) 1} {← kinds (mkConst ``outProp) 2} {← kinds (mkConst ``outInside) 1} {← kinds (.const ``Membership.mem [.one, .one]) 5}"
+    for (f, n) in [(mkConst ``outClass, 1), (mkConst ``outProp, 2), (mkConst ``outInside, 1), (.const ``Membership.mem [.one, .one], 5)] do
+      -- Where `outParam` is stuck, the type of `outInside`'s argument isn't one.
+      logInfo m!"{← try kinds f n catch e => e.toMessageData.toString <&> (·)}"
   let plain ← getEnv
   ask
   setReducibilityStatus ``outParam .irreducible
@@ -63,14 +65,15 @@ run_meta do
 structure Carried where
   Elem : Type
   Rel : Elem → Elem → Prop
-  Level : Sort u → Type
+  Over : Type → Type
+  Holds : Prop
 
 inductive Pairs (α : Sort u) (β : Sort v) : Sort (max 1 u v) where
   | mk : α → β → Pairs α β
 
-def elements (C : Carried) (x y : C.Elem) (r : C.Rel x y) (l : C.Level Nat) (s : C.Level (x = y)) : C.Elem := x
-def explicitly (α : Type) (i : Inhabited α) (_ : α → Inhabited α) (p : Prop) (h : p) (q : α → Prop) (_ : ∀ a, q a) (a : α) : α := a
-def paired (α : Sort u) (β : α → Sort v) (x : Pairs α Nat) (f : ∀ a, β a) (n : Nat) (_ : Fin n) (_ : n < 3) : Nat := n
+def elements (C : Carried) (x y : C.Elem) (_ : C.Rel x y) (_ : C.Over Nat) (_ : C.Holds) : C.Elem := if true then x else y
+def explicitly (α : Type) (_ : Inhabited α) (_ : α → Inhabited α) (p : Prop) (_ : p) (q : α → Prop) (_ : ∀ a, q a) (a : α) : α := a
+def paired (α : Sort u) (β : α → Sort v) (_ : Pairs α Nat) (_ : ∀ a, β a) (n : Nat) (_ : Fin n) (_ : n < 3) : Nat := n
 
 run_meta do
   for (f, n) in [(``elements, 6), (``explicitly, 8), (``paired, 7), (``Membership.mem, 5), (``GetElem?.getElem?, 7)] do
