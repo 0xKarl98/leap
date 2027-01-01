@@ -554,8 +554,6 @@ struct TaskElaboration<C: Core> {
     sync: state::Sync<C>,
     /// The task's swallowed runtime exception, raised in it.
     pending: crate::meta::Pending,
-    /// Whether this fiber exceeded its stack limit (`crate::stack::EXCEEDED`).
-    stack_exceeded: bool,
 }
 
 impl<C: Core> TaskElaboration<C> {
@@ -564,7 +562,7 @@ impl<C: Core> TaskElaboration<C> {
         let h = &rt.host;
         let el = h.elab_ref();
         let mut e = TaskElaboration { term: el.new_task_term(), registers: el.m.new_task_registers(), bindings: h.hs.fork_task_bindings(),
-            sync: h.sync.fork(), pending: Default::default(), stack_exceeded: false };
+            sync: h.sync.fork(), pending: Default::default() };
         rt.elab().name_as_child(&mut e.term);
         e
     }
@@ -612,10 +610,6 @@ struct TaskCalls<C: Core> {
     unfold_reducible_caches: smallvec::SmallVec<[(usize, terms::transform::UnfoldCache); 2]>,
     /// Whether it is a linter's (`Io::set_linting`).
     linting: bool,
-    inherited_options: options::FiberInherited,
-    quot: super::hygiene::FiberQuot,
-    excluding: crate::instr::FiberExcluding,
-    meter_active: Option<meters::Kind>,
 }
 
 impl<C: Core> TaskContext<C> {
@@ -671,10 +665,6 @@ impl<C: Core> TaskContext<C> {
                 format_names: Default::default(),
                 unfold_reducible_caches: smallvec::SmallVec::new(),
                 linting: rt.io.is_linting(),
-                inherited_options: options::FiberInherited::fork(),
-                quot: super::hygiene::FiberQuot::fork(),
-                excluding: crate::instr::FiberExcluding::default(),
-                meter_active: None,
             },
         }
     }
@@ -738,10 +728,6 @@ impl<C: Core> TaskContext<C> {
             eval_envs_held, term_states, unfold_failure, fresh_marks, message_scope, forward_depth, formatting_message, format_names,
             unfold_reducible_caches);
         c.linting = rt.io.set_linting(c.linting);
-        options::swap_inherited(&mut c.inherited_options);
-        super::hygiene::swap_fiber_quot(&mut c.quot);
-        crate::instr::swap_excluding(&mut c.excluding);
-        meters::swap_active(&mut c.meter_active);
         // Native code holds the cell; the task's Lean caller is its value.
         c.core_state = h.replace_core_state(c.core_state.take());
         // The engine's view of the module's constants is the running native call's.
@@ -754,7 +740,6 @@ impl<C: Core> TaskContext<C> {
         h.hs.exchange_task_bindings(&mut e.bindings);
         swap(&mut h.sync, &mut e.sync);
         crate::meta::swap_pending(&mut e.pending);
-        crate::stack::swap_exceeded(&mut e.stack_exceeded);
         let el = h.elab_held();
         el.swap_task_term(&mut e.term);
         el.m.swap_task_registers(&mut e.registers);

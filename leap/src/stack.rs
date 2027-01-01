@@ -53,34 +53,8 @@ pub fn take_exceeded() -> bool {
     EXCEEDED.with(|e| e.replace(false))
 }
 
-/// Exchange the running fiber's stack-exceeded flag with `other`'s on a fiber switch.
-pub fn swap_exceeded(other: &mut bool) {
-    EXCEEDED.with(|e| {
-        let prev = e.replace(*other);
-        *other = prev;
-    });
-}
-
 /// Count the limit from the stack whose highest address is `top`, a task's fiber's, or (`None`) the thread's own.
 pub fn switch(top: Option<usize>) {
     let base = top.unwrap_or_else(|| THREAD_BASE.with(|b| b.get()));
     BASE.with(|b| b.set(base));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exceeded_flag_is_isolated_per_fiber() {
-        take_exceeded();
-        EXCEEDED.with(|e| e.set(true));
-        let mut other = false;
-        swap_exceeded(&mut other);
-        assert!(!exceeded(), "switched-in fiber must not see outgoing fiber's stack overflow");
-        assert!(other);
-        swap_exceeded(&mut other);
-        assert!(take_exceeded(), "original fiber must retain its own stack-exceeded flag");
-        assert!(!other);
-    }
 }

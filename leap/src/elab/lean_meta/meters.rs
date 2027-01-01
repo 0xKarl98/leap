@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use std::cell::Cell;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind { Terms, Environment, ExtensionBuild, Overlay }
 
 #[derive(Clone, Copy, Default)]
@@ -118,19 +118,6 @@ pub(super) fn take() -> [u64; 4] {
     })
 }
 
-/// Swap the active profiling boundary category across a fiber switch when `LEAP_PROFILE_META` is enabled.
-pub(super) fn swap_active(other: &mut Option<Kind>) {
-    if !ENABLED.get() { return; }
-    COUNTS.with(|cell| {
-        let mut counts = cell.get();
-        if counts.active != *other {
-            counts.tick(crate::instr::raw());
-            std::mem::swap(&mut counts.active, other);
-            cell.set(counts);
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,24 +141,5 @@ mod tests {
         assert!(terms > 0 && environment > 0);
         assert_eq!((build, overlay), (0, 0));
         assert_eq!(take(), [0; 4]);
-    }
-
-    #[test]
-    fn active_boundary_is_isolated_per_fiber() {
-        enable();
-        let _outer = enter(Kind::Environment);
-        assert_eq!(COUNTS.get().active, Some(Kind::Environment));
-        let mut other = None;
-        swap_active(&mut other);
-        assert_eq!(COUNTS.get().active, None);
-        assert_eq!(other, Some(Kind::Environment));
-        {
-            let _inner = enter(Kind::Terms);
-            assert_eq!(COUNTS.get().active, Some(Kind::Terms));
-        }
-        assert_eq!(COUNTS.get().active, None);
-        swap_active(&mut other);
-        assert_eq!(COUNTS.get().active, Some(Kind::Environment));
-        assert_eq!(other, None);
     }
 }

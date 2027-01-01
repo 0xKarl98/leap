@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""bench/gate/thread-local-check.py check [BASE] HEAD | seed: audit ratchet for non-test `thread_local!` under `leap/`.
+"""bench/gate/thread-local-check.py check [BASE] HEAD | seed: audit ratchet for non-test `thread_local!` under `leap/` and `kernel/`.
 
 Lean tasks run on cooperative fibers multiplexed onto one OS thread (`leap/lean-rt/src/tasks/`). Any `thread_local!`
 that carries per-fiber state (active scope, exception, C-ABI callback context, options, hygiene, stack bounds, etc.)
 must be saved and restored on every fiber switch (`tasks/mod.rs:swap_context` or `Host::switch_task`); otherwise two
 fibers interleaved on one thread corrupt each other's state.
 
-bench/gate/thread-locals.tsv lists every non-test `thread_local!` static under `leap/` as tab-separated:
+bench/gate/thread-locals.tsv lists every non-test `thread_local!` static under `leap/` and `kernel/` as tab-separated:
 
   FILE    NAME    CLASS    SWAP    REASON
 
 after `#` header comments.
-- FILE: repo-relative path under `leap/`.
+- FILE: repo-relative path under `leap/` or `kernel/`.
 - NAME: `STATIC` for a module-level `thread_local!`, or `fn_name::STATIC` when declared inside a function.
 - CLASS: `per-thread` or `per-fiber`.
 - SWAP: `-` for `per-thread`, or the swap site (e.g. `tasks/mod.rs:swap_context`, `lean_meta.rs:TaskContext::exchange`)
   for `per-fiber`.
 - REASON: non-empty, non-TODO explanation of why the static is safe per-thread or how it is isolated per-fiber.
 
-check: exits 1 when HEAD's non-test `thread_local!` statics under `leap/` differ from HEAD's
+check: exits 1 when HEAD's non-test `thread_local!` statics under `leap/` and `kernel/` differ from HEAD's
 `bench/gate/thread-locals.tsv` (unlisted or stale entries, duplicate rows, bad class/swap columns, or placeholder
 `TODO` values). Accepts `check HEAD` or `check BASE HEAD`.
 seed: updates `bench/gate/thread-locals.tsv` from the working tree while preserving existing rows and `#` comments
@@ -32,7 +32,7 @@ import subprocess
 import sys
 
 TABLE = 'bench/gate/thread-locals.tsv'
-ROOTS = ('leap',)
+ROOTS = ('leap', 'kernel')
 VALID_CLASSES = ('per-thread', 'per-fiber')
 
 # Comments, raw/plain string literals, and character literals (same lexical stripping as thread-scope-check.py).
@@ -268,7 +268,7 @@ def main() -> int:
     mode = sys.argv[1]
     if mode == 'seed':
         old_text = Path(TABLE).read_text() if Path(TABLE).is_file() else (
-            '# bench/gate/thread-locals.tsv: audit table of every non-test `thread_local!` static under `leap/`.\n'
+            '# bench/gate/thread-locals.tsv: audit table of every non-test `thread_local!` static under `leap/` and `kernel/`.\n'
             '# Columns (tab-separated): FILE, NAME, CLASS (per-thread|per-fiber), SWAP (- or swap site), REASON.\n'
         )
         old_entries, comments, _ = parse_table(old_text)
@@ -289,10 +289,10 @@ def main() -> int:
     for key in sorted(set(entries) - now):
         problems.append(f'  {key[0]} {key[1]} (stale entry in {TABLE}; remove it)')
     if problems:
-        print(f'non-test thread_local! statics under leap/ differ from {TABLE}:', file=sys.stderr)
+        print(f'non-test thread_local! statics under leap/ and kernel/ differ from {TABLE}:', file=sys.stderr)
         print('\n'.join(problems), file=sys.stderr)
         print(
-            'Every non-test thread_local! under leap/ must be audited in bench/gate/thread-locals.tsv as either\n'
+            'Every non-test thread_local! under leap/ and kernel/ must be audited in bench/gate/thread-locals.tsv as either\n'
             'per-thread (safe across fiber switches) or per-fiber (swapped in swap_context or Host::switch_task).',
             file=sys.stderr,
         )
