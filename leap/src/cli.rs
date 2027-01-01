@@ -4234,6 +4234,8 @@ struct Workspace {
     built_over: std::cell::RefCell<Option<(PathBuf, usize)>>,
     /// What this build is needed for, and what is built already ([`Workspace::build_needs`]).
     needed: Needed,
+    /// Whether the plans made here are not the command's own, which alone `.lake/leap/plan.json` shows ([`Workspace::shown_plan`]).
+    plans_apart: std::cell::Cell<bool>,
     /// Scoped read-only Git query memoization across this command's plan, catalog, and `natives-check` lookups.
     /// Declared after `plan_store` so any background plan store joins before the query scope drops.
     _query_scope: plan_cache::QueryScope,
@@ -4307,7 +4309,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -4329,7 +4331,7 @@ impl Workspace {
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(work),
             headers: std::cell::Cell::new(headers),
-            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed,
+            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed, plans_apart: std::cell::Cell::new(true),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -4341,6 +4343,10 @@ impl Workspace {
         self.join_pack_prewarm();
         self.apart(self.work.get(), self.headers.get(), Needed { under, built: self.needed.built.clone() })
     }
+
+    /// Where the plan of the command's targets is left for scripts and `leap clean`: `.lake/leap/plan.json`. None for a plan made apart from the
+    /// command's: the default targets', that of a build needed first, and any of a command that a build started apart from itself.
+    fn shown_plan(&self) -> Option<PathBuf> { (!self.plans_apart.get()).then(|| self.state.join("plan.json")) }
 
     /// Allow the command this much of the project's own work from here on.
     fn allow(&self, work: ProjectWork) {
@@ -4655,7 +4661,6 @@ impl Workspace {
         given: &[(&str, String)],
         targets: &[String],
         entry: &Path,
-        diag_plan_path: &Path,
         is_no_targets: bool,
         cfg: BuildCfg,
         announced_resolving: &mut bool,
@@ -4686,8 +4691,8 @@ impl Workspace {
                 checked_paths,
                 real_paths,
             } => {
-                if !is_no_targets {
-                    let _ = write_atomic(diag_plan_path, &plan_bytes);
+                if !is_no_targets && let Some(shown) = self.shown_plan() {
+                    let _ = write_atomic(&shown, &plan_bytes);
                 }
                 let kept = self.kept();
                 let kept_abs = std::path::absolute(&kept).unwrap_or(kept);
@@ -4773,7 +4778,6 @@ impl Workspace {
         given: &[(&str, String)],
         targets: &[String],
         entry: &Path,
-        diag_plan_path: &Path,
         is_no_targets: bool,
         cfg: BuildCfg,
         announced_resolving: &mut bool,
@@ -4841,8 +4845,8 @@ impl Workspace {
                     log_progress(cfg, "Resolving workspace...");
                     *announced_resolving = true;
                 }
-                if !is_no_targets {
-                    let _ = write_atomic(diag_plan_path, &plan_bytes);
+                if !is_no_targets && let Some(shown) = self.shown_plan() {
+                    let _ = write_atomic(&shown, &plan_bytes);
                 }
                 let kept = self.kept();
                 let kept_abs = std::path::absolute(&kept).unwrap_or(kept);
@@ -4931,7 +4935,6 @@ impl Workspace {
     /// The build plan of `targets` made here of the workspace's configuration, which an earlier run of Lake's resolver left or
     /// `lakefile.toml` holds, and not taken from the plans kept: none when it takes a run of Lake's resolver.
     fn plan_of_configuration(&self, targets: &[String], cfg: BuildCfg, announced_resolving: &mut bool) -> Option<Result<Plan, PlanError>> {
-        let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
         let leap = leap_sys::process::current_exe().expect("this executable");
         let resolver = self.resolver_path();
@@ -4945,7 +4948,6 @@ impl Workspace {
                 &given,
                 targets,
                 &entry,
-                &diag_plan_path,
                 is_no_targets,
                 cfg,
                 announced_resolving,
@@ -4960,7 +4962,6 @@ impl Workspace {
                 &given,
                 targets,
                 &entry,
-                &diag_plan_path,
                 is_no_targets,
                 cfg,
                 announced_resolving,
@@ -4990,7 +4991,6 @@ impl Workspace {
         }
         // A plan with no job in it; what is needed of them runs with the build ([`Workspace::natives`]).
         let cfg = BuildCfg { olean_only: cfg.olean_only || !self.runs_jobs(), ..cfg };
-        let diag_plan_path = self.state.join("plan.json");
         // Lake's resolver is a program of leap's own, run as leap-elab (`IO.appPath`).
         let leap = leap_sys::process::current_exe().expect("this executable");
         let resolver = self.resolver_path();
@@ -5008,11 +5008,11 @@ impl Workspace {
             // Write-only diagnostic snapshot for external scripts (`plan-cache.sh`, `mathlib-cold.sh`); never read back.
             // Hard-link the cache entry's existing `plan.json` (skipping if already linked to the same inode) to avoid
             // re-serializing multi-megabyte JSON on every cached invocation.
-            if !is_no_targets {
+            if !is_no_targets && let Some(shown) = self.shown_plan() {
                 let cached_plan = entry.join("plan.json");
                 let same_inode = {
                     use std::os::unix::fs::MetadataExt;
-                    std::fs::metadata(&cached_plan).ok().zip(std::fs::metadata(&diag_plan_path).ok())
+                    std::fs::metadata(&cached_plan).ok().zip(std::fs::metadata(&shown).ok())
                         .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
                 };
                 if !same_inode {
@@ -5025,10 +5025,10 @@ impl Workspace {
                             let _ = std::fs::set_permissions(&cached_plan, std::fs::Permissions::from_mode(0o444));
                         }
                     }
-                    if publish_cached_plan(&cached_plan, &diag_plan_path).is_err()
+                    if publish_cached_plan(&cached_plan, &shown).is_err()
                         && let Ok(json) = serde_json::to_vec(&plan)
                     {
-                        let _ = write_atomic(&diag_plan_path, &json);
+                        let _ = write_atomic(&shown, &json);
                     }
                 }
             }
@@ -5225,8 +5225,8 @@ impl Workspace {
                         });
                     let _ = std::fs::remove_file(&meta_out);
                     if let Ok((ref plan, ref json, _, _, _)) = res {
-                        if !is_no_targets {
-                            let _ = write_atomic(&diag_plan_path, json);
+                        if !is_no_targets && let Some(shown) = self.shown_plan() {
+                            let _ = write_atomic(&shown, json);
                         }
                         if let Some(mut pipe) = stdin.take() {
                             // What Lake builds or checks for a library can use what the library needs, which leap builds after the plan.
@@ -9502,6 +9502,7 @@ impl Workspace {
     /// not have been asked for, and downloads nothing for an image.
     fn cache_ready(&self, set: &Path, image: bool, cfg: BuildCfg) -> i32 {
         self.allow(ProjectWork::None);
+        self.plans_apart.set(true);
         if image {
             let _ = leap_sys::uv::setpriority(0, 19);
             leap_sys::process::set_env_var(crate::build::partial::NO_FETCH_VAR, "1");
@@ -9543,6 +9544,7 @@ impl Workspace {
     /// partial artifacts completed, and the set of the derived files that came with them made ready ([`Workspace::ready_derived`]), at the
     /// lowest priority, by one such process at a time; the exit status. Once they are, no build starts it again until an archive brings more.
     fn cache_complete(&self, cfg: BuildCfg) -> i32 {
+        self.plans_apart.set(true);
         let _ = leap_sys::uv::setpriority(0, 19);
         let lock = self.state.join("completion.lock");
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else { return 1 };
@@ -16068,7 +16070,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -18910,7 +18912,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -21825,7 +21827,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {
@@ -22545,7 +22547,7 @@ package dep
             headers: Default::default(),
             own_set: Default::default(),
             sources: Default::default(),
-            may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(),
+            may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         // A needed build forks: the threads that the outer plan left running, here past the time a fork waits for them, end before.

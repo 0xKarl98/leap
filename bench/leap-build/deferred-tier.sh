@@ -152,6 +152,11 @@ settle() {
     while kill -0 "$pid" 2> /dev/null; do sleep 0.2; done
   done
 }
+# plan_of TARGET: the plan that the workspace shows is still the build's of TARGET alone, after what it started apart from itself has ended.
+plan_of() {
+  python3 -c 'import json, sys; sys.exit([t["target"] for t in json.load(open(".lake/leap/plan.json"))["targets"]] != sys.argv[1:])' "$1" ||
+    fail "the plan of the build of $1 was replaced after it"
+}
 consumer=
 consumer() {
   [ ! -d .lake/leap ] || settle
@@ -538,6 +543,7 @@ printf '\ntheorem Few.third : Dep.val = 41 := Few.val\n' >> "$work/few/Few.lean"
 leap build Root > "$work/gap-ready.log" 2>&1 || { cat "$work/gap-ready.log" >&2; fail "gap: the build after another edit of a package failed"; }
 [ -e .lake/leap/ready.pid ] || { cat "$work/gap-ready.log" >&2; fail "gap: the build of a new dependency set left nothing to make ready"; }
 settle
+plan_of Root
 [ ! -e "$work/side-ran" ] || { cat .lake/leap/ready.log >&2; fail "gap: a job of a library that was not asked for ran after the build"; }
 # The image of them all has modules that the workspace now has none of (Many's own) or has as its own (Many): the language server serves files over it,
 # and then, over what these share, one that imports the module of its own; a build does, too.
@@ -794,6 +800,7 @@ done > Own.lean
 n=$(images)
 leap build Own > "$work/own-image.log" 2>&1 || { cat "$work/own-image.log" >&2; fail "own-image: the first build failed"; }
 settle
+plan_of Own
 [ "$(partial)" = 0 ] || fail "own-image: $(partial) artifacts still partial after the background completion"
 [ "$(set_links_partial)" -gt 0 ] || fail "own-image: the dependency set links no prefix, which the image is to be made from"
 stop
@@ -808,6 +815,7 @@ for i in 1 2 3; do
     [ "$(images)" = "$n" ] || fail "own-image: the image was made before its maker was ended"
   fi
   settle
+  plan_of Own
   no_cache_failure "$work/own-image$i.log"
   ! grep -q "building it from source\|Built \(Dep\|Base\)\b" "$work/own-image$i.log" || { cat "$work/own-image$i.log" >&2; fail "own-image: build $i built a downloaded module"; }
 done

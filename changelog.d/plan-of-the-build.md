@@ -1,0 +1,1 @@
+- `.lake/leap/plan.json` keeps the plan of the last `leap build`. In a project with 16 modules or more, what the build started in the background could replace it with the plan of the default targets.
