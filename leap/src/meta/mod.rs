@@ -1879,7 +1879,8 @@ pub struct Meta {
     /// `zeta_delta_set` (Lean's `zetaDeltaSet`) unfold.
     pub zeta_delta: bool,
     pub zeta_delta_set: FxHashSet<u32>,
-    /// The running task's own, and a proof's its own: a term found here counts as one visit, so what others found must not show.
+    /// Cleared with the syntactic caches. The running task's own, and a proof's its own: a term found here counts as one visit,
+    /// so what others found must not show.
     pub(super) not_numerals: NotNumerals,
     /// Purely syntactic caches independent of `eta_struct`, `zeta_delta`, `smart_unfolding`, `can_unfold`, and reducibility.
     pub(super) syntactic: Box<inst::SyntacticCaches>,
@@ -2616,6 +2617,7 @@ impl Meta {
         self.free_whnf_memos.clear();
         self.free_infer_memos.clear();
         self.syntactic.clear();
+        self.not_numerals.clear();
         crate::shared::clear_map(&mut self.closed_let_to_have);
         self.whnf_memo.clear();
         self.infer_memo.clear();
