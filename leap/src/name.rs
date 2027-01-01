@@ -834,19 +834,20 @@ impl Names {
 
     /// [`Names::display`] of `n`, on the stack for the lengths that names of constants have.
     pub fn text(&self, n: Name) -> Text {
-        fn push(names: &Names, n: Name, out: &mut Text) {
-            let prefix = names.prefix(n);
-            if !prefix.is_anon() {
-                push(names, prefix, out);
-                out.0.push(b'.');
-            }
-            match names.part(n) {
-                Part::Str(x) => out.0.extend_from_slice(names.sym_str(x).as_bytes()),
+        let mut out = Text::default();
+        if n.is_anon() {
+            out.0.extend_from_slice(b"[anonymous]");
+            return out;
+        }
+        let parts: smallvec::SmallVec<[Part; 16]> = std::iter::successors(Some(n), |&n| Some(self.prefix(n)))
+            .take_while(|n| !n.is_anon()).map(|n| self.part(n)).collect();
+        for (i, part) in parts.into_iter().rev().enumerate() {
+            if i > 0 { out.0.push(b'.'); }
+            match part {
+                Part::Str(x) => out.0.extend_from_slice(self.sym_str(x).as_bytes()),
                 Part::Num(k) => out.0.extend_from_slice(k.to_string().as_bytes()),
             }
         }
-        let mut out = Text::default();
-        if n.is_anon() { out.0.extend_from_slice(b"[anonymous]"); } else { push(self, n, &mut out); }
         out
     }
 
@@ -1232,6 +1233,8 @@ mod tests {
         let long = names.of("Lean.Meta.Grind.NormalizePattern.getPatternArgKinds.match_1.splitter");
         let all = [Name::ANON, names.of("Eq"), names.of("LE.le"), names.of("a.b"), dotted, names.str(dotted, "c"), names.of("b"), num,
             names.str(num, "x"), private, names.str(private, "Nat"), names.num(private, 12), names.str(Name::ANON, ""), names.of("α.β"), long];
+        let deep = (0..200_000).fold(Name::ANON, |n, _| names.str(n, "d"));
+        assert!(names.text(deep).as_str() == names.display(deep) && names.displays(deep, &names.display(deep)));
         let texts: Vec<String> = all.iter().map(|&n| names.display(n)).chain(["", ".", "Eq.", ".Eq", "a", "LE", "le", "3.", "[anonymous]x"].map(String::from)).collect();
         for &n in &all {
             assert_eq!(names.text(n).as_str(), names.display(n));

@@ -1145,7 +1145,9 @@ impl SimprocDefaults {
             self.known.clear();
             self.bases = Some(bases.clone());
         }
-        self.known.entry(sp.addr()).or_insert_with(|| (sp.to_owned(), default_simprocs(sp, bases))).1
+        // Made for a kept answer too: it is a counted object, and what is kept has no part in a command's heartbeats.
+        let name = Obj::<lean::Name>::of_str(DEFAULT_SIMPROCS);
+        self.known.entry(sp.addr()).or_insert_with(|| (sp.to_owned(), extends_named(sp, bases, name.borrow()))).1
     }
 }
 
@@ -1162,9 +1164,15 @@ pub struct SimprocsOf {
 
 /// Whether `sp` extends the default set in this environment's extension registry.
 fn default_simprocs(sp: Ref<'_, lean::MetaSimpSimprocs>, sp_bases: &[(Obj<lean::Name>, Obj<lean::MetaSimpSimprocs>)]) -> bool {
-    let default_n = Obj::<lean::Name>::of_str("simprocAttr");
+    extends_named(sp, sp_bases, Obj::of_str(DEFAULT_SIMPROCS).borrow())
+}
+
+const DEFAULT_SIMPROCS: &str = "simprocAttr";
+
+/// Whether the registered set that `sp` extends is the one named `name`.
+fn extends_named(sp: Ref<'_, lean::MetaSimpSimprocs>, sp_bases: &[(Obj<lean::Name>, Obj<lean::MetaSimpSimprocs>)], name: Ref<'_, lean::Name>) -> bool {
     // SAFETY: the bases' keys are the extensions' names.
-    closest(sp_bases, sp).is_some_and(|j| sp_bases[j].0.borrow().eq(default_n.borrow()))
+    closest(sp_bases, sp).is_some_and(|j| sp_bases[j].0.borrow().eq(name))
 }
 
 /// Whether `a` and `b` (`Sum Simproc DSimproc`) represent the exact same builtin simproc callback:
@@ -3087,6 +3095,12 @@ mod tests {
             assert!(kept.of(default.borrow(), &bases) && !kept.of(alias.borrow(), &bases));
             assert!(!kept.of(default.borrow(), &other) && kept.of(alias.borrow(), &other));
         }
+        let mut counted = || {
+            let before = lean_rt::obj::heartbeats();
+            kept.of(default.borrow(), &bases);
+            lean_rt::obj::heartbeats() - before
+        };
+        assert_eq!(counted(), counted(), "a kept answer counts what finding it does");
     }
 
     #[test]
