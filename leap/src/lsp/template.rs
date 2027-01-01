@@ -360,8 +360,8 @@ pub fn serve() -> i32 {
         use std::os::fd::AsRawFd;
         let (stop_rd, stop_wr) = std::io::pipe().expect("template watchdog stop pipe");
         let watchdog_ref = watchdog.as_ref().expect("open watchdog pidfd");
-        std::thread::scope(|s| {
-            let watcher = s.spawn(|| {
+        leap_sys::process::scope(|s| {
+            s.spawn(|| {
                 let mut pfds = [
                     libc::pollfd { fd: watchdog_ref.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: stop_rd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -377,7 +377,6 @@ pub fn serve() -> i32 {
             });
             let res = LspBase::load(template.spec, set, &mut |_| {});
             drop(stop_wr);
-            let _ = watcher.join();
             res
         })
     };
