@@ -8986,7 +8986,7 @@ mod tests {
         let dir = crate::cli::TempDir::new("leap-alike-incr");
         let store = dir.path().join("artifacts");
         let mut hashes = Vec::new();
-        let mut store_mod = |mname: &str, cs: &[Const]| -> u32 {
+        let store_mod = |hashes: &mut Vec<crate::artifact::Hash>, mname: &str, cs: &[Const]| -> u32 {
             let refs: Vec<&Const> = cs.iter().collect();
             let bytes = crate::build::const_section::write(&st, &refs, &Env::new(vec![]));
             let header = crate::artifact::Header {
@@ -8999,10 +8999,10 @@ mod tests {
         };
 
         // Base snapshot: A and B have two alike theorem slots (B in its own modules); C differs in type; D is theorem vs axiom.
-        let m0 = store_mod("M0", &[mk_thm(na, ty1, p1), mk_thm(nc, ty1, p1), mk_thm(nd, ty1, p1)]);
-        let m1 = store_mod("M1", &[mk_thm(na, ty1_b, p2), mk_thm(nc, ty_diff, p2), mk_ax(nd, ty1)]);
-        let mb0 = store_mod("MB0", &[mk_thm(nb, ty1, p1)]);
-        let mb1 = store_mod("MB1", &[mk_thm(nb, ty1_b, p2)]);
+        let m0 = store_mod(&mut hashes, "M0", &[mk_thm(na, ty1, p1), mk_thm(nc, ty1, p1), mk_thm(nd, ty1, p1)]);
+        let m1 = store_mod(&mut hashes, "M1", &[mk_thm(na, ty1_b, p2), mk_thm(nc, ty_diff, p2), mk_ax(nd, ty1)]);
+        let mb0 = store_mod(&mut hashes, "MB0", &[mk_thm(nb, ty1, p1)]);
+        let mb1 = store_mod(&mut hashes, "MB1", &[mk_thm(nb, ty1_b, p2)]);
         let mut lazy_consts = vec![
             (na, m0, 0, 1), (nc, m0, 1, 1), (nd, m0, 2, 1),
             (na, m1, 0, 1), (nc, m1, 1, 1), (nd, m1, 2, 1),
@@ -9021,8 +9021,8 @@ mod tests {
         assert!(!alike.contains(&nc) && !alike.contains(&nd), "C and D must not be alike: {alike:?}");
 
         // Incremental extension: A gets a conflicting third slot, E gets two alike slots, B is untouched.
-        let m2 = store_mod("M2", &[mk_thm(na, ty_diff, p1), mk_thm(ne, ty1, p1)]);
-        let m3 = store_mod("M3", &[mk_thm(ne, ty1_b, p2)]);
+        let m2 = store_mod(&mut hashes, "M2", &[mk_thm(na, ty_diff, p1), mk_thm(ne, ty1, p1)]);
+        let m3 = store_mod(&mut hashes, "M3", &[mk_thm(ne, ty1_b, p2)]);
         let base_repeated_len = repeated.len();
         lazy_consts.extend([(na, m2, 0, 1), (ne, m2, 1, 1), (ne, m3, 0, 1)]);
         repeated.extend([[3, 8], [9, 10]]);
