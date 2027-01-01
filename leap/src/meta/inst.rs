@@ -82,6 +82,8 @@ pub struct SyntacticCaches {
     pub delta: FxHashMap<(Name, Expr), Expr>,
     pub sunfold: FxHashMap<Name, Option<Name>>,
     pub rec_dispatch: FxHashMap<Name, Option<RecDispatch>>,
+    /// Arithmetic operations that `evalNat` found to be no numeral, whatever the exponents' limit.
+    pub not_numerals: rustc_hash::FxHashSet<Expr>,
 }
 
 impl SyntacticCaches {
@@ -93,6 +95,7 @@ impl SyntacticCaches {
         crate::shared::clear_map(&mut self.delta);
         crate::shared::clear_map(&mut self.sunfold);
         crate::shared::clear_map(&mut self.rec_dispatch);
+        self.not_numerals.clear();
     }
 }
 

@@ -2040,6 +2040,17 @@ impl Meta {
         if !ops.contains(&c) {
             return None;
         }
+        // What nests such operations asks about each of them, and a comparison about what it nests.
+        crate::units::unit(crate::units::Path::Traverse);
+        if self.syntactic.not_numerals.contains(&e) { return None; }
+        let refused = self.refused_exponents.len();
+        let value = self.eval_nat_operation(e, c);
+        if value.is_none() && self.refused_exponents.len() == refused { self.syntactic.not_numerals.insert(e); }
+        value
+    }
+
+    /// `evalNat` of `e`, an application of the operation `c`.
+    fn eval_nat_operation(&mut self, e: Expr, c: Name) -> Option<BigUint> {
         let (_, args) = self.match_expr(e);
         let k = &self.k;
         let is = |me: &Self, i: Expr, c: Name| me.st.is_const_of(me.cleanup_annotations(i), c);
