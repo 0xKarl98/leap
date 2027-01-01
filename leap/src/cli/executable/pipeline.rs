@@ -94,6 +94,7 @@ struct PipeShared {
     compiler_id: [u8; 32],
     abi_sha256: String,
     jobs: usize,
+    preload_world_only: bool,
     spare_cores: AtomicUsize,
     coord_stop: AtomicBool,
     cancel: CancelGroup,
@@ -110,6 +111,7 @@ enum PipeEvent {
         hash: Hash,
         path: PathBuf,
     },
+    Seeded,
     Wake,
 }
 
@@ -123,9 +125,10 @@ pub(crate) struct DirectLlvmPipeline {
 
 impl DirectLlvmPipeline {
     /// Start a background direct-LLVM pipeline for the first eligible pure-Lean executable target
-    /// in `plan.targets` when elaboration will actually run multiple modules in `lanes::run` and
-    /// at least one uncached module belongs to that executable's closure. Single-module edits run
-    /// in `supervise_worker` without spare-core reporting and go directly to the final link path.
+    /// in `plan.targets`. Multi-module builds compile CGUs on idle cores during `lanes::run`;
+    /// single-module edits (`uncached_names.len() == 1`, when memory is not constrained) preload
+    /// the mmapped `FlatBaseWorld` and cached `.o.world` deltas on a coordinator thread during
+    /// elaboration so the post-elaboration link path starts with `ExeWorld` already warm.
     pub(super) fn start(
         programs: &super::Programs,
         ws: &Workspace,
@@ -133,7 +136,17 @@ impl DirectLlvmPipeline {
         cfg: BuildCfg,
         uncached_names: &FxHashSet<&str>,
     ) -> Option<Self> {
-        if uncached_names.len() < 2 {
+        if uncached_names.is_empty() {
+            return None;
+        }
+        let jobs = cfg
+            .jobs
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+            .max(1);
+        let preload_world_only = uncached_names.len() == 1;
+        if preload_world_only
+            && (jobs < 2 || leap_sys::memory::available_memory() < 4 * 1024 * 1024 * 1024)
+        {
             return None;
         }
         let kit = programs.kit.as_ref()?.clone();
@@ -201,10 +214,6 @@ impl DirectLlvmPipeline {
         let _ = std::fs::create_dir_all(&ir_dir);
         let _ = std::fs::create_dir_all(&obj_dir);
 
-        let jobs = cfg
-            .jobs
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-            .max(1);
         let compiler_id = lean_native::exe_build::exe_compiler_id();
 
         let mut tasks = Vec::with_capacity(needed.len());
@@ -236,6 +245,7 @@ impl DirectLlvmPipeline {
             compiler_id,
             abi_sha256: programs.abi_sha256.clone(),
             jobs,
+            preload_world_only,
             spare_cores: AtomicUsize::new(0),
             coord_stop: AtomicBool::new(false),
             cancel: CancelGroup::new(),
@@ -264,22 +274,24 @@ impl DirectLlvmPipeline {
             })
             .ok()?;
 
-        let mut workers = Vec::with_capacity(jobs);
-        for w in 0..jobs {
-            let ws_shared = Arc::clone(&shared);
-            if let Ok(h) = std::thread::Builder::new()
-                .name(format!("leap-exe-w{w}"))
-                .spawn(move || run_worker(ws_shared))
-            {
-                workers.push(h);
+        let mut workers = Vec::with_capacity(if preload_world_only { 0 } else { jobs });
+        if !preload_world_only {
+            for w in 0..jobs {
+                let ws_shared = Arc::clone(&shared);
+                if let Ok(h) = std::thread::Builder::new()
+                    .name(format!("leap-exe-w{w}"))
+                    .spawn(move || run_worker(ws_shared))
+                {
+                    workers.push(h);
+                }
             }
-        }
-        if workers.is_empty() {
-            shared.cancel.cancel();
-            drop(tx);
-            shared.cv.notify_all();
-            let _ = coord.join();
-            return None;
+            if workers.is_empty() {
+                shared.cancel.cancel();
+                drop(tx);
+                shared.cv.notify_all();
+                let _ = coord.join();
+                return None;
+            }
         }
 
         Some(Self {
@@ -289,6 +301,18 @@ impl DirectLlvmPipeline {
             workers,
             finished: false,
         })
+    }
+
+    /// Whether the child build should emit spare-core progress events for background CGU workers.
+    pub(crate) fn uses_spare_cores(&self) -> bool {
+        !self.shared.preload_world_only
+    }
+
+    /// Signal that all pre-build cached artifacts have been seeded into the pipeline.
+    pub(crate) fn finish_seeding(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(PipeEvent::Seeded);
+        }
     }
 
     /// Whether `module` belongs to this pipeline's executable closure.
@@ -495,24 +519,61 @@ fn run_coordinator(
             });
             *world_loaded = true;
         }
+        let to_load: Vec<usize> = finalized_order
+            .iter()
+            .copied()
+            .filter(|&prev_idx| !applied_to_world[prev_idx] && cached_world_info[prev_idx].is_some())
+            .collect();
+        let mut loaded_deltas: FxHashMap<usize, ModuleWorldDelta> = FxHashMap::default();
+        if to_load.len() > 1 && shared.jobs > 1 {
+            let next = AtomicUsize::new(0);
+            let worker_count = shared.jobs.min(4).min(to_load.len()).max(1);
+            let results = Mutex::new(Vec::with_capacity(to_load.len()));
+            leap_sys::process::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let p = next.fetch_add(1, Ordering::Relaxed);
+                            if p >= to_load.len() || shared.cancel.is_cancelled() {
+                                break;
+                            }
+                            let idx = to_load[p];
+                            let (off, dh) = cached_world_info[idx].expect("cached");
+                            let t = &shared.tasks[idx];
+                            if let Some(d) = llvm::load_cached_module_delta(&t.world_path, off, &dh) {
+                                local.push((idx, d));
+                            }
+                        }
+                        results.lock().unwrap().extend(local);
+                    });
+                }
+            });
+            for (idx, d) in results.into_inner().unwrap() {
+                loaded_deltas.insert(idx, d);
+            }
+        }
         for &prev_idx in finalized_order {
             if !applied_to_world[prev_idx]
                 && let Some((off, dh)) = cached_world_info[prev_idx]
             {
                 let t = &shared.tasks[prev_idx];
-                let delta = llvm::load_cached_module_delta(&t.world_path, off, &dh).or_else(|| {
-                    let (h, p) = arrived_paths[prev_idx].as_ref()?;
-                    let guard = shared.world.read().unwrap();
-                    let pw = guard.as_ref()?;
-                    llvm::extract_delta_for_world(
-                        p,
-                        h,
-                        &t.name,
-                        &pw.world,
-                        &import_closures[prev_idx],
-                    )
-                    .ok()
-                });
+                let delta = loaded_deltas
+                    .remove(&prev_idx)
+                    .or_else(|| llvm::load_cached_module_delta(&t.world_path, off, &dh))
+                    .or_else(|| {
+                        let (h, p) = arrived_paths[prev_idx].as_ref()?;
+                        let guard = shared.world.read().unwrap();
+                        let pw = guard.as_ref()?;
+                        llvm::extract_delta_for_world(
+                            p,
+                            h,
+                            &t.name,
+                            &pw.world,
+                            &import_closures[prev_idx],
+                        )
+                        .ok()
+                    });
                 let Some(d) = delta else {
                     return false;
                 };
@@ -559,6 +620,22 @@ fn run_coordinator(
     for ev in rx {
         if shared.cancel.is_cancelled() || shared.coord_stop.load(Ordering::Acquire) {
             break;
+        }
+        if matches!(ev, PipeEvent::Seeded) {
+            if shared.preload_world_only {
+                let _ = ensure_world_ready(
+                    &mut world_loaded,
+                    &mut applied_to_world,
+                    &mut mod_uses_lean,
+                    &finalized_order,
+                    &direct_imports,
+                    &cached_world_info,
+                    &arrived_paths,
+                    &import_closures,
+                );
+                break;
+            }
+            continue;
         }
         if let PipeEvent::Built { module, hash, path } = ev
             && let Some(&idx) = idx_by_name.get(&module)

@@ -451,12 +451,37 @@ pub struct CExternSig {
     pub ret: Ty,
 }
 
+/// Backing storage for [`FlatBaseWorld`]: either an owned buffer (just built in memory) or a
+/// read-only immutable file mapping (`leap_sys::mmap::MapPrefix`) avoiding file copies on load.
+#[derive(Clone)]
+enum FlatBaseBytes {
+    Owned(std::sync::Arc<Vec<u8>>),
+    Mapped(leap_sys::mmap::MapPrefix<u8>),
+}
+
+impl std::ops::Deref for FlatBaseBytes {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(m) => m.as_slice(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FlatBaseBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlatBaseBytes").field("len", &self.len()).finish()
+    }
+}
+
 /// Compact, zero-deserialization read-only index of the stock toolchain base set
-/// (`Init`, `Std`, `Lean`, `Lake`). Stored as a flat binary blob (~5 MB instead of >500 MB of
+/// (`Init`, `Std`, `Lean`, `Lake`). Stored as a flat binary blob (~13 MB instead of >500 MB of
 /// serialized hash maps) and queried directly by 16-byte BLAKE3 binary search in O(log N).
 #[derive(Clone, Debug)]
 pub struct FlatBaseWorld {
-    bytes: std::sync::Arc<[u8]>,
+    bytes: FlatBaseBytes,
     num_mods: usize,
     num_decls: usize,
     payload_off: usize,
@@ -805,6 +830,25 @@ impl FlatBaseWorld {
 
     /// Validate header and slice bounds of a serialized `FlatBaseWorld` without deserializing entries.
     pub fn from_bytes(bytes: Vec<u8>, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
+        Self::from_backing(FlatBaseBytes::Owned(std::sync::Arc::new(bytes)), build_id, base_key)
+    }
+
+    /// Map and validate a serialized `FlatBaseWorld` directly from `path` (falling back to reading
+    /// into memory if immutable file mapping is unavailable).
+    pub fn from_file(path: &std::path::Path, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let backing = match leap_sys::mmap::try_map_immutable(&file) {
+            Ok(map) => FlatBaseBytes::Mapped(leap_sys::mmap::MapPrefix::from_mmap(map, None)),
+            Err(_) => {
+                drop(file);
+                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                FlatBaseBytes::Owned(std::sync::Arc::new(bytes))
+            }
+        };
+        Self::from_backing(backing, build_id, base_key)
+    }
+
+    fn from_backing(bytes: FlatBaseBytes, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
         if bytes.len() < FLAT_BASE_HEADER {
             return Err("truncated base world header".into());
         }
@@ -832,7 +876,7 @@ impl FlatBaseWorld {
             return Err("base world body checksum mismatch".into());
         }
         Ok(Self {
-            bytes: std::sync::Arc::from(bytes),
+            bytes,
             num_mods,
             num_decls,
             payload_off,
@@ -2734,9 +2778,22 @@ mod tests {
         let mut damaged = flat.as_bytes().to_vec();
         let last = damaged.len() - 1;
         damaged[last] ^= 0xff;
-        assert!(FlatBaseWorld::from_bytes(damaged, "build-1", &base_key).is_err());
+        assert!(FlatBaseWorld::from_bytes(damaged.clone(), "build-1", &base_key).is_err());
 
-        let mut flat_world = ExeWorld::with_base(reloaded);
+        // Also exercise the zero-copy `FlatBaseWorld::from_file` mmap loader.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "leap-flat-base-test-{}.bin",
+            leap_sys::fs::unique_name()
+        ));
+        std::fs::write(&tmp_path, flat.as_bytes()).unwrap();
+        let mapped = FlatBaseWorld::from_file(&tmp_path, "build-1", &base_key).unwrap();
+        assert_eq!(mapped.as_bytes(), reloaded.as_bytes());
+        assert!(FlatBaseWorld::from_file(&tmp_path, "build-2", &base_key).is_err());
+        std::fs::write(&tmp_path, &damaged).unwrap();
+        assert!(FlatBaseWorld::from_file(&tmp_path, "build-1", &base_key).is_err());
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut flat_world = ExeWorld::with_base(mapped);
         assert!(flat_world.has_module(&m_init));
         assert!(flat_world.module_is_module(&m_init));
         assert!(!flat_world.base_uses_lean(&m_init));

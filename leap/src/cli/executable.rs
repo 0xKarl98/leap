@@ -461,6 +461,7 @@ struct BaseCache {
     build_id: String,
     base_key: Hash,
     core_mask: Vec<(String, u8)>,
+    rt_core_mask: Vec<(String, u8)>,
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -857,27 +858,46 @@ pub(crate) enum DirectLinkErr {
     Fatal(String),
 }
 
-/// Pre-build `exe-base-mask.json` into `out` during `bundle-programs` so cold builds over a
-/// fresh user cache do not deserialize `ws.base`'s `set-index.bin`.
-pub(crate) fn bundle_base_core_mask(ws_base: &Path, base_key: &Hash, out: &Path) -> Result<(), String> {
-    let loaded = super::load_set(ws_base);
+fn compute_base_core_masks(
+    loaded: &crate::build::deps::DependencySet,
+) -> (FxHashMap<String, u8>, FxHashMap<String, u8>) {
     let mut core_mask: FxHashMap<String, u8> = FxHashMap::default();
+    let mut rt_core_mask: FxHashMap<String, u8> = FxHashMap::default();
     for m in &loaded.modules {
         let mut mask = base_namespace_bit(&m.header.module);
+        let mut rt_mask = mask;
         for imp in &m.header.direct {
             mask |= core_mask
                 .get(&imp.module)
                 .copied()
                 .unwrap_or_else(|| base_namespace_bit(&imp.module));
+            if !imp.meta {
+                rt_mask |= rt_core_mask
+                    .get(&imp.module)
+                    .copied()
+                    .unwrap_or_else(|| base_namespace_bit(&imp.module));
+            }
         }
         if mask != 0 {
             core_mask.insert(m.header.module.clone(), mask);
         }
+        if rt_mask != 0 {
+            rt_core_mask.insert(m.header.module.clone(), rt_mask);
+        }
     }
+    (core_mask, rt_core_mask)
+}
+
+/// Pre-build `exe-base-mask.json` into `out` during `bundle-programs` so cold builds over a
+/// fresh user cache do not deserialize `ws.base`'s `set-index.bin`.
+pub(crate) fn bundle_base_core_mask(ws_base: &Path, base_key: &Hash, out: &Path) -> Result<(), String> {
+    let loaded = super::load_set(ws_base);
+    let (core_mask, rt_core_mask) = compute_base_core_masks(&loaded);
     let bytes = serde_json::to_vec(&BaseCache {
         build_id: env!("LEAP_BUILD_ID").to_owned(),
         base_key: *base_key,
         core_mask: core_mask.into_iter().collect(),
+        rt_core_mask: rt_core_mask.into_iter().collect(),
     })
     .map_err(|e| format!("serializing exe-base-mask.json: {e}"))?;
     let path = out.join("exe-base-mask.json");
@@ -1047,48 +1067,52 @@ impl Programs {
             hex(&base)
         ));
         let mut base_set = None;
-        let read_mask_cache = |path: &Path| -> Option<FxHashMap<String, u8>> {
+        let read_mask_cache = |path: &Path| -> Option<(FxHashMap<String, u8>, FxHashMap<String, u8>)> {
             let bytes = std::fs::read(path).ok()?;
             let cached: BaseCache = serde_json::from_slice(&bytes).ok()?;
-            (cached.build_id == env!("LEAP_BUILD_ID") && cached.base_key == base)
-                .then(|| cached.core_mask.into_iter().collect())
+            (cached.build_id == env!("LEAP_BUILD_ID") && cached.base_key == base).then(|| {
+                (
+                    cached.core_mask.into_iter().collect(),
+                    cached.rt_core_mask.into_iter().collect(),
+                )
+            })
         };
-        let mut core_mask = if let Some(mask) = bundled_mask_path.as_deref().and_then(read_mask_cache) {
-            mask
-        } else if let Some(mask) = read_mask_cache(&base_cache_path) {
-            mask
-        } else {
-            let loaded = super::load_set(&ws.base);
-            let mut core_mask: FxHashMap<String, u8> = FxHashMap::default();
-            for m in &loaded.modules {
-                let mut mask = base_namespace_bit(&m.header.module);
-                for imp in &m.header.direct {
-                    mask |= core_mask
+        let (mut core_mask, mut rt_core_mask) =
+            if let Some(masks) = bundled_mask_path.as_deref().and_then(read_mask_cache) {
+                masks
+            } else if let Some(masks) = read_mask_cache(&base_cache_path) {
+                masks
+            } else {
+                let loaded = super::load_set(&ws.base);
+                let (core_mask, rt_core_mask) = compute_base_core_masks(&loaded);
+                if let Ok(bytes) = serde_json::to_vec(&BaseCache {
+                    build_id: env!("LEAP_BUILD_ID").to_owned(),
+                    base_key: base,
+                    core_mask: core_mask.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+                    rt_core_mask: rt_core_mask.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+                }) {
+                    let _ = super::write_atomic(&base_cache_path, &bytes);
+                }
+                base_set = Some(loaded);
+                (core_mask, rt_core_mask)
+            };
+        for m in &plan.modules {
+            let mut mask = 0u8;
+            let mut rt_mask = 0u8;
+            for imp in &m.imports {
+                mask |= core_mask.get(&imp.module).copied().unwrap_or_else(|| base_namespace_bit(&imp.module));
+                if !imp.is_meta {
+                    rt_mask |= rt_core_mask
                         .get(&imp.module)
                         .copied()
                         .unwrap_or_else(|| base_namespace_bit(&imp.module));
                 }
-                if mask != 0 {
-                    core_mask.insert(m.header.module.clone(), mask);
-                }
-            }
-            if let Ok(bytes) = serde_json::to_vec(&BaseCache {
-                build_id: env!("LEAP_BUILD_ID").to_owned(),
-                base_key: base,
-                core_mask: core_mask.iter().map(|(k, &v)| (k.clone(), v)).collect(),
-            }) {
-                let _ = super::write_atomic(&base_cache_path, &bytes);
-            }
-            base_set = Some(loaded);
-            core_mask
-        };
-        for m in &plan.modules {
-            let mut mask = 0u8;
-            for imp in &m.imports {
-                mask |= core_mask.get(&imp.module).copied().unwrap_or_else(|| base_namespace_bit(&imp.module));
             }
             if mask != 0 {
                 core_mask.insert(m.name.clone(), mask);
+            }
+            if rt_mask != 0 {
+                rt_core_mask.insert(m.name.clone(), rt_mask);
             }
         }
         let obtained = match kit::obtain(&base, cfg.no_cache || check) {
@@ -1158,7 +1182,8 @@ impl Programs {
                     ordered.push(m.name.clone());
                 }
             }
-            this.core_masks.insert(root.clone(), core_mask.get(&root).copied().unwrap_or(0));
+            let mask_table = if runtime_only { &rt_core_mask } else { &core_mask };
+            this.core_masks.insert(root.clone(), mask_table.get(&root).copied().unwrap_or(0));
             this.checked.insert(root.clone(), checked_mods);
             this.closures.insert(root, ordered);
         }
@@ -2196,12 +2221,15 @@ impl Programs {
                             deltas: &mut [Option<lean_native::exe_meta::ModuleWorldDelta>],
                             applied_to_world: &mut [bool],
                             cached_world_info: &[Option<(u64, Hash)>],
-                            tasks: &[LlvmTask<'_>]| -> Result<(), DirectLinkErr> {
+                            tasks: &[LlvmTask<'_>],
+                            needed_mask: &lean_native::exe_meta::ModSet|
+         -> Result<(), DirectLinkErr> {
             let to_load: Vec<usize> = topo_indices
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    !applied_to_world[idx]
+                    needed_mask.contains(idx as u32)
+                        && !applied_to_world[idx]
                         && deltas[idx].is_none()
                         && cached_world_info[idx].is_some()
                 })
@@ -2252,7 +2280,7 @@ impl Programs {
             }
             let world = lazy_world.as_mut().expect("world initialized");
             for &prev_idx in &topo_indices {
-                if !applied_to_world[prev_idx] {
+                if needed_mask.contains(prev_idx as u32) && !applied_to_world[prev_idx] {
                     if let Some(prev_delta) = deltas[prev_idx].take() {
                         world.apply_delta(&prev_delta, false);
                         applied_to_world[prev_idx] = true;
@@ -2319,12 +2347,17 @@ impl Programs {
             }
 
             if !miss_positions.is_empty() {
+                let mut needed_mask = lean_native::exe_meta::ModSet::default();
+                for &pos in &miss_positions {
+                    needed_mask.union_with(&import_closures[wave[pos]]);
+                }
                 ensure_world(
                     &mut lazy_world,
                     &mut deltas,
                     &mut applied_to_world,
                     &cached_world_info,
                     &tasks,
+                    &needed_mask,
                 )?;
                 let world_ref = lazy_world.as_ref().expect("world initialized");
                 let next_miss = AtomicUsize::new(0);
@@ -2456,12 +2489,18 @@ impl Programs {
             if check && needs_lake {
                 return Err(DirectLinkErr::Refused("native inputs changed".into()));
             }
+            let mut needed_mask = lean_native::exe_meta::ModSet::default();
+            for &idx in &dirty_indices {
+                needed_mask.insert(idx as u32);
+                needed_mask.union_with(&import_closures[idx]);
+            }
             ensure_world(
                 &mut lazy_world,
                 &mut deltas,
                 &mut applied_to_world,
                 &cached_world_info,
                 &tasks,
+                &needed_mask,
             )?;
             // Release Phase 1/2 scratch structures before parallel emission and `opt`/`llc`.
             drop(deltas);
