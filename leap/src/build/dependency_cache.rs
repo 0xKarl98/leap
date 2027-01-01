@@ -310,7 +310,7 @@ fn record_downloaded_set(cache: &Path, staging: &Path, set: &VerifiedSet) -> Res
 
 /// A workspace's dependency modules, in its plan's order, each with its imports among them: what tells whether a
 /// dependency set's snapshot is of the workspace's set ([`DependencyGraph::takes_set_of`]).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct DependencyGraph(pub Vec<(String, Vec<String>)>);
 
 impl DependencyGraph {
@@ -557,7 +557,7 @@ impl Watch {
     pub(crate) fn showing(&self, progress: bool) -> Watch { Watch { progress, end: self.end.clone() } }
 
     /// A part's, which can end before the rest.
-    fn part(&self) -> Watch { Watch { progress: self.progress, end: std::sync::Arc::new(End { whole: Some(self.end.clone()), ..End::default() }) } }
+    pub(crate) fn part(&self) -> Watch { Watch { progress: self.progress, end: std::sync::Arc::new(End { whole: Some(self.end.clone()), ..End::default() }) } }
 
     /// End the download, whose result nobody takes: it fails now.
     pub(crate) fn stop(&self) {

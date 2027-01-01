@@ -20,6 +20,8 @@
 # - compiling a definition against a dependency's, which reads its cold entries, with the server down;
 # - in the language server, the proof with the server down beside a file that needs no deferred part, a hover, which completes
 #   the artifact of its constant's module alone, and a partial set without its kernel image;
+# - `get` while Lake evaluates the workspace's lakefile, which begins to download by what its text says: the same requests and files as without,
+#   and what the workspace turns out to need when the text misled it;
 # - a workspace with a file of a name that a package's module looks for, and one in which a file of a package was changed: what fits is taken, the rest
 #   is said once more by each get and not downloaded again;
 # - a build that succeeds online, whose background completion (`leap cache complete`) completes the artifacts after it.
@@ -521,6 +523,49 @@ done
 leap build Root > "$work/snapshot-junk-parser-plan.log" 2>&1 || { cat "$work/snapshot-junk-parser-plan.log" >&2; fail "junk-parser-plan: the build after it failed"; }
 untamper
 
+# 1f. The download begins while Lake evaluates the workspace's lakefile, which here goes on until the test lets it end, by what the text of that and
+# of the packages' lakefiles says. One that the text says too little of asks for nothing until then, and the same after it.
+# waiting GLOBS [LEAN]: the workspace's lakefile, its library of the modules GLOBS; LEAN runs at the end of its evaluation.
+waiting() {
+  printf 'import Lake\nopen Lake DSL\n\npackage ws\n\nrequire dep from git "%s" @ "main"\n\n@[default_target]\nlean_lib Root where\n  globs := %s\n\n' "$work/dep" "$1"
+  printf '#eval show IO Unit from do\n  while !(← System.FilePath.pathExists "evaluated") do IO.sleep 20\n  %s\n' "${2:-pure ()}"
+}
+# ahead LOG: a get whose lakefile ends once a pack was asked for, or after 20 s without one; the exit status is that of a get that asked early.
+ahead() {
+  local pid early=1
+  rm -f evaluated; : > "$work/requests"
+  leap cache get > "$1" 2>&1 & pid=$!
+  for _ in $(seq 100); do
+    if grep -q /packs/ "$work/requests"; then early=0; break; fi
+    sleep 0.2
+  done
+  touch evaluated
+  wait "$pid" || { cat "$1" >&2; fail "ahead: leap cache get failed"; }
+  return $early
+}
+consumer ahead-none --none
+waiting '(#[`Root].map .one)' > lakefile.lean
+! ahead "$work/ahead-none.log" || fail "ahead: a get began to download by a lakefile whose text does not say its modules"
+sort "$work/requests" > "$work/ahead-none.requests"
+here_of() { (cd "$HOME/.cache/leap" && find artifacts index sets -type f | sort); }
+here_of > "$work/ahead-none.files"
+consumer ahead --none
+waiting '#[`Root]' > lakefile.lean
+ahead "$work/ahead.log" || { cat "$work/ahead.log" >&2; fail "ahead: a get did not begin to download before the lakefile was evaluated"; }
+sort "$work/requests" | diff "$work/ahead-none.requests" - >&2 || fail "ahead: a get that began early asked for something else, or twice"
+here_of | diff "$work/ahead-none.files" - >&2 || fail "ahead: a get that began early left something else"
+prepared ahead "$work/ahead.log"
+# With everything here, a get after a change to the lakefile asks for nothing.
+waiting '#[`Root]' 'pure ()  -- again' > lakefile.lean; touch evaluated; : > "$work/requests"
+leap cache get > "$work/ahead-again.log" 2>&1 || { cat "$work/ahead-again.log" >&2; fail "ahead: a second get failed"; }
+[ ! -s "$work/requests" ] || { cat "$work/requests" "$work/ahead-again.log" >&2; fail "ahead: a get with everything here asked for something"; }
+# The evaluation leaves another workspace than the text said: what began is let go, and the get brings what the workspace needs, alone.
+consumer ahead-other --none
+waiting '#[`Root]' 'IO.FS.writeFile "Root.lean" "import Base\\n\\ntheorem Root.one : Base.one = 1 := rfl\\n"' > lakefile.lean
+ahead "$work/ahead-other.log" || { cat "$work/ahead-other.log" >&2; fail "ahead: a get did not begin to download before the lakefile changed the workspace"; }
+[ "$(sed -n 's/^downloaded \([a-z]*\) (.*/\1/p' "$work/ahead-other.log")" = base ] && [ "$(find "$HOME/.cache/leap/artifacts" -name '*.oleap' | wc -l)" -lt 10 ] && ends_in Base && ! ends_in Dep \
+  || { cat "$work/ahead-other.log" >&2; fail "ahead: a get kept what the workspace does not need"; }
+! grep -q "warning:\|stopped" "$work/ahead-other.log" || { cat "$work/ahead-other.log" >&2; fail "ahead: a get told of the download that it let go"; }
 # 1f. What the workspace has that the packages were not built with. A file of its own under a name that a package's module looks for changes
 # nothing: a published build is taken as it was made, as stock's Lake takes one. A file of a package that was changed here leaves out the modules above it alone, and a get says so, again without a download; once the
 # file is as it was, they are taken, and a build makes nothing of the packages.
