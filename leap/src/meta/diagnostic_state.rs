@@ -112,11 +112,11 @@ impl Meta {
         self.tactic_owners.push((self.mvars.len() as u32, outer));
     }
 
-    fn tactic_start(&self, owner: usize) -> u32 {
+    pub(super) fn tactic_start(&self, owner: usize) -> u32 {
         if owner == 0 { 0 } else { self.tactic_owners[owner - 1].0 }
     }
 
-    fn tactic_owns(&self, owner: usize, i: u32) -> bool {
+    pub(super) fn tactic_owns(&self, owner: usize, i: u32) -> bool {
         let end = self.tactic_owners.partition_point(|&(start, _)| start <= i);
         self.tactic_owners[..end].last().map_or(0, |&(_, id)| id) == owner
     }
@@ -128,14 +128,9 @@ impl Version {
     }
 
     pub(super) fn bindings(&self, m: &Meta) -> Bindings {
-        let mut cursor = self;
-        let mut branches = Vec::new();
-        while let Some(branch) = cursor.0.branch.get() {
-            branches.push(branch);
-            cursor = &branch.ancestor;
-        }
+        let (branches, from) = self.path();
         let mut bindings = Bindings::default();
-        for undo in m.trail[cursor.0.trail..].iter().rev() {
+        for undo in m.trail[from..].iter().rev() {
             if let Some(value) = Change::before(undo) {
                 bindings.apply(m, &value);
             }
@@ -149,9 +144,8 @@ impl Version {
     }
 
     pub(super) fn indexed<'a>(&'a self, m: &Meta, history: &'a mut History) -> Indexed<'a> {
-        let mut cursor = self;
-        let mut branches = smallvec::SmallVec::new();
-        while let Some(branch) = cursor.0.branch.get() {
+        let (branches, from) = self.path();
+        for branch in &branches {
             history.branches.entry(branch.writes.as_ptr()).or_insert_with(|| {
                 let mut index = Index::default();
                 for (pos, write) in branch.writes.iter().enumerate().rev() {
@@ -159,10 +153,7 @@ impl Version {
                 }
                 (branch.writes.clone(), index)
             });
-            branches.push(branch);
-            cursor = &branch.ancestor;
         }
-        let from = cursor.0.trail;
         history.sync(m);
         for pos in (from..history.floor).rev() {
             if let Some(var) = undo_variable(&m.trail[pos]) {
@@ -173,55 +164,41 @@ impl Version {
         Indexed { from, branches, history }
     }
 
-    /// Local-bearing expression metavariable assignments owned by the declaration at this version.
-    /// Maintained lazily along the trail so elaboration pays nothing when no tactic info is projected,
-    /// and kept incrementally synced across trail mutations and rollbacks so adjacent live conversions
-    /// preserve structural sharing of the `im::OrdMap`.
-    pub(super) fn fvar_assignments(&self, m: &Meta, history: &mut History, owner: usize, limit: u32) -> im::OrdMap<u32, Expr> {
+    /// The variables written between this version and `other`, in order and once each: the only ones whose bindings can
+    /// differ in the two.
+    pub(super) fn written_between(&self, other: &Version, m: &Meta) -> Vec<Variable> {
+        let (mut ours, our_end) = self.path();
+        let (mut theirs, their_end) = other.path();
+        let mut out = Vec::new();
+        // Two versions sealed in one branch share the path from that branch on.
+        let mut joined = false;
+        while let (Some(a), Some(b)) = (ours.last(), theirs.last()) && Rc::ptr_eq(&a.writes, &b.writes) {
+            joined = true;
+            let (from, to) = (a.start.min(b.start), a.start.max(b.start));
+            out.extend(a.writes[from..to].iter().map(Change::variable));
+            (ours.pop(), theirs.pop());
+            if from != to { break; }
+        }
+        if !joined {
+            out.extend(m.trail[our_end.min(their_end)..our_end.max(their_end)].iter().filter_map(undo_variable));
+        }
+        for branch in ours.iter().chain(&theirs) {
+            out.extend(branch.writes[branch.start..].iter().map(Change::variable));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The branches from this version to the trail, and the trail position they start from.
+    fn path(&self) -> (smallvec::SmallVec<[&Branch; 4]>, usize) {
         let mut cursor = self;
-        let mut branches = smallvec::SmallVec::<[&Branch; 4]>::new();
+        let mut branches = smallvec::SmallVec::new();
         while let Some(branch) = cursor.0.branch.get() {
             branches.push(branch);
             cursor = &branch.ancestor;
         }
-        let from = cursor.0.trail;
-        history.sync(m);
-        let ex = &m.st.ex;
-        if history.fvars.as_ref().is_some_and(|h| h.owner != owner) {
-            history.fvars = None;
-        }
-        let fvars = history.fvars.get_or_insert_with(|| FVarHistory::new(m, owner));
-        while fvars.cursor > 0 && fvars.log[fvars.cursor - 1].pos >= from {
-            fvars.cursor -= 1;
-            let step = &fvars.log[fvars.cursor];
-            match step.before {
-                Some(e) => { fvars.cursor_map.insert(step.mvar, e); }
-                None => { fvars.cursor_map.remove(&step.mvar); }
-            }
-        }
-        while fvars.cursor < fvars.log.len() && fvars.log[fvars.cursor].pos < from {
-            let step = &fvars.log[fvars.cursor];
-            match step.after {
-                Some(e) => { fvars.cursor_map.insert(step.mvar, e); }
-                None => { fvars.cursor_map.remove(&step.mvar); }
-            }
-            fvars.cursor += 1;
-        }
-        let mut map = fvars.cursor_map.clone();
-        for branch in branches.into_iter().rev() {
-            for change in branch.writes[branch.start..].iter().rev() {
-                if let Change::Assignment(i, val) = *change && m.tactic_owns(owner, i) {
-                    match val.filter(|&e| ex.has_fvar(e)) {
-                        Some(e) => { map.insert(i, e); }
-                        None => { map.remove(&i); }
-                    }
-                }
-            }
-        }
-        if map.get_max().is_some_and(|&(k, _)| k >= limit) {
-            map = map.split(&limit).0;
-        }
-        map
+        (branches, cursor.0.trail)
     }
 }
 
@@ -253,110 +230,6 @@ impl Index {
     }
 }
 
-struct FVarStep {
-    pos: usize,
-    mvar: u32,
-    before: Option<Expr>,
-    after: Option<Expr>,
-}
-
-struct FVarHistory {
-    owner: usize,
-    root_state_id: u64,
-    undo_epoch: u64,
-    tip_len: usize,
-    tip_map: im::OrdMap<u32, Expr>,
-    /// Fvar-bearing assignment transitions along `m.trail[0..tip_len]`, sorted by increasing `pos`.
-    log: Vec<FVarStep>,
-    /// Index in `0..=log.len()`: `cursor_map` is the state immediately after `log[0..cursor]`.
-    cursor: usize,
-    cursor_map: im::OrdMap<u32, Expr>,
-}
-
-impl FVarHistory {
-    fn new(m: &Meta, owner: usize) -> Self {
-        let ex = &m.st.ex;
-        let mut tip_map = im::OrdMap::new();
-        for (i, &slot) in m.massign.iter().enumerate().skip(m.tactic_start(owner) as usize) {
-            if let Some(e) = slot && ex.has_fvar(e) && m.tactic_owns(owner, i as u32) {
-                tip_map.insert(i as u32, e);
-            }
-        }
-        let mut log = Vec::new();
-        Self::collect_steps(m, owner, 0, &mut log);
-        let cursor = log.len();
-        let cursor_map = tip_map.clone();
-        Self {
-            owner,
-            root_state_id: m.root_state_id(),
-            undo_epoch: m.undo_epoch,
-            tip_len: m.trail.len(),
-            tip_map,
-            log,
-            cursor,
-            cursor_map,
-        }
-    }
-
-    /// Append all fvar-bearing assignment transitions in `m.trail[from..m.trail.len()]` in increasing `pos` order.
-    fn collect_steps(m: &Meta, owner: usize, from: usize, out: &mut Vec<FVarStep>) {
-        let to = m.trail.len();
-        if from >= to { return; }
-        let ex = &m.st.ex;
-        let start = out.len();
-        let mut next_assign: FxHashMap<u32, Option<Expr>> = FxHashMap::default();
-        for pos in (from..to).rev() {
-            let (i, before) = match m.trail[pos] {
-                Undo::Assign(i) => (i, None),
-                Undo::SetAssignment(i, old, _) | Undo::Reassign(i, old, _, _) => (i, Some(old)),
-                _ => continue,
-            };
-            if i < m.tactic_start(owner) || !m.tactic_owns(owner, i) { continue; }
-            let after = next_assign.insert(i, before).unwrap_or_else(|| m.assignment(i));
-            let before_fvar = before.filter(|&e| ex.has_fvar(e));
-            let after_fvar = after.filter(|&e| ex.has_fvar(e));
-            if before_fvar != after_fvar {
-                out.push(FVarStep { pos, mvar: i, before: before_fvar, after: after_fvar });
-            }
-        }
-        out[start..].reverse();
-    }
-
-    /// Incrementally rewind and advance `tip_map` and `log` to match `m`. Returns `false` if `m` was reset
-    /// or its root state invalidated outside the trail.
-    fn sync(&mut self, m: &Meta) -> bool {
-        if self.root_state_id != m.root_state_id() {
-            return false;
-        }
-        let common = m.unchanged_trail_prefix(self.undo_epoch, self.tip_len);
-        let mut changed = false;
-        while self.log.last().is_some_and(|step| step.pos >= common) {
-            let step = self.log.pop().unwrap();
-            match step.before {
-                Some(e) => { self.tip_map.insert(step.mvar, e); }
-                None => { self.tip_map.remove(&step.mvar); }
-            }
-            changed = true;
-        }
-        let added_start = self.log.len();
-        Self::collect_steps(m, self.owner, common, &mut self.log);
-        for step in &self.log[added_start..] {
-            match step.after {
-                Some(e) => { self.tip_map.insert(step.mvar, e); }
-                None => { self.tip_map.remove(&step.mvar); }
-            }
-            changed = true;
-        }
-        self.tip_len = m.trail.len();
-        self.undo_epoch = m.undo_epoch;
-        if changed {
-            self.cursor = self.log.len();
-            self.cursor_map = self.tip_map.clone();
-        }
-        true
-    }
-}
-
 /// Only the writes reached by a reader's versions are indexed, once for all its projections. A projection
 /// visits the writes of its reachable variables, without scanning unrelated undo entries at each node.
 pub(crate) struct History {
@@ -367,7 +240,6 @@ pub(crate) struct History {
     end: usize,
     floor: usize,
     branches: FxHashMap<*const Change, (Rc<[Change]>, Index)>,
-    fvars: Option<FVarHistory>,
 }
 
 impl Default for History {
@@ -380,7 +252,6 @@ impl Default for History {
             end: 0,
             floor: 0,
             branches: FxHashMap::default(),
-            fvars: None,
         }
     }
 }
@@ -398,9 +269,6 @@ impl History {
             self.end = m.trail.len();
             self.floor = self.end;
             self.live.0.clear();
-            if let Some(fvars) = &mut self.fvars && !fvars.sync(m) {
-                self.fvars = None;
-            }
         }
     }
 }
@@ -436,6 +304,14 @@ impl Indexed<'_> {
             }
         }
         (decl, assignment, delayed)
+    }
+
+    /// The direct assignment alone of a metavariable.
+    pub(super) fn assignment(&self, m: &Meta, id: u32) -> Option<Expr> {
+        self.changes(m, Variable::Expr(id)).filter_map(|change| match change {
+            Change::Assignment(_, value) => Some(value),
+            _ => None,
+        }).last().unwrap_or_else(|| m.assignment(id))
     }
 
     pub(super) fn level(&self, m: &Meta, id: u32) -> (u32, Option<Level>) {

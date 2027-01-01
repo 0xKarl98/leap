@@ -2715,22 +2715,11 @@ pub(super) fn add_user_name(m: Obj<lean::MetavarContext>, user_name: Obj<lean::N
     m.into_obj()
 }
 
-/// Use the user-name table of `source` in `m` (owned).
-pub(super) fn with_user_names(m: Obj<lean::MetavarContext>, source: Ref<'_, lean::MetavarContext>) -> Obj<lean::MetavarContext> {
+/// Remove `user_name` (borrowed) from the user-name table of `m` (owned).
+pub(super) fn erase_user_name(m: Obj<lean::MetavarContext>, user_name: Ref<'_, lean::Name>) -> Obj<lean::MetavarContext> {
     let mut m = m.into_mut();
-    m.set_user_names(source.user_names().to_owned());
-    m.into_obj()
-}
-
-/// Replace `field` of `m` (owned) with that of `source` (used to reset a map before rebuilding it unshared).
-pub(super) fn with_map_field(m: Obj<lean::MetavarContext>, field: usize, source: Ref<'_, lean::MetavarContext>) -> Obj<lean::MetavarContext> {
-    let mut m = m.into_mut();
-    match field {
-        mctx::EASSIGNMENT => m.set_e_assignment(source.e_assignment().to_owned()),
-        mctx::DASSIGNMENT => m.set_d_assignment(source.d_assignment().to_owned()),
-        mctx::LASSIGNMENT => m.set_l_assignment(source.l_assignment().to_owned()),
-        _ => panic!("a metavariable map field"),
-    }
+    let hash = NameKeys.hash(user_name).unwrap();
+    m.update_user_names(|map| super::phm::phm_erase(&mut NameKeys, map, hash, user_name).unwrap());
     m.into_obj()
 }
 

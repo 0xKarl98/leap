@@ -2,10 +2,11 @@
 use crate::core::Core;
 use crate::expr::{E, Expr};
 use crate::level::{LNode, Level};
-use super::{Ctx, Delayed, MVarDecl, Meta, diagnostic_state::{Bindings, History as VersionHistory, Variable, Version}};
+use super::{Ctx, Delayed, MVarDecl, Meta, diagnostic_state::{Bindings, History as VersionHistory, Indexed, Variable, Version}};
 pub(crate) use super::diagnostic_state::Variable as Reference;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::{collections::BTreeSet, rc::Rc};
 
 pub(crate) fn reachable<C: Core>(
     m: &mut C, roots: Vec<Expr>, fresh: &[u32], include: impl Fn(u32) -> bool,
@@ -118,62 +119,64 @@ impl TacticVersion {
             exprs: m.mvars.len() as u32, levels: m.lmvars.len() as u32 }
     }
 
-    pub(crate) fn project(&self, m: &mut Meta, history: &mut History, roots: Vec<Expr>, locals: &[Ctx]) -> Metavariables {
-        let History { versions, dependencies, walk } = history;
-        walk.reset();
+    /// The bindings of this version that `roots` and `locals` reach, with those that the versions `history` projected
+    /// before it reached: what a version adds to the one before is all there is to do for it.
+    pub(crate) fn project(&self, m: &mut Meta, history: &mut History, roots: Vec<Expr>, locals: &[Ctx]) -> TacticVariables {
+        let History { versions, dependencies, reached } = history;
+        if reached.as_ref().is_none_or(|r| r.owner != self.owner || r.root_state_id != m.root_state_id()) {
+            *reached = Some(Reached::new(m, self.owner));
+        }
+        let reached = reached.as_mut().expect("the reached variables");
+        reached.move_to(self, m, versions, dependencies);
         for e in roots {
-            walk.term(dependencies, m, e);
+            reached.walk.term(dependencies, m, e);
         }
         for &c in locals {
-            walk.local(dependencies, m, c);
+            reached.walk.local(dependencies, m, c);
         }
-        let mut exprs = Vec::new();
-        let mut levels = Vec::new();
-        if !walk.pending.is_empty() {
+        if !reached.walk.pending.is_empty() {
             let indexed = self.version.indexed(m, versions);
-            while let Some(v) = walk.pending.pop() {
-                match v {
-                    Variable::Expr(i) if i < self.exprs => {
-                        let (decl, value, delayed) = indexed.expr(m, i);
-                        if decl.declared() {
-                            walk.term(dependencies, m, decl.ty);
-                            walk.local(dependencies, m, decl.lctx);
-                        }
-                        if let Some(e) = value {
-                            walk.term(dependencies, m, e);
-                        }
-                        if let Some(d) = &delayed {
-                            walk.push(Variable::Expr(d.pending));
-                        }
-                        exprs.push((i, decl, value, delayed));
-                    }
-                    Variable::Level(i) if i < self.levels => {
-                        let (depth, value) = indexed.level(m, i);
-                        if let Some(l) = value {
-                            walk.extend(dependencies.level(m, l));
-                        }
-                        levels.push((i, depth, value));
-                    }
-                    _ => {}
-                }
-            }
+            reached.read_pending(self, m, &indexed, dependencies);
         }
-        // The unused-variables linter reads `ti.mctxAfter.eAssignment` across all tactic states,
-        // including assignments from implicit arguments in the declaration header that no tactic goal reaches.
-        // A forwarded declaration starts a fresh Meta state in Lean. Bound only this extra
-        // inventory to that declaration. Roots above can still refer to the caller's variables.
-        let fvar_assignments = self.version.fvar_assignments(m, versions, self.owner, self.exprs);
-        exprs.sort_unstable_by_key(|d| d.0);
-        levels.sort_unstable_by_key(|d| d.0);
-        Metavariables { depth: self.depth, level_assign_depth: self.level_assign_depth, exprs, levels, fvar_assignments }
+        TacticVariables {
+            depth: self.depth, level_assign_depth: self.level_assign_depth,
+            exprs: reached.exprs.clone(), levels: reached.levels.clone(), fvar_assignments: reached.fvar_assignments.clone(),
+        }
     }
+}
+
+/// The bindings of a tactic state, in persistent maps: those of states projected one after the other share all that is
+/// equal in them, so that comparing two costs what differs.
+#[derive(Default, Clone)]
+pub(crate) struct TacticVariables {
+    pub depth: u32,
+    pub level_assign_depth: u32,
+    pub exprs: im::OrdMap<u32, Rc<ExprBinding>>,
+    pub levels: im::OrdMap<u32, LevelBinding>,
+    /// The declaration's assignments that mention local variables, whether or not anything reaches them.
+    pub fvar_assignments: im::OrdMap<u32, Expr>,
+}
+
+/// A metavariable's declaration, assignment and delayed assignment.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExprBinding {
+    pub decl: MVarDecl,
+    pub value: Option<Expr>,
+    pub delayed: Option<Delayed>,
+}
+
+/// A universe metavariable's depth and assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelBinding {
+    pub depth: u32,
+    pub value: Option<Level>,
 }
 
 #[derive(Default)]
 pub(crate) struct History {
     versions: VersionHistory,
     dependencies: Dependencies,
-    walk: ReferenceWalk,
+    reached: Option<Reached>,
 }
 
 impl History {
@@ -183,6 +186,117 @@ impl History {
 
     pub(crate) fn level_references(&mut self, m: &impl Core, l: Level) -> &[Reference] {
         self.dependencies.level(m, l)
+    }
+}
+
+/// The variables that one of a declaration's projected versions reached, with their bindings in the last of these. They
+/// are closed under references: whatever a binding mentions is among them, or in `later`.
+struct Reached {
+    owner: usize,
+    root_state_id: u64,
+    version: Version,
+    exprs: im::OrdMap<u32, Rc<ExprBinding>>,
+    levels: im::OrdMap<u32, LevelBinding>,
+    /// The unused-variables linter reads `ti.mctxAfter.eAssignment` across all tactic states, including assignments from
+    /// implicit arguments in the declaration header that no tactic goal reaches. A forwarded declaration starts a fresh
+    /// Meta state in Lean: these are its own alone, while roots can still refer to the caller's variables.
+    fvar_assignments: im::OrdMap<u32, Expr>,
+    /// Reached variables that the last version does not have yet.
+    later: (BTreeSet<u32>, BTreeSet<u32>),
+    walk: ReferenceWalk,
+}
+
+impl Reached {
+    /// Nothing reached yet, at the engine's current state.
+    fn new(m: &mut Meta, owner: usize) -> Self {
+        let trail = m.trail.len();
+        let version = m.diagnostic_versions.capture(trail);
+        let start = m.tactic_start(owner);
+        let fvar_assignments = m.massign.iter().enumerate().skip(start as usize).filter_map(|(i, &value)| {
+            let i = i as u32;
+            value.filter(|&e| m.st.ex.has_fvar(e) && m.tactic_owns(owner, i)).map(|e| (i, e))
+        }).collect();
+        Self {
+            owner, root_state_id: m.root_state_id(), version, fvar_assignments,
+            exprs: Default::default(), levels: Default::default(), later: Default::default(), walk: Default::default(),
+        }
+    }
+
+    fn move_to(&mut self, to: &TacticVersion, m: &Meta, versions: &mut VersionHistory, dependencies: &mut Dependencies) {
+        while let Some(&(i, _)) = self.exprs.get_max() && i >= to.exprs {
+            self.exprs.remove(&i);
+            self.later.0.insert(i);
+        }
+        while let Some(&(i, _)) = self.levels.get_max() && i >= to.levels {
+            self.levels.remove(&i);
+            self.later.1.insert(i);
+        }
+        while let Some(&i) = self.later.0.first() && i < to.exprs {
+            self.later.0.pop_first();
+            self.walk.pending.push(Variable::Expr(i));
+        }
+        while let Some(&i) = self.later.1.first() && i < to.levels {
+            self.later.1.pop_first();
+            self.walk.pending.push(Variable::Level(i));
+        }
+        if self.version == to.version { return; }
+        let written = self.version.written_between(&to.version, m);
+        self.version = to.version.clone();
+        if written.is_empty() { return; }
+        let indexed = to.version.indexed(m, versions);
+        for variable in written {
+            match variable {
+                Variable::Expr(i) => {
+                    let owned = m.tactic_owns(self.owner, i);
+                    let value = if self.exprs.contains_key(&i) {
+                        self.read_expr(i, m, &indexed, dependencies)
+                    } else if owned {
+                        indexed.assignment(m, i)
+                    } else { None };
+                    if !owned { continue; }
+                    match value.filter(|&e| m.st.ex.has_fvar(e)) {
+                        Some(e) => if self.fvar_assignments.get(&i) != Some(&e) { self.fvar_assignments.insert(i, e); },
+                        None => if self.fvar_assignments.contains_key(&i) { self.fvar_assignments.remove(&i); },
+                    }
+                }
+                Variable::Level(i) => if self.levels.contains_key(&i) { self.read_level(i, m, &indexed, dependencies); },
+            }
+        }
+    }
+
+    fn read_pending(&mut self, at: &TacticVersion, m: &Meta, indexed: &Indexed<'_>, dependencies: &mut Dependencies) {
+        while let Some(variable) = self.walk.pending.pop() {
+            match variable {
+                Variable::Expr(i) if i < at.exprs => { self.read_expr(i, m, indexed, dependencies); }
+                Variable::Level(i) if i < at.levels => self.read_level(i, m, indexed, dependencies),
+                Variable::Expr(i) => { self.later.0.insert(i); }
+                Variable::Level(i) => { self.later.1.insert(i); }
+            }
+        }
+    }
+
+    /// Take in the binding of metavariable `i`, and what it mentions; its assignment.
+    fn read_expr(&mut self, i: u32, m: &Meta, indexed: &Indexed<'_>, dependencies: &mut Dependencies) -> Option<Expr> {
+        let (decl, value, delayed) = indexed.expr(m, i);
+        let binding = ExprBinding { decl, value, delayed };
+        if self.exprs.get(&i).is_some_and(|known| **known == binding) { return value; }
+        if binding.decl.declared() {
+            self.walk.term(dependencies, m, binding.decl.ty);
+            self.walk.local(dependencies, m, binding.decl.lctx);
+        }
+        if let Some(e) = value { self.walk.term(dependencies, m, e); }
+        if let Some(d) = &binding.delayed { self.walk.push(Variable::Expr(d.pending)); }
+        self.exprs.insert(i, Rc::new(binding));
+        value
+    }
+
+    /// Take in the binding of universe metavariable `i`, and what it mentions.
+    fn read_level(&mut self, i: u32, m: &Meta, indexed: &Indexed<'_>, dependencies: &mut Dependencies) {
+        let (depth, value) = indexed.level(m, i);
+        let binding = LevelBinding { depth, value };
+        if self.levels.get(&i) == Some(&binding) { return; }
+        if let Some(l) = value { self.walk.extend(dependencies.level(m, l)); }
+        self.levels.insert(i, binding);
     }
 }
 
@@ -202,6 +316,7 @@ struct LocalDependencies {
     variables: Variables,
 }
 
+/// What was visited so far, and the variables among it that are still to be read.
 #[derive(Default)]
 struct ReferenceWalk {
     pending: Vec<Variable>,
@@ -212,14 +327,6 @@ struct ReferenceWalk {
 }
 
 impl ReferenceWalk {
-    fn reset(&mut self) {
-        self.pending.clear();
-        self.terms.clear();
-        self.locals.reset();
-        self.exprs.reset();
-        self.levels.reset();
-    }
-
     fn term(&mut self, dependencies: &mut Dependencies, m: &Meta, e: Expr) {
         if m.st_ref().ex.has_any_mvar(e) && self.terms.insert(e) {
             self.extend(dependencies.term(m, e));
@@ -247,29 +354,15 @@ impl ReferenceWalk {
     }
 }
 
-/// A projection's visits to an arena. Each index is marked in the current walk's generation.
+/// The visited entries of an arena.
 #[derive(Default)]
-struct Visits {
-    generation: u32,
-    marks: Vec<u32>,
-}
+struct Visits(Vec<bool>);
 
 impl Visits {
-    fn reset(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.marks.fill(0);
-            self.generation = 1;
-        }
-    }
-
     fn insert(&mut self, id: u32) -> bool {
         let i = id as usize;
-        if i >= self.marks.len() { self.marks.resize(i + 1, 0); }
-        let mark = &mut self.marks[i];
-        if *mark == self.generation { return false; }
-        *mark = self.generation;
-        true
+        if i >= self.0.len() { self.0.resize(i + 1, false); }
+        !std::mem::replace(&mut self.0[i], true)
     }
 }
 
@@ -360,7 +453,6 @@ pub(crate) struct Metavariables {
     pub level_assign_depth: u32,
     pub exprs: Vec<ExprVariable>,
     pub levels: Vec<LevelVariable>,
-    pub fvar_assignments: im::OrdMap<u32, Expr>,
 }
 
 impl Metavariables {
@@ -378,7 +470,7 @@ impl Metavariables {
         }).collect();
         exprs.sort_unstable_by_key(|d| d.0);
         levels.sort_unstable_by_key(|d| d.0);
-        Self { depth, level_assign_depth, exprs, levels, fvar_assignments: im::OrdMap::new() }
+        Self { depth, level_assign_depth, exprs, levels }
     }
 }
 
@@ -526,20 +618,20 @@ mod tests {
         let mut history = History::default();
         let mut project = |version: &TacticVersion| version.project(&mut m, &mut history, vec![value, delayed], &[]);
         let sibling = project(&sibling);
-        assert_eq!(sibling.levels[0].2, Some(Level(0)));
-        assert_eq!(sibling.exprs[0].1.kind, MKind::Synthetic);
-        assert!(sibling.exprs[0].2.is_none());
-        assert!(sibling.exprs[1].3.is_none());
+        assert_eq!(sibling.levels[&level].value, Some(Level(0)));
+        assert_eq!(sibling.exprs[&id].decl.kind, MKind::Synthetic);
+        assert!(sibling.exprs[&id].value.is_none());
+        assert!(sibling.exprs[&delayed_id].delayed.is_none());
         let after = project(&after);
-        assert_eq!(after.levels[0].2, Some(one));
-        assert_eq!(after.exprs[0].1.kind, MKind::Natural);
-        assert_eq!(after.exprs[0].2, Some(prop));
-        assert_eq!(after.exprs[1].3.as_ref().unwrap().pending, id);
+        assert_eq!(after.levels[&level].value, Some(one));
+        assert_eq!(after.exprs[&id].decl.kind, MKind::Natural);
+        assert_eq!(after.exprs[&id].value, Some(prop));
+        assert_eq!(after.exprs[&delayed_id].delayed.as_ref().unwrap().pending, id);
         let before = project(&before);
-        assert!(before.levels[0].2.is_none());
-        assert_eq!(before.exprs[0].1.kind, MKind::Natural);
-        assert!(before.exprs[0].2.is_none());
-        assert!(before.exprs[1].3.is_none());
+        assert!(before.levels[&level].value.is_none());
+        assert_eq!(before.exprs[&id].decl.kind, MKind::Natural);
+        assert!(before.exprs[&id].value.is_none());
+        assert!(before.exprs[&delayed_id].delayed.is_none());
     }
 
     #[test]
@@ -562,7 +654,7 @@ mod tests {
         let later = TacticVersion::capture(&mut m);
         let mut history = History::default();
         let p = inner.project(&mut m, &mut history, vec![old], &[]);
-        assert_eq!(p.exprs.iter().find(|d| d.0 == id).unwrap().2, Some(local));
+        assert_eq!(p.exprs[&id].value, Some(local));
         assert_eq!(p.fvar_assignments.get(&h), Some(&child));
         assert_eq!(p.fvar_assignments.get(&id), None);
         assert!(later.project(&mut m, &mut history, vec![], &[]).fvar_assignments.is_empty());
@@ -730,7 +822,7 @@ mod tests {
         assert!(ctx.variables.exprs.iter().any(|(mid, decl, _, _)| *mid == id && decl.ty == arg));
         let mut history = History::default();
         let proj = tactic_v.project(&mut m, &mut history, vec![mv], &[]);
-        assert!(proj.exprs.iter().any(|(mid, decl, _, _)| *mid == id && decl.ty == arg));
+        assert_eq!(proj.exprs[&id].decl.ty, arg);
     }
 
     #[test]
