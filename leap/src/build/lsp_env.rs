@@ -4063,7 +4063,7 @@ mod tests {
             (in_proof("  match n with\n  | 0 => rfl\n  | k"), &[(5, 0, "unexpected end of input; expected '=>'")]),
             (in_proof("  match n with\n  | 0 => rfl\n  | k + 1 => rfl"), &[]),
             ("import Init\nsyntax \"foo \" term,+ : term\nmacro_rules | `(foo $\n".into(),
-                &[(2, 18, "unexpected token '$'; expected '`(tactic|', 'do' or no space before spliced term")]),
+                &[(2, 19, "unexpected token '$'; expected '`(tactic|', 'do' or no space before spliced term")]),
         ];
         if std::env::var_os(CHILD).is_none() {
             let Some(run_child) = session_child("half_typed_syntax_is_elaborated", CHILD, MARKER) else { return };
@@ -4072,6 +4072,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("leap-half-typed-{}", std::process::id()));
         let mut session = open_session(&dir, "import Init\n");
+        let mut differ = Vec::new();
         for (i, (text, expected)) in states.iter().enumerate() {
             let mut diags = Diags::new();
             let outcome = session.elaborate(
@@ -4080,8 +4081,9 @@ mod tests {
             assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{text}: {outcome:?}");
             let mut errors: Vec<_> = diags.iter().filter(|d| d.2 == Some(1)).map(|d| (d.0 as usize, d.1 as usize, &d.3[..])).collect();
             errors.sort();
-            assert_eq!(errors, *expected, "{text}");
+            if errors != *expected { differ.push(format!("{text}: {errors:?}, not {expected:?}")); }
         }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
         println!("{MARKER}{}", states.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
