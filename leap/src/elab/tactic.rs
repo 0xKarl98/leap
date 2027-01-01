@@ -1200,6 +1200,7 @@ impl<C: Core> Elab<C> {
                     self.suppress_elab_errors = missing_from[i + 1] && (!self.tac_incremental || t.has_missing());
                 }
                 self.eval_tactic(t, goals)?;
+                if self.tac_incremental { self.errors_are_final(); }
             }
             Ok(())
         })();
