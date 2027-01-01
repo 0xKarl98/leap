@@ -730,8 +730,9 @@ leap build Root > "$work/full-build.log" 2>&1 || { cat "$work/full-build.log" >&
 [ "$(set_links_partial)" = 0 ] || fail "full: a dependency set links a prefix after the build"
 no_cache_failure "$work/full-build.log"
 
-# 3b'. `get --full` from nothing: the set it leaves ready is of the whole artifacts, and a build reading the proof needs no server.
-consumer fresh-full --full
+# 3b'. `get --full` from nothing: also the package that the workspace imports nothing of comes, the set it leaves ready is of the whole artifacts, and
+# a build reading the proof needs no server.
+brings='dep base extra' consumer fresh-full --full
 [ "$(partial)" = 0 ] || fail "fresh-full: $(partial) artifacts still partial after --full"
 ls "$HOME/.cache/leap/sets/"*/modules.txt > /dev/null 2>&1 || fail "fresh-full: the get left no dependency set"
 [ "$(set_links_partial)" = 0 ] || fail "fresh-full: the set links a prefix after --full"
