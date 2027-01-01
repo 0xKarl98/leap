@@ -8584,7 +8584,7 @@ pub(super) fn differing_extension_states<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'
     let special = |rt: &Rt<H<C>>, version: usize| version & (1 << 63) != 0
         || rt.host.exts.checked_views.contains_key(&version)
         || rt.host.exts.frozen_lsp_versions.contains(&version)
-        || (version != 0 && realize::extension_scope(rt, version) != active);
+        || realize::extension_scope(rt, version) != active;
     if !same_epoch || special(rt, v0) || special(rt, v) { return Ok(indices.to_vec()); }
     // A version holds the states set in it; one it does not hold, it reads from the module's live states (version 0).
     let at = |rt: &Rt<H<C>>, version: usize, index: usize| realize::version_state(rt, version, index)
@@ -8698,7 +8698,7 @@ pub(super) fn elaborator_exts_key<C: Core>(rt: &mut Rt<H<C>>, env_obj: Ref<'_>) 
     if v & (1 << 63) != 0
         || rt.host.exts.checked_views.contains_key(&v)
         || rt.host.exts.frozen_lsp_versions.contains(&v)
-        || (v != 0 && realize::extension_scope(rt, v) != active)
+        || realize::extension_scope(rt, v) != active
     {
         return Ok(None);
     }
@@ -8872,7 +8872,7 @@ pub(super) fn overlay_diff<C: Core>(
     let special = |rt: &Rt<H<C>>, version: usize| version & (1 << 63) != 0
         || rt.host.exts.checked_views.contains_key(&version)
         || rt.host.exts.frozen_lsp_versions.contains(&version)
-        || (version != 0 && realize::extension_scope(rt, version) != active);
+        || realize::extension_scope(rt, version) != active;
     if !same_epoch || special(rt, v0) || special(rt, v) {
         return Ok(OverlayDiff {
             ordinary: false,
@@ -17865,11 +17865,13 @@ fn ordinary_ext_state<C: Core>(rt: &mut Rt<H<C>>, env_obj: Ref<'_>, idx: usize) 
         return Ok(None);
     }
     let v = exts_version(exts)?;
+    if realize::extension_scope(rt, v) != rt.host.exts.realizations.active() {
+        return Ok(None);
+    }
     if v != 0 {
         if v & (1 << 63) != 0
             || rt.host.exts.checked_views.contains_key(&v)
             || rt.host.exts.frozen_lsp_versions.contains(&v)
-            || realize::extension_scope(rt, v) != rt.host.exts.realizations.active()
         {
             return Ok(None);
         }

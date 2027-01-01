@@ -799,6 +799,9 @@ fn wait_on<H: Host>(rt: &mut Rt<H>, source: Ref<'_>, task: Ref<'_>) {
         source.task_observe();
     }
     rt.tasks.dependents.entry(source.addr()).or_insert_with(|| (source.to_owned(), Vec::new())).1.push(task.to_owned());
+    // An incomplete source needs no forced scan: `task_publish` stores the result before
+    // `notify_shared_completion` bumps the completion counter, and the dependent is already
+    // registered above, so any concurrent completion is either visible here or bumps the counter.
     if source.task_result().is_some() {
         rt.tasks.seen_completion = u64::MAX;
     }

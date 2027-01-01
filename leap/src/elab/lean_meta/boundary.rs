@@ -3320,6 +3320,7 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
             rt.host.hs.has_no_open_local_handles(rt.host.elab_ref().m.st_ref())
         }
     {
+        super::env::realize::trace_session_reset("between_command_reset");
         super::messages::freeze(rt);
         rt.host.sync.end_declaration();
         rt.host.hs.forget_variable_conversions();

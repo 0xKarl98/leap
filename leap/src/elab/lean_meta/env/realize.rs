@@ -1497,6 +1497,13 @@ pub(super) fn without_command_scope<C: Core, T>(rt: &mut Rt<H<C>>, f: impl FnOnc
 /// finalized context.
 /// Rewind local scratch terms once an idle top-level API session crosses the scratch threshold and no
 /// local handles, pending tasks, or live variables remain.
+pub(in crate::elab::lean_meta) fn trace_session_reset(event: &str) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("LEAP_TRACE_SESSION_RESET").is_some()) {
+        eprintln!("[leap-session-reset] {event}");
+    }
+}
+
 fn maybe_rewind_scratch_terms<C: Core>(rt: &mut Rt<H<C>>, top_level: bool) {
     if top_level
         && rt.host.exts.realizations.active == 0
@@ -1510,6 +1517,7 @@ fn maybe_rewind_scratch_terms<C: Core>(rt: &mut Rt<H<C>>, top_level: bool) {
             rt.host.hs.has_no_local_handles()
         }
     {
+        trace_session_reset("scratch_rewind");
         super::super::messages::freeze(rt);
         rt.host.sync.end_declaration();
         rt.host.macro_stacks.clear();
@@ -1567,6 +1575,7 @@ pub(super) fn run_in_command_scope<C: Core>(
             rt.host.hs.has_no_open_local_handles(rt.host.elab_ref().m.st_ref())
         };
     if isolate_locals {
+        trace_session_reset("isolated_locals");
         if !rt.elab().m.has_no_live_variables() {
             super::super::messages::freeze(rt);
             rt.host.sync.end_declaration();
