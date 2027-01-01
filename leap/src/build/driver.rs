@@ -8972,9 +8972,12 @@ mod tests {
         let prop = st.prop();
         let ty1 = st.pi(bn_a, crate::expr::BI::Default, prop, prop);
         let ty1_b = st.pi(bn_b, crate::expr::BI::Implicit, prop, prop);
-        let ty_diff = st.pi(bn_a, crate::expr::BI::Default, prop, st.bvar(0));
-        let p1 = st.cnst(st.names.of("P1"), &[]);
-        let p2 = st.cnst(st.names.of("P2"), &[]);
+        let b0 = st.bvar(0);
+        let ty_diff = st.pi(bn_a, crate::expr::BI::Default, prop, b0);
+        let p1_n = st.names.of("P1");
+        let p2_n = st.names.of("P2");
+        let p1 = st.cnst(p1_n, &[]);
+        let p2 = st.cnst(p2_n, &[]);
         let mk_thm = |name, ty, prf| Const {
             name, lparams: vec![u], ty, kind: Kind::Thm { value: prf.into(), all: Block::Alone }, unsafe_: false,
         };
@@ -9055,7 +9058,8 @@ mod tests {
         let mut lazy_consts = Vec::with_capacity(MODS);
         let mut repeated = Vec::with_capacity(MODS - 1);
         for m in 0..MODS {
-            let prf = st.cnst(st.names.of(&format!("Prf{m}")), &[]);
+            let prf_n = st.names.of(&format!("Prf{m}"));
+            let prf = st.cnst(prf_n, &[]);
             let c = Const {
                 name, lparams: vec![], ty: prop, kind: Kind::Thm { value: prf.into(), all: Block::Alone }, unsafe_: false,
             };

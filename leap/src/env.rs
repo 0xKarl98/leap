@@ -4431,9 +4431,12 @@ mod lazy_deps_raw_tests {
         let prop = st.prop();
         let p_a = st.pi(a_bn, expr::BI::Default, prop, prop);
         let p_b = st.pi(b_bn, expr::BI::Implicit, prop, prop);
-        let p_diff = st.pi(a_bn, expr::BI::Default, prop, st.bvar(0));
-        let prf1 = st.cnst(st.names.of("P1"), &[]);
-        let prf2 = st.cnst(st.names.of("P2"), &[]);
+        let b0 = st.bvar(0);
+        let p_diff = st.pi(a_bn, expr::BI::Default, prop, b0);
+        let p1_n = st.names.of("P1");
+        let p2_n = st.names.of("P2");
+        let prf1 = st.cnst(p1_n, &[]);
+        let prf2 = st.cnst(p2_n, &[]);
 
         let thm1 = Const { name: x, lparams: vec![u], ty: p_a, kind: Kind::Thm { value: prf1.into(), all: Block::Alone }, unsafe_: false };
         let thm2 = Const { name: x, lparams: vec![u], ty: p_b, kind: Kind::Thm { value: prf2.into(), all: Block::Alone }, unsafe_: false };
@@ -4515,8 +4518,12 @@ mod lazy_deps_raw_tests {
                 // Adding a conflicting workspace declaration to a listed name must still be caught.
                 let ws_mod = meta_with.st.names.of("WsBad");
                 let user_after_ws = meta_with.st.names.of("UserAfterWs");
-                let p_bad = meta_with.st.pi(meta_with.st.names.of("a"), expr::BI::Default, meta_with.st.prop(), meta_with.st.bvar(0));
-                let prf = meta_with.st.cnst(meta_with.st.names.of("PBad"), &[]);
+                let a_name = meta_with.st.names.of("a");
+                let prop_w = meta_with.st.prop();
+                let b0_w = meta_with.st.bvar(0);
+                let p_bad = meta_with.st.pi(a_name, expr::BI::Default, prop_w, b0_w);
+                let pbad_n = meta_with.st.names.of("PBad");
+                let prf = meta_with.st.cnst(pbad_n, &[]);
                 let bad = Const {
                     name: meta_with.st.names.of("X"),
                     lparams: vec![meta_with.st.names.of("u")],
