@@ -2042,10 +2042,12 @@ impl Meta {
         }
         // What nests such operations asks about each of them, and a comparison about what it nests.
         crate::units::unit(crate::units::Path::Traverse);
-        if self.syntactic.not_numerals.contains(&e) { return None; }
+        // An exponent over the limit is told each time.
+        let key = (e, self.opts.exponentiation_threshold);
+        if self.not_numerals.contains(&key) { return None; }
         let refused = self.refused_exponents.len();
         let value = self.eval_nat_operation(e, c);
-        if value.is_none() && self.refused_exponents.len() == refused { self.syntactic.not_numerals.insert(e); }
+        if value.is_none() && self.refused_exponents.len() == refused { self.not_numerals.insert(key); }
         value
     }
 
@@ -2057,7 +2059,14 @@ impl Meta {
         let E::App(f, b) = self.st.get(e) else { return None };
         let E::App(f, a) = self.st.get(f) else { return None };
         let E::App(f, i) = self.st.get(f) else { return None };
-        (self.syntactic.nat_instances.contains(&(i, c)) && self.st.app_nargs(f) == 3).then_some((op, a, b))
+        if !self.syntactic.nat_instances.contains(&(i, c)) { return None; }
+        // The operation itself with its three types: an annotated head can have arguments of its own.
+        let mut head = f;
+        for _ in 0..3 {
+            let E::App(f, _) = self.st.get(head) else { return None };
+            head = f;
+        }
+        self.st.is_const_of(head, c).then_some((op, a, b))
     }
 
     /// `evalNat` of `e`, an application of the operation `c`.
@@ -3040,6 +3049,49 @@ mod tests {
         assert_eq!(visited(&mut m, open), (None, 1));
         let next = sum(&mut m, open, one);
         assert_eq!(visited(&mut m, next), (None, 2));
+        // What one task or proof found is no other's: which of them runs first must not show in their counts.
+        let mut other = m.new_task_registers();
+        m.swap_task_registers(&mut other);
+        m.switch_task_caches(&mut other, false);
+        assert_eq!(visited(&mut m, next), (None, 41));
+        m.swap_task_registers(&mut other);
+        m.switch_task_caches(&mut other, false);
+        assert_eq!(visited(&mut m, next), (None, 1));
+        let proof = m.enter_proof_answers();
+        assert_eq!(visited(&mut m, next), (None, 41));
+        m.leave_proof_answers(proof);
+        assert_eq!(visited(&mut m, next), (None, 1));
+    }
+
+    /// An exponent over the limit is refused, and told, also where the power was no numeral under a higher limit.
+    #[test]
+    fn a_lower_limit_on_exponents_is_told_for_a_known_power() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let nat = m.st.cnst(m.k.nat, &[]);
+        let x = m.push_local(Name::ANON, nat, None, BI::Default, false);
+        let (pow, eight) = (m.st.cnst(m.k.nat_pow, &[]), m.st.nat_lit(8));
+        let power = m.st.apps(pow, &[x, eight]);
+        for (limit, told) in [(8, 0), (7, 1), (7, 1), (8, 0)] {
+            m.opts.exponentiation_threshold = limit;
+            assert_eq!(m.eval_nat(power), None);
+            assert_eq!(m.take_refused_exponents().len(), told, "{limit}");
+        }
+    }
+
+    /// A known instance makes no operation of an application with more arguments, some under an annotation of the head.
+    #[test]
+    fn an_annotated_head_with_arguments_is_no_known_operation() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let nat = m.st.cnst(m.k.nat, &[]);
+        let (add_nat, inst_hadd) = (m.st.cnst(m.k.inst_add_nat, &[]), m.st.cnst(m.k.inst_hadd, &[]));
+        let inst = m.st.apps(inst_hadd, &[nat, add_nat]);
+        let (hadd, one) = (m.st.cnst(m.k.hadd, &[]), m.st.nat_lit(1));
+        let sum = m.st.apps(hadd, &[nat, nat, nat, inst, one, one]);
+        assert_eq!(m.eval_nat(sum), Some(2u32.into()));
+        let (head, key) = (m.st.app(hadd, nat), m.st.kv(&[]));
+        let head = m.st.mdata(key, head);
+        let longer = m.st.apps(head, &[nat, nat, inst, inst, one, one]);
+        assert_eq!(m.eval_nat(longer), None);
     }
 
     #[test]

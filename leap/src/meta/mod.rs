@@ -1646,8 +1646,13 @@ pub struct TaskRegisters {
     track: bool,
     exporting: bool,
     synth_pending_depth: u32,
+    not_numerals: NotNumerals,
     caches: Option<TaskCaches>,
 }
+
+/// Arithmetic operations that `evalNat` found to be no numeral, each under the limit on exponents (`exponentiation.threshold`)
+/// that none of its exponents was over.
+pub(crate) type NotNumerals = FxHashSet<(Expr, u64)>;
 
 /// The caches valid under a task's settings that depend on them.
 pub struct TaskCaches {
@@ -1874,6 +1879,8 @@ pub struct Meta {
     /// `zeta_delta_set` (Lean's `zetaDeltaSet`) unfold.
     pub zeta_delta: bool,
     pub zeta_delta_set: FxHashSet<u32>,
+    /// The running task's own, and a proof's its own: a term found here counts as one visit, so what others found must not show.
+    pub(super) not_numerals: NotNumerals,
     /// Purely syntactic caches independent of `eta_struct`, `zeta_delta`, `smart_unfolding`, `can_unfold`, and reducibility.
     pub(super) syntactic: Box<inst::SyntacticCaches>,
     pub(crate) closed_let_to_have: FxHashMap<Expr, Expr>,
@@ -2277,6 +2284,7 @@ impl Meta {
             eta_struct: true,
             zeta_delta: true,
             zeta_delta_set: FxHashSet::default(),
+            not_numerals: Default::default(),
             syntactic: Box::default(),
             closed_let_to_have: FxHashMap::default(),
             config_stash: [const { None }; 8],
@@ -2474,6 +2482,7 @@ impl Meta {
         self.free_whnf_memos.clear();
         self.free_infer_memos.clear();
         self.syntactic.clear();
+        self.not_numerals.clear();
         crate::shared::clear_map(&mut self.closed_let_to_have);
         // The memos are by term, and the declaration's terms go.
         self.whnf_memo.clear();
@@ -5034,6 +5043,7 @@ impl Meta {
             track: self.track,
             exporting: self.exporting,
             synth_pending_depth: self.synth.pending_depth,
+            not_numerals: Default::default(),
             caches: None,
         }
     }
@@ -5043,7 +5053,7 @@ impl Meta {
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(swap(&mut self.$f, &mut r.$f);)* } }
         fields!(lctx, depth, native_mctx_scopes, level_assign_depth, transparency, eta_struct, zeta_delta, zeta_delta_set,
             config_stash, zeta_tracked, whnf_let_mvar, infer_dep_mvar, infer_dep_alias, cache_infer_type, reduction_diagnostics, at_matcher, can_unfold_custom, can_unfold_id, lean_fresh,
-            mvars_to_abstract, cfg, opts, hb, defeq_depth, recursion_depth, track, exporting);
+            mvars_to_abstract, cfg, opts, hb, defeq_depth, recursion_depth, track, exporting, not_numerals);
         swap(&mut self.synth.pending_depth, &mut r.synth_pending_depth);
     }
 
