@@ -369,14 +369,24 @@ no_cache_failure "$work/part.log"
 settle
 [ "$(images)" = "$n" ] || fail "part: the build made an image beside the downloaded one"
 printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
-! leap env lean Scratch.lean > "$work/part-offline.log" 2>&1 && grep -q "of module Dep does not exist" "$work/part-offline.log" \
-  || { cat "$work/part-offline.log" >&2; fail "part: with the server down, lean did not miss the module that is not here"; }
+# It says each time what is wrong: the module is in the leap cache, which can't be reached. A build says it before it builds the module from source.
+for n in 1 2; do
+  ! leap env lean Scratch.lean > "$work/part-offline.log" 2>&1 && grep -q "of module Dep does not exist" "$work/part-offline.log" \
+    && grep -q "error: module Dep is in the leap cache, but .* not downloaded yet, and the leap cache can't be reached: curl: (7)" "$work/part-offline.log" && grep -q "leap cache get --full" "$work/part-offline.log" \
+    && ! grep -q "builds a file's imports first" "$work/part-offline.log" \
+    || { cat "$work/part-offline.log" >&2; fail "part: with the server down, lean did not say that the module is not downloaded ($n)"; }
+done
+cp Root.lean "$work/part-Root.lean"
+printf 'import Dep\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
+! leap cache get > "$work/part-offline-get.log" 2>&1 && grep -q "^warning: the leap cache can't be reached: curl: (7)" "$work/part-offline-get.log" && ! grep -q "are in the local cache" "$work/part-offline-get.log" \
+  || { cat "$work/part-offline-get.log" >&2; fail "part: with the server down, a get did not say that it got nothing"; }
+cp "$work/part-Root.lean" Root.lean
 serve
 : > "$work/requests"
 leap env lean Scratch.lean > "$work/part-more.log" 2>&1 || { cat "$work/part-more.log" >&2; fail "part: lean failed on a file with other imports"; }
 grep -q "Dep.thm : Dep.val + 1 = 42" "$work/part-more.log" || { cat "$work/part-more.log" >&2; fail "part: lean printed something else for a file with other imports"; }
-# The manifest too, of which the failed download let go: it may have been what was wrong.
-grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && [ "$(grep -c manifests "$work/requests")" = 1 ] || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
+# Not the manifest, which stays when there was no connection.
+grep -q '\.singles$\|\.tar\.zst$' "$work/requests" && ! grep -q manifests "$work/requests" || { cat "$work/requests" >&2; fail "part: a file with other imports asked for more than its module"; }
 # Now all that the derived files are of is here: the completion leaves its set ready, over which `lean` checks files with no request and no set
 # of the file's own, and makes it again when the cache has let go of it.
 leap cache complete > "$work/part-complete.log" 2>&1 || { cat "$work/part-complete.log" >&2; fail "part: the completion failed"; }
@@ -720,14 +730,38 @@ leap build Root > "$work/full-build.log" 2>&1 || { cat "$work/full-build.log" >&
 [ "$(set_links_partial)" = 0 ] || fail "full: a dependency set links a prefix after the build"
 no_cache_failure "$work/full-build.log"
 
-# 3b'. `get --full` from nothing: the set it leaves ready is of the whole artifacts, and a build reading the proof needs no server.
-consumer fresh-full --full
+# 3b'. `get --full` from nothing: also the package that the workspace imports nothing of comes, the set it leaves ready is of the whole artifacts, and
+# a build reading the proof needs no server.
+brings='dep base extra' consumer fresh-full --full
 [ "$(partial)" = 0 ] || fail "fresh-full: $(partial) artifacts still partial after --full"
 ls "$HOME/.cache/leap/sets/"*/modules.txt > /dev/null 2>&1 || fail "fresh-full: the get left no dependency set"
 [ "$(set_links_partial)" = 0 ] || fail "fresh-full: the set links a prefix after --full"
 stop
 leap build --offline Proof > "$work/fresh-full-build.log" 2>&1 || { cat "$work/fresh-full-build.log" >&2; fail "fresh-full: the build reading a proof failed offline"; }
 no_cache_failure "$work/fresh-full-build.log"
+
+# 3b''. `get --full` in a workspace that imports a part of a package, after a get of that part: every module of every package comes, whole, so that
+# a file with any of their imports needs the server no more.
+printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > "$work/producer-ws/Root.lean"
+consumer part-full
+cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+grep -q "^downloaded dep (1 modules" "$work/part-full-get.log" || { cat "$work/part-full-get.log" >&2; fail "part-full: the get did not bring one module of dep"; }
+# Packs that the manifests name and the server does not give: --full says of which packages it did not get everything, though all that the workspace
+# imports is here. With the packs back, it gets them.
+mkdir "$work/held"
+packs=$(cd "$work/served" && find . -name '*.tar.zst')
+for f in $packs; do mkdir -p "$work/held/${f%/*}"; mv "$work/served/$f" "$work/held/$f"; done
+! leap cache get --full > "$work/part-full-failed.log" 2>&1 && grep -q "^error: not everything came from the leap cache: .* for .*dep" "$work/part-full-failed.log" \
+  || { cat "$work/part-full-failed.log" >&2; fail "part-full: --full did not fail without the packs"; }
+for f in $packs; do mv "$work/held/$f" "$work/served/$f"; done
+rm -r "$work/held"
+leap cache get --full > "$work/part-full.log" 2>&1 || { cat "$work/part-full.log" >&2; fail "part-full: leap cache get --full failed"; }
+grep -q "^downloaded dep (2 modules" "$work/part-full.log" || { cat "$work/part-full.log" >&2; fail "part-full: --full did not bring all of dep"; }
+[ "$(partial)" = 0 ] || fail "part-full: $(partial) artifacts still partial after --full"
+stop
+printf 'import Dep\n\n#print Dep.thm\n' > Scratch.lean
+leap env lean Scratch.lean > "$work/part-full-lean.log" 2>&1 && grep -q "theorem Dep.thm" "$work/part-full-lean.log" || { cat "$work/part-full-lean.log" >&2; fail "part-full: lean failed on a file with other imports after --full"; }
+no_cache_failure "$work/part-full-lean.log"
 
 # 3c. `get --full` after a get that admitted the archive and ended before its marker: the cache's hits are completed,
 # and a build reading the proof then needs no server, though the set that the first get left links the prefixes.
@@ -904,8 +938,21 @@ for how in up down written; do
   built=$(grep -o "Built \(Dep\|Base\)[A-Za-z0-9.]*" "$work/later.log" || true)
   [ -n "$ok" ] && grep -q "Built Later" "$work/later.log" && [ "$built" = "$([ $how = up ] || echo "Built Base.More")" ] \
     || { cat "$work/later.log" >&2; fail "later: the build did not get the module alone ($how)"; }
+  # It says why, and what to do, in the line that the editor shows too.
+  [ $how != down ] || grep -q "^Building dependency set (1 module: base; .* from source, as the leap cache can't be reached (with a connection, .leap cache get. downloads them)" "$work/later.log" \
+    || { cat "$work/later.log" >&2; fail "later: the build did not say why it makes the module from source"; }
   [ $how != up ] || grep -q "^downloaded base (1 modules" "$work/later.log" || { cat "$work/later.log" >&2; fail "later: the module was not downloaded alone"; }
 done
+
+# The same when nothing else is asked of the leap cache: a build does not say that what it can't reach is not there.
+printf 'import Base\n\ntheorem Root.one : Base.one = 1 := rfl\n' > "$work/producer-ws/Root.lean"
+brings=base consumer later-alone
+cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+stop
+printf 'import Base\nimport Base.More\n\ntheorem Root.more : Base.one + 1 = 2 := Base.more\n' > Root.lean
+leap build Root > "$work/later-alone.log" 2>&1 || { cat "$work/later-alone.log" >&2; fail "later-alone: the build failed with the server down"; }
+grep -q "^warning: the leap cache can't be reached: curl: (7)" "$work/later-alone.log" && ! grep -q "not in the leap cache" "$work/later-alone.log" \
+  || { cat "$work/later-alone.log" >&2; fail "later-alone: the build said something else than that the leap cache can't be reached"; }
 
 # 8c. Two packages with a module of one name: one has an executable of the root Main, and the other, whose archive the server lacks, a
 # library Main with a native library that does not build. For a workspace that imports nothing yet the first comes whole, its own Main with it,
