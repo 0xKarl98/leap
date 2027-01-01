@@ -11,7 +11,7 @@
 //! prefix taken from there, the form of the rest and its length in the file; then the bytes outside the sections in order, then each
 //! section's rest in order.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 16] = b"leap-slim-image3";
@@ -254,37 +254,34 @@ pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(
     Ok(())
 }
 
-/// The image whose slim form is `slim` ([`write`]), made over the base image `base`, into `out`: refused when `base` is
-/// not the base it was made over or the result is not the image it was made of.
-pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<(), String> {
-    let mut at = 0usize;
-    let mut take = |n: usize| -> Result<&[u8], String> {
-        let b = slim.get(at..at.checked_add(n).ok_or("out of range")?).ok_or("a truncated slim image")?;
-        at += n;
-        Ok(b)
-    };
-    if take(MAGIC.len())? != MAGIC { return Err("not a slim kernel image".into()); }
-    if take(32)? != blake3::hash(base).as_bytes() { return Err("made over another toolchain image than this binary's".into()); }
-    let digest: [u8; 32] = take(32)?.try_into().expect("32 bytes");
-    let word = |b: &[u8]| usize::try_from(u64::from_le_bytes(b.try_into().expect("8 bytes"))).map_err(|_| "a size out of range".to_string());
-    let len = word(take(8)?)?;
-    let count = word(take(8)?)?;
+/// The next `n` bytes of `slim`, which has no fewer.
+fn take(slim: &mut impl Read, n: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    slim.by_ref().take(n as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() == n { Ok(bytes) } else { Err("a truncated slim image".into()) }
+}
+
+/// The image whose slim form is what `slim` reads ([`write`]), made over the base image `base`, into `out`, section after section as they come:
+/// refused when `base` is not the base it was made over or the result is not the image it was made of.
+pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) -> Result<(), String> {
+    if take(&mut slim, MAGIC.len())? != MAGIC { return Err("not a slim kernel image".into()); }
+    if take(&mut slim, 32)? != blake3::hash(base).as_bytes() { return Err("made over another toolchain image than this binary's".into()); }
+    let digest = take(&mut slim, 32)?;
+    let mut word = || usize::try_from(u64::from_le_bytes(take(&mut slim, 8)?.try_into().expect("8 bytes"))).map_err(|_| "a size out of range".to_string());
+    let (len, count) = (word()?, word()?);
     if len > MOST_BYTES || count > MOST_SECTIONS { return Err(format!("an image of {len} bytes in {count} sections")); }
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let mut e = [0usize; 7];
-        for v in &mut e { *v = word(take(8)?)?; }
+        for v in &mut e { *v = word()?; }
         entries.push(e);
     }
     let covered = entries.iter().try_fold(0usize, |sum, e| sum.checked_add(e[1])).ok_or("a size out of range")?;
-    let outside = take(len.checked_sub(covered).ok_or("sections longer than the image")?)?;
     // Each part of the base is a prefix of one section's: together they are no more than it.
     if entries.iter().try_fold(0usize, |sum, e| sum.checked_add(e[4])).is_none_or(|shared| shared > base.len()) { return Err("more from the toolchain image than it has".into()); }
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_key(|&k| entries[k][0]);
-    let mut rests = Vec::with_capacity(entries.len());
+    let mut end = 0;
     for (k, e) in entries.iter().enumerate() {
-        let [_, size, _, _, shared, form, len] = *e;
+        let [offset, size, _, _, shared, form, len] = *e;
         let rest = size.checked_sub(shared).ok_or("a prefix longer than its section")?;
         let fits = match form {
             PLAIN | TRANSPOSED => rest == len,
@@ -294,78 +291,127 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
             _ => return Err("an unknown section form".into()),
         };
         if !fits { return Err("a rest of another length or form than its section's".into()); }
-        rests.push(take(len)?);
+        if offset < end { return Err("sections out of order".into()); }
+        end = offset.checked_add(size).ok_or("a size out of range")?;
     }
-    if at != slim.len() { return Err("trailing bytes".into()); }
-    // The names' tables, of the sections of names and bytes.
-    let mut tables = None;
-    if entries.iter().any(|e| e[5] == TABLE) {
-        let section = |k: usize| -> Result<(&[u8], std::borrow::Cow<'_, [u8]>), String> {
-            let [_, _, width, base_offset, shared, form, _] = *entries.get(k).ok_or("tables of names without the names")?;
-            let shared = base.get(base_offset..base_offset.checked_add(shared).ok_or("out of range")?).ok_or("a prefix outside the toolchain image")?;
-            Ok((shared, match form {
-                PLAIN => rests[k].into(),
-                TRANSPOSED => { let mut rows = Vec::with_capacity(rests[k].len()); transposed_back(rests[k], width, |b| { rows.extend_from_slice(b); Ok(()) })?; rows.into() }
-                _ => return Err("names in another form than a slim image has".into()),
-            }))
-        };
-        // Two slots of 8 bytes for each name, up to a power of two: known before anything of their size is made.
-        let names = entries.get(NAMES_SECTION).ok_or("tables of names without the names")?[1];
+    // Two slots of 8 bytes for each name, up to a power of two: known before anything of their size is made.
+    let tabled = entries.iter().any(|e| e[5] == TABLE);
+    if tabled {
+        let names = entries[NAMES_SECTION][1];
         if names % NAME != 0 || names / NAME > MOST_NAMES { return Err(format!("names of {names} bytes")); }
         let table = 8 * (2 * (names / NAME)).next_power_of_two().max(16);
         if TABLE_SECTIONS.iter().any(|&k| entries.get(k).is_some_and(|e| e[5] == TABLE && e[1] != table)) {
             return Err("tables of names of another size than the names'".into());
         }
-        let (names, bytes) = (section(NAMES_SECTION)?, section(BYTES_SECTION)?);
-        tables = Some(name_tables([names.0, &names.1], [bytes.0, &bytes.1]).ok_or("names of no image")?);
     }
+    let outside = take(&mut slim, len.checked_sub(covered).ok_or("sections longer than the image")?)?;
+    let prefix = |e: &[usize; 7]| base.get(e[3]..e[3].checked_add(e[4]).ok_or("out of range")?).ok_or("a prefix outside the toolchain image");
     let mut hasher = blake3::Hasher::new();
     let mut put = |b: &[u8]| -> Result<(), String> {
         hasher.update(b);
         out.write_all(b).map_err(|e| e.to_string())
     };
+    // What the names' tables are made of, which come after it: the sections of names and bytes past their prefixes.
+    let mut named = [Vec::new(), Vec::new()];
+    let mut tables = None;
     let (mut written, mut from_outside) = (0usize, 0usize);
-    for k in order {
-        let [offset, size, width, base_offset, shared, form, _] = entries[k];
-        let gap = offset.checked_sub(written).ok_or("overlapping sections")?;
+    for (k, e) in entries.iter().enumerate() {
+        let [offset, size, width, _, shared, form, len] = *e;
+        let gap = offset - written;
         put(outside.get(from_outside..).and_then(|rest| rest.get(..gap)).ok_or("a truncated slim image")?)?;
         from_outside += gap;
-        put(base.get(base_offset..base_offset.checked_add(shared).ok_or("out of range")?).ok_or("a prefix outside the toolchain image")?)?;
-        let rest = rests[k];
+        put(prefix(e)?)?;
+        let mut keep = [NAMES_SECTION, BYTES_SECTION].iter().position(|&n| tabled && n == k).map(|i| &mut named[i]);
         let mut made = shared;
         let mut put = |b: &[u8]| -> Result<(), String> {
             if b.len() > size - made { return Err("a section past its size".into()); }
             made += b.len();
+            if let Some(keep) = &mut keep { keep.extend_from_slice(b); }
             put(b)
         };
         match form {
-            PLAIN => put(rest)?,
-            TRANSPOSED => transposed_back(rest, width, &mut put)?,
+            PLAIN => put(&take(&mut slim, len)?)?,
+            TRANSPOSED => transposed_back(&take(&mut slim, len)?, width, &mut put)?,
             TABLE => {
+                let tables = match &mut tables {
+                    Some(tables) => tables,
+                    none => none.insert(name_tables([prefix(&entries[NAMES_SECTION])?, &named[0]], [prefix(&entries[BYTES_SECTION])?, &named[1]]).ok_or("names of no image")?),
+                };
                 let i = TABLE_SECTIONS.iter().position(|&t| t == k).expect("a table's section");
-                for some in tables.as_ref().expect("the names' tables")[i].chunks(CHUNK / 8) { put(&le_bytes(some))?; }
+                for some in tables[i].chunks(CHUNK / 8) { put(&le_bytes(some))?; }
             }
-            REGISTRY => super::columns::decode_registry(rest, size, &mut put)?,
-            TERMS => super::columns::decode_terms(rest, u32::try_from(shared / TERM).map_err(|_| "a term out of range")?, &mut put)?,
+            REGISTRY => super::columns::decode_registry(&take(&mut slim, len)?, size, &mut put)?,
+            TERMS => {
+                let mut terms = slim.by_ref().take(len as u64);
+                super::columns::decode_terms(&mut terms, u32::try_from(shared / TERM).map_err(|_| "a term out of range")?, &mut put)?;
+                if terms.limit() != 0 { return Err("a truncated slim image".into()); }
+            }
             _ => unreachable!("a form of those above"),
         }
         if made != size { return Err("a section short of its size".into()); }
-        written = offset.checked_add(size).ok_or("a size out of range")?;
+        written = end_of(e);
     }
     put(&outside[from_outside..])?;
-    if written.checked_add(outside.len() - from_outside) != Some(len) { return Err("not the image's length".into()); }
-    if hasher.finalize().as_bytes() != &digest { return Err("not the image it was made of".into()); }
+    if written + (outside.len() - from_outside) != len { return Err("not the image's length".into()); }
+    if slim.read(&mut [0]).map_err(|e| e.to_string())? != 0 { return Err("trailing bytes".into()); }
+    if hasher.finalize().as_bytes()[..] != digest { return Err("not the image it was made of".into()); }
     Ok(())
 }
 
-/// [`rebuild`] of the file `slim` over the image file `base` into the new file `out`.
-pub(crate) fn rebuild_file(slim: &Path, base: &Path, out: &Path) -> Result<(), String> {
-    let map = |p: &Path| std::fs::File::open(p).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", p.display()));
-    let (slim, base) = (map(slim)?, map(base)?);
-    let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let mut writer = std::io::BufWriter::with_capacity(CHUNK, file);
-    rebuild(&slim, &base, &mut writer)?;
-    writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))
+/// Where the section of the entry `e` ends, which its offset and size were checked to have.
+fn end_of(e: &[usize; 7]) -> usize { e[0] + e[1] }
+
+/// [`rebuild`] of what `slim` reads over the image file `base` into the new file `out`, on a thread of its own, so that it goes on while more
+/// of `slim` comes.
+pub(crate) fn rebuild_file(mut slim: impl Read, base: &Path, out: &Path) -> Result<(), String> {
+    let (sent, received) = std::sync::mpsc::sync_channel(PIECES);
+    let make = move || -> Result<(), String> {
+        let base = std::fs::File::open(base).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", base.display()))?;
+        let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let mut writer = std::io::BufWriter::with_capacity(CHUNK, file);
+        rebuild(Pieces { received, piece: Vec::new(), at: 0 }, &base, &mut writer)?;
+        writer.flush().map_err(|e| format!("{}: {e}", out.display()))
+    };
+    leap_sys::process::scope(|scope| {
+        // It goes before the thread is waited for, which ends once it has.
+        let sent = sent;
+        let making = scope.spawn_join(make);
+        let read = loop {
+            let mut piece = Vec::with_capacity(CHUNK);
+            match slim.by_ref().take(CHUNK as u64).read_to_end(&mut piece) {
+                Ok(0) => break Ok(()),
+                // A rebuild that has ended says why.
+                Ok(_) => if sent.send(piece).is_err() { break Ok(()) },
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        drop(sent);
+        let made = making.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        read.and(made)
+    })
+}
+
+/// How many pieces of a slim image wait for its rebuild.
+const PIECES: usize = 16;
+
+/// What the pieces `received` have, one after another.
+struct Pieces {
+    received: std::sync::mpsc::Receiver<Vec<u8>>,
+    piece: Vec<u8>,
+    at: usize,
+}
+
+impl Read for Pieces {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.piece.len() {
+            let Ok(piece) = self.received.recv() else { return Ok(0) };
+            (self.piece, self.at) = (piece, 0);
+        }
+        let n = buf.len().min(self.piece.len() - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 /// The flat kernel image `image` with the index of the base image `base`'s terms alone. An index saves a term that is equal to one of an image from
@@ -426,7 +472,7 @@ fn write_over(image: &[u8], base: &Path, out: &Path) -> Result<(), String> {
     let mut writer = std::io::BufWriter::with_capacity(CHUNK, file);
     write(image, &base, &mut writer)?;
     writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))?;
-    rebuild(&map(out)?, &base, &mut std::io::sink()).map_err(|e| format!("{}: the image does not come back: {e}", out.display()))
+    rebuild(&map(out)?[..], &base, &mut std::io::sink()).map_err(|e| format!("{}: the image does not come back: {e}", out.display()))
 }
 
 /// Whether the tables of names that the image at `path` has are those that are made here, so that its slim form goes without them.
@@ -487,14 +533,14 @@ mod tests {
         super::write(&full, &base, &mut slim).unwrap();
         assert!(slim.len() < full.len());
         let mut again = Vec::new();
-        super::rebuild(&slim, &base, &mut again).unwrap();
+        super::rebuild(&slim[..], &base, &mut again).unwrap();
         assert_eq!(again, full);
         // Over another base, or damaged, it is refused.
         let other = image(&[(16, records(16, 40, 2)), (1, b"abc".to_vec()), (4, records(4, 9, 3))]);
-        assert!(super::rebuild(&slim, &other, &mut Vec::new()).unwrap_err().contains("another toolchain image"));
+        assert!(super::rebuild(&slim[..], &other, &mut Vec::new()).unwrap_err().contains("another toolchain image"));
         let mut damaged = slim.clone();
         *damaged.last_mut().unwrap() ^= 1;
-        assert!(super::rebuild(&damaged, &base, &mut Vec::new()).unwrap_err().contains("not the image"));
+        assert!(super::rebuild(&damaged[..], &base, &mut Vec::new()).unwrap_err().contains("not the image"));
         assert!(super::rebuild(&slim[..slim.len() - 1], &base, &mut Vec::new()).is_err());
     }
 
@@ -526,13 +572,13 @@ mod tests {
         // Each table has two slots of 8 bytes or more for a name.
         assert!(slim.len() + 2 * 2 * 8 * 5000 < full.len(), "{} of {} bytes", slim.len(), full.len());
         let mut again = Vec::new();
-        super::rebuild(&slim, &base, &mut again).unwrap();
+        super::rebuild(&slim[..], &base, &mut again).unwrap();
         assert!(again == full);
         let other = of(5000, &|mut t| { t[0] ^= 1; t });
         let mut slim = Vec::new();
         super::write(&other, &base, &mut slim).unwrap();
         let mut again = Vec::new();
-        super::rebuild(&slim, &base, &mut again).unwrap();
+        super::rebuild(&slim[..], &base, &mut again).unwrap();
         assert!(again == other);
     }
 
@@ -569,7 +615,7 @@ mod tests {
         entries[super::TABLE_SECTIONS[0]] = [0, 1 << 30, 8, 0, 0, super::TABLE, 0];
         refused(&slim(1 << 30, &entries), "another size than the names'");
         // One copy is written, and is not the image that it says.
-        assert!(super::rebuild(&slim(n, &copies(1)), &base, &mut Vec::new()).unwrap_err().contains("not the image"));
+        assert!(super::rebuild(&slim(n, &copies(1))[..], &base, &mut Vec::new()).unwrap_err().contains("not the image"));
     }
 
     /// An image whose registry and terms are told by their columns rebuilds; with bytes changed or missing it is refused, whatever they are, or

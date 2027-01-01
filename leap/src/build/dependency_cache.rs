@@ -365,18 +365,12 @@ pub(crate) struct DerivedAsk<'a> {
     pub taken: &'a dyn Fn(bool) -> bool,
 }
 
-/// The kernel image staged in `dir` (a pack of [`PACKED_IMAGE_FILES`]) made from its slim form over `toolchain`, in this binary's
-/// files or the user's snapshot cache `root` ([`toolchain_image`]), which the slim form names and refuses another for.
-fn rebuild_image(dir: &Path, root: &Path, toolchain: ToolchainImage) -> Result<(), String> {
-    let (base, _lease) = match toolchain_image(root, &toolchain.artifacts) {
-        Some(found) => found,
-        None => {
-            (toolchain.make)()?;
-            toolchain_image(root, &toolchain.artifacts).ok_or("this binary's toolchain image is not here")?
-        }
-    };
-    super::slim_image::rebuild_file(&dir.join(SLIM_IMAGE), &base, &dir.join("kernel.image"))?;
-    std::fs::remove_file(dir.join(SLIM_IMAGE)).map_err(|e| format!("{SLIM_IMAGE}: {e}"))
+/// The toolchain image that a downloaded image is slim over, in this binary's files or the user's snapshot cache `root` ([`toolchain_image`]),
+/// where it is made when it isn't there.
+fn base_image(root: &Path, toolchain: ToolchainImage) -> Result<(PathBuf, Option<std::fs::File>), String> {
+    if let Some(found) = toolchain_image(root, &toolchain.artifacts) { return Ok(found); }
+    (toolchain.make)()?;
+    toolchain_image(root, &toolchain.artifacts).ok_or_else(|| "this binary's toolchain image is not here".into())
 }
 
 /// What `get`s took of a manifest into the user's cache (`downloads/VERSION/KEY`): the manifest's URL, whether they took all of it, else
@@ -533,9 +527,9 @@ enum DerivedDownload {
     Failed(String),
 }
 
-/// The packs of what the build derived from the dependency set, the image's and then the snapshot's, each staged under
-/// `staging/image` and `staging/snapshot` on a thread of their own while the package's artifacts are admitted, and the image made whole
-/// there on another ([`rebuild_image`]) while the snapshot downloads: each one's size, or why it did not come, once it ends; none when it is not needed (the cache has it, or the snapshot is of
+/// The packs of what the build derived from the dependency set, the snapshot's and then the image's, each staged under
+/// `staging/snapshot` and `staging/image` on a thread of their own while the package's artifacts are admitted, the image made whole
+/// while it comes ([`super::slim_image::rebuild_file`]): each one's size, or why it did not come, once it ends; none when it is not needed (the cache has it, or the snapshot is of
 /// another set than the workspace's). Dropping it waits for the thread, which writes under the staging directory.
 struct DerivedFetch {
     image: Option<std::sync::mpsc::Receiver<Result<u64, String>>>,
@@ -554,21 +548,16 @@ impl DerivedFetch {
         let (server, url, staging) = (server.to_string(), url.to_string(), staging.to_path_buf());
         let fetching = image.is_some() || snapshot.is_some();
         let thread = fetching.then(|| std::thread::Builder::new().spawn(move || {
-            let fetch = |id: &str, dir: &str, role: Role| -> Result<u64, String> {
+            let fetch = |id: &str, dir: &str, role: Role<'_>| -> Result<u64, String> {
                 if !is_sha256(id) { return Err(format!("{url}: a pack not named by a SHA-256: {id}")); }
                 stream_pack(&format!("{server}/{}", pack_path(id)), id, &staging, &staging.join(dir), role, progress).map(|(_, b)| b)
             };
-            std::thread::scope(|threads| {
-                if let (Some(id), Some(sent)) = (snapshot, snapshot_sent) { let _ = sent.send(fetch(&id, "snapshot", Role::Snapshot)); }
-                if let (Some((id, root, toolchain)), Some(sent)) = (image, image_sent) {
-                    let fetched = fetch(&id, "image", Role::Image);
-                    let dir = staging.join("image");
-                    // Without a thread, `sent` goes, which is why the image did not come.
-                    let _ = std::thread::Builder::new().spawn_scoped(threads, move || {
-                        let _ = sent.send(fetched.and_then(|bytes| rebuild_image(&dir, &root, toolchain).map(|()| bytes).map_err(|e| format!("the kernel image: {e}"))));
-                    });
-                }
-            });
+            if let (Some(id), Some(sent)) = (snapshot, snapshot_sent) { let _ = sent.send(fetch(&id, "snapshot", Role::Snapshot)); }
+            if let (Some((id, root, toolchain)), Some(sent)) = (image, image_sent) {
+                let fetched = base_image(&root, toolchain).map_err(|e| format!("the kernel image: {e}"))
+                    .and_then(|(base, _lease)| fetch(&id, "image", Role::Image(&base)));
+                let _ = sent.send(fetched);
+            }
         })).transpose().map_err(refused)?;
         Ok(DerivedFetch { image: image_received, snapshot: snapshot_received, thread })
     }
@@ -716,7 +705,7 @@ fn snapshot_present(root: &Path, set: &Hash) -> bool {
     super::cache::snapshot_complete(&root.join(&name), &name)
 }
 
-/// The kernel image staged in `dir` and made whole there ([`rebuild_image`]) into the user's snapshot cache `root` as the
+/// The kernel image staged in `dir` ([`IMAGE_FILES`]) into the user's snapshot cache `root` as the
 /// image of the set `set`, sealed here under the name this binary computes for it: when its section order replays each
 /// of the set's modules once, by its kernel section, it loads as a replay of those sections over this binary's toolchain, and its manifest, when it has one, is of the set's toolchain and modules.
 fn install_image(dir: &Path, set: &VerifiedSet, root: &Path) -> Result<(), String> {
@@ -1451,7 +1440,7 @@ impl Read for Transfer {
 
 /// The pack `id` at `url`, of the role `role`, unpacked into `root` as it streams in and checked against its SHA-256,
 /// which `id` is: its files and its size. With `progress`, curl's progress bar on standard error when it is a terminal.
-fn stream_pack(url: &str, id: &str, staging: &Path, root: &Path, role: Role, progress: bool) -> Result<(Vec<PathBuf>, u64), String> {
+fn stream_pack(url: &str, id: &str, staging: &Path, root: &Path, role: Role<'_>, progress: bool) -> Result<(Vec<PathBuf>, u64), String> {
     let transfer = Transfer::start(url, staging.join(format!("curl-{id}.err")), progress)?;
     let mut reader = Hashing::new(std::io::BufReader::with_capacity(1 << 20, transfer));
     // The pack streams from curl through the SHA-256 into the decoder and the untar, so that it is unpacked when it has
@@ -1532,12 +1521,12 @@ fn sha256(file: &Path) -> Result<String, String> {
 
 /// What a pack holds: a package's artifacts, or what a build derived from a dependency set.
 #[derive(Clone, Copy, PartialEq)]
-enum Role {
+enum Role<'a> {
     /// `groups/N`, of artifacts ([`group`]), `artifacts/NAME`, one too large for a group, `partial/NAME` and `deferred`, which names its deferred
     /// pack.
     Artifacts,
-    /// A kernel image's files ([`IMAGE_FILES`]), under no name.
-    Image,
+    /// A kernel image's files ([`PACKED_IMAGE_FILES`]), under no name, over the toolchain image that is given: unpacked, they are [`IMAGE_FILES`].
+    Image(&'a Path),
     /// A dependency snapshot's files, under `snapshots/NAME/`.
     Snapshot,
 }
@@ -1545,7 +1534,7 @@ enum Role {
 /// The zstd-compressed tar archive of a pack of the role `role`, `archive` (named `what` in errors), unpacked into
 /// `staging`: its files' paths. A pack holds regular files of its role's paths, each once, and artifacts in groups
 /// ([`group`]), which decode here while the pack streams in.
-fn extract(archive: impl Read, what: &str, staging: &Path, role: Role) -> Result<Vec<PathBuf>, String> {
+fn extract(archive: impl Read, what: &str, staging: &Path, role: Role<'_>) -> Result<Vec<PathBuf>, String> {
     if role != Role::Artifacts { return extract_with(archive, what, staging, role, || true, |_| unreachable!("a group in a pack of artifacts alone")); }
     let store = staging.join("artifacts");
     std::fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
@@ -1611,10 +1600,10 @@ fn ungroup(group: &[u8], staging: &Path, files: &mut Vec<PathBuf>) -> Result<(),
 }
 
 /// [`extract`]'s files but those in groups, each group's bytes given to `decode`, which says whether it took them; as long as `goes_on`.
-fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, goes_on: impl Fn() -> bool, mut decode: impl FnMut(Vec<u8>) -> bool) -> Result<Vec<PathBuf>, String> {
+fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role<'_>, goes_on: impl Fn() -> bool, mut decode: impl FnMut(Vec<u8>) -> bool) -> Result<Vec<PathBuf>, String> {
     let mut decoder = zstd::stream::read::Decoder::new(archive).map_err(|e| format!("{what}: {e}"))?;
     decoder.window_log_max(WINDOW_LOG).map_err(|e| format!("{what}: {e}"))?;
-    let mut tar = tar::Archive::new(decoder.take(if role == Role::Image { IMAGE } else { u64::MAX }));
+    let mut tar = tar::Archive::new(decoder.take(if matches!(role, Role::Image(_)) { IMAGE } else { u64::MAX }));
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in tar.entries().map_err(|e| format!("{what}: {e}"))? {
@@ -1626,7 +1615,7 @@ fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, goes
             && match (role, rel.components().next().map(|c| c.as_os_str())) {
                 (Role::Artifacts, Some(d)) if d == "groups" || d == "artifacts" || d == "partial" => depth == 2,
                 (Role::Artifacts, Some(d)) if d == "deferred" => depth == 1,
-                (Role::Image, Some(d)) => depth == 1 && PACKED_IMAGE_FILES.iter().any(|f| d == *f),
+                (Role::Image(_), Some(d)) => depth == 1 && PACKED_IMAGE_FILES.iter().any(|f| d == *f),
                 (Role::Snapshot, Some(d)) if d == "snapshots" => depth >= 3,
                 _ => false,
             };
@@ -1646,6 +1635,11 @@ fn extract_with(archive: impl Read, what: &str, staging: &Path, role: Role, goes
         }
         let to = staging.join(&rel);
         std::fs::create_dir_all(to.parent().expect("an entry's directory")).map_err(|e| format!("{}: {e}", to.display()))?;
+        if let Role::Image(base) = role && rel == Path::new(SLIM_IMAGE) {
+            super::slim_image::rebuild_file(&mut entry, base, &staging.join(IMAGE_FILES[0])).map_err(|e| format!("{what}: {}: {e}", rel.display()))?;
+            files.push(IMAGE_FILES[0].into());
+            continue;
+        }
         entry.unpack(&to).map_err(|e| format!("{}: {e}", to.display()))?;
         files.push(rel);
     }
@@ -2614,7 +2608,7 @@ pub(super) mod tests {
         // An image of its section order alone, and one whose slim image is damaged.
         let sections = publish(8, &dir, &files[1..]);
         let e = refused("sections", &sections, &set_graph(), fixture_set());
-        assert!(e.contains("kernel.slim: No such file"), "{e}");
+        assert!(e.contains("kernel.image: No such file"), "{e}");
         let damaged = root.join("damaged");
         std::fs::create_dir_all(&damaged).unwrap();
         let mut bytes = std::fs::read(dir.join(SLIM_IMAGE)).unwrap();
