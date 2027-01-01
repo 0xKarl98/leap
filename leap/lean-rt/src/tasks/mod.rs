@@ -367,24 +367,33 @@ fn can_go_on<H: Host>(rt: &Rt<H>) -> bool { runnable(rt).any(|f| !waits_for_comm
 /// it waits for. Who resolves a promise isn't known, so one can have its result any time.
 pub fn completes_after_scope<H: Host>(rt: &Rt<H>, task: Ref<'_>) -> bool { completes_after(rt, task, &mut Default::default()) }
 
-fn completes_after<H: Host>(rt: &Rt<H>, task: Ref<'_>, seen: &mut rustc_hash::FxHashSet<usize>) -> bool {
+/// `known` has the answers so far, by the tasks' addresses. Tasks that wait for each other don't wait for the scope's end, so a
+/// task has the answer no while its own is looked for.
+fn completes_after<H: Host>(rt: &Rt<H>, task: Ref<'_>, known: &mut rustc_hash::FxHashMap<usize, bool>) -> bool {
     if !matches!(value(rt, task), Ok(None)) { return false; }
-    // Tasks that wait for each other don't wait for the scope's end.
-    if !seen.insert(task.addr()) { return false; }
+    if let Some(&answer) = known.get(&task.addr()) { return answer; }
+    known.insert(task.addr(), false);
     let is_task = |other: &Obj| other.borrow().addr() == task.addr();
     let computes = |f: &Option<Fiber>| f.as_ref().is_some_and(|f| f.task.as_ref().is_some_and(is_task));
-    if let Some(i) = rt.tasks.sched.fibers.iter().position(computes) { return !in_place(rt, i) || waits_after(rt, i, seen); }
-    if let Some(work) = rt.background_tasks.iter().find(|work| is_task(&work.task)) { return work.place(rt) == Place::Elsewhere; }
-    if let Some(queued) = rt.tasks.ready.iter().flatten().find(|t| is_task(t)) { return !can_start(rt, queued); }
-    rt.tasks.dependents.values().find_map(|(source, waiting)| Some((source, waiting.iter().find(|t| is_task(t))?)))
-        .is_some_and(|(source, dependent)| !can_start(rt, dependent) || completes_after(rt, source.borrow(), seen))
+    let dependent = || rt.tasks.dependents.values().find_map(|(source, waiting)| Some((source, waiting.iter().find(|t| is_task(t))?)));
+    let answer = if let Some(i) = rt.tasks.sched.fibers.iter().position(computes) {
+        !in_place(rt, i) || waits_after(rt, i, known)
+    } else if let Some(work) = rt.background_tasks.iter().find(|work| is_task(&work.task)) {
+        work.place(rt) == Place::Elsewhere
+    } else if let Some(queued) = rt.tasks.ready.iter().flatten().find(|t| is_task(t)) {
+        !can_start(rt, queued)
+    } else if let Some((source, task)) = dependent() {
+        !can_start(rt, task) || completes_after(rt, source.borrow(), known)
+    } else { false };
+    known.insert(task.addr(), answer);
+    answer
 }
 
 /// Whether fiber `f` waits only for tasks that have no result before the open scope ends.
-fn waits_after<H: Host>(rt: &Rt<H>, f: usize, seen: &mut rustc_hash::FxHashSet<usize>) -> bool {
+fn waits_after<H: Host>(rt: &Rt<H>, f: usize, known: &mut rustc_hash::FxHashMap<usize, bool>) -> bool {
     if !rt.tasks.sched.fibers[f].as_ref().is_some_and(|f| f.blocked) { return false; }
     let mut awaited = rt.tasks.waiters.values().filter(|(_, waiting)| waiting.contains(&f)).peekable();
-    awaited.peek().is_some() && awaited.all(|(task, _)| completes_after(rt, task.borrow(), seen))
+    awaited.peek().is_some() && awaited.all(|(task, _)| completes_after(rt, task.borrow(), known))
 }
 
 /// A fiber of the open scope whose wait can't end before the scope does, which ends only after the fiber.
@@ -2264,11 +2273,11 @@ mod tests {
     }
 
     /// It fails at once, also while an event from around the scope can still come, whoever of the scope waits, and however far
-    /// away the task is that the scope holds up. So does a wait for a logged task ([`run_until`]).
+    /// away the tasks are that the scope holds up. So does a wait for a logged task ([`run_until`]).
     #[test]
     fn a_vain_wait_in_a_scope_does_not_wait_for_unrelated_events() {
         let _event_loop = crate::interp::tests::TASK_UV_TEST.lock().unwrap();
-        for case in 0..4 {
+        for case in 0..5 {
             let mut rt = Rt::new(Scoped { open: 0, running: 0 });
             let (sender, receiver) = background_work::<usize>().unwrap();
             // It ends the test if the wait goes on with the event.
@@ -2295,7 +2304,16 @@ mod tests {
                     let error = task_value(&mut rt, own).err().expect("the task of the scope can't either");
                     assert!(error.0.contains(IN_VAIN), "{}", error.0);
                 }
-                _ => run_until(&mut rt, |rt| completes_after_scope(rt, after.borrow())).unwrap(),
+                3 => run_until(&mut rt, |rt| completes_after_scope(rt, after.borrow())).unwrap(),
+                // Two that have the same source aren't a cycle.
+                _ => {
+                    let both = [(); 2].map(|()| {
+                        let f = named(&mut rt, "prim_pure", 2, vec![Obj::scalar(0)]);
+                        submit(&mut rt, BIND, outer.clone(), f, 0).unwrap()
+                    });
+                    let both = both.into_iter().rev().fold(Obj::scalar(0), |rest, task| Obj::ctor(1, [task, rest], 0));
+                    assert_eq!(io_wait_any_task(&mut rt, both.borrow()).err().expect("neither can go on").0, IN_VAIN);
+                }
             }
             finish_scope(&mut rt);
             Scoped::enter(&mut rt, 0);
