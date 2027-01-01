@@ -390,14 +390,27 @@ fn dispatch_worker_request<S: SessionBackend>(
     send_server_envelope(io_out, id, raw)
 }
 
+#[derive(Clone)]
 struct WorkerIo {
     out: Out,
     uri: String,
     incremental_diagnostic_support: bool,
+    shown: Arc<Mutex<ShownDiagnostics>>,
+}
+
+/// The diagnostics the client has.
+#[derive(Default)]
+struct ShownDiagnostics {
     /// Sticky diagnostics (e.g. `$/lean/staleDependency`), preserved across edits until worker restart.
-    sticky_diags: Vec<LeanDiagnostic>,
+    sticky: Vec<LeanDiagnostic>,
     /// Accumulated non-sticky diagnostics for the current version.
-    accumulated_diags: Vec<LeanDiagnostic>,
+    accumulated: Vec<LeanDiagnostic>,
+    /// The errors of a command that isn't finished. What is sent next takes their place: the command has them among its own.
+    running: Vec<LeanDiagnostic>,
+}
+
+impl ShownDiagnostics {
+    fn all(&self) -> Vec<LeanDiagnostic> { [&self.sticky, &self.accumulated, &self.running].into_iter().flatten().cloned().collect() }
 }
 
 impl WorkerIo {
@@ -420,24 +433,34 @@ impl WorkerIo {
         ))
     }
 
-    fn emit_diagnostics(&mut self, version: i64, diagnostics: Vec<LeanDiagnostic>, incremental: bool) -> io::Result<()> {
-        if !incremental {
-            self.accumulated_diags = diagnostics.clone();
-        } else {
-            self.accumulated_diags.extend(diagnostics.iter().cloned());
-        }
-        let (payload, is_inc) = if self.incremental_diagnostic_support && incremental {
-            (diagnostics, Some(true))
-        } else {
-            let mut full = self.sticky_diags.clone();
-            full.extend(self.accumulated_diags.iter().cloned());
-            (full, self.incremental_diagnostic_support.then_some(false))
-        };
+    fn emit_diagnostics(&self, version: i64, diagnostics: Vec<LeanDiagnostic>, incremental: bool) -> io::Result<()> {
+        let mut shown = self.shown.lock().expect("shown diagnostics");
+        let replaces = !std::mem::take(&mut shown.running).is_empty();
+        if !incremental { shown.accumulated.clear(); }
+        shown.accumulated.extend(diagnostics.iter().cloned());
+        let adds = self.incremental_diagnostic_support && incremental && !replaces;
+        self.publish_diagnostics(version, if adds { diagnostics } else { shown.all() }, adds)
+    }
+
+    /// The errors that the running command has by now.
+    fn emit_running_errors(&self, version: i64, errors: Vec<LeanDiagnostic>) -> io::Result<()> {
+        let mut shown = self.shown.lock().expect("shown diagnostics");
+        shown.running = errors;
+        self.publish_diagnostics(version, shown.all(), false)
+    }
+
+    /// The running command has ended. If it sent nothing of its own, its errors so far go.
+    fn end_running_errors(&self, version: i64) -> io::Result<()> {
+        if self.shown.lock().expect("shown diagnostics").running.is_empty() { return Ok(()); }
+        self.emit_diagnostics(version, Vec::new(), true)
+    }
+
+    fn publish_diagnostics(&self, version: i64, diagnostics: Vec<LeanDiagnostic>, adds: bool) -> io::Result<()> {
         let params = PublishDiagnosticsParams {
             uri: self.uri.clone(),
             version: Some(version),
-            is_incremental: is_inc,
-            diagnostics: payload,
+            is_incremental: self.incremental_diagnostic_support.then_some(adds),
+            diagnostics,
         };
         self.write_msg(&Message::notification(
             "textDocument/publishDiagnostics",
@@ -493,21 +516,11 @@ impl WorkerIo {
         ))
     }
 
-    fn append_sticky_diagnostic(&mut self, version: i64, diagnostic: LeanDiagnostic) -> io::Result<()> {
-        self.sticky_diags.retain(|d| d.message != diagnostic.message);
-        self.sticky_diags.push(diagnostic);
-        let mut full = self.sticky_diags.clone();
-        full.extend(self.accumulated_diags.iter().cloned());
-        let params = PublishDiagnosticsParams {
-            uri: self.uri.clone(),
-            version: Some(version),
-            is_incremental: self.incremental_diagnostic_support.then_some(false),
-            diagnostics: full,
-        };
-        self.write_msg(&Message::notification(
-            "textDocument/publishDiagnostics",
-            serde_json::to_value(params).expect("serialize PublishDiagnosticsParams"),
-        ))
+    fn append_sticky_diagnostic(&self, version: i64, diagnostic: LeanDiagnostic) -> io::Result<()> {
+        let mut shown = self.shown.lock().expect("shown diagnostics");
+        shown.sticky.retain(|d| d.message != diagnostic.message);
+        shown.sticky.push(diagnostic);
+        self.publish_diagnostics(version, shown.all(), false)
     }
 }
 
@@ -1121,8 +1134,7 @@ pub fn run(_args: &[String]) -> i32 {
         out: protocol_out.clone(),
         uri: init.uri.clone(),
         incremental_diagnostic_support: init.incremental_diagnostic_support,
-        sticky_diags: Vec::new(),
-        accumulated_diags: Vec::new(),
+        shown: Default::default(),
     };
     let file_map = FileMap::new(&init.text);
     let version = init.version;
@@ -1320,8 +1332,7 @@ pub(crate) fn run_forked(base: crate::build::lsp_env::LspBase, stream: UnixStrea
         out: protocol_out,
         uri: init.uri.clone(),
         incremental_diagnostic_support: init.incremental_diagnostic_support,
-        sticky_diags: Vec::new(),
-        accumulated_diags: Vec::new(),
+        shown: Default::default(),
     };
     let file_map = FileMap::new(&init.text);
     let version = init.version;
@@ -1382,6 +1393,8 @@ trait SessionBackend {
         poll_action: impl FnMut(usize) -> Option<CooperativeAction>,
         send_response: impl FnMut(RequestId, Result<String, String>),
     ) -> ElaborateOutcome;
+    /// Tell `told` from now on of the errors of a command of `file_map` that isn't finished.
+    fn tell_running_errors(&mut self, _file_map: FileMap, _told: Box<dyn FnMut(Vec<LeanDiagnostic>)>) {}
     fn kernel_failure(&self) -> Option<&str>;
     fn save_learned(&self);
     fn step_module_refs(&mut self, version: i64) -> Result<ModuleRefsStep, String>;
@@ -1429,6 +1442,10 @@ impl SessionBackend for LspSession {
             poll_action,
             send_response,
         )
+    }
+
+    fn tell_running_errors(&mut self, file_map: FileMap, told: Box<dyn FnMut(Vec<LeanDiagnostic>)>) {
+        LspSession::tell_running_errors(self, file_map, told)
     }
 
     fn kernel_failure(&self) -> Option<&str> {
@@ -1577,6 +1594,10 @@ fn serve_with<S: SessionBackend>(l: Loop, mut session: Option<S>) -> i32 {
                 let mut coop_notifications: std::collections::VecDeque<CooperativeAction> =
                     std::collections::VecDeque::new();
                 let coop_active: RefCell<Option<(RequestId, String, Instant)>> = RefCell::new(None);
+                sess.tell_running_errors(file_map.clone(), Box::new({
+                    let (io_out, latest) = (io_out.clone(), latest_version.clone());
+                    move |errors| if latest.load(Ordering::Acquire) <= my_version { let _ = io_out.emit_running_errors(my_version, errors); }
+                }));
                 let mut outcome = sess.elaborate(
                     &file_map,
                     my_version,
@@ -1590,6 +1611,7 @@ fn serve_with<S: SessionBackend>(l: Loop, mut session: Option<S>) -> i32 {
                                 start: file_map.utf8_to_lsp(start_byte),
                                 end: file_map.utf8_to_lsp(end_byte),
                             };
+                            let _ = io_out.end_running_errors(my_version);
                             let _ = io_out.emit_progress(
                                 my_version,
                                 vec![LeanFileProgressProcessingInfo {
@@ -1732,8 +1754,7 @@ fn serve_with<S: SessionBackend>(l: Loop, mut session: Option<S>) -> i32 {
                                 out: out_for_coop.clone(),
                                 uri: String::new(),
                                 incremental_diagnostic_support: false,
-                                sticky_diags: Vec::new(),
-                                accumulated_diags: Vec::new(),
+                                shown: Default::default(),
                             };
                             let _ = emit_due_refreshes(&tmp, &mut refresh_tracker.borrow_mut(), now);
                         }
@@ -1744,8 +1765,7 @@ fn serve_with<S: SessionBackend>(l: Loop, mut session: Option<S>) -> i32 {
                             out: out_for_coop.clone(),
                             uri: String::new(),
                             incremental_diagnostic_support: false,
-                            sticky_diags: Vec::new(),
-                            accumulated_diags: Vec::new(),
+                            shown: Default::default(),
                         };
                         let hold_id = id.clone();
                         let active_method = coop_active.borrow_mut().take().map(|(_, m, _)| m);
@@ -2394,8 +2414,7 @@ mod tests {
             out,
             uri: "file:///Test.lean".into(),
             incremental_diagnostic_support: true,
-            sticky_diags: Vec::new(),
-            accumulated_diags: Vec::new(),
+            shown: Default::default(),
         };
         let l = Loop {
             io_out,

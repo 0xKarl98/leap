@@ -654,6 +654,8 @@ pub struct Elab<C: Core> {
     /// runs its body on traces of its own).
     trace_floor: usize,
     module_messages: log::ModuleMessages,
+    /// Who is told of a command's errors while it runs on.
+    errors_so_far: Option<log::ErrorsSoFar>,
     /// Where `addDecl` added each declaration in the current command, for its kernel check (Lean's `addDecl` task
     /// under `Elab.async`).
     decl_kernel: rustc_hash::FxHashMap<Name, DeclKernelPos>,
@@ -1169,6 +1171,7 @@ impl<C: Core> Elab<C> {
             traces: Default::default(),
             trace_floor: 0,
             module_messages: Default::default(),
+            errors_so_far: None,
             command: CommandState::default(),
             decl_kernel: Default::default(),
             decl_kernel_seq: 0,

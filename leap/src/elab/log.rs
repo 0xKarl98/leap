@@ -329,6 +329,13 @@ pub(crate) struct MessageLog {
     pub(super) pending_kernel_markers: Vec<(super::lean_meta::MatchedMarkersRef, Vec<(u64, String)>)>,
 }
 
+/// Who is told of a command's errors while it runs on, and how many its log had then.
+#[derive(Clone)]
+pub(super) struct ErrorsSoFar {
+    told: Rc<std::cell::RefCell<dyn FnMut(Vec<Rc<Message>>)>>,
+    count: usize,
+}
+
 #[derive(Default, Clone)]
 struct Entries {
     items: im::Vector<Rc<Message>>,
@@ -586,6 +593,7 @@ impl<C: Core> Elab<C> {
 
     /// Join the command's snapshot tasks and observe the completed command before rendering its log.
     pub(in crate::elab) fn finish_command_log<T>(&mut self, completed: impl FnOnce(&mut C) -> T) -> (MessageLog, Vec<String>, T) {
+        if let Some(so_far) = &mut self.errors_so_far { so_far.count = 0; }
         let refused = self.log_refused_exponents();
         let output = self.finish_output(None);
         // Language.Lean reports the command log, then its finished info tree,
@@ -672,6 +680,28 @@ impl<C: Core> Elab<C> {
         let mut own_messages: Vec<Rc<Message>> = log.iter().filter(|m| !m.reported).cloned().collect();
         let of_tasks = own_messages.split_off(own);
         Ok([own_messages, of_tasks])
+    }
+
+    /// Tell `told` from now on of the errors of a command that isn't finished.
+    pub(crate) fn tell_errors_so_far(&mut self, told: impl FnMut(Vec<Rc<Message>>) + 'static) {
+        self.errors_so_far = Some(ErrorsSoFar { told: Rc::new(std::cell::RefCell::new(told)), count: 0 });
+    }
+
+    /// The running command has come to a point after which nothing takes its messages back: the end of a declaration's statement, or of a
+    /// step of its proof that no tactic around it can undo (`tac_incremental`). Lean's language server shows them from there on.
+    pub(super) fn errors_are_final(&mut self) {
+        let count = self.messages.own_errors();
+        let Some(so_far) = &mut self.errors_so_far else { return };
+        if std::mem::replace(&mut so_far.count, count) == count || count == 0 { return; }
+        let told = so_far.told.clone();
+        let hb = self.m.enter_realization_heartbeats();
+        let messages = self.messages.clone();
+        let messages = self.without_modifying_quot(|me| me.messages_so_far(&messages, &[]));
+        self.m.leave_realization_heartbeats(hb);
+        // What can't be shown now comes with the command's end.
+        let Ok([own, _]) = messages else { return };
+        let errors = own.into_iter().filter(|m| m.severity == Severity::Error && !m.silent).collect();
+        told.borrow_mut()(errors);
     }
 
     /// Construct a plain-text error message at `reference` without going through the Lean meta layer.

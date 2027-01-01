@@ -1760,6 +1760,12 @@ impl LspSession {
         self.cx.e.m.kernel.as_ref().and_then(|k| k.internal_failure())
     }
 
+    /// Tell `told` from now on of the errors of a command of `file_map` that isn't finished.
+    pub(crate) fn tell_running_errors(&mut self, file_map: FileMap, mut told: Box<dyn FnMut(Vec<LeanDiagnostic>)>) {
+        let silent = self.silent_diagnostic_support;
+        self.cx.e.tell_errors_so_far(move |errors| told(messages_to_diagnostics(&errors, &file_map, silent)));
+    }
+
     /// Incrementally elaborate `file_map` from the first changed command onward, streaming
     /// progress and diagnostic events through `emit` and cooperatively servicing ready requests
     /// between commands via `poll_action` / `send_response`.
