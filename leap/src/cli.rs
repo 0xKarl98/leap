@@ -15033,9 +15033,9 @@ fn link_natives_coherent(
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         }
 
-        // The key names the link command's version, which a cached `.so` of another command doesn't have. Static objects are keyed by bytes and staged into a private work dir; shared
-        // libraries are linked at their real runtime path (preserving ELF DT_NEEDED / SONAME / rpath
-        // resolution) and keyed by both runtime path and bytes.
+        // The key names the link command's version, which a cached `.so` of another command doesn't have. Static
+        // objects are keyed by bytes and staged into a private work dir; shared libraries are linked at their real
+        // runtime path (preserving ELF DT_NEEDED / SONAME / rpath resolution) and keyed by both runtime path and bytes.
         let mut key = blake3::Hasher::new_derive_key("leap native link v3");
         let mut file_hashes = Vec::with_capacity(pre_stamps.len());
         let mut staged_objects = Vec::with_capacity(objects.len());
