@@ -146,6 +146,12 @@ fn subst_level_keeps_its_instantiation() {
     check_project(&[("CompPoly", include_str!("../fixtures/subst_level_unsimplified.lean"))]);
 }
 
+/// A tactic that grows its goal for ever reaches the heartbeat limit about as soon as in Lean.
+#[test]
+fn a_growing_goal_reaches_the_heartbeat_limit() {
+    check_project(&[("CompPoly", include_str!("../fixtures/growing_goal_reaches_the_limit.lean"))]);
+}
+
 /// A command that gives a simp set two simprocs runs Lean's handler twice; the second run's records leave out the
 /// first one's simproc, logged in the same command, whose entry carries the simproc as the extension's state adds it.
 #[test]
