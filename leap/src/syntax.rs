@@ -564,8 +564,7 @@ mod tests {
         let refused = [".args()[", ".ident_name().unwrap()", ".ident_name().expect(", ".node_kind().unwrap()", ".node_kind().expect("];
         let found: Vec<String> = sources.iter().flat_map(|path| {
             let text = std::fs::read_to_string(path).unwrap();
-            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
-            code.lines().enumerate().filter(|(_, line)| refused.iter().any(|r| line.contains(r)))
+            text.lines().enumerate().filter(|(_, line)| refused.iter().any(|r| line.contains(r)))
                 .map(|(i, line)| format!("{}:{}: {}", path.display(), i + 1, line.trim())).collect::<Vec<_>>()
         }).collect();
         assert!(found.is_empty(), "{}", found.join("\n"));
