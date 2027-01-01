@@ -21,7 +21,7 @@ use std::fmt::{self, Write};
 
 mod ty_serde {
     use lean_rt::ir::Ty;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
 
     pub(super) fn to_u8(ty: Ty) -> u8 {
         match ty {
