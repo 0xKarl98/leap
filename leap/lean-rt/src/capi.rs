@@ -605,11 +605,17 @@ impl Dynlib {
         let loaded = Self(h);
         // With lazy binding, a call of a function that nothing defines would end the process.
         if flags & libc::RTLD_LAZY != 0 {
-            for symbol in crate::elf::undefined_symbols(path).unwrap_or_default() {
-                if let Some(error) = missing_library_error(path, &symbol)
-                    && loaded.symbol_addr(&symbol).is_none() && symbol_address(&symbol).is_none() {
-                    return Err(error);
+            let (mut todo, mut seen) = (vec![path.to_path_buf()], std::collections::HashSet::new());
+            while let Some(path) = todo.pop() {
+                if !seen.insert(path.clone()) { continue; }
+                let Some(library) = crate::elf::Library::read(&path) else { continue };
+                for symbol in &library.undefined {
+                    if let Some(error) = missing_library_error(&path, symbol)
+                        && loaded.symbol_addr(symbol).is_none() && symbol_address(symbol).is_none() {
+                        return Err(error);
+                    }
                 }
+                todo.extend(library.needed);
             }
         }
         Ok(loaded)
