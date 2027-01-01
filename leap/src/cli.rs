@@ -1378,15 +1378,42 @@ fn over_last_builds(dir: &Path, modules: &[String]) -> Result<(Workspace, PathBu
 }
 
 /// Phase 1 of `leap check` / `lake check`: resolve dependencies and record the workspace's
-/// default target root modules in `targets_file` (outside the build phase's writable paths).
+/// default target root modules in `targets_file` (pre-created by the parent and mounted as a
+/// single writable regular file, never a writable directory).
 pub(crate) fn run_check_resolve(project_dir: &Path, targets_file: &Path) -> i32 {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let opts = CliOptions { dir: Some(project_dir.to_path_buf()), ..CliOptions::default() };
     let ws = workspace_at(project_dir);
     let cfg = BuildCfg::new(LogStream::Build, &opts);
     let plan = ws.plan_with_state(&[], cfg, &mut false);
     let modules = plan_modules(&plan);
     let content = if modules.is_empty() { String::new() } else { modules.join("\n") + "\n" };
-    if let Err(e) = std::fs::write(targets_file, content) {
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(targets_file)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {}: {e}", targets_file.display());
+            return 1;
+        }
+    };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            eprintln!("error: {}: not a regular file", targets_file.display());
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("error: {}: {e}", targets_file.display());
+            return 1;
+        }
+    }
+    if let Err(e) = file.write_all(content.as_bytes()) {
         eprintln!("error: {}: {e}", targets_file.display());
         return 1;
     }
