@@ -5046,6 +5046,170 @@ fn lsp_template_reports_startup_failures() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// Regression test for #1878: starting `lsp-template` over the toolchain base in an isolated run
+/// (`LEAP_RUN_CACHE_DIR` set with an empty home cache, so neither the toolchain snapshot nor `LeapServer`
+/// is cached) must not self-deadlock on `<run-cache>/snapshots/<key>.lease`, and terminating the
+/// watchdog while a template is loading must stop the template and clean up its socket promptly.
+#[test]
+fn lsp_template_isolated_cold_start_does_not_deadlock_and_exits_with_watchdog() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{SocketAddr, UnixStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let connect_template = |state_dir: &std::path::Path, sock_name: &str| -> std::io::Result<UnixStream> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = SocketAddr::from_abstract_name(sock_name)?;
+            UnixStream::connect_addr(&addr)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let addr = SocketAddr::from_pathname(state_dir.join(format!("{sock_name}.sock")))?;
+            UnixStream::connect_addr(&addr)
+        }
+    };
+
+    let project = Project::temporary("LspTemplateIsolated");
+    let dir = &project.0;
+    let empty_home = dir.join("empty-home");
+    let run_cache = dir.join("run-cache");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&empty_home).unwrap();
+    std::fs::create_dir_all(&run_cache).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let tc = toolchain_set();
+    let manifest = std::fs::read_to_string(tc.join("modules.txt")).unwrap();
+    let lossy_path = tc.join("lossy-modules.txt");
+    let lossy = lossy_path.is_file().then(|| std::fs::read_to_string(&lossy_path).unwrap());
+    let mut hash = blake3::Hasher::new();
+    for line in manifest.lines() {
+        let (_, artifact) = line.split_once(' ').unwrap();
+        hash.update(blake3::Hash::from_hex(artifact).unwrap().as_bytes());
+    }
+    let base_key = serde_json::to_string(hash.finalize().as_bytes()).unwrap();
+    let set_json = serde_json::to_string(&tc).unwrap();
+    let lean_version = serde_json::to_string(lean_rt::patches::base().version).unwrap();
+    let set_text_val = serde_json::json!({ "manifest": manifest, "layers": null, "lossy": lossy });
+
+    // 1. Watchdog dies while template is loading: template must exit promptly (not linger orphaned).
+    let mut dummy_wd = Command::new("sleep").arg("60").spawn().unwrap();
+    let wd_pid = dummy_wd.id();
+    let evict_wd = dir.join("evict-wd");
+    let fail_wd = dir.join("fail-wd");
+    let tpl_wd = format!(
+        r#"{{"spec":{{"set_dir":{set_json},"base":{{"Excluding":[]}},"base_key":{base_key},"roots":["Init"],"build_modules":[],"natives":{{}},"precompiled":[]}},"toolchain":{set_json},"src_search_path":null,"watchdog":{wd_pid},"lean_version":{lean_version}}}"#
+    );
+    let payload_wd = serde_json::to_vec(&(serde_json::from_str::<serde_json::Value>(&tpl_wd).unwrap(), &set_text_val)).unwrap();
+    let mut child_wd = Command::new(env!("CARGO_BIN_EXE_leap-elab"))
+        .arg("lsp-template")
+        .env("HOME", &empty_home)
+        .env("LEAP_RUN_CACHE_DIR", &run_cache)
+        .env("LEAP_LSP_STATE_DIR", &state_dir)
+        .env("LEAP_TOOLCHAIN", &tc)
+        .env("LEAP_NATIVE", "off")
+        .env("LEAP_NO_INSTR", "1")
+        .env("LEAP_CACHE_EVICT", &evict_wd)
+        .env("LEAP_CACHE_FAILURE", &fail_wd)
+        .env_remove("LEAP_BUILD_ERROR_FD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_wd.stdin.take().unwrap().write_all(&payload_wd).unwrap();
+    let mut key1 = blake3::Hasher::new();
+    key1.update(tpl_wd.as_bytes()).update(state_dir.as_os_str().as_encoded_bytes());
+    let sock1 = format!("leap-lsp-template-{wd_pid}-{}", &key1.finalize().to_hex()[..32]);
+    let deadline1 = Instant::now() + Duration::from_secs(15);
+    while connect_template(&state_dir, &sock1).is_err() && Instant::now() < deadline1 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = dummy_wd.kill();
+    let _ = dummy_wd.wait();
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let exited = loop {
+        if let Some(status) = child_wd.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= wait_deadline {
+            let _ = child_wd.kill();
+            let _ = child_wd.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(exited.is_some(), "lsp-template outlived its watchdog while loading");
+
+    // 2. Live watchdog in an isolated run with empty home cache: template must finish loading
+    // (including building `LeapServer` over the toolchain base) without self-deadlocking on `.lease`.
+    let run_cache2 = dir.join("run-cache-2");
+    std::fs::create_dir_all(&run_cache2).unwrap();
+    let mut live_wd = Command::new("sleep").arg("180").spawn().unwrap();
+    let live_pid = live_wd.id();
+    let tpl_ok = format!(
+        r#"{{"spec":{{"set_dir":{set_json},"base":{{"Excluding":[]}},"base_key":{base_key},"roots":["Init"],"build_modules":[],"natives":{{}},"precompiled":[]}},"toolchain":{set_json},"src_search_path":null,"watchdog":{live_pid},"lean_version":{lean_version}}}"#
+    );
+    let payload_ok = serde_json::to_vec(&(serde_json::from_str::<serde_json::Value>(&tpl_ok).unwrap(), &set_text_val)).unwrap();
+    let evict_ok = dir.join("evict-ok");
+    let fail_ok = dir.join("fail-ok");
+    let mut child_ok = Command::new(env!("CARGO_BIN_EXE_leap-elab"))
+        .arg("lsp-template")
+        .env("HOME", &empty_home)
+        .env("LEAP_RUN_CACHE_DIR", &run_cache2)
+        .env("LEAP_LSP_STATE_DIR", &state_dir)
+        .env("LEAP_TOOLCHAIN", &tc)
+        .env("LEAP_NATIVE", "off")
+        .env("LEAP_NO_INSTR", "1")
+        .env("LEAP_CACHE_EVICT", &evict_ok)
+        .env("LEAP_CACHE_FAILURE", &fail_ok)
+        .env_remove("LEAP_BUILD_ERROR_FD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_ok.stdin.take().unwrap().write_all(&payload_ok).unwrap();
+    let mut key2 = blake3::Hasher::new();
+    key2.update(tpl_ok.as_bytes()).update(state_dir.as_os_str().as_encoded_bytes());
+    let sock2 = format!("leap-lsp-template-{live_pid}-{}", &key2.finalize().to_hex()[..32]);
+    let deadline2 = Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        match connect_template(&state_dir, &sock2) {
+            Ok(s) => break s,
+            Err(_) if Instant::now() < deadline2 => {
+                assert!(child_ok.try_wait().unwrap().is_none(), "lsp-template exited early before binding socket");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("lsp-template never bound its socket: {e}"),
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    // Send an unknown command byte `0`: the template only accepts and closes it once `LspBase::load`
+    // has completed (a deadlocked template stays blocked inside `LspBase::load` and times out).
+    stream.write_all(&[0u8]).unwrap();
+    let mut probe = [0u8; 1];
+    let n = stream.read(&mut probe).expect("template must finish loading and accept without deadlocking");
+    assert_eq!(n, 0, "template finished LspBase::load and closed unknown-command probe cleanly");
+    let _ = live_wd.kill();
+    let _ = live_wd.wait();
+    let end_deadline = Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        if let Some(status) = child_ok.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= end_deadline {
+            let _ = child_ok.kill();
+            let _ = child_ok.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(ended.is_some(), "lsp-template must exit once its watchdog exits");
+}
+
 /// A warm build cannot rely on its own output files to tell the caller it ran out of space.
 #[test]
 fn disk_full_skips_cache_writes_and_stops_on_required_output() {
