@@ -25,8 +25,7 @@ use std::{collections::BTreeSet, rc::Rc};
 
 type H<C> = MetaHost<C>;
 
-/// A tactic's projected metavariable context, as Lean's, along with the declarations already populated
-/// in `mctx.decls` / `mctx.lDecls` so adjacent projections never erase and re-insert unchanged declarations.
+/// The last projected tactic state and its context as Lean's, which the next one's starts from.
 pub(super) struct Projection {
     variables: TacticVariables,
     mctx: Obj<MetavarContext>,
@@ -3110,7 +3109,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
-    fn shrinking_tactic_projection_keeps_shared_assignments() {
+    fn earlier_and_later_states_have_their_own_variables() {
         use crate::meta::{MKind, projection::TacticVersion};
         std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
             super::super::set_imports(&["Lean".into()]);
@@ -3132,20 +3131,20 @@ mod tests {
                     let E::MVar(b) = m.st.get(y) else { unreachable!() };
                     m.assign(a, prop);
                     m.assign_delayed(b, vec![], a);
-                    (y, a, b)
+                    (y, a, b, TacticVersion::capture(m))
                 });
-                let version = TacticVersion::capture(m);
                 let mut history = History::default();
                 for n in [3, 1, 3, 2] {
                     let roots = pairs[..n].iter().map(|p| p.0).collect();
-                    let mut snapshot = version.project(&mut rt.elab().m, &mut history, roots, &[]);
-                    snapshot.levels = (0..n as u32).map(|i| (i, 0, Some(one))).collect();
-                    let mctx = conv.projected_context(rt, Rc::new(snapshot)).unwrap();
-                    for (i, &(_, a, b)) in pairs.iter().enumerate() {
+                    let mut snapshot = pairs[n - 1].3.project(&mut rt.elab().m, &mut history, roots, &[]);
+                    snapshot.levels = (0..n as u32).map(|i| (i, LevelBinding { depth: 0, value: Some(one) })).collect();
+                    let mctx = conv.projected_context(rt, snapshot).unwrap();
+                    for (i, &(_, a, b, _)) in pairs.iter().enumerate() {
                         let x = conv.mvar(rt, a);
                         let y = conv.mvar(rt, b);
                         let u = Conv::var(&prefix, 0, i as u32);
                         let m = mctx.borrow();
+                        assert_eq!(phm::id_value(m.decls(), x.borrow()).is_some(), i < n, "declaration {i}, size {n}");
                         assert_eq!(phm::id_value(m.e_assignment(), x.borrow()).is_some(), i < n, "expression {i}, size {n}");
                         let delayed = phm::id_value(m.d_assignment(), y.borrow());
                         assert_eq!(delayed.is_some(), i < n, "delayed {i}, size {n}");
@@ -3193,7 +3192,7 @@ mod tests {
                 let name = syntax::lean_name_owned(&mut rt.host, tag);
                 for (version, declared, next) in [(&erased, false, 0), (&before, true, b + 1), (&erased, false, b + 1)] {
                     let snapshot = version.project(&mut rt.elab().m, &mut history, vec![y], &[]);
-                    let mctx = conv.projected_context(rt, Rc::new(snapshot)).unwrap();
+                    let mctx = conv.projected_context(rt, snapshot).unwrap();
                     let m = mctx.borrow();
                     assert_eq!(m.mvar_counter().small(), Some(next as usize));
                     assert_eq!(phm::id_value(m.decls(), ax.borrow()).is_some(), declared);
@@ -3234,9 +3233,8 @@ mod tests {
             let id = Conv::var(&prefix, 0, 3);
             let mut conv = Conv::new(std::array::from_fn(|_| prefix.clone()), [0; 3], Obj::scalar(0), None, None, false, false);
             for (depth, next) in [(u32::MAX, 0), (0, 4), (u32::MAX, 4), (1, 4)] {
-                let projection = Rc::new(Metavariables {
-                    depth: 0, level_assign_depth: 0, exprs: vec![], levels: vec![(3, depth, None)], fvar_assignments: im::OrdMap::new(),
-                });
+                let levels = im::ordmap! { 3 => LevelBinding { depth, value: None } };
+                let projection = TacticVariables { levels, ..Default::default() };
                 let m = conv.projected_context(&mut meta.rt, projection).unwrap();
                 let decl = super::super::phm::id_value(m.borrow().l_decls(), id.borrow());
                 assert_eq!(decl.is_some(), depth != u32::MAX);
