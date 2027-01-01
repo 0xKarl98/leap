@@ -5060,6 +5060,7 @@ fn lsp_template_isolated_cold_start_does_not_deadlock_and_exits_with_watchdog() 
     let connect_template = |state_dir: &std::path::Path, sock_name: &str| -> std::io::Result<UnixStream> {
         #[cfg(target_os = "linux")]
         {
+            let _ = state_dir;
             use std::os::linux::net::SocketAddrExt;
             let addr = SocketAddr::from_abstract_name(sock_name)?;
             UnixStream::connect_addr(&addr)
