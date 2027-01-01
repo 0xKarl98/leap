@@ -1573,11 +1573,12 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         assert!(output.status.success() && text.contains("the demos are built"), "{ws}:\n{text}");
     };
-    build("first");
-    // Lake makes the manifest of a workspace, and reads its configurations for it: what it does without one is not asked here.
-    build("second");
-    fs::remove_dir_all(root.join("second/.lake")).unwrap();
-    build("second");
+    // Each once without a manifest, which Lake makes and reads the configurations for, and anew with it.
+    for ws in ["first", "second"] {
+        build(ws);
+        fs::remove_dir_all(root.join(ws).join(".lake")).unwrap();
+        build(ws);
+    }
     assert!(root.join("first/.lake/leap/config").exists() && !root.join("second/.lake/leap/config").exists(), "the second workspace was resolved by Lake");
 }
 
