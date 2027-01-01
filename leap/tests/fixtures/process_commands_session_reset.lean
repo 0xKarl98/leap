@@ -14,6 +14,7 @@ batch_held_mctx_and_fvar: true
 batch_task_ok: true
 seq_held_const_and_expr: true
 seq_outer_mctx_safe: true
+nested_cmds_outer_lctx_safe: true
 -/
 #guard_msgs in
 #eval show IO Unit from do
@@ -95,20 +96,44 @@ run_cmd do
     | some ci, some e => ci.name == `firstDef && !e.hasFVar && !e.hasExprMVar && cur.contains `seqDef9 && cur.contains `seqThm9
     | _, _ => false)
 
-  -- 5. Outer MetavarContext created in main before sequential processCommands remains valid afterwards.
+  -- 5. Outer MetavarContext and LocalContext created before nested processCommands remain usable afterwards
+  --    (not clobbered by between-command resets inside the nested session).
   let outerCtx : Core.Context := { fileName := "<outer>", fileMap := default }
   let outerState : Core.State := { env := base }
   let (outerResult, _) ← (Meta.MetaM.run' (do
     Meta.withLocalDeclD `outerFv (mkConst ``Nat) fun fv => do
       let m ← Meta.mkFreshExprMVar (some (mkConst ``Nat))
-      m.mvarId!.assign (mkApp2 (mkConst ``Nat.add) fv (mkNatLit 9))
       let (_, mInner) ← runCmds base "def insideOuter (n : Nat) : Nat := n + 3\ntheorem insideOuterThm (n : Nat) : insideOuter n = n + 3 := rfl\n"
+      let fvTy ← Meta.inferType fv
+      let unified ← Meta.isDefEq m (mkApp2 (mkConst ``Nat.add) fv (mkNatLit 9))
       let e ← instantiateMVars m
-      return (mInner.isEmpty && e.hasFVar && !e.hasExprMVar)
+      let lam ← Meta.mkLambdaFVars #[fv] e
+      let lamTy ← Meta.inferType lam
+      return (mInner.isEmpty && fvTy == mkConst ``Nat && unified && e.hasFVar && !e.hasExprMVar && lamTy.isForall)
   )).toIO outerCtx outerState
+
+  -- 6. Nested processCommands inside an outer processCommands command holding live fvars and mvars
+  --    must not reset the shared variable arenas.
+  let nestedSrc := "
+open Lean Elab Command Meta
+run_cmd liftTermElabM do
+  withLocalDeclD `outerCmdFv (mkConst ``Nat) fun fv => do
+    let m ← mkFreshExprMVar (some (mkConst ``Nat))
+    let env ← getEnv
+    let ictx := Parser.mkInputContext \"def nestedA (k : Nat) := k + 1\\ntheorem nestedB (k : Nat) : nestedA k = k + 1 := rfl\\n\" \"Nested.lean\"
+    let s ← Elab.IO.processCommands ictx {} (Elab.Command.mkState env {} {})
+    let fvTy ← inferType fv
+    let okDefEq ← isDefEq m (mkApp2 (mkConst ``Nat.add) fv (mkNatLit 5))
+    let lam ← mkLambdaFVars #[fv] (← instantiateMVars m)
+    let lamTy ← inferType lam
+    logInfo m!\"NESTED_OK={s.commandState.messages.toList.isEmpty && fvTy == mkConst ``Nat && okDefEq && lamTy.isForall}\"
+"
+  let (_, m6) ← runCmds base nestedSrc "NestedOuter.lean"
+  let nestedCmdsOuterLctxSafe := m6 == ["NESTED_OK=true"]
 
   IO.println s!"batch_vars_and_errors: {batchVarsAndErrors}"
   IO.println s!"batch_held_mctx_and_fvar: {batchHeldMctxAndFvar}"
   IO.println s!"batch_task_ok: {batchTaskOk}"
   IO.println s!"seq_held_const_and_expr: {seqHeldConstAndExpr}"
   IO.println s!"seq_outer_mctx_safe: {outerResult}"
+  IO.println s!"nested_cmds_outer_lctx_safe: {nestedCmdsOuterLctxSafe}"

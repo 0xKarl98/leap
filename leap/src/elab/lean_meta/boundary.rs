@@ -3312,7 +3312,8 @@ fn elab_command_of<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, cc
         Ok(None) => Ok(Obj::<IoResult<Any>>::ok(Obj::scalar(0))),
         Err(ex) => ex_result(rt, ex),
     }?;
-    if super::env::in_active_import_root(rt)
+    if rt.elab().owns_command_locals
+        && super::env::in_active_import_root(rt)
         && super::host_idle_for_reset(rt)
         && {
             rt.host.hs.forget_variable_memos();

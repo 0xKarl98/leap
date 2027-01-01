@@ -675,6 +675,9 @@ pub struct Elab<C: Core> {
     /// Whether this elaborator belongs to a temporary scope (`isolated_scope` or `run_in_command_scope`)
     /// that exits without an enclosing command's kernel-refusal sweep.
     pub(in crate::elab) isolated_realization: bool,
+    /// Whether this elaborator owns independent variable arenas (`independent_command_locals`) that
+    /// `elab_command_of` may safely reset between top-level commands without clobbering an outer caller.
+    pub(in crate::elab) owns_command_locals: bool,
     /// Prefix of `effects.consts` already kernel-checked and refusal-flushed in this isolated scope.
     pub(in crate::elab) isolated_flushed_consts: usize,
     /// The short name of the declaration being elaborated (Lean's `shortDeclName`), for recursive calls.
@@ -1192,6 +1195,7 @@ impl<C: Core> Elab<C> {
             new_entries: Default::default(),
             in_file: false,
             isolated_realization: false,
+            owns_command_locals: false,
             isolated_flushed_consts: 0,
             decl_short: Name::ANON,
             aux_rec_decls: Default::default(),

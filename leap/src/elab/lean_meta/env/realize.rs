@@ -1508,7 +1508,6 @@ fn maybe_rewind_scratch_terms<C: Core>(rt: &mut Rt<H<C>>, top_level: bool) {
     if top_level
         && rt.host.exts.realizations.active == 0
         && rt.host.elab_ref().m.st_ref().ex.local_len() >= (1 << 15)
-        && !rt.tasks.has_pending()
         && super::super::host_idle_for_reset(rt)
         && rt.elab().m.has_no_live_variables()
         && {
@@ -1605,6 +1604,7 @@ pub(super) fn run_in_command_scope<C: Core>(
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.in_file = true;
     elab.isolated_realization = true;
+    elab.owns_command_locals = isolate_locals;
     elab.m.engine().isolated_outer_pending = outer_pending;
     elab.module = src_ctx.module;
     elab.main_module = main_module;
@@ -1759,7 +1759,11 @@ pub(super) fn run_in_command_scope<C: Core>(
             rt.host.clear_volatile_caches();
             rt.host.hs.forget_variable_memos();
             rt.host.hs.sweep_unused_local_entries();
-            if rt.host.hs.has_no_open_local_handles(rt.host.elab_ref().m.st_ref()) {
+            if !rt.tasks.has_pending()
+                && rt.host.suspended_calls.get() == 0
+                && super::super::other_fibers_idle(rt)
+                && rt.host.hs.has_no_open_local_handles(rt.host.elab_ref().m.st_ref())
+            {
                 rt.host.hs.swap_context(&mut names);
                 names.end_declaration();
                 rt.host.hs.forget_variable_conversions();
