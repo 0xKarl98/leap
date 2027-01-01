@@ -27,9 +27,9 @@ def cost (category : Name) (text : String) : TermElabM Nat :=
   return (← IO.getNumHeartbeats) - start
 
 /-- How many tenths `shape` counts nested 40 deep, for each that it counts nested 10 deep. What a first use prepares has
-no part in it. -/
+no part in it, and neither has what is known about a term that was elaborated before. -/
 def growth (category : Name) (shape inner : String) : TermElabM Nat := do
-  discard <| cost category (nested shape 10 inner)
+  discard <| cost category (nested shape 1 inner)
   let short ← cost category (nested shape 10 inner)
   let long ← cost category (nested shape 40 inner)
   return long * 10 / short
