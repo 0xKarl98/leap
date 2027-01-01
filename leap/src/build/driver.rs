@@ -3049,7 +3049,7 @@ impl MappedConstSection {
         let layout = *super::const_section::ConstSection::of_artifact(&a)
             .unwrap_or_else(|e| panic!("{}: random-access constants section: {e}", a.header.module));
         let (map, range) = a
-            .into_section_prefix(Section::Constants)
+            .into_section_prefix(crate::artifact::Section::Constants)
             .unwrap_or_else(|e| panic!("{e}"));
         Self { map, range, layout }
     }
@@ -8978,7 +8978,7 @@ mod tests {
         let p2_n = st.names.of("P2");
         let p1 = st.cnst(p1_n, &[]);
         let p2 = st.cnst(p2_n, &[]);
-        let mk_thm = |name, ty, prf| Const {
+        let mk_thm = |name, ty, prf: crate::expr::Expr| Const {
             name, lparams: vec![u], ty, kind: Kind::Thm { value: prf.into(), all: Block::Alone }, unsafe_: false,
         };
         let mk_ax = |name, ty| Const { name, lparams: vec![u], ty, kind: Kind::Axiom, unsafe_: false };
