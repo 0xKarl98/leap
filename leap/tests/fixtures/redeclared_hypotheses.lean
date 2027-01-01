@@ -103,3 +103,16 @@ theorem cases_in_have : ∀ n (v : Vec Nat n), n = n → True := by
     | nil => exact h
     | cons a w => exact h
   trivial
+theorem subst_changed (a : id Nat) (b : Nat) (h : a = b) : b = a := by
+  change Nat at a
+  subst a
+  rfl
+theorem subst_changed_symm (a : id Nat) (b : Nat) (h : b = a) : b = a := by
+  change Nat at a
+  subst a
+  rfl
+theorem subst_refined : ∀ (a b : id Nat) (_ : a = b), b = a := by
+  refine fun a b h => ?_
+  dsimp only [id] at a
+  subst a
+  rfl

@@ -1307,7 +1307,7 @@ impl<C: Core> Elab<C> {
         let mut ids = Vec::new();
         for &t in &targets {
             use crate::meta::msg_data::MsgData;
-            let E::FVar(x) = self.m.st_ref().get(t) else {
+            let Some(x) = self.local_of(t) else {
                 return self.throw_msg(crate::md!["Invalid target: Index in target's type is not a variable (consider using the `cases` tactic instead)", MsgData::indent_expr(t)]);
             };
             if ids.contains(&x) {

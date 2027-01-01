@@ -806,9 +806,7 @@ impl<C: Core> Elab<C> {
     /// Changed declarations have new engine handles for the same Lean free variables.
     pub(super) fn replace_local_defeq(&mut self, g: u32, h: u32, t: Expr) -> R<(FVarSubst, u32)> {
         let goal = self.m.mdecl(g).clone();
-        if !self.m.ctx_contains(goal.lctx, h) {
-            return err("replaceLocalDeclDefEq: unknown hypothesis");
-        }
+        let Some(h) = self.m.local_fvar(goal.lctx, h) else { return err("replaceLocalDeclDefEq: unknown hypothesis") };
         self.m.set_lctx(goal.lctx);
         let old = self.m.fdecl(h).ty;
         let mut subst = FVarSubst::default();

@@ -651,10 +651,12 @@ impl<C: Core> Elab<C> {
             let Some((_, lhs, rhs)) = self.match_eq(t)? else { continue };
             let lhs = self.m.instantiate_mvars(lhs);
             let rhs = self.m.instantiate_mvars(rhs);
-            if matches!(self.m.st_ref().get(rhs), E::FVar(z) if z == x) && !self.depends_on(lhs, x) {
+            let is_x = |e: Expr| matches!(self.m.st_ref().get(e), E::FVar(z) if self.m.st_ref().same_fvar(z, x));
+            let (x_right, x_left) = (is_x(rhs), is_x(lhs));
+            if x_right && !self.depends_on(lhs, x) {
                 return Ok(self.subst_core(g, y, true, FVarSubst::default(), true)?.1);
             }
-            if matches!(self.m.st_ref().get(lhs), E::FVar(z) if z == x) && !self.depends_on(rhs, x) {
+            if x_left && !self.depends_on(rhs, x) {
                 return Ok(self.subst_core(g, y, false, FVarSubst::default(), true)?.1);
             }
         }

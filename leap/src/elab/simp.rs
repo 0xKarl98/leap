@@ -1022,7 +1022,7 @@ impl<C: Core> Elab<C> {
             return r;
         }
         let (f, args) = self.m.st_ref().app_args(e);
-        let r = if self.m.st_ref().get(f) == E::FVar(x) {
+        let r = if matches!(self.m.st_ref().get(f), E::FVar(y) if self.m.st_ref().same_fvar(x, y)) {
             let b = self.m.st().beta(v, &args);
             self.zeta_delta_fvar(b, x, v, cache)
         } else {
