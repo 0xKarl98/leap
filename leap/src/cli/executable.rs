@@ -2184,10 +2184,18 @@ impl Programs {
                 .enumerate()
                 .all(|(idx, opt)| opt.is_none_or(|h| h == tasks[idx].art_hash))
         {
+            let mut adopted = 0usize;
             for (idx, opt) in hw.applied_art_hashes.iter().enumerate() {
                 if opt.is_some() {
                     applied_to_world[idx] = true;
+                    adopted += 1;
                 }
+            }
+            if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
+                eprintln!(
+                    "direct-llvm: adopted preloaded ExeWorld ({adopted}/{} modules)",
+                    tasks.len()
+                );
             }
             lazy_world = Some(hw.world);
         }

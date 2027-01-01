@@ -833,19 +833,16 @@ impl FlatBaseWorld {
         Self::from_backing(FlatBaseBytes::Owned(std::sync::Arc::new(bytes)), build_id, base_key)
     }
 
-    /// Map and validate a serialized `FlatBaseWorld` directly from `path` (falling back to reading
-    /// into memory if immutable file mapping is unavailable).
+    /// Map and validate a serialized `FlatBaseWorld` directly from `path`.
     pub fn from_file(path: &std::path::Path, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let backing = match leap_sys::mmap::try_map_immutable(&file) {
-            Ok(map) => FlatBaseBytes::Mapped(leap_sys::mmap::MapPrefix::from_mmap(map, None)),
-            Err(_) => {
-                drop(file);
-                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                FlatBaseBytes::Owned(std::sync::Arc::new(bytes))
-            }
-        };
-        Self::from_backing(backing, build_id, base_key)
+        let map = leap_sys::mmap::try_map_immutable(&file)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_backing(
+            FlatBaseBytes::Mapped(leap_sys::mmap::MapPrefix::from_mmap(map, None)),
+            build_id,
+            base_key,
+        )
     }
 
     fn from_backing(bytes: FlatBaseBytes, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
@@ -2780,18 +2777,24 @@ mod tests {
         damaged[last] ^= 0xff;
         assert!(FlatBaseWorld::from_bytes(damaged.clone(), "build-1", &base_key).is_err());
 
-        // Also exercise the zero-copy `FlatBaseWorld::from_file` mmap loader.
+        // Also exercise the zero-copy `FlatBaseWorld::from_file` mmap loader (damaged copy in its
+        // own file so the active immutable mapping `mapped` is never overwritten in place).
         let tmp_path = std::env::temp_dir().join(format!(
             "leap-flat-base-test-{}.bin",
             leap_sys::fs::unique_name()
         ));
+        let tmp_damaged = std::env::temp_dir().join(format!(
+            "leap-flat-base-damaged-{}.bin",
+            leap_sys::fs::unique_name()
+        ));
         std::fs::write(&tmp_path, flat.as_bytes()).unwrap();
+        std::fs::write(&tmp_damaged, &damaged).unwrap();
         let mapped = FlatBaseWorld::from_file(&tmp_path, "build-1", &base_key).unwrap();
         assert_eq!(mapped.as_bytes(), reloaded.as_bytes());
         assert!(FlatBaseWorld::from_file(&tmp_path, "build-2", &base_key).is_err());
-        std::fs::write(&tmp_path, &damaged).unwrap();
-        assert!(FlatBaseWorld::from_file(&tmp_path, "build-1", &base_key).is_err());
+        assert!(FlatBaseWorld::from_file(&tmp_damaged, "build-1", &base_key).is_err());
         let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(&tmp_damaged);
 
         let mut flat_world = ExeWorld::with_base(mapped);
         assert!(flat_world.has_module(&m_init));

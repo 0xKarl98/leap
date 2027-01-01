@@ -505,6 +505,9 @@ fn run_coordinator(
                               arrived_paths: &[Option<(Hash, PathBuf)>],
                               import_closures: &[ModSet]|
      -> bool {
+        if shared.cancel.is_cancelled() || shared.coord_stop.load(Ordering::Acquire) {
+            return false;
+        }
         if !*world_loaded {
             let Ok(mut w) = llvm::load_base_world(&ws_base, &base_key, shared.jobs) else {
                 return false;
@@ -519,15 +522,23 @@ fn run_coordinator(
             });
             *world_loaded = true;
         }
+        if shared.cancel.is_cancelled() || shared.coord_stop.load(Ordering::Acquire) {
+            return false;
+        }
         let to_load: Vec<usize> = finalized_order
             .iter()
             .copied()
             .filter(|&prev_idx| !applied_to_world[prev_idx] && cached_world_info[prev_idx].is_some())
             .collect();
         let mut loaded_deltas: FxHashMap<usize, ModuleWorldDelta> = FxHashMap::default();
-        if to_load.len() > 1 && shared.jobs > 1 {
+        let max_workers = if shared.preload_world_only {
+            shared.jobs.saturating_sub(1).clamp(1, 4)
+        } else {
+            shared.spare_cores.load(Ordering::Acquire).clamp(1, 4)
+        };
+        if to_load.len() > 1 && max_workers > 1 {
             let next = AtomicUsize::new(0);
-            let worker_count = shared.jobs.min(4).min(to_load.len()).max(1);
+            let worker_count = max_workers.min(to_load.len());
             let results = Mutex::new(Vec::with_capacity(to_load.len()));
             leap_sys::process::scope(|s| {
                 for _ in 0..worker_count {
@@ -535,7 +546,10 @@ fn run_coordinator(
                         let mut local = Vec::new();
                         loop {
                             let p = next.fetch_add(1, Ordering::Relaxed);
-                            if p >= to_load.len() || shared.cancel.is_cancelled() {
+                            if p >= to_load.len()
+                                || shared.cancel.is_cancelled()
+                                || shared.coord_stop.load(Ordering::Acquire)
+                            {
                                 break;
                             }
                             let idx = to_load[p];
@@ -554,6 +568,9 @@ fn run_coordinator(
             }
         }
         for &prev_idx in finalized_order {
+            if shared.cancel.is_cancelled() || shared.coord_stop.load(Ordering::Acquire) {
+                return false;
+            }
             if !applied_to_world[prev_idx]
                 && let Some((off, dh)) = cached_world_info[prev_idx]
             {
@@ -769,6 +786,10 @@ fn run_coordinator(
                 finalized[cand] = true;
                 finalized_order.push(cand);
                 progressed = true;
+
+                if shared.preload_world_only {
+                    continue;
+                }
 
                 let o_inputs_hash = compute_obj_inputs_hash(
                     &shared.compiler_id,

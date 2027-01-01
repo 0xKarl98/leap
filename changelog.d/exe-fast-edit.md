@@ -1,1 +1,1 @@
-- Rebuilding a large native executable after a single-module edit is faster: leap maps the base executable world from disk and preloads module metadata in parallel while the edited file elaborates.
+- Rebuilding a large native executable after a single-module edit is faster.
