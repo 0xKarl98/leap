@@ -6255,30 +6255,30 @@ impl Workspace {
     }
 
     /// Populate the shared startup snapshot, parser caches, IR directory, and region pack for a newly
-    /// packed external dependency set so the very first incremental edit after `setup` hits warm caches; with `exact_image`
-    /// the set's own kernel image too, when another one serves it.
+    /// packed external dependency set so the very first incremental edit after `setup` hits warm caches, with the kernel image `image`
+    /// says: a process of its own, which [`Warming`] waits for. None when there is nothing to do or it cannot start.
     fn warm_dependency_set(
         &self,
         plan: &Plan,
         native_files: &[crate::build::plan::NativeFile],
         verified_natives: &rustc_hash::FxHashSet<(String, String)>,
         dep_dir: &Path,
-        exact_image: bool,
-    ) {
-        let _dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
+        image: SetImage,
+    ) -> Option<Warming> {
+        let dep_lease = crate::build::deps::acquire_reader_lease(dep_dir);
         let (dep_roots, dep_natives) = {
             let dep_set = load_set(dep_dir);
             let Some(layers) = dep_set.layers else {
                 drop(dep_set);
                 release_loaded_sets();
-                return;
+                return None;
             };
             let dep_names: rustc_hash::FxHashSet<&str> =
                 dep_set.modules.iter().map(|m| m.header.module.as_str()).collect();
             if dep_names.contains("Leap.StartupSeed") {
                 drop(dep_set);
                 release_loaded_sets();
-                return;
+                return None;
             }
             // Warm the shared dependency set across all maximal external modules (not just the current
             // target's direct imports, and excluding unused toolchain modules like `Lake` so the warmed
@@ -6312,17 +6312,13 @@ impl Workspace {
         };
         release_loaded_sets();
         if dep_roots.is_empty() {
-            return;
+            return None;
         }
         let work = self.state.join(format!("warm-{}", leap_sys::fs::unique_name()));
-        let _work_guard = TempPath::new(work.clone());
-        if std::fs::create_dir_all(&work).is_err() {
-            return;
-        }
+        let work_guard = TempPath::new(work.clone());
+        std::fs::create_dir_all(&work).ok()?;
         let seed_file = work.join("StartupSeed.lean");
-        if std::fs::write(&seed_file, "").is_err() {
-            return;
-        }
+        std::fs::write(&seed_file, "").ok()?;
         let imports: Vec<serde_json::Value> = dep_roots
             .iter()
             .map(|m| serde_json::json!({"module": m, "importAll": false, "isExported": true, "isMeta": false}))
@@ -6344,16 +6340,13 @@ impl Workspace {
             }]
         });
         let plan_path = work.join("plan.json");
-        if std::fs::write(&plan_path, warm_plan.to_string()).is_err() {
-            return;
-        }
+        std::fs::write(&plan_path, warm_plan.to_string()).ok()?;
         drop((dep_roots, dep_natives, imports, warm_plan));
         let build_out = work.join("build");
         let log_path = work.join("warm.log");
-        let Ok(log_file) = std::fs::File::create(&log_path) else { return };
-        let Ok(err_file) = log_file.try_clone() else { return };
-        let Ok(exe) = leap_sys::process::current_exe() else { return };
-        let mut build = Command::new(exe);
+        let log_file = std::fs::File::create(&log_path).ok()?;
+        let err_file = log_file.try_clone().ok()?;
+        let mut build = Command::new(leap_sys::process::current_exe().ok()?);
         own_build(&mut build);
         build
             .arg("build")
@@ -6362,13 +6355,17 @@ impl Workspace {
             .arg(dep_dir)
             .arg(&build_out)
             .arg("--startup-only")
-            .args(exact_image.then_some("--exact-image"))
+            .args(match image {
+                SetImage::IfNone => None,
+                SetImage::Own => Some("--exact-image"),
+                SetImage::Coming => Some("--image-coming"),
+            })
             .arg("Leap.StartupSeed")
-            .stdin(Stdio::null())
+            .stdin(if matches!(image, SetImage::Coming) { Stdio::piped() } else { Stdio::null() })
             .stdout(log_file)
             .stderr(err_file);
         crate::elab::return_freed_memory();
-        let _ = build.status();
+        Some(Warming { child: build.spawn().ok()?, _lease: dep_lease, _work: work_guard })
     }
 
     /// Move this invocation's `run_out` (`build-<tag>`) and `run_out.log` into `.lake/leap/build` and
@@ -8515,10 +8512,13 @@ impl Workspace {
     }
 
     /// Make once what a start over the dependency set `dir` reads.
-    fn make_ready(&self, plan: &Plan, dir: &Path, cfg: BuildCfg) {
+    fn make_ready(&self, plan: &Plan, dir: &Path, cfg: BuildCfg) { drop(self.start_ready(plan, dir, SetImage::IfNone, cfg)); }
+
+    /// [`Workspace::make_ready`], started.
+    fn start_ready(&self, plan: &Plan, dir: &Path, image: SetImage, cfg: BuildCfg) -> Option<Warming> {
         log_progress(cfg, "Preparing the dependencies for the first file...");
         let (native_files, verified) = self.available_natives(plan);
-        self.warm_dependency_set(plan, &native_files, &verified, dir, false);
+        self.warm_dependency_set(plan, &native_files, &verified, dir, image)
     }
 
     /// The release server's keys of the workspace's dependency packages that the root's manifest pins by git
@@ -8606,8 +8606,16 @@ impl Workspace {
     /// the derived files are of which a get took.
     fn ready_dependencies(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) {
         let set = if plan.dependencies_unordered().is_empty() { self.derived_sets(plan, native_keys, &load_set(&self.base), cfg).next() }
-            else { self.dependency_set(plan, native_keys, cfg.no_olean, true).map(|packed| packed.dir) };
+            else { self.first_set(plan, native_keys, cfg) };
         if let Some(set) = set { self.make_ready(plan, &set, cfg); }
+    }
+
+    /// The dependency set that the next build starts over: the workspace's, or of the modules that the user's cache has of it.
+    fn first_set(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) -> Option<PathBuf> {
+        match self.dependency_set_match(plan, native_keys, cfg.no_olean, true, true, None) {
+            DependencySetMatch::Complete(packed) | DependencySetMatch::Partial { packed, .. } => Some(packed.dir),
+            DependencySetMatch::None => None,
+        }
     }
 
     /// Leave ready the dependency set that the derived files are of which a get took ([`Workspace::derived_sets`]), over which `lean` checks a
@@ -8628,6 +8636,13 @@ impl Workspace {
     /// under another key, is refused, with a warning.
     fn admit_archives(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
         downloads: impl IntoIterator<Item = (String, crate::build::dependency_cache::Fetched)>, cfg: BuildCfg) -> crate::build::dependency_cache::Got
+    {
+        self.admit_archives_with(plan, native_keys, downloads, &mut |_| {}, cfg)
+    }
+
+    /// [`Workspace::admit_archives`], with `image` told of a kernel image that they bring.
+    fn admit_archives_with(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
+        downloads: impl IntoIterator<Item = (String, crate::build::dependency_cache::Fetched)>, image: &mut dyn FnMut(ImageOf), cfg: BuildCfg) -> crate::build::dependency_cache::Got
     {
         use crate::build::dependency_cache::{Fetched, Got};
         let cache = crate::elab::lean_meta::cache_dir();
@@ -8671,8 +8686,11 @@ impl Workspace {
                         let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
                             .filter(|(others, _)| staged.derived_roots().is_some_and(|roots| !has_roots(plan, &package, roots) && has_roots(others, &package, roots)))
                             .unwrap_or((plan, native_keys));
-                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, true, cfg).map(|set| set.expect("each module here or by its header"))) {
-                            Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
+                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, true, cfg).map(|set| set.expect("each module here or by its header")), &mut || image(ImageOf::Coming)) {
+                            Some(Ok(bytes)) => {
+                                image(ImageOf::Here);
+                                log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000))
+                            }
                             Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
                             None => {}
                         }
@@ -9175,16 +9193,15 @@ impl Workspace {
             std::fs::remove_file(&selection).unwrap_or_else(|e| fail(&format!("{}: {e}", selection.display())));
             log_line(cfg, "the workspace's baseline is deselected: its builds use their own dependencies again");
         }
-        let (plan, native_keys) = match self.get_dependencies(cfg) {
+        let (plan, native_keys, is_ready) = match self.get_dependencies(full, cfg) {
             Ok(got) => got,
             Err(status) => return status,
         };
-        // Completed before a set is made of them: its links would stay the prefixes.
         if full {
             let status = self.complete_dependencies(true, cfg);
             if status != 0 { return status; }
         }
-        self.ready_dependencies(&plan, &native_keys, cfg);
+        if !is_ready { self.ready_dependencies(&plan, &native_keys, cfg); }
         0
     }
 
@@ -9533,7 +9550,7 @@ impl Workspace {
             if has_image(set) || !load_set(set).dependencies_are_whole() { return 0; }
             let plan = self.plan(&[], cfg);
             let (native_files, verified) = self.available_natives(&plan);
-            self.warm_dependency_set(&plan, &native_files, &verified, set, true);
+            drop(self.warm_dependency_set(&plan, &native_files, &verified, set, SetImage::Own));
         } else if !has_snapshot(set) {
             self.make_ready(&self.plan(&[], cfg), set, cfg);
         }
@@ -9706,8 +9723,9 @@ impl Workspace {
     }
 
     /// `leap cache get`'s download, of what the user's cache lacks of the workspace's dependencies: the workspace's plan, with the keys of its
-    /// native libraries, or the exit status of a failure.
-    fn get_dependencies(&self, cfg: BuildCfg) -> Result<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>), i32> {
+    /// native libraries and whether its dependency set is ready ([`Workspace::ready_dependencies`]), or the exit status of a failure. With `full`
+    /// it makes no set, whose links would stay the prefixes of the artifacts that are completed then.
+    fn get_dependencies(&self, full: bool, cfg: BuildCfg) -> Result<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>, bool), i32> {
         let mut plan = self.plan(&[], cfg);
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
@@ -9722,7 +9740,7 @@ impl Workspace {
                 self.admit_archives(&plan, &native_keys, download_archives(archives, &plan, &self.base, cfg), cfg);
             }
             self.note_unused(&plan, cfg);
-            return Ok((plan, native_keys));
+            return Ok((plan, native_keys, false));
         }
         let archives = self.archives(&plan);
         let pinned = !archives.is_empty();
@@ -9736,7 +9754,20 @@ impl Workspace {
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
-        match self.admit_archives(&plan, &native_keys, downloads, cfg) {
+        // What a first file reads of the dependencies is made while the kernel image downloads.
+        let (mut warming, mut is_ready) = (None, false);
+        let got = self.admit_archives_with(&plan, &native_keys, downloads, &mut |image| match image {
+            ImageOf::Coming if !full => {
+                warming = self.first_set(&plan, &native_keys, cfg).and_then(|set| self.start_ready(&plan, &set, SetImage::Coming, cfg));
+            }
+            ImageOf::Coming => {}
+            ImageOf::Here => if let Some(warming) = &mut warming {
+                warming.image_is_here();
+                is_ready = true;
+            },
+        }, cfg);
+        drop(warming);
+        match got {
             crate::build::dependency_cache::Got::Unpacked { .. } => {}
             crate::build::dependency_cache::Got::Had =>
                 log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before"),
@@ -9746,7 +9777,7 @@ impl Workspace {
             }
         }
         self.note_unused(&plan, cfg);
-        Ok((plan, native_keys))
+        Ok((plan, native_keys, is_ready))
     }
 
     /// Note the packages that the workspace pins and its plan `plan` has no module of, which `leap cache get` left in the archives: `lean` brings
@@ -9853,7 +9884,7 @@ impl Workspace {
                 let mut derived = derived_files();
                 if derived.image.is_none() || snapshot && derived.snapshot.is_none() {
                     // The workspace's builds replay a few modules over another set's image, and the snapshot is made after a build, apart from it.
-                    self.warm_dependency_set(&plan, &rows, &verified, dir, true);
+                    drop(self.warm_dependency_set(&plan, &rows, &verified, dir, SetImage::Own));
                     derived = derived_files();
                 }
                 let image = derived.image.map(|(dir, files)| {
@@ -14624,6 +14655,38 @@ fn lend_env(build: &mut Command, env: &[(String, Option<String>)]) {
 fn own_build(cmd: &mut Command) {
     for v in crate::build::recovery::LANE_VARIABLES { cmd.env_remove(v); }
     cmd.env_remove(crate::build::DEFER_ROOTS).env_remove(crate::build::ONLY_CACHED);
+}
+
+/// A kernel image that archives bring ([`Workspace::admit_archives_with`]): all that they hold is admitted but it, and then it too.
+enum ImageOf {
+    Coming,
+    Here,
+}
+
+/// What a run that prepares a dependency set ([`Workspace::warm_dependency_set`]) does about the set's kernel image.
+#[derive(Clone, Copy)]
+enum SetImage {
+    /// Makes one when none serves the set.
+    IfNone,
+    /// Makes the set's own, when another one serves it.
+    Own,
+    /// Takes the one that is on its way ([`Warming::image_is_here`]), and makes what that lacks.
+    Coming,
+}
+
+/// A run that prepares a dependency set, which ends before this is dropped.
+struct Warming {
+    child: std::process::Child,
+    _lease: Option<crate::build::deps::SetLock>,
+    _work: TempPath,
+}
+
+impl Warming {
+    fn image_is_here(&mut self) { drop(self.child.stdin.take()); }
+}
+
+impl Drop for Warming {
+    fn drop(&mut self) { let _ = self.child.wait(); }
 }
 
 /// Module `module`'s `main` run from the dependency set `set` with the arguments `args` in the directory `cwd`, as its

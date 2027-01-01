@@ -559,6 +559,7 @@ impl DerivedFetch {
                 stream_pack(&format!("{server}/{}", pack_path(id)), id, &staging, &staging.join(dir), role, progress).map(|(_, b)| b)
             };
             std::thread::scope(|threads| {
+                if let (Some(id), Some(sent)) = (snapshot, snapshot_sent) { let _ = sent.send(fetch(&id, "snapshot", Role::Snapshot)); }
                 if let (Some((id, root, toolchain)), Some(sent)) = (image, image_sent) {
                     let fetched = fetch(&id, "image", Role::Image);
                     let dir = staging.join("image");
@@ -567,7 +568,6 @@ impl DerivedFetch {
                         let _ = sent.send(fetched.and_then(|bytes| rebuild_image(&dir, &root, toolchain).map(|()| bytes).map_err(|e| format!("the kernel image: {e}"))));
                     });
                 }
-                if let (Some(id), Some(sent)) = (snapshot, snapshot_sent) { let _ = sent.send(fetch(&id, "snapshot", Role::Snapshot)); }
             });
         })).transpose().map_err(refused)?;
         Ok(DerivedFetch { image: image_received, snapshot: snapshot_received, thread })
@@ -660,7 +660,7 @@ impl Staged {
     /// this binary computes for that set and loaded once against the set's modules, its snapshot only under that set's
     /// name and when it loads over the set, the set recorded first as the top package's ([`DownloadedSet`]). The size of what came, or why it did not, which leaves the package's admission as it is; none when it was not
     /// asked for or the manifest names none. Once each part is in the cache, `downloads/VERSION/KEY.derived` names them.
-    pub(crate) fn admit_derived(&mut self, cache: &Path, reconstruct: impl FnOnce(&DerivedRefs) -> Result<VerifiedSet, String>) -> Option<Result<u64, String>> {
+    pub(crate) fn admit_derived(&mut self, cache: &Path, reconstruct: impl FnOnce(&DerivedRefs) -> Result<VerifiedSet, String>, before_image: &mut dyn FnMut()) -> Option<Result<u64, String>> {
         let (refs, mut fetch, marker, named) = match std::mem::replace(&mut self.derived, DerivedDownload::NotAsked) {
             DerivedDownload::NotAsked => return None,
             DerivedDownload::Absent(marker) => return write_marker(&self.staging, &marker, "[]").err().map(Err),
@@ -678,16 +678,17 @@ impl Staged {
         let root = cache.join("snapshots");
         let mut bytes = 0;
         let mut failed = Vec::new();
-        if let Some(image) = fetch.image() {
-            match image.and_then(|b| install_image(&self.staging.join("image"), &set, &root).map(|()| b)) {
-                Ok(b) => bytes += b,
-                Err(e) => failed.push(e),
-            }
-        }
         // A snapshot not staged is in the cache, or of another set than the workspace's: the marker names it, and a later
         // get of a workspace of its set, which finds it missing, takes it.
         if let Some(snapshot) = fetch.snapshot() {
             match snapshot.and_then(|b| install_snapshot(&self.staging.join("snapshot"), &set, &root).map(|()| b)) {
+                Ok(b) => bytes += b,
+                Err(e) => failed.push(e),
+            }
+        }
+        if fetch.image.is_some() { before_image(); }
+        if let Some(image) = fetch.image() {
+            match image.and_then(|b| install_image(&self.staging.join("image"), &set, &root).map(|()| b)) {
                 Ok(b) => bytes += b,
                 Err(e) => failed.push(e),
             }
@@ -2119,7 +2120,7 @@ pub(super) mod tests {
                 staged.admit_artifacts(cache, |_| true)?;
                 let keys = all_keys(&staged);
                 let got = staged.admit(cache, &keys)?;
-                if let Some(derived) = staged.admit_derived(cache, reconstruct) { derived?; }
+                if let Some(derived) = staged.admit_derived(cache, reconstruct, &mut || {}) { derived?; }
                 Ok(got)
             }
             Fetched::Had => Ok(Got::Had),
@@ -2773,7 +2774,7 @@ pub(super) mod tests {
         let below = DerivedAsk { graph: set_graph(), toolchain: toolchain_made_by(|| Err("a toolchain image made".into())), taken: &|has| { assert!(told.replace(Some(has)).is_none()); false } };
         let Ok(Fetched::Staged(mut staged)) = download_from(&server, &key, &root.join("below"), Needed::All, Some(below), false, || {}) else { panic!("a staged download") };
         assert_eq!(told.get(), Some(true));
-        assert!(staged.admit_derived(&root.join("below"), |_| fixture()).is_none());
+        assert!(staged.admit_derived(&root.join("below"), |_| fixture(), &mut || {}).is_none());
         drop(staged);
         // As a package another depends on: nothing derived.
         assert!(matches!(get_with(&server, &key, &cache, None, |_| fixture(), || {}), Ok(Got::Unpacked { .. })));
@@ -2852,7 +2853,7 @@ pub(super) mod tests {
         let admitting = std::thread::spawn(move || {
             admitted.admit_artifacts(&into, |_| true).unwrap();
             assert!(matches!(admitted.admit(&into, &all_keys(&admitted)), Ok(Got::Unpacked { .. })));
-            let derived = admitted.admit_derived(&into, |_| Err("no set".into()));
+            let derived = admitted.admit_derived(&into, |_| Err("no set".into()), &mut || {});
             assert!(matches!(derived, Some(Err(e)) if e.contains("no set")));
             assert!(admitted.staging.is_dir());
         });
