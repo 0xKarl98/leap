@@ -4345,8 +4345,17 @@ impl Workspace {
     }
 
     /// Where the plan of the command's targets is left for scripts and `leap clean`: `.lake/leap/plan.json`. None for a plan made apart from the
-    /// command's: the default targets', that of a build needed first, and any of a command that a build started apart from itself.
+    /// command's: the default targets', that of a build needed first, one of a downloaded package's modules, and any of a command that a build
+    /// started apart from itself.
     fn shown_plan(&self) -> Option<PathBuf> { (!self.plans_apart.get()).then(|| self.state.join("plan.json")) }
+
+    /// What `plan` gives, whose plans are not the command's own.
+    fn planning_apart<T>(&self, plan: impl FnOnce() -> T) -> T {
+        let before = self.plans_apart.replace(true);
+        let planned = plan();
+        self.plans_apart.set(before);
+        planned
+    }
 
     /// Allow the command this much of the project's own work from here on.
     fn allow(&self, work: ProjectWork) {
@@ -8723,7 +8732,7 @@ impl Workspace {
             Some(closure) => (plan, native_keys, closure),
             None => {
                 let targets: Vec<String> = refs.roots.iter().map(|r| format!("@{top}/+{r}")).collect();
-                roots_plan = self.try_plan_inner(&targets, cfg, &mut true, false)
+                roots_plan = self.planning_apart(|| self.try_plan_inner(&targets, cfg, &mut true, false))
                     .map_err(|_| format!("the roots {} are no modules of {top}'s", refs.roots.join(", ")))?;
                 let (rows, verified) = self.available_natives(&roots_plan);
                 roots_keys = roots_plan.native_fingerprints(&rows, &verified);
@@ -8820,7 +8829,8 @@ impl Workspace {
     /// The plan of the dependency package `package`'s default targets (`@PACKAGE`), with the native libraries its
     /// modules take built, and its native fingerprints, which its modules' keys take.
     fn package_plan(&self, package: &str, cfg: BuildCfg) -> (Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>) {
-        self.with_natives(self.plan(&[format!("@{package}")], cfg), cfg)
+        let plan = self.planning_apart(|| self.plan(&[format!("@{package}")], cfg));
+        self.with_natives(plan, cfg)
     }
 
     /// [`Workspace::package_plan`] of the modules `modules` of dependency packages, each with its package: none when the plan would take a
@@ -8830,7 +8840,8 @@ impl Workspace {
         // The workspace's configuration, which a plan that Lake's resolver made keeps on a thread of its own.
         self.plan_store.borrow_mut().join();
         let targets: Vec<String> = modules.iter().map(|(package, module)| format!("@{package}/+{module}")).collect();
-        Some(self.with_natives(self.plan_of_configuration(&targets, cfg, &mut true)?.ok()?, cfg))
+        let plan = self.planning_apart(|| self.plan_of_configuration(&targets, cfg, &mut true))?.ok()?;
+        Some(self.with_natives(plan, cfg))
     }
 
     /// `plan` with the native libraries that its dependency modules take built, and their native fingerprints.
