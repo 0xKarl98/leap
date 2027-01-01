@@ -334,8 +334,10 @@ pub(crate) struct MessageLog {
 
 /// Who is told of a command's errors while it runs on.
 pub(crate) trait RunningErrors {
-    /// Whether another error is wanted after `told` of the running command: writing one can take long.
-    fn wants(&self, told: usize) -> bool;
+    /// How many more errors are wanted after `told` of the running command: writing one can take long. Once it is 0, it stays so until the
+    /// next command.
+    fn room(&self, told: usize) -> usize;
+    /// At most [`Self::room`] errors, the first ones in the log's order.
     fn tell(&mut self, new: Vec<Rc<Message>>);
     /// A command begins. What the one before had told of without having it among its messages in the end was none.
     fn begin(&mut self);
@@ -717,7 +719,7 @@ impl<C: Core> Elab<C> {
         let Some(so_far) = &mut self.errors_so_far else { return };
         let listener = so_far.listener.clone();
         // The Lean code that runs this command has its messages, and can drop them (`#guard_msgs`).
-        if !listener.borrow().wants(so_far.told) || super::lean_meta::in_forwarded_command::<C>() { return; }
+        if listener.borrow().room(so_far.told) == 0 || super::lean_meta::in_forwarded_command::<C>() { return; }
         // New ones come after those known of the same log. The statement and the proof have logs of their own.
         let known = &so_far.known;
         let mut new: Vec<Rc<Message>> = self.messages.entries.iter().flat_map(|log| log.items.iter().rev())
@@ -726,17 +728,21 @@ impl<C: Core> Elab<C> {
         new.reverse();
         so_far.known.extend(new.iter().map(|m| m.identity()));
         so_far.logged.extend(new.iter().cloned());
-        let mut log = MessageLog::default();
-        for m in new { log.push_shared(m); }
-        let hb = self.m.enter_realization_heartbeats();
-        let rendered = self.without_modifying_quot(|me| me.messages_so_far(&log, &[]));
-        self.m.leave_realization_heartbeats(hb);
-        // What can't be shown now comes with the command's end.
-        let Ok([rendered, _]) = rendered else { return };
-        self.rendered_early.extend(rendered.iter().filter(|m| m.lean.is_some()).cloned());
-        let errors: Vec<Rc<Message>> = rendered.into_iter().filter(|m| !m.silent).collect();
-        self.errors_so_far.as_mut().expect("who is told").told += errors.len();
-        listener.borrow_mut().tell(errors);
+        let mut new = new.into_iter().filter(|m| !m.silent && !m.reported);
+        loop {
+            let so_far = self.errors_so_far.as_mut().expect("who is told");
+            let mut log = MessageLog::default();
+            for m in new.by_ref().take(listener.borrow().room(so_far.told)) { log.push_shared(m); }
+            if log.len() == 0 { return; }
+            so_far.told += log.len();
+            let hb = self.m.enter_realization_heartbeats();
+            let rendered = self.without_modifying_quot(|me| me.messages_so_far(&log, &[]));
+            self.m.leave_realization_heartbeats(hb);
+            // What can't be shown now comes with the command's end.
+            let Ok([rendered, _]) = rendered else { return };
+            self.rendered_early.extend(rendered.iter().filter(|m| m.lean.is_some()).cloned());
+            listener.borrow_mut().tell(rendered);
+        }
     }
 
     /// Construct a plain-text error message at `reference` without going through the Lean meta layer.

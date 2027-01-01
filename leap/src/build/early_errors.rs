@@ -23,7 +23,7 @@ pub(super) struct Errors {
     module: String,
     /// Those of the finished commands.
     errors: Vec<String>,
-    /// Those of the command that isn't finished, which it can still lose.
+    /// Those of the command that isn't finished, which it can still lose: others than the finished commands', each once.
     running: Vec<String>,
     /// How many errors the module's log had when it was last read.
     logged: usize,
@@ -62,16 +62,16 @@ impl Errors {
         if self.errors.len() > before { self.write(); }
     }
 
-    /// Those to tell of: the running command's after the others.
-    fn all(&self) -> Vec<String> {
+    /// Those to tell of: the running command's after the others. A command that has just finished has its errors in both.
+    fn all(&self) -> impl Iterator<Item = &String> {
         let running = self.running.iter().filter(|e| !self.errors.contains(e));
-        self.errors.iter().chain(running).take(KEPT).cloned().collect()
+        self.errors.iter().chain(running).take(KEPT)
     }
 
     /// A build doesn't fail for want of the file.
     fn write(&self) {
         let Some(file) = &self.file else { return };
-        let errors = self.all();
+        let errors: Vec<String> = self.all().cloned().collect();
         if errors.is_empty() { let _ = std::fs::remove_file(file); return; }
         let new = file.with_extension("errors.new");
         let bytes = serde_json::to_vec(&Record { module: self.module.clone(), errors }).expect("a module's errors");
@@ -83,25 +83,31 @@ impl Errors {
 pub(super) struct OfRunningCommand(pub(super) std::rc::Weak<std::cell::RefCell<Errors>>);
 
 impl crate::elab::log::RunningErrors for OfRunningCommand {
-    fn wants(&self, _told: usize) -> bool { self.0.upgrade().is_some_and(|errors| { let errors = errors.borrow(); errors.wants() && errors.all().len() < KEPT }) }
+    fn room(&self, _told: usize) -> usize {
+        let Some(errors) = self.0.upgrade() else { return 0 };
+        let errors = errors.borrow();
+        if errors.file.is_none() { 0 } else { KEPT.saturating_sub(errors.errors.len() + errors.running.len()) }
+    }
     fn tell(&mut self, new: Vec<std::rc::Rc<crate::elab::log::Message>>) {
         let Some(errors) = self.0.upgrade() else { return };
         let mut errors = errors.borrow_mut();
-        errors.running.extend(new.iter().map(|m| m.shown_line()));
-        errors.write();
+        let before = errors.running.len();
+        for error in new.iter().map(|m| m.shown_line()) {
+            if !errors.errors.contains(&error) && !errors.running.contains(&error) { errors.running.push(error); }
+        }
+        if errors.running.len() > before { errors.write(); }
     }
     fn begin(&mut self) {
         let Some(errors) = self.0.upgrade() else { return };
         let mut errors = errors.borrow_mut();
-        let before = errors.all();
-        errors.running.clear();
-        if errors.all() != before { errors.write(); }
+        let running = std::mem::take(&mut errors.running);
+        if running.iter().any(|e| !errors.errors.contains(e)) { errors.write(); }
     }
 }
 
 impl Drop for Errors {
     fn drop(&mut self) {
-        if let Some(file) = self.file.as_ref().filter(|_| !self.all().is_empty()) { let _ = std::fs::remove_file(file); }
+        if let Some(file) = self.file.as_ref().filter(|_| self.all().next().is_some()) { let _ = std::fs::remove_file(file); }
     }
 }
 
@@ -190,16 +196,16 @@ mod tests {
         let (mut running, mut seen) = (OfRunningCommand(std::rc::Rc::downgrade(&errors)), Seen::default());
         errors.borrow_mut().running = vec![error(1), error(2)];
         errors.borrow().write();
-        assert!(running.wants(2));
+        assert_eq!(running.room(2), KEPT - 2);
         assert_eq!(seen.unfinished(&dir), [(shown("A", &error(1)), false), (shown("A", &error(2)), false)]);
         // The command ends with the second one alone, before the next one begins.
         errors.borrow_mut().found(vec![error(2)]);
         running.begin();
         assert_eq!(seen.late(&dir, start), NONE);
         assert_eq!(seen.late(&dir, start + LATE), ["A (not finished): 2:0: error: wrong"]);
-        errors.borrow_mut().running = (3..9).map(error).collect();
+        errors.borrow_mut().running = (3..5).map(error).collect();
         errors.borrow().write();
-        assert!(!running.wants(6));
+        assert_eq!(running.room(2), 0);
         assert_eq!(records(&dir)[0].errors, [error(2), error(3), error(4)]);
         running.begin();
         assert_eq!(records(&dir)[0].errors, [error(2)]);

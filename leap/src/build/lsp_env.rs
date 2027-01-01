@@ -212,7 +212,7 @@ struct OfRunningCommand { told: Box<dyn FnMut(Vec<Rc<LogMessage>>)> }
 
 impl crate::elab::log::RunningErrors for OfRunningCommand {
     /// After as many errors Lean ends a file (`maxErrors`).
-    fn wants(&self, told: usize) -> bool { told < crate::elab::log::DEFAULT_MAX_ERRORS }
+    fn room(&self, told: usize) -> usize { crate::elab::log::DEFAULT_MAX_ERRORS.saturating_sub(told) }
     fn tell(&mut self, new: Vec<Rc<LogMessage>>) { (self.told)(new) }
     /// The client's are replaced by what it is sent at the command's end.
     fn begin(&mut self) {}
@@ -4098,15 +4098,17 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let Some(run_child) = session_child("errors_of_a_running_command_are_told", CHILD, MARKER) else { return };
             // The lines of the errors told of before each `look`, of those the file has at its end, and of all that were ever told of.
-            // `quietly` drops the error of the statement only: a proof's own (line 32) aren't in the messages it puts back.
-            assert_eq!(run_child("run"), "[\"x\",[[5],[9,10],[],[15],[],[],[]],[5,9,10,15,32],[5,9,10,15]]");
+            // `quietly` drops the statement's error alone: the proof's (line 34) comes from a task of its own, as in stock Lean.
+            assert_eq!(run_child("run"), "[\"x\",[[7],[11,12],[],[17],[],[],[]],[7,11,12,17,34],[7,11,12,17]]");
             return;
         }
         let dir = std::env::temp_dir().join(format!("leap-running-errors-{}", std::process::id()));
-        let (looked, written) = (dir.join("looked"), dir.join("written"));
-        // Each `look` and each time the error is written adds an `x` to a file of its own.
+        let (looked, written, burst, early) = (dir.join("looked"), dir.join("written"), dir.join("burst"), dir.join("early"));
+        // Each `look` and each time the error is written adds an `x` to a file of its own. `written_early` keeps what `burst` has written by then.
         let text = format!("import Lean\nopen Lean Elab Tactic\nelab \"look\" : tactic => IO.FS.withFile {looked:?} .append (·.putStr \"x\")\n\
             elab \"fails\" : tactic => logError (.lazy fun _ => do discard <| (IO.FS.withFile {written:?} .append (·.putStr \"x\")).toBaseIO; return m!\"written\")\n\
+            elab \"burst\" : tactic => do for i in [:150] do logError (.lazy fun _ => do discard <| (IO.FS.withFile {burst:?} .append (·.putStr \"x\")).toBaseIO; return m!\"burst {{i}}\")\n\
+            elab \"written_early\" : tactic => do IO.FS.writeFile {early:?} (← IO.FS.readFile {burst:?})\n\
             \ntheorem statement (n : Nat) (h : n = (\"a\" : String)) : n = n := by\n  look\n  rfl\n\
             \ntheorem both (n : Nat) (h : n = (\"b\" : String)) : n = n := by\n  have h : n = (\"c\" : String) := rfl\n  look\n  rfl\n\
             theorem back (n : Nat) : n = n := by\n  first | (have h : n = (\"d\" : String) := rfl; fail) | look\n  fails\n  look\n  rfl\n\
@@ -4114,8 +4116,9 @@ mod tests {
             #guard_msgs (drop error) in\ntheorem guarded' (n : Nat) : n = n := by\n  have h : n = (\"f\" : String) := rfl\n  look\n  rfl\n\
             elab \"quietly \" c:command : command => do\n  let before := (← get).messages\n  Command.elabCommand c\n  modify fun s => {{ s with messages := before }}\n\
             quietly theorem quiet (n : Nat) (h : n = (\"g\" : String)) : n = n := by\n  have h : n = (\"h\" : String) := rfl\n  look\n  rfl\n\
-            theorem many (n : Nat) : n = n := by\n{}  rfl\n", "  have h : n = (\"m\" : String) := rfl\n".repeat(150));
-        let many = text[..text.find("theorem many").unwrap()].lines().count() as u32;
+            theorem many (n : Nat) : n = n := by\n{}  rfl\n\
+            theorem bursts (n : Nat) (h : n = (\"i\" : String)) : n = n := by\n  burst\n  written_early\n  rfl\n", "  have h : n = (\"m\" : String) := rfl\n".repeat(150));
+        let [many, bursts] = ["theorem many", "theorem bursts"].map(|t| text[..text.find(t).unwrap()].lines().count() as u32);
         let mut session = open_session(&dir, &text);
         let file_map = super::FileMap::new(&text);
         let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, Vec<u32>)>::new()));
@@ -4135,7 +4138,11 @@ mod tests {
         // All that it was ever told of.
         let ever: Vec<u32> = told.iter().flat_map(|t| t.1.iter().copied()).collect();
         // Of many errors the first ones are told of, each once.
-        assert_eq!(ever.iter().copied().filter(|l| *l > many).collect::<Vec<_>>(), (many + 1..=many + 100).collect::<Vec<_>>());
+        assert_eq!(ever.iter().copied().filter(|l| (many..bursts).contains(l)).collect::<Vec<_>>(), (many + 1..=many + 100).collect::<Vec<_>>());
+        // So they are when one step has them all, and only those are written before the command's end.
+        assert_eq!(ever.iter().copied().filter(|l| *l >= bursts).collect::<Vec<_>>(), [vec![bursts], vec![bursts + 1; 99]].concat());
+        assert_eq!([&early, &burst].map(|file| std::fs::read(file).unwrap().len()), [99, 150]);
+        assert_eq!(diags.iter().filter(|d| d.0 == bursts + 1 && d.2 == Some(1)).count(), 150);
         let ever: Vec<u32> = ever.into_iter().filter(|l| *l < many).collect();
         println!("{MARKER}{}", serde_json::to_string(&(std::fs::read_to_string(&written).unwrap_or_default(), at, lines, ever)).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
