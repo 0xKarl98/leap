@@ -2,8 +2,8 @@
 //! of a base image, the toolchain set's kernel image, which a consumer of the same binary has, and the rest of each
 //! section byte-transposed by its records where that compresses better, the registry by its columns
 //! ([`super::columns::encode_registry`]) and the terms by theirs ([`super::columns::encode_terms`]); the hash tables of the names not at all, as
-//! they are made again of the names ([`name_tables`]), and of the index of the terms the few terms that it lacks, as it is made again of the
-//! others ([`Indexed::index`]); the bytes outside the sections (the header and
+//! they are made again of the names ([`name_tables`]), and of the index of the terms the ranges of terms that it lacks, as it is made again of
+//! the others ([`Indexed::index`]); the bytes outside the sections (the header and
 //! the sections' padding) as they are. [`rebuild`] makes the image again over the same base, which its BLAKE3 names, and
 //! checks the image's BLAKE3.
 //!
@@ -21,8 +21,8 @@ const MAGIC: &[u8; 16] = b"leap-slim-image3";
 const IMAGE_MAGIC: &[u8; 8] = b"leapbase";
 const DIRECTORY: usize = 88;
 const SECTION_COUNT: usize = 72;
-/// The forms of a section's rest: as it is, byte-transposed, the registry's or the terms' columns, nothing for a table of the names; the terms that
-/// their index lacks, and nothing for where its keys begin.
+/// The forms of a section's rest: as it is, byte-transposed, the registry's or the terms' columns, nothing for a table of the names; the ranges of
+/// terms that their index lacks (the first and the one past the last, for each), and nothing for where its keys begin.
 const PLAIN: usize = 0;
 const TRANSPOSED: usize = 1;
 const REGISTRY: usize = 2;
@@ -272,9 +272,9 @@ impl Indexed<'_> {
         })
     }
 
-    /// The index of the terms but those of `without`, which are in order. None for sections of no image. As [`name_tables`] it is not trusted to
+    /// The index of the terms but those in the ranges `without`, which are in order. None for sections of no image. As [`name_tables`] it is not trusted to
     /// be the kernel's.
-    fn index(&self, without: &[u32]) -> Option<Index> {
+    fn index(&self, without: &[std::ops::Range<u32>]) -> Option<Index> {
         let keys = self.keys()?;
         let each = keys.div_ceil(INDEXERS);
         let ranges: Vec<_> = (0..INDEXERS).map(|i| (i * each).min(keys)..((i + 1) * each).min(keys)).collect();
@@ -295,18 +295,19 @@ impl Indexed<'_> {
     }
 
     /// The pairs of [`Indexed::index`] of the keys `keys`, and where each of these begins among them.
-    fn index_of(&self, keys: std::ops::Range<usize>, without: &[u32]) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn index_of(&self, keys: std::ops::Range<usize>, without: &[std::ops::Range<u32>]) -> Option<(Vec<u8>, Vec<u8>)> {
         // The terms with a key among `keys`, each with its key's place there.
         let each = |found: &mut dyn FnMut(usize, u32, [u32; 4]) -> Option<()>| -> Option<()> {
             let mut without = without.iter().peekable();
             for (id, row) in self.terms.iter().flat_map(|part| part.chunks_exact(TERM)).enumerate() {
                 let id = u32::try_from(id).ok()?;
-                if without.next_if(|&&w| w == id).is_some() { continue; }
+                while without.next_if(|w| w.end <= id).is_some() {}
+                if without.peek().is_some_and(|w| w.contains(&id)) { continue; }
                 let term = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().expect("4 bytes")));
                 let key = self.key(term)?;
                 if keys.contains(&key) { found(key - keys.start, id, term)?; }
             }
-            without.next().is_none().then_some(())
+            Some(())
         };
         let mut begins = vec![0u32; keys.len() + 1];
         each(&mut |key, _, _| { begins[key + 1] += 1; Some(()) })?;
@@ -345,7 +346,7 @@ fn digits(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// The terms that the index of the flat kernel image `image` with the sections `own` lacks, when it is as it is made here but for them.
-fn not_indexed(image: &[u8], own: &[Section]) -> Option<Vec<u32>> {
+fn not_indexed(image: &[u8], own: &[Section]) -> Option<Vec<std::ops::Range<u32>>> {
     let of = |k: usize| own.get(k).map(|s| &image[s.offset..s.offset + s.len]);
     let parts = |k: usize| Some([of(k)?, &[][..]]);
     let (pairs, begins) = (of(INDEX_SECTION)?, of(INDEX_TABLE_SECTION)?);
@@ -355,7 +356,12 @@ fn not_indexed(image: &[u8], own: &[Section]) -> Option<Vec<u32>> {
     };
     let mut has = vec![false; indexed.count()];
     for pair in pairs.chunks_exact(8) { *has.get_mut(u32::from_le_bytes(pair[4..].try_into().expect("4 bytes")) as usize)? = true; }
-    let without: Vec<u32> = (0..).zip(&has).filter(|&(_, &has)| !has).map(|(id, _)| id).collect();
+    let (mut without, mut at) = (Vec::new(), 0u32);
+    for same in has.chunk_by(|x, y| x == y) {
+        let end = at + u32::try_from(same.len()).ok()?;
+        if !same[0] { without.push(at..end); }
+        at = end;
+    }
     let made = indexed.index(&without)?;
     (made.pairs.concat() == pairs && made.begins.concat() == begins).then_some(without)
 }
@@ -379,7 +385,7 @@ pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(
             continue;
         }
         if let (INDEX_SECTION | INDEX_TABLE_SECTION, Some(lacking)) = (k, &not_indexed) {
-            let (form, rest) = if k == INDEX_SECTION { (INDEX, lacking.iter().flat_map(|id| id.to_le_bytes()).collect()) } else { (INDEX_TABLE, Vec::new()) };
+            let (form, rest) = if k == INDEX_SECTION { (INDEX, lacking.iter().flat_map(|range| [range.start, range.end]).flat_map(u32::to_le_bytes).collect()) } else { (INDEX_TABLE, Vec::new()) };
             entries.push([s.offset, s.len, s.width, b.offset, 0, form, rest.len()]);
             rests.push(rest);
             continue;
@@ -465,7 +471,7 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
             REGISTRY => k == REGISTRY_SECTION && shared == 0,
             TERMS => k == TERMS_SECTION && shared % TERM == 0,
             TABLE => TABLE_SECTIONS.contains(&k) && shared == 0 && len == 0,
-            INDEX => k == INDEX_SECTION && shared == 0 && len % 4 == 0,
+            INDEX => k == INDEX_SECTION && shared == 0 && len % 8 == 0,
             INDEX_TABLE => k == INDEX_TABLE_SECTION && shared == 0 && len == 0 && entries[INDEX_SECTION][5] == INDEX,
             _ => return Err("an unknown section form".into()),
         };
@@ -487,13 +493,8 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
     if indexed {
         let (terms, names) = (entries[TERMS_SECTION][1], entries[NAMES_SECTION][1]);
         if terms % TERM != 0 || names % NAME != 0 { return Err("terms or names of partial records".into()); }
-        let (terms, [_, pairs, _, _, _, _, lacking]) = (terms / TERM, entries[INDEX_SECTION]);
-        let keys = terms.checked_add(names / NAME).and_then(|n| n.checked_add(2)).ok_or("a size out of range")?;
-        if terms.checked_sub(lacking / 4).and_then(|n| n.checked_mul(8)) != Some(pairs)
-            || entries.get(INDEX_TABLE_SECTION).is_none_or(|e| e[5] != INDEX_TABLE || Some(e[1]) != keys.checked_mul(4))
-        {
-            return Err("an index of another size than the terms'".into());
-        }
+        let keys = (terms / TERM).checked_add(names / NAME).and_then(|n| n.checked_add(2)).ok_or("a size out of range")?;
+        if entries.get(INDEX_TABLE_SECTION).is_none_or(|e| e[5] != INDEX_TABLE || Some(e[1]) != keys.checked_mul(4)) { return Err("an index of another size than the terms'".into()); }
     }
     let outside = take(&mut slim, len.checked_sub(covered).ok_or("sections longer than the image")?)?;
     let prefix = |e: &[usize; 7]| base.get(e[3]..e[3].checked_add(e[4]).ok_or("out of range")?).ok_or("a prefix outside the toolchain image");
@@ -519,7 +520,12 @@ pub(crate) fn rebuild(mut slim: impl Read, base: &[u8], out: &mut impl Write) ->
             tables = Some(name_tables(parts(NAMES_SECTION)?, parts(BYTES_SECTION)?).ok_or("names of no image")?);
         }
         if form == INDEX {
-            let without: Vec<u32> = take(&mut slim, len)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
+            let words: Vec<u32> = take(&mut slim, len)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
+            let without: Vec<std::ops::Range<u32>> = words.chunks_exact(2).map(|w| w[0]..w[1]).collect();
+            let terms = entries[TERMS_SECTION][1] / TERM;
+            // Each after the one before, and the pairs those of the terms in none: known before any of them is made.
+            let in_order = words.is_sorted_by(|a, b| a < b) && words.last().is_none_or(|&end| end as usize <= terms);
+            if !in_order || size != 8 * (terms - without.iter().map(|range| range.len()).sum::<usize>()) { return Err("an index of other terms than it says".into()); }
             let of = Indexed {
                 terms: parts(TERMS_SECTION)?, extra: parts(EXTRA_SECTION)?, levels: parts(LEVELS_SECTION)?, nats: parts(NATS_SECTION)?,
                 strs: parts(STRS_SECTION)?, bytes: parts(BYTES_SECTION)?, names: entries[NAMES_SECTION][1] / NAME,
@@ -663,7 +669,6 @@ pub(crate) fn slims_whole(path: &Path, base: &Path) {
     let word = |at: usize| u64::from_le_bytes(slim[at..at + 8].try_into().unwrap()) as usize;
     let form = |k: usize| word(96 + 56 * k + 40);
     assert_eq!([TABLE_SECTIONS[0], TABLE_SECTIONS[1], INDEX_SECTION, INDEX_TABLE_SECTION].map(form), [TABLE, TABLE, INDEX, INDEX_TABLE]);
-    assert!(word(96 + 56 * INDEX_SECTION + 48) <= sections(&image).unwrap()[TERMS_SECTION].len / TERM, "few terms are not in the index");
     let rebuilt = |slim: &[u8]| { let mut out = Vec::new(); rebuild(slim, &base, &mut out).map(|()| out) };
     assert!(rebuilt(&slim).unwrap() == image, "another image");
     let mut dice = super::columns::tests::Dice(7);

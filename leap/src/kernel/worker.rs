@@ -9849,6 +9849,8 @@ mod tests {
         let img_bounded = dir.join("bounded.image");
         write_bootstrap_image_bounded(&img_bounded, &bootstrap(all_sections.len()), None, 1).unwrap().unwrap();
 
+        crate::build::slim_image::slims_whole(&img_bounded, &img_prefix);
+
         // Both images resolve declarations from the prefix and the later replay.
         for image in [&img_full, &img_bounded] {
             let mut verify = Vec::new();
