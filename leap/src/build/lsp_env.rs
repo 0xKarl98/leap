@@ -4113,8 +4113,8 @@ elab "#wrap_bad" : command => do
                 &super::FileMap::new(&text), (states.len() + i) as i64 + 2, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
             );
             let line = text.lines().count() as u32 - 1;
-            let shown = diags.iter().filter(|d| d.2 == Some(1) && d.0 as u32 == line && d.3.contains("(kernel)")).count();
-            if shown != 1 { differ.push(format!("{before:?}: the refusal is shown {shown} times: {diags:?}")); }
+            let shown: Vec<u32> = diags.iter().filter(|d| d.2 == Some(1) && d.3.contains("(kernel)")).map(|d| d.0 as u32).collect();
+            if shown != [line] { differ.push(format!("{before:?}: the refusal is shown in lines {shown:?}, not once in {line}: {diags:?}")); }
         }
         assert!(differ.is_empty(), "{}", differ.join("\n"));
         println!("{MARKER}{}", states.len());
