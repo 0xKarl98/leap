@@ -305,18 +305,17 @@ impl<C: Core> Elab<C> {
         if id.kind() != self.k.let_id_decl || id.arg(1).nargs() != 0 {
             return err("unsupported syntax");
         }
-        let mut args = id.args().to_vec();
-        let mut rhs = args[4].clone();
-        if args[2].nargs() != 0 {
-            let ty = args[2].arg(0).arg(1);
+        let (mut id, mut rhs) = (id, id.arg(4));
+        if id.arg(2).nargs() != 0 {
+            let ty = id.arg(2).arg(0).arg(1);
             rhs = self.type_ascription(rhs, ty.clone());
             let erased = self.quoted_global("Erased");
             let wrapped = Syntax::node(self.k.app, vec![erased, self.null(vec![ty])]);
-            args[2] = self.null(vec![Syntax::node(self.k.type_spec, vec![Syntax::atom(":"), wrapped])]);
+            id = id.set_arg(2, self.null(vec![Syntax::node(self.k.type_spec, vec![Syntax::atom(":"), wrapped])]));
         }
         let mk = self.quoted_global("Erased.mk");
-        args[4] = Syntax::node(self.k.app, vec![mk, self.null(vec![rhs])]);
-        Ok(Syntax::node(self.k.let_decl, vec![Syntax::node(self.k.let_id_decl, args)]))
+        let id = id.set_arg(4, Syntax::node(self.k.app, vec![mk, self.null(vec![rhs])]));
+        Ok(Syntax::node(self.k.let_decl, vec![Syntax::node(self.k.let_id_decl, id.args().to_vec())]))
     }
 
     /// `elabDoLetOrReassign`.
@@ -762,9 +761,7 @@ impl<C: Core> Elab<C> {
             let t = self.local_type(n)?;
             let ts = self.expr_to_syntax(t)?;
             let ty = self.null(vec![Syntax::node(self.k.type_spec, vec![Syntax::atom(":"), ts])]);
-            let mut args = d.args().to_vec();
-            args[2] = ty;
-            return Ok(Syntax::node(self.k.let_decl, vec![Syntax::node(d.kind(), args)]));
+            return Ok(Syntax::node(self.k.let_decl, vec![Syntax::node(d.kind(), d.set_arg(2, ty).args().to_vec())]));
         }
         let pat = if d.arg(2).nargs() > 0 { self.type_ascription(d.arg(0), d.arg(2).arg(0).arg(1)) } else { d.arg(0) };
         let recover = std::mem::replace(&mut self.err_to_sorry, false);

@@ -4045,6 +4045,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// While a command is typed, its syntax lacks the parts that aren't there yet, and it is elaborated all the same. The
+    /// messages are stock Lean's.
+    #[test]
+    fn half_typed_syntax_is_elaborated() {
+        const CHILD: &str = "LEAP_TEST_HALF_TYPED_CHILD";
+        const MARKER: &str = "HALF_TYPED=";
+        let in_proof = |typed: &str| format!("import Init\ntheorem typed (n : Nat) : n = n := by\n{typed}\n");
+        let states: [(String, &[(usize, usize, &str)]); 6] = [
+            (in_proof("  match"), &[(3, 0, "unexpected end of input")]),
+            (in_proof("  match n"), &[(2, 2, "Missing cases:\n_"), (3, 0, "unexpected end of input; expected 'with'")]),
+            (in_proof("  match n with\n  |"), &[(3, 2, "Invalid pattern"), (4, 0, "unexpected end of input")]),
+            (in_proof("  match n with\n  | 0 => rfl\n  | k"), &[(5, 0, "unexpected end of input; expected '=>'")]),
+            (in_proof("  match n with\n  | 0 => rfl\n  | k + 1 => rfl"), &[]),
+            ("import Init\nsyntax \"foo \" term,+ : term\nmacro_rules | `(foo $\n".into(),
+                &[(2, 18, "unexpected token '$'; expected '`(tactic|', 'do' or no space before spliced term")]),
+        ];
+        if std::env::var_os(CHILD).is_none() {
+            let Some(run_child) = session_child("half_typed_syntax_is_elaborated", CHILD, MARKER) else { return };
+            assert_eq!(run_child("run"), states.len().to_string());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("leap-half-typed-{}", std::process::id()));
+        let mut session = open_session(&dir, "import Init\n");
+        for (i, (text, expected)) in states.iter().enumerate() {
+            let mut diags = Diags::new();
+            let outcome = session.elaborate(
+                &super::FileMap::new(text), i as i64 + 2, &|| false, |ev| collect_diags(ev, &mut diags), |_, _, _| {}, |_| None, |_, _| {},
+            );
+            assert!(matches!(outcome, super::ElaborateOutcome::Done { .. }), "{text}: {outcome:?}");
+            let mut errors: Vec<_> = diags.iter().filter(|d| d.2 == Some(1)).map(|d| (d.0 as usize, d.1 as usize, &d.3[..])).collect();
+            errors.sort();
+            assert_eq!(errors, *expected, "{text}");
+        }
+        println!("{MARKER}{}", states.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The editor's text of a message and its form for the info view are made together: writing a goal with its context can
     /// take longer than the proof.
     #[test]

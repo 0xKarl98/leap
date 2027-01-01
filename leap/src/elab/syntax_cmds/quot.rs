@@ -1194,7 +1194,8 @@ impl<H: Host> Q<'_, H> {
                 };
                 let (kind, ident) = match &quoted {
                     Stx::Ident(..) => (self.n("ident"), true),
-                    _ => (quoted.node_kind().unwrap(), false),
+                    // What isn't typed yet is `Syntax.missing`.
+                    _ => (quoted.node_kind().unwrap_or_else(|| self.n("missing")), false),
                 };
                 let lit = ["str", "num", "scientific", "char", "name", "fieldIdx"].iter().any(|l| self.h.st_ref().names.display(kind) == *l);
                 Ok(Head::Node { args: quoted.args().to_vec(), quoted, kind, ident, lit })

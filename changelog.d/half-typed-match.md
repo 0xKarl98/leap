@@ -1,0 +1,1 @@
+- Typing a `match` in a proof no longer restarts the file in the editor. Until its `with` and each alternative's `=>` were there, the language server's process for the file crashed after every keystroke ([#1789](https://github.com/zksecurity/leap/issues/1789)).
