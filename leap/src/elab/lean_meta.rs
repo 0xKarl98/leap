@@ -7812,6 +7812,29 @@ fn artifact_image_with(
         let wrap_entries = |reg: lean_rt::region::Region, entries: Ref<'static>| wrap_module_data(reg, entries, imports, empty, d.is_module);
         let part = |reg: lean_rt::region::Region, rels: &mut [usize; 4], k: usize| module_data_part(reg, rels, k, imports, empty, d.is_module);
         let (_, _, entries_hash) = d.directory.place(crate::artifact::Section::Entries).unwrap_or_else(|e| panic!("{module}: {e}"));
+        struct DeferredArtifact {
+            name: String,
+            path: std::path::PathBuf,
+            hash: crate::artifact::Hash,
+            directory: crate::artifact::Directory,
+            imports: Persistent,
+            empty: Persistent,
+            is_module: bool,
+        }
+        let mut shared_deferred: Option<std::sync::Arc<DeferredArtifact>> = None;
+        let get_deferred = |slot: &mut Option<std::sync::Arc<DeferredArtifact>>| -> std::sync::Arc<DeferredArtifact> {
+            std::sync::Arc::clone(slot.get_or_insert_with(|| {
+                std::sync::Arc::new(DeferredArtifact {
+                    name: module.to_string(),
+                    path: d.path.clone(),
+                    hash: d.hash,
+                    directory: d.directory.clone(),
+                    imports,
+                    empty,
+                    is_module: d.is_module,
+                })
+            }))
+        };
         let mut eager_entries: Option<(lean_rt::region::Region, [usize; 4], bool)> = None;
         let olean = if let Some((reg, mut prels)) = lookup_startup_pack(&entries_hash) {
             let parts = [part(reg, &mut prels, 0), part(reg, &mut prels, 1), part(reg, &mut prels, 2)];
@@ -7825,21 +7848,20 @@ fn artifact_image_with(
             eager_entries = Some((reg, prels, false));
             lean_rt::images::ProvidedOlean::Mapped(parts)
         } else {
-            let is_module = d.is_module;
-            let (name, path, hash, directory) = (module.to_string(), d.path.clone(), d.hash, d.directory.clone());
+            let info = get_deferred(&mut shared_deferred);
             let cached_meta = cached_region_header(&entries_hash);
             lean_rt::images::ProvidedOlean::Deferred(lean_rt::images::DeferredOlean {
                 fingerprint: lean_rt::region::section_fingerprint(&entries_hash),
                 map: Box::new(move || {
-                    let file = open_artifact_file(&name, &hash, &path);
-                    let (offset, len, _) = directory.place(crate::artifact::Section::Entries)
-                        .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &e));
+                    let file = open_artifact_file(&info.name, &info.hash, &info.path);
+                    let (offset, len, _) = info.directory.place(crate::artifact::Section::Entries)
+                        .unwrap_or_else(|e| crate::build::partial::refused(&info.hash, Some(&info.name), &e));
                     let meta = cached_meta.or_else(|| cached_region_header(&entries_hash));
                     let cached_hdr = meta.map(|c| lean_rt::region::CachedHeader { base: c.base, root_rel: c.root_rel });
-                    let reg = lean_rt::region::map_section_cached(&path, &file, offset, len, &entries_hash, cached_hdr)
-                        .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &format!("mapping its Entries: {e}")));
+                    let reg = lean_rt::region::map_section_cached(&info.path, &file, offset, len, &entries_hash, cached_hdr)
+                        .unwrap_or_else(|e| crate::build::partial::refused(&info.hash, Some(&info.name), &format!("mapping its Entries: {e}")));
                     let mut rels = meta.map_or([0; 4], |c| c.parts_rel);
-                    let parts = [0, 1, 2].map(|k| module_data_part(reg, &mut rels, k, imports, empty, is_module));
+                    let parts = [0, 1, 2].map(|k| module_data_part(reg, &mut rels, k, info.imports, info.empty, info.is_module));
                     if reg.begin == reg.base
                         && let Some(root_rel) = reg.encode_ref(reg.root())
                         && meta.is_none_or(|m| m.parts_rel != rels || m.root_rel != root_rel || m.base != reg.base)
@@ -7852,8 +7874,7 @@ fn artifact_image_with(
         };
         let cold_olean = d.directory.has_section(crate::artifact::Section::ColdEntries).then(|| {
             let (_, _, cold_hash) = d.directory.place(crate::artifact::Section::ColdEntries).unwrap_or_else(|e| panic!("{module}: {e}"));
-            let is_module = d.is_module;
-            let (name, path, hash, directory) = (module.to_string(), d.path.clone(), d.hash, d.directory.clone());
+            let info = get_deferred(&mut shared_deferred);
             let exts = d.cold_exts.clone();
             // They are mapped on first use, a partial artifact, which lacks them, completed first (`build::partial`).
             static COLD_FP_HASHER: std::sync::LazyLock<blake3::Hasher> =
@@ -7863,11 +7884,11 @@ fn artifact_image_with(
                 holds: env::is_cold_entry_ext,
                 exts,
                 map: Box::new(move || {
-                    let file = crate::build::partial::open_with(&path, &hash, &directory, crate::artifact::Section::ColdEntries)
-                        .unwrap_or_else(|e| crate::build::partial::fatal(&crate::build::partial::CacheError { module: Some(name.clone()), ..e }));
-                    let (reg, _) = map_region(&name, &hash, crate::artifact::Section::ColdEntries, &path, &file, &directory);
+                    let file = crate::build::partial::open_with(&info.path, &info.hash, &info.directory, crate::artifact::Section::ColdEntries)
+                        .unwrap_or_else(|e| crate::build::partial::fatal(&crate::build::partial::CacheError { module: Some(info.name.clone()), ..e }));
+                    let (reg, _) = map_region(&info.name, &info.hash, crate::artifact::Section::ColdEntries, &info.path, &file, &info.directory);
                     let rels = cached_region_header(&cold_hash).map_or([0; 4], |c| c.parts_rel);
-                    cold_parts(reg, rels, cold_hash, imports, empty, is_module)
+                    cold_parts(reg, rels, cold_hash, info.imports, info.empty, info.is_module)
                 }),
             }
         });
@@ -7877,27 +7898,26 @@ fn artifact_image_with(
                 if let Some((reg, _)) = lookup_startup_pack(&ir_hash) {
                     lean_rt::images::ProvidedIr::Mapped(wrap_entries(reg, reg.root()))
                 } else {
-                    let is_module = d.is_module;
-                    let (name, path, hash, directory) = (module.to_string(), d.path.clone(), d.hash, d.directory.clone());
+                    let info = get_deferred(&mut shared_deferred);
                     let cached_meta = cached_region_header(&ir_hash);
                     lean_rt::images::ProvidedIr::Deferred(lean_rt::images::DeferredIr {
                         fingerprint: lean_rt::region::section_fingerprint(&ir_hash),
                         imports,
                         map: Box::new(move || {
-                            let file = open_artifact_file(&name, &hash, &path);
-                            let (offset, len, _) = directory.place(crate::artifact::Section::Ir)
-                                .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &e));
+                            let file = open_artifact_file(&info.name, &info.hash, &info.path);
+                            let (offset, len, _) = info.directory.place(crate::artifact::Section::Ir)
+                                .unwrap_or_else(|e| crate::build::partial::refused(&info.hash, Some(&info.name), &e));
                             let meta = cached_meta.or_else(|| cached_region_header(&ir_hash));
                             let cached_hdr = meta.map(|c| lean_rt::region::CachedHeader { base: c.base, root_rel: c.root_rel });
-                            let reg = lean_rt::region::map_section_cached(&path, &file, offset, len, &ir_hash, cached_hdr)
-                                .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &format!("mapping its Ir: {e}")));
+                            let reg = lean_rt::region::map_section_cached(&info.path, &file, offset, len, &ir_hash, cached_hdr)
+                                .unwrap_or_else(|e| crate::build::partial::refused(&info.hash, Some(&info.name), &format!("mapping its Ir: {e}")));
                             if reg.begin == reg.base
                                 && meta.is_none()
                                 && let Some(root_rel) = reg.encode_ref(reg.root())
                             {
                                 record_region_header(ir_hash, CachedSectionMeta { base: reg.base, root_rel, parts_rel: [0; 4] });
                             }
-                            wrap_module_data(reg, reg.root(), imports, empty, is_module)
+                            wrap_module_data(reg, reg.root(), info.imports, info.empty, info.is_module)
                         }),
                     })
                 }

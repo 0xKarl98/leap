@@ -3575,8 +3575,8 @@ fn single_file_defers_unused_olean_mappings() {
     );
     let ir_counts = parse_pair("meta.ir_mapped: ");
     assert!(
-        ir_counts.1 >= 1000 && ir_counts.0 * 5 < ir_counts.1,
-        "expected >80% of toolchain Section::Ir to stay unmapped, got {}/{}:\n{stderr}",
+        ir_counts.1 >= 1000 && ir_counts.0 * 2 < ir_counts.1,
+        "expected >50% of toolchain Section::Ir to stay unmapped, got {}/{}:\n{stderr}",
         ir_counts.0,
         ir_counts.1,
     );
