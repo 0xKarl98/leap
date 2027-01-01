@@ -4055,7 +4055,8 @@ mod tests {
         // The last `match` is tried again with the types' indices as discriminants and fails like the first time, whose error is
         // shown. The first attempt made helper declarations that the second doesn't have.
         let two_attempts = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/match_second_attempt.lean"));
-        let states: [(String, &[(usize, usize, &str)]); 7] = [
+        let nameless = |keyword: &str| format!("import Init\n{keyword}\n\nprivate def below : Nat := 1\n");
+        let states: [(String, &[(usize, usize, &str)]); 9] = [
             (two_attempts.into(), &[(22, 2, "Invalid pattern: Too many arguments to `rswitcher`; expected 0 explicit arguments")]),
             (in_proof("  match"), &[(3, 0, "unexpected end of input")]),
             (in_proof("  match n"), &[(2, 2, "Missing cases:\n_"), (3, 0, "unexpected end of input; expected 'with'")]),
@@ -4064,14 +4065,21 @@ mod tests {
             (in_proof("  match n with\n  | 0 => rfl\n  | k + 1 => rfl"), &[]),
             ("import Init\nsyntax \"foo \" term,+ : term\nmacro_rules | `(foo $\n".into(),
                 &[(2, 18, "unexpected token '$'; expected '`(tactic|', 'do' or no space before spliced term")]),
+            (nameless("opaque"), &[(1, 6, "unexpected token 'private'; expected identifier"), (3, 8, "unexpected token 'def'; expected ':'")]),
+            (nameless("axiom"), &[(1, 5, "unexpected token 'private'; expected identifier"), (3, 8, "unexpected token 'def'; expected ':'")]),
         ];
+        // With all of Lean imported, a documentation comment alone is the beginning of `register_linter_set`.
+        let of_lean: [(String, &[(usize, usize, &str)]); 1] = [("import Lean\n/-- a\n".into(), &[(2, 0, "unterminated comment")])];
         if std::env::var_os(CHILD).is_none() {
             let Some(run_child) = session_child("half_typed_syntax_is_elaborated", CHILD, MARKER) else { return };
-            assert_eq!(run_child("run"), states.len().to_string());
+            assert_eq!(run_child("Init"), states.len().to_string());
+            assert_eq!(run_child("Lean"), of_lean.len().to_string());
             return;
         }
+        let of = std::env::var(CHILD).unwrap();
+        let states = if of == "Init" { &states[..] } else { &of_lean[..] };
         let dir = std::env::temp_dir().join(format!("leap-half-typed-{}", std::process::id()));
-        let mut session = open_session(&dir, "import Init\n");
+        let mut session = open_session(&dir, &format!("import {of}\n"));
         for (i, (text, expected)) in states.iter().enumerate() {
             let mut diags = Diags::new();
             let outcome = session.elaborate(

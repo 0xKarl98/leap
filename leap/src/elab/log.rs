@@ -634,7 +634,8 @@ impl<C: Core> Elab<C> {
         reference: &Syntax,
     ) -> (Vec<Rc<Message>>, Vec<String>) {
         let mut out: Vec<Rc<Message>> = messages.iter().filter(|m| !m.reported).cloned().collect();
-        if !out.iter().any(|m| m.severity == Severity::Error) {
+        // A command whose syntax isn't complete has a parse error, which the frontend reports.
+        if !reference.has_missing() && !out.iter().any(|m| m.severity == Severity::Error) {
             for reason in &messages.suppressed_kernel_refusals {
                 out.push(Rc::new(self.plain_error_message(reference, reason.clone())));
             }
