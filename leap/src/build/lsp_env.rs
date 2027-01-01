@@ -2393,7 +2393,7 @@ impl LspSession {
                     let _ = self.cx.e.log_parse_error(pos, end, msg);
                 }
             }
-            let (parse_msgs, _) = self.cx.e.take_command_messages(false);
+            let (parse_msgs, _) = self.cx.e.take_command_messages(&crate::syntax::Syntax::missing(), false);
             let parse_error = stx.has_missing() && parse_msgs.iter().any(|m| m.severity == crate::elab::log::Severity::Error);
             cmd_msgs.extend(parse_msgs);
 
@@ -2412,7 +2412,7 @@ impl LspSession {
                     .e
                     .elab_eoi(&eoi)
                     .and_then(|()| self.cx.e.lean_meta_frontend_linters(&eoi));
-                let (eoi_msgs, _) = self.cx.e.take_command_messages(parse_error);
+                let (eoi_msgs, _) = self.cx.e.take_command_messages(&eoi, parse_error);
                 cmd_msgs.extend(eoi_msgs);
                 if is_cancelled() {
                     let last_idx = earliest_unlinted_snap!();
@@ -2573,7 +2573,7 @@ impl LspSession {
                         }
                     }
                     if !deferred {
-                        let (pre_lint_msgs, _) = self.cx.e.take_command_messages(parse_error);
+                        let (pre_lint_msgs, _) = self.cx.e.take_command_messages(&top_ref, parse_error);
                         cmd_msgs.extend(pre_lint_msgs);
                         flush_import_lints!(false);
                         drain_pending_kernel!();
@@ -2631,7 +2631,7 @@ impl LspSession {
                         if let Err(x) = reported {
                             let _ = self.cx.e.with_ref(&top_ref, |e| e.log_command_exception(x));
                         }
-                        let (post_lint_msgs, _) = self.cx.e.take_command_messages(parse_error);
+                        let (post_lint_msgs, _) = self.cx.e.take_command_messages(&top_ref, parse_error);
                         report_msgs.extend(post_lint_msgs);
                     }
                 }
@@ -2669,7 +2669,7 @@ impl LspSession {
 
             if broken_off || stopped() {
                 drop(captured_lint);
-                let _ = self.cx.e.take_command_messages(parse_error);
+                let _ = self.cx.e.take_command_messages(&top_ref, parse_error);
                 let last_idx = earliest_unlinted_snap!();
                 return self.cancelled(last_idx, new_text, None);
             }
@@ -3356,7 +3356,7 @@ fn header_info(
     if let Err(x) = e.lean_meta_header_checks(stx) {
         diagnostics.push(fatal_header_diagnostic(file_map, 0, message(e, x)));
     }
-    let (messages, _) = e.take_command_messages(false);
+    let (messages, _) = e.take_command_messages(&crate::syntax::Syntax::missing(), false);
     diagnostics.extend(messages_to_diagnostics(&messages, file_map, silent_diagnostic_support));
     let trees = build_header_info_trees(e, stx);
     let lean_msgs = extract_lean_messages(&messages);
@@ -4098,13 +4098,13 @@ mod tests {
         }
         // A complete command's refusal by the kernel is shown although the command dropped it, also after text that isn't a
         // command.
-        let dropped = r#"import Lean
+        let dropped = r##"import Lean
 open Lean Elab Command
 elab "#add_bad" : command => liftCoreM <| addDecl <| .thmDecl {
   name := `refused, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro }
 elab "#wrap_bad" : command => do
   withReader (fun ctx => { ctx with suppressElabErrors := true }) do elabCommand (← `(#add_bad))
-"#;
+"##;
         for (i, before) in ["", "set_option Elab.async false\n", ") \n", "set_option Elab.async false\n) \n"].iter().enumerate() {
             if of == "Init" { break; }
             let text = format!("{dropped}{before}#wrap_bad\n");

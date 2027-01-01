@@ -644,11 +644,11 @@ impl<C: Core> Elab<C> {
     }
 
     /// Drain the command's rendered structured messages for LSP diagnostic streaming.
-    /// With a `parse_error` shown for the command, whose syntax isn't complete, a dropped refusal isn't shown, too.
-    pub(crate) fn take_command_messages(&mut self, parse_error: bool) -> (Vec<Rc<Message>>, Vec<String>) {
+    /// A refusal by the kernel that the command dropped is shown at `reference`, the command, but not on top of a
+    /// `parse_error` shown for it because its syntax isn't complete.
+    pub(crate) fn take_command_messages(&mut self, reference: &Syntax, parse_error: bool) -> (Vec<Rc<Message>>, Vec<String>) {
         let (messages, extra_errors, ()) = self.finish_command_log(|_| ());
-        let reference = self.get_ref().clone();
-        self.command_messages_from(messages, extra_errors, &reference, parse_error)
+        self.command_messages_from(messages, extra_errors, reference, parse_error)
     }
 
     /// The rendered messages that a command has when its elaboration ends, before its kernel checks and linters: its own,
