@@ -2258,12 +2258,17 @@ fn prefault_artifact_headers(roots: &[String]) {
                     }
                 }
                 let in_pack = |h: &[u8; 32]| pack_entries.is_some_and(|e| e.contains_key(h));
-                let entries = d.directory.place(crate::artifact::Section::Entries).ok().and_then(|(o, l, h)| {
-                    let hit = in_pack(&h) || cached_region_header(&h).is_some_and(|c| c.parts_rel[0] != 0 && c.parts_rel[1] != 0 && c.parts_rel[2] != 0);
-                    (!hit).then_some((o as u64, l))
-                });
+                let has_ir_section = d.directory.has_section(crate::artifact::Section::Ir);
+                // `Section::Entries` is deferred whenever `Section::Ir` is separate; only prefault it for legacy
+                // artifacts whose IR lives inside `Section::Entries`.
+                let entries = (!has_ir_section)
+                    .then(|| d.directory.place(crate::artifact::Section::Entries).ok().and_then(|(o, l, h)| {
+                        let hit = in_pack(&h) || cached_region_header(&h).is_some_and(|c| c.parts_rel[0] != 0 && c.parts_rel[1] != 0 && c.parts_rel[2] != 0);
+                        (!hit).then_some((o as u64, l))
+                    }))
+                    .flatten();
                 let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(name)) || !toolchain_module(name);
-                let ir = (want_ir && d.directory.has_section(crate::artifact::Section::Ir))
+                let ir = (want_ir && has_ir_section)
                     .then(|| d.directory.place(crate::artifact::Section::Ir).ok().and_then(|(o, l, h)| {
                         (!in_pack(&h) && cached_region_header(&h).is_none()).then_some((o as u64, l))
                     }))
@@ -3322,7 +3327,8 @@ impl<C: Core> Meta<C> {
         let t0 = std::time::Instant::now();
         let (images, mod_names) = load_images_with_names(&path, names);
         if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
-            eprintln!("  meta.load_images: {} ms ({} modules)", t0.elapsed().as_millis(), images.modules().len());
+            let mapped_olean = images.modules().iter().filter(|m| m.mapped_olean().is_some()).count();
+            eprintln!("  meta.load_images: {} ms ({} modules, {} olean mapped)", t0.elapsed().as_millis(), images.modules().len(), mapped_olean);
         }
         Some(Self::from_images_with_names(&path, images, mod_names))
     }
@@ -7754,10 +7760,10 @@ fn artifact_image_with(
             (None, None) => return None,
         };
         let has_artifact_ir = complete || built.is_some() || (!toolchain_module(module) && dep.is_some());
+        let has_ir_section = d.directory.has_section(crate::artifact::Section::Ir);
         let mut file_slot: Option<std::fs::File> = None;
-        fn open_file<'a>(slot: &'a mut Option<std::fs::File>, module: &str, d: &DependencyImage) -> &'a std::fs::File {
-            let path = &d.path;
-            slot.get_or_insert_with(|| std::fs::File::open(path).unwrap_or_else(|e| {
+        fn open_artifact_file(module: &str, hash: &crate::artifact::Hash, path: &std::path::Path) -> std::fs::File {
+            std::fs::File::open(path).unwrap_or_else(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound
                     && let Some(root) = std::env::var_os("LEAP_TOOLCHAIN")
                     && path.starts_with(&root)
@@ -7766,24 +7772,54 @@ fn artifact_image_with(
                     std::process::exit(1);
                 }
                 let e = leap_sys::mmap::unless_limit(e);
-                crate::build::partial::refused(&d.hash, Some(module), &format!("{}: {e}", path.display()))
-            }))
+                crate::build::partial::refused(hash, Some(module), &format!("{}: {e}", path.display()))
+            })
         }
-        let (_, _, entries_hash) = d.directory.place(crate::artifact::Section::Entries).unwrap_or_else(|e| panic!("{module}: {e}"));
-        let (region, mut parts_rel, entries_packed) = if let Some((reg, prels)) = lookup_startup_pack(&entries_hash) {
-            (reg, prels, true)
-        } else {
-            let (reg, _) = map_region(module, &d.hash, crate::artifact::Section::Entries, &d.path, open_file(&mut file_slot, module, d), &d.directory);
-            let cached_entries = cached_region_header(&entries_hash);
-            (reg, cached_entries.map_or([0; 4], |c| c.parts_rel), false)
-        };
         let imports = Persistent::array(d.header.direct.iter().map(|i| {
             import_obj_cached(names, by_addr, import_cache, &i.module, i.all, i.public, i.meta)
         }));
         let empty = Persistent::empty_array();
         let wrap_entries = |reg: lean_rt::region::Region, entries: Ref<'static>| wrap_module_data(reg, entries, imports, empty, d.is_module);
         let part = |reg: lean_rt::region::Region, rels: &mut [usize; 4], k: usize| module_data_part(reg, rels, k, imports, empty, d.is_module);
-        let olean = [part(region, &mut parts_rel, 0), part(region, &mut parts_rel, 1), part(region, &mut parts_rel, 2)];
+        let (_, _, entries_hash) = d.directory.place(crate::artifact::Section::Entries).unwrap_or_else(|e| panic!("{module}: {e}"));
+        let mut eager_entries: Option<(lean_rt::region::Region, [usize; 4], bool)> = None;
+        let olean = if let Some((reg, mut prels)) = lookup_startup_pack(&entries_hash) {
+            let parts = [part(reg, &mut prels, 0), part(reg, &mut prels, 1), part(reg, &mut prels, 2)];
+            eager_entries = Some((reg, prels, true));
+            lean_rt::images::ProvidedOlean::Mapped(parts)
+        } else if has_artifact_ir && !has_ir_section {
+            let file = file_slot.get_or_insert_with(|| open_artifact_file(module, &d.hash, &d.path));
+            let (reg, _) = map_region(module, &d.hash, crate::artifact::Section::Entries, &d.path, file, &d.directory);
+            let mut prels = cached_region_header(&entries_hash).map_or([0; 4], |c| c.parts_rel);
+            let parts = [part(reg, &mut prels, 0), part(reg, &mut prels, 1), part(reg, &mut prels, 2)];
+            eager_entries = Some((reg, prels, false));
+            lean_rt::images::ProvidedOlean::Mapped(parts)
+        } else {
+            let is_module = d.is_module;
+            let (name, path, hash, directory) = (module.to_string(), d.path.clone(), d.hash, d.directory.clone());
+            let cached_meta = cached_region_header(&entries_hash);
+            lean_rt::images::ProvidedOlean::Deferred(lean_rt::images::DeferredOlean {
+                fingerprint: lean_rt::region::section_fingerprint(&entries_hash),
+                map: Box::new(move || {
+                    let file = open_artifact_file(&name, &hash, &path);
+                    let (offset, len, _) = directory.place(crate::artifact::Section::Entries)
+                        .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &e));
+                    let meta = cached_meta.or_else(|| cached_region_header(&entries_hash));
+                    let cached_hdr = meta.map(|c| lean_rt::region::CachedHeader { base: c.base, root_rel: c.root_rel });
+                    let reg = lean_rt::region::map_section_cached(&path, &file, offset, len, &entries_hash, cached_hdr)
+                        .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &format!("mapping its Entries: {e}")));
+                    let mut rels = meta.map_or([0; 4], |c| c.parts_rel);
+                    let parts = [0, 1, 2].map(|k| module_data_part(reg, &mut rels, k, imports, empty, is_module));
+                    if reg.begin == reg.base
+                        && let Some(root_rel) = reg.encode_ref(reg.root())
+                        && meta.is_none_or(|m| m.parts_rel != rels || m.root_rel != root_rel || m.base != reg.base)
+                    {
+                        record_region_header(entries_hash, CachedSectionMeta { base: reg.base, root_rel, parts_rel: rels });
+                    }
+                    parts
+                }),
+            })
+        };
         let cold_olean = d.directory.has_section(crate::artifact::Section::ColdEntries).then(|| {
             let (_, _, cold_hash) = d.directory.place(crate::artifact::Section::ColdEntries).unwrap_or_else(|e| panic!("{module}: {e}"));
             let is_module = d.is_module;
@@ -7806,12 +7842,13 @@ fn artifact_image_with(
             }
         });
         let ir = has_artifact_ir.then(|| {
-            if d.directory.has_section(crate::artifact::Section::Ir) {
+            if has_ir_section {
                 let (_, _, ir_hash) = d.directory.place(crate::artifact::Section::Ir).unwrap_or_else(|e| panic!("{module}: {e}"));
                 let (ir_region, ir_packed) = if let Some((reg, _)) = lookup_startup_pack(&ir_hash) {
                     (reg, true)
                 } else {
-                    let (reg, _) = map_region(module, &d.hash, crate::artifact::Section::Ir, &d.path, open_file(&mut file_slot, module, d), &d.directory);
+                    let file = file_slot.get_or_insert_with(|| open_artifact_file(module, &d.hash, &d.path));
+                    let (reg, _) = map_region(module, &d.hash, crate::artifact::Section::Ir, &d.path, file, &d.directory);
                     (reg, false)
                 };
                 if !ir_packed && ir_region.begin == ir_region.base
@@ -7822,15 +7859,17 @@ fn artifact_image_with(
                 }
                 wrap_entries(ir_region, ir_region.root())
             } else {
-                part(region, &mut parts_rel, 3)
+                let (region, parts_rel, _) = eager_entries.as_mut().expect("legacy artifact without Section::Ir maps Entries eagerly");
+                part(*region, parts_rel, 3)
             }
         });
-        if !entries_packed && region.begin == region.base
+        if let Some((region, parts_rel, entries_packed)) = eager_entries
+            && !entries_packed && region.begin == region.base
             && let Some(root_rel) = region.encode_ref(region.root())
         {
             record_region_header(entries_hash, CachedSectionMeta { base: region.base, root_rel, parts_rel });
         }
-        Some(lean_rt::images::Provided { ir, olean, cold_olean, path: d.path.clone() })
+        Some(lean_rt::images::Provided { ir, olean, cold_olean, is_module: d.is_module, path: d.path.clone() })
     })
 }
 
@@ -8118,8 +8157,11 @@ pub fn cache_inputs<C: Core>() -> Vec<[u8; 32]> {
     let mut inputs = Vec::new();
     for i in 0..m.rt.host.im.modules().len() {
         inputs.push(m.rt.host.im.modules()[i].ir.fingerprint);
-        let parts = m.rt.host.im.olean(i).expect("dependency parser image inputs");
-        inputs.extend(parts.map(|p| p.fingerprint));
+        let fps = match m.rt.host.im.modules()[i].olean_part_fingerprints() {
+            Some(fps) => fps,
+            None => m.rt.host.im.olean(i).expect("dependency parser image inputs").map(|p| p.fingerprint),
+        };
+        inputs.extend(fps);
     }
     inputs
 }
