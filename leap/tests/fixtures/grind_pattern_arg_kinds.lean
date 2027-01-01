@@ -75,11 +75,11 @@ run_meta do
 -- A sixteenth of the constants of `Init`, `Std` and `Lean`, each with all its arguments.
 run_meta do
   let env ← getEnv
-  let mut count := 0
+  let sample := env.constants.fold (init := #[]) fun (ns : Array (Name × ConstantInfo)) n info => if hash n % 16 == 0 then ns.push (n, info) else ns
+  let mut count : Nat := 0
   let mut sum : UInt64 := 0
-  for (n, info) in env.constants.map₁.toList do
-    if hash n % 16 == 0 then
-      let ks ← getPatternArgKinds (.const n (info.levelParams.map .param)) info.type.getForallBinderNames.length
-      count := count + ks.size
-      sum := sum + mixHash (hash n) (hash (toString (repr ks)))
+  for (n, info) in sample do
+    let ks ← getPatternArgKinds (.const n (info.levelParams.map .param)) info.type.getForallBinderNames.length
+    count := count + ks.size
+    sum := sum + mixHash (hash n) (hash (toString (repr ks)))
   logInfo m!"{count} {sum}"
