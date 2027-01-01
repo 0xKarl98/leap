@@ -719,15 +719,6 @@ def withLeanSources (ws : Workspace) : Workspace :=
       return exe.file
   ws.addFacetConfig elabArts.toFacetConfig |>.addFacetConfig irArts.toFacetConfig |>.addFacetConfig exe.toFacetConfig
 
-/-- The shared libraries of `lib`'s own `dynlibs`: those that aren't made of Lean code of the workspace. -/
-def foreignDynlibs (ws : Workspace) (lib : LeanLib) : TargetArray Lake.Dynlib :=
-  lib.dynlibs.filter fun target => (leanDynlib? ws lib.pkg target.key).isNone
-
-/-- The shared libraries that the native code of `lib`'s modules needs in the process: with precompiled modules, those that
-Lean loads before them (`dynlibs`), whose symbols come first, and those that the code links (`moreLinkLibs`). -/
-def loadedLibs (ws : Workspace) (lib : LeanLib) : TargetArray Lake.Dynlib :=
-  if lib.precompileModules then foreignDynlibs ws lib ++ lib.moreLinkLibs else lib.moreLinkLibs
-
 /-- What library `lib` takes that Lake hashes into the trace of each of its modules, built (`Module.recFetchPreSetup`): the
 hashes of the traces of its `extraDep` facet and its `dynlibs`. leap builds no shared libraries of the workspace's Lean code:
 it runs a plugin's modules itself (`pluginsJ`), and has no use for one among the `dynlibs`. -/
@@ -735,7 +726,8 @@ def fetchModuleInputs (lib : LeanLib) : FetchM (Job String) := do
   let hash {α : Type} (job : Job α) : FetchM (Job String) :=
     job.mapM (sync := true) fun _ => return (← getTrace).hash.toString
   let ws ← getWorkspace
-  let hashes := #[← hash (← lib.extraDep.fetch), ← hash (← (foreignDynlibs ws lib).fetchIn lib.pkg "module dynlibs")]
+  let dynlibs : TargetArray Lake.Dynlib := lib.dynlibs.filter fun target => (leanDynlib? ws lib.pkg target.key).isNone
+  let hashes := #[← hash (← lib.extraDep.fetch), ← hash (← dynlibs.fetchIn lib.pkg "module dynlibs")]
   return (Job.collectArray hashes "module inputs").map (sync := true) (" ".intercalate ·.toList)
 
 /-- The library named `lib` of package `p`, and whether leap loads its native code for its modules: not that of an executable,
@@ -1119,7 +1111,7 @@ unsafe def buildNativesLines (ws : Workspace) (lines : Array String) (out : Syst
       let dep ← fetchModuleInputs lib
       let objs ← if links then lib.moreLinkObjs.mapM (·.fetchIn lib.pkg) else pure #[]
       let externs ← if links then lib.pkg.externLibs.mapM (·.static.fetch) else pure #[]
-      let dynlibs ← if links then (loadedLibs ws lib).mapM (·.fetchIn lib.pkg) else pure #[]
+      let dynlibs ← if links then lib.moreLinkLibs.mapM (·.fetchIn lib.pkg) else pure #[]
       let objs := Job.collectArray (objs ++ externs) "natives:objects"
       let dynlibs := Job.collectArray dynlibs "natives:libraries"
       let job ← dep.bindM (sync := true) fun trace => objs.bindM (sync := true) fun (os : Array System.FilePath) =>
@@ -1194,7 +1186,7 @@ unsafe def nativesCheckLines (ws : Workspace) (nativesSysroot : System.FilePath)
       let dep ← fetchModuleInputs lib
       let objs ← if links then lib.moreLinkObjs.mapM (·.fetchIn lib.pkg) else pure #[]
       let externs ← if links then lib.pkg.externLibs.mapM (·.static.fetch) else pure #[]
-      let dynlibs ← if links then (loadedLibs ws lib).mapM (·.fetchIn lib.pkg) else pure #[]
+      let dynlibs ← if links then lib.moreLinkLibs.mapM (·.fetchIn lib.pkg) else pure #[]
       let objs := Job.collectArray (objs ++ externs) "natives-check:objects"
       let dynlibs := Job.collectArray dynlibs "natives-check:libraries"
       dep.bindM (sync := true) fun trace => objs.bindM (sync := true) fun (os : Array System.FilePath) =>

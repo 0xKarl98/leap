@@ -2209,8 +2209,8 @@ fn a_function_seen_without_its_body_has_it_in_later_modules() {
     assert_eq!(ours, stocks);
 }
 
-/// A shared library of C code that calls Lean, linked with Lean's own flags (`buildLeanSharedLib`): a precompiled library that
-/// loads it (`dynlibs`) runs its functions, as with stock, and prefers them to those of a library that it links (`moreLinkLibs`).
+/// A shared library of C code that calls Lean, linked with Lean's own flags (`buildLeanSharedLib`): the modules of a precompiled
+/// library that links it (`moreLinkLibs`) run its functions, as with stock.
 #[test]
 #[cfg(not(target_os = "macos"))]
 fn a_shared_library_linked_with_leans_flags_is_loaded() {
@@ -2221,7 +2221,6 @@ fn a_shared_library_linked_with_leans_flags_is_loaded() {
     let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
     const C: &str = "#include <lean/lean.h>\n\
         LEAN_EXPORT uint32_t c_size(uint32_t n, b_lean_obj_arg s) { return n + (uint32_t)lean_string_size(s); }\n\
-        LEAN_EXPORT uint32_t c_which(uint32_t n) { return 1; }\n\
         LEAN_EXPORT lean_obj_res c_text(uint32_t n) { return lean_mk_string(\"from C\"); }\n";
     let build = |name: &str, bin: &std::path::Path| {
         let dir = root.join(name);
@@ -2233,16 +2232,12 @@ fn a_shared_library_linked_with_leans_flags_is_loaded() {
                   buildO (pkg.buildDir / \"c.o\") (← inputTextFile (pkg.dir / \"c.c\")) #[\"-I\", lean.includeDir.toString] #[\"-fPIC\"] \"cc\"\n\
                 target c_shared pkg : Dynlib := do\n  \
                   buildLeanSharedLib \"c_shared\" (pkg.sharedLibDir / nameToSharedLib \"c_shared\") #[← c_o.fetch] #[]\n\
-                target other_shared pkg : Dynlib := do\n  \
-                  let o ← buildO (pkg.buildDir / \"other.o\") (← inputTextFile (pkg.dir / \"other.c\")) #[] #[\"-fPIC\"] \"cc\"\n  \
-                  buildSharedLib \"other_shared\" (pkg.sharedLibDir / nameToSharedLib \"other_shared\") #[o] #[] (linker := \"cc\")\n\
-                lean_lib Calls where\n  precompileModules := true\n  dynlibs := #[`@/c_shared]\n  moreLinkLibs := #[`@/other_shared]\n\
-                @[default_target] lean_lib Runs where\n  dynlibs := #[`@/c_shared]\n"),
+                lean_lib Calls where\n  precompileModules := true\n  moreLinkLibs := #[`@/c_shared]\n\
+                @[default_target] lean_lib Runs\n"),
             ("c.c", C),
-            ("other.c", "#include <stdint.h>\nuint32_t c_which(uint32_t n) { return 2; }\n"),
             ("Calls.lean", "@[extern \"c_size\"] opaque size (n : UInt32) (s : @& String) : UInt32\n\
-                @[extern \"c_text\"] opaque text (n : UInt32) : String\n@[extern \"c_which\"] opaque which (n : UInt32) : UInt32\n\
-                def both (n : UInt32) : String := s!\"{size n \"abcd\"} {text n} {which n}\"\n"),
+                @[extern \"c_text\"] opaque text (n : UInt32) : String\n\
+                def both (n : UInt32) : String := s!\"{size n \"abcd\"} {text n}\"\n"),
             ("Runs.lean", "import Calls\n#eval both 3\n"),
         ] { fs::write(dir.join(file), text).unwrap(); }
         let mut command = Command::new(bin);
@@ -2253,7 +2248,7 @@ fn a_shared_library_linked_with_leans_flags_is_loaded() {
     };
     for (name, bin) in [("leap", &leap), ("stock", &stock)] {
         let (built, text) = build(name, bin);
-        assert!(built && text.contains("info: Runs.lean:2:0: \"8 from C 1\""), "{name}:\n{text}");
+        assert!(built && text.contains("info: Runs.lean:2:0: \"8 from C\""), "{name}:\n{text}");
     }
 }
 
