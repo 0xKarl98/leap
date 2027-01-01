@@ -1821,8 +1821,7 @@ impl<C: Core> Elab<C> {
         self.level_names = self.command.scope.univs.clone();
 
         let mods = stx.arg(0);
-        // `elabModifiers` runs before the declaration's quotation context: what its macros take doesn't count there.
-        let mut attrs = self.with_scopes_restored(|me| me.elab_decl_attrs(&mods.arg(1).arg(0)))?;
+        let mut attrs = self.in_enclosing_quot_context(|me| me.elab_decl_attrs(&mods.arg(1).arg(0)))?;
         if !self.in_example {
             self.mark_defeq_syntax(&val, &mut attrs);
         }
