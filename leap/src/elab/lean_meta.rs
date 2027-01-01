@@ -470,8 +470,9 @@ pub struct MetaHost<C: Core> {
     outer_scopes: Vec<scopes::OuterList>,
     /// The scopes of the running top-level command (`scopes::Opened`).
     opened: scopes::Opened,
-    /// The last top-level command syntax converted to Lean, reused between a builtin command and its frontend linters.
-    last_cmd_stx: Option<(crate::syntax::Syntax, Obj<lean_rt::views::Syntax>)>,
+    /// The last top-level command syntax converted to Lean, with its source text, reused between a builtin command and its
+    /// frontend linters.
+    last_cmd_stx: Option<(Obj<lean_rt::view::Str>, crate::syntax::Syntax, Obj<lean_rt::views::Syntax>)>,
     /// The syntax converted to Lean in the running command, or in the running task or proof body of it.
     converted: syntax::Converted,
     scope_frame: Option<scopes::CommandFrame>,
