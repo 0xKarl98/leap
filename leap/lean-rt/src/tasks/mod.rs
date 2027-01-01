@@ -1062,59 +1062,61 @@ crate::prim! {
         task_value(rt, t)
     }
 }
-crate::prim! {
-    /// `IO.waitAny (tasks : @& List (Task α)) (h)`: the value of the first task of `tasks` to finish.
-    pub(crate) fn io_wait_any(rt, _t: Erased, tasks: Ref, _h: Erased, _w: Erased) -> Obj {
-        loop {
-            let mut l = tasks;
-            while !l.is_scalar() {
-                if let Some(v) = value(rt, l.field(0))? {
-                    return Ok(v);
-                }
-                l = l.field(1);
+/// Wait for the first task in `tasks` (`List (Task α)`) to complete, returning `(task_addr, value)`.
+fn io_wait_any_task<H: Host>(rt: &mut Rt<H>, tasks: Ref<'_>) -> R<(usize, Obj)> {
+    loop {
+        let mut l = tasks;
+        while !l.is_scalar() {
+            let t = l.field(0);
+            if let Some(v) = value(rt, t)? {
+                return Ok((t.addr(), v));
             }
-            if run_ready(rt)? {
-                continue;
-            }
-            let me = running(rt);
-            let mut l = tasks;
-            while !l.is_scalar() {
-                let t = l.field(0);
-                rt.tasks.waiters.entry(t.addr()).or_insert_with(|| (t.to_owned(), Vec::new())).1.push(me);
-                if t.task_owner() != rt.tasks.id { t.task_observe(); }
-                l = l.field(1);
-            }
-            let mut complete = false;
-            l = tasks;
-            while !l.is_scalar() {
-                complete |= !matches!(value(rt, l.field(0)), Ok(None));
-                l = l.field(1);
-            }
-            if complete {
-                l = tasks;
-                while !l.is_scalar() {
-                    unwatch(rt, l.field(0), me);
-                    l = l.field(1);
-                }
-                continue;
-            }
-            let result = block(rt);
+            l = l.field(1);
+        }
+        if run_ready(rt)? {
+            continue;
+        }
+        let me = running(rt);
+        let mut l = tasks;
+        while !l.is_scalar() {
+            let t = l.field(0);
+            rt.tasks.waiters.entry(t.addr()).or_insert_with(|| (t.to_owned(), Vec::new())).1.push(me);
+            if t.task_owner() != rt.tasks.id { t.task_observe(); }
+            l = l.field(1);
+        }
+        let mut complete = false;
+        l = tasks;
+        while !l.is_scalar() {
+            complete |= !matches!(value(rt, l.field(0)), Ok(None));
+            l = l.field(1);
+        }
+        if complete {
             l = tasks;
             while !l.is_scalar() {
                 unwatch(rt, l.field(0), me);
                 l = l.field(1);
             }
-            result?;
+            continue;
         }
+        let result = block(rt);
+        l = tasks;
+        while !l.is_scalar() {
+            unwatch(rt, l.field(0), me);
+            l = l.field(1);
+        }
+        result?;
+    }
+}
+crate::prim! {
+    /// `IO.waitAny (tasks : @& List (Task α)) (h)`: the value of the first task of `tasks` to finish.
+    pub(crate) fn io_wait_any(rt, _t: Erased, tasks: Ref, _h: Erased, _w: Erased) -> Obj {
+        io_wait_any_task(rt, tasks).map(|(_, v)| v)
     }
 }
 crate::prim! {
     /// `IO.getTaskState (t : @&)`: waiting (0), running (1) or finished (2).
     pub(crate) fn io_task_state(rt, _t: Erased, t: Ref, _w: Erased) -> u8 {
-        if value(rt, t)?.is_some() {
-            return Ok(2);
-        }
-        Ok(if t.task_action_scalar().is_none() { 0 } else { 1 })
+        capi_io_task_state(rt, t)
     }
 }
 /// Mark task `t` cancelled.
@@ -1124,18 +1126,14 @@ fn cancel<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) {
 crate::prim! {
     /// `IO.cancel (t : @&)`: the task, and the tasks that come to depend on it, see `IO.checkCanceled` true.
     pub(crate) fn io_cancel(rt, _t: Erased, t: Ref, _w: Erased) -> Obj {
-        if value(rt, t)?.is_none() {
-            cancel(rt, t);
-        }
+        capi_io_cancel(rt, t)?;
         Ok(Obj::scalar(0))
     }
 }
 crate::prim! {
     /// `IO.checkCanceled`: whether the running task was cancelled.
     pub(crate) fn io_check_canceled(rt, _w: Erased) -> bool {
-        let cur = current(rt);
-        let t = rt.tasks.sched.fibers[cur].as_ref().unwrap().task.as_ref();
-        Ok(t.is_some_and(|task| rt.tasks.canceled.contains_key(&(task.borrow().addr()))))
+        capi_io_check_canceled(rt)
     }
 }
 
@@ -1287,9 +1285,62 @@ pub fn sleep<H: Host>(rt: &mut Rt<H>, ms: u64) -> R<()> {
 crate::prim! {
     /// `dbgSleep (ms) (f)`: `IO.sleep`'s implementation; the task sleeps, the others run.
     pub(crate) fn dbg_sleep(rt, _t: Erased, ms: u32, f: Obj) -> Obj {
-        sleep(rt, ms as u64)?;
-        rt.apply_obj(f, [Obj::scalar(0)])
+        capi_dbg_sleep(rt, ms, f)
     }
+}
+
+/// C ABI task helpers (`lean_task_*`, `lean_io_*_core`, `lean_dbg_sleep`), shared with the primitives above.
+pub(crate) fn capi_task_pure<H: Host>(rt: &mut Rt<H>, v: Obj) -> R<Obj> {
+    Ok(pure_task(rt, v))
+}
+pub(crate) fn capi_task_spawn<H: Host>(rt: &mut Rt<H>, c: Obj, prio: u32) -> R<Obj> {
+    submit(rt, START, Obj::scalar(0), c, (prio.min(DEDICATED as u32)) as usize)
+}
+pub(crate) fn capi_task_map<H: Host>(rt: &mut Rt<H>, f: Obj, t: Obj, prio: u32, sync: bool) -> R<Obj> {
+    map_or_bind(rt, 0, t, f, Obj::scalar(prio.min(DEDICATED as u32) as usize), u8::from(sync))
+}
+pub(crate) fn capi_task_bind<H: Host>(rt: &mut Rt<H>, x: Obj, f: Obj, prio: u32, sync: bool) -> R<Obj> {
+    map_or_bind(rt, BIND, x, f, Obj::scalar(prio.min(DEDICATED as u32) as usize), u8::from(sync))
+}
+pub(crate) fn capi_task_get<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<usize> {
+    crate::obj::mark_impure();
+    let owned = task_value(rt, t.to_owned())?;
+    let addr = match try_result(t)? {
+        Some(r) => r.addr(),
+        None => {
+            // When the task cell did not cache the value, marking persistent intentionally leaks one value per such
+            // call so the borrowed pointer stays valid for the C caller.
+            owned.mark_persistent();
+            owned.clone().into_raw() as usize
+        }
+    };
+    drop(owned);
+    Ok(addr)
+}
+pub(crate) fn capi_io_cancel<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<()> {
+    if value(rt, t)?.is_none() {
+        cancel(rt, t);
+    }
+    Ok(())
+}
+pub(crate) fn capi_io_check_canceled<H: Host>(rt: &mut Rt<H>) -> R<bool> {
+    let cur = current(rt);
+    let t = rt.tasks.sched.fibers[cur].as_ref().unwrap().task.as_ref();
+    Ok(t.is_some_and(|task| rt.tasks.canceled.contains_key(&(task.borrow().addr()))))
+}
+pub(crate) fn capi_io_task_state<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<u8> {
+    if value(rt, t)?.is_some() {
+        return Ok(2);
+    }
+    Ok(if t.task_action_scalar().is_none() { 0 } else { 1 })
+}
+/// `lean_io_wait_any_core (task_list : @& List (Task α))`: returns the borrowed address of the first finished task.
+pub(crate) fn capi_io_wait_any<H: Host>(rt: &mut Rt<H>, tasks: Ref<'_>) -> R<usize> {
+    io_wait_any_task(rt, tasks).map(|(addr, _)| addr)
+}
+pub(crate) fn capi_dbg_sleep<H: Host>(rt: &mut Rt<H>, ms: u32, f: Obj) -> R<Obj> {
+    sleep(rt, ms as u64)?;
+    rt.apply_obj(f, [Obj::scalar(0)])
 }
 
 pub(crate) use sync::{condvar_new, condvar_notify_all, condvar_notify_one, condvar_wait, mutex_lock, mutex_new, mutex_try_lock, mutex_unlock, recmutex_lock, recmutex_try_lock, recmutex_unlock, shared_read, shared_try_read, shared_try_write, shared_unlock_read, shared_unlock_write, shared_write};
@@ -1441,16 +1492,20 @@ mod tests {
         let mut rt = Rt::new(NoHost);
         let command = pending_task(&mut rt, Obj::scalar(0));
         let handle = command.clone();
+        let promise = new_promise(&mut rt);
+        let begun = promise.borrow().task().to_owned();
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
-            sleep(rt, 5)?;
+            // No event is dispatched before the caller waits.
+            sleep(rt, 0)?;
             let caller = rt.tasks.sched.fibers[0].as_mut().unwrap();
             caller.ready_since = std::time::Instant::now().checked_sub(COMMAND_TURN);
             let number = rt.tasks.begin_command();
-            sleep(rt, 40)?;
+            resolve(rt, promise.borrow(), Obj::scalar(7))?;
+            sleep(rt, 20)?;
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), Obj::scalar(0))
         });
-        sleep(&mut rt, 20).unwrap();
+        task_value(&mut rt, begun).unwrap();
         assert!(rt.tasks.sched.commands.is_empty(), "the caller did not give the new command its turn");
         task_value(&mut rt, command).unwrap();
     }
@@ -1463,9 +1518,13 @@ mod tests {
         let handle = command.clone();
         let reply = new_promise(&mut rt);
         let response = reply.borrow().task().to_owned();
+        let promise = new_promise(&mut rt);
+        let begun = promise.borrow().task().to_owned();
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
+            // No event is dispatched before the caller waits.
             sleep(rt, 0)?;
             let number = rt.tasks.begin_command();
+            resolve(rt, promise.borrow(), Obj::scalar(7))?;
             let gate = new_promise(rt);
             let start = gate.borrow().task().to_owned();
             let done = handle.clone();
@@ -1477,19 +1536,23 @@ mod tests {
             });
             resolve(rt, gate.borrow(), Obj::scalar(7))?;
             sleep(rt, 20)?;
-            rt.tasks.end_command(number);
+            assert!(value(rt, response.borrow())?.is_none(), "the caller went on before the command waited");
             task_value(rt, response)?;
+            rt.tasks.end_command(number);
             complete(rt, handle.borrow(), Obj::scalar(0))
         });
-        sleep(&mut rt, 5).unwrap();
+        let start = std::time::Instant::now();
+        task_value(&mut rt, begun).unwrap();
         resolve(&mut rt, reply.borrow(), Obj::scalar(3)).unwrap();
         task_value(&mut rt, command).unwrap();
+        assert!(start.elapsed() < COMMAND_TURN / 2);
     }
 
     /// A command that waits for what a suspended fiber does next doesn't keep it from going on.
     #[test]
     fn a_command_can_wait_for_a_suspended_fiber() {
         let mut rt = Rt::new(NoHost);
+        let start = std::time::Instant::now();
         let (promise, command) = (new_promise(&mut rt), pending_task(&mut rt, Obj::scalar(0)));
         let (handle, awaited) = (command.clone(), promise.borrow().task().to_owned());
         spawn(&mut rt, command.clone(), HostState::default(), move |rt| {
@@ -1498,7 +1561,6 @@ mod tests {
             rt.tasks.end_command(number);
             complete(rt, handle.borrow(), value)
         });
-        let start = std::time::Instant::now();
         sleep(&mut rt, 5).unwrap();
         resolve(&mut rt, promise.borrow(), Obj::scalar(7)).unwrap();
         let value = task_value(&mut rt, command).unwrap();
@@ -1838,4 +1900,11 @@ mod tests {
         assert_eq!(rt.trap_frames(), "prim_wait < waiter_outer");
         assert!(rt.trapped_frames.is_empty());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn failed_task_for_test<H: Host>(rt: &mut Rt<H>, msg: &str) -> Obj {
+    let t = pending_task(rt, Obj::scalar(0));
+    fail_task(rt, t.borrow(), Trap(msg.to_owned()));
+    t
 }
