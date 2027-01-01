@@ -11810,6 +11810,57 @@ fn process_commands_in_import_root_matches_stock() {
     check_project(&[("AeneasMeta", include_str!("../fixtures/process_commands_import_root.lean"))]);
 }
 
+/// Long `--run` API sessions isolate variables and rewind local scratch terms safely across sequential calls,
+/// multi-command runs, nested `processCommands`, escaped open `FVar`/`MVar`/`LMVar` handles, suspended fibers with
+/// live native frames, pending tasks, and active outer `MetaM` calls.
+#[test]
+fn api_session_reset_and_rewind_matches_stock() {
+    use std::fs;
+    let fixture = Project::temporary("api-session-isolation");
+    let root = &fixture.0;
+    let (leap, leap_home, elan) = leap_install(root);
+    let stock = elan.join("toolchains").join(env!("LEAN_ELAN")).join("bin/lake");
+    let dir = root.join("p");
+    fs::create_dir(&dir).unwrap();
+    for (file, text) in [
+        ("lean-toolchain", concat!(env!("LEAN_TOOLCHAIN"), "\n")),
+        ("lakefile.toml", "name = \"p\"\n"),
+        ("lake-manifest.json", "{\"version\": \"1.1.0\", \"packagesDir\": \".lake/packages\", \"packages\": [], \"lakeDir\": \".lake\"}\n"),
+        ("Session.lean", include_str!("../fixtures/api_session_isolation.lean")),
+        ("Reset.lean", include_str!("../fixtures/process_commands_session_reset.lean")),
+    ] { fs::write(dir.join(file), text).unwrap(); }
+    let run = |bin: &std::path::Path, args: &[&str], trace: bool| {
+        let mut command = Command::new(bin);
+        command.env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache()).current_dir(&dir)
+            .args(args)
+            .env("LAKE_NO_CACHE", "1").env("LAKE_ARTIFACT_CACHE", "false").env("LEAP_BUILD_LANES", "1")
+            .env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
+        if trace { command.env("LEAP_TRACE_SESSION_RESET", "1"); }
+        let output = run_fixture_command(&mut command);
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let expected = run(&stock, &["env", "lean", "--run", "Session.lean"], false);
+    assert!(expected.0 == Some(0) && expected.1.contains("rewind_outer_meta_ok=true"), "{expected:?}");
+    assert_eq!(run(&leap, &["env", "lean", "--run", "Session.lean"], false), expected);
+
+    // Pin that all three reset/isolation paths actually fire during the session fixture.
+    let traced = run(&leap, &["env", "lean", "--run", "Session.lean"], true);
+    assert_eq!((traced.0, &traced.1), (expected.0, &expected.1));
+    for marker in [
+        "[leap-session-reset] isolated_locals",
+        "[leap-session-reset] between_command_reset",
+        "[leap-session-reset] scratch_rewind",
+    ] {
+        assert!(traced.2.contains(marker), "missing {marker} in stderr:\n{}", traced.2);
+    }
+
+    // Batched section variables + kernel refusal, held MetavarContext/FVar in messages,
+    // concurrent tasks, held ConstantInfo/Expr, and outer MetaM across processCommands.
+    let expected_reset = run(&stock, &["env", "lean", "Reset.lean"], false);
+    assert_eq!(expected_reset.0, Some(0), "{expected_reset:?}");
+    assert_eq!(run(&leap, &["env", "lean", "Reset.lean"], false), expected_reset);
+}
+
 /// Precompiled module libraries (`precompileModules`, `precompileImports`, `precompileLibrary`) run their runtime
 /// and builtin initializers on plain `module` imports as plugins, matching stock Lake in `build`, `lake lean`,
 /// `lake env lean`, and `lake serve` while keeping non-precompiled and non-plugin libraries identical to stock.
