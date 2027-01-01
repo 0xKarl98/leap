@@ -1104,7 +1104,7 @@ impl Meta {
         Ok(nm)
     }
     /// Lean's `LocalContext.isSubPrefixOf`: `a`'s variables, but for `extra`, are in `b` in their order.
-    pub(super) fn is_sub_prefix(&self, mut a: super::Ctx, mut b: super::Ctx, extra: &[u32]) -> bool {
+    pub(crate) fn is_sub_prefix(&self, mut a: super::Ctx, mut b: super::Ctx, extra: &[u32]) -> bool {
         // Reverse subsequence matching follows the contexts' persistent tails and stops at a shared prefix.
         while a.0 != 0 && a != b {
             let an = self.ctx_nodes[a.0 as usize];
@@ -1543,7 +1543,8 @@ impl Meta {
         }
         let all = self.ctx_fvars(self.lctx);
         let pos: FxHashMap<u32, usize> = all.iter().enumerate().map(|(i, &y)| (y, i)).collect();
-        let ids: Vec<u32> = xs.iter().map(|&x| self.fvar_id(x)).collect();
+        // By the context's declarations: a term may name a variable by another (an alias).
+        let ids: Vec<u32> = xs.iter().map(|&x| self.fvar_id(x)).map(|x| self.local_fvar(self.lctx, x).unwrap_or(x)).collect();
         let (Some(&start), Some(&stop)) = (pos.get(&ids[0]), pos.get(ids.last().unwrap())) else { return self.mk_lambda_eta(xs, v) };
         // `hasLetDeclsInBetween`: none when the first argument does not come before the last.
         // `LocalDecl.isLet`: a `have` (`nondep`) is not a `let`.
@@ -1578,6 +1579,7 @@ impl Meta {
             }
             match self.st.get(e) {
                 E::FVar(y) => {
+                    let y = self.local_fvar(self.lctx, y).unwrap_or(y);
                     if self.fvars[y as usize].val.is_some() && !self.fvars[y as usize].nondep && pos.get(&y).is_some_and(|&p| p > start) {
                         set.insert(y);
                     }
@@ -2966,6 +2968,25 @@ impl From<Ex> for CA {
 mod tests {
     use super::*;
     use crate::env::{Const, Env, Store};
+
+    /// The `let` between two variables is bound with them also when the first is named by another of its declarations.
+    #[test]
+    fn let_dependencies_are_found_through_an_alias() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let root = m.push_local(Name::ANON, prop, None, BI::Default, false);
+        let original = m.lctx;
+        m.lctx = crate::meta::Ctx(0);
+        let id = m.fvar_id(root);
+        let alias = m.push_local_alias(original, id, prop, None, false);
+        let sort = m.st.lv.one();
+        let sort = m.st.sort(sort);
+        let between = m.push_local(Name::ANON, sort, Some(prop), BI::Default, false);
+        let last = m.push_local(Name::ANON, between, None, BI::Default, false);
+        let expected = m.mk_lambda_with_let_deps(&[alias, last], last).unwrap();
+        assert!(matches!(m.st.get(expected), E::Lam(.., body) if matches!(m.st.get(body), E::Let(..))));
+        assert_eq!(m.mk_lambda_with_let_deps(&[root, last], last).unwrap(), expected);
+    }
 
     #[test]
     fn literal_equality_survives_persistence() {
