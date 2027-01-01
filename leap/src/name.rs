@@ -182,7 +182,7 @@ pub(crate) fn module_text(parts: &[lean_rt::name::Comp<'_>]) -> String {
 
 /// A name as text ([`Names::text`]).
 #[derive(Default, Clone, Debug)]
-pub struct Text(smallvec::SmallVec<[u8; 48]>);
+pub struct Text(smallvec::SmallVec<[u8; 64]>);
 
 impl Text {
     pub fn as_str(&self) -> &str {
