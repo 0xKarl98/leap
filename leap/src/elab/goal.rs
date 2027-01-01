@@ -1011,6 +1011,26 @@ mod dependency_tests {
     }
 }
 
+/// An elaborator whose context has `A`, `z : A` and `v`, of which the first two have been declared again (aliases), with the
+/// terms that name the three by their first declarations, and the context's variables.
+#[cfg(test)]
+pub(in crate::elab) fn with_aliases() -> (Elab<crate::meta::Meta>, [Expr; 3], [u32; 3]) {
+    let mut el = Elab::new(crate::meta::Meta::new(crate::env::Store::empty(), crate::env::Env::new(Vec::new()), Default::default()));
+    let (prop, one, key) = (el.m.st.prop(), el.m.st.lv.one(), el.m.st.kv(&[]));
+    let sort = el.m.st.sort(one);
+    let wrapped = el.m.st.mdata(key, prop);
+    let [a, z, v] = ["A", "z", "v"].map(|n| el.m.n(n));
+    let a = el.m.push_local(a, prop, None, BI::Default, false);
+    let z = el.m.push_local(z, a, None, BI::Default, false);
+    let v = el.m.push_local(v, sort, None, BI::Default, false);
+    let goal = el.m.new_mvar(prop, MKind::SyntheticOpaque);
+    let (_, next) = el.replace_local_defeq(el.mvar_id(goal), el.m.fvar_id(a), wrapped).unwrap();
+    el.enter_goal(next);
+    let now: [u32; 3] = el.m.ctx_fvars(el.m.lctx()).try_into().unwrap();
+    assert!(now[0] != el.m.fvar_id(a) && now[1] != el.m.fvar_id(z) && now[2] == el.m.fvar_id(v));
+    (el, [a, z, v], now)
+}
+
 #[cfg(test)]
 mod intro_tests {
     use super::*;

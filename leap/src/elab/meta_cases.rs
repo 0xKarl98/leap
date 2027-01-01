@@ -1116,3 +1116,24 @@ impl<C: Core> Elab<C> {
         r
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{core::Core as _, meta::MKind};
+
+    /// Whether a term depends on others than the indices, when it or a metavariable's context names these by earlier
+    /// declarations.
+    #[test]
+    fn a_dependency_on_an_index_is_seen_through_its_declarations() {
+        let (mut el, [a, z, _], now) = super::super::goal::with_aliases();
+        let here = el.m.lctx();
+        let prop = el.m.st.prop();
+        let original = el.m.mdecl(0).lctx;
+        el.m.set_lctx(original);
+        let hole = el.m.new_mvar(prop, MKind::Natural);
+        el.m.set_lctx(here);
+        for (e, ids, depends) in [(a, &now[..1], false), (z, &now[..1], true), (hole, &now[..], false), (hole, &now[1..], true)] {
+            assert_eq!(el.depends_on_non(e, ids), depends);
+        }
+    }
+}

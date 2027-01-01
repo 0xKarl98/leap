@@ -2969,6 +2969,25 @@ mod tests {
     use super::*;
     use crate::env::{Const, Env, Store};
 
+    /// The `let` between two variables is bound with them also when the first is named by another of its declarations.
+    #[test]
+    fn let_dependencies_are_found_through_an_alias() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let root = m.push_local(Name::ANON, prop, None, BI::Default, false);
+        let original = m.lctx;
+        m.lctx = crate::meta::Ctx(0);
+        let id = m.fvar_id(root);
+        let alias = m.push_local_alias(original, id, prop, None, false);
+        let sort = m.st.lv.one();
+        let sort = m.st.sort(sort);
+        let between = m.push_local(Name::ANON, sort, Some(prop), BI::Default, false);
+        let last = m.push_local(Name::ANON, between, None, BI::Default, false);
+        let expected = m.mk_lambda_with_let_deps(&[alias, last], last).unwrap();
+        assert!(matches!(m.st.get(expected), E::Lam(.., body) if matches!(m.st.get(body), E::Let(..))));
+        assert_eq!(m.mk_lambda_with_let_deps(&[root, last], last).unwrap(), expected);
+    }
+
     #[test]
     fn literal_equality_survives_persistence() {
         let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());

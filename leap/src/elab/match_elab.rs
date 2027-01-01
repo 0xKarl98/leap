@@ -1801,3 +1801,14 @@ impl<C: Core> Elab<C> {
         Ok(Pattern::Ctor(c, us, params, fields))
     }
 }
+
+#[cfg(test)]
+mod alias_tests {
+    /// An index and the variables of the discriminants' types are the context's, each once.
+    #[test]
+    fn collected_indices_are_in_the_context() {
+        let (mut el, [a, z, _], now) = super::super::goal::with_aliases();
+        let local = el.m.st.fvar(now[0]);
+        assert_eq!(el.match_collect_deps(&[a], &[z]).unwrap(), [local]);
+    }
+}

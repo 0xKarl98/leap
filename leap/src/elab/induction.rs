@@ -1428,3 +1428,16 @@ fn or_list(xs: &[String]) -> String {
         [init @ .., last] => format!("{}, or {last}", init.join(", ")),
     }
 }
+
+#[cfg(test)]
+mod alias_tests {
+    /// What a target depends on is named as the context does, however the target names itself.
+    #[test]
+    fn what_a_target_depends_on_is_in_the_context() {
+        let (mut el, [a, z, _], now) = super::super::goal::with_aliases();
+        assert_eq!(el.generalization_forbidden(&[a]).unwrap(), [now[0]]);
+        let mut of_z = el.generalization_forbidden(&[z]).unwrap();
+        of_z.sort_unstable();
+        assert_eq!(of_z, now[..2]);
+    }
+}

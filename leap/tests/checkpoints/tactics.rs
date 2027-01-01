@@ -146,6 +146,13 @@ fn subst_level_keeps_its_instantiation() {
     check_project(&[("CompPoly", include_str!("../fixtures/subst_level_unsimplified.lean"))]);
 }
 
+/// `rw … at` keeps a later hypothesis that a metavariable of the new type may depend on, by whichever of its declarations
+/// the metavariable's context names it; other tactics on hypotheses that were declared again work too.
+#[test]
+fn tactics_see_redeclared_hypotheses() {
+    check_project(&[("CompPoly", include_str!("../fixtures/redeclared_hypotheses.lean"))]);
+}
+
 /// A command that gives a simp set two simprocs runs Lean's handler twice; the second run's records leave out the
 /// first one's simproc, logged in the same command, whose entry carries the simproc as the extension's state adds it.
 #[test]
