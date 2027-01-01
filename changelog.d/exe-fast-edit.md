@@ -1,1 +1,1 @@
-- Rebuilding native executables after an edit is faster and uses less memory.
+- Rebuilding native executables after an edit is faster.

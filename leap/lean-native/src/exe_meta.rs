@@ -786,8 +786,10 @@ impl FlatBaseWorld {
 
     /// Map and validate a serialized `FlatBaseWorld` directly from `path`.
     pub fn from_file(path: &std::path::Path, build_id: &str, base_key: &[u8; 32]) -> Result<Self, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let map = leap_sys::mmap::try_map_immutable(&file)
+        let file = std::fs::File::open(path)
+            .map_err(leap_sys::mmap::unless_limit)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let map = leap_sys::mmap::map_immutable(&file)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_backing(
             FlatBaseBytes::Mapped(leap_sys::mmap::MapPrefix::from_mmap(map, None)),
