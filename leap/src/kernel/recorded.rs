@@ -1556,6 +1556,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Fingerprints made page by page, each page dropped after its last use, are those made of all nodes at once: of proofs
+    /// that share terms close by, far apart and with one another.
+    #[test]
+    fn fingerprints_of_many_pages_are_those_of_all_nodes() {
+        let mut st = Store::empty();
+        let names: Vec<Name> = (0..5).map(|i| st.names.of(&format!("c{i}"))).collect();
+        let leaves: Vec<_> = names.iter().map(|&name| st.cnst(name, &[])).collect();
+        let (mut terms, mut seed) = (leaves.clone(), 7usize);
+        let mut theorems = Vec::new();
+        for i in 0..30_000 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            // The last term, and any of the last few, the first few or all.
+            let (last, pick) = (terms.len() - 1, seed >> 33);
+            let other = match i % 50 { 0 => pick % terms.len(), 1..5 => pick % leaves.len(), _ => last - pick % 40.min(last) };
+            let term = st.app(terms[last], terms[other]);
+            terms.push(term);
+            if i % 7_001 == 7_000 || i == 12 {
+                theorems.push(Const { name: st.names.num(Name::ANON, i as u64), lparams: vec![], ty: leaves[0], kind: K::Thm { value: term.into(), all: Block::Alone }, unsafe_: false });
+                terms.push(leaves[i % 5]);
+            }
+        }
+        let bytes = listing(&st, &theorems);
+        let section = ConstSection::parse(&bytes).unwrap();
+        assert!(section.total_node_count() > 25_000);
+        let levels = proofs::levels(&section);
+        let places = ById::Few((0..section.name_count() as u32).map(|id| (id, Place { doubt: if id % 3 == 0 { Doubt::Only } else { Doubt::Sure }, module: "N", row: id })).collect());
+        let nodes: Vec<u32> = (0..theorems.len()).map(|i| section.proof(i).unwrap()).collect();
+        let paged = proofs::fingerprints(&section, &levels, &places, Nodes::Below(&proofs::below(&section, nodes.iter().copied()).0));
+        let all = proofs::fingerprints(&section, &levels, &places, Nodes::These(&proofs::reached(&section, nodes.iter().copied()).0));
+        for &node in &nodes {
+            assert_eq!(paged.is(node, all.of(node)), all.is(node, all.of(node)));
+            assert!(paged.is(node, all.of(node)).unwrap().0);
+        }
+        assert!(nodes.windows(2).all(|pair| all.of(pair[0]) != all.of(pair[1])));
+    }
+
     /// A module lists a theorem of an import's without a row. Its proof has the constants the import sees, which the module can
     /// see others of.
     #[test]
