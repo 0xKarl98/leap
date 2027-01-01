@@ -60,6 +60,8 @@ run_meta do
   ask
   setEnv plain
   ask
+  withCanUnfoldPred (fun cfg info => if info.name == ``outParam then pure false else canUnfoldDefault cfg info) ask
+  ask
 
 -- Kinds read off a type: arguments that depend on earlier ones, projections, classes as explicit arguments, propositions.
 structure Carried where

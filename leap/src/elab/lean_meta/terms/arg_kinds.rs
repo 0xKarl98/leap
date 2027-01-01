@@ -199,9 +199,11 @@ fn kinds<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut ty: Expr, n: usize, head:
 }
 
 lean_rt::prim! {
-    /// `getPatternArgKinds (f) (numArgs)`. Diagnostics and a dependency record have what Lean's function looks up.
+    /// `getPatternArgKinds (f) (numArgs)`. Diagnostics and a dependency record have what Lean's function looks up, and a
+    /// custom unfolding predicate can stop at `outParam`.
     fn pattern_arg_kinds[C: Core](rt: H<C>) for lean_rt::overrides::GrindGetPatternArgKinds => (f, n, mctx, ms, cctx, cs, w) -> Obj<IoResult<Array<Any>>> {
         if !super::super::options::core_diag(cctx) && !cctx.is_recording_deps()
+            && mctx.custom_can_unfold_predicate().get().is_none() && mctx.keyed_config().config().can_unfold_predicate_config() == 0
             && let Some(n) = n.borrow().small()
             && let ExprView::Const(c) = f.borrow().view(rt)?
         {
