@@ -6848,13 +6848,7 @@ fn write_bootstrap_image_bounded(
     {
         return Ok(None);
     }
-    // An image over another is as those that builds write: each module's terms follow each other, equal ones of two modules apart, and it has
-    // the index of the other one's terms alone. An index of its own terms, which only saves a later term from being entered twice, would be more
-    // than half of it, and terms entered once for all modules would make the modules' tables of them twice as large to send.
-    let extends = start > 0;
-    if extends { kernel.input.enter_sections_apart(); }
-    let save = |kernel: &mut Kernel, path: &std::path::Path, end| {
-        if extends { kernel.input.release_new_hints(); }
+    let save = |kernel: &Kernel, path: &std::path::Path, end| {
         leap_kernel::snapshot::write_bootstrap(&kernel.input, path, &order[..end], crate::artifact::toolchain())
             .map_err(|e| BootstrapImageError::Write(format!("{}: {e}", path.display())))
     };
@@ -6887,20 +6881,19 @@ fn write_bootstrap_image_bounded(
         if end == sections.len() {
             break;
         }
-        save(&mut kernel, &prefix, end)?;
+        save(&kernel, &prefix, end)?;
         drop(kernel);
         collect_pages();
         let mapped = load(&prefix, &order[..end]);
         std::fs::remove_file(&prefix).map_err(|e| BootstrapImageError::Write(format!("{}: {e}", prefix.display())))?;
         kernel = mapped?;
-        if extends { kernel.input.enter_sections_apart(); }
         start = end;
         remaining -= bytes;
         if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
             eprintln!("  kernel.image: checkpointed {end}/{} modules", sections.len());
         }
     }
-    save(&mut kernel, path, sections.len())?;
+    save(&kernel, path, sections.len())?;
     Ok(Some(order))
 }
 
@@ -9850,13 +9843,20 @@ mod tests {
         write_bootstrap_image(&img_prefix, &bootstrap(1), None).unwrap().unwrap();
         let img_full = dir.join("full.image");
         write_bootstrap_image(&img_full, &bootstrap(all_sections.len()), Some((&img_prefix, &order[..1]))).unwrap().unwrap();
+        assert!([&img_prefix, &img_full].iter().all(|image| crate::build::slim_image::makes_the_tables_of(image)), "another table of names than the kernel's");
+        // As a pack has it: the kernel takes it, and has the index of the prefix's terms alone.
+        let img_packed = dir.join("packed.image");
+        let (packed, indexed) = crate::build::slim_image::stripped(&img_full, &img_prefix);
+        std::fs::write(&img_packed, packed).unwrap();
+        let prefix_indexed = crate::build::slim_image::stripped(&img_prefix, &img_prefix).1;
+        assert!(prefix_indexed[0] == prefix_indexed[1] && indexed[1] == prefix_indexed[0] && indexed[0] > indexed[1], "{indexed:?} over {prefix_indexed:?}");
 
         // Replay with a checkpoint after every module, including the prefix holding A that b references.
         let img_bounded = dir.join("bounded.image");
         write_bootstrap_image_bounded(&img_bounded, &bootstrap(all_sections.len()), None, 1).unwrap().unwrap();
 
-        // Both images resolve declarations from the prefix and the later replay.
-        for image in [&img_full, &img_bounded] {
+        // Each image resolves declarations from the prefix and the later replay.
+        for image in [&img_full, &img_bounded, &img_packed] {
             let mut verify = Vec::new();
             for request in [Request::LoadBootstrapImage(image.clone(), order.clone(), vec![]),
                 Request::Declared(name(&st, a.name)), Request::Declared(name(&st, b.name)), Request::Quit] {

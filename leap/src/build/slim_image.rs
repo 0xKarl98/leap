@@ -2,7 +2,7 @@
 //! of a base image, the toolchain set's kernel image, which a consumer of the same binary has, and the rest of each
 //! section byte-transposed by its records where that compresses better, the registry by its columns
 //! ([`super::columns::encode_registry`]) and the terms by theirs ([`super::columns::encode_terms`]); the hash tables of the names not at all, as
-//! they are made again of the names ([`leap_kernel::snapshot::name_tables`]); the bytes outside the sections (the header and
+//! they are made again of the names ([`name_tables`]); the bytes outside the sections (the header and
 //! the sections' padding) as they are. [`rebuild`] makes the image again over the same base, which its BLAKE3 names, and
 //! checks the image's BLAKE3.
 //!
@@ -35,6 +35,12 @@ const TERM: usize = 16;
 const NAMES_SECTION: usize = 7;
 const BYTES_SECTION: usize = 10;
 const TABLE_SECTIONS: [usize; 2] = [14, 15];
+/// The places of the index of an image's terms (`HINTS`, `HINT_TABLE`): pairs of the low word of a term's hash and the term, and where each key's
+/// pairs begin, with where the last one's end.
+const INDEX_SECTION: usize = 11;
+const INDEX_TABLE_SECTION: usize = 12;
+/// The word of the envelope that has the file's length.
+const FILE_LENGTH: usize = 80;
 /// The size of a name's row, and the most names of an image whose tables are made here: Mathlib's has a million.
 const NAME: usize = 32;
 const MOST_NAMES: usize = 1 << 24;
@@ -117,6 +123,73 @@ fn transposed_back(rest: &[u8], width: usize, mut put: impl FnMut(&[u8]) -> Resu
 
 fn le_bytes(words: &[u64]) -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() }
 
+/// One step of the hash of a name (the kernel's `storage::mix`).
+fn mix(mut h: u64, word: u64) -> u64 {
+    h ^= word;
+    h = h.wrapping_mul(0x9e3779b97f4a7c15);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 29;
+    h.wrapping_mul(0x94d049bb133111eb)
+}
+
+/// A hash table as an image has it (the kernel's `storage::table`): at the place of a hash its entry's hash and its number from 1, past the
+/// taken places, half of all being free. None when it takes more than `steps` steps past taken places, which one of real names does not.
+fn hash_table(hashes: &[u32], mut steps: usize) -> Option<Vec<u64>> {
+    let places = hashes.len().checked_mul(2)?.checked_next_power_of_two()?.max(16);
+    let mut table = vec![0; places];
+    for (i, &hash) in hashes.iter().enumerate() {
+        let mut at = (u64::from(hash).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & (places - 1);
+        while table[at] != 0 {
+            steps = steps.checked_sub(1)?;
+            at = (at + 1) & (places - 1);
+        }
+        table[at] = u64::from(hash) << 32 | u64::from(u32::try_from(i).ok()?.checked_add(1)?);
+    }
+    Some(table)
+}
+
+/// An image's hash tables of its names, by their keys and by how they are shown, made of its sections of names and of bytes, each given in two
+/// parts that follow each other, as the kernel writes them. None for sections of no image, which a part cuts within a name or a string. They
+/// are not trusted to be the kernel's: [`write`] leaves out a table that is the same alone, and [`rebuild`] checks the whole image.
+fn name_tables(names: [&[u8]; 2], bytes: [&[u8]; 2]) -> Option<[Vec<u64>; 2]> {
+    // An image has each string once, for the record that has it.
+    let mut left = bytes[0].len().checked_add(bytes[1].len())?;
+    let mut part = |at: &[u32]| -> Option<&[u8]> {
+        let (at, len) = (usize::try_from(u64::from(at[0]) | u64::from(at[1]) << 32).ok()?, at[2] as usize);
+        left = left.checked_sub(len)?;
+        match at.checked_sub(bytes[0].len()) {
+            None => bytes[0].get(at..at.checked_add(len)?),
+            Some(at) => bytes[1].get(at..at.checked_add(len)?),
+        }
+    };
+    let count: usize = names.iter().map(|part| part.len() / NAME).sum();
+    let (mut keys, mut shown) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    let of_bytes = |h: u64, bytes: &[u8]| bytes.iter().fold(h, |h, &b| mix(h, u64::from(b)));
+    for part_of in names {
+        if part_of.len() % NAME != 0 { return None; }
+        for record in part_of.chunks_exact(NAME) {
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().expect("4 bytes")));
+            let component = part(&words[2..5])?;
+            keys.push(match words[0] {
+                0 => 0,
+                1 => (of_bytes(mix(1, u64::from(words[1])), component) >> 32) as u32,
+                // The number's digits of 32 bits, none for those above its highest.
+                2 => {
+                    let digits: Vec<u32> = component.chunks(4).map(|d| d.iter().rev().fold(0, |n, &b| n << 8 | u32::from(b))).collect();
+                    let len = digits.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1);
+                    (digits[..len].iter().fold(mix(2, u64::from(words[1])), |h, &d| mix(h, u64::from(d))) >> 32) as u32
+                }
+                _ => return None,
+            });
+            shown.push((of_bytes(0, part(&words[5..8])?) >> 32) as u32);
+        }
+    }
+    // A name of a real image passes fewer than one taken place on average.
+    let steps = count.checked_mul(16)?.checked_add(1024)?;
+    Some([hash_table(&keys, steps)?, hash_table(&shown, steps)?])
+}
+
 /// Write the slim form of the flat kernel image `image` over the base image `base` to `out`.
 pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(), String> {
     let own = sections(image)?;
@@ -126,7 +199,7 @@ pub(crate) fn write(image: &[u8], base: &[u8], out: &mut impl Write) -> Result<(
     let mut entries = Vec::with_capacity(own.len());
     let mut rests = Vec::with_capacity(own.len());
     let of = |k: usize| own.get(k).map(|s| [&image[s.offset..s.offset + s.len], &[]]);
-    let tables = of(NAMES_SECTION).zip(of(BYTES_SECTION)).and_then(|(names, bytes)| leap_kernel::snapshot::name_tables(names, bytes)).map(|tables| tables.map(|t| le_bytes(&t)));
+    let tables = of(NAMES_SECTION).zip(of(BYTES_SECTION)).and_then(|(names, bytes)| name_tables(names, bytes)).map(|tables| tables.map(|t| le_bytes(&t)));
     for (k, (s, b)) in own.iter().zip(&theirs).enumerate() {
         let (mine, from) = (&image[s.offset..s.offset + s.len], &base[b.offset..b.offset + b.len]);
         if let Some(i) = TABLE_SECTIONS.iter().position(|&t| t == k) && tables.as_ref().is_some_and(|tables| tables[i] == mine) {
@@ -244,7 +317,7 @@ pub(crate) fn rebuild(slim: &[u8], base: &[u8], out: &mut impl Write) -> Result<
             return Err("tables of names of another size than the names'".into());
         }
         let (names, bytes) = (section(NAMES_SECTION)?, section(BYTES_SECTION)?);
-        tables = Some(leap_kernel::snapshot::name_tables([names.0, &names.1], [bytes.0, &bytes.1]).ok_or("names of no image")?);
+        tables = Some(name_tables([names.0, &names.1], [bytes.0, &bytes.1]).ok_or("names of no image")?);
     }
     let mut hasher = blake3::Hasher::new();
     let mut put = |b: &[u8]| -> Result<(), String> {
@@ -295,15 +368,85 @@ pub(crate) fn rebuild_file(slim: &Path, base: &Path, out: &Path) -> Result<(), S
     writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// The flat kernel image `image` with the index of the base image `base`'s terms alone. An index saves a term that is equal to one of an image from
+/// being entered again, which changes no verdict (`kernel/src/hint_index.rs`). Of the image's own terms it is more than half of an image to send.
+fn without_own_index(image: &[u8], base: &[u8]) -> Result<Vec<u8>, String> {
+    let (own, theirs) = (sections(image)?, sections(base)?);
+    let of = |k: usize| own.get(k).map(|s| &image[s.offset..s.offset + s.len]).ok_or("an image without an index");
+    let word = |bytes: &[u8], i: usize| bytes.get(4 * i..4 * i + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes"))).ok_or("an index that ends early");
+    let terms = theirs.get(TERMS_SECTION).ok_or("an image without terms")?.len / TERM;
+    let (pairs, begins) = (of(INDEX_SECTION)?, of(INDEX_TABLE_SECTION)?);
+    let (mut kept, mut kept_begins) = (Vec::new(), Vec::with_capacity(begins.len()));
+    for key in 0..begins.len() / 4 {
+        kept_begins.extend(u32::try_from(kept.len() / 8).map_err(|_| "an index of too many terms")?.to_le_bytes());
+        if key + 1 == begins.len() / 4 { break; }
+        for pair in word(begins, key)?..word(begins, key + 1)? {
+            let pair = pair as usize;
+            if (word(pairs, 2 * pair + 1)? as usize) < terms { kept.extend_from_slice(&pairs[8 * pair..8 * pair + 8]); }
+        }
+    }
+    let mut out = image[..DIRECTORY + 32 * own.len()].to_vec();
+    for (k, s) in own.iter().enumerate() {
+        let bytes = match k {
+            INDEX_SECTION => &kept[..],
+            INDEX_TABLE_SECTION => &kept_begins[..],
+            _ => &image[s.offset..s.offset + s.len],
+        };
+        let (at, offset) = (DIRECTORY + 32 * k, out.len() as u64);
+        out[at + 16..at + 24].copy_from_slice(&((bytes.len() / s.width) as u64).to_le_bytes());
+        out[at + 24..at + 32].copy_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(bytes);
+        out.resize(out.len().next_multiple_of(8), 0);
+    }
+    let len = out.len() as u64;
+    out[FILE_LENGTH..FILE_LENGTH + 8].copy_from_slice(&len.to_le_bytes());
+    Ok(out)
+}
+
+/// The image file `image` as a pack has it, over the image file `base`, into the new file `out`: without the index of its own terms
+/// ([`without_own_index`]), in its slim form ([`write`]), once that rebuilds.
+pub(crate) fn pack_file(image: &Path, base: &Path, out: &Path) -> Result<(), String> {
+    let map = |p: &Path| std::fs::File::open(p).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", p.display()));
+    let packed = without_own_index(&map(image)?, &map(base)?).map_err(|e| format!("{}: {e}", image.display()))?;
+    write_over(&packed, base, out)
+}
+
 /// [`write`] of the image file `image` over the image file `base` into the new file `out`, once that rebuilds to `image`.
+#[cfg(test)]
 pub(crate) fn write_file(image: &Path, base: &Path, out: &Path) -> Result<(), String> {
     let map = |p: &Path| std::fs::File::open(p).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", p.display()));
-    let (image, base) = (map(image)?, map(base)?);
+    write_over(&map(image)?, base, out)
+}
+
+/// The slim form of `image` over the image file `base` into the new file `out`, once that rebuilds to `image`.
+fn write_over(image: &[u8], base: &Path, out: &Path) -> Result<(), String> {
+    let map = |p: &Path| std::fs::File::open(p).and_then(|f| crate::artifact::map_immutable(&f)).map_err(|e| format!("{}: {e}", p.display()));
+    let base = map(base)?;
     let file = std::fs::File::create_new(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut writer = std::io::BufWriter::with_capacity(CHUNK, file);
-    write(&image, &base, &mut writer)?;
+    write(image, &base, &mut writer)?;
     writer.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(|e| format!("{}: {e}", out.display()))?;
     rebuild(&map(out)?, &base, &mut std::io::sink()).map_err(|e| format!("{}: the image does not come back: {e}", out.display()))
+}
+
+/// Whether the tables of names that the image at `path` has are those that are made here, so that its slim form goes without them.
+#[cfg(test)]
+pub(crate) fn makes_the_tables_of(path: &Path) -> bool {
+    let image = std::fs::read(path).unwrap();
+    let sections = sections(&image).unwrap();
+    let of = |k: usize| &image[sections[k].offset..sections[k].offset + sections[k].len];
+    let made = name_tables([of(NAMES_SECTION), &[]], [of(BYTES_SECTION), &[]]).unwrap().map(|table| le_bytes(&table));
+    TABLE_SECTIONS.iter().zip(&made).all(|(&k, made)| !made.is_empty() && of(k) == made)
+}
+
+/// The image at `path` without the index of its own terms over the one at `base`, and how many terms the index had and has.
+#[cfg(test)]
+pub(crate) fn stripped(path: &Path, base: &Path) -> (Vec<u8>, [usize; 2]) {
+    let image = std::fs::read(path).unwrap();
+    let stripped = without_own_index(&image, &std::fs::read(base).unwrap()).unwrap();
+    let terms = |image: &[u8]| sections(image).unwrap()[INDEX_SECTION].len / 8;
+    let counts = [terms(&image), terms(&stripped)];
+    (stripped, counts)
 }
 
 /// A flat image of `sections` (width, bytes), each 8-aligned after the directory with zero padding.
@@ -370,7 +513,7 @@ mod tests {
         };
         let of = |n: usize, table: &dyn Fn(Vec<u8>) -> Vec<u8>| {
             let (names, bytes) = names(n);
-            let tables = leap_kernel::snapshot::name_tables([&names, &[]], [&bytes, &[]]).unwrap().map(|t| table(super::le_bytes(&t)));
+            let tables = super::name_tables([&names, &[]], [&bytes, &[]]).unwrap().map(|t| table(super::le_bytes(&t)));
             let mut sections = vec![(4, Vec::new()); 16];
             sections[super::NAMES_SECTION] = (32, names);
             sections[super::BYTES_SECTION] = (1, bytes);

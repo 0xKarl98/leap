@@ -224,11 +224,6 @@ impl Terms {
         assert!(!self.scope.hints.heads.leased() && !self.scope.hints.previous.leased(), "hints replaced while forks hold them");
         self.scope.hints = crate::scope_backend::TermHints::default();
     }
-    /// Release the interning hints of the nodes past the loaded image's, whose own stay (lossless, as [`Self::clear_hints`]).
-    pub(crate) fn clear_new_hints(&mut self) {
-        assert!(!self.scope.hints.heads.leased() && !self.scope.hints.previous.leased(), "hints replaced while forks hold them");
-        self.scope.hints.clear_new();
-    }
     pub(crate) fn same_structure(&self, a: Expr, b: Expr) -> bool {
         crate::verified_structural::same(&self.scope, a, b)
     }

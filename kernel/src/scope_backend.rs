@@ -634,11 +634,6 @@ impl TermHints {
         Self { packed: Some(Arc::new(packed)), ..Self::default() }
     }
 
-    /// Release every hint but the image's.
-    pub(crate) fn clear_new(&mut self) {
-        *self = Self { packed: self.packed.take(), ..Self::default() };
-    }
-
     fn insert(&mut self, tag: u32, id: u32) {
         if id < self.min_id {
             self.min_id = id;
@@ -2488,10 +2483,9 @@ impl Storage {
         let leaf = crate::verified_leaf_scope::parameters(&node, levels);
         self.node(node, leaf, true)
     }
-    /// Enter a node whose universe references and leaf metadata were validated by the artifact reader, with `use_hints` as one with an equal node
-    /// that is there.
-    pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool, use_hints: bool) -> Option<u32> {
-        self.node(node, polymorphic_leaf, use_hints)
+    /// Intern a node whose universe references and leaf metadata were validated by the artifact reader.
+    pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool) -> Option<u32> {
+        self.node(node, polymorphic_leaf, true)
     }
     pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>, use_hints: bool) -> Option<u32> {
         if !crate::verified_leaf_scope::levels_before(&node, levels.len()) {

@@ -522,54 +522,6 @@ mod tests {
         }
         assert!(checked > 12_000);
     }
-    /// Without the hints past its image an input encodes with the image's alone: the terms stay, those of the image are found, and one equal to a
-    /// later term is entered again.
-    #[test]
-    fn an_image_can_go_without_the_hints_of_its_own_terms() {
-        let mut input = image_backed();
-        let hints = encoded(&input).u32s(HINTS).len();
-        let sort = input.node(Node::Sort(0));
-        let own = input.node(Node::Pi(sort, sort));
-        let own = input.node(Node::App(own, sort));
-        assert!(encoded(&input).u32s(HINTS).len() > hints);
-        input.release_new_hints();
-        let image = encoded(&input);
-        assert_eq!(image.u32s(HINTS).len(), hints);
-        let mut loaded = from_image(image, NonZeroUsize::MIN).unwrap();
-        let node = loaded.get_node(own);
-        assert_eq!(loaded.node(Node::Sort(0)), sort);
-        let again = loaded.node(node.clone());
-        assert!(again != own && loaded.get_node(again) == node);
-    }
-    /// The names' tables made of an image's names and bytes are the image's, wherever the sections are cut between records and strings; what is no
-    /// image's is refused, in a time that its size bounds.
-    #[test]
-    fn name_tables_are_made_of_the_names() {
-        let mut input = fixture();
-        for i in 0..300u32 {
-            let pre = input.env.name(&format!("Name.of.{i}"));
-            input.env.num_name(pre, BigUint::from(i) << (i % 90));
-        }
-        let image = encoded(&input);
-        let (names, bytes) = (image.section_bytes(NAMES), image.section_bytes(BYTES));
-        let own = [image.u64s(NAME_TABLE).to_vec(), image.u64s(DISPLAY_TABLE).to_vec()];
-        assert_eq!(name_tables([names, &[]], [bytes, &[]]).unwrap(), own);
-        // Cut where a base image's would end: after some records and the strings of these.
-        let half = names.len() / 64 * 32;
-        let word = |at: usize| u32::from_le_bytes(names[at..at + 4].try_into().unwrap()) as usize;
-        let first = [8, 20].into_iter().map(|at| word(half + at)).min().unwrap();
-        assert_eq!(name_tables([&names[..half], &names[half..]], [&bytes[..first], &bytes[first..]]).unwrap(), own);
-        assert!(name_tables([&names[..half + 1], &names[half + 1..]], [bytes, &[]]).is_none());
-        assert!(name_tables([names, &[]], [&bytes[..bytes.len() / 2], &[]]).is_none());
-
-        let record = |tag: u32, at: u32, len: u32| [tag, 0, at, 0, len, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
-        // Many names with one hash, one long string for many names, a string of no text and a name of no kind.
-        assert!(name_tables([&record(1, 0, 0).repeat(100_000), &[]], [b"", &[]]).is_none());
-        assert!(name_tables([&record(1, 0, 1 << 20).repeat(1000), &[]], [&vec![b'a'; 1 << 20], &[]]).is_none());
-        assert!(name_tables([&record(1, 0, 1), &[]], [&[0xff], &[]]).is_none());
-        assert!(name_tables([&record(3, 0, 1), &[]], [b"a", &[]]).is_none());
-        assert!(name_tables([&record(1, u32::MAX, u32::MAX), &[]], [b"a", &[]]).is_none());
-    }
     #[test]
     fn a_malformed_hint_index_is_a_miss() {
         let input = fixture();
