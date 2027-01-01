@@ -201,7 +201,7 @@ pub(crate) struct PendingDeclNative {
 /// library's index.
 struct Module {
     desc: LoadedDesc,
-    begin: usize,
+    begin: std::cell::Cell<usize>,
     /// Optional index into `Images::modules()` for deferred IR mapping when `begin == 0`.
     image_module: Option<usize>,
     table: Option<Box<[u64]>>,
@@ -312,6 +312,11 @@ pub struct State {
     /// Loaded image module index (`modules` position) by `Images` module index (`u32::MAX` = absent),
     /// enabling O(1) lazy `FunDesc` lookup from `MappedRows::decl_location_at` without mapping `Section::Ir`.
     by_image_module: Vec<u32>,
+    /// Cursor into `Images::ir_mapped_since` for incrementally indexing deferred IR modules that are
+    /// mapped after `load_native` (so fallback address lookups in `lookup_image_native_at` never miss them).
+    deferred_ir_cursor: std::cell::Cell<usize>,
+    /// Sorted `ImageRange`s of deferred native modules mapped after `load_native`, synced incrementally.
+    deferred_ranges: std::cell::RefCell<Vec<ImageRange>>,
     /// Direct-mapped cache of `partition_point(|r| r.end <= decl_addr)` indices in `image_ranges`
     /// (`u16::MAX` = empty), turning both repeated module hits and non-native module gap misses into O(1) lookups.
     range_cache: Box<[std::cell::Cell<u16>]>,
@@ -389,6 +394,8 @@ impl State {
             by_desc: Default::default(),
             image_ranges: Vec::new(),
             by_image_module: Vec::new(),
+            deferred_ir_cursor: std::cell::Cell::new(0),
+            deferred_ranges: std::cell::RefCell::new(Vec::new()),
             range_cache: (0..RANGE_CACHE_LEN).map(|_| std::cell::Cell::new(u16::MAX)).collect(),
             decl_cache: (0..DECL_CACHE_LEN).map(|_| std::cell::Cell::new(DeclCacheEntry::EMPTY)).collect(),
             by_table: Default::default(),
@@ -698,13 +705,21 @@ impl<H: Host> Rt<H> {
         for (d, matched, position) in found {
             match matched {
                 Matched::Image(im) => {
+                    let (begin, size) = if im.size == 0
+                        && let Some(mod_idx) = im.module_idx
+                        && let Some(reg) = self.fns.imported_images().and_then(|imgs| imgs.modules().get(mod_idx)?.mapped_ir())
+                    {
+                        (reg.begin, reg.size)
+                    } else {
+                        (im.begin, im.size)
+                    };
                     let st = self.native.as_mut().unwrap();
                     if !st.by_desc.contains_key(&d.addr()) {
                         let m_idx = st.modules.len();
                         st.by_desc.insert(d.addr(), m_idx);
                         st.modules.push(Module {
                             desc: d,
-                            begin: im.begin,
+                            begin: std::cell::Cell::new(begin),
                             image_module: im.module_idx,
                             table: None,
                             library,
@@ -721,14 +736,14 @@ impl<H: Host> Rt<H> {
                             st.by_image_module[mod_idx] = u32::try_from(m_idx).expect("native module count");
                             new_modules.push(mod_idx);
                         }
-                        if im.size > 0 && d.nfuns() > 0 {
-                            let end = im.begin.saturating_add(im.size);
+                        if size > 0 && d.nfuns() > 0 {
+                            let end = begin.saturating_add(size);
                             st.image_ranges.push(ImageRange {
-                                begin: im.begin,
+                                begin,
                                 end,
                                 module: m_idx,
                             });
-                            new_ranges.push((im.begin, end));
+                            new_ranges.push((begin, end));
                         }
                     }
                     loaded.functions += d.nfuns();
@@ -756,7 +771,7 @@ impl<H: Host> Rt<H> {
                             st.by_desc.insert(d.addr(), m_idx);
                             st.modules.push(Module {
                                 desc: d,
-                                begin: 0,
+                                begin: std::cell::Cell::new(0),
                                 image_module: None,
                                 table: None,
                                 library,
@@ -854,15 +869,89 @@ impl<H: Host> Rt<H> {
         Some((m_idx, fd.native(), fd.arity() > 0))
     }
 
+    /// Incrementally index any deferred IR modules mapped since the last check into `st.deferred_ranges`.
+    /// O(newly mapped IRs); returns true if any new native module range was added.
+    fn sync_deferred_ir_ranges(&self, st: &State) -> bool {
+        if st.by_image_module.is_empty() {
+            return false;
+        }
+        let Some(im) = self.fns.imported_images() else {
+            return false;
+        };
+        let cur = st.deferred_ir_cursor.get();
+        if im.ir_logged() == cur {
+            return false;
+        }
+        let mut newly = Vec::new();
+        let next = im.ir_mapped_since(cur, &mut newly);
+        st.deferred_ir_cursor.set(next);
+        let mut added = false;
+        let mut dr = st.deferred_ranges.borrow_mut();
+        for (begin, end, mod_idx) in newly {
+            if let Some(&m_idx) = st.by_image_module.get(mod_idx)
+                && m_idx != u32::MAX
+            {
+                let item = ImageRange { begin, end, module: m_idx as usize };
+                let pos = dr.partition_point(|r| r.begin < begin);
+                if dr.get(pos).is_none_or(|r| r.begin != begin) {
+                    dr.insert(pos, item);
+                    added = true;
+                }
+            }
+        }
+        drop(dr);
+        if added {
+            for slot in st.decl_cache.iter() {
+                slot.set(DeclCacheEntry::EMPTY);
+            }
+        }
+        added
+    }
+
+    /// Look up `decl_addr` in `st.deferred_ranges` (incrementally synced for modules mapped after `load_native`).
+    fn lookup_deferred_image_native_at(&self, st: &State, decl_addr: usize, dslot: usize) -> Option<(usize, NativeFn, bool)> {
+        self.sync_deferred_ir_ranges(st);
+        let dr = st.deferred_ranges.borrow();
+        if dr.is_empty() {
+            return None;
+        }
+        let i = dr.partition_point(|r| r.end <= decl_addr);
+        let r = dr.get(i)?;
+        if decl_addr < r.begin {
+            return None;
+        }
+        let off = u32::try_from(decl_addr - r.begin).ok()?;
+        let funs = st.modules[r.module].desc.funs();
+        let Ok(j) = funs.binary_search_by_key(&off, |fd| fd.decl) else {
+            return None;
+        };
+        let fd = &funs[j];
+        let native = fd.native();
+        let has_params = fd.arity() > 0;
+        if let Ok(module) = u32::try_from(r.module) {
+            st.decl_cache[dslot].set(DeclCacheEntry {
+                decl_addr,
+                module,
+                state: if has_params { 3 } else { 2 },
+                native: Some(native),
+            });
+        }
+        Some((r.module, native, has_params))
+    }
+
     /// Look up the native function for an IR declaration address `decl_addr` in a loaded image module.
     #[inline]
     pub(crate) fn lookup_image_native_at(&self, decl_addr: usize) -> Option<(usize, NativeFn, bool)> {
         let st = self.native.as_ref()?;
         let ranges = &st.image_ranges;
-        if ranges.is_empty() {
+        let has_deferred = !st.by_image_module.is_empty();
+        if ranges.is_empty() && !has_deferred {
             return None;
         }
         let dslot = ((decl_addr as u64 >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - DECL_CACHE_BITS)) as usize;
+        if has_deferred {
+            self.sync_deferred_ir_ranges(st);
+        }
         let cached_decl = st.decl_cache[dslot].get();
         if cached_decl.state != 0 && cached_decl.decl_addr == decl_addr {
             return match cached_decl.state {
@@ -870,6 +959,13 @@ impl<H: Host> Rt<H> {
                 2 => Some((cached_decl.module as usize, cached_decl.native.unwrap(), false)),
                 _ => Some((cached_decl.module as usize, cached_decl.native.unwrap(), true)),
             };
+        }
+        if ranges.is_empty() {
+            let hit = self.lookup_deferred_image_native_at(st, decl_addr, dslot);
+            if hit.is_none() {
+                st.decl_cache[dslot].set(DeclCacheEntry { decl_addr, module: 0, state: 1, native: None });
+            }
+            return hit;
         }
         let slot = ((decl_addr as u64 >> 13).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - RANGE_CACHE_BITS)) as usize;
         let cached = st.range_cache[slot].get() as usize;
@@ -884,6 +980,9 @@ impl<H: Host> Rt<H> {
             && (cached == ranges.len() || decl_addr < ranges[cached].begin)
             && (cached == 0 || decl_addr >= ranges[cached - 1].end)
         {
+            if let Some(hit) = self.lookup_deferred_image_native_at(st, decl_addr, dslot) {
+                return Some(hit);
+            }
             st.decl_cache[dslot].set(DeclCacheEntry { decl_addr, module: 0, state: 1, native: None });
             return None;
         } else {
@@ -892,10 +991,16 @@ impl<H: Host> Rt<H> {
                 st.range_cache[slot].set(i as u16);
             }
             let Some(r) = ranges.get(i) else {
+                if let Some(hit) = self.lookup_deferred_image_native_at(st, decl_addr, dslot) {
+                    return Some(hit);
+                }
                 st.decl_cache[dslot].set(DeclCacheEntry { decl_addr, module: 0, state: 1, native: None });
                 return None;
             };
             if decl_addr < r.begin {
+                if let Some(hit) = self.lookup_deferred_image_native_at(st, decl_addr, dslot) {
+                    return Some(hit);
+                }
                 st.decl_cache[dslot].set(DeclCacheEntry { decl_addr, module: 0, state: 1, native: None });
                 return None;
             }
@@ -929,6 +1034,20 @@ impl<H: Host> Rt<H> {
         self.ensure_table_with(desc_addr, false)
     }
 
+    /// Ensure a loaded `Source::Image` module's IR region is mapped and return its base address.
+    fn ensure_module_begin(&self, m: &Module) -> usize {
+        let begin = m.begin.get();
+        if begin != 0 {
+            return begin;
+        }
+        if let Some(mod_idx) = m.image_module {
+            let reg = self.fns.imported_images().expect("deferred native module requires images").ir(mod_idx);
+            m.begin.set(reg.begin);
+            return reg.begin;
+        }
+        0
+    }
+
     /// Initialize the per-thread call/literal table for `desc_addr`. When `prefill` is true (zygote pre-warming
     /// and post-fork absorption), resolved slots are pre-populated with arity, primitive, constant, and stub-ran
     /// metadata so forked lanes share the table pages read-only via CoW.
@@ -941,14 +1060,12 @@ impl<H: Host> Rt<H> {
             self.native.as_ref().unwrap().tables[mi as usize].set(ptr);
             return ptr;
         }
-        let (d, mut begin, image_module, lib_idx, position) = {
+        let (d, mut begin, lib_idx, position) = {
             let m = &self.native.as_ref().unwrap().modules[m_idx];
-            (m.desc, m.begin, m.image_module, m.library, m.position)
+            (m.desc, m.begin.get(), m.library, m.position)
         };
-        if begin == 0 && let Some(mod_idx) = image_module && d.lits().iter().any(|l| l.kind == 2) {
-            let reg = self.fns.imported_images().expect("deferred native module requires images").ir(mod_idx);
-            begin = reg.begin;
-            self.native.as_mut().unwrap().modules[m_idx].begin = begin;
+        if begin == 0 && d.lits().iter().any(|l| l.kind == 2) {
+            begin = self.ensure_module_begin(&self.native.as_ref().unwrap().modules[m_idx]);
         }
         if !self.native.as_ref().unwrap().libraries[lib_idx].resolved_loaded {
             let key = self.directory_key;
@@ -1377,6 +1494,7 @@ impl<H: Host> Rt<H> {
             SlotName::Image(offset) => {
                 let st = self.native.as_ref().expect("native state");
                 let (_, m) = Self::table_of_slot(st, slot);
+                self.ensure_module_begin(&st.modules[m]);
                 let name = st.modules[m].image_object(offset).downcast::<crate::views::Name>().expect("a slot's callee name");
                 match self.find_name(name) {
                     Some(f) => f,
@@ -1507,6 +1625,7 @@ impl<H: Host> Rt<H> {
         for m in &st.modules {
             for (k, fd) in m.desc.funs().iter().enumerate() {
                 if m.desc.ran(k) == Some(true) {
+                    self.ensure_module_begin(m);
                     let name = m.image_object(fd.decl as usize).field(0).downcast::<crate::views::Name>().expect("a declaration's name");
                     out.push(crate::name::to_string(name));
                 }

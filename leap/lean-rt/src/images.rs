@@ -33,6 +33,10 @@ pub struct Module {
 }
 
 /// A module's IR (`Section::Ir`), mapped on first access rather than at import.
+///
+/// Artifact files stay in place for the process lifetime via the dependency set's shared advisory
+/// reader lease (`.readers.lock`, which prevents concurrent pruning of active sets) and user-cache
+/// retention—the same lifetime guarantee that backs [`DeferredCold`].
 pub struct DeferredIr {
     /// Content fingerprint (`region::section_fingerprint`), matching the mapped region's `Region::fingerprint`.
     pub fingerprint: [u8; 32],
@@ -49,6 +53,9 @@ pub enum ProvidedIr {
 }
 
 /// A module's `.olean` parts (`Section::Entries`), mapped on first access rather than at import.
+///
+/// Artifact files stay in place for the process lifetime via the dependency set's shared advisory
+/// reader lease (`.readers.lock`) and user-cache retention—the same guarantee that backs [`DeferredCold`].
 pub struct DeferredOlean {
     /// Content fingerprint (`region::section_fingerprint`), matching each mapped part's `Region::fingerprint`.
     pub fingerprint: [u8; 32],
@@ -177,6 +184,17 @@ struct LazyDirectory {
     entries: FxHashMap<Arc<str>, LazyExt>,
 }
 
+struct LazyIrDirectory {
+    raw: Arc<[u8]>,
+    entries: FxHashMap<Arc<str>, (usize, usize)>,
+}
+
+#[derive(Default)]
+struct MappingLog {
+    ranges: Vec<(usize, usize)>,
+    ir_ranges: Vec<(usize, usize, usize)>,
+}
+
 struct Directory(ImageEntries);
 
 /// The modules whose cold parts may hold an extension's entries. A process asks for hundreds of extensions over thousands of modules, each of
@@ -242,15 +260,17 @@ struct MappedImages {
     /// These images' number in this process, from one.
     number: usize,
     modules: Vec<Module>,
-    /// The length of the log.
+    /// The length of `mapping.ranges`.
     logged: AtomicUsize,
-    /// Held while a region is mapped: the log of the ranges mapped after the images, in the order of their mapping.
-    mapping: Mutex<Vec<(usize, usize)>>,
+    /// The length of `mapping.ir_ranges` (deferred IR regions mapped after import).
+    ir_logged: AtomicUsize,
+    /// Held while a region is mapped: logs of ranges mapped after import, in mapping order.
+    mapping: Mutex<MappingLog>,
     entries: OnceLock<Directory>,
     lazy_entries: OnceLock<LazyDirectory>,
     indexing: Mutex<()>,
     ir_entries: OnceLock<Directory>,
-    lazy_ir_entries: OnceLock<LazyDirectory>,
+    lazy_ir_entries: OnceLock<LazyIrDirectory>,
     ir_indexing: Mutex<()>,
     cold_modules: OnceLock<ColdModules>,
 }
@@ -287,7 +307,8 @@ impl Images {
         Images {
             search: search.into(),
             mapped: Arc::new(MappedImages {
-                number: next_number(), modules: Vec::new(), logged: AtomicUsize::new(0), mapping: Mutex::default(),
+                number: next_number(), modules: Vec::new(), logged: AtomicUsize::new(0), ir_logged: AtomicUsize::new(0),
+                mapping: Mutex::default(),
                 entries: OnceLock::new(), lazy_entries: OnceLock::new(), indexing: Mutex::new(()),
                 ir_entries: OnceLock::new(), lazy_ir_entries: OnceLock::new(), ir_indexing: Mutex::new(()),
                 cold_modules: OnceLock::new(),
@@ -373,6 +394,7 @@ impl Images {
                 number: next_number(),
                 modules,
                 logged: AtomicUsize::new(0),
+                ir_logged: AtomicUsize::new(0),
                 mapping: Mutex::default(),
                 entries: OnceLock::new(),
                 lazy_entries: OnceLock::new(),
@@ -419,8 +441,29 @@ impl Images {
         if let Some(ir) = module.mapped_ir() { return ir; }
         let ir = (module.deferred_ir.as_ref().expect("unmapped module lacks deferred IR").map)();
         self.log(&mut log, &[ir]);
+        if ir.size > 0 {
+            log.ir_ranges.push((ir.begin, ir.begin.saturating_add(ir.size), i));
+            self.mapped.ir_logged.store(log.ir_ranges.len(), Ordering::Release);
+        }
         module.ir.set(ir).expect("the first IR mapping of a module");
         ir
+    }
+
+    /// Number of deferred IR regions logged since import (monotonically non-decreasing).
+    #[inline]
+    pub fn ir_logged(&self) -> usize {
+        self.mapped.ir_logged.load(Ordering::Acquire)
+    }
+
+    /// Append `(begin, end, module_idx)` for every deferred IR region mapped since cursor `before`,
+    /// returning the new cursor. O(newly mapped IRs).
+    pub fn ir_mapped_since(&self, before: usize, out: &mut Vec<(usize, usize, usize)>) -> usize {
+        if self.mapped.ir_logged.load(Ordering::Acquire) == before {
+            return before;
+        }
+        let log = self.mapped.mapping.lock().unwrap();
+        out.extend_from_slice(&log.ir_ranges[before..]);
+        log.ir_ranges.len()
     }
 
     /// Return module `i`'s IR region slot (`want_sig == true`: `.ir.sig` if present else `.ir`; `false`: `.ir`),
@@ -443,22 +486,22 @@ impl Images {
         if before.images != self.mapped.number { return None; }
         // Under one lock: a range logged after the copy is of a later generation.
         let log = self.mapped.mapping.lock().unwrap();
-        ranges.extend_from_slice(&log[before.logged..]);
-        Some(Generation { images: self.mapped.number, logged: log.len() })
+        ranges.extend_from_slice(&log.ranges[before.logged..]);
+        Some(Generation { images: self.mapped.number, logged: log.ranges.len() })
     }
 
     /// Log the regions `mapped`, before they are given to others, under the lock whose `log` this is.
-    fn log(&self, log: &mut Vec<(usize, usize)>, mapped: &[Region]) {
+    fn log(&self, log: &mut MappingLog, mapped: &[Region]) {
         let mut prev = None;
         for region in mapped {
             if let Some(range) = range_of(region)
                 && prev != Some(range)
             {
-                log.push(range);
+                log.ranges.push(range);
                 prev = Some(range);
             }
         }
-        self.mapped.logged.store(log.len(), Ordering::Release);
+        self.mapped.logged.store(log.ranges.len(), Ordering::Release);
     }
 
     /// The images of modules `roots` and their imports, a module `provided` gives taken from it. The images keep the
@@ -626,6 +669,46 @@ impl Images {
             .ok_or_else(|| format!("IR extension entry offset {loc_offset} outside region for module {module}"))
     }
 
+    fn lookup_lazy_ir_loc(
+        &self,
+        raw: &[u8],
+        offset: usize,
+        count: usize,
+        target_module: usize,
+    ) -> Result<Option<(u8, u64)>, String> {
+        let byte_len = count
+            .checked_mul(LAZY_LOCATION_LEN)
+            .ok_or_else(|| "IR extension entry table length overflow".to_string())?;
+        let end = offset
+            .checked_add(byte_len)
+            .ok_or_else(|| "IR extension entry table offset overflow".to_string())?;
+        let slice = raw
+            .get(offset..end)
+            .ok_or_else(|| "IR extension entry table out of bounds".to_string())?;
+        let (mut lo, mut hi) = (0usize, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = &slice[mid * LAZY_LOCATION_LEN..(mid + 1) * LAZY_LOCATION_LEN];
+            let m = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
+            if m >= self.modules().len() {
+                return Err(format!("IR extension entry module index {m} out of bounds"));
+            }
+            match m.cmp(&target_module) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    if rec[4] > 1 {
+                        return Err(format!("invalid IR extension entry visibility flag {}", rec[4]));
+                    }
+                    let part = rec[5];
+                    let loc_offset = u64::from_le_bytes([rec[6], rec[7], rec[8], rec[9], rec[10], rec[11], rec[12], rec[13]]);
+                    return Ok(Some((part, loc_offset)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn decode_lazy_ir_rows(
         &self,
         raw: &[u8],
@@ -739,12 +822,11 @@ impl Images {
         if let Some(directory) = images.ir_entries.get() { return Ok(&directory.0); }
         let directory = if let Some(lazy) = images.lazy_ir_entries.get() {
             let mut out = ImageEntries::with_capacity_and_hasher(lazy.entries.len(), Default::default());
-            for (name, slot) in &lazy.entries {
-                let res = slot
-                    .resolved
-                    .get_or_init(|| self.decode_lazy_ir_rows(&lazy.raw, slot.offset, slot.count));
-                let rows = res.as_ref().map_err(|e| region::Error::Format(e.clone()))?;
-                out.insert(Arc::clone(name), rows.clone());
+            for (name, &(offset, count)) in &lazy.entries {
+                let rows = self
+                    .decode_lazy_ir_rows(&lazy.raw, offset, count)
+                    .map_err(region::Error::Format)?;
+                out.insert(Arc::clone(name), rows);
             }
             out
         } else {
@@ -770,23 +852,18 @@ impl Images {
     }
 
     /// The entries of extension `ext` in module `module`'s IR image (`m.ir.root`), if any, without
-    /// mapping or faulting IR pages for other modules.
+    /// mapping or faulting IR pages for other modules or allocating the extension's row table.
     pub fn ir_extension_entry(&self, ext: &str, module: usize) -> Result<Option<Persistent>, region::Error> {
         if let Some(lazy) = self.mapped.lazy_ir_entries.get() {
-            let Some(slot) = lazy.entries.get(ext) else {
+            let Some(&(offset, count)) = lazy.entries.get(ext) else {
                 return Ok(None);
             };
-            if let Some(res) = slot.resolved.get() {
-                let rows = res.as_ref().map_err(|e| region::Error::Format(e.clone()))?;
-                return Ok(rows.binary_search_by_key(&module, |&(m, _)| m).ok().and_then(|idx| rows[idx].1[0]));
-            }
-            let loc_rows = self
-                .decode_lazy_ir_loc_rows(&lazy.raw, slot.offset, slot.count)
-                .map_err(region::Error::Format)?;
-            let Some(idx) = loc_rows.binary_search_by_key(&module, |&(m, _, _)| m).ok() else {
+            let Some((part, loc_offset)) = self
+                .lookup_lazy_ir_loc(&lazy.raw, offset, count, module)
+                .map_err(region::Error::Format)?
+            else {
                 return Ok(None);
             };
-            let (_, part, loc_offset) = loc_rows[idx];
             return self.resolve_ir_loc(module, part, loc_offset).map(Some).map_err(region::Error::Format);
         }
         let rows = self.ir_entry_directory()?.get(ext).map_or(&[][..], Vec::as_slice);
@@ -951,15 +1028,14 @@ impl Images {
         ir_entries: FxHashMap<Arc<str>, (usize, usize)>,
     ) {
         let images = Arc::get_mut(&mut self.mapped).expect("setting the lazy directory before sharing images");
-        let to_lazy = |toc: FxHashMap<Arc<str>, (usize, usize)>, raw: Arc<[u8]>| LazyDirectory {
-            raw,
-            entries: toc
+        images.lazy_entries = OnceLock::from(LazyDirectory {
+            raw: Arc::clone(&raw),
+            entries: entries
                 .into_iter()
                 .map(|(name, (offset, count))| (name, LazyExt { offset, count, resolved: OnceLock::new() }))
                 .collect(),
-        };
-        images.lazy_entries = OnceLock::from(to_lazy(entries, Arc::clone(&raw)));
-        images.lazy_ir_entries = OnceLock::from(to_lazy(ir_entries, raw));
+        });
+        images.lazy_ir_entries = OnceLock::from(LazyIrDirectory { raw, entries: ir_entries });
     }
 
     /// The path of module `n` without extension: where its `.olean` is.

@@ -124,10 +124,31 @@ fn encode_directory(out: &mut Vec<u8>, dir: &Directory) {
     }
 }
 
-fn encode_index(cached: &CachedIndex) -> Vec<u8> {
+fn encode_index_into(cached: &CachedIndex, out: &mut Vec<u8>) {
+    let base = out.len();
+    out.extend_from_slice(LOEI_MAGIC);
+    let bid = cached.build_id.as_bytes();
+    out.extend_from_slice(&u32::try_from(bid.len()).expect("build_id fits u32").to_le_bytes());
+    out.extend_from_slice(bid);
+    let mod_off_pos = out.len();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    encode_directory(out, &cached.directory);
+    encode_directory(out, &cached.ir_directory);
+    let mod_off = (out.len() - base) as u64;
+    out[mod_off_pos..mod_off_pos + 8].copy_from_slice(&mod_off.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(cached.modules.len()).expect("module count fits u32").to_le_bytes());
+    for (a, b, c) in &cached.modules {
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out.extend_from_slice(c);
+    }
+}
+
+fn encode_index_framed(cached: &CachedIndex, key: blake3::Hash) -> Vec<u8> {
     let dir_locs: usize = cached.directory.values().map(Vec::len).sum();
     let ir_locs: usize = cached.ir_directory.values().map(Vec::len).sum();
-    let est = LOEI_MAGIC.len()
+    let est = 64
+        + LOEI_MAGIC.len()
         + 4
         + cached.build_id.len()
         + 8
@@ -136,23 +157,19 @@ fn encode_index(cached: &CachedIndex) -> Vec<u8> {
         + (dir_locs + ir_locs) * LOEI_LOC_LEN
         + 4
         + cached.modules.len() * LOEI_MOD_LEN;
-    let mut out = Vec::with_capacity(est);
-    out.extend_from_slice(LOEI_MAGIC);
-    let bid = cached.build_id.as_bytes();
-    out.extend_from_slice(&u32::try_from(bid.len()).expect("build_id fits u32").to_le_bytes());
-    out.extend_from_slice(bid);
-    let mod_off_pos = out.len();
-    out.extend_from_slice(&0u64.to_le_bytes());
-    encode_directory(&mut out, &cached.directory);
-    encode_directory(&mut out, &cached.ir_directory);
-    let mod_off = out.len() as u64;
-    out[mod_off_pos..mod_off_pos + 8].copy_from_slice(&mod_off.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(cached.modules.len()).expect("module count fits u32").to_le_bytes());
-    for (a, b, c) in &cached.modules {
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        out.extend_from_slice(c);
-    }
+    let mut raw = Vec::with_capacity(est);
+    raw.extend_from_slice(key.as_bytes());
+    raw.extend_from_slice(&[0u8; 32]);
+    encode_index_into(cached, &mut raw);
+    let payload_hash = blake3::hash(&raw[64..]);
+    raw[32..64].copy_from_slice(payload_hash.as_bytes());
+    raw
+}
+
+#[cfg(test)]
+fn encode_index(cached: &CachedIndex) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_index_into(cached, &mut out);
     out
 }
 
@@ -669,17 +686,12 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
         directory,
         ir_directory,
     };
-    let payload = encode_index(&cached);
-    let payload_hash = blake3::hash(&payload);
+    let raw = encode_index_framed(&cached, key);
     // A pruning process may have removed the directory meanwhile: the next process then builds the index again.
-    match crate::env::replace_parts(path, &[key.as_bytes(), payload_hash.as_bytes(), &payload]) {
+    match crate::env::replace_parts(path, &[&raw]) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         r => r?,
     }
-    let mut raw = Vec::with_capacity(64 + payload.len());
-    raw.extend_from_slice(key.as_bytes());
-    raw.extend_from_slice(payload_hash.as_bytes());
-    raw.extend_from_slice(&payload);
     if let Some((raw_arc, dir_toc, ir_toc)) = decode_lazy(raw, key, n) {
         images.set_lazy_entry_directory(raw_arc, dir_toc, ir_toc);
     }

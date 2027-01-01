@@ -1076,7 +1076,7 @@ impl<H: Host> Functions<H> {
 
     /// `(module_idx, decl_offset)` of an unchanged mapped imported function without mapping deferred `Section::Ir`.
     #[inline(always)]
-    pub(crate) fn quick_decl_location(&self, id: usize) -> Option<(usize, u32)> {
+    pub fn quick_decl_location(&self, id: usize) -> Option<(usize, u32)> {
         if id < self.imported.len() && !self.is_changed(id) {
             self.imported.quick_decl_location(id)
         } else {
@@ -3431,6 +3431,13 @@ impl<H: Host> Rt<H> {
     }
 
     fn inline_body_of(&mut self, g: u32) -> Option<Code> {
+        // A callee with native code runs faster called than interpreted inline; check before decoding
+        // a lazy mapped chunk so deferred IR sections stay unmapped for native callees.
+        if self.fns.quick_is_pure_ir(g as usize) == Some(true)
+            && (self.fns.quick_native(g as usize).is_some() || self.has_image_native(g))
+        {
+            return None;
+        }
         let fun = &self.fns[g as usize];
         // A callee with native code runs faster called than interpreted inline.
         if !matches!(fun.kind, Kind::Ir) || core_builtin(fun.name()).is_some() || fun.native.is_some() || self.has_image_native(g) {
@@ -3662,6 +3669,12 @@ impl<H: Host> Rt<H> {
 
     fn call_checked(&mut self, f: u32, args: &[u64]) -> R<u64> {
         if let Some(p) = &mut self.profile { p.call(&self.frames); }
+        if !self.trace
+            && !args.is_empty()
+            && let Some(n) = self.resolve_slot_native(f)
+        {
+            return self.call_native(n, args);
+        }
         let fun = &self.fns[f as usize];
         if let Some((p, own)) = fun.kind.as_prim() {
             if self.trace {

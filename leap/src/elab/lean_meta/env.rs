@@ -1587,8 +1587,10 @@ pub struct Exts {
     extra_owners: NameMap<usize>,
     /// The images' IR regions by address (begin, end, image), for the image that holds a declaration (`extra_owner`).
     ir_regions: Vec<(usize, usize, usize)>,
-    /// `Images::generation()` when `ir_regions` was last built.
-    ir_regions_gen: Option<lean_rt::images::Generation>,
+    /// Whether `ir_regions` has been seeded with already-mapped IR and signature regions.
+    ir_regions_seeded: bool,
+    /// Cursor into `Images::ir_mapped_since` for incrementally indexing deferred IR regions.
+    ir_regions_cursor: usize,
     /// On-demand cache of IR declarations requested by `visible_build_ir_decl` (only decls actually queried by the interpreter).
     build_ir_cache: hashbrown::HashTable<CachedIrDecl>,
     /// Function IDs in dependency images that collide across two dependency modules (`rt.ir_dup_collisions`),
@@ -7908,19 +7910,42 @@ pub(super) fn module_data_is_module<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>) -> u
 }
 
 impl Exts {
-    /// Index the address ranges of the mapped IR and signature parts without reading either part,
-    /// refreshing automatically whenever deferred IR regions are mapped on demand.
-    fn ensure_ir_regions(&mut self, images: &Images) {
-        let cur_gen = images.generation();
-        if self.ir_regions_gen == Some(cur_gen) { return; }
-        self.ir_regions = images.modules().iter().enumerate()
-            .flat_map(|(i, m)| [m.mapped_ir(), m.ir_sig].into_iter().flatten().map(move |r| (r.begin, r.begin + r.size, i)))
-            .collect();
-        self.ir_regions.sort_unstable();
+    fn ensure_is_build_image(&mut self, images: &Images) {
         if self.is_build_image.is_empty() {
             self.is_build_image = images.modules().iter().map(|m| super::is_build_module(&m.name.to_string())).collect();
         }
-        self.ir_regions_gen = Some(cur_gen);
+    }
+
+    /// Index the address ranges of the mapped IR and signature parts without reading either part,
+    /// syncing newly mapped deferred IR regions incrementally in O(new IRs).
+    fn ensure_ir_regions(&mut self, images: &Images) {
+        if !self.ir_regions_seeded {
+            self.ir_regions_seeded = true;
+            self.ir_regions_cursor = images.ir_logged();
+            self.ir_regions = images.modules().iter().enumerate()
+                .flat_map(|(i, m)| [m.mapped_ir(), m.ir_sig].into_iter().flatten().map(move |r| (r.begin, r.begin + r.size, i)))
+                .collect();
+            self.ir_regions.sort_unstable();
+            self.ensure_is_build_image(images);
+            return;
+        }
+        if images.ir_logged() == self.ir_regions_cursor {
+            return;
+        }
+        let mut added = Vec::new();
+        self.ir_regions_cursor = images.ir_mapped_since(self.ir_regions_cursor, &mut added);
+        if added.len() <= 16 {
+            for item in added {
+                let pos = self.ir_regions.partition_point(|r| r.0 < item.0);
+                if self.ir_regions.get(pos).is_none_or(|r| *r != item) {
+                    self.ir_regions.insert(pos, item);
+                }
+            }
+        } else {
+            self.ir_regions.extend(added);
+            self.ir_regions.sort_unstable();
+            self.ir_regions.dedup();
+        }
     }
 }
 
@@ -7939,6 +7964,11 @@ fn extra_owner<C: Core>(rt: &mut Rt<H<C>>, module: Name, n: Ref<'_>) -> Option<u
     if let Some(&i) = rt.host.exts.extra_owners.get(&lean_rt::name::AnyNameRef(n)) { return Some(i); }
     let n_name = n.downcast::<lean::Name>().ok()?;
     let id = rt.find_name(n_name)? as usize;
+    if let Some((i, _)) = rt.fns.quick_decl_location(id) {
+        rt.host.exts.ensure_is_build_image(&rt.host.im);
+        if rt.host.exts.is_build_image.get(i).copied().unwrap_or(false) { return None; }
+        return Some(i);
+    }
     let fun = &rt.fns[id];
     let (name, declaration) = (fun.name(), fun.head.as_ref()?.source_addr());
     rt.host.exts.ensure_ir_regions(&rt.host.im);

@@ -2200,15 +2200,12 @@ impl RegionHeaderCache {
     }
 }
 
-thread_local! {
-    static REGION_HEADERS: std::cell::RefCell<Option<RegionHeaderCache>> = const { std::cell::RefCell::new(None) };
-}
+static REGION_HEADERS: std::sync::OnceLock<std::sync::Mutex<RegionHeaderCache>> = std::sync::OnceLock::new();
 
 fn with_region_headers<R>(f: impl FnOnce(&mut RegionHeaderCache) -> R) -> R {
-    REGION_HEADERS.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        f(guard.get_or_insert_with(RegionHeaderCache::load))
-    })
+    let lock = REGION_HEADERS.get_or_init(|| std::sync::Mutex::new(RegionHeaderCache::load()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
 }
 
 /// Read the known region headers now, for a process that forks others: each that maps a module's cold parts looks them up there.
@@ -2227,21 +2224,20 @@ fn record_region_header(hash: [u8; 32], meta: CachedSectionMeta) {
     });
 }
 
-fn save_region_headers() {
-    REGION_HEADERS.with(|cell| {
-        if let Some(cache) = cell.borrow_mut().as_mut() {
-            cache.save();
-        }
-    });
+pub(crate) fn save_region_headers() {
+    if let Some(lock) = REGION_HEADERS.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.save();
+    }
 }
 
-/// Prefault header + root pages of uncached reachable artifact `Section::Entries` and `Section::Ir` in parallel
-/// before `Images::imported` opens and maps them sequentially.
+/// Prefault header + root pages of uncached reachable legacy artifact `Section::Entries` (those without a
+/// separate `Section::Ir`) in parallel before `Images::imported` opens and maps them sequentially.
 fn prefault_artifact_headers(roots: &[String]) {
     use std::os::unix::fs::FileExt;
     let toolchain = toolchain_set();
     let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
-    let items: Vec<(std::path::PathBuf, Option<(u64, usize)>, Option<(u64, usize)>)> = DEPENDENCY_IMAGES.with(|deps| {
+    let items: Vec<(std::path::PathBuf, u64, usize)> = DEPENDENCY_IMAGES.with(|deps| {
         let deps = deps.borrow();
         STARTUP_PACK.with(|pack_cell| {
             let pack = pack_cell.borrow();
@@ -2267,38 +2263,29 @@ fn prefault_artifact_headers(roots: &[String]) {
                 let has_ir_section = d.directory.has_section(crate::artifact::Section::Ir);
                 // Both `Section::Entries` and `Section::Ir` are deferred whenever `Section::Ir` is separate;
                 // only prefault `Section::Entries` for legacy artifacts whose IR lives inside it.
-                let entries = (!has_ir_section)
-                    .then(|| d.directory.place(crate::artifact::Section::Entries).ok().and_then(|(o, l, h)| {
-                        let hit = in_pack(&h) || cached_region_header(&h).is_some_and(|c| c.parts_rel[0] != 0 && c.parts_rel[1] != 0 && c.parts_rel[2] != 0);
-                        (!hit).then_some((o as u64, l))
-                    }))
-                    .flatten();
-                let ir: Option<(u64, usize)> = None;
-                if entries.is_some() || ir.is_some() {
-                    out.push((d.path.clone(), entries, ir));
+                if !has_ir_section
+                    && let Ok((o, l, h)) = d.directory.place(crate::artifact::Section::Entries)
+                {
+                    let hit = in_pack(&h) || cached_region_header(&h).is_some_and(|c| c.parts_rel[0] != 0 && c.parts_rel[1] != 0 && c.parts_rel[2] != 0);
+                    if !hit {
+                        out.push((d.path.clone(), o as u64, l));
+                    }
                 }
             }
             out
         })
     });
     if items.len() < 32 { return; }
-    crate::build::par::map(&items, |(path, entries, ir)| {
+    crate::build::par::map(&items, |(path, off, len)| {
         let Ok(f) = std::fs::File::open(path) else { return };
         let mut buf = [0u8; 4096];
-        if let Some((off, len)) = *entries {
-            lean_rt::region::advise_random(&f, off as usize, len);
-            let head = len.min(4096);
-            let _ = f.read_at(&mut buf[..head], off);
-            if len > 4096 {
-                // Compacted regions are written post-order, so the root object sits at the tail of the section.
-                let tail_len = (len - 4096).min(4096);
-                let _ = f.read_at(&mut buf[..tail_len], off + (len - tail_len) as u64);
-            }
-        }
-        if let Some((off, len)) = *ir {
-            lean_rt::region::advise_random(&f, off as usize, len);
-            let head = len.min(4096);
-            let _ = f.read_at(&mut buf[..head], off);
+        lean_rt::region::advise_random(&f, *off as usize, *len);
+        let head = (*len).min(4096);
+        let _ = f.read_at(&mut buf[..head], *off);
+        if *len > 4096 {
+            // Compacted regions are written post-order, so the root object sits at the tail of the section.
+            let tail_len = (*len - 4096).min(4096);
+            let _ = f.read_at(&mut buf[..tail_len], *off + (*len - tail_len) as u64);
         }
     });
 }
@@ -3700,6 +3687,7 @@ impl<C: Core> Meta<C> {
             }
         }
         log_meta("resolve_and_inits");
+        save_region_headers();
         let macro_attr = lean_rt::calls::macro_attribute(&mut rt).expect("the macro attribute");
         let tactic_attr = lean_rt::calls::tactic_elab_attribute(&mut rt).expect("a builtin elaborator attribute");
         let term_attr = lean_rt::calls::term_elab_attribute(&mut rt).expect("a builtin elaborator attribute");

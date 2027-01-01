@@ -240,9 +240,12 @@ pub(crate) struct Store {
     images: Vec<PreparedImage>,
     /// Index into `images` by `Images` module index (`u32::MAX` = absent).
     by_module: Vec<u32>,
-    /// Sorted `(begin, end, img_idx)` for currently mapped images, refreshed lazily when `images_gen` advances.
+    /// Sorted `(begin, end, img_idx)` for currently mapped images, updated incrementally via `ir_cursor`.
     by_addr: Vec<(usize, usize, u32)>,
-    images_gen: Option<crate::images::Generation>,
+    /// Whether `by_addr` has been seeded with eagerly mapped images.
+    by_addr_seeded: bool,
+    /// Cursor into `Images::ir_mapped_since` for O(newly mapped IRs) updates.
+    ir_cursor: usize,
     /// Populated lazily on the first prepared-file load; indexes `images` by name without cloning module names.
     by_name: Option<hashbrown::HashTable<u32>>,
     /// Reusable buffer for encoding lookup function names without per-call heap allocations.
@@ -264,14 +267,11 @@ fn hex(b: &[u8]) -> String {
 
 impl Store {
     fn sync_mapped_ranges(&mut self, im: Option<&crate::images::Images>) {
-        if let Some(im) = im {
-            let cur_gen = im.generation();
-            if self.images_gen == Some(cur_gen) {
-                return;
-            }
+        if !self.by_addr_seeded {
             self.by_addr.clear();
             for (idx, m) in self.images.iter_mut().enumerate() {
                 if m.size == 0
+                    && let Some(im) = im
                     && let Some(mod_idx) = m.module_idx
                     && let Some(r) = im.modules().get(mod_idx).and_then(|im_m| im_m.mapped_ir())
                 {
@@ -283,16 +283,37 @@ impl Store {
                 }
             }
             self.by_addr.sort_unstable_by_key(|&(b, _, _)| b);
-            self.images_gen = Some(cur_gen);
-        } else if self.images_gen.is_none() {
-            self.by_addr.clear();
-            for (idx, m) in self.images.iter().enumerate() {
-                if m.size > 0 {
-                    self.by_addr.push((m.begin, m.begin.saturating_add(m.size), idx as u32));
+            self.ir_cursor = im.map_or(0, crate::images::Images::ir_logged);
+            self.by_addr_seeded = true;
+            return;
+        }
+        let Some(im) = im else { return };
+        if im.ir_logged() == self.ir_cursor {
+            return;
+        }
+        let mut newly = Vec::new();
+        self.ir_cursor = im.ir_mapped_since(self.ir_cursor, &mut newly);
+        let mut batch = Vec::new();
+        for (begin, end, mod_idx) in newly {
+            if let Some(&idx) = self.by_module.get(mod_idx)
+                && idx != u32::MAX
+            {
+                let m = &mut self.images[idx as usize];
+                if m.size == 0 {
+                    m.begin = begin;
+                    m.size = end.saturating_sub(begin);
+                    batch.push((begin, end, idx));
                 }
             }
+        }
+        if batch.len() <= 8 {
+            for item in batch {
+                let pos = self.by_addr.partition_point(|&(b, _, _)| b < item.0);
+                self.by_addr.insert(pos, item);
+            }
+        } else {
+            self.by_addr.extend(batch);
             self.by_addr.sort_unstable_by_key(|&(b, _, _)| b);
-            self.images_gen = Some(crate::images::Generation::default());
         }
     }
 
@@ -442,7 +463,7 @@ impl<H: Host> Rt<H> {
         }
         self.prepared = Some(Box::new(Store {
             dir, fingerprint: *h.finalize().as_bytes(), images, by_module,
-            by_addr: Vec::new(), images_gen: None, by_name: None, name_buf: Vec::new(),
+            by_addr: Vec::new(), by_addr_seeded: false, ir_cursor: 0, by_name: None, name_buf: Vec::new(),
             files: (0..n).map(|_| None).collect(),
             loaded_order: std::collections::VecDeque::with_capacity(MAX_OPEN_PREP_FILES),
             pending: FxHashMap::default(), hits: 0, recorded: 0,
