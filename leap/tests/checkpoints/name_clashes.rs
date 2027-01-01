@@ -321,7 +321,7 @@ fn dependency_imports_of_two_declarations_of_a_name() {
         ("DiffTyB", "theorem diffTy : 1 + 1 = 3 → True := fun _ => trivial\n"),
         ("DiffLpA", "universe u\ntheorem diffLp : PUnit.{u + 1} = PUnit.{u + 1} := rfl\n"),
         ("DiffLpB", "universe v\ntheorem diffLp : PUnit.{v + 1} = PUnit.{v + 1} := rfl\n"),
-        ("DiffAllA", "mutual\ntheorem diffAll : True := trivial\ntheorem diffAll2 : True := trivial\nend\n"),
+        ("DiffAllA", "import Lean\nopen Lean\nrun_meta do\n  addDecl (.thmDecl { name := `diffAll, levelParams := [], type := mkConst ``True, value := mkConst ``True.intro, all := [`diffAll, `diffAll2] })\n"),
         ("DiffAllB", "theorem diffAll : True := trivial\n"),
         ("ThmAxA", "theorem thmAx : 1 + 1 = 2 := rfl\n"),
         ("ThmAxB", "axiom thmAx : 1 + 1 = 2\n"),
