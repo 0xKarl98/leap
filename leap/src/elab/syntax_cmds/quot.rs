@@ -116,6 +116,15 @@ impl<'a, H: Host> Q<'a, H> {
     fn n(&mut self, s: &str) -> Name {
         self.h.st().names.of(s)
     }
+    /// Lean's `getKind`, also of what isn't typed yet.
+    fn kind_of(&mut self, stx: &Stx) -> Name {
+        match stx {
+            Stx::Node(_, k, _) => *k,
+            Stx::Missing => self.n("missing"),
+            Stx::Atom(_, v) => self.n(&v.to_string()),
+            Stx::Ident(..) => self.n("ident"),
+        }
+    }
     fn kind(&self, stx: &Stx) -> String {
         stx.node_kind().map(|k| self.h.st_ref().names.display(k)).unwrap_or_default()
     }
@@ -309,7 +318,7 @@ impl<'a, H: Host> Q<'a, H> {
     /// name inside `` `(foo| ...) `` (`stx[0]` is atom ``"`(foo|"``).
     fn add_named_quot_info(&mut self, stx: &Stx, k: Name) -> Name {
         if stx.args().len() == 3
-            && let Stx::Atom(info, s) = &stx.args()[0]
+            && let Some(Stx::Atom(info, s)) = stx.args().first()
             && s.len() > 3
             && let (Some(l), Some(r)) = (info.pos(), info.end())
             && r > l + 3
@@ -371,7 +380,7 @@ impl<'a, H: Host> Q<'a, H> {
                 return r;
             }
             _ => {
-                let kn = stx.node_kind().unwrap();
+                let kn = self.kind_of(&stx);
                 if self.h.st_ref().names.last_str(kn) == Some("quot") {
                     let kind = self.h.st_ref().names.prefix(kn);
                     self.add_named_quot_info(&stx, kind)
@@ -520,7 +529,7 @@ impl<'a, H: Host> Q<'a, H> {
                     esc.pop();
                     let null = self.n("null");
                     a[1] = Stx::node(null, esc);
-                    Stx::node(quoted.node_kind().unwrap(), a)
+                    Stx::node(self.kind_of(quoted), a)
                 } else {
                     quoted.clone()
                 };
@@ -1188,13 +1197,13 @@ impl<H: Host> Q<'_, H> {
                     esc.pop();
                     let null = self.n("null");
                     a[1] = Stx::node(null, esc);
-                    Stx::node(quoted.node_kind().unwrap(), a)
+                    Stx::node(self.kind_of(quoted), a)
                 } else {
                     quoted.clone()
                 };
                 let (kind, ident) = match &quoted {
                     Stx::Ident(..) => (self.n("ident"), true),
-                    _ => (quoted.node_kind().unwrap(), false),
+                    _ => (self.kind_of(&quoted), false),
                 };
                 let lit = ["str", "num", "scientific", "char", "name", "fieldIdx"].iter().any(|l| self.h.st_ref().names.display(kind) == *l);
                 Ok(Head::Node { args: quoted.args().to_vec(), quoted, kind, ident, lit })

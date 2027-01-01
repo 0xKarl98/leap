@@ -639,7 +639,8 @@ impl<C: Core> Elab<C> {
         let (mut discrs, mut match_type, mut alts) = (discrs, match_type, alts);
         let mut to_clear: Vec<u32> = Vec::new();
         let base_trees = self.info.trees.len();
-        let mut first: Option<(super::app::ElabSaved<C>, Vec<super::info_tree::Tree>, crate::meta::Ex)> = None;
+        let base = self.save_elab();
+        let mut first: Option<(super::app::ElabBranch<C::Snap>, crate::meta::Ex)> = None;
         loop {
             let s = self.save_elab();
             let (discrs2, to_clear2, match_type2, alts2, refined) = self.match_generalize(discrs.clone(), match_type, alts.clone(), generalizing)?;
@@ -657,12 +658,10 @@ impl<C: Core> Elab<C> {
                 }
             }
             let Some(ex) = failure else { return Ok((discrs2, match_type2, out, first.is_some() || refined)) };
-            let throw = |me: &mut Self, first: Option<(super::app::ElabSaved<C>, Vec<super::info_tree::Tree>, crate::meta::Ex)>, ex: crate::meta::Ex| -> R<(Vec<Discr>, Expr, Vec<(AltLhs, Expr)>, bool)> {
+            let throw = |me: &mut Self, first: Option<(super::app::ElabBranch<C::Snap>, crate::meta::Ex)>, ex: crate::meta::Ex| -> R<(Vec<Discr>, Expr, Vec<(AltLhs, Expr)>, bool)> {
                 match first {
-                    Some((st, trees, e)) => {
-                        me.restore_elab_info(&st);
-                        me.info.trees.truncate(base_trees);
-                        me.info.trees.extend(trees);
+                    Some((attempt, e)) => {
+                        me.goto_failed_attempt(&base, base_trees, &attempt);
                         Err(e)
                     }
                     None => Err(ex),
@@ -682,8 +681,7 @@ impl<C: Core> Elab<C> {
                 return throw(self, first, ex);
             }
             if first.is_none() {
-                let saved_trees = self.info.trees[base_trees..].to_vec();
-                first = Some((self.save_elab(), saved_trees, ex));
+                first = Some((self.failed_attempt(&base, base_trees), ex));
             }
             self.restore_elab_info(&s);
             let exprs: Vec<Expr> = discrs.iter().map(|d| d.expr).collect();
@@ -1168,7 +1166,7 @@ impl<C: Core> Elab<C> {
             if let Some(h) = &d.h {
                 let pe = self.pattern_expr(p);
                 let t = self.mk_eq_heq(d.expr, pe)?;
-                let eq = self.m.push_local(h.ident_name().expect("an identifier"), t, None, BI::Default, false);
+                let eq = self.m.push_local(h.get_id(), t, None, BI::Default, false);
                 self.add_local_var_info(h, eq);
                 out.push(eq);
             }

@@ -378,15 +378,13 @@ impl<C: Core> Elab<C> {
                     cases.push(quoted(Syntax::node(self.k.tactic_case, vec![atom("case"), args, alt.arg(2), body])));
                     quoted(Syntax::node(synth_k, vec![atom("?"), name]))
                 };
-                let mut args = alt.args().to_vec();
-                args[1] = Syntax::node(self.k.null, vec![group.clone()]);
-                args[3] = new_rhs;
-                new_alts.push(Syntax::node(alt_k, args));
+                let alt = alt.set_arg(1, Syntax::node(self.k.null, vec![group.clone()])).set_arg(3, new_rhs);
+                new_alts.push(Syntax::node(alt_k, alt.args().to_vec()));
             }
         }
-        let mut args = stx.args().to_vec();
-        args[5] = Syntax::node(self.k.match_alts, vec![Syntax::node(self.k.null, new_alts)]);
-        let term = Syntax::node(self.k.match_, args);
+        // A `match` that isn't complete can end before its alternatives.
+        let term = stx.set_arg(5, Syntax::node(self.k.match_alts, vec![Syntax::node(self.k.null, new_alts)]));
+        let term = Syntax::node(self.k.match_, term.args().to_vec());
         let term = quoted(Syntax::node(self.k.no_implicit_lambda, vec![atom("no_implicit_lambda%"), term]));
         let refine = quoted(Syntax::node(self.k.tactic_refine, vec![atom("refine"), term]));
         let expanded = Syntax::node(self.k.null, std::iter::once(refine).chain(cases).collect::<Vec<_>>());
