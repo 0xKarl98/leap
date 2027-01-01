@@ -635,9 +635,11 @@ mod tests {
             refused(&slim(n, &entries), "form than its section's");
         }
         refused(&slim(n, &[[0, n, 1, 0, 0, 9, 0]]), "an unknown section form");
+        refused(&slim(n, &[[1, 0, 1, 0, 0, super::PLAIN, 0], [0, 0, 1, 0, 0, super::PLAIN, 0]]), "out of order");
         // Tables of a gigabyte for no names.
         let mut entries = vec![[0, 0, 1, 0, 0, super::PLAIN, 0]; 16];
         entries[super::TABLE_SECTIONS[0]] = [0, 1 << 30, 8, 0, 0, super::TABLE, 0];
+        for e in &mut entries[super::TABLE_SECTIONS[0] + 1..] { e[0] = 1 << 30; }
         refused(&slim(1 << 30, &entries), "another size than the names'");
         // One copy is written, and is not the image that it says.
         assert!(super::rebuild(&slim(n, &copies(1))[..], &base, &mut Vec::new()).unwrap_err().contains("not the image"));
