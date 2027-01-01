@@ -6,8 +6,6 @@ use lean_rt::{interp::{R, Rt}, obj::*, typed::Erased, view::{IoResult, List, Pro
 
 type H<C> = MetaHost<C>;
 
-mod arg_kinds;
-pub(super) use arg_kinds::PatternArgKinds;
 mod attr_support;
 pub(super) use attr_support::{GrindAttrSimprocsCache, SymbolPrioCache, ematch_record_entries};
 mod congruence;
@@ -178,7 +176,6 @@ lean_rt::prim! {
 }
 
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
-    arg_kinds::register(rt);
     congruence::register(rt);
     maps::register(rt);
     nodes::register(rt);
