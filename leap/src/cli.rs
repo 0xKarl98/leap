@@ -8650,7 +8650,7 @@ impl Workspace {
         self.admit_archives_with(plan, native_keys, downloads, &mut |_| {}, cfg)
     }
 
-    /// [`Workspace::admit_archives`], with `image` told of a kernel image that they bring.
+    /// [`Workspace::admit_archives`], with `image` told of the kernel images that they bring.
     fn admit_archives_with(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>,
         downloads: impl IntoIterator<Item = (String, crate::build::dependency_cache::Fetched)>, image: &mut dyn FnMut(ImageOf), cfg: BuildCfg) -> crate::build::dependency_cache::Got
     {
@@ -8668,6 +8668,20 @@ impl Workspace {
         let others = if others.is_empty() { None } else { self.modules_plan(&others, cfg) };
         let mut got = Got::Missing;
         let mut brought = Vec::new();
+        let mut say = |package: &str, admitted: Result<Got, String>| match admitted {
+            Ok(Got::Unpacked { bytes, modules }) => {
+                log_line(cfg, &format!("downloaded {package} ({modules} modules, {} MB) from the leap cache", bytes / 1_000_000));
+                got = match got {
+                    Got::Unpacked { bytes: b, modules: m } => Got::Unpacked { bytes: b + bytes, modules: m + modules },
+                    _ => Got::Unpacked { bytes, modules },
+                };
+            }
+            Ok(Got::Had) => if matches!(got, Got::Missing) { got = Got::Had },
+            Ok(Got::Missing) => {}
+            Err(e) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
+        };
+        // What a build derived from a dependency set is admitted once every package is, so that the workspace's own set is known by then.
+        let mut with_derived = Vec::new();
         for (package, fetched) in downloads {
             match fetched {
                 Fetched::Staged(mut staged) => {
@@ -8691,43 +8705,29 @@ impl Workspace {
                         };
                         let got = staged.admit(&cache, &keys)?;
                         brought.extend(staged.artifacts().copied());
-                        // What the build derived from the dependency set, of the top package, once the package is admitted:
-                        // one that does not come leaves the package's admission as it is.
-                        let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
-                            .filter(|(others, _)| staged.derived_roots().is_some_and(|roots| !has_roots(plan, &package, roots) && has_roots(others, &package, roots)))
-                            .unwrap_or((plan, native_keys));
-                        match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, true, cfg).map(|set| set.expect("each module here or by its header")), &mut || image(ImageOf::Coming)) {
-                            Some(Ok(bytes)) => {
-                                image(ImageOf::Here);
-                                log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000))
-                            }
-                            Some(Err(e)) => {
-                                image(ImageOf::Here);
-                                log_warn(cfg, &format!("warning: the leap cache: {package}: {e}"))
-                            }
-                            None => {}
-                        }
                         Ok(got)
                     })();
-                    // The derived packs' download, whose progress bar may still be drawing, ends before what came is said.
-                    drop(staged);
-                    match admitted {
-                        Ok(Got::Unpacked { bytes, modules }) => {
-                            log_line(cfg, &format!("downloaded {package} ({modules} modules, {} MB) from the leap cache", bytes / 1_000_000));
-                            got = match got {
-                                Got::Unpacked { bytes: b, modules: m } => Got::Unpacked { bytes: b + bytes, modules: m + modules },
-                                _ => Got::Unpacked { bytes, modules },
-                            };
-                        }
-                        Ok(Got::Had) => if matches!(got, Got::Missing) { got = Got::Had },
-                        Ok(Got::Missing) => {}
-                        Err(e) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
-                    }
+                    if admitted.is_ok() { with_derived.push((package, staged, admitted)); } else { say(&package, admitted); }
                 }
-                Fetched::Had => if matches!(got, Got::Missing) { got = Got::Had },
+                Fetched::Had => say(&package, Ok(Got::Had)),
                 Fetched::Missing => {}
             }
         }
+        for (package, mut staged, admitted) in with_derived {
+            // One that does not come leaves the package's admission as it is.
+            let (plan, native_keys) = others.as_ref().map(|(others, keys)| (others, keys))
+                .filter(|(others, _)| staged.derived_roots().is_some_and(|roots| !has_roots(plan, &package, roots) && has_roots(others, &package, roots)))
+                .unwrap_or((plan, native_keys));
+            match staged.admit_derived(&cache, |refs| self.reconstruct_set(plan, native_keys, &package, refs, true, cfg).map(|set| set.expect("each module here or by its header")), &mut || image(ImageOf::Coming)) {
+                Some(Ok(bytes)) => log_line(cfg, &format!("downloaded what a build derived from {package}'s dependency set ({} MB) from the leap cache", bytes / 1_000_000)),
+                Some(Err(e)) => log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")),
+                None => {}
+            }
+            // The derived packs' download, whose progress bar may still be drawing, ends before what came is said.
+            drop(staged);
+            say(&package, admitted);
+        }
+        image(ImageOf::Here);
         // What came holds partial artifacts, which the next build that succeeds completes after it.
         if matches!(got, Got::Unpacked { .. }) && let Err(e) = self.to_complete().add(&brought) { log_warn(cfg, &format!("warning: {e}")); }
         got
@@ -9774,7 +9774,7 @@ impl Workspace {
         // What a first file reads of the dependencies is made while the kernel image downloads.
         let mut warming = None;
         let got = self.admit_archives_with(&plan, &native_keys, downloads, &mut |image| match image {
-            ImageOf::Coming if !full => {
+            ImageOf::Coming if !full && warming.is_none() => {
                 warming = self.first_set(&plan, &native_keys, cfg).and_then(|set| self.start_ready(&plan, &set, SetImage::Coming, cfg));
             }
             ImageOf::Coming => {}
@@ -14672,7 +14672,8 @@ fn own_build(cmd: &mut Command) {
     cmd.env_remove(crate::build::DEFER_ROOTS).env_remove(crate::build::ONLY_CACHED);
 }
 
-/// A kernel image that archives bring ([`Workspace::admit_archives_with`]): all that they hold is admitted but it, and then it is too, or refused.
+/// The kernel images that archives bring ([`Workspace::admit_archives_with`]): one is on its way, the archives' artifacts being admitted, all of them;
+/// and none is any more, each is admitted or refused.
 enum ImageOf {
     Coming,
     Here,
