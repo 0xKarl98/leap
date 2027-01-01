@@ -1543,7 +1543,8 @@ impl Meta {
         }
         let all = self.ctx_fvars(self.lctx);
         let pos: FxHashMap<u32, usize> = all.iter().enumerate().map(|(i, &y)| (y, i)).collect();
-        let ids: Vec<u32> = xs.iter().map(|&x| self.fvar_id(x)).collect();
+        // By the context's declarations: a term may name a variable by another (an alias).
+        let ids: Vec<u32> = xs.iter().map(|&x| self.fvar_id(x)).map(|x| self.local_fvar(self.lctx, x).unwrap_or(x)).collect();
         let (Some(&start), Some(&stop)) = (pos.get(&ids[0]), pos.get(ids.last().unwrap())) else { return self.mk_lambda_eta(xs, v) };
         // `hasLetDeclsInBetween`: none when the first argument does not come before the last.
         // `LocalDecl.isLet`: a `have` (`nondep`) is not a `let`.
@@ -1578,6 +1579,7 @@ impl Meta {
             }
             match self.st.get(e) {
                 E::FVar(y) => {
+                    let y = self.local_fvar(self.lctx, y).unwrap_or(y);
                     if self.fvars[y as usize].val.is_some() && !self.fvars[y as usize].nondep && pos.get(&y).is_some_and(|&p| p > start) {
                         set.insert(y);
                     }

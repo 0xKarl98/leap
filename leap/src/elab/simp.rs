@@ -6173,7 +6173,7 @@ impl<C: Core> Elab<C> {
     fn dsimp_at_core(&mut self, ctx: &mut SimpCtx, mut g: u32, xs: &[u32], target: bool, goals: &mut Vec<u32>) -> R<()> {
         // `dsimpGoal`: the hypotheses by their place in the context, which `replace_local_defeq` keeps.
         let order = self.m.ctx_fvars(self.m.lctx());
-        let places: Vec<usize> = xs.iter().filter_map(|x| order.iter().position(|y| y == x)).collect();
+        let places: Vec<usize> = xs.iter().filter_map(|&x| self.m.st_ref().fvar_pos(&order, x)).collect();
         let mut progress = false;
         for i in places {
             self.goal_type(g);

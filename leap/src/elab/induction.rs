@@ -314,9 +314,7 @@ impl<C: Core> Elab<C> {
         let mut s: Vec<u32> = Vec::new();
         let mut todo: Vec<u32> = Vec::new();
         for &t in targets {
-            if let E::FVar(x) = self.m.st_ref().get(t) {
-                todo.push(x);
-            }
+            todo.extend(self.local_of(t));
             let tt = self.m.infer(t)?;
             todo.extend(self.fvars_of(tt));
         }
@@ -343,10 +341,7 @@ impl<C: Core> Elab<C> {
         let forbidden2 = self.generalization_forbidden(&[elim])?;
         let mut forbidden = forbidden1.clone();
         forbidden.extend(forbidden2.iter().copied());
-        let mut s: Vec<u32> = targets.iter().filter_map(|&t| match self.m.st_ref().get(t) {
-            E::FVar(x) => Some(x),
-            _ => None,
-        }).collect();
+        let mut s: Vec<u32> = targets.iter().filter_map(|&t| self.local_of(t)).collect();
         let mut r = Vec::new();
         for y in self.m.ctx_fvars(self.m.lctx()) {
             if forbidden.contains(&y) {
@@ -383,7 +378,7 @@ impl<C: Core> Elab<C> {
             }
         }
         let order = self.m.ctx_fvars(self.m.lctx());
-        r.sort_by_key(|x| order.iter().position(|y| y == x));
+        r.sort_by_key(|&x| self.m.st_ref().fvar_pos(&order, x));
         self.revert(g, &r, false)
     }
 
@@ -555,10 +550,8 @@ impl<C: Core> Elab<C> {
         };
         match (self.m.st_ref().get(a), self.m.st_ref().get(b)) {
             (E::FVar(x), E::FVar(y)) => {
-                let order = self.m.ctx_fvars(self.m.lctx());
-                let px = order.iter().position(|&z| z == x);
-                let py = order.iter().position(|&z| z == y);
-                subst(self, px < py, fsub)
+                let lctx = self.m.lctx();
+                subst(self, self.m.local_index(lctx, x) < self.m.local_index(lctx, y), fsub)
             }
             (E::FVar(_), _) => subst(self, false, fsub),
             (_, E::FVar(_)) => subst(self, true, fsub),

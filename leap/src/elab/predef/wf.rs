@@ -718,11 +718,13 @@ impl<C: Core> Elab<C> {
                 }
                 let (ca, cb) = (self.m.mdecl(a).lctx, self.m.mdecl(b).lctx);
                 let (fa, fb) = (self.m.ctx_fvars(ca), self.m.ctx_fvars(cb));
-                if fb.starts_with(&fa) {
+                let is_prefix = |a: &[u32], b: &[u32]| a.len() <= b.len() && a.iter().zip(b).all(|(&x, &y)| self.m.st_ref().same_fvar(x, y));
+                let (a_in_b, b_in_a) = (is_prefix(&fa, &fb), is_prefix(&fb, &fa));
+                if a_in_b {
                     let ea = self.m.st().mvar(a);
                     self.m.assign(b, ea);
                     keep[j] = false;
-                } else if fa.starts_with(&fb) {
+                } else if b_in_a {
                     let eb = self.m.st().mvar(b);
                     self.m.assign(a, eb);
                     keep[i] = false;

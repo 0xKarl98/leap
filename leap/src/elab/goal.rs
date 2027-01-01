@@ -89,6 +89,13 @@ impl<C: Core> Elab<C> {
         self.m.instantiate_mvars(ty)
     }
 
+    /// The variable that the term `e` is, by its declaration in the current context: a term may name a variable by another of
+    /// its declarations (an alias).
+    pub(super) fn local_of(&self, e: Expr) -> Option<u32> {
+        let E::FVar(x) = self.m.st_ref().get(e) else { return None };
+        Some(self.m.local_fvar(self.m.lctx(), x).unwrap_or(x))
+    }
+
     /// Whether `e` mentions the free variable `x`.
     pub(super) fn depends_on(&mut self, e: Expr, x: u32) -> bool {
         self.fvar_dependency(e, x, false)

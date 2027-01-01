@@ -639,7 +639,7 @@ impl<C: Core> Elab<C> {
         // `sortFVarIds`: cleared from the last in the context.
         let mut xs = self.local_ids(&stx.arg(1))?;
         let order = self.m.ctx_fvars(self.m.lctx());
-        xs.sort_by_key(|x| order.iter().position(|y| y == x));
+        xs.sort_by_key(|&x| self.m.st_ref().fvar_pos(&order, x));
         for &x in xs.iter().rev() {
             g = self.clear(g, x)?;
         }

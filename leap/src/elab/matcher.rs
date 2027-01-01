@@ -2565,6 +2565,11 @@ impl<C: Core> Elab<C> {
                 let v = self.m.fdecl(x).val.unwrap();
                 self.closure_expr(cl, v)?
             }
+            // One that the term names by another of its declarations is the context's, and one parameter with it.
+            E::FVar(x) if let Some(local) = self.local_of(e).filter(|&local| local != x) => {
+                let local = self.m.st().fvar(local);
+                self.closure_expr(cl, local)?
+            }
             E::FVar(x) => {
                 let d = self.m.fdecl(x).clone();
                 let saved = self.m.lctx();

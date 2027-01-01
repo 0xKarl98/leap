@@ -749,8 +749,8 @@ impl<C: Core> Elab<C> {
             let t = self.m.instantiate_mvars(t);
             self.collect_fvars_into(t, &mut fvs);
         }
-        let is_fvar_in = |me: &Self, es: &[Expr], x: u32| es.iter().any(|&e| me.m.st_ref().get(e) == E::FVar(x));
-        let index_fvars: Vec<u32> = indices.iter().filter_map(|&e| match self.m.st_ref().get(e) { E::FVar(x) => Some(x), _ => None }).collect();
+        let is_fvar_in = |me: &Self, es: &[Expr], x: u32| es.iter().any(|&e| me.local_of(e) == Some(x));
+        let index_fvars: Vec<u32> = indices.iter().filter_map(|&e| self.local_of(e)).collect();
         let mut chosen = index_fvars.clone();
         for x in fvs {
             if is_fvar_in(self, discrs, x) || is_fvar_in(self, indices, x) || chosen.contains(&x) {
@@ -775,7 +775,8 @@ impl<C: Core> Elab<C> {
                 continue;
             }
             match self.m.st_ref().get(e) {
-                E::FVar(x) => {
+                E::FVar(_) => {
+                    let x = self.local_of(e).expect("a variable");
                     if !out.contains(&x) {
                         out.push(x);
                     }
@@ -1034,10 +1035,7 @@ impl<C: Core> Elab<C> {
     /// (`mkGeneralizationForbiddenSet`), auxiliary declarations, instance-implicit variables and dependent `let`s
     /// (`LocalDecl.isLet`; a `have`'s is generalized).
     fn fvars_to_generalize(&mut self, discrs: &[Discr]) -> Vec<u32> {
-        let ds: Vec<u32> = discrs.iter().filter_map(|d| match self.m.st_ref().get(d.expr) {
-            E::FVar(x) => Some(x),
-            _ => None,
-        }).collect();
+        let ds: Vec<u32> = discrs.iter().filter_map(|d| self.local_of(d.expr)).collect();
         if ds.is_empty() {
             return Vec::new();
         }
@@ -1046,9 +1044,9 @@ impl<C: Core> Elab<C> {
         let mut forbidden: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         let mut todo: Vec<u32> = Vec::new();
         for d in discrs {
-            match self.m.st_ref().get(d.expr) {
-                E::FVar(x) => todo.push(x),
-                _ => {
+            match self.local_of(d.expr) {
+                Some(x) => todo.push(x),
+                None => {
                     if let Ok(t) = self.m.infer(d.expr) {
                         forbidden.extend(self.fvars_of(t));
                     }
@@ -1127,6 +1125,7 @@ impl<C: Core> Elab<C> {
         let lctx = self.m.lctx();
         let mut drop = Vec::new();
         for &x in to_clear.iter().rev() {
+            let x = self.m.local_fvar(lctx, x).unwrap_or(x);
             if self.expr_depends_on(mt2, x) {
                 continue;
             }
