@@ -158,10 +158,21 @@ def withLeapExecutables (ws : Workspace) : Workspace :=
       return exe.file
   ws.addFacetConfig build.toFacetConfig
 
+/-- The installation of Lean in `sysroot` that Lake's builds use. With a C compiler of the system's, a link with Lean's
+own flags names libraries the system need not have (`-lcadical`, `-luv`): leap's placeholders for them
+(`link_placeholders`) are searched last, after the system's directories, which a plain `-L` would hide. -/
+def nativesInstall (sysroot : System.FilePath) : BaseIO LeanInstall := do
+  let install ← LeanInstall.get sysroot (collocated := true)
+  if !install.customCc then return install
+  let placeholders := #["-Xlinker", s!"-L{sysroot / "lib" / "placeholders"}"]
+  return { install with
+    linkSharedFlags := install.linkSharedFlags ++ placeholders
+    ccLinkSharedFlags := install.ccLinkSharedFlags ++ placeholders }
+
 /-- The configuration under which the packages' post-update hooks run: they build with `nativesSysroot`, and without Lake's cache. -/
 unsafe def loadConfigForHooks (installPath nativesSysroot : String) : IO LoadConfig := do
   let config ← loadConfigHere installPath
-  let install ← LeanInstall.get (System.FilePath.mk nativesSysroot) (collocated := true)
+  let install ← nativesInstall (System.FilePath.mk nativesSysroot)
   return { config with lakeEnv := { config.lakeEnv with lean := install, lake := .ofLean install, noCache := true } }
 
 /-- Run the post-update hooks of the packages of `ws`, which is unlocked: they can start `lake` in it. -/
@@ -928,7 +939,7 @@ with the same workspace configuration while loading the workspace under the shar
 ambient process environment. -/
 unsafe def withNativesSysroot (ws : Workspace) (nativesSysroot : System.FilePath)
     (sdkLibDir? : Option System.FilePath := none) : IO Workspace := do
-  let install ← LeanInstall.get nativesSysroot (collocated := true)
+  let install ← nativesInstall nativesSysroot
   let install := match sdkLibDir? with
     | some dir =>
       if !install.customCc then

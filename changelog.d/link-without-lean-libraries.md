@@ -1,0 +1,1 @@
+- A package that links a shared library with Lean's own flags, such as with Lake's `buildLeanSharedLib`, builds on Linux with the system's C compiler ([#1727](https://github.com/zksecurity/leap/issues/1727)). If the library needs GMP, libuv, OpenSSL or libc++ and the system lacks it, leap names it.

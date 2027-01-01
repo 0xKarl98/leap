@@ -597,7 +597,22 @@ impl Dynlib {
         let p = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
         // SAFETY: `p` is a NUL-terminated path.
         let h = unsafe { libc::dlopen(p.as_ptr(), flags) };
-        if h.is_null() { Err(format!("loading {}: {}", path.display(), dlerror_string())) } else { Ok(Self(h)) }
+        if h.is_null() {
+            let error = dlerror_string();
+            let missing = error.rsplit_once("undefined symbol: ").and_then(|(_, symbol)| missing_library_error(path, symbol.split([' ', ',']).next()?));
+            return Err(missing.unwrap_or_else(|| format!("loading {}: {error}", path.display())));
+        }
+        let loaded = Self(h);
+        // With lazy binding, a call of a function that nothing defines would end the process.
+        if flags & libc::RTLD_LAZY != 0 {
+            for symbol in crate::elf::undefined_symbols(path).unwrap_or_default() {
+                if let Some(error) = missing_library_error(path, &symbol)
+                    && loaded.symbol_addr(&symbol).is_none() && symbol_address(&symbol).is_none() {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(loaded)
     }
 
     pub fn load(path: &str) -> Result<Self, String> {
@@ -630,13 +645,28 @@ impl Drop for Dynlib {
 /// A symbol's address in a loaded library (`Lean.Dynlib.Symbol`).
 pub struct DynlibSymbol(#[allow(dead_code)] *mut c_void);
 
+/// The library beside Lean's own that the function `symbol` is of, among those a Lean toolchain brings along and a link
+/// with its flags names, and Debian's package for building with it.
+fn missing_library(symbol: &str) -> Option<(&'static str, &'static str)> {
+    const OPENSSL: [&str; 20] = ["SSL_", "TLS_", "OPENSSL_", "CRYPTO_", "EVP_", "ERR_", "BIO_", "X509_", "PEM_", "RAND_",
+        "BN_", "RSA_", "EC_", "ECDSA_", "DH_", "HMAC_", "SHA256", "ASN1_", "PKCS", "OSSL_"];
+    if symbol.starts_with("__gmp") { return Some(("GMP", "libgmp-dev")); }
+    if symbol.starts_with("uv_") { return Some(("libuv", "libuv1-dev")); }
+    if OPENSSL.iter().any(|prefix| symbol.starts_with(prefix)) { return Some(("OpenSSL", "libssl-dev")); }
+    // The names of `std::__1`, libc++'s namespace.
+    (symbol.starts_with("_ZNSt3__1") || symbol.starts_with("_ZNKSt3__1")).then_some(("libc++", "libc++-dev libc++abi-dev"))
+}
+
+fn missing_library_error(lib: &std::path::Path, symbol: &str) -> Option<String> {
+    let (name, package) = missing_library(symbol)?;
+    Some(format!("{} uses {name} (`{symbol}`), which this system doesn't have. Install it with its development files \
+        ({package} on Debian and Ubuntu) and delete this file, so that the next build links it again", lib.display()))
+}
+
 /// Load a shared library with global symbol visibility (`RTLD_GLOBAL`), lazily when `lazy` is true.
 fn load_library(lib: &std::path::Path, lazy: bool) -> Result<(), String> {
-    let path = std::ffi::CString::new(lib.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    let flags = (if lazy { libc::RTLD_LAZY } else { libc::RTLD_NOW }) | libc::RTLD_GLOBAL;
-    if unsafe { libc::dlopen(path.as_ptr(), flags) }.is_null() {
-        return Err(format!("loading {}: {}", lib.display(), dlerror_string()));
-    }
+    let loaded = Dynlib::open_path(lib, (if lazy { libc::RTLD_LAZY } else { libc::RTLD_NOW }) | libc::RTLD_GLOBAL)?;
+    std::mem::forget(loaded);
     Ok(())
 }
 
