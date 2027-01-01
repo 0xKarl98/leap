@@ -65,6 +65,7 @@ const TAG_HEADER: u8 = 0x01;
 const TAG_DEF_NAME_STR: u8 = 0x02;
 const TAG_DEF_NAME_NUM: u8 = 0x03;
 const TAG_DEF_LEVEL: u8 = 0x04;
+const TAG_PARTIAL: u8 = 0x05;
 const TAG_MODULE: u8 = 0x10;
 const TAG_ERROR: u8 = 0xFE;
 const TAG_EOF: u8 = 0xFF;
@@ -308,7 +309,7 @@ fn load_set_index(set_dir: &Path) -> Result<FxHashMap<String, (PathBuf, Hash)>, 
             return Err(format!("{}:{}: malformed modules.txt line", mod_file.display(), lineno + 1));
         };
         let hash = crate::artifact::of_hex(hex)
-            .map_err(|e| format!("{}:{}: invalid artifact hash: {e}", mod_file.display(), lineno + 1))?;
+            .map_err(|_| format!("{}:{}: invalid artifact hash", mod_file.display(), lineno + 1))?;
         let path = arts_dir.join(format!("{hex}.oleap"));
         map.insert(module.to_string(), (path, hash));
     }
@@ -494,7 +495,8 @@ fn collect_oleap_unexposed_defs(
 
 fn read_module_meta(
     module: &str,
-    source: &ChildModSource,
+    source: &mut ChildModSource,
+    partials: Option<&Mutex<Vec<Hash>>>,
     all_parts: bool,
     scan_index: bool,
     olean_pool: &mut OleanBufPool,
@@ -530,7 +532,16 @@ fn read_module_meta(
             Ok((is_module, imports, index))
         }
         ChildModSource::Oleap { path, hash } => {
-            let art = open_regular_artifact(module, path, hash)?;
+            let mut art = open_regular_artifact(module, path, hash)?;
+            if let Some(partials) = partials && art.is_partial() {
+                // The sandbox cannot relink the set. Discover and decode from the user's
+                // store, where a completed artifact replaces the prefix by rename.
+                *path = crate::artifact::path(&crate::artifact::user_cache().join("artifacts"), hash);
+                art = open_regular_artifact(module, path, hash)?;
+                if art.is_partial() {
+                    partials.lock().unwrap().push(*hash);
+                }
+            }
             let mod_bytes = art.section_lazy(ArtifactSection::Module).map_err(|e| format!("{module}: {e}"))?;
             let md: FastModHeader =
                 serde_json::from_slice(mod_bytes).map_err(|e| format!("{module}: decode ModuleData: {e}"))?;
@@ -1448,6 +1459,7 @@ struct ChildTopoNode {
 
 fn child_discover_topo(
     resolver: &mut ChildResolver,
+    partials: Option<&Mutex<Vec<Hash>>>,
     targets: &[String],
     all_parts: bool,
     pre_scan_imports: bool,
@@ -1480,7 +1492,6 @@ fn child_discover_topo(
                 }
                 e
             })?;
-            init_state.resolved.insert(r.clone(), src.clone());
             init_state.queue.push_back((r.clone(), src, false));
         }
     }
@@ -1516,8 +1527,8 @@ fn child_discover_topo(
                         g = cv.wait(g).unwrap();
                     }
                 };
-                let (name, src, scan) = task;
-                let res = read_module_meta(&name, &src, all_parts, scan, &mut olean_pool);
+                let (name, mut src, scan) = task;
+                let res = read_module_meta(&name, &mut src, partials, all_parts, scan, &mut olean_pool);
                 match res {
                     Ok((is_module, imports, pre_idx)) => {
                         // Identify newly discovered imports under `state`, resolve their paths under `resolver_mx`.
@@ -1530,6 +1541,7 @@ fn child_discover_topo(
                                     v.push((imp.module.clone(), pre_scan_imports && !is_t));
                                 }
                             }
+                            g.resolved.insert(name.clone(), src);
                             g.metas.insert(name, (is_module, imports, pre_idx));
                             v
                         };
@@ -1554,7 +1566,6 @@ fn child_discover_topo(
                             }
                         } else {
                             for (n, s, sc) in resolved_batch {
-                                g.resolved.insert(n.clone(), s.clone());
                                 g.queue.push_back((n, s, sc));
                             }
                         }
@@ -3607,8 +3618,10 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
     let mut resolver = ChildResolver::new(&req)?;
     let skip_import_proofs = req.skip_import_thm_proofs && !req.fresh;
     let n_threads = req.decode_threads.unwrap_or_else(|| kernel_threads().get()).max(1);
+    let partials = req.sandbox_ro_paths.as_ref().map(|_| Mutex::new(Vec::new()));
     let mut topo = child_discover_topo(
         &mut resolver,
+        partials.as_ref(),
         &req.targets,
         req.fresh,
         skip_import_proofs,
@@ -3617,6 +3630,15 @@ fn run_decode_child<W: Write>(req: DecodeRequest, writer: &mut WireWriter<W>) ->
     )?;
     let discover_ms = t_disc.elapsed().as_millis() as u64;
 
+    if let Some(partials) = partials {
+        let hashes = partials.into_inner().unwrap();
+        if !hashes.is_empty() {
+            return writer.u8(TAG_PARTIAL)
+                .and_then(|()| writer.bytes(bytemuck::cast_slice(&hashes)))
+                .and_then(|()| writer.w.flush())
+                .map_err(|e| format!("child pipe write: {e}"));
+        }
+    }
     writer.write_header(resolver.used_release_core, &topo).map_err(|e| format!("child pipe write: {e}"))?;
 
     let t_dec = Instant::now();
@@ -5669,8 +5691,36 @@ fn feed_module_flat(
     Ok(())
 }
 
-/// Spawn the fresh isolated decoder child process and send `req` on its stdin.
+/// Only the hashes come from the decoder. Paths and download locations come from the user's cache.
+fn complete_decoder_partials(bytes: &[u8]) -> Result<(), String> {
+    let hashes: &[Hash] = bytemuck::try_cast_slice(bytes).map_err(|_| "invalid decoder artifact hashes")?;
+    if hashes.is_empty() {
+        return Err("empty decoder artifact request".into());
+    }
+    super::partial::complete_all(&crate::artifact::user_cache(), hashes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A confined decoder may request one batch of deferred proofs before replay.
 fn spawn_decoder_child(req: &DecodeRequest) -> Result<(std::process::Child, WireReader<BufReader<std::process::ChildStdout>>), String> {
+    use std::io::BufRead;
+    let (child, mut reader) = spawn_decoder_once(req)?;
+    let mut child = Decoder(Some(child));
+    if req.sandbox_ro_paths.is_some()
+        && reader.r.fill_buf().map_err(|e| format!("decoder pipe read: {e}"))?.first() == Some(&TAG_PARTIAL)
+    {
+        reader.u8()?;
+        let bytes = reader.bytes()?;
+        finish_child(child.0.take().unwrap(), &mut reader)?;
+        complete_decoder_partials(&bytes)?;
+        // The next stream must start with a normal header or error, never another request.
+        return spawn_decoder_once(req);
+    }
+    Ok((child.0.take().unwrap(), reader))
+}
+
+/// Spawn the fresh isolated decoder child process and send `req` on its stdin.
+fn spawn_decoder_once(req: &DecodeRequest) -> Result<(std::process::Child, WireReader<BufReader<std::process::ChildStdout>>), String> {
     let exe = std::env::current_exe().map_err(|e| format!("locate current executable: {e}"))?;
     let mut child = Command::new(&exe)
         .arg("--leanchecker-decode-child")
@@ -6322,10 +6372,12 @@ fn finalize_axioms(
     (used_axioms, illegal_axioms)
 }
 
-/// Complete any partial `.oleap` artifacts in `req.oleap_set_dir` that will need full theorem proofs,
-/// in the unsandboxed parent before spawning any decoder child (which `leap check` confines with
-/// read-only Landlock and no network).
+/// Complete partial artifacts in place only for trusted sets. Even the manifest and lock
+/// files of a sandboxed build can be symlinks chosen by the project.
 fn complete_oleap_set_for_request(req: &DecodeRequest) -> Result<(), String> {
+    if req.sandbox_ro_paths.is_some() {
+        return Ok(());
+    }
     let Some(ref set_dir) = req.oleap_set_dir else {
         return Ok(());
     };
@@ -7358,6 +7410,38 @@ mod tests {
     }
 
     #[test]
+    fn sandboxed_check_leaves_the_build_set_to_the_decoder() {
+        use std::os::unix::fs::symlink;
+        let root = leap_sys::fs::create_private_dir(&std::env::temp_dir(), "leap-check").unwrap();
+        let set = root.join("set");
+        fs::create_dir_all(set.join("artifacts")).unwrap();
+        fs::write(set.join("format"), crate::artifact::hex(&crate::artifact::toolchain())).unwrap();
+        fs::write(set.join("head.jsonl"), "").unwrap();
+        fs::write(set.join(super::super::deps::BUILTIN_PARSER), "").unwrap();
+        fs::write(set.join("modules.txt"), "").unwrap();
+        symlink("../readers", set.join(".readers.lock")).unwrap();
+        symlink("../update", set.join(".update.lock")).unwrap();
+        let req = DecodeRequest {
+            fresh: true, skip_import_thm_proofs: false, targets: vec!["A".into()],
+            oleap_set_dir: Some(set.clone()), lean_path: vec![], release_core_dir: None,
+            report_target_err: false, decode_threads: None, sandbox_ro_paths: Some(vec![set.clone()]),
+        };
+        assert!(super::super::deps::DependencySet::is_complete(&set));
+        complete_oleap_set_for_request(&req).unwrap();
+        assert!(!root.join("readers").exists() && !root.join("update").exists());
+
+        // An incomplete set must not trigger even the fallback manifest read in the parent.
+        fs::remove_file(set.join("format")).unwrap();
+        fs::remove_file(set.join("modules.txt")).unwrap();
+        fs::write(root.join("outside"), "A outside-field").unwrap();
+        symlink("../outside", set.join("modules.txt")).unwrap();
+        complete_oleap_set_for_request(&req).unwrap();
+        let err = load_set_index(&set).unwrap_err();
+        assert!(err.contains("invalid artifact hash") && !err.contains("outside-field"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn complete_oleap_set_completes_for_fresh_and_skips_import_proofs_in_default() {
         let name = "build::leanchecker_stream::tests::complete_oleap_set_completes_for_fresh_and_skips_import_proofs_in_default";
         super::super::partial::tests::in_home(name, 0, &[], || {
@@ -7489,8 +7573,7 @@ mod tests {
             let dm = decode_oleap_mod_direct("Dep", &dep_live, &dep_hash, true).unwrap();
             assert_eq!(dm.consts.len(), 3);
 
-            // 2. Fresh mode (`leap check` / `leanchecker --fresh`) completes `Dep` in the unsandboxed parent
-            //    before spawning any sandboxed decoder child.
+            // 2. `leanchecker --fresh` completes `Dep` in place before starting the decoder.
             std::fs::write(served.join("pack"), &frame).unwrap();
             let fresh_req = DecodeRequest { fresh: true, skip_import_thm_proofs: false, ..default_req.clone() };
             complete_oleap_set_for_request(&fresh_req).unwrap();
@@ -7507,6 +7590,32 @@ mod tests {
             complete_oleap_set_for_request(&stale_req).unwrap();
             assert!(!crate::artifact::Artifact::map(&dep_stale, &dep_hash).unwrap().is_partial());
             assert_eq!(std::fs::read(&dep_stale).unwrap(), dep_whole_bytes);
+
+            // 4. The sandboxed decoder requests the deferred proof by hash. The parent
+            //    completes only its cache, and replay uses it despite the stale set link.
+            super::super::partial::tests::install(&cache, &dep_hash, &url, false);
+            let check_set = root.join("set-check");
+            let dep_check = mk_set(&check_set);
+            let check_req = DecodeRequest {
+                targets: vec!["Dep".into()], oleap_set_dir: Some(check_set.clone()),
+                sandbox_ro_paths: Some(vec![check_set, cache.clone()]), ..stale_req
+            };
+            let mut request = Vec::new();
+            run_decode_child(check_req.clone(), &mut WireWriter::new(&mut request)).unwrap();
+            let mut reader = WireReader::new(&request[..]);
+            assert_eq!(reader.u8().unwrap(), TAG_PARTIAL);
+            let hashes = reader.bytes().unwrap();
+            assert_eq!(hashes, dep_hash);
+            assert!(reader.r.is_empty());
+            assert!(complete_decoder_partials(&hashes[..31]).is_err());
+            assert!(complete_decoder_partials(&[]).is_err());
+            fs::write(served.join("pack"), &frame).unwrap();
+            complete_decoder_partials(&hashes).unwrap();
+            assert_eq!(fs::read(&dep_partial_store).unwrap(), dep_whole_bytes);
+            let mut stream = Vec::new();
+            run_decode_child(check_req.clone(), &mut WireWriter::new(&mut stream)).unwrap();
+            WireReader::new(&stream[..]).read_header(&check_req.targets).unwrap();
+            assert!(Artifact::map(&dep_check, &dep_hash).unwrap().is_partial());
         });
     }
 
