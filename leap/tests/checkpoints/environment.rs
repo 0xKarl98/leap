@@ -1552,7 +1552,7 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         fs::write(path, text).unwrap();
     };
     write("widgets/lakefile.lean", "import Lake\nopen Lake DSL System\n\npackage widgets where\n\ntarget stamp pkg : FilePath := do\n  let file := pkg.dir / \"stamp\"\n  \
-        buildFileUnlessUpToDate' file (IO.FS.writeFile file \"\")\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos where\n  needs := #[stamp]\n\n\
+        buildFileUnlessUpToDate' file (IO.FS.writeFile file \"\")\n  return .pure file\n\n@[default_target]\nlean_lib Widgets\n\nlean_lib Demos\n\nlean_lib Stamped where\n  needs := #[stamp, Demos]\n\n\
         lean_lib Checks where\n  needs := #[Demos, Widgets]\n");
     for (module, text) in [("Widgets", "def widget := 1\n"), ("Demos", "#eval \"the demos are built\"\n"), ("Checks", "def check := 1\n")] {
         write(&format!("widgets/{module}.lean"), text);
@@ -1564,22 +1564,27 @@ fn needs_of_a_lean_package_resolve_in_another_workspace_without_lake() {
         write(&format!("{ws}/Root.lean"), "import Widgets\n");
         write(&format!("{ws}/lean-toolchain"), concat!(env!("LEAN_TOOLCHAIN"), "\n"));
     }
-    // Nothing imports the demos: the library that needs them has them built.
-    let build = |ws: &str| {
+    let build = |ws: &str, target: &str| {
         let mut command = Command::new(&leap);
-        command.current_dir(root.join(ws)).args(["build", "@widgets/Checks"]).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
+        command.current_dir(root.join(ws)).args(["build", target]).env("HOME", &leap_home).env("ELAN_HOME", &elan).env("LEAP_BUILD_CACHE", run_cache())
             .env("LAKE_NO_CACHE", "1").env("LEAP_BUILD_LANES", "1").env_remove("LEAN_PATH").env_remove("LEAP_LEAN_PATH");
         let output = run_fixture_command(&mut command);
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        assert!(output.status.success() && text.contains("the demos are built"), "{ws}:\n{text}");
+        assert!(output.status.success(), "{ws}, {target}:\n{text}");
+        text
     };
     // Each once without a manifest, which Lake makes and reads the configurations for, and anew with it.
     for ws in ["first", "second"] {
-        build(ws);
+        build(ws, "Root");
         fs::remove_dir_all(root.join(ws).join(".lake")).unwrap();
-        build(ws);
+        build(ws, "Root");
     }
     assert!(root.join("first/.lake/leap/config").exists() && !root.join("second/.lake/leap/config").exists(), "the second workspace was resolved by Lake");
+    // Nothing imports the demos: the library that needs them has them built.
+    for ws in ["first", "second"] {
+        let text = build(ws, "Checks");
+        assert!(text.contains("the demos are built"), "{ws}:\n{text}");
+    }
 }
 
 #[test]
