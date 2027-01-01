@@ -124,9 +124,10 @@ fn print_cache_help() {
 Usage: leap [OPTIONS] cache <subcommand>
 
 Subcommands:
-  get [--full]        Download the workspace's dependencies from the leap cache (with --full, also the parts of
-                      their artifacts a build fetches when it needs them: theorem proofs, kernel sections, cold
-                      entries)
+  get [--full]        Download what the workspace imports of its dependencies from the leap cache; a build or a
+                      checked file that imports more downloads that later. With --full, every module of its
+                      packages in the leap cache, with all their parts (also theorem proofs, which a build fetches
+                      when it needs them): after that, nothing needs a connection
   get --baseline=ID   Take the workspace's dependencies as the published build ID (another binary's, of the same
                       Lean core and artifact format) built them, as its dependency set, which builds then use as it
                       is, rebuilding none of it: for comparing binaries over the same dependencies. A plain `get`
@@ -3815,6 +3816,9 @@ struct MissingImport {
     plan: Plan,
 }
 
+/// What to do about modules that are not downloaded while the leap cache can't be reached.
+const WITH_A_CONNECTION: &str = "With a connection, `leap cache get` downloads what the project imports, and `leap cache get --full` every module of \
+    its packages in the leap cache, with all their parts: after that, nothing needs a connection.";
 /// Below Lean's error on an import that is not built.
 const BUILD_HINT: &str = "Hint: `leap lean` builds a file's imports first.";
 
@@ -4230,6 +4234,8 @@ struct Workspace {
     /// The modules that the command takes from the cache and never elaborates, each with the artifact that it was, and the first of them that the
     /// cache turned out not to have ([`Workspace::over_builds`]).
     only_cached: std::cell::RefCell<(std::collections::BTreeMap<String, crate::artifact::Hash>, Option<String>)>,
+    /// The packages of which the command asked the leap cache for something and got no connection, each with what curl said.
+    unreachable: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
     /// The dependency set that this command's build found made, by an earlier one, and how many modules of the root package's the build had.
     built_over: std::cell::RefCell<Option<(PathBuf, usize)>>,
     /// What this build is needed for, and what is built already ([`Workspace::build_needs`]).
@@ -4309,7 +4315,7 @@ impl Workspace {
             inline_stock: Default::default(),
             plan_store: Default::default(),
             pack_prewarm: Default::default(),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -4331,7 +4337,7 @@ impl Workspace {
             pack_prewarm: Default::default(),
             work: std::cell::Cell::new(work),
             headers: std::cell::Cell::new(headers),
-            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed, plans_apart: std::cell::Cell::new(true),
+            own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed, plans_apart: std::cell::Cell::new(true),
             _query_scope: plan_cache::QueryScope::enter(),
         }
     }
@@ -5813,12 +5819,12 @@ impl Workspace {
                 // What it takes is there.
             } else if dep_count == 0 {
                 // A workspace that imports none of its dependency packages yet has them ready for when it does.
-                self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, cfg), cfg);
+                self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, false, cfg), cfg);
             } else if !matches!(dep_match, DependencySetMatch::Complete(_)) {
                 let dep_mods = plan.dependencies();
                 let what = dependencies_label(&dep_mods);
                 drop(dep_mods);
-                match self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, cfg), cfg) {
+                match self.admit_archives(plan, &native_keys, download_archives(self.archives(plan), plan, &self.base, false, cfg), cfg) {
                     crate::build::dependency_cache::Got::Missing => log_line(cfg, &format!("{what} not in the leap cache")),
                     crate::build::dependency_cache::Got::Had => {}
                     crate::build::dependency_cache::Got::Unpacked { .. } => {
@@ -5900,7 +5906,7 @@ impl Workspace {
                 let noun = if n == 1 { "module" } else { "modules" };
                 log_progress(
                     cfg,
-                    &format!("Building dependency set ({n} {noun}{pkgs}; {} cached)...", covered.len()),
+                    &format!("Building dependency set ({n} {noun}{pkgs}; {} cached){}...", covered.len(), self.why_from_source(&remaining)),
                 );
             } else {
                 let pkgs = format_dep_packages(&dep_mods);
@@ -5908,7 +5914,7 @@ impl Workspace {
                 let noun = if n == 1 { "module" } else { "modules" };
                 log_progress(
                     cfg,
-                    &format!("Building dependency set ({n} {noun}{pkgs}; one-time build, cached across projects)..."),
+                    &format!("Building dependency set ({n} {noun}{pkgs}; one-time build, cached across projects){}...", self.why_from_source(&dep_mods)),
                 );
             }
             drop(dep_mods);
@@ -8620,6 +8626,12 @@ impl Workspace {
         if let Some(set) = set { self.make_ready(plan, &set, cfg); }
     }
 
+    /// Why the dependency modules `modules` are built from source, when that is since the leap cache can't be reached.
+    fn why_from_source(&self, modules: &[&crate::build::plan::Module]) -> &'static str {
+        let unreachable = self.unreachable.borrow();
+        if modules.iter().any(|m| m.package.as_ref().is_some_and(|p| unreachable.contains_key(p))) { " from source, as the leap cache can't be reached" } else { "" }
+    }
+
     /// The dependency set that the next build starts over: the workspace's, or of the modules that the user's cache has of it.
     fn first_set(&self, plan: &Plan, native_keys: &std::collections::HashMap<String, crate::build::plan::NativeKey>, cfg: BuildCfg) -> Option<PathBuf> {
         match self.dependency_set_match(plan, native_keys, cfg.no_olean, true, true, None) {
@@ -8711,7 +8723,15 @@ impl Workspace {
                 }
                 Fetched::Had => say(&package, Ok(Got::Had)),
                 Fetched::Missing => {}
+                Fetched::Failed(e) => match crate::build::dependency_cache::unreachable(&e) {
+                    Some(why) => { self.unreachable.borrow_mut().insert(package, why); }
+                    None => say(&package, Err(e)),
+                },
             }
+        }
+        if let Some(why) = self.unreachable.borrow().values().next() {
+            let packages: Vec<String> = self.unreachable.borrow().keys().cloned().collect();
+            log_warn(cfg, &format!("warning: the leap cache can't be reached: {why}\nWhat isn't downloaded yet of {} can only be built from source, which takes long. {WITH_A_CONNECTION}", packages.join(", ")));
         }
         for (package, mut staged, admitted) in with_derived {
             // One that does not come leaves the package's admission as it is.
@@ -9741,20 +9761,21 @@ impl Workspace {
 
     /// `leap cache get`'s download, of what the user's cache lacks of the workspace's dependencies: the workspace's plan, with the keys of its
     /// native libraries and whether its dependency set is ready ([`Workspace::ready_dependencies`]), or the exit status of a failure. With `full`
-    /// it makes no set, whose links would stay the prefixes of the artifacts that are completed then.
+    /// it downloads all modules of every package that the workspace pins, and it makes no set, whose links would stay the prefixes of the artifacts that are completed then.
     fn get_dependencies(&self, full: bool, cfg: BuildCfg) -> Result<(Plan, std::collections::HashMap<String, crate::build::plan::NativeKey>, bool), i32> {
         let mut plan = self.plan(&[], cfg);
         let (rows, verified) = self.available_natives(&plan);
         let native_keys = plan.native_fingerprints(&rows, &verified);
         let (cached, total) = self.cached_dependencies(&plan, &native_keys, cfg.no_olean);
-        if total > 0 && cached.len() == total {
+        let is_here = total > 0 && cached.len() == total;
+        if is_here && !full {
             log_line(cfg, "the workspace's dependencies are in the local cache");
             // A top package a get took for another workspace, as one it depends on, brings what its build derived from
             // the dependency set now; a top package built here downloads nothing.
             let cache = crate::elab::lean_meta::cache_dir();
             let archives: Vec<_> = self.archives(&plan).into_iter().filter(|a| crate::build::dependency_cache::had(&a.key, &cache)).collect();
             if archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::derived_missing(&a.key, &cache, &dependency_graph(&plan, &a.closure))) {
-                self.admit_archives(&plan, &native_keys, download_archives(archives, &plan, &self.base, cfg), cfg);
+                self.admit_archives(&plan, &native_keys, download_archives(archives, &plan, &self.base, false, cfg), cfg);
             }
             self.note_unused(&plan, cfg);
             return Ok((plan, native_keys, false));
@@ -9766,7 +9787,7 @@ impl Workspace {
         // left to `leap build`.
         let dependency_modules: rustc_hash::FxHashSet<String> = plan.dependencies().into_iter().map(|m| m.name.clone()).collect();
         plan.natives.retain(|n| n.modules.iter().any(|m| dependency_modules.contains(m)));
-        let downloads = download_archives(archives, &plan, &self.base, cfg);
+        let downloads = download_archives(archives, &plan, &self.base, full, cfg);
         if pinned { self.natives(&plan, cfg); }
         // The archives enter the user's cache under the keys of their modules, which take the native libraries'.
         let (rows, verified) = self.available_natives(&plan);
@@ -9782,8 +9803,10 @@ impl Workspace {
         }, cfg);
         let is_ready = warming.is_some();
         drop(warming);
+        if !self.unreachable.borrow().is_empty() { return Err(1); }
         match got {
             crate::build::dependency_cache::Got::Unpacked { .. } => {}
+            crate::build::dependency_cache::Got::Missing if is_here => log_line(cfg, "the workspace's dependencies are in the local cache"),
             crate::build::dependency_cache::Got::Had =>
                 log_line(cfg, "the workspace's dependencies are in the local cache, downloaded from the leap cache before"),
             crate::build::dependency_cache::Got::Missing => {
@@ -10356,7 +10379,7 @@ impl Workspace {
         let (archives, cache) = (self.archives(plan), crate::elab::lean_meta::cache_dir());
         if !archives.iter().any(|a| !a.modules.is_empty() && crate::build::dependency_cache::had(&a.key, &cache)) { return false; }
         let (natives, linked) = self.natives_as_linked(plan);
-        self.admit_archives(plan, &plan.native_fingerprints(&natives, &linked), download_archives(archives, plan, &self.base, cfg), cfg);
+        self.admit_archives(plan, &plan.native_fingerprints(&natives, &linked), download_archives(archives, plan, &self.base, false, cfg), cfg);
         true
     }
 
@@ -10397,10 +10420,27 @@ impl Workspace {
         let import = missing.import.as_str();
         let search_path = plan_olean_search_path(Some(&missing.plan), None);
         let mut message = crate::build::lsp_env::format_import_not_found(import, &search_path, &self.dirs_with_root_of(missing, cfg));
-        if missing.known { message.push_str(&format!("\n\n{hint}")); }
+        if let Some(why) = self.not_downloaded(missing) { message = format!("{why}\n\n{message}"); }
+        else if missing.known { message.push_str(&format!("\n\n{hint}")); }
         let (line, col) = crate::build::plan::line_col(source, crate::parse::module::raw_header_start_pos(source));
         print_raw_lean_error(file, line, col, None, false, json, &message);
         1
+    }
+
+    /// That the import `missing`, or something below it, is not downloaded, as the leap cache, which has it, can't be reached: none when it can, or
+    /// when its package has no such module there.
+    fn not_downloaded(&self, missing: &MissingImport) -> Option<String> {
+        let (import, unreachable) = (&missing.import, self.unreachable.borrow());
+        // A package's key is its name and its number in the workspace.
+        let (package, _) = missing.plan.workspace.module_pkg(import)?.key_name.rsplit_once('.')?;
+        let (package, why) = unreachable.get_key_value(package)?;
+        let (_, key) = self.package_keys(&missing.plan).into_iter().find(|(name, _)| name == package)?;
+        let has = match crate::build::dependency_cache::listed(&crate::elab::lean_meta::cache_dir(), &key) {
+            Some(modules) if !modules.contains(import) => return None,
+            Some(_) => "is",
+            None => "may be",
+        };
+        Some(format!("module {import} {has} in the leap cache, but it or something that it imports is not downloaded yet, and the leap cache can't be reached: {why}\n\n{WITH_A_CONNECTION}"))
     }
 
     /// The directories of Lake's `.olean` files (`leanLibDir`) of the packages of which a module of the root of the import `missing`
@@ -10498,13 +10538,13 @@ impl DerivedTurns {
 /// any), unless a package above it, which depends on it, brings its own: Mathlib's beside packages that are not in the leap cache.
 /// It is over the toolchain set `base`, whose image the derived one is slim over: a release bundles it, and a home of
 /// another binary makes it when it has none.
-fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: BuildCfg) -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)> {
+fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, all: bool, cfg: BuildCfg) -> impl Iterator<Item = (String, crate::build::dependency_cache::Fetched)> {
     use crate::build::dependency_cache::Fetched;
     // A run that caches apart from the read-only home cache takes cached modules from the home cache alone: an archive
     // unpacked into its own cache would never be read.
     let home = crate::elab::lean_meta::cache_base_dir();
-    // A project that imports nothing yet takes all of each package; another nothing of one that it imports nothing of.
-    let is_new = archives.iter().all(|a| a.modules.is_empty());
+    // With `all`, and for a project that imports nothing yet, all of each package; another takes nothing of one that it imports nothing of.
+    let is_new = all || archives.iter().all(|a| a.modules.is_empty());
     let archives: Vec<Archive> = archives.into_iter().filter(|a| is_new || !a.modules.is_empty()).collect();
     let largest = (0..archives.len()).max_by_key(|&i| (archives[i].modules.len(), archives[i].closure.len()));
     let others = archives.len().saturating_sub(1);
@@ -10519,7 +10559,8 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
         let home = home.clone();
         let ended = (!is_largest).then(|| ended.clone());
         let others_ended = is_largest.then(|| others_ended.take().expect("one largest package"));
-        let asked = (dependency_graph(plan, &closure), base.to_path_buf());
+        let graph = if all { crate::build::dependency_cache::DependencyGraph(Vec::new()) } else { dependency_graph(plan, &closure) };
+        let asked = (graph, base.to_path_buf());
         let needed = if is_new { crate::build::dependency_cache::Needed::All } else { crate::build::dependency_cache::Needed::Some(modules) };
         let derived = derived.clone();
         std::thread::spawn(move || {
@@ -10549,7 +10590,7 @@ fn download_archives(archives: Vec<Archive>, plan: &Plan, base: &Path, cfg: Buil
                     };
                     // The largest archive shows its progress.
                     crate::build::dependency_cache::download(&key, &crate::elab::lean_meta::cache_dir(), needed, Some(ask), is_largest, downloading)
-                        .unwrap_or_else(|e| { log_warn(cfg, &format!("warning: the leap cache: {package}: {e}")); Fetched::Missing })
+                        .unwrap_or_else(Fetched::Failed)
                 }
             };
             // A package that has none, or that does not come, stands before no other's.
@@ -16250,7 +16291,7 @@ fn lsp_open_workspace(dir: &Path, base: &Path) -> Result<Workspace, String> {
     crate::elab::lean_meta::in_run(&dir)
         .and_then(|()| std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display())))?;
     Ok(Workspace {
-        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
+        dir, prefix, base: base.to_owned(), state, cached_plan: std::cell::Cell::new(false), plan_entry: Default::default(), inline_natives: Default::default(), inline_custom_targets: Default::default(), inline_stock: Default::default(), plan_store: Default::default(), pack_prewarm: Default::default(), work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(), _query_scope: plan_cache::QueryScope::enter(),
     })
 }
 
@@ -19092,7 +19133,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
 
@@ -22007,7 +22048,7 @@ package dep
             plan_entry: std::cell::RefCell::new(None),
             plan_store: std::cell::RefCell::new(super::JoinOnDrop(None)),
             pack_prewarm: std::cell::RefCell::new(super::JoinOnDrop(None)),
-            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            work: Default::default(), headers: Default::default(), own_set: Default::default(), sources: Default::default(), may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         let mut plan = super::Plan {
@@ -22727,7 +22768,7 @@ package dep
             headers: Default::default(),
             own_set: Default::default(),
             sources: Default::default(),
-            may_wait: Default::default(), only_cached: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
+            may_wait: Default::default(), only_cached: Default::default(), unreachable: Default::default(), built_over: Default::default(), needed: Default::default(), plans_apart: Default::default(),
             _query_scope: super::plan_cache::QueryScope::enter(),
         };
         // A needed build forks: the threads that the outer plan left running, here past the time a fork waits for them, end before.

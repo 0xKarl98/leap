@@ -442,6 +442,26 @@ impl Needed {
     }
 }
 
+/// The modules that the server has of the package of `key`, by its manifest as the user's cache `cache` keeps it ([`kept_manifest`]): none
+/// without one, or with one of packs alone.
+pub(crate) fn listed(cache: &Path, key: &Hash) -> Option<std::collections::HashSet<String>> {
+    let manifest: Manifest = read_manifest(std::fs::File::open(kept_manifest(cache, key)).ok()?).ok()?;
+    Some(manifest.singles?.modules.into_iter().collect())
+}
+
+/// What curl said in the error `error` of a download when it got no connection to the server: no name for its host or its proxy's (5, 6), none that
+/// took one (7), or no answer in time (28).
+pub(crate) fn unreachable(error: &str) -> Option<String> {
+    let code = |mark: &str| {
+        let at = error.find(mark)?;
+        let digits: String = error[at + mark.len()..].chars().take_while(char::is_ascii_digit).collect();
+        Some((at, digits.parse::<u32>().ok()?))
+    };
+    let (at, code) = code("curl: (").or_else(|| code("curl exit status: "))?;
+    let said = error[at..].lines().next()?;
+    matches!(code, 5 | 6 | 7 | 28).then(|| said.split(" (exit status").next().unwrap_or(said).trim_end_matches(" (HTTP 000)").to_owned())
+}
+
 /// The artifacts the server's manifest of `key` brought into the user's cache `cache` ([`Taken`]): none when it brought none.
 pub(crate) fn admitted(cache: &Path, key: &Hash) -> Result<Vec<Hash>, String> {
     let marker = download_marker(cache, key);
@@ -480,6 +500,8 @@ pub(crate) enum Fetched {
     Had,
     /// The server has no manifest of the key.
     Missing,
+    /// It did not come, and why.
+    Failed(String),
 }
 
 /// An artifact of a staged pack, checked against its hash: of the module its header names, a prefix with its record
@@ -1000,6 +1022,7 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         if let (Some(some), Some(places)) = (&needed, &singles) && let Some(some) = chosen(places, some) {
             match stream_singles(server, &some, &staging, progress) {
                 Ok(came) => one_by_one = Some(came),
+                Err(e) if unreachable(&e).is_some() => return Err(e),
                 Err(e) => {
                     eprintln!("warning: the leap cache: {e}: downloading the whole package instead");
                     let _ = std::fs::remove_dir_all(staging.join("singles"));
@@ -1053,8 +1076,8 @@ fn download_from(server: &str, key: &Hash, cache: &Path, needed: Needed, mut der
         });
         Ok(Some((entries, artifacts, bytes, derived, taken, file.map(|file| (file, kept_manifest(cache, key))))))
     })();
-    // A manifest that does not hold what it names is asked for again.
-    if result.is_err() { let _ = std::fs::remove_file(kept_manifest(cache, key)); }
+    // A manifest that does not hold what it names is asked for again; without a connection it says what there is.
+    if result.as_ref().is_err_and(|e| unreachable(e).is_none()) { let _ = std::fs::remove_file(kept_manifest(cache, key)); }
     match result {
         Ok(Some((entries, artifacts, bytes, derived, taken, manifest))) => Ok(Fetched::Staged(Staged {
             url, staging, entries, artifacts, artifacts_admitted: false, bytes, marker, taken, manifest, derived,
@@ -2620,6 +2643,20 @@ pub(super) mod tests {
         assert!(e.contains("not the image it was made of"), "{e}");
         assert!(!root.join("to/startup").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without a connection an error says so, in curl's words; an answer that is no good, or a connection that broke off, is another error.
+    #[test]
+    fn an_error_says_whether_there_was_a_connection() {
+        for (error, why) in [
+            ("http://h/x: curl: (7) Failed to connect to h port 80 after 0 ms: Could not connect to server (exit status: 7)", Some("curl: (7) Failed to connect to h port 80 after 0 ms: Could not connect to server")),
+            ("http://h/x: curl: (6) Could not resolve host: h (HTTP 000)", Some("curl: (6) Could not resolve host: h")),
+            ("http://h/x: curl exit status: 28", Some("curl exit status: 28")),
+            ("http://h/x: curl: (22) The requested URL returned error: 404 (exit status: 22)", None),
+            ("http://h/x: curl: (56) Recv failure: Connection reset by peer", None),
+            ("http://h/x: curl exit status: 70", None),
+            ("http://h/x: SHA-256 7, not the pack's", None),
+        ] { assert_eq!(super::unreachable(error).as_deref(), why, "{error}"); }
     }
 
     /// A manifest of two packs of cut artifacts, each with its own deferred pack: both download, and `get --full`'s

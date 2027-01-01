@@ -187,7 +187,9 @@ pub(crate) fn fetch(url: &str, pieces: &Pieces, wanted: impl IntoIterator<Item =
             Err(e) => {
                 attempts = if came > 0 { 1 } else { attempts + 1 };
                 broken += 1;
-                if refused || attempts == ATTEMPTS || broken == BROKEN { return Err(format!("{url}: {e}")); }
+                // Without a connection from the first on there is none to wait for.
+                let is_offline = bytes == 0 && broken == attempts && attempts == 2 && super::dependency_cache::unreachable(&e).is_some();
+                if refused || is_offline || attempts == ATTEMPTS || broken == BROKEN { return Err(format!("{url}: {e}")); }
                 std::thread::sleep(WAIT * 2u32.pow(attempts - 1));
             }
         }

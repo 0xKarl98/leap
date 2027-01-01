@@ -369,8 +369,18 @@ no_cache_failure "$work/part.log"
 settle
 [ "$(images)" = "$n" ] || fail "part: the build made an image beside the downloaded one"
 printf 'import Dep\n\n#check Dep.thm\n' > Scratch.lean
-! leap env lean Scratch.lean > "$work/part-offline.log" 2>&1 && grep -q "of module Dep does not exist" "$work/part-offline.log" \
-  || { cat "$work/part-offline.log" >&2; fail "part: with the server down, lean did not miss the module that is not here"; }
+# It says each time what is wrong: the module is in the leap cache, which can't be reached. A build says it before it builds the module from source.
+for n in 1 2; do
+  ! leap env lean Scratch.lean > "$work/part-offline.log" 2>&1 && grep -q "of module Dep does not exist" "$work/part-offline.log" \
+    && grep -q "error: module Dep is in the leap cache, but .* not downloaded yet, and the leap cache can't be reached: curl: (7)" "$work/part-offline.log" && grep -q "leap cache get --full" "$work/part-offline.log" \
+    && ! grep -q "builds a file's imports first" "$work/part-offline.log" \
+    || { cat "$work/part-offline.log" >&2; fail "part: with the server down, lean did not say that the module is not downloaded ($n)"; }
+done
+cp Root.lean "$work/part-Root.lean"
+printf 'import Dep\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > Root.lean
+! leap cache get > "$work/part-offline-get.log" 2>&1 && grep -q "^warning: the leap cache can't be reached: curl: (7)" "$work/part-offline-get.log" && ! grep -q "are in the local cache" "$work/part-offline-get.log" \
+  || { cat "$work/part-offline-get.log" >&2; fail "part: with the server down, a get did not say that it got nothing"; }
+cp "$work/part-Root.lean" Root.lean
 serve
 : > "$work/requests"
 leap env lean Scratch.lean > "$work/part-more.log" 2>&1 || { cat "$work/part-more.log" >&2; fail "part: lean failed on a file with other imports"; }
@@ -728,6 +738,20 @@ ls "$HOME/.cache/leap/sets/"*/modules.txt > /dev/null 2>&1 || fail "fresh-full: 
 stop
 leap build --offline Proof > "$work/fresh-full-build.log" 2>&1 || { cat "$work/fresh-full-build.log" >&2; fail "fresh-full: the build reading a proof failed offline"; }
 no_cache_failure "$work/fresh-full-build.log"
+
+# 3b''. `get --full` in a workspace that imports a part of a package, after a get of that part: every module of every package comes, whole, so that
+# a file with any of their imports needs the server no more.
+printf 'import Dep.Basic\n\ntheorem Root.val : Dep.val = 41 := rfl\n' > "$work/producer-ws/Root.lean"
+consumer part-full
+cp "$work/ws/Root.lean" "$work/producer-ws/Root.lean"
+grep -q "^downloaded dep (1 modules" "$work/part-full-get.log" || { cat "$work/part-full-get.log" >&2; fail "part-full: the get did not bring one module of dep"; }
+leap cache get --full > "$work/part-full.log" 2>&1 || { cat "$work/part-full.log" >&2; fail "part-full: leap cache get --full failed"; }
+grep -q "^downloaded dep (2 modules" "$work/part-full.log" || { cat "$work/part-full.log" >&2; fail "part-full: --full did not bring all of dep"; }
+[ "$(partial)" = 0 ] || fail "part-full: $(partial) artifacts still partial after --full"
+stop
+printf 'import Dep\n\n#print Dep.thm\n' > Scratch.lean
+leap env lean Scratch.lean > "$work/part-full-lean.log" 2>&1 && grep -q "theorem Dep.thm" "$work/part-full-lean.log" || { cat "$work/part-full-lean.log" >&2; fail "part-full: lean failed on a file with other imports after --full"; }
+no_cache_failure "$work/part-full-lean.log"
 
 # 3c. `get --full` after a get that admitted the archive and ended before its marker: the cache's hits are completed,
 # and a build reading the proof then needs no server, though the set that the first get left links the prefixes.
