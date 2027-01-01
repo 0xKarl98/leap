@@ -181,17 +181,16 @@ enum Universe {
 enum Term {
     Bound(u32),
     Sort(u32),
-    /// With its universe levels, among [`KernelSection::arguments`].
-    /// A constant and the place of its universes in `arguments`, with their number.
+    /// A constant, and where its universe levels begin in [`KernelSection::arguments`], with their number.
     Const(Row, u32, u32),
     App(u32, u32),
     Lam(u32, u32),
     Pi(u32, u32),
     Let(u32, u32, u32),
     Proj(Row, u32, u32),
-    /// Its digits, from the lowest.
-    /// The places of literals' bytes in `literals`.
+    /// The place of its digits, from the lowest, in [`KernelSection::literals`].
     Nat(u32),
+    /// The place of its bytes there.
     Str(u32),
 }
 
@@ -290,18 +289,19 @@ impl<'a> Reader<'a> {
 
     /// The term after `before` others, in a section of `universes` levels.
     fn term(&mut self, before: usize, universes: usize, arguments: &mut Vec<u32>, literals: &mut Vec<&'a [u8]>, declaration: impl Fn(Row) -> Result<Row, String>) -> Result<Term, String> {
+        let place = |i: usize| u32::try_from(i).map_err(|_| LAYOUT.to_owned());
         let mut literal = |bytes| {
             literals.push(bytes);
-            literals.len() as u32 - 1
+            place(literals.len() - 1)
         };
         Ok(match self.byte()? {
             0 => Term::Bound(self.u32()?),
             1 => Term::Sort(self.own(universes)?),
             2 => {
                 let constant = declaration(self.row()?)?;
-                let start = arguments.len() as u32;
-                for _ in 0..self.u32()? { arguments.push(self.own(universes)?); }
-                Term::Const(constant, start, arguments.len() as u32 - start)
+                let (start, count) = (place(arguments.len())?, self.u32()?);
+                for _ in 0..count { arguments.push(self.own(universes)?); }
+                Term::Const(constant, start, count)
             }
             3 => Term::App(self.own(before)?, self.own(before)?),
             4 => Term::Lam(self.own(before)?, self.own(before)?),
@@ -310,9 +310,9 @@ impl<'a> Reader<'a> {
             7 => Term::Proj(declaration(self.row()?)?, self.u32()?, self.own(before)?),
             8 => {
                 let digits = self.u32()? as usize;
-                Term::Nat(literal(self.bytes(digits.checked_mul(4).ok_or(CUT)?)?))
+                Term::Nat(literal(self.bytes(digits.checked_mul(4).ok_or(CUT)?)?)?)
             }
-            9 => Term::Str(literal(self.blob()?)),
+            9 => Term::Str(literal(self.blob()?)?),
             _ => return Err(LAYOUT.into()),
         })
     }
