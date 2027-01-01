@@ -202,6 +202,8 @@ pub(crate) struct PendingDeclNative {
 struct Module {
     desc: LoadedDesc,
     begin: usize,
+    /// Optional index into `Images::modules()` for deferred IR mapping when `begin == 0`.
+    image_module: Option<usize>,
     table: Option<Box<[u64]>>,
     library: usize,
     position: usize,
@@ -307,6 +309,9 @@ pub struct State {
     by_desc: rustc_hash::FxHashMap<usize, usize>,
     /// Sorted non-overlapping IR image address ranges of loaded image modules, for lazy `FunDesc` lookup.
     image_ranges: Vec<ImageRange>,
+    /// Loaded image module index (`modules` position) by `Images` module index (`u32::MAX` = absent),
+    /// enabling O(1) lazy `FunDesc` lookup from `MappedRows::decl_location_at` without mapping `Section::Ir`.
+    by_image_module: Vec<u32>,
     /// Direct-mapped cache of `partition_point(|r| r.end <= decl_addr)` indices in `image_ranges`
     /// (`u16::MAX` = empty), turning both repeated module hits and non-native module gap misses into O(1) lookups.
     range_cache: Box<[std::cell::Cell<u16>]>,
@@ -383,6 +388,7 @@ impl State {
             modules: Vec::new(),
             by_desc: Default::default(),
             image_ranges: Vec::new(),
+            by_image_module: Vec::new(),
             range_cache: (0..RANGE_CACHE_LEN).map(|_| std::cell::Cell::new(u16::MAX)).collect(),
             decl_cache: (0..DECL_CACHE_LEN).map(|_| std::cell::Cell::new(DeclCacheEntry::EMPTY)).collect(),
             by_table: Default::default(),
@@ -397,11 +403,13 @@ impl State {
     }
 }
 
-/// A module's IR image as the runtime loaded it: the hash of its files ([`image_hash`]) and its mapped address range.
+/// A module's IR image as the runtime loaded it: the hash of its files ([`image_hash`]), its mapped address
+/// range (`begin`/`size`, or `0`/`0` when deferred), and optional index in [`crate::images::Images`].
 pub struct Image {
     pub hash: [u8; 32],
     pub begin: usize,
     pub size: usize,
+    pub module_idx: Option<usize>,
 }
 
 /// Where a library's module comes from, as the host knows it: an IR image (its native code matched by the image's
@@ -685,6 +693,7 @@ impl<H: Host> Rt<H> {
             resolved_loaded: std::env::var_os(BUNDLE_STARTUP_CAPTURE).is_some(),
         });
         let mut new_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut new_modules: Vec<usize> = Vec::new();
         let mut decl_installed = 0usize;
         for (d, matched, position) in found {
             match matched {
@@ -696,6 +705,7 @@ impl<H: Host> Rt<H> {
                         st.modules.push(Module {
                             desc: d,
                             begin: im.begin,
+                            image_module: im.module_idx,
                             table: None,
                             library,
                             position,
@@ -704,6 +714,13 @@ impl<H: Host> Rt<H> {
                             ready_fns: Vec::new(),
                             revoked: false,
                         });
+                        if let Some(mod_idx) = im.module_idx && d.nfuns() > 0 {
+                            if st.by_image_module.len() <= mod_idx {
+                                st.by_image_module.resize(mod_idx + 1, u32::MAX);
+                            }
+                            st.by_image_module[mod_idx] = u32::try_from(m_idx).expect("native module count");
+                            new_modules.push(mod_idx);
+                        }
                         if im.size > 0 && d.nfuns() > 0 {
                             let end = im.begin.saturating_add(im.size);
                             st.image_ranges.push(ImageRange {
@@ -740,6 +757,7 @@ impl<H: Host> Rt<H> {
                             st.modules.push(Module {
                                 desc: d,
                                 begin: 0,
+                                image_module: None,
                                 table: None,
                                 library,
                                 position,
@@ -798,23 +816,42 @@ impl<H: Host> Rt<H> {
                 }
             }
         }
-        if !new_ranges.is_empty() {
-            let st = self.native.as_mut().unwrap();
-            st.image_ranges.sort_unstable_by_key(|r| r.begin);
-            for slot in st.range_cache.iter() {
-                slot.set(u16::MAX);
+        if !new_ranges.is_empty() || !new_modules.is_empty() {
+            if !new_ranges.is_empty() {
+                let st = self.native.as_mut().unwrap();
+                st.image_ranges.sort_unstable_by_key(|r| r.begin);
+                for slot in st.range_cache.iter() {
+                    slot.set(u16::MAX);
+                }
+                for slot in st.decl_cache.iter() {
+                    slot.set(DeclCacheEntry::EMPTY);
+                }
+                new_ranges.sort_unstable_by_key(|&(begin, _)| begin);
             }
-            for slot in st.decl_cache.iter() {
-                slot.set(DeclCacheEntry::EMPTY);
-            }
-            new_ranges.sort_unstable_by_key(|&(begin, _)| begin);
-            self.reset_ir_entries_in_ranges(&new_ranges);
+            new_modules.sort_unstable();
+            self.reset_ir_entries_in_ranges(&new_ranges, &new_modules);
         }
         // Slots resolved before point at stubs, which reach the new native code too; linking them skips the stub.
         if decl_installed > 0 {
             self.link_native();
         }
         Ok(loaded)
+    }
+
+    /// Look up the native function for an IR declaration at `(mod_idx, off)` without mapping `Section::Ir`.
+    #[inline]
+    pub(crate) fn lookup_image_native_at_location(&self, mod_idx: usize, off: u32) -> Option<(usize, NativeFn, bool)> {
+        let st = self.native.as_ref()?;
+        let m_idx = *st.by_image_module.get(mod_idx)? as usize;
+        if m_idx == u32::MAX as usize {
+            return None;
+        }
+        let funs = st.modules[m_idx].desc.funs();
+        let Ok(j) = funs.binary_search_by_key(&off, |fd| fd.decl) else {
+            return None;
+        };
+        let fd = &funs[j];
+        Some((m_idx, fd.native(), fd.arity() > 0))
     }
 
     /// Look up the native function for an IR declaration address `decl_addr` in a loaded image module.
@@ -904,10 +941,15 @@ impl<H: Host> Rt<H> {
             self.native.as_ref().unwrap().tables[mi as usize].set(ptr);
             return ptr;
         }
-        let (d, begin, lib_idx, position) = {
+        let (d, mut begin, image_module, lib_idx, position) = {
             let m = &self.native.as_ref().unwrap().modules[m_idx];
-            (m.desc, m.begin, m.library, m.position)
+            (m.desc, m.begin, m.image_module, m.library, m.position)
         };
+        if begin == 0 && let Some(mod_idx) = image_module && d.lits().iter().any(|l| l.kind == 2) {
+            let reg = self.fns.imported_images().expect("deferred native module requires images").ir(mod_idx);
+            begin = reg.begin;
+            self.native.as_mut().unwrap().modules[m_idx].begin = begin;
+        }
         if !self.native.as_ref().unwrap().libraries[lib_idx].resolved_loaded {
             let key = self.directory_key;
             let slots_cache = &self.slots_cache;
@@ -964,6 +1006,10 @@ impl<H: Host> Rt<H> {
 
     /// Resolve native code for a pure-IR function `f` from loaded image modules.
     pub(crate) fn resolve_image_native(&mut self, f: u32) -> Option<(NativeFn, bool)> {
+        if let Some((mod_idx, off)) = self.fns.quick_decl_location(f as usize) {
+            let (_, n, has_params) = self.lookup_image_native_at_location(mod_idx, off)?;
+            return Some((n, has_params));
+        }
         let decl_addr = self.fns.quick_decl_addr(f as usize)?;
         let (_, n, has_params) = self.lookup_image_native_at(decl_addr)?;
         Some((n, has_params))
@@ -974,8 +1020,12 @@ impl<H: Host> Rt<H> {
         if let Some(&n) = self.fallback_native.get(&f) {
             return Some(n);
         }
-        let decl_addr = self.fns.quick_decl_addr(f as usize)?;
-        let (_, n, _) = self.lookup_image_native_at(decl_addr)?;
+        let n = if let Some((mod_idx, off)) = self.fns.quick_decl_location(f as usize) {
+            self.lookup_image_native_at_location(mod_idx, off)?.1
+        } else {
+            let decl_addr = self.fns.quick_decl_addr(f as usize)?;
+            self.lookup_image_native_at(decl_addr)?.1
+        };
         self.set_fallback_native(f, n);
         Some(n)
     }
@@ -983,6 +1033,9 @@ impl<H: Host> Rt<H> {
     /// Whether `f` (assumed `Kind::Ir` and `!host`) has native code in a loaded image module.
     #[inline]
     pub(crate) fn has_image_native(&self, f: u32) -> bool {
+        if let Some((mod_idx, off)) = self.fns.quick_decl_location(f as usize) {
+            return self.lookup_image_native_at_location(mod_idx, off).is_some();
+        }
         let Some(decl_addr) = self.fns.quick_decl_addr(f as usize) else { return false };
         self.lookup_image_native_at(decl_addr).is_some()
     }

@@ -116,9 +116,9 @@ fn fork_child_lazy_table_init_and_parent_slot_absorption() {
     rt.add_ir_decl(decl_post.borrow());
     rt.finish_imports();
     let mut src_inherited = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-        "ForkA" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1 })),
-        "ForkB" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1 })),
-        "ForkUnused" => Some(ModuleSource::Image(Image { hash: img_unused.2, begin: img_unused.0, size: img_unused.1 })),
+        "ForkA" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1, module_idx: None })),
+        "ForkB" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1, module_idx: None })),
+        "ForkUnused" => Some(ModuleSource::Image(Image { hash: img_unused.2, begin: img_unused.0, size: img_unused.1, module_idx: None })),
         _ => None,
     };
     rt.load_native(&lib_inherited, &mut src_inherited).unwrap();
@@ -200,7 +200,7 @@ fn fork_child_lazy_table_init_and_parent_slot_absorption() {
             let mut im = lean_rt::images::Images::imported(vec![libdir.clone()], &[root], &mut |_| None).unwrap();
             let mut h = blake3::Hasher::new();
             for m in im.modules() {
-                h.update(&m.ir.fingerprint);
+                h.update(&m.ir_fingerprint());
             }
             im.registration_cache = Some((startup_cache.clone(), h.finalize()));
             let (mut rt_real, im) = lean_rt::load::load(TestHost, im, &[], |_| {}).unwrap();
@@ -246,7 +246,7 @@ fn fork_child_lazy_table_init_and_parent_slot_absorption() {
         drop(rd);
         rt.begin_learning();
         let mut src_post = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ForkPost" => Some(ModuleSource::Image(Image { hash: img_post.2, begin: img_post.0, size: img_post.1 })),
+            "ForkPost" => Some(ModuleSource::Image(Image { hash: img_post.2, begin: img_post.0, size: img_post.1, module_idx: None })),
             _ => None,
         };
         if rt.load_native(&lib_post, &mut src_post).is_err() {

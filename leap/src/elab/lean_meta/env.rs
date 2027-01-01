@@ -1587,6 +1587,8 @@ pub struct Exts {
     extra_owners: NameMap<usize>,
     /// The images' IR regions by address (begin, end, image), for the image that holds a declaration (`extra_owner`).
     ir_regions: Vec<(usize, usize, usize)>,
+    /// `Images::generation()` when `ir_regions` was last built.
+    ir_regions_gen: Option<lean_rt::images::Generation>,
     /// On-demand cache of IR declarations requested by `visible_build_ir_decl` (only decls actually queried by the interpreter).
     build_ir_cache: hashbrown::HashTable<CachedIrDecl>,
     /// Function IDs in dependency images that collide across two dependency modules (`rt.ir_dup_collisions`),
@@ -3014,7 +3016,7 @@ fn build_imported<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Imported> {
                                 (root.to_owned(), target_is_module, has_ir_part)
                             }
                         } else {
-                            let root = rt.host.im.modules()[i].ir.root();
+                            let root = rt.host.im.ir(i).root();
                             (root.to_owned(), root.scalar_field::<u8>(7, 0) != 0, has_ir_part)
                         }
                     }
@@ -7432,7 +7434,7 @@ pub(crate) fn ir_head<C: Core>(rt: &mut Rt<H<C>>, definer: Name, f: Name, via: b
         }
     }
     let Some(&i) = module_indices(rt).get(&text) else { return Ok(None) };
-    let root = rt.host.im.modules()[i].ir.root();
+    let root = rt.host.im.ir(i).root();
     let data = root.downcast::<lean_rt::views::ModuleData>().map_err(|e| Trap(format!("{text}'s IR: {e}")))?;
     let head = super::stock::ir_heads_at(rt, data, &[f])?.pop().flatten();
     Ok(head.map(|(sig, v)| (sig, if via { v } else { None })))
@@ -7811,7 +7813,7 @@ pub(super) fn module_data_field<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>, i: usize
             lean_rt::region::module_data::IMPORTS => {
                 let m = &rt.host.im.modules()[image];
                 if m.ir_provided {
-                    m.ir.root().field(i)
+                    m.imports_array()
                 } else {
                     let parts = rt.host.im.olean(image).map_err(|err| Trap(format!("{err}")))?;
                     parts[if private { 2 } else { 0 }].root().field(i)
@@ -7906,14 +7908,19 @@ pub(super) fn module_data_is_module<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>) -> u
 }
 
 impl Exts {
-    /// Index the address ranges of the mapped IR and signature parts without reading either part.
+    /// Index the address ranges of the mapped IR and signature parts without reading either part,
+    /// refreshing automatically whenever deferred IR regions are mapped on demand.
     fn ensure_ir_regions(&mut self, images: &Images) {
-        if !self.ir_regions.is_empty() { return; }
+        let cur_gen = images.generation();
+        if self.ir_regions_gen == Some(cur_gen) { return; }
         self.ir_regions = images.modules().iter().enumerate()
-            .flat_map(|(i, m)| [Some(m.ir), m.ir_sig].into_iter().flatten().map(move |r| (r.begin, r.begin + r.size, i)))
+            .flat_map(|(i, m)| [m.mapped_ir(), m.ir_sig].into_iter().flatten().map(move |r| (r.begin, r.begin + r.size, i)))
             .collect();
         self.ir_regions.sort_unstable();
-        self.is_build_image = images.modules().iter().map(|m| super::is_build_module(&m.name.to_string())).collect();
+        if self.is_build_image.is_empty() {
+            self.is_build_image = images.modules().iter().map(|m| super::is_build_module(&m.name.to_string())).collect();
+        }
+        self.ir_regions_gen = Some(cur_gen);
     }
 }
 
@@ -7950,7 +7957,7 @@ fn image_extra_names<C: Core>(rt: &mut Rt<H<C>>, i: usize) -> Vec<Ref<'static>> 
         let Some(decls) = rt.host.im.ir_extension_entry("Lean.IR.declMapExt", i).ok().flatten() else { return Vec::new() };
         return auxiliary_ir_names(rt, decls.get());
     }
-    let names = rt.host.im.modules()[i].ir.root().field(lean_rt::region::module_data::EXTRA_CONST_NAMES);
+    let names = rt.host.im.ir(i).root().field(lean_rt::region::module_data::EXTRA_CONST_NAMES);
     (0..names.array_size()).map(|k| names.array_get(k)).collect()
 }
 
@@ -11700,8 +11707,8 @@ fn summary_scoped_state<C: Core>(
     }
     let consts = imported_projection(env_view).into_obj();
     let summary_table = image_entry_table(rt, &summary_name)?;
-    let has_ir_summary = rt.host.im.ir_entry_directory().is_ok_and(|d| d.contains_key(summary_name.as_str()));
-    let has_ir_ext = rt.host.im.ir_entry_directory().is_ok_and(|d| d.contains_key(ext_name));
+    let has_ir_summary = rt.host.im.has_ir_extension(summary_name.as_str()).unwrap_or(false);
+    let has_ir_ext = rt.host.im.has_ir_extension(ext_name).unwrap_or(false);
 
     let summary_build = if has_project_entries(rt, &summary_name) {
         collect_project_entries(rt, &summary_name)
@@ -12114,7 +12121,7 @@ fn namespaces_ext_state<C: Core>(
 ) -> R<Option<(Obj, ImportPurity)>> {
     let build_entries = build(rt);
     let build_map: FxHashMap<ModuleId, Ref<'static>> = build_entries.into_iter().collect();
-    let has_ir_ext = rt.host.im.ir_entry_directory().is_ok_and(|d| d.contains_key(NAMESPACES_EXT));
+    let has_ir_ext = rt.host.im.has_ir_extension(NAMESPACES_EXT).unwrap_or(false);
     let (n_srcs, srcs, modules_arr) = {
         let view = imported(rt, module)?;
         let header = view.header.ref_handle().downcast::<lean::EnvironmentHeader>().map_err(Trap)?;
@@ -12316,7 +12323,7 @@ fn spec_cache_ext_state<C: Core>(
         return Ok(st.clone());
     }
     let image_table = image_entry_table(rt, SPEC_CACHE_EXT)?;
-    let has_ir_ext = rt.host.im.ir_entry_directory().is_ok_and(|d| d.contains_key(SPEC_CACHE_EXT));
+    let has_ir_ext = rt.host.im.has_ir_extension(SPEC_CACHE_EXT).unwrap_or(false);
     let project = rt.host.exts.states.project.clone();
     let empty = Persistent::empty_array().get();
     let (img_with_data, img_no_data, build_positions, builds_without_data): (
@@ -14038,7 +14045,7 @@ pub(super) fn module_functions<C: Core>(rt: &mut Rt<H<C>>, definer: Name) -> Opt
     let text = rt.elab().m.st_ref().names.module_text(definer);
     let ext = "Lean.IR.declMapExt";
     if let Some(&i) = module_indices(rt).get(&text) {
-        return Images::ir_decls(&rt.host.im.modules()[i]).map(|ds| ds.erase());
+        return rt.host.im.ir_decls(i).map(|ds| ds.erase());
     }
     module_ir_entries(rt, &text, ext)
 }
@@ -14188,8 +14195,8 @@ pub(super) fn register_dep_dup_fids<C: Core>(rt: &mut Rt<H<C>>) {
     let mut entries: Vec<(u32, usize, usize)> = Vec::new();
     for (a, b) in pairs {
         let (Some(da), Some(db)) = (
-            Images::ir_decls(&rt.host.im.modules()[a as usize]),
-            Images::ir_decls(&rt.host.im.modules()[b as usize]),
+            rt.host.im.ir_decls(a as usize),
+            rt.host.im.ir_decls(b as usize),
         ) else {
             continue;
         };
@@ -14316,7 +14323,7 @@ pub fn visible_dep_ir_decl<C: Core>(rt: &mut Rt<H<C>>, f: u32, n: Ref<'_>) -> Op
                 owners.iter().copied().find(|&i| rt.host.exts.scope_sees_image(scope, i))
             })
         })?;
-    let decls = Images::ir_decls(&rt.host.im.modules()[img])?;
+    let decls = rt.host.im.ir_decls(img)?;
     lookup_ir_decl(decls.erase(), n)
 }
 
@@ -14679,7 +14686,7 @@ fn bind_isolated_closure_target_inner<C: Core>(rt: &mut Rt<H<C>>, g: u32, cur: N
                     }
                 }
                 Src::Image(i) => {
-                    if let Some(decls) = Images::ir_decls(&rt.host.im.modules()[i as usize])
+                    if let Some(decls) = rt.host.im.ir_decls(i as usize)
                         && let Some(ir) = lookup_ir_decl(decls.erase(), m.erase())
                     {
                         return Ok(Some(ir.downcast::<lean::IrDecl>().map_err(Trap)?.to_owned()));

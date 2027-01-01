@@ -2265,20 +2265,15 @@ fn prefault_artifact_headers(roots: &[String]) {
                 }
                 let in_pack = |h: &[u8; 32]| pack_entries.is_some_and(|e| e.contains_key(h));
                 let has_ir_section = d.directory.has_section(crate::artifact::Section::Ir);
-                // `Section::Entries` is deferred whenever `Section::Ir` is separate; only prefault it for legacy
-                // artifacts whose IR lives inside `Section::Entries`.
+                // Both `Section::Entries` and `Section::Ir` are deferred whenever `Section::Ir` is separate;
+                // only prefault `Section::Entries` for legacy artifacts whose IR lives inside it.
                 let entries = (!has_ir_section)
                     .then(|| d.directory.place(crate::artifact::Section::Entries).ok().and_then(|(o, l, h)| {
                         let hit = in_pack(&h) || cached_region_header(&h).is_some_and(|c| c.parts_rel[0] != 0 && c.parts_rel[1] != 0 && c.parts_rel[2] != 0);
                         (!hit).then_some((o as u64, l))
                     }))
                     .flatten();
-                let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(name)) || !toolchain_module(name);
-                let ir = (want_ir && has_ir_section)
-                    .then(|| d.directory.place(crate::artifact::Section::Ir).ok().and_then(|(o, l, h)| {
-                        (!in_pack(&h) && cached_region_header(&h).is_none()).then_some((o as u64, l))
-                    }))
-                    .flatten();
+                let ir: Option<(u64, usize)> = None;
                 if entries.is_some() || ir.is_some() {
                     out.push((d.path.clone(), entries, ir));
                 }
@@ -3335,7 +3330,14 @@ impl<C: Core> Meta<C> {
         let (images, mod_names) = load_images_with_names(&path, names);
         if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
             let mapped_olean = images.modules().iter().filter(|m| m.mapped_olean().is_some()).count();
-            eprintln!("  meta.load_images: {} ms ({} modules, {} olean mapped)", t0.elapsed().as_millis(), images.modules().len(), mapped_olean);
+            let mapped_ir = images.mapped_ir_count();
+            eprintln!(
+                "  meta.load_images: {} ms ({} modules, {} olean mapped, {} ir mapped)",
+                t0.elapsed().as_millis(),
+                images.modules().len(),
+                mapped_olean,
+                mapped_ir,
+            );
         }
         Some(Self::from_images_with_names(&path, images, mod_names))
     }
@@ -3343,8 +3345,10 @@ impl<C: Core> Meta<C> {
     pub(crate) fn log_mapped_oleans(e: &mut Elab<C>) {
         if let Some(meta) = Self::enter(e) {
             let mods = meta.rt.host.im.modules();
-            let mapped = mods.iter().filter(|m| m.mapped_olean().is_some()).count();
-            eprintln!("  meta.olean_mapped: {mapped}/{} modules", mods.len());
+            let mapped_olean = mods.iter().filter(|m| m.mapped_olean().is_some()).count();
+            let mapped_ir = meta.rt.host.im.mapped_ir_count();
+            eprintln!("  meta.olean_mapped: {mapped_olean}/{} modules", mods.len());
+            eprintln!("  meta.ir_mapped: {mapped_ir}/{} modules", mods.len());
         }
     }
 
@@ -3469,8 +3473,11 @@ impl<C: Core> Meta<C> {
                 .unwrap_or_else(|| hashes.hash(&m.path).unwrap_or_else(|e| panic!("{}: {e}", m.path.display())))
         }).collect());
         hashes.save();
-        let prepared: Vec<_> = im.modules().iter().zip(mod_names).zip(hashed).map(|((m, name), hash)| lean_rt::prepared::PreparedImage {
-            name, begin: m.ir.begin, size: m.ir.size, hash,
+        let prepared: Vec<_> = im.modules().iter().enumerate().zip(mod_names).zip(hashed).map(|(((idx, m), name), hash)| {
+            let (begin, size) = m.mapped_ir().map_or((0, 0), |r| (r.begin, r.size));
+            lean_rt::prepared::PreparedImage {
+                name, begin, size, hash, module_idx: Some(idx),
+            }
         }).collect();
         log_meta("image_hashes");
         let mode = native_mode();
@@ -3480,9 +3487,9 @@ impl<C: Core> Meta<C> {
             let lib = crate::instr::uncharged(|| toolchain_library(path, &mut hashes, mode == NativeMode::Profile));
             hashes.save();
             let images: NameMap<lean_rt::native::Image> = im.modules().iter().zip(&prepared).map(|(m, p)| {
-                (NameKey::of(m.name), lean_rt::native::Image { hash: p.hash, begin: p.begin, size: p.size })
+                (NameKey::of(m.name), lean_rt::native::Image { hash: p.hash, begin: p.begin, size: p.size, module_idx: p.module_idx })
             }).collect();
-            let mut image = |n: Ref<lean_rt::views::Name>| images.get(&NameRef(n)).map(|p| lean_rt::native::ModuleSource::Image(lean_rt::native::Image { hash: p.hash, begin: p.begin, size: p.size }));
+            let mut image = |n: Ref<lean_rt::views::Name>| images.get(&NameRef(n)).map(|p| lean_rt::native::ModuleSource::Image(lean_rt::native::Image { hash: p.hash, begin: p.begin, size: p.size, module_idx: p.module_idx }));
             let before = lean_rt::native::resident();
             let loaded = rt.load_native(&lib, &mut image).unwrap_or_else(|e| panic!("native code: {e}"));
             if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {
@@ -3500,12 +3507,12 @@ impl<C: Core> Meta<C> {
                 if !precompiled::in_startup_scope(module) || dup_mods.contains(&i) { continue; }
                 if !precompiled::is_precompiled(module) && !stock_so_cache.contains(&im.modules()[i].path, module) { continue; }
                 let mod_name = im.module_name(i);
-                let ir_root = im.modules()[i].ir.root();
+                let ir_root = im.ir(i).root();
                 if let Some(decls) = lean_rt::images::Images::entries(ir_root, "Lean.IR.declMapExt") {
                     // The artifact directory has been released. Its IR region retains the
                     // section fingerprint used in lanes. Stock regions use file metadata
                     // for their fingerprints, so keep the full content hash for them.
-                    let content = if artifact_ir(module) { im.modules()[i].ir.fingerprint } else { p.hash };
+                    let content = if artifact_ir(module) { im.modules()[i].ir_fingerprint() } else { p.hash };
                     // The private part's entries: its private declarations' exports with the others'.
                     let private = im.olean(i).unwrap_or_else(|e| panic!("{module}'s .olean: {e}"))[2].root();
                     let exports = precompiled::exports(lean_rt::images::Images::entries(private, "Lean.exportAttr"));
@@ -4600,7 +4607,8 @@ thread_local! {
 /// The ranges of the first `images` images' IR and the first `regions` mapped build regions, sorted: where an inherited
 /// declaration lies.
 fn inherited_ranges(images: &[lean_rt::images::Module], regions: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut ranges: Vec<(usize, usize)> = images.iter().map(|m| (m.ir.begin, m.ir.begin + m.ir.size))
+    let mut ranges: Vec<(usize, usize)> = images.iter()
+        .filter_map(|m| m.mapped_ir().map(|r| (r.begin, r.begin + r.size)))
         .chain(regions.iter().map(|&(begin, size)| (begin, begin + size))).collect();
     ranges.sort_unstable();
     ranges
@@ -4910,10 +4918,9 @@ pub fn freeze_import_layers() {
 /// no native code: where their declaration is (an image the toolchain's library compiled, one it compiled from another
 /// image, a dependency's or no image) or that they ran before their library loaded, with up to 40 names each.
 fn interpreted_report<C: Core>(rt: &Rt<MetaHost<C>>) {
-    let mut regions: Vec<(usize, usize, &str)> = rt.host.im.modules().iter()
-        .map(|m| (m.ir.begin, m.ir.begin + m.ir.size, "")).collect();
     let names: Vec<String> = rt.host.im.modules().iter().map(|m| crate::name::lean_module_text(m.name)).collect();
-    for (r, n) in regions.iter_mut().zip(&names) { r.2 = n.as_str(); }
+    let mut regions: Vec<(usize, usize, &str)> = rt.host.im.modules().iter().zip(&names)
+        .filter_map(|(m, n)| m.mapped_ir().map(|r| (r.begin, r.begin + r.size, n.as_str()))).collect();
     regions.sort_unstable_by_key(|r| r.0);
     let stale: rustc_hash::FxHashSet<&str> = rt.host.native_stale.iter().map(String::as_str).collect();
     let mut by: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
@@ -7490,7 +7497,7 @@ fn initialized_at_start_with_names(
     let mut seen = vec![false; modules.len()];
     while let Some(i) = todo.pop() {
         if std::mem::replace(&mut seen[i], true) { continue; }
-        let imports = modules[i].ir.root().field(lean_rt::region::module_data::IMPORTS);
+        let imports = modules[i].imports_array();
         for k in 0..imports.array_size() {
             let m = imports.array_get(k).field(0);
             if let Some(&j) = index.get(&lean_rt::name::AnyNameRef(m)) { todo.push(j); }
@@ -7575,7 +7582,7 @@ fn program_init_order(
     }
     impl<'a> Walk<'a> {
         fn is_module(&self, i: usize) -> bool {
-            self.modules[i].ir.root().scalar_field::<u8>(7, 0) != 0
+            self.modules[i].is_module_flag()
         }
         fn visit_runtime(&mut self, i: usize) {
             if !self.is_module(i) {
@@ -7585,7 +7592,7 @@ fn program_init_order(
             if std::mem::replace(&mut self.seen_runtime[i], true) || self.startup_runs[i] {
                 return;
             }
-            let imports = self.modules[i].ir.root().field(lean_rt::region::module_data::IMPORTS);
+            let imports = self.modules[i].imports_array();
             for k in 0..imports.array_size() {
                 let imp = imports.array_get(k).downcast::<lean_rt::views::Import>().expect("ModuleData import");
                 if imp.is_meta() {
@@ -7601,7 +7608,7 @@ fn program_init_order(
             if std::mem::replace(&mut self.seen_comptime[i], true) || self.startup_runs[i] {
                 return;
             }
-            let imports = self.modules[i].ir.root().field(lean_rt::region::module_data::IMPORTS);
+            let imports = self.modules[i].imports_array();
             for k in 0..imports.array_size() {
                 let imp = imports.array_get(k).downcast::<lean_rt::views::Import>().expect("ModuleData import");
                 if !imp.is_meta() {
@@ -7617,7 +7624,7 @@ fn program_init_order(
             if std::mem::replace(&mut self.seen_all[i], true) || self.startup_runs[i] {
                 return;
             }
-            let imports = self.modules[i].ir.root().field(lean_rt::region::module_data::IMPORTS);
+            let imports = self.modules[i].imports_array();
             for k in 0..imports.array_size() {
                 let imp = imports.array_get(k).downcast::<lean_rt::views::Import>().expect("ModuleData import");
                 if let Some(&j) = self.index.get(&lean_rt::name::AnyNameRef(imp.module().erase())) {
@@ -7867,23 +7874,36 @@ fn artifact_image_with(
         let ir = has_artifact_ir.then(|| {
             if has_ir_section {
                 let (_, _, ir_hash) = d.directory.place(crate::artifact::Section::Ir).unwrap_or_else(|e| panic!("{module}: {e}"));
-                let (ir_region, ir_packed) = if let Some((reg, _)) = lookup_startup_pack(&ir_hash) {
-                    (reg, true)
+                if let Some((reg, _)) = lookup_startup_pack(&ir_hash) {
+                    lean_rt::images::ProvidedIr::Mapped(wrap_entries(reg, reg.root()))
                 } else {
-                    let file = file_slot.get_or_insert_with(|| open_artifact_file(module, &d.hash, &d.path));
-                    let (reg, _) = map_region(module, &d.hash, crate::artifact::Section::Ir, &d.path, file, &d.directory);
-                    (reg, false)
-                };
-                if !ir_packed && ir_region.begin == ir_region.base
-                    && cached_region_header(&ir_hash).is_none()
-                    && let Some(root_rel) = ir_region.encode_ref(ir_region.root())
-                {
-                    record_region_header(ir_hash, CachedSectionMeta { base: ir_region.base, root_rel, parts_rel: [0; 4] });
+                    let is_module = d.is_module;
+                    let (name, path, hash, directory) = (module.to_string(), d.path.clone(), d.hash, d.directory.clone());
+                    let cached_meta = cached_region_header(&ir_hash);
+                    lean_rt::images::ProvidedIr::Deferred(lean_rt::images::DeferredIr {
+                        fingerprint: lean_rt::region::section_fingerprint(&ir_hash),
+                        imports,
+                        map: Box::new(move || {
+                            let file = open_artifact_file(&name, &hash, &path);
+                            let (offset, len, _) = directory.place(crate::artifact::Section::Ir)
+                                .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &e));
+                            let meta = cached_meta.or_else(|| cached_region_header(&ir_hash));
+                            let cached_hdr = meta.map(|c| lean_rt::region::CachedHeader { base: c.base, root_rel: c.root_rel });
+                            let reg = lean_rt::region::map_section_cached(&path, &file, offset, len, &ir_hash, cached_hdr)
+                                .unwrap_or_else(|e| crate::build::partial::refused(&hash, Some(&name), &format!("mapping its Ir: {e}")));
+                            if reg.begin == reg.base
+                                && meta.is_none()
+                                && let Some(root_rel) = reg.encode_ref(reg.root())
+                            {
+                                record_region_header(ir_hash, CachedSectionMeta { base: reg.base, root_rel, parts_rel: [0; 4] });
+                            }
+                            wrap_module_data(reg, reg.root(), imports, empty, is_module)
+                        }),
+                    })
                 }
-                wrap_entries(ir_region, ir_region.root())
             } else {
                 let (region, parts_rel, _) = eager_entries.as_mut().expect("legacy artifact without Section::Ir maps Entries eagerly");
-                part(*region, parts_rel, 3)
+                lean_rt::images::ProvidedIr::Mapped(part(*region, parts_rel, 3))
             }
         });
         if let Some((region, parts_rel, entries_packed)) = eager_entries
@@ -7989,8 +8009,8 @@ fn alias_stock_names<C: Core>(rt: &mut Rt<MetaHost<C>>, path: &str) {
     let roots: Vec<_> = modules.iter().map(|m| Obj::<lean_rt::views::Name>::of_str(m).persist()).collect();
     let stock_images = Images::imported(vec![stock.into()], &roots, &mut |_| None).unwrap_or_else(|e| panic!("stock's toolchain IR: {e}"));
     let mut heads: FxHashMap<String, (Vec<(lean_rt::ir::Ty, bool)>, lean_rt::ir::Ty)> = FxHashMap::default();
-    for m in stock_images.modules() {
-        let Some(decls) = Images::ir_decls(m) else { continue };
+    for i in 0..stock_images.modules().len() {
+        let Some(decls) = stock_images.ir_decls(i) else { continue };
         for d in decls.iter() {
             let h = lean_rt::ir::decode_head(d);
             heads.insert(lean_rt::name::to_string(h.name()), (h.params.iter().map(|p| (p.ty, p.borrow)).collect(), h.ret));
@@ -8181,7 +8201,7 @@ pub fn cache_inputs<C: Core>() -> Vec<[u8; 32]> {
     let Some(mut m) = Meta::<C>::enter_alone() else { return Vec::new() };
     let mut inputs = Vec::new();
     for i in 0..m.rt.host.im.modules().len() {
-        inputs.push(m.rt.host.im.modules()[i].ir.fingerprint);
+        inputs.push(m.rt.host.im.modules()[i].ir_fingerprint());
         let fps = match m.rt.host.im.modules()[i].olean_part_fingerprints() {
             Some(fps) => fps,
             None => m.rt.host.im.olean(i).expect("dependency parser image inputs").map(|p| p.fingerprint),

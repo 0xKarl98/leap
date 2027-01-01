@@ -3552,22 +3552,32 @@ fn single_file_defers_unused_olean_mappings() {
         String::from_utf8_lossy(&check.stdout),
     );
     assert!(
-        stderr.contains("0 olean mapped)"),
-        "expected 0 olean mapped during load_images, got stderr:\n{stderr}",
+        stderr.contains("0 olean mapped, 0 ir mapped)"),
+        "expected 0 olean and 0 ir mapped during load_images, got stderr:\n{stderr}",
     );
-    let counts = stderr
-        .lines()
-        .find_map(|line| {
-            let rest = line.trim().strip_prefix("meta.olean_mapped: ")?;
-            let pair = rest.strip_suffix(" modules")?;
-            let (m, n) = pair.split_once('/')?;
-            Some((m.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
-        })
-        .unwrap_or_else(|| panic!("missing meta.olean_mapped line in stderr:\n{stderr}"));
+    let parse_pair = |prefix: &str| {
+        stderr
+            .lines()
+            .find_map(|line| {
+                let rest = line.trim().strip_prefix(prefix)?;
+                let pair = rest.strip_suffix(" modules")?;
+                let (m, n) = pair.split_once('/')?;
+                Some((m.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+            })
+            .unwrap_or_else(|| panic!("missing {prefix} line in stderr:\n{stderr}"))
+    };
+    let olean_counts = parse_pair("meta.olean_mapped: ");
     assert!(
-        counts.1 >= 1000 && counts.0 * 10 < counts.1,
+        olean_counts.1 >= 1000 && olean_counts.0 * 10 < olean_counts.1,
         "expected >90% of toolchain Section::Entries to stay unmapped, got {}/{}:\n{stderr}",
-        counts.0,
-        counts.1,
+        olean_counts.0,
+        olean_counts.1,
+    );
+    let ir_counts = parse_pair("meta.ir_mapped: ");
+    assert!(
+        ir_counts.1 >= 1000 && ir_counts.0 * 5 < ir_counts.1,
+        "expected >80% of toolchain Section::Ir to stay unmapped, got {}/{}:\n{stderr}",
+        ir_counts.0,
+        ir_counts.1,
     );
 }

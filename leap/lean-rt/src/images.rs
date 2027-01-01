@@ -10,7 +10,8 @@ use rustc_hash::FxHashMap;
 
 pub struct Module {
     pub name: Ref<'static, crate::views::Name>,
-    pub ir: Region,
+    ir: OnceLock<Region>,
+    deferred_ir: Option<DeferredIr>,
     pub ir_sig: Option<Region>,
     /// `.olean`, `.olean.server`, `.olean.private`, once loaded.
     olean: OnceLock<[Region; 3]>,
@@ -29,6 +30,22 @@ pub struct Module {
     pub has_ir_part: bool,
     /// `ModuleData.isModule` recorded for provided artifact modules without mapping `Section::Entries`.
     pub is_module: Option<bool>,
+}
+
+/// A module's IR (`Section::Ir`), mapped on first access rather than at import.
+pub struct DeferredIr {
+    /// Content fingerprint (`region::section_fingerprint`), matching the mapped region's `Region::fingerprint`.
+    pub fingerprint: [u8; 32],
+    /// Prebuilt `ModuleData.imports` array, avoiding mapping `Section::Ir` during import traversal.
+    pub imports: Persistent,
+    /// Map the IR region, called at most once, on the first thread that reads it: a `ModuleData` root.
+    pub map: Box<dyn Fn() -> Region + Send + Sync>,
+}
+
+/// Provided IR: either already mapped (e.g. from a startup pack or legacy artifact) or deferred.
+pub enum ProvidedIr {
+    Mapped(Region),
+    Deferred(DeferredIr),
 }
 
 /// A module's `.olean` parts (`Section::Entries`), mapped on first access rather than at import.
@@ -70,8 +87,36 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 impl Module {
+    pub fn mapped_ir(&self) -> Option<Region> { self.ir.get().copied() }
     pub fn mapped_olean(&self) -> Option<[Region; 3]> { self.olean.get().copied() }
     pub fn mapped_cold_olean(&self) -> Option<[Region; 3]> { self.cold.as_ref().and_then(|c| c.parts.get().copied()) }
+
+    /// Content fingerprint of this module's IR region, without mapping a deferred `Section::Ir`.
+    pub fn ir_fingerprint(&self) -> [u8; 32] {
+        if let Some(ir) = self.ir.get() {
+            ir.fingerprint
+        } else {
+            self.deferred_ir.as_ref().expect("unmapped module lacks deferred IR").fingerprint
+        }
+    }
+
+    /// This module's `ModuleData.imports` array, without mapping a deferred `Section::Ir`.
+    pub fn imports_array(&self) -> Ref<'static> {
+        if let Some(d) = &self.deferred_ir {
+            d.imports.get()
+        } else {
+            self.ir.get().expect("mapped IR region").root().field(module_data::IMPORTS)
+        }
+    }
+
+    /// `ModuleData.isModule` flag, without mapping a deferred `Section::Ir`.
+    pub fn is_module_flag(&self) -> bool {
+        if let Some(is_mod) = self.is_module {
+            is_mod
+        } else {
+            self.ir.get().expect("mapped IR region").root().scalar_field::<u8>(7, 0) != 0
+        }
+    }
 
     /// Fingerprints of the three `.olean` parts, without mapping a deferred artifact section.
     /// Returns `None` for a search-path module whose `.olean` files have not yet been mapped.
@@ -108,7 +153,7 @@ impl DeferredCold {
 /// its `.olean` parts, and its IR unless the module's `.ir` on the search path is to be loaded as its IR. A root is a
 /// `ModuleData`; the IR's imports are the module's.
 pub struct Provided {
-    pub ir: Option<Region>,
+    pub ir: Option<ProvidedIr>,
     pub olean: ProvidedOlean,
     pub cold_olean: Option<DeferredCold>,
     pub is_module: bool,
@@ -267,7 +312,7 @@ impl Images {
             crate::name::write_to_buf(self.module_name(i), &mut name_buf);
             h.update(&(name_buf.len() as u64).to_le_bytes());
             h.update(&name_buf);
-            h.update(&m.ir.fingerprint);
+            h.update(&m.ir_fingerprint());
             h.update(&olean_fp);
             h.update(&m.cold_fingerprint().unwrap_or([0; 32]));
             pkeys.push(h.finalize());
@@ -308,7 +353,8 @@ impl Images {
                 let _ = olean.set([dummy([0; 32]), dummy([0; 32]), dummy(olean2_fp)]);
                 Module {
                     name: Obj::<crate::views::Name>::of_str(name).persist(),
-                    ir,
+                    ir: OnceLock::from(ir),
+                    deferred_ir: None,
                     ir_sig: None,
                     olean,
                     deferred_olean: None,
@@ -358,11 +404,38 @@ impl Images {
     pub fn mapped_ranges(&self, ranges: &mut Vec<(usize, usize)>) -> Generation {
         let _mapping = self.mapped.mapping.lock().unwrap();
         ranges.extend(self.modules().iter().flat_map(|module| {
-            std::iter::once(module.ir).chain(module.ir_sig).chain(module.mapped_olean().into_iter().flatten())
+            module.mapped_ir().into_iter().chain(module.ir_sig).chain(module.mapped_olean().into_iter().flatten())
                 .chain(module.mapped_cold_olean().into_iter().flatten())
                 .chain(module.ir_olean.get().copied())
         }).filter_map(|region| range_of(&region)));
         self.generation()
+    }
+
+    /// Map module `i`'s IR region if it was deferred, returning the mapped region.
+    pub fn ir(&self, i: usize) -> Region {
+        let module = &self.modules()[i];
+        if let Some(ir) = module.mapped_ir() { return ir; }
+        let mut log = self.mapped.mapping.lock().unwrap();
+        if let Some(ir) = module.mapped_ir() { return ir; }
+        let ir = (module.deferred_ir.as_ref().expect("unmapped module lacks deferred IR").map)();
+        self.log(&mut log, &[ir]);
+        module.ir.set(ir).expect("the first IR mapping of a module");
+        ir
+    }
+
+    /// Return module `i`'s IR region slot (`want_sig == true`: `.ir.sig` if present else `.ir`; `false`: `.ir`),
+    /// mapping deferred `Section::Ir` on demand.
+    pub fn ir_slot(&self, i: usize, want_sig: bool) -> Option<Region> {
+        let m = self.modules().get(i)?;
+        if want_sig && let Some(sig) = m.ir_sig {
+            return Some(sig);
+        }
+        Some(self.ir(i))
+    }
+
+    /// Count of modules whose IR region is currently mapped.
+    pub fn mapped_ir_count(&self) -> usize {
+        self.modules().iter().filter(|m| m.mapped_ir().is_some()).count()
     }
 
     /// Append the ranges mapped since `before`, a generation of these images, and return the present one; `None` for one of others.
@@ -508,12 +581,12 @@ impl Images {
         Ok(rows)
     }
 
-    fn decode_lazy_ir_rows(
+    fn decode_lazy_ir_loc_rows(
         &self,
         raw: &[u8],
         offset: usize,
         count: usize,
-    ) -> Result<Vec<(usize, [Option<Persistent>; 2])>, String> {
+    ) -> Result<Vec<(usize, u8, u64)>, String> {
         let byte_len = count
             .checked_mul(LAZY_LOCATION_LEN)
             .ok_or_else(|| "IR extension entry table length overflow".to_string())?;
@@ -523,7 +596,7 @@ impl Images {
         let slice = raw
             .get(offset..end)
             .ok_or_else(|| "IR extension entry table out of bounds".to_string())?;
-        let mut rows: Vec<(usize, [Option<Persistent>; 2])> = Vec::with_capacity(count);
+        let mut rows: Vec<(usize, u8, u64)> = Vec::with_capacity(count);
         for rec in slice.chunks_exact(LAZY_LOCATION_LEN) {
             let module = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
             if rec[4] > 1 {
@@ -531,21 +604,38 @@ impl Images {
             }
             let part = rec[5];
             let loc_offset = u64::from_le_bytes([rec[6], rec[7], rec[8], rec[9], rec[10], rec[11], rec[12], rec[13]]);
-            let m = self
-                .modules()
-                .get(module)
-                .ok_or_else(|| format!("IR extension entry module index {module} out of bounds"))?;
-            let reg = match part {
-                0 => Some(&m.ir),
-                1 => m.ir_sig.as_ref(),
-                _ => None,
+            if module >= self.modules().len() {
+                return Err(format!("IR extension entry module index {module} out of bounds"));
             }
-            .ok_or_else(|| format!("IR extension entry part {part} missing for module {module}"))?;
-            let array = Self::entry_at(reg, loc_offset)
-                .ok_or_else(|| format!("IR extension entry offset {loc_offset} outside region for module {module}"))?;
             if rows.last().is_some_and(|r| r.0 >= module) {
                 return Err("IR extension entries not strictly in module order".to_string());
             }
+            rows.push((module, part, loc_offset));
+        }
+        Ok(rows)
+    }
+
+    fn resolve_ir_loc(&self, module: usize, part: u8, loc_offset: u64) -> Result<Persistent, String> {
+        let reg = match part {
+            0 => Some(self.ir(module)),
+            1 => self.modules().get(module).and_then(|m| m.ir_sig),
+            _ => None,
+        }
+        .ok_or_else(|| format!("IR extension entry part {part} missing for module {module}"))?;
+        Self::entry_at(&reg, loc_offset)
+            .ok_or_else(|| format!("IR extension entry offset {loc_offset} outside region for module {module}"))
+    }
+
+    fn decode_lazy_ir_rows(
+        &self,
+        raw: &[u8],
+        offset: usize,
+        count: usize,
+    ) -> Result<Vec<(usize, [Option<Persistent>; 2])>, String> {
+        let loc_rows = self.decode_lazy_ir_loc_rows(raw, offset, count)?;
+        let mut rows: Vec<(usize, [Option<Persistent>; 2])> = Vec::with_capacity(loc_rows.len());
+        for (module, part, loc_offset) in loc_rows {
+            let array = self.resolve_ir_loc(module, part, loc_offset)?;
             rows.push((module, [Some(array), None]));
         }
         Ok(rows)
@@ -559,20 +649,6 @@ impl Images {
         let res = slot
             .resolved
             .get_or_init(|| self.decode_lazy_entry_rows(&lazy.raw, slot.offset, slot.count));
-        Some(match res {
-            Ok(rows) => Ok(rows.as_slice()),
-            Err(msg) => Err(region::Error::Format(msg.clone())),
-        })
-    }
-
-    fn lazy_ir_extension_rows(&self, ext: &str) -> Option<Result<&[(usize, [Option<Persistent>; 2])], region::Error>> {
-        let lazy = self.mapped.lazy_ir_entries.get()?;
-        let Some(slot) = lazy.entries.get(ext) else {
-            return Some(Ok(&[]));
-        };
-        let res = slot
-            .resolved
-            .get_or_init(|| self.decode_lazy_ir_rows(&lazy.raw, slot.offset, slot.count));
         Some(match res {
             Ok(rows) => Ok(rows.as_slice()),
             Err(msg) => Err(region::Error::Format(msg.clone())),
@@ -650,7 +726,7 @@ impl Images {
         let mut directory = ImageEntries::default();
         let mut names = NameMap::default();
         for i in range {
-            Self::collect_root_entries(self.modules()[i].ir.root(), i, 0, &mut names, &mut directory);
+            Self::collect_root_entries(self.ir(i).root(), i, 0, &mut names, &mut directory);
         }
         Ok(directory)
     }
@@ -694,12 +770,26 @@ impl Images {
     }
 
     /// The entries of extension `ext` in module `module`'s IR image (`m.ir.root`), if any, without
-    /// faulting IR pages for extensions not present in that module's IR section.
+    /// mapping or faulting IR pages for other modules.
     pub fn ir_extension_entry(&self, ext: &str, module: usize) -> Result<Option<Persistent>, region::Error> {
-        let rows: &[(usize, [Option<Persistent>; 2])] = match self.lazy_ir_extension_rows(ext) {
-            Some(res) => res?,
-            None => self.ir_entry_directory()?.get(ext).map_or(&[][..], Vec::as_slice),
-        };
+        if let Some(lazy) = self.mapped.lazy_ir_entries.get() {
+            let Some(slot) = lazy.entries.get(ext) else {
+                return Ok(None);
+            };
+            if let Some(res) = slot.resolved.get() {
+                let rows = res.as_ref().map_err(|e| region::Error::Format(e.clone()))?;
+                return Ok(rows.binary_search_by_key(&module, |&(m, _)| m).ok().and_then(|idx| rows[idx].1[0]));
+            }
+            let loc_rows = self
+                .decode_lazy_ir_loc_rows(&lazy.raw, slot.offset, slot.count)
+                .map_err(region::Error::Format)?;
+            let Some(idx) = loc_rows.binary_search_by_key(&module, |&(m, _, _)| m).ok() else {
+                return Ok(None);
+            };
+            let (_, part, loc_offset) = loc_rows[idx];
+            return self.resolve_ir_loc(module, part, loc_offset).map(Some).map_err(region::Error::Format);
+        }
+        let rows = self.ir_entry_directory()?.get(ext).map_or(&[][..], Vec::as_slice);
         Ok(rows.binary_search_by_key(&module, |&(m, _)| m).ok().and_then(|idx| rows[idx].1[0]))
     }
 
@@ -805,7 +895,7 @@ impl Images {
             let root = if module.ir_provided {
                 self.olean(i)?[2].root()
             } else if module.ir_sig.is_none() {
-                module.ir.root()
+                self.ir(i).root()
             } else {
                 if module.ir_olean.get().is_none() {
                     let mut log = self.mapped.mapping.lock().unwrap();
@@ -901,7 +991,7 @@ impl Images {
         // already-seen `Name` addresses skips `NameKey` hashing and `Name` shape downcasts on repeated edges.
         let mut seen_addrs: rustc_hash::FxHashSet<usize> = Default::default();
         // Depth-first, post-order, with an explicit stack: (module, its image, next import index).
-        type Image = (Region, Option<Region>, PathBuf, bool, Option<(ProvidedOlean, Option<DeferredCold>, bool, bool)>);
+        type Image = (ProvidedIr, Option<Region>, PathBuf, bool, Option<(ProvidedOlean, Option<DeferredCold>, bool, bool)>);
         let mut stack: Vec<(Ref<'static, crate::views::Name>, Option<Image>, usize)> = roots.iter().rev().map(|&r| (r, None, 0)).collect();
         while let Some((n, img, next)) = stack.pop() {
             let (ir, ir_sig, path, has_ir_part, olean) = match img {
@@ -913,26 +1003,36 @@ impl Images {
                     }
                     seen_addrs.insert(n.addr());
                     let given = provided(n);
-                    let (ir, ir_sig, path, has_ir_part) = match given.as_ref().and_then(|p| p.ir.map(|ir| (ir, p.path.clone()))) {
-                        Some((ir, path)) => (ir, None, path, true),
-                        None => {
+                    let (ir, ir_sig, path, has_ir_part, olean) = match given {
+                        Some(Provided { ir: Some(ir), olean, cold_olean, is_module, path }) => (
+                            ir,
+                            None,
+                            path,
+                            true,
+                            Some((olean, cold_olean, true, is_module)),
+                        ),
+                        other => {
                             let Some(path) = self.locate(n) else {
                                 return Err(region::Error::Format(format!("module {} not found", crate::name::to_string(n))));
                             };
                             // A module of the module system has its IR in `.ir`; others in their only `.olean`.
                             let ir_path = path.with_extension("ir");
-                            if ir_path.exists() {
+                            let (ir, ir_sig, has_ir_part) = if ir_path.exists() {
                                 let sig = region::read(&path.with_extension("ir.sig"), &[])?;
-                                (region::read(&ir_path, &[sig])?, Some(sig), path, true)
+                                (ProvidedIr::Mapped(region::read(&ir_path, &[sig])?), Some(sig), true)
                             } else {
-                                (region::read(&path.with_extension("olean"), &[])?, None, path, false)
-                            }
+                                (ProvidedIr::Mapped(region::read(&path.with_extension("olean"), &[])?), None, false)
+                            };
+                            (ir, ir_sig, path, has_ir_part, other.map(|p| (p.olean, p.cold_olean, false, p.is_module)))
                         }
                     };
-                    (ir, ir_sig, path, has_ir_part, given.map(|p| (p.olean, p.cold_olean, p.ir.is_some(), p.is_module)))
+                    (ir, ir_sig, path, has_ir_part, olean)
                 }
             };
-            let imports = ir.root().field(module_data::IMPORTS);
+            let imports = match &ir {
+                ProvidedIr::Mapped(r) => r.root().field(module_data::IMPORTS),
+                ProvidedIr::Deferred(d) => d.imports.get(),
+            };
             let next_import = (next..imports.array_size()).find_map(|i| {
                 let raw = imports.array_get(i).field(0);
                 let addr = raw.addr();
@@ -953,6 +1053,10 @@ impl Images {
             } else {
                 let n = n.lasting();
                 let ir_provided = olean.as_ref().is_none_or(|(_, _, provided, _)| *provided);
+                let (ir_lock, deferred_ir) = match ir {
+                    ProvidedIr::Mapped(r) => (OnceLock::from(r), None),
+                    ProvidedIr::Deferred(d) => (OnceLock::new(), Some(d)),
+                };
                 let (olean, deferred_olean, cold, is_module) = match olean {
                     Some((ProvidedOlean::Mapped(parts), cold, _, is_mod)) => (
                         OnceLock::from(parts),
@@ -970,7 +1074,8 @@ impl Images {
                 };
                 modules.push(Module {
                     name: n,
-                    ir,
+                    ir: ir_lock,
+                    deferred_ir,
                     ir_sig,
                     olean,
                     deferred_olean,
@@ -998,10 +1103,10 @@ impl Images {
             .map(|p| p.field(1))
     }
 
-    /// Module `m`'s IR declarations (`Lean.IR.declMapExt`'s entries), which its mapped image holds.
-    pub fn ir_decls(m: &Module) -> Option<Ref<'static, crate::view::Array<crate::views::IrDecl>>> {
+    /// Module `i`'s IR declarations (`Lean.IR.declMapExt`'s entries), mapping its deferred IR on demand.
+    pub fn ir_decls(&self, i: usize) -> Option<Ref<'static, crate::view::Array<crate::views::IrDecl>>> {
         // SAFETY: an IR image's `declMapExt` entries are its `Lean.IR.Decl`s, which live for the process.
-        Self::entries(m.ir.root(), "Lean.IR.declMapExt").map(|e| e.downcast().expect("declMapExt entries"))
+        Self::entries(self.ir(i).root(), "Lean.IR.declMapExt").map(|e| e.downcast().expect("declMapExt entries"))
     }
 
     /// Map module `i`'s `.olean` parts (a module outside the module system has one, its IR image).
@@ -1015,7 +1120,8 @@ impl Images {
         } else if module.ir_sig.is_some() {
             module_parts(&module.path)?
         } else {
-            [module.ir; 3]
+            let ir = module.mapped_ir().expect("non-module search-path IR is eagerly mapped");
+            [ir; 3]
         };
         self.log(&mut log, &parts);
         module.olean.set(parts).expect("the first mapping of a module");
@@ -1157,7 +1263,7 @@ mod tests {
         // Module A's cold parts hold coldExt, B's nothing, and C's don't say.
         let provided = |m: usize, exts: Option<Vec<String>>| {
             let maps = maps.clone();
-            Provided { ir: Some(ir), olean: ProvidedOlean::Mapped([hot; 3]), is_module: true, path: dir.join(format!("M{m}")), cold_olean: Some(DeferredCold {
+            Provided { ir: Some(ProvidedIr::Mapped(ir)), olean: ProvidedOlean::Mapped([hot; 3]), is_module: true, path: dir.join(format!("M{m}")), cold_olean: Some(DeferredCold {
                 fingerprint: [m as u8; 32], holds: |ext| ext != "hotExt", exts: exts.map(std::sync::Arc::new),
                 map: Box::new({ let cold = cold.clone(); move || { maps[m].fetch_add(1, Ordering::Relaxed); [region::read(&cold, &[]).unwrap(); 3] } }),
             }) }
@@ -1216,7 +1322,7 @@ mod tests {
 
         let a = Obj::<crate::views::Name>::of_str("LazyMod").persist();
         let mut given = |_n: &str| Some(Provided {
-            ir: Some(ir),
+            ir: Some(ProvidedIr::Mapped(ir)),
             olean: ProvidedOlean::Mapped([ol; 3]),
             cold_olean: None,
             is_module: true,
@@ -1304,7 +1410,7 @@ mod tests {
                 "D" => reg_d,
                 other => panic!("unexpected module {other}"),
             };
-            Some(Provided { ir: Some(reg), olean: ProvidedOlean::Mapped([reg; 3]), cold_olean: None, is_module: true, path: dir.join(name) })
+            Some(Provided { ir: Some(ProvidedIr::Mapped(reg)), olean: ProvidedOlean::Mapped([reg; 3]), cold_olean: None, is_module: true, path: dir.join(name) })
         };
         let im_str = Images::imported(vec![dir.clone()], &[a, a], &mut |s| by_name(s)).unwrap();
         let im_name = Images::imported_by_name(vec![dir.clone()], &[a, a], &mut |n| by_name(&crate::name::to_string(n))).unwrap();
@@ -1344,7 +1450,7 @@ mod tests {
             let maps = Arc::clone(&maps_c);
             let ol_path = ol_path_c.clone();
             Some(Provided {
-                ir: Some(ir),
+                ir: Some(ProvidedIr::Mapped(ir)),
                 olean: ProvidedOlean::Deferred(DeferredOlean {
                     fingerprint: ol_fp,
                     map: Box::new(move || {
@@ -1378,6 +1484,105 @@ mod tests {
         assert_eq!(later.len(), 1, "identical 3-part region logs one range");
         assert_eq!(images.olean(0).unwrap()[0].begin, parts[0].begin);
         assert_eq!(maps.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deferred_ir_maps_on_first_use_and_updates_generation() {
+        let dir = std::env::temp_dir().join(format!("leap-deferred-ir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = || Obj::array(std::iter::empty());
+        let mk_import = |n: Ref<'static, crate::views::Name>| Obj::ctor(0, [n.to_owned().erase()], 3);
+        let data = |imps: &[Ref<'static, crate::views::Name>], exts: &[(&str, u64)]| {
+            let imports = Obj::array(imps.iter().map(|&n| mk_import(n)));
+            let entries = Obj::array(exts.iter().map(|&(ext, v)| {
+                Obj::ctor(0, [Obj::<crate::views::Name>::of_str(ext).erase(), Obj::array([Obj::scalar(v as usize)].into_iter())], 0)
+            }).collect::<Vec<_>>().into_iter());
+            Obj::ctor(0, [imports, empty(), empty(), empty(), entries], 1)
+        };
+        let write_reg = |name: &str, base: usize, root: Obj| {
+            let region = region::compact(root.borrow(), base, &mut |_| unreachable!()).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, region.bytes).unwrap();
+            path
+        };
+        let dep_name = Obj::<crate::views::Name>::of_str("DefDep").persist();
+        let root_name = Obj::<crate::views::Name>::of_str("DefRoot").persist();
+        let dep_path = write_reg("dep.ir", 0x5a7b_0000_0000, data(&[], &[("irExt", 1)]));
+        let root_path = write_reg("root.ir", 0x5a7b_0001_0000, data(&[dep_name], &[("irExt", 2)]));
+        let dep_ref = region::read(&dep_path, &[]).unwrap();
+        let root_ref = region::read(&root_path, &[]).unwrap();
+        let dep_off = (Images::entries(dep_ref.root(), "irExt").unwrap().addr() - dep_ref.begin) as u64;
+        let root_off = (Images::entries(root_ref.root(), "irExt").unwrap().addr() - root_ref.begin) as u64;
+        let (dep_fp, root_fp) = (dep_ref.fingerprint, root_ref.fingerprint);
+        let maps = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let mut images = Images::imported(vec![dir.clone()], &[root_name], &mut |name| {
+            let (idx, path, fp, imps) = if name == "DefDep" {
+                (0, dep_path.clone(), dep_fp, Persistent::empty_array())
+            } else {
+                let imp_p = Persistent::of(mk_import(dep_name).persist()).unwrap();
+                (1, root_path.clone(), root_fp, Persistent::array([imp_p].into_iter()))
+            };
+            let maps = Arc::clone(&maps);
+            let path_o = path.clone();
+            Some(Provided {
+                ir: Some(ProvidedIr::Deferred(DeferredIr {
+                    fingerprint: fp,
+                    imports: imps,
+                    map: Box::new(move || {
+                        maps[idx].fetch_add(1, Ordering::Relaxed);
+                        region::read(&path, &[]).unwrap()
+                    }),
+                })),
+                olean: ProvidedOlean::Deferred(DeferredOlean {
+                    fingerprint: fp,
+                    map: Box::new(move || [region::read(&path_o, &[]).unwrap(); 3]),
+                }),
+                cold_olean: None,
+                is_module: true,
+                path: dir.join(name),
+            })
+        }).unwrap();
+
+        // Import traversal, fingerprints, and prefix keys succeed with 0 IR or olean mappings.
+        assert_eq!(images.modules().len(), 2);
+        assert_eq!(images.mapped_ir_count(), 0);
+        assert_eq!(maps[0].load(Ordering::Relaxed), 0);
+        assert_eq!(maps[1].load(Ordering::Relaxed), 0);
+        assert_eq!(images.modules()[0].ir_fingerprint(), dep_fp);
+        assert_eq!(images.modules()[1].ir_fingerprint(), root_fp);
+        assert_eq!(images.compute_startup_prefix_keys("salt").len(), 2);
+        assert_eq!(images.mapped_ir_count(), 0);
+
+        // Lazy IR directory lookup for module 0 maps ONLY module 0 and leaves module 1 unmapped.
+        let mut raw = Vec::new();
+        for (m, off) in [(0u32, dep_off), (1u32, root_off)] {
+            raw.extend_from_slice(&m.to_le_bytes());
+            raw.push(0);
+            raw.push(0);
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        images.set_lazy_entry_directory(
+            Arc::from(raw),
+            FxHashMap::default(),
+            FxHashMap::from_iter([(Arc::from("irExt"), (0, 2))]),
+        );
+        let before = images.generation();
+        assert!(images.ir_extension_entry("irExt", 0).unwrap().is_some());
+        assert_eq!(images.mapped_ir_count(), 1);
+        assert_eq!(maps[0].load(Ordering::Relaxed), 1);
+        assert_eq!(maps[1].load(Ordering::Relaxed), 0);
+        let mut later = Vec::new();
+        let after = images.mapped_since(before, &mut later).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(later.len(), 1);
+
+        // Explicit mapping of module 1 maps it once.
+        let _ = images.ir(1);
+        let _ = images.ir(1);
+        assert_eq!(images.mapped_ir_count(), 2);
+        assert_eq!(maps[1].load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -46,9 +46,10 @@ pub fn build_env(images: &Images, image_hash: &dyn Fn(&str, &Path) -> Result<[u8
     let id = compiler_id();
     let bin = tools();
     let modules: Vec<(String, Ref<'_, lean_rt::views::Name>, std::path::PathBuf, (usize, usize), Vec<Ref<'_, IrDecl>>)> = images.modules().iter().enumerate().filter_map(|(i, m)| {
-        let decls: Vec<Ref<'_, IrDecl>> = Images::ir_decls(m)?.iter().collect();
+        let ir = images.ir(i);
+        let decls: Vec<Ref<'_, IrDecl>> = images.ir_decls(i)?.iter().collect();
         let name = images.module_name(i);
-        (!decls.is_empty()).then(|| (lean_rt::name::to_string(name), name, m.path.clone(), (m.ir.begin, m.ir.size), decls))
+        (!decls.is_empty()).then(|| (lean_rt::name::to_string(name), name, m.path.clone(), (ir.begin, ir.size), decls))
     }).collect();
     let exported = emit::exported(&modules.iter().map(|m| (m.4.clone(), m.3)).collect::<Vec<_>>(), &indirect);
     let layout = emit::Layout { profile, indirect, exported };
@@ -531,9 +532,9 @@ mod tests {
             rt.add_ir_decl(decl_u.borrow());
             rt.finish_imports();
             let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-                "ModA" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1 })),
-                "ModB" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1 })),
-                "ModUnused" => Some(ModuleSource::Image(Image { hash: img_u.2, begin: img_u.0, size: img_u.1 })),
+                "ModA" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1, module_idx: None })),
+                "ModB" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1, module_idx: None })),
+                "ModUnused" => Some(ModuleSource::Image(Image { hash: img_u.2, begin: img_u.0, size: img_u.1, module_idx: None })),
                 _ => None,
             };
             let loaded = rt.load_native(&lib, &mut src).expect("load_native");
@@ -692,8 +693,8 @@ mod tests {
         rt.add_ir_decl(bad_hash.borrow());
         rt.finish_imports();
         let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ModA" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1 })),
-            "ModB" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1 })),
+            "ModA" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1, module_idx: None })),
+            "ModB" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1, module_idx: None })),
             _ => None,
         };
         let err1 = rt.load_native(&lib, &mut src).expect_err("incompatible callee inline prim must be rejected");
@@ -790,8 +791,8 @@ mod tests {
                     rt.add_ir_decl(decl_b.borrow());
                     rt.finish_imports();
                     let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-                        "ModMT" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1 })),
-                        "ModMTLeaf" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1 })),
+                        "ModMT" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1, module_idx: None })),
+                        "ModMTLeaf" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1, module_idx: None })),
                         _ => None,
                     };
                     rt.load_native(lib1, &mut src).unwrap();
@@ -812,8 +813,8 @@ mod tests {
         rt.add_ir_decl(decl_late.borrow());
         rt.finish_imports();
         let mut src1 = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ModMT" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1 })),
-            "ModMTLeaf" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1 })),
+            "ModMT" => Some(ModuleSource::Image(Image { hash: img_a.2, begin: img_a.0, size: img_a.1, module_idx: None })),
+            "ModMTLeaf" => Some(ModuleSource::Image(Image { hash: img_b.2, begin: img_b.0, size: img_b.1, module_idx: None })),
             _ => None,
         };
         rt.load_native(&lib1, &mut src1).unwrap();
@@ -821,7 +822,7 @@ mod tests {
         rt.begin_learning();
         // Load `lib2` AFTER `begin_learning()`.
         let mut src2 = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ModLate" => Some(ModuleSource::Image(Image { hash: img_late.2, begin: img_late.0, size: img_late.1 })),
+            "ModLate" => Some(ModuleSource::Image(Image { hash: img_late.2, begin: img_late.0, size: img_late.1, module_idx: None })),
             _ => None,
         };
         rt.load_native(&lib2, &mut src2).unwrap();
@@ -954,8 +955,8 @@ mod tests {
             rt.add_ir_decl(decl_pap_v1.borrow());
             rt.finish_imports();
             let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-                "ModConstCaller" => Some(ModuleSource::Image(Image { hash: img_c.2, begin: img_c.0, size: img_c.1 })),
-                "ModPapCaller" => Some(ModuleSource::Image(Image { hash: img_p.2, begin: img_p.0, size: img_p.1 })),
+                "ModConstCaller" => Some(ModuleSource::Image(Image { hash: img_c.2, begin: img_c.0, size: img_c.1, module_idx: None })),
+                "ModPapCaller" => Some(ModuleSource::Image(Image { hash: img_p.2, begin: img_p.0, size: img_p.1, module_idx: None })),
                 _ => None,
             };
             rt.load_native(&lib, &mut src).unwrap();
@@ -1092,7 +1093,7 @@ mod tests {
         }
         rt.finish_imports();
         let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ModIntStr" => Some(ModuleSource::Image(Image { hash: img.2, begin: img.0, size: img.1 })),
+            "ModIntStr" => Some(ModuleSource::Image(Image { hash: img.2, begin: img.0, size: img.1, module_idx: None })),
             _ => None,
         };
         rt.load_native(&lib, &mut src).unwrap();
@@ -1355,7 +1356,7 @@ mod tests {
         }
         rt.finish_imports();
         let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ModExprOps" => Some(ModuleSource::Image(Image { hash: img.2, begin: img.0, size: img.1 })),
+            "ModExprOps" => Some(ModuleSource::Image(Image { hash: img.2, begin: img.0, size: img.1, module_idx: None })),
             _ => None,
         };
         rt.load_native(&lib, &mut src).expect("all 12 Expr prim rules must verify");
@@ -1814,7 +1815,7 @@ mod tests {
         }
         rt.finish_imports();
         let mut src = |n: Ref<'_, Name>| match lean_rt::name::to_string(n).as_str() {
-            "ModArrayOps" => Some(ModuleSource::Image(Image { hash: img.2, begin: img.0, size: img.1 })),
+            "ModArrayOps" => Some(ModuleSource::Image(Image { hash: img.2, begin: img.0, size: img.1, module_idx: None })),
             _ => None,
         };
         rt.load_native(&lib, &mut src).unwrap();

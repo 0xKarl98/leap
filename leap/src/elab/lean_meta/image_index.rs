@@ -254,7 +254,7 @@ fn parse_flat_header<'a>(payload: &'a [u8]) -> Option<(&'a [u8], usize, &'a [u8]
 
 fn module_fingerprints(images: &Images, olean_fps: &[[u8; 32]]) -> Vec<([u8; 32], [u8; 32], [u8; 32])> {
     images.modules().iter().zip(olean_fps).map(|(m, &olean_fp)| {
-        (m.ir.fingerprint, olean_fp, m.cold_fingerprint().unwrap_or([0; 32]))
+        (m.ir_fingerprint(), olean_fp, m.cold_fingerprint().unwrap_or([0; 32]))
     }).collect()
 }
 
@@ -266,7 +266,7 @@ fn full_key(images: &Images, olean_fps: &[[u8; 32]]) -> blake3::Hash {
         lean_rt::name::write_to_buf(images.module_name(i), &mut name_buf);
         h.update(&(name_buf.len() as u64).to_le_bytes());
         h.update(&name_buf);
-        h.update(&m.ir.fingerprint);
+        h.update(&m.ir_fingerprint());
         h.update(&olean_fp);
         h.update(&m.cold_fingerprint().unwrap_or([0; 32]));
     }
@@ -464,8 +464,8 @@ fn release_scan_pages_outside(parts: &[Region; 3], skip: Option<(usize, usize)>)
 pub(super) fn release_ir_pages_outside(images: &Images, skip: Option<(usize, usize)>) {
     for module in images.modules() {
         if module.ir_sig.is_none_or(|s| s.begin == s.base) {
-            if !in_span(&module.ir, skip) {
-                release_region(&module.ir);
+            if let Some(ir) = module.mapped_ir() && !in_span(&ir, skip) {
+                release_region(&ir);
             }
             if let Some(sig) = module.ir_sig
                 && !in_span(&sig, skip)
@@ -528,18 +528,20 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
             return Ok(());
         }
     }
-    let ir_regions: Vec<_> = images.modules().iter().map(|m| (m.ir, m.ir_sig)).collect();
     let pkeys = images.compute_startup_prefix_keys(env!("LEAP_IMAGE_CACHE_ID"));
     images.startup_prefix_keys = pkeys.clone();
     let fps = module_fingerprints(images, &olean_fps);
     let (prefix_len, mut directory, mut ir_directory) = find_best_prefix(&search_dirs, &fps, &pkeys)
         .unwrap_or_else(|| (0, Directory::default(), Directory::default()));
     if prefix_len < n {
-        // Only map `Section::Entries` for the uncached suffix `prefix_len..n`; cached prefix modules
-        // keep their deferred `Section::Entries` unmapped until an extension query actually needs them.
+        // Only map `Section::Entries` and `Section::Ir` for the uncached suffix `prefix_len..n`; cached prefix
+        // modules keep their deferred sections unmapped until an extension query or IR lookup needs them.
         let tail_regions: Vec<_> = (prefix_len..n)
             .map(|i| Ok::<_, lean_rt::region::Error>((images.olean(i)?, images.modules()[i].mapped_cold_olean())))
             .collect::<Result<_, _>>()?;
+        let tail_ir_regions: Vec<_> = (prefix_len..n)
+            .map(|i| (images.ir(i), images.modules()[i].ir_sig))
+            .collect();
         let entry_bounds: Vec<([(usize, usize); 3], Option<[(usize, usize); 3]>)> = tail_regions
             .iter()
             .map(|(parts, cold)| {
@@ -547,7 +549,7 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
                 (b(parts), cold.as_ref().map(b))
             })
             .collect();
-        let ir_bounds: Vec<((usize, usize), Option<(usize, usize)>)> = ir_regions[prefix_len..n]
+        let ir_bounds: Vec<((usize, usize), Option<(usize, usize)>)> = tail_ir_regions
             .iter()
             .map(|(ir, sig)| ((ir.begin, ir.size), sig.map(|s| (s.begin, s.size))))
             .collect();
@@ -640,7 +642,7 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
                     release_scan_pages(cold);
                 }
             }
-            for (ir, ir_sig) in &ir_regions[chunk_start..chunk_end] {
+            for (ir, ir_sig) in &tail_ir_regions[chunk_start - prefix_len..chunk_end - prefix_len] {
                 if ir_sig.is_none_or(|s| s.begin == s.base) {
                     release_region(ir);
                 }
@@ -654,7 +656,7 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
             .modules()
             .iter()
             .skip(prefix_len)
-            .filter_map(|m| m.ir.undisplaced_range())
+            .filter_map(|m| m.mapped_ir().and_then(|r| r.undisplaced_range()))
             .collect();
         let total_ir: usize = ir_ranges.iter().map(|r| r.size()).sum();
         if total_ir <= 512 << 20 {
