@@ -31,7 +31,7 @@ run_meta do
   let env ← getEnv
   for m in [`CompPoly.Bivariate.Bytes, `CompPoly.Data.Bytes.Bias] do
     let some i := env.getModuleIdx? m | throwError "no module"
-    let entries := (funIndInfoExt.toEnvExtension.getState env).importedEntries[i.toNat]!.map (·.1)
+    let entries := (funIndInfoExt.getModuleEntries env i).map (·.1)
     let helpers := entries.filter fun n => n.getPrefix.getString! == "_unary" || n.getPrefix.getString! == "_mutual"
     let lines := (helpers.qsort Name.lt).map fun n => s!"\n{n}"
     logInfo m!"{m}: {entries.size} records, of helpers:{String.join lines.toList}"
