@@ -54,9 +54,10 @@ pub(super) const STRING_LITERAL_SUPPORT_NAMES: [&str; 10] = [
 
 /// Select the direct references in a string expansion from `STRING_LITERAL_SUPPORT_NAMES`.
 /// Only nonempty strings apply List.cons and Char.ofNat (kernel's `recursor_dependency_names`).
-pub(super) fn string_literal_refs<T: Copy>(support: &[T; 10], empty: bool) -> impl Iterator<Item = T> {
+pub(super) fn string_literal_refs<T: Copy>(support: &[Option<T>; 10], s: &str) -> impl Iterator<Item = T> {
     let [_, of_list, char_, of_nat, _, nil, cons, ..] = *support;
-    [of_list, nil, char_].into_iter().chain((!empty).then_some(cons)).chain((!empty).then_some(of_nat))
+    let names = [of_list, nil, char_, cons, of_nat];
+    names.into_iter().take(if s.is_empty() { 3 } else { 5 }).flatten()
 }
 
 const CORE_ROOTS: &[&str] = &["Init", "Std", "Lean", "Lake"];
@@ -1851,14 +1852,10 @@ fn export_used_axioms(st: &Store, consts: &FxHashMap<Name, Const>) -> Vec<(Name,
     for (&cname, c) in consts {
         let mut record = |n| {
             if n != cname && matches!(consts.get(&n).map(|x| &x.kind), Some(Kind::Axiom)) {
-                best_ref
-                    .entry(n)
-                    .and_modify(|cur| {
-                        if cmp_st_name(&st.names, cname, *cur) == std::cmp::Ordering::Less {
-                            *cur = cname;
-                        }
-                    })
-                    .or_insert(cname);
+                let best = best_ref.entry(n).or_insert(cname);
+                if cmp_st_name(&st.names, cname, *best).is_lt() {
+                    *best = cname;
+                }
             }
         };
         stack.clear();
@@ -1882,10 +1879,7 @@ fn export_used_axioms(st: &Store, consts: &FxHashMap<Name, Const>) -> Vec<(Name,
             }
             match st.get(e) {
                 E::Const(n, _) => record(n),
-                E::Str(i) => {
-                    let empty = st.ex.strs[i as usize].is_empty();
-                    string_literal_refs(&support, empty).flatten().for_each(&mut record);
-                }
+                E::Str(i) => string_literal_refs(&support, &st.ex.strs[i as usize]).for_each(&mut record),
                 E::App(f, a) | E::Lam(_, _, f, a) | E::Pi(_, _, f, a) => {
                     stack.push(f);
                     stack.push(a);

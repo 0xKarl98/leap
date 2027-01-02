@@ -6227,14 +6227,15 @@ fn record_module_used_axioms(
     if axiom_modules.is_empty() {
         return false;
     }
-    let string_axioms = lit_support.string.map(|n| axiom_modules.contains_key(&n));
+    let axiom = |n| axiom_modules.get(&n).map(|mods| (n, mods.as_slice()));
+    let string_axioms = lit_support.string.map(axiom);
     // Single forward pass over `pm.exprs` (wire order guarantees `child < parent`).
     let mut has_ax = vec![false; pm.exprs.len()];
     let mut any_ax = false;
     for (i, ex) in pm.exprs.iter().enumerate() {
         let hit = match ex {
-            ModExpr::Const(n, _, _) => axiom_modules.contains_key(&k_names[*n as usize]),
-            ModExpr::Str(s) => string_literal_refs(&string_axioms, s.is_empty()).any(|hit| hit),
+            ModExpr::Const(n, ..) => axiom(k_names[*n as usize]).is_some(),
+            ModExpr::Str(s) => string_literal_refs(&string_axioms, s).next().is_some(),
             ModExpr::App(f, a) | ModExpr::Lam(f, a) | ModExpr::Pi(f, a) => {
                 has_ax[*f as usize] || has_ax[*a as usize]
             }
@@ -6287,22 +6288,15 @@ fn record_module_used_axioms(
             stamp = 1;
         }
         let ref_kn = k_names[c.name as usize];
-        let mut record = |ax_kn| {
-            let Some(mods) = axiom_modules.get(&ax_kn) else { return };
+        let mut record = |(ax_kn, mods): (kt::Name, &[u32])| {
             if !mods.iter().any(|&m| m == mod_idx || trans_imports.contains(m)) {
                 saw_out_of_scope_ax = true;
             } else if ax_kn != ref_kn {
-                if !allowed_axioms.contains(&ax_kn) {
-                    *has_illegal_axiom = true;
+                *has_illegal_axiom |= !allowed_axioms.contains(&ax_kn);
+                let best = axiom_best_ref.entry(ax_kn).or_insert(ref_kn);
+                if cmp_kname(input, ref_kn, *best).is_lt() {
+                    *best = ref_kn;
                 }
-                axiom_best_ref
-                    .entry(ax_kn)
-                    .and_modify(|cur| {
-                        if cmp_kname(input, ref_kn, *cur) == std::cmp::Ordering::Less {
-                            *cur = ref_kn;
-                        }
-                    })
-                    .or_insert(ref_kn);
             }
         };
         while let Some(eid) = stack.pop() {
@@ -6311,8 +6305,8 @@ fn record_module_used_axioms(
             }
             seen_expr[eid as usize] = stamp;
             match &pm.exprs[eid as usize] {
-                ModExpr::Const(n, _, _) => record(k_names[*n as usize]),
-                ModExpr::Str(s) => string_literal_refs(&lit_support.string, s.is_empty()).for_each(&mut record),
+                ModExpr::Const(n, ..) => axiom(k_names[*n as usize]).into_iter().for_each(&mut record),
+                ModExpr::Str(s) => string_literal_refs(&string_axioms, s).for_each(&mut record),
                 ModExpr::App(f, a) | ModExpr::Lam(f, a) | ModExpr::Pi(f, a) => {
                     if has_ax[*f as usize] {
                         stack.push(*f);
